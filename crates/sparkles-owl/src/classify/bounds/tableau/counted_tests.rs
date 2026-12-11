@@ -368,25 +368,7 @@ fn acceptance_2_large_nested_and_u32_max() {
         );
         let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         assert_eq!(search.run(&[a_con], true, None).unwrap(), Some(true));
         // Bounded proxy node count independent of 1_000_000 and 500_000!
         assert!(
@@ -805,25 +787,7 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
             preds.push(kb.intern(Con::Atom(aid), s).unwrap());
         }
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         let (told, told_credit) = search
             .build_count_told(&preds)
             .expect("build_count_told should succeed");
@@ -865,32 +829,8 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
 
         // Tiny-budget unknown fallback: returns Ok(None) (never false UNSAT!) and restores meter.
         let mut work_tiny = WORK;
-        let mut search_tiny = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                count: CountRuntime {
-                    budget: CountBudget {
-                        max_regions: 10,
-                        ..CountBudget::default()
-                    },
-                    ..CountRuntime::default()
-                },
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work_tiny,
-        };
+        let mut search_tiny = Search::new(&mut kb, s, &mut work_tiny);
+        search_tiny.st.count.budget.max_regions = 10;
         assert_eq!(search_tiny.run(&[a_con], true, None).unwrap(), None);
         drop(search_tiny);
 
@@ -1042,25 +982,7 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
         }
         let kb_live = s.meter.live();
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         let (told, credit) = search
             .build_count_told(&preds)
             .expect("build_count_told should succeed under generous meter");
@@ -1119,25 +1041,7 @@ fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
         preds.push(kb.intern(Con::Atom(r_id), &s).unwrap());
     }
     let mut work = WORK;
-    let mut search = Search {
-        kb: &mut kb,
-        s: &s,
-        st: State {
-            test_root: u32::MAX,
-            ..State::default()
-        },
-        deps: Deps::new(),
-        stack: Vec::new(),
-        next_epoch: 0,
-        cur_epoch: 0,
-        node_stamp: Vec::new(),
-        node_trail: Vec::new(),
-        or_trail: Vec::new(),
-        dirty_trail: Vec::new(),
-        least_trail: Vec::new(),
-        mem: Ledger::new(s.meter),
-        work: &mut work,
-    };
+    let mut search = Search::new(&mut kb, &s, &mut work);
     let res = search.build_count_told(&preds);
     assert!(
         matches!(res, Err(Stop::Fail(Error::Memory { .. }))),
@@ -1168,25 +1072,7 @@ fn ilp_result_memory_stays_live_through_rc_install_undo_and_drop() {
         let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
         let comp = kb.counted.role_comp_of[0];
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         let root = search.alloc_node(u32::MAX, false, 0).unwrap();
         search.add(root, a_con, 0).unwrap();
         while let Some((x, c)) = search.st.agenda.pop() {
@@ -1269,25 +1155,7 @@ fn ilp_result_memory_stays_live_through_rc_install_undo_and_drop() {
         let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
         let comp = kb.counted.role_comp_of[0];
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         let root = search.alloc_node(u32::MAX, false, 0).unwrap();
         search.add(root, a_con, 0).unwrap();
         while let Some((x, c)) = search.st.agenda.pop() {
@@ -1385,25 +1253,7 @@ fn observer_target_above_16_preds_is_split_and_honors_width_budget() {
         let g_con = kb.intern(Con::Atom(kb.atom_of[&class("G")]), s).unwrap();
         let not_g = kb.not(g_con, s).unwrap();
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         assert_eq!(search.run(&[a_con], true, None).unwrap(), Some(true));
         let root = search.rep(search.st.test_root);
         let plan = &search.st.nodes[root as usize].count_plans[0];
@@ -1442,35 +1292,8 @@ fn observer_target_above_16_preds_is_split_and_honors_width_budget() {
         // 2. Tight width cap (`max_atoms = 17`): registering 18th predicate `G` must return
         // explicit unknown (`Ok(None)`), never silently dropping the observer.
         let mut work_cap = WORK;
-        let mut search_cap = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                count: CountRuntime {
-                    budget: CountBudget {
-                        ilp: dl_card::SolveBudget {
-                            max_atoms: 17,
-                            ..CountBudget::default().ilp
-                        },
-                        ..CountBudget::default()
-                    },
-                    ..CountRuntime::default()
-                },
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work_cap,
-        };
+        let mut search_cap = Search::new(&mut kb, s, &mut work_cap);
+        search_cap.st.count.budget.ilp.max_atoms = 17;
         assert_eq!(
             search_cap.run(&[a_con], true, None).unwrap(),
             None,
@@ -1549,25 +1372,7 @@ fn build_count_told_inner_loop_polls_cancellation() {
     polls.store(0, Ordering::Relaxed);
     cancel_after.store(4, Ordering::Relaxed);
     let mut work = WORK;
-    let mut search = Search {
-        kb: &mut kb,
-        s: &s,
-        st: State {
-            test_root: u32::MAX,
-            ..State::default()
-        },
-        deps: Deps::new(),
-        stack: Vec::new(),
-        next_epoch: 0,
-        cur_epoch: 0,
-        node_stamp: Vec::new(),
-        node_trail: Vec::new(),
-        or_trail: Vec::new(),
-        dirty_trail: Vec::new(),
-        least_trail: Vec::new(),
-        mem: Ledger::new(s.meter),
-        work: &mut work,
-    };
+    let mut search = Search::new(&mut kb, &s, &mut work);
     let res = search.build_count_told(&preds);
     assert!(
         matches!(res, Err(Stop::Fail(Error::Cancelled))),
@@ -1604,32 +1409,8 @@ fn same_row_contradiction_honors_complete_and_proved_infeasible_gate() {
         // With `max_regions: 0`, region enumeration returns `Budget` (not `Complete`), so
         // `≥100 r.F ⊓ ≤90 r.F` MUST return unknown (`None`) rather than taking a shortcut.
         let mut work_budget = WORK;
-        let mut search_budget = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                count: CountRuntime {
-                    budget: CountBudget {
-                        max_regions: 0,
-                        ..CountBudget::default()
-                    },
-                    ..CountRuntime::default()
-                },
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work_budget,
-        };
+        let mut search_budget = Search::new(&mut kb, s, &mut work_budget);
+        search_budget.st.count.budget.max_regions = 0;
         assert_eq!(
             search_budget.run(&[a_con], true, None).unwrap(),
             None,
@@ -1639,25 +1420,7 @@ fn same_row_contradiction_honors_complete_and_proved_infeasible_gate() {
 
         // Under default budget (`Complete` + `ProvedInfeasible`), returns sound UNSAT.
         let mut work_ok = WORK;
-        let mut search_ok = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work_ok,
-        };
+        let mut search_ok = Search::new(&mut kb, s, &mut work_ok);
         assert_eq!(search_ok.run(&[a_con], true, None).unwrap(), Some(false));
         drop(search_ok);
 

@@ -101,7 +101,7 @@ const LEAST: u32 = 32;
 /// Maximum nominal nesting level created by the NN-rule.
 const MAX_NN_LEVEL: u32 = 32;
 /// The most states of the role-chain automata of one module.
-const MAX_NFA_STATES: usize = 4096;
+const MAX_NFA_STATES: usize = 32_768;
 /// The most cached datatype-satisfiability checks of one module.
 const MAX_DATA_CACHE: usize = 1 << 14;
 /// The bytes that a test reserves at a time.
@@ -308,6 +308,15 @@ impl CountedProfile {
     }
 }
 
+/// Validated regular property-chain hierarchy ready for on-demand ε-NFA construction.
+struct PreparedChains {
+    ranks: usize,
+    rank_of: Vec<usize>,
+    reg_chains: Vec<(usize, u8, Vec<u32>, u32)>,
+    order: Vec<usize>,
+    tmp_bytes: usize,
+}
+
 /// The module as the tableau reads it.
 struct Kb {
     cons: Vec<Con>,
@@ -354,6 +363,8 @@ struct Kb {
     reflexive: Vec<bool>,
     /// whether each property is asymmetric (symmetric in `inv`)
     asymmetric: Vec<bool>,
+    /// whether each property is functional (simple roles only)
+    functional: Vec<bool>,
     /// properties disjoint from each property
     disjoint_roles: Vec<Box<[u32]>>,
     /// the transitive properties below each property
@@ -366,13 +377,19 @@ struct Kb {
     nfa_trans: Vec<Box<[(u32, u32)]>>,
     /// the concepts of every successor over a property
     range: Vec<Vec<u32>>,
+    /// cached auxiliary atoms for absorbed `∃r.B` (`B ⊑ ∀r⁻.aux`)
+    exist_aux: HashMap<(u32, u32), u32>,
+    /// cached auxiliary atoms for absorbed conjunctions `A_1 ⊓ … ⊓ A_k ⊑ aux`
+    conj_aux: HashMap<Box<[u32]>, u32>,
     /// the concepts of every element of a named class
     unfold: Vec<Vec<u32>>,
     /// the concepts of every element
     global: Vec<u32>,
-    /// data properties and their hierarchy, ranges, disjointness and functionality
+    /// data properties and their hierarchy, ranges, domains, disjointness and functionality
     data_properties: HashMap<DataProperty, usize>,
     data_props: Vec<DataProp>,
+    data_sup: Vec<Box<[usize]>>,
+    data_domains: Vec<Vec<u32>>,
     data_disjoint: Vec<(usize, usize)>,
     data_functional: Vec<bool>,
     /// undirected neighbours of each data property (super, sub, disjoint) for component slicing
@@ -988,19 +1005,16 @@ impl Kb {
             .iter()
             .any(|&c| matches!(self.cons[c as usize], Con::Not(_)));
         // `∀R.(X ⊓ Y) ⊔ rest` distributes over the conjunction when a conjunct unfolds
-        // (for simple roles when a negated class is also present, so `A ⊓ ∃R.(B ⊔ D) ⊑ C`
-        // absorbs cleanly into `IfSome` without branching).
+        // so `A ⊓ ∃R.(B ⊔ D) ⊑ C` absorbs cleanly into deterministic guards without branching.
         if let Some(at) = parts.iter().position(|&c| match self.cons[c as usize] {
-            Con::All(r, f) if !has_not_atom || (parts.len() >= 3 && self.simple(r)) => {
-                match &self.cons[f as usize] {
-                    Con::And(cs) => {
-                        cs.len() <= 16
-                            && *budget > cs.len().saturating_mul(3).saturating_add(4)
-                            && cs.iter().any(|&d| d == BOT || self.unfolds(d))
-                    }
-                    _ => false,
+            Con::All(_, f) if !has_not_atom || parts.len() >= 3 => match &self.cons[f as usize] {
+                Con::And(cs) => {
+                    cs.len() <= 16
+                        && *budget > cs.len().saturating_mul(3).saturating_add(4)
+                        && cs.iter().any(|&d| d == BOT || self.unfolds(d))
                 }
-            }
+                _ => false,
+            },
             _ => false,
         }) {
             let Con::All(r, f) = self.cons[parts[at] as usize] else {
@@ -1015,6 +1029,32 @@ impl Kb {
                 let all_d = self.all(r, d, s)?;
                 let mut with = others.clone();
                 with.push(all_d);
+                if self.clause(with, budget, s)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(()));
+        }
+        // Split small unfolding conjunctions before `Not(a)` absorption so
+        // `A ⊓ (∃R.B ⊔ ∃S.D) ⊑ C` produces deterministic guards rather than branching `Or`s.
+        if has_not_atom
+            && let Some(at) = parts.iter().position(|&c| match &self.cons[c as usize] {
+                Con::And(cs) => {
+                    cs.len() <= 8
+                        && *budget > cs.len().saturating_mul(3).saturating_add(4)
+                        && cs.iter().all(|&d| self.unfolds(d))
+                }
+                _ => false,
+            })
+        {
+            let Con::And(conjuncts) = self.cons[parts[at] as usize].clone() else {
+                return Ok(None);
+            };
+            let mut others = parts;
+            others.remove(at);
+            for &c in conjuncts.iter() {
+                let mut with = others.clone();
+                with.push(c);
                 if self.clause(with, budget, s)?.is_none() {
                     return Ok(None);
                 }
@@ -1143,9 +1183,74 @@ impl Kb {
         Ok(Some(()))
     }
 
-    /// Folds `Con::Not(a)` and simple-role `Con::All(r, Con::Not(b) | Con::NotNom(i) | Con::Bot)`
-    /// disjuncts in `parts` into nested deterministic `IfAtom` / `IfSome` guards (leaving a
-    /// single disjunct as itself so `¬A` and `∀R.¬B` retain eager refutation).
+    /// Encodes `¬c ⊑ aux` deterministically via cached auxiliary atoms (`B ⊑ ∀r⁻.aux` for
+    /// `∃r.B`, and `A_1 ⊓ … ⊓ A_k ⊑ aux` for conjunctions) so non-simple or nested negative
+    /// existential disjuncts `∀r.f ⊔ rest` fold into `IfAtom(aux, rest)` without branching.
+    fn absorb_neg_exist(
+        &mut self,
+        c: u32,
+        depth: usize,
+        s: &Scratch<'_>,
+    ) -> Result<Option<u32>, Error> {
+        const MAX_ABSORB_AUX: usize = 65_536;
+        match self.cons[c as usize].clone() {
+            Con::Not(a) => Ok(Some(a)),
+            Con::All(r, f) if depth > 0 => {
+                if self.exist_aux.len() + self.conj_aux.len() >= MAX_ABSORB_AUX {
+                    return Ok(None);
+                }
+                let Some(b) = self.absorb_neg_exist(f, depth - 1, s)? else {
+                    return Ok(None);
+                };
+                if let Some(&aux) = self.exist_aux.get(&(r, b)) {
+                    return Ok(Some(aux));
+                }
+                let aux = self.fresh_aux_atom(s)?;
+                self.mem.need(3 * size_of::<u32>() + 32, s)?;
+                self.exist_aux.insert((r, b), aux);
+                let aux_con = self.intern(Con::Atom(aux), s)?;
+                let back = self.all(inv(r), aux_con, s)?;
+                self.unfold[b as usize].push(back);
+                Ok(Some(aux))
+            }
+            Con::Or(ds) if depth > 0 && (2..=8).contains(&ds.len()) => {
+                if self.exist_aux.len() + self.conj_aux.len() >= MAX_ABSORB_AUX {
+                    return Ok(None);
+                }
+                let mut atoms = Vec::with_capacity(ds.len());
+                for &d in ds.iter() {
+                    let Some(a) = self.absorb_neg_exist(d, depth - 1, s)? else {
+                        return Ok(None);
+                    };
+                    atoms.push(a);
+                }
+                atoms.sort_unstable();
+                atoms.dedup();
+                if atoms.len() == 1 {
+                    return Ok(Some(atoms[0]));
+                }
+                let key: Box<[u32]> = atoms.into_boxed_slice();
+                if let Some(&aux) = self.conj_aux.get(&key) {
+                    return Ok(Some(aux));
+                }
+                let aux = self.fresh_aux_atom(s)?;
+                self.mem.need(key.len() * size_of::<u32>() + 48, s)?;
+                let mut cur = self.intern(Con::Atom(aux), s)?;
+                let trig = *key.last().unwrap();
+                for &a in key[..key.len() - 1].iter().rev() {
+                    cur = self.if_atom(a, cur, s)?;
+                }
+                self.unfold[trig as usize].push(cur);
+                self.conj_aux.insert(key, aux);
+                Ok(Some(aux))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Folds `Con::Not(a)` and negative existential `Con::All(r, f)` disjuncts in `parts`
+    /// into nested deterministic `IfAtom` / `IfSome` guards (leaving a single disjunct as
+    /// itself so `¬A` and `∀R.¬B` retain eager refutation).
     fn fold_guards(&mut self, parts: Vec<u32>, s: &Scratch<'_>) -> Result<u32, Error> {
         if parts.len() <= 1 {
             return self.or(parts, s);
@@ -1168,8 +1273,21 @@ impl Kb {
                     Con::Bot => {
                         somes.push((r, TOP));
                     }
-                    _ => rest.push(c),
+                    _ => {
+                        if let Some(a) = self.absorb_neg_exist(c, 4, s)? {
+                            negs.push(a);
+                        } else {
+                            rest.push(c);
+                        }
+                    }
                 },
+                Con::All(..) => {
+                    if let Some(a) = self.absorb_neg_exist(c, 4, s)? {
+                        negs.push(a);
+                    } else {
+                        rest.push(c);
+                    }
+                }
                 _ => rest.push(c),
             }
         }
@@ -1357,16 +1475,21 @@ impl Kb {
             has_chain: Vec::new(),
             reflexive: Vec::new(),
             asymmetric: Vec::new(),
+            functional: Vec::new(),
             disjoint_roles: Vec::new(),
             trans_sub: Vec::new(),
             nfa_start: Vec::new(),
             nfa_accept: Vec::new(),
             nfa_trans: Vec::new(),
             range: Vec::new(),
+            exist_aux: HashMap::new(),
+            conj_aux: HashMap::new(),
             unfold: Vec::new(),
             global: Vec::new(),
             data_properties: HashMap::new(),
             data_props: Vec::new(),
+            data_sup: Vec::new(),
+            data_domains: Vec::new(),
             data_disjoint: Vec::new(),
             data_functional: Vec::new(),
             data_adj: Vec::new(),
@@ -1551,7 +1674,9 @@ impl Kb {
         self.transitive = vec![false; roles];
         self.reflexive = vec![false; roles];
         self.asymmetric = vec![false; roles];
+        self.functional = vec![false; roles];
         self.data_props = vec![DataProp::default(); dprops];
+        self.data_domains = vec![Vec::new(); dprops];
         self.data_functional = vec![false; dprops];
         // the hierarchy of the properties, as the edges from each to the ones above it
         let mut above: Vec<Vec<u32>> = vec![Vec::new(); roles];
@@ -1808,6 +1933,33 @@ impl Kb {
                 self.mem.need(2 * list.len() * size_of::<usize>(), s)?;
             }
             self.data_adj = adj.into_iter().map(Vec::into_boxed_slice).collect();
+            // reflexive-transitive super-property closure for DataPropertyDomain absorption
+            let mut dseen = vec![usize::MAX; dprops];
+            let mut dstack: Vec<usize> = Vec::new();
+            self.mem.need(
+                dprops * (size_of::<usize>() + 2 * size_of::<Box<[usize]>>()),
+                s,
+            )?;
+            for d in 0..dprops {
+                let mut found = vec![d];
+                dseen[d] = d;
+                dstack.push(d);
+                while let Some(u) = dstack.pop() {
+                    if !s.spend(1 + self.data_props[u].supers.len())? {
+                        return Ok(None);
+                    }
+                    for &v in &self.data_props[u].supers {
+                        if dseen[v] != d {
+                            dseen[v] = d;
+                            found.push(v);
+                            dstack.push(v);
+                        }
+                    }
+                }
+                found.sort_unstable();
+                self.mem.need(2 * found.len() * size_of::<usize>(), s)?;
+                self.data_sup.push(found.into());
+            }
         }
         // the properties above each property
         if !s.spend(roles.saturating_add(edges))? {
@@ -1848,11 +2000,17 @@ impl Kb {
                 self.reflexive[inv(up) as usize] = true;
             }
         }
-        // check regularity of property chains and build NFAs for chained roles
+        // Validate property chain regularity and mark `has_chain`/`transitive` before
+        // reading class axioms; defer NFA construction until after class axioms are read
+        // so NFAs are built only for chained roles that actually appear in `Con::All`.
         self.has_chain = vec![false; roles];
         self.nfa_start = vec![u32::MAX; roles];
-        if !chains.is_empty() && self.build_nfas(&chains, s)?.is_none() {
-            return Ok(None);
+        let mut prepared_chains = None;
+        if !chains.is_empty() {
+            let Some(prep) = self.prepare_chains(&chains, s)? else {
+                return Ok(None);
+            };
+            prepared_chains = Some(prep);
         }
         // non-simple roles: transitive or RHS of a chain, closed upward
         self.non_simple = vec![false; roles];
@@ -1878,9 +2036,7 @@ impl Kb {
             if !self.simple(r) {
                 return Ok(None);
             }
-            let most = self.most(1, r, TOP, s)?;
-            self.mem.need(3 * size_of::<u32>(), s)?;
-            self.global.push(most);
+            self.functional[r as usize] = true;
         }
         for r in irreflexive {
             if !self.simple(r) {
@@ -2022,9 +2178,12 @@ impl Kb {
                     let Some(c) = self.concept(c, &mut left, s)? else {
                         return Ok(None);
                     };
-                    let none = self.data_con(DataAtom::AtMost(d, 0, Ranges::FULL), s)?;
-                    let mut budget = READINGS;
-                    self.clause(vec![none, c], &mut budget, s)?
+                    if !s.spend(1 + EXPR_NODES - left)? {
+                        return Ok(None);
+                    }
+                    self.mem.need(3 * size_of::<u32>(), s)?;
+                    self.data_domains[d].push(c);
+                    Some(())
                 }
                 K::ClassAssertion(c, i) => {
                     let Some(&ind) = self.ind_of.get(i) else {
@@ -2131,6 +2290,46 @@ impl Kb {
                 _ => Some(()),
             };
             if taken.is_none() {
+                return Ok(None);
+            }
+        }
+        if let Some(prep) = prepared_chains {
+            let mut wanted = vec![false; roles];
+            let mut most_queue: Vec<u32> = Vec::new();
+            for con in &self.cons {
+                match con {
+                    Con::All(r, _) if self.has_chain[*r as usize] => {
+                        wanted[*r as usize] = true;
+                    }
+                    Con::Most(_, _, f) => most_queue.push(*f),
+                    _ => {}
+                }
+            }
+            // The choose rule for `Con::Most(_, _, f)` may lazily negate `f`, turning an
+            // existential `Con::Least(_, r, _)` inside `f` into `Con::All(r, _)`.
+            if !most_queue.is_empty() {
+                let mut seen_con = vec![false; self.cons.len()];
+                while let Some(c) = most_queue.pop() {
+                    let cu = c as usize;
+                    if cu >= seen_con.len() || seen_con[cu] {
+                        continue;
+                    }
+                    seen_con[cu] = true;
+                    match &self.cons[cu] {
+                        Con::All(r, f) | Con::Least(_, r, f) => {
+                            if self.has_chain[*r as usize] {
+                                wanted[*r as usize] = true;
+                            }
+                            most_queue.push(*f);
+                        }
+                        Con::Most(_, _, f) => most_queue.push(*f),
+                        Con::And(cs) | Con::Or(cs) => most_queue.extend(cs.iter().copied()),
+                        Con::IfAtom(_, f) | Con::IfSome(_, _, f) => most_queue.push(*f),
+                        _ => {}
+                    }
+                }
+            }
+            if self.finish_nfas(prep, &wanted, s)?.is_none() {
                 return Ok(None);
             }
         }
@@ -3111,14 +3310,13 @@ impl Kb {
         Ok(Some(()))
     }
 
-    /// Checks OWL 2 DL regularity of `chains` and builds ε-free NFAs for every role that
-    /// has a chain at or below it. Returns `Ok(None)` when the role hierarchy is not
-    /// regular or the automata exceed [`MAX_NFA_STATES`].
-    fn build_nfas(
+    /// Checks OWL 2 DL regularity of `chains`, marks `self.transitive` and
+    /// `self.has_chain`, and returns the topological chain plan for [`Self::finish_nfas`].
+    fn prepare_chains(
         &mut self,
         chains: &[(Vec<u32>, u32)],
         s: &Scratch<'_>,
-    ) -> Result<Option<()>, Error> {
+    ) -> Result<Option<PreparedChains>, Error> {
         let roles = self.sup.len();
         let props = roles / 2;
         let dir_equiv = |sup: &[Box<[u32]>], a: u32, b: u32| -> bool {
@@ -3269,6 +3467,41 @@ impl Kb {
                 self.has_chain[u as usize] = true;
             }
         }
+        Ok(Some(PreparedChains {
+            ranks,
+            rank_of,
+            reg_chains,
+            order,
+            tmp_bytes: rank_of_bytes
+                .saturating_add(reg_chains_bytes)
+                .saturating_add(order_bytes),
+        }))
+    }
+
+    /// Builds ε-free NFAs only for the chained roles marked in `wanted` (and their
+    /// non-simple chain dependencies). Returns `Ok(None)` when the automata exceed
+    /// [`MAX_NFA_STATES`] or the work budget.
+    fn finish_nfas(
+        &mut self,
+        prep: PreparedChains,
+        wanted: &[bool],
+        s: &Scratch<'_>,
+    ) -> Result<Option<()>, Error> {
+        let PreparedChains {
+            ranks,
+            rank_of,
+            reg_chains,
+            order,
+            tmp_bytes: prep_bytes,
+        } = prep;
+        if !wanted.iter().any(|&w| w) {
+            self.mem.release(prep_bytes, s);
+            return Ok(Some(()));
+        }
+        let roles = self.sup.len();
+        let dir_equiv = |sup: &[Box<[u32]>], a: u32, b: u32| -> bool {
+            sup[a as usize].binary_search(&b).is_ok() && sup[b as usize].binary_search(&a).is_ok()
+        };
         // Mark non-simple roles (transitive or chained, closed upward) so that a chain
         // component with a transitive or chained sub-property also builds a sub-automaton.
         let needed_bytes = 2 * roles;
@@ -3299,8 +3532,8 @@ impl Kb {
         for (idx, &(rr, ..)) in reg_chains.iter().enumerate() {
             chains_in_rank[rr].push(idx);
         }
-        // Collect roles that need an ε-NFA (chained roles + any non-simple role they depend on)
-        let mut needed = self.has_chain.clone();
+        // Collect roles that need an ε-NFA (only `wanted` chained roles + non-simple deps)
+        let mut needed = wanted.to_vec();
         for &rank in order.iter().rev() {
             if !s.spend(1 + roles_in_rank[rank].len())? {
                 return Ok(None);
@@ -3340,9 +3573,7 @@ impl Kb {
         // Build ε-NFAs in topological order of ranks
         let sub_auto_bytes = roles.saturating_mul(size_of::<Option<(usize, usize)>>());
         self.mem.need(sub_auto_bytes, s)?;
-        let mut build_tmp_bytes = rank_of_bytes
-            .saturating_add(reg_chains_bytes)
-            .saturating_add(order_bytes)
+        let mut build_tmp_bytes = prep_bytes
             .saturating_add(needed_bytes)
             .saturating_add(group_bytes)
             .saturating_add(sub_auto_bytes);
@@ -3547,7 +3778,7 @@ impl Kb {
                 for &r in &d {
                     sub_auto[r as usize] = Some((s_d, hi));
                 }
-                if d.iter().any(|&r| self.has_chain[r as usize]) {
+                if d.iter().any(|&r| wanted[r as usize]) {
                     let d_add = size_of::<Vec<u32>>().saturating_add(d.len() * size_of::<u32>());
                     self.mem.need(d_add, s)?;
                     build_tmp_bytes = build_tmp_bytes.saturating_add(d_add);
@@ -4306,6 +4537,8 @@ struct Node {
     pruned: bool,
     /// the sum of the hashes of the label's concepts
     sig: u64,
+    /// the sum of the hashes of `Con::Atom(_)` concepts in `label` (for subset blocking)
+    atoms_sig: u64,
     /// the sum of the hashes of `links` `(target, role)` pairs
     links_sig: u64,
     /// what the node holds, as the bytes reserved for it
@@ -4338,6 +4571,7 @@ impl Clone for Node {
             is_nominal: self.is_nominal,
             pruned: self.pruned,
             sig: self.sig,
+            atoms_sig: self.atoms_sig,
             links_sig: self.links_sig,
             bytes: self.bytes,
             live: self.live.clone(),
@@ -4388,6 +4622,10 @@ struct State {
     leasts_head: usize,
     /// runtime state for counted-proxy mode
     count: CountRuntime,
+    /// indices into `leasts` eligible for early pre-`Or` firing (root / depth-1 `Least(1, r, q)`)
+    early_leasts: Vec<usize>,
+    /// first live index in `early_leasts`
+    early_leasts_head: usize,
 }
 
 /// Candidate returned by [`Search::nn_applicable`]: `(blockable_pred, edge_dep, existing_nominal_clique)`.
@@ -4427,6 +4665,8 @@ struct Choice {
     epoch: u32,
     saved_nodes_len: usize,
     saved_leasts_head: usize,
+    saved_early_leasts_len: usize,
+    saved_early_leasts_head: usize,
     saved_node_trail: usize,
     saved_or_trail: usize,
     saved_dirty_trail: usize,
@@ -4467,6 +4707,48 @@ struct Search<'k, 's, 'a> {
     least_trail: Vec<VecUndo<(u32, u32)>>,
     mem: Ledger<'a>,
     work: &'k mut usize,
+    blocked_cache: Vec<bool>,
+    blocked_keys: Vec<Option<(u64, u64)>>,
+    blocked_atom_keys: Vec<Option<u64>>,
+    blocked_seen: HashMap<(u64, u64), Vec<u32>>,
+    blocked_by_atoms: HashMap<u64, Vec<u32>>,
+    blocked_valid_len: usize,
+    blocked_dirty_from: usize,
+    leasts_scan: usize,
+    first_blocked_least: usize,
+}
+
+impl<'k, 's, 'a> Search<'k, 's, 'a> {
+    fn new(kb: &'k mut Kb, s: &'s Scratch<'a>, work: &'k mut usize) -> Self {
+        Search {
+            kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work,
+            blocked_cache: Vec::new(),
+            blocked_keys: Vec::new(),
+            blocked_atom_keys: Vec::new(),
+            blocked_seen: HashMap::new(),
+            blocked_by_atoms: HashMap::new(),
+            blocked_valid_len: 0,
+            blocked_dirty_from: usize::MAX,
+            leasts_scan: 0,
+            first_blocked_least: usize::MAX,
+        }
+    }
 }
 
 impl Search<'_, '_, '_> {
@@ -4552,7 +4834,17 @@ impl Search<'_, '_, '_> {
         let (len, capacity) = (self.st.leasts.len(), self.st.leasts.capacity());
         let grown = self.queue(len, capacity, size_of::<(u32, u32)>())?;
         self.st.leasts.reserve_exact(grown - len);
+        let idx = self.st.leasts.len();
         self.st.leasts.push((x, c));
+        let p = self.st.nodes[x as usize].parent;
+        if let Con::Least(1, _, q) = self.kb.cons[c as usize]
+            && (p == u32::MAX || (q == TOP && self.st.nodes[p as usize].parent == u32::MAX))
+        {
+            let (elen, ecap) = (self.st.early_leasts.len(), self.st.early_leasts.capacity());
+            let egrown = self.queue(elen, ecap, size_of::<usize>())?;
+            self.st.early_leasts.reserve_exact(egrown - elen);
+            self.st.early_leasts.push(idx);
+        }
         self.push_least_undo(VecUndo::Push)
     }
 
@@ -4899,9 +5191,15 @@ impl Search<'_, '_, '_> {
             }
             _ => {}
         }
+        let is_real_atom =
+            matches!(self.kb.cons[c as usize], Con::Atom(a) if (a as usize) < self.kb.atoms.len());
         let node = self.change(x, ENTRY)?;
         node.label.insert(at, (c, dep));
         node.sig = node.sig.wrapping_add(mix(c));
+        if is_real_atom {
+            node.atoms_sig = node.atoms_sig.wrapping_add(mix(c));
+        }
+        self.invalidate_blocking(x);
         match self.kb.cons[c as usize] {
             Con::Atom(a) => {
                 let gcount = self.kb.atom_disj_groups[a as usize].len();
@@ -4999,6 +5297,7 @@ impl Search<'_, '_, '_> {
         if new.is_empty() {
             return Ok(());
         }
+        self.invalidate_blocking(x);
         self.tick()?;
         // Check clashes against `¬∃t.Self` and disjoint object properties on `x`
         for &t in &new {
@@ -5021,6 +5320,10 @@ impl Search<'_, '_, '_> {
             for at in 0..self.kb.range[inv(t) as usize].len() {
                 let c = self.kb.range[inv(t) as usize][at];
                 self.add(x, c, dep)?;
+            }
+            if self.kb.functional[t as usize] {
+                let most = self.kb.most(1, t, TOP, self.s)?;
+                self.add(x, most, 0)?;
             }
         }
         let label = self.st.nodes[x as usize].label.clone();
@@ -5323,12 +5626,27 @@ impl Search<'_, '_, '_> {
                         let d = self.union(dep, e)?;
                         self.add(y, f, d)?;
                     }
-                    for at in 0..self.kb.trans_sub[r as usize].len() {
-                        let t = self.kb.trans_sub[r as usize][at];
-                        let next = self.kb.all(t, f, self.s)?;
-                        for (y, e) in self.neighbours(x, t) {
-                            let d = self.union(dep, e)?;
-                            self.add(y, next, d)?;
+                    let count = self.kb.trans_sub[r as usize].len();
+                    if count > 0 {
+                        let node = &self.st.nodes[x as usize];
+                        let has_edges = node.parent != u32::MAX
+                            || !node.children.is_empty()
+                            || !node.links.is_empty()
+                            || !node.self_roles.is_empty();
+                        for at in 0..count {
+                            let t = self.kb.trans_sub[r as usize][at];
+                            if !has_edges && !self.kb.reflexive[t as usize] {
+                                continue;
+                            }
+                            let ns = self.neighbours(x, t);
+                            if ns.is_empty() {
+                                continue;
+                            }
+                            let next = self.kb.all(t, f, self.s)?;
+                            for (y, e) in ns {
+                                let d = self.union(dep, e)?;
+                                self.add(y, next, d)?;
+                            }
                         }
                     }
                     if self.kb.counted.is_counted_role(r) {
@@ -5348,19 +5666,44 @@ impl Search<'_, '_, '_> {
                     self.add(x, f, dep)?;
                 }
                 let count = self.kb.nfa_trans[q as usize].len();
-                for at in 0..count {
-                    let (s, q2) = self.kb.nfa_trans[q as usize][at];
-                    let next = self.kb.all_nfa(q2, f, self.s)?;
-                    for (y, e) in self.neighbours(x, s) {
-                        let d = self.union(dep, e)?;
-                        self.add(y, next, d)?;
+                if count > 0 {
+                    let node = &self.st.nodes[x as usize];
+                    let has_edges = node.parent != u32::MAX
+                        || !node.children.is_empty()
+                        || !node.links.is_empty()
+                        || !node.self_roles.is_empty();
+                    for at in 0..count {
+                        let (s, q2) = self.kb.nfa_trans[q as usize][at];
+                        if !has_edges && !self.kb.reflexive[s as usize] {
+                            continue;
+                        }
+                        let ns = self.neighbours(x, s);
+                        if ns.is_empty() {
+                            continue;
+                        }
+                        let next = self.kb.all_nfa(q2, f, self.s)?;
+                        for (y, e) in ns {
+                            let d = self.union(dep, e)?;
+                            self.add(y, next, d)?;
+                        }
                     }
                 }
             }
             Con::SelfRole(r) => {
                 self.add_self(x, r, dep)?;
             }
-            Con::Data(_) => {
+            Con::Data(a) => {
+                if let DataAtom::AtLeast(d, n, _) = self.kb.data_atoms[a as usize]
+                    && n >= 1
+                {
+                    for at in 0..self.kb.data_sup[d].len() {
+                        let sup_d = self.kb.data_sup[d][at];
+                        for di in 0..self.kb.data_domains[sup_d].len() {
+                            let dom = self.kb.data_domains[sup_d][di];
+                            self.add(x, dom, dep)?;
+                        }
+                    }
+                }
                 self.push_data_dirty(x)?;
             }
             Con::Least(1, r, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {
@@ -5567,6 +5910,7 @@ impl Search<'_, '_, '_> {
         if new.is_empty() {
             return Ok(());
         }
+        self.invalidate_blocking(y);
         self.tick()?;
         for &t in &new {
             if self.kb.asymmetric[t as usize]
@@ -5589,6 +5933,14 @@ impl Search<'_, '_, '_> {
             for at in 0..self.kb.range[inv(t) as usize].len() {
                 let c = self.kb.range[inv(t) as usize][at];
                 self.add(parent, c, dep)?;
+            }
+            if self.kb.functional[t as usize] {
+                let most = self.kb.most(1, t, TOP, self.s)?;
+                self.add(parent, most, 0)?;
+            }
+            if self.kb.functional[inv(t) as usize] {
+                let most = self.kb.most(1, inv(t), TOP, self.s)?;
+                self.add(y, most, 0)?;
             }
         }
         self.propagate_edge_universals(parent, y, &new, false, dep)?;
@@ -5626,6 +5978,8 @@ impl Search<'_, '_, '_> {
         if new.is_empty() {
             return Ok(());
         }
+        self.invalidate_blocking(x);
+        self.invalidate_blocking(y);
         self.tick()?;
         for &t in &new {
             if self.kb.asymmetric[t as usize]
@@ -5648,6 +6002,14 @@ impl Search<'_, '_, '_> {
             for at in 0..self.kb.range[inv(t) as usize].len() {
                 let c = self.kb.range[inv(t) as usize][at];
                 self.add(x, c, dep)?;
+            }
+            if self.kb.functional[t as usize] {
+                let most = self.kb.most(1, t, TOP, self.s)?;
+                self.add(x, most, 0)?;
+            }
+            if self.kb.functional[inv(t) as usize] {
+                let most = self.kb.most(1, inv(t), TOP, self.s)?;
+                self.add(y, most, 0)?;
             }
         }
         self.propagate_edge_universals(x, y, &new, false, dep)?;
@@ -5690,6 +6052,7 @@ impl Search<'_, '_, '_> {
             let n = self.change(node_id, 0)?;
             n.links.remove(pos);
             n.links_sig = n.links_sig.wrapping_sub(mix_pair(target, role));
+            self.invalidate_blocking(node_id);
         }
         Ok(())
     }
@@ -5730,6 +6093,7 @@ impl Search<'_, '_, '_> {
             is_nominal,
             pruned: false,
             sig: 0,
+            atoms_sig: 0,
             links_sig: 0,
             bytes,
             live: self.mem.nodes.clone(),
@@ -5848,6 +6212,7 @@ impl Search<'_, '_, '_> {
             let ny = self.change(y, 0)?;
             ny.pruned = true;
             ny.merged_into = z;
+            self.invalidate_blocking(y);
         }
         let mut requeue: Vec<u32> = Vec::new();
         if y_parent != u32::MAX && !self.st.nodes[y_parent as usize].pruned {
@@ -5871,6 +6236,7 @@ impl Search<'_, '_, '_> {
             let w_links = self.st.nodes[w as usize].links.clone();
             let w_children = self.st.nodes[w as usize].children.clone();
             self.change(w, 0)?.pruned = true;
+            self.invalidate_blocking(w);
             for (u, r, _) in w_links {
                 if !self.st.nodes[u as usize].pruned {
                     self.remove_link_entry(u, w, inv(r))?;
@@ -6211,6 +6577,8 @@ impl Search<'_, '_, '_> {
             epoch,
             saved_nodes_len: self.st.nodes.len(),
             saved_leasts_head: self.st.leasts_head,
+            saved_early_leasts_len: self.st.early_leasts.len(),
+            saved_early_leasts_head: self.st.early_leasts_head,
             saved_node_trail: self.node_trail.len(),
             saved_or_trail: self.or_trail.len(),
             saved_dirty_trail: self.dirty_trail.len(),
@@ -6230,6 +6598,9 @@ impl Search<'_, '_, '_> {
     }
 
     fn undo_to(&mut self, choice: &Choice) {
+        self.blocked_dirty_from = 0;
+        self.leasts_scan = 0;
+        self.first_blocked_least = usize::MAX;
         self.st.agenda.clear();
         self.st.o_queue.clear();
         self.st.data_dirty.clear();
@@ -6280,6 +6651,10 @@ impl Search<'_, '_, '_> {
         }
         self.st.leasts_head = choice.saved_leasts_head;
         self.st.count.used_blocking = choice.saved_used_blocking;
+        self.leasts_scan = self.st.leasts_head;
+        self.first_blocked_least = usize::MAX;
+        self.st.early_leasts.truncate(choice.saved_early_leasts_len);
+        self.st.early_leasts_head = choice.saved_early_leasts_head;
     }
 
     /// Returns to the latest choice that a clash depends on and takes its next
@@ -6390,6 +6765,8 @@ impl Search<'_, '_, '_> {
                     epoch: choice.epoch,
                     saved_nodes_len: choice.saved_nodes_len,
                     saved_leasts_head: choice.saved_leasts_head,
+                    saved_early_leasts_len: choice.saved_early_leasts_len,
+                    saved_early_leasts_head: choice.saved_early_leasts_head,
                     saved_node_trail: choice.saved_node_trail,
                     saved_or_trail: choice.saved_or_trail,
                     saved_dirty_trail: choice.saved_dirty_trail,
@@ -6528,29 +6905,42 @@ impl Search<'_, '_, '_> {
         Ok(None)
     }
 
-    /// Finds the first `r`-neighbour of `x` that has neither `q` nor `not` in its label,
-    /// without allocating a full neighbour list.
+    /// Finds the first `r`-neighbour of `x` that has neither `q` nor `not` (nor a disjoint
+    /// class/individual excluding `q`) in its label, returning `None` when `x` has at most
+    /// `n` `r`-neighbours compatible with `q` (so `≤n r.q` cannot be violated).
     fn find_choose_neighbour(
         &mut self,
         x: u32,
         r: u32,
         q: u32,
         not: u32,
+        n: u64,
     ) -> Result<Option<(u32, u32)>, Stop> {
         let mut seen = 0usize;
+        let mut possible = 0usize;
+        let mut first_open: Option<(u32, u32)> = None;
+        let need = usize::try_from(n).unwrap_or(usize::MAX).saturating_add(1);
+        let mut consider = |search: &Self, y: u32, e: u32| -> bool {
+            if search.has_or_disjoint(y, not) {
+                return false;
+            }
+            possible += 1;
+            if first_open.is_none() && !search.has(y, q) {
+                first_open = Some((y, e));
+            }
+            possible >= need && first_open.is_some()
+        };
         if let Some(e) = self.self_dep(x, r)
-            && !self.has(x, q)
-            && !self.has(x, not)
+            && consider(self, x, e)
         {
-            return Ok(Some((x, e)));
+            return Ok(first_open);
         }
         let parent = self.st.nodes[x as usize].parent;
         if parent != u32::MAX
             && let Some(e) = self.edge_dep(x, inv(r))
-            && !self.has(parent, q)
-            && !self.has(parent, not)
+            && consider(self, parent, e)
         {
-            return Ok(Some((parent, e)));
+            return Ok(first_open);
         }
         let n_ch = self.st.nodes[x as usize].children.len();
         for idx in 0..n_ch {
@@ -6560,10 +6950,9 @@ impl Search<'_, '_, '_> {
             }
             let y = self.st.nodes[x as usize].children[idx];
             if let Some(e) = self.edge_dep(y, r)
-                && !self.has(y, q)
-                && !self.has(y, not)
+                && consider(self, y, e)
             {
-                return Ok(Some((y, e)));
+                return Ok(first_open);
             }
         }
         let n_lk = self.st.nodes[x as usize].links.len();
@@ -6573,9 +6962,8 @@ impl Search<'_, '_, '_> {
                 self.tick()?;
             }
             let (y, r2, e) = self.st.nodes[x as usize].links[idx];
-            if r2 == r && !self.st.nodes[y as usize].pruned && !self.has(y, q) && !self.has(y, not)
-            {
-                return Ok(Some((y, e)));
+            if r2 == r && !self.st.nodes[y as usize].pruned && consider(self, y, e) {
+                return Ok(first_open);
             }
         }
         Ok(None)
@@ -6591,7 +6979,6 @@ impl Search<'_, '_, '_> {
         r: u32,
         q: u32,
         label: &[(u32, u32)],
-        blocked: &mut Option<Vec<bool>>,
     ) -> Result<Option<NnCandidate>, Stop> {
         if !self.st.nodes[x as usize].is_nominal {
             return Ok(None);
@@ -6615,10 +7002,8 @@ impl Search<'_, '_, '_> {
                 && !self.st.nodes[y as usize].is_nominal
                 && self.has(y, q)
             {
-                if blocked.is_none() {
-                    *blocked = Some(self.blocking()?);
-                }
-                if blocked.as_ref().is_some_and(|table| table[y as usize]) {
+                self.ensure_blocking()?;
+                if self.blocked_cache[y as usize] {
                     continue;
                 }
                 blockable_pred = Some((y, ey));
@@ -6641,7 +7026,6 @@ impl Search<'_, '_, '_> {
     fn most_det(&mut self, x: u32) -> Result<bool, Stop> {
         let label = self.st.nodes[x as usize].label.clone();
         let is_nom = self.st.nodes[x as usize].is_nominal;
-        let mut blocked: Option<Vec<bool>> = None;
         for &(c, d0) in &label {
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
@@ -6651,11 +7035,7 @@ impl Search<'_, '_, '_> {
             }
             self.tick()?;
             // Per HKS 2006, prioritize the `NN`-rule over `≤`-merging at the same nominal.
-            if is_nom
-                && self
-                    .nn_applicable(x, n, r, q, &label, &mut blocked)?
-                    .is_some()
-            {
+            if is_nom && self.nn_applicable(x, n, r, q, &label)?.is_some() {
                 continue;
             }
             let Some((counted, mut base)) = self.collect_most_witnesses(x, r, q, n, d0)? else {
@@ -6701,7 +7081,7 @@ impl Search<'_, '_, '_> {
 
     /// Applies the `choose`-rule and (on nominal nodes) the HKS `NN`-rule for `x`.
     /// Returns `true` when a rule fired.
-    fn most_choose_or_nn(&mut self, x: u32, blocked: &mut Option<Vec<bool>>) -> Result<bool, Stop> {
+    fn most_choose_or_nn(&mut self, x: u32) -> Result<bool, Stop> {
         let label = self.st.nodes[x as usize].label.clone();
         let is_nom = self.st.nodes[x as usize].is_nominal;
         for &(c, d0) in &label {
@@ -6714,7 +7094,7 @@ impl Search<'_, '_, '_> {
             self.tick()?;
             if q != TOP {
                 let not = self.kb.not(q, self.s)?;
-                if let Some((y, e)) = self.find_choose_neighbour(x, r, q, not)? {
+                if let Some((y, e)) = self.find_choose_neighbour(x, r, q, not, n)? {
                     let base = self.union(d0, e)?;
                     let base = if self.kb.counted.active {
                         self.proxy_chain_dep(x, base)?
@@ -6726,9 +7106,7 @@ impl Search<'_, '_, '_> {
                     return Ok(true);
                 }
             }
-            if is_nom
-                && let Some((y, ey, existing)) = self.nn_applicable(x, n, r, q, &label, blocked)?
-            {
+            if is_nom && let Some((y, ey, existing)) = self.nn_applicable(x, n, r, q, &label)? {
                 if self.st.nodes[x as usize].nom_level >= MAX_NN_LEVEL {
                     return Err(Stop::Over);
                 }
@@ -6896,7 +7274,7 @@ impl Search<'_, '_, '_> {
         n: u64,
         r: u32,
         q: u32,
-        blocked: Option<&[bool]>,
+        check_blocked: bool,
     ) -> Result<(bool, bool), Stop> {
         let Ok(n_usize) = usize::try_from(n) else {
             return Ok((false, false));
@@ -6912,6 +7290,9 @@ impl Search<'_, '_, '_> {
             let ok = self.has_distinct_clique(&with, n_usize)?;
             return Ok((ok, ok));
         }
+        if check_blocked && !self.st.nodes[x as usize].links.is_empty() {
+            self.ensure_blocking()?;
+        }
         let mut perm: Vec<u32> = Vec::new();
         let mut safe: Vec<u32> = Vec::new();
         for (y, _) in self.neighbours(x, r) {
@@ -6923,7 +7304,7 @@ impl Search<'_, '_, '_> {
             if is_perm {
                 perm.push(y);
                 safe.push(y);
-            } else if blocked.is_none_or(|table| !table[y as usize]) {
+            } else if !check_blocked || !self.blocked_cache[y as usize] {
                 safe.push(y);
             }
         }
@@ -6938,7 +7319,7 @@ impl Search<'_, '_, '_> {
 
     /// Whether `x` has the successors that an at-least restriction asks for (heuristic).
     fn satisfied(&mut self, x: u32, n: u64, r: u32, q: u32) -> Result<bool, Stop> {
-        Ok(self.satisfied_status(x, n, r, q, None)?.0)
+        Ok(self.satisfied_status(x, n, r, q, false)?.0)
     }
 
     fn same(&self, a: u32, b: u32) -> bool {
@@ -7059,16 +7440,366 @@ impl Search<'_, '_, '_> {
         Ok(blocked)
     }
 
-    /// Which nodes are blocked. A blockable node whose parent is also blockable is
-    /// blocked by an earlier unblocked blockable node with the same label, self-loops,
-    /// nominal links, parent signature and parent edge; nominal nodes are never blocked
-    /// and never block other nodes.
+    fn invalidate_blocking(&mut self, x: u32) {
+        let xu = x as usize;
+        if xu < self.blocked_valid_len && !self.st.nodes[xu].is_nominal {
+            self.blocked_dirty_from = self.blocked_dirty_from.min(xu);
+            self.leasts_scan = self.leasts_scan.min(self.first_blocked_least);
+        }
+    }
+
+    #[cfg(test)]
     fn blocking(&mut self) -> Result<Vec<bool>, Stop> {
-        let map = self.blocking_map()?;
-        Ok(map
-            .into_iter()
-            .map(|b| !matches!(b, BlockState::Unblocked))
-            .collect())
+        self.ensure_blocking()?;
+        Ok(self.blocked_cache.clone())
+    }
+
+    /// Checks whether earlier unblocked node `t` soundly blocks `x` (`t < x`), using
+    /// pairwise anywhere blocking or exact core single blocking (Horrocks–Sattler / HermiT):
+    /// once `same(x, t)` holds (`L(x) == L(t)`, identical `links` and `self_roles`), `t`
+    /// blocks `x` if either pairwise blocking holds (`up(x) == up(t)` and `same(p, pt)`), or:
+    /// 1. every `Con::Least(n, s, q)` on `t` whose role looks back to `pt` either does not
+    ///    use `pt` (`!has_or_disjoint(pt, q)`) or (`n == 1`) is equally witnessed by `p` over
+    ///    `inv(up(x))`, and
+    /// 2. `x` has no `Con::Most(_, s, _)` looking back to `p` along `inv(up(x))`.
+    fn can_block(&self, t: u32, x: u32) -> bool {
+        if !self.same(x, t) {
+            return false;
+        }
+        let node = &self.st.nodes[x as usize];
+        let other = &self.st.nodes[t as usize];
+        let parent = node.parent;
+        let other_parent = other.parent;
+        if other.up.len() == node.up.len()
+            && other.up.iter().zip(&node.up).all(|(p, q)| p.0 == q.0)
+            && self.same(parent, other_parent)
+        {
+            return true;
+        }
+        if !self.st.nom_node.is_empty() {
+            return false;
+        }
+        // Core single blocking (nominal-free): verify neither inverse `Most` on `x` nor
+        // parent-witnessed `Least` on `t` requires the parent to match.
+        for &(c, _) in &node.label {
+            match self.kb.cons[c as usize] {
+                Con::Most(_, s, _) => {
+                    if self.edge_dep(x, inv(s)).is_some() {
+                        return false;
+                    }
+                }
+                Con::Least(n, s, q)
+                    if self.edge_dep(t, inv(s)).is_some()
+                        && self.has_or_disjoint(other_parent, q)
+                        && (n != 1
+                            || self.edge_dep(x, inv(s)).is_none()
+                            || !self.has_or_disjoint(parent, q)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Checks whether earlier unblocked node `t` soundly subset-blocks `x` (`t < x`) on a
+    /// nominal-free graph: `L(x) ⊆ L(t)` with identical `self_roles`, no inverse `Most` or
+    /// unmatched parent-witnessed `Least` on `t`, no unpropagated inverse `All`/`AllNfa`/
+    /// `IfSome` in `L(t) \ L(x)` looking back into `p = parent(x)`, and no `Most`/`IfSome`
+    /// on `p` newly triggered by `L(t) \ L(x)`.
+    fn can_subset_block(&self, t: u32, x: u32) -> bool {
+        if !self.st.nom_node.is_empty() {
+            return false;
+        }
+        let node = &self.st.nodes[x as usize];
+        let other = &self.st.nodes[t as usize];
+        if node.label.len() > other.label.len()
+            || node.self_roles.len() != other.self_roles.len()
+            || !node.links.is_empty()
+            || !other.links.is_empty()
+            || !node
+                .self_roles
+                .iter()
+                .zip(&other.self_roles)
+                .all(|(p, q)| p.0 == q.0)
+        {
+            return false;
+        }
+        let parent = node.parent;
+        let other_parent = other.parent;
+        // Two-pointer scan verifying `L(x) ⊆ L(t)` and checking all concepts of `L(t)`.
+        let xl = &node.label;
+        let tl = &other.label;
+        let mut xi = 0usize;
+        let mut ti = 0usize;
+        while ti < tl.len() {
+            let tc = tl[ti].0;
+            let in_x = if xi < xl.len() {
+                match xl[xi].0.cmp(&tc) {
+                    std::cmp::Ordering::Less => return false,
+                    std::cmp::Ordering::Equal => {
+                        xi += 1;
+                        true
+                    }
+                    std::cmp::Ordering::Greater => false,
+                }
+            } else {
+                false
+            };
+            match self.kb.cons[tc as usize] {
+                Con::Most(_, s, _) => {
+                    if self.edge_dep(x, inv(s)).is_some() {
+                        return false;
+                    }
+                }
+                Con::Least(n, s, q)
+                    if self.edge_dep(t, inv(s)).is_some()
+                        && self.has_or_disjoint(other_parent, q)
+                        && (n != 1
+                            || self.edge_dep(x, inv(s)).is_none()
+                            || !self.has_or_disjoint(parent, q)) =>
+                {
+                    return false;
+                }
+                Con::All(s, f) if !in_x => {
+                    let start = self.kb.nfa_start[s as usize];
+                    if start != u32::MAX {
+                        if !self
+                            .kb
+                            .index
+                            .get(&Con::AllNfa(start, f))
+                            .is_some_and(|&cid| self.has(t, cid))
+                        {
+                            return false;
+                        }
+                    } else {
+                        if self.edge_dep(x, inv(s)).is_some() && !self.has(parent, f) {
+                            return false;
+                        }
+                        for &r_sub in self.kb.trans_sub[s as usize].iter() {
+                            if self.edge_dep(x, inv(r_sub)).is_some()
+                                && !self
+                                    .kb
+                                    .index
+                                    .get(&Con::All(r_sub, f))
+                                    .is_some_and(|&cid| self.has(parent, cid))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                Con::AllNfa(q, f) if !in_x => {
+                    for &(s, q2) in self.kb.nfa_trans[q as usize].iter() {
+                        if self.edge_dep(x, inv(s)).is_some()
+                            && !self
+                                .kb
+                                .index
+                                .get(&Con::AllNfa(q2, f))
+                                .is_some_and(|&cid| self.has(parent, cid))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                Con::IfSome(s, target, rest)
+                    if !in_x
+                        && self.edge_dep(x, inv(s)).is_some()
+                        && !self.has(t, rest)
+                        && (target == TOP || self.has(parent, target)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            ti += 1;
+        }
+        if xi < xl.len() {
+            return false;
+        }
+        if tl.len() > xl.len() {
+            let pnode = &self.st.nodes[parent as usize];
+            for &(pc, _) in &pnode.label {
+                if let Con::Most(_, r, q) = self.kb.cons[pc as usize]
+                    && q != TOP
+                    && self.edge_dep(x, r).is_some()
+                    && self.has_or_disjoint(t, q)
+                    && !self.has_or_disjoint(x, q)
+                {
+                    return false;
+                }
+            }
+            for &(r, target, rest, _) in &pnode.some_guards {
+                if self.edge_dep(x, r).is_some()
+                    && !self.has(parent, rest)
+                    && (target == TOP || self.has(t, target))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Ensures `self.blocked_cache` is up to date for all nodes `0..self.st.nodes.len()`.
+    /// Because `parent < child` holds for every blockable node and blocking checks only
+    /// earlier nodes `t < x` (and their parents `< t < x`), mutating node `k` only
+    /// invalidates suffix `k..blocked_valid_len`.
+    fn ensure_blocking(&mut self) -> Result<(), Stop> {
+        if self.kb.counted.active {
+            let map = self.blocking_map()?;
+            let n = map.len();
+            if n > self.blocked_cache.capacity() {
+                let grown = (2 * self.blocked_cache.capacity()).max(n).max(4);
+                let add = grown.saturating_sub(self.blocked_cache.capacity());
+                self.mem.room(grown, self.s)?;
+                self.mem.other += add;
+                self.blocked_cache
+                    .reserve_exact(grown - self.blocked_cache.len());
+            }
+            self.blocked_cache.clear();
+            self.blocked_cache
+                .extend(map.into_iter().map(|b| !matches!(b, BlockState::Unblocked)));
+            self.blocked_valid_len = 0;
+            self.blocked_dirty_from = usize::MAX;
+            return Ok(());
+        }
+        let n = self.st.nodes.len();
+        if self.blocked_valid_len == n && self.blocked_dirty_from >= n {
+            return Ok(());
+        }
+        let start = self.st.nom_node.len().min(n);
+        if n > self.blocked_cache.capacity() {
+            let grown = (2 * self.blocked_cache.capacity()).max(n).max(4);
+            let add = grown.saturating_sub(self.blocked_cache.capacity());
+            let per = 1 + size_of::<Option<(u64, u64)>>() + size_of::<Option<u64>>();
+            self.mem.room(grown * per, self.s)?;
+            self.mem.other += add * per;
+            self.blocked_cache
+                .reserve_exact(grown - self.blocked_cache.len());
+            self.blocked_keys
+                .reserve_exact(grown - self.blocked_keys.len());
+            self.blocked_atom_keys
+                .reserve_exact(grown - self.blocked_atom_keys.len());
+        }
+        let dirty = self.blocked_dirty_from.min(self.blocked_valid_len).min(n);
+        self.blocked_dirty_from = usize::MAX;
+        let from = if dirty <= start || self.blocked_valid_len == 0 || self.blocked_valid_len > n {
+            self.blocked_seen.clear();
+            self.blocked_by_atoms.clear();
+            self.blocked_cache.clear();
+            self.blocked_cache.resize(n, false);
+            self.blocked_keys.clear();
+            self.blocked_keys.resize(n, None);
+            self.blocked_atom_keys.clear();
+            self.blocked_atom_keys.resize(n, None);
+            start
+        } else {
+            // Roll back only the suffix `dirty..blocked_valid_len` from blocking indexes.
+            for i in (dirty..self.blocked_valid_len).rev() {
+                if let Some(key) = self.blocked_keys[i].take()
+                    && let Some(bucket) = self.blocked_seen.get_mut(&key)
+                {
+                    if bucket.last().copied() == Some(i as u32) {
+                        bucket.pop();
+                    } else if let Some(pos) = bucket.iter().rposition(|&v| v == i as u32) {
+                        bucket.swap_remove(pos);
+                    }
+                    if bucket.is_empty() {
+                        self.blocked_seen.remove(&key);
+                    }
+                }
+                if let Some(akey) = self.blocked_atom_keys[i].take()
+                    && let Some(bucket) = self.blocked_by_atoms.get_mut(&akey)
+                {
+                    if bucket.last().copied() == Some(i as u32) {
+                        bucket.pop();
+                    } else if let Some(pos) = bucket.iter().rposition(|&v| v == i as u32) {
+                        bucket.swap_remove(pos);
+                    }
+                    if bucket.is_empty() {
+                        self.blocked_by_atoms.remove(&akey);
+                    }
+                }
+                self.blocked_cache[i] = false;
+            }
+            self.blocked_cache.resize(n, false);
+            self.blocked_keys.resize(n, None);
+            self.blocked_atom_keys.resize(n, None);
+            dirty
+        };
+        if from >= n {
+            self.blocked_valid_len = n;
+            return Ok(());
+        }
+        let active = n - from;
+        let bytes = active * (6 * size_of::<(u64, u64)>() + 4 * size_of::<Vec<u32>>());
+        self.mem.room(bytes, self.s)?;
+        let use_subset = self.st.nom_node.is_empty();
+        for x in from as u32..n as u32 {
+            if (x - from as u32).is_multiple_of(32) {
+                self.tick()?;
+            }
+            let node = &self.st.nodes[x as usize];
+            if node.pruned || node.is_nominal || node.parent == u32::MAX {
+                continue;
+            }
+            let parent = node.parent;
+            if self.blocked_cache[parent as usize] {
+                self.blocked_cache[x as usize] = true;
+                continue;
+            }
+            let pnode = &self.st.nodes[parent as usize];
+            if pnode.is_nominal {
+                continue;
+            }
+            let key = (node.sig, node.links_sig);
+            let mut found = self
+                .blocked_seen
+                .get(&key)
+                .is_some_and(|earlier| earlier.iter().any(|&t| self.can_block(t, x)));
+            let akey = node.atoms_sig;
+            if !found && use_subset {
+                let mut cands = [0u32; 8];
+                let mut n_cands = 0usize;
+                let x_len = node.label.len();
+                if let Some(earlier) = self.blocked_by_atoms.get(&akey) {
+                    for &t in earlier.iter().rev().take(4) {
+                        if self.st.nodes[t as usize].label.len() >= x_len {
+                            cands[n_cands] = t;
+                            n_cands += 1;
+                        }
+                    }
+                    let head_lim = earlier.len().saturating_sub(4).min(4);
+                    for &t in earlier.iter().take(head_lim) {
+                        if self.st.nodes[t as usize].label.len() >= x_len {
+                            cands[n_cands] = t;
+                            n_cands += 1;
+                        }
+                    }
+                }
+                for &t in &cands[..n_cands] {
+                    self.tick()?;
+                    if self.can_subset_block(t, x) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                self.blocked_cache[x as usize] = true;
+            } else {
+                self.blocked_seen.entry(key).or_default().push(x);
+                self.blocked_keys[x as usize] = Some(key);
+                if use_subset {
+                    self.blocked_by_atoms.entry(akey).or_default().push(x);
+                    self.blocked_atom_keys[x as usize] = Some(akey);
+                }
+            }
+        }
+        self.blocked_valid_len = n;
+        Ok(())
     }
 
     // =========================================================================
@@ -9292,18 +10023,25 @@ impl Search<'_, '_, '_> {
             // Fire unconditional (`dep == 0`) root/nominal `∃r.q` restrictions before branching
             // on `Or`s so universal restrictions on those edges can immediately satisfy or refute
             // existential disjuncts (e.g. `Wine` / `MealCourse` in Wine/Food).
-            if !self.st.ors.is_empty() {
-                let mut early_blocked: Option<Vec<bool>> = None;
-                let mut i = self.st.leasts_head;
-                while i < self.st.leasts.len() {
+            if !self.st.ors.is_empty() && self.st.early_leasts_head < self.st.early_leasts.len() {
+                let mut ei = self.st.early_leasts_head;
+                let mut can_adv = true;
+                while ei < self.st.early_leasts.len() {
+                    let i = self.st.early_leasts[ei];
                     let (x, c) = self.st.leasts[i];
                     if x == u32::MAX {
-                        i += 1;
+                        ei += 1;
+                        if can_adv {
+                            self.st.early_leasts_head = ei;
+                        }
                         continue;
                     }
                     if self.st.nodes[x as usize].pruned {
                         self.tombstone_least(i)?;
-                        i += 1;
+                        ei += 1;
+                        if can_adv {
+                            self.st.early_leasts_head = ei;
+                        }
                         continue;
                     }
                     let p = self.st.nodes[x as usize].parent;
@@ -9313,22 +10051,24 @@ impl Search<'_, '_, '_> {
                         && self.dep_of(x, c) == Some(0)
                     {
                         self.tick()?;
-                        if self.st.nodes[x as usize].is_nominal
-                            && !self.st.nodes[x as usize].links.is_empty()
-                            && early_blocked.is_none()
-                        {
-                            early_blocked = Some(self.blocking()?);
-                        }
-                        let (sat, perm) =
-                            self.satisfied_status(x, 1, r, q, early_blocked.as_deref())?;
+                        let (sat, perm) = self.satisfied_status(x, 1, r, q, true)?;
                         if sat {
                             if perm {
                                 self.tombstone_least(i)?;
+                                ei += 1;
+                                if can_adv {
+                                    self.st.early_leasts_head = ei;
+                                }
+                            } else {
+                                can_adv = false;
+                                ei += 1;
                             }
-                            i += 1;
                             continue;
                         }
                         self.tombstone_least(i)?;
+                        if can_adv {
+                            self.st.early_leasts_head = ei + 1;
+                        }
                         let dep = if self.kb.counted.active {
                             self.proxy_chain_dep(x, 0)?
                         } else {
@@ -9340,7 +10080,11 @@ impl Search<'_, '_, '_> {
                         self.link(y, r, dep)?;
                         return Ok(false);
                     }
-                    i += 1;
+                    // `dep != 0` won't become `0` later; skip forward cleanly.
+                    ei += 1;
+                    if can_adv {
+                        self.st.early_leasts_head = ei;
+                    }
                 }
             }
         }
@@ -9442,9 +10186,18 @@ impl Search<'_, '_, '_> {
                 (!n.is_nominal, n.nom_level, x)
             });
             cands.dedup();
-            let mut nn_blocked: Option<Vec<bool>> = None;
+            // On non-nominal nodes, merge already-confirmed `n + 1` witnesses before
+            // running `choose` so redundant neighbours collapse before branching.
+            for &x in &cands {
+                if !self.st.nodes[x as usize].pruned
+                    && !self.st.nodes[x as usize].is_nominal
+                    && self.most_merge(x)?
+                {
+                    return Ok(false);
+                }
+            }
             for x in cands {
-                if self.most_choose_or_nn(x, &mut nn_blocked)? {
+                if !self.st.nodes[x as usize].pruned && self.most_choose_or_nn(x)? {
                     return Ok(false);
                 }
             }
@@ -9499,52 +10252,72 @@ impl Search<'_, '_, '_> {
             }
         }
         if self.kb.counted.has_non_counted_roles() {
-            // FIFO shallowest-first `≥`-rule for non-counted roles: scan from `leasts_head` so
-            // nominal nodes and earlier tree depths expand first, maximizing pairwise anywhere
-            // blocking.
-            let mut blocked: Option<Vec<bool>> = None;
-            let mut i = self.st.leasts_head;
+            // FIFO shallowest-first `≥`-rule for non-counted roles: finds shallow contradictions
+            // in O(depth) before expanding deep irrelevant branches, resuming from `leasts_scan`
+            // while blocking grows monotonically and checking blocking before `satisfied_status`.
+            let mut i = if self.kb.counted.active {
+                self.st.leasts_head
+            } else {
+                self.leasts_scan.max(self.st.leasts_head)
+            };
+            let mut can_advance = !self.kb.counted.active;
             while i < self.st.leasts.len() {
                 let (x, c) = self.st.leasts[i];
                 if x == u32::MAX {
+                    if can_advance {
+                        self.leasts_scan = i + 1;
+                    }
                     i += 1;
                     continue;
                 }
                 let Con::Least(n, r, q) = self.kb.cons[c as usize] else {
                     self.tombstone_least(i)?;
+                    if can_advance {
+                        self.leasts_scan = i + 1;
+                    }
                     i += 1;
                     continue;
                 };
                 self.tick()?;
                 if self.st.nodes[x as usize].pruned {
                     self.tombstone_least(i)?;
+                    if can_advance {
+                        self.leasts_scan = i + 1;
+                    }
                     i += 1;
                     continue;
                 }
                 let is_nom = self.st.nodes[x as usize].is_nominal;
-                if is_nom && !self.st.nodes[x as usize].links.is_empty() && blocked.is_none() {
-                    blocked = Some(self.blocking()?);
-                }
-                let (sat, perm) = self.satisfied_status(x, n, r, q, blocked.as_deref())?;
-                if sat {
-                    if perm {
-                        self.tombstone_least(i)?;
-                    }
-                    i += 1;
-                    continue;
-                }
                 let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
                 if can_be_blocked {
-                    if blocked.is_none() {
-                        blocked = Some(self.blocking()?);
-                    }
-                    if blocked.as_ref().is_some_and(|table| table[x as usize]) {
+                    self.ensure_blocking()?;
+                    if self.blocked_cache[x as usize] {
                         self.st.count.used_blocking = true;
+                        self.first_blocked_least = self.first_blocked_least.min(i);
+                        if can_advance {
+                            self.leasts_scan = i + 1;
+                        }
                         i += 1;
                         continue;
                     }
                 }
+                let (sat, perm) = self.satisfied_status(x, n, r, q, true)?;
+                if sat {
+                    if perm {
+                        self.tombstone_least(i)?;
+                        if can_advance {
+                            self.leasts_scan = i + 1;
+                        }
+                    } else {
+                        can_advance = false;
+                    }
+                    i += 1;
+                    continue;
+                }
                 self.tombstone_least(i)?;
+                if can_advance {
+                    self.leasts_scan = i + 1;
+                }
                 let Some(dep) = self.dep_of(x, c) else {
                     i += 1;
                     continue;
@@ -9586,7 +10359,7 @@ impl Search<'_, '_, '_> {
                 }
                 nom_cands.sort_unstable_by_key(|&x| (self.st.nodes[x as usize].nom_level, x));
                 for x in nom_cands {
-                    if self.most_choose_or_nn(x, &mut blocked)? {
+                    if self.most_choose_or_nn(x)? {
                         return Ok(false);
                     }
                 }
@@ -9718,7 +10491,7 @@ impl Search<'_, '_, '_> {
 
 /// Small cache of live-node atom labels harvested from complete clash-free models,
 /// used to refute non-entailed class subsumptions without extra tableau tests.
-const MAX_HARVESTED: usize = 128;
+const MAX_HARVESTED: usize = 1024;
 
 struct ModelCache {
     labels: Vec<Box<[u32]>>,
@@ -9808,25 +10581,10 @@ fn run_test(
     s: &Scratch<'_>,
 ) -> Result<Option<bool>, Error> {
     *tests += 1;
-    let mut search = Search {
-        kb,
-        s,
-        st: State {
-            test_root: u32::MAX,
-            ..State::default()
-        },
-        deps: Deps::new(),
-        stack: Vec::new(),
-        next_epoch: 0,
-        cur_epoch: 0,
-        node_stamp: Vec::new(),
-        node_trail: Vec::new(),
-        or_trail: Vec::new(),
-        dirty_trail: Vec::new(),
-        least_trail: Vec::new(),
-        mem: Ledger::new(s.meter),
-        work,
-    };
+    const PER_TEST_WORK: usize = 1 << 23;
+    let mut local_work = (*work).min(PER_TEST_WORK);
+    let before_work = local_work;
+    let mut search = Search::new(kb, s, &mut local_work);
     let verdict = search.run(root, with_root, ind_assert);
     atoms.clear();
     if let Ok(Some(true)) = verdict {
@@ -9838,8 +10596,8 @@ fn run_test(
         }
         if !search.st.count.used_blocking {
             if let Some(cache) = harvest {
-                match search.blocking() {
-                    Ok(blocked) => cache.harvest(&search, &blocked, s)?,
+                match search.ensure_blocking() {
+                    Ok(()) => cache.harvest(&search, &search.blocked_cache, s)?,
                     Err(Stop::Fail(e)) => return Err(e),
                     Err(Stop::Over | Stop::Clash(_)) => {}
                 }
@@ -9858,6 +10616,7 @@ fn run_test(
         }
     }
     drop(search);
+    *work = (*work).saturating_sub(before_work - local_work);
     verdict
 }
 
@@ -10528,6 +11287,1310 @@ fn full_of(
         }
     }
     Ok(Some(FullAnswer::Consistent(out.into_vec(), tests)))
+}
+
+/// Default total tableau work budget shared across a batched module-settlement call.
+pub(super) const BATCH_WORK: usize = 1 << 28;
+
+/// Obligations to settle against one signature-preserving module `module`.
+/// Every subject/target pair in `top_candidates`, `class_pairs`, and `ind_pairs` MUST be
+/// preserved by `module`'s signature.
+pub(super) struct BatchQueries<'a> {
+    pub(super) top_candidates: &'a [u32],
+    pub(super) class_pairs: &'a [(u32, Vec<u32>)],
+    pub(super) unsat_nodes: &'a [u32],
+    pub(super) ind_pairs: &'a [(usize, Vec<u32>)],
+    pub(super) is_bottom_module: bool,
+}
+
+/// Outcome of [`settle_batch`].
+pub(super) struct BatchResult {
+    /// Soundly entailed `SubClassOf` and `ClassAssertion` axioms proved by this batch.
+    pub(super) proved: Vec<K>,
+    /// `unsat_nodes` proved satisfiable in a star module (require bottom-module backup).
+    pub(super) sat_unsat_open: Vec<u32>,
+    /// Lower-bound nodes newly proved `⊑ owl:Nothing` in this batch.
+    pub(super) proved_unsat: Vec<u32>,
+    /// Class subsumption pairs `(x, d)` soundly decided (either proved or refuted) in this
+    /// batch when `complete == false` (partial settlement after a per-test cap).
+    pub(super) settled_class_pairs: Vec<(u32, u32)>,
+    /// Whether every query in `queries` was settled by this batch.
+    pub(super) complete: bool,
+    /// Number of tableau satisfiability tests run.
+    pub(super) tests: usize,
+}
+
+type PrunedModule<'a> = (Vec<&'a K>, Vec<K>, usize);
+
+/// Soundly prunes axioms from `module` that are inert for `queries` via pure-polarity and
+/// unique-definition elimination (preserving equisatisfiability and model extensibility on
+/// every pinned class and every individual).
+///
+/// Only invoked when `!queries.is_bottom_module` (where every class checked negatively by
+/// `batch_of` or `ModelCache` is explicitly listed in `queries`).
+fn prune_pure_polarity<'a>(
+    module: &[&'a K],
+    queries: &BatchQueries<'_>,
+    low: &Taxonomy,
+    s: &Scratch<'_>,
+) -> Result<Option<PrunedModule<'a>>, Error> {
+    fn is_builtin(iri: &str) -> bool {
+        matches!(iri, crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING)
+    }
+
+    fn walk_expr<'b>(
+        e: &'b C,
+        pos: bool,
+        both: bool,
+        left: &mut usize,
+        pos_c: &mut FxHashMap<&'b str, usize>,
+        neg_c: &mut FxHashMap<&'b str, usize>,
+    ) -> bool {
+        let Some(next) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = next;
+        match e {
+            C::Class(k) => {
+                let iri = k.as_str();
+                if !is_builtin(iri) {
+                    if both || pos {
+                        *pos_c.entry(iri).or_insert(0) += 1;
+                    }
+                    if both || !pos {
+                        *neg_c.entry(iri).or_insert(0) += 1;
+                    }
+                }
+                true
+            }
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => cs
+                .iter()
+                .all(|c| walk_expr(c, pos, both, left, pos_c, neg_c)),
+            C::ObjectComplementOf(c) => walk_expr(c, !pos, both, left, pos_c, neg_c),
+            C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
+                walk_expr(f, pos, both, left, pos_c, neg_c)
+            }
+            C::ObjectMinCardinality(_, _, Some(f)) => walk_expr(f, pos, both, left, pos_c, neg_c),
+            C::ObjectMaxCardinality(_, _, Some(f)) => walk_expr(f, !pos, both, left, pos_c, neg_c),
+            C::ObjectExactCardinality(_, _, Some(f)) => {
+                walk_expr(f, true, true, left, pos_c, neg_c)
+            }
+            _ => true,
+        }
+    }
+
+    fn mentions_class(e: &C, target: &str, left: &mut usize) -> Option<bool> {
+        let next = left.checked_sub(1)?;
+        *left = next;
+        match e {
+            C::Class(k) => Some(k.as_str() == target),
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if mentions_class(c, target, left)? {
+                        return Some(true);
+                    }
+                }
+                Some(false)
+            }
+            C::ObjectComplementOf(c)
+            | C::ObjectSomeValuesFrom(_, c)
+            | C::ObjectAllValuesFrom(_, c) => mentions_class(c, target, left),
+            C::ObjectMinCardinality(_, _, Some(c))
+            | C::ObjectMaxCardinality(_, _, Some(c))
+            | C::ObjectExactCardinality(_, _, Some(c)) => mentions_class(c, target, left),
+            _ => Some(false),
+        }
+    }
+
+    fn lhs_empty(
+        l: &C,
+        pos_c: &FxHashMap<&str, usize>,
+        pinned: &FxHashSet<&str>,
+        left: &mut usize,
+    ) -> bool {
+        let Some(next) = left.checked_sub(1) else {
+            return false;
+        };
+        *left = next;
+        match l {
+            C::Class(k) => {
+                let iri = k.as_str();
+                !is_builtin(iri)
+                    && !pinned.contains(iri)
+                    && pos_c.get(iri).copied().unwrap_or(0) == 0
+            }
+            C::ObjectIntersectionOf(cs) => cs.iter().any(|c| lhs_empty(c, pos_c, pinned, left)),
+            C::ObjectSomeValuesFrom(_, f) => lhs_empty(f, pos_c, pinned, left),
+            C::ObjectMinCardinality(n, _, Some(f)) if *n >= 1 => lhs_empty(f, pos_c, pinned, left),
+            _ => false,
+        }
+    }
+
+    enum Item<'a> {
+        Orig(&'a K),
+        /// Non-cyclic binary `EquivalentClasses(Class(a), e)`.
+        Def(&'a Class, &'a C, &'a K),
+        /// One direction `l ⊑ r` split out of an `EquivalentClasses`.
+        Sub(&'a C, &'a C),
+    }
+
+    let prune_mark = s.meter.mark();
+    let res = (|| -> Result<Option<PrunedModule<'a>>, Error> {
+        let mut pinned: FxHashSet<&str> = FxHashSet::default();
+        let mut pin_node = |n: u32| {
+            if let Some(node) = low.nodes().get(n as usize) {
+                for c in &node.classes {
+                    pinned.insert(c.as_str());
+                }
+            }
+        };
+        for &x in queries.unsat_nodes {
+            pin_node(x);
+        }
+        for &d in queries.top_candidates {
+            pin_node(d);
+        }
+        for (x, ds) in queries.class_pairs {
+            pin_node(*x);
+            for &d in ds {
+                pin_node(d);
+            }
+        }
+        for (_, ds) in queries.ind_pairs {
+            for &d in ds {
+                pin_node(d);
+            }
+        }
+
+        s.grow(
+            module
+                .len()
+                .saturating_mul(size_of::<Item<'a>>() + size_of::<&'a K>()),
+        )?;
+        let mut active: Vec<Item<'a>> = Vec::with_capacity(module.len());
+        let mut decls: Vec<&'a K> = Vec::new();
+        for (idx, &ax) in module.iter().enumerate() {
+            if idx % 256 == 0 {
+                poll(s.limits)?;
+            }
+            match ax {
+                K::Declaration(_) => decls.push(ax),
+                K::EquivalentClasses(cs) if cs.len() == 2 => {
+                    let mut it = cs.iter();
+                    let a = it.next().unwrap();
+                    let b = it.next().unwrap();
+                    let def = match (a, b) {
+                        (C::Class(k), e) if !is_builtin(k.as_str()) => {
+                            let mut left = EXPR_NODES;
+                            match mentions_class(e, k.as_str(), &mut left) {
+                                Some(false) => Some((k, e)),
+                                _ => None,
+                            }
+                        }
+                        (e, C::Class(k)) if !is_builtin(k.as_str()) => {
+                            let mut left = EXPR_NODES;
+                            match mentions_class(e, k.as_str(), &mut left) {
+                                Some(false) => Some((k, e)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((k, e)) = def {
+                        active.push(Item::Def(k, e, ax));
+                    } else {
+                        active.push(Item::Orig(ax));
+                    }
+                }
+                _ => active.push(Item::Orig(ax)),
+            }
+        }
+
+        let count_all = |items: &[Item<'a>],
+                         pos_c: &mut FxHashMap<&'a str, usize>,
+                         neg_c: &mut FxHashMap<&'a str, usize>|
+         -> Result<bool, Error> {
+            pos_c.clear();
+            neg_c.clear();
+            for (idx, item) in items.iter().enumerate() {
+                if idx % 256 == 0 {
+                    poll(s.limits)?;
+                }
+                let mut left = EXPR_NODES;
+                let ok = match item {
+                    Item::Def(k, e, _) => {
+                        let iri = k.as_str();
+                        *pos_c.entry(iri).or_insert(0) += 1;
+                        *neg_c.entry(iri).or_insert(0) += 1;
+                        walk_expr(e, true, true, &mut left, pos_c, neg_c)
+                    }
+                    Item::Sub(l, r) => {
+                        walk_expr(l, false, false, &mut left, pos_c, neg_c)
+                            && walk_expr(r, true, false, &mut left, pos_c, neg_c)
+                    }
+                    Item::Orig(ax) => match ax {
+                        K::SubClassOf(l, r) => {
+                            walk_expr(l, false, false, &mut left, pos_c, neg_c)
+                                && walk_expr(r, true, false, &mut left, pos_c, neg_c)
+                        }
+                        K::EquivalentClasses(cs) => cs
+                            .iter()
+                            .all(|c| walk_expr(c, true, true, &mut left, pos_c, neg_c)),
+                        K::DisjointClasses(cs) => cs
+                            .iter()
+                            .all(|c| walk_expr(c, false, false, &mut left, pos_c, neg_c)),
+                        K::DisjointUnion(a, cs) => {
+                            let iri = a.as_str();
+                            if !is_builtin(iri) {
+                                *pos_c.entry(iri).or_insert(0) += 1;
+                                *neg_c.entry(iri).or_insert(0) += 1;
+                            }
+                            cs.iter()
+                                .all(|c| walk_expr(c, true, true, &mut left, pos_c, neg_c))
+                        }
+                        K::ObjectPropertyDomain(_, c)
+                        | K::ObjectPropertyRange(_, c)
+                        | K::DataPropertyDomain(_, c)
+                        | K::ClassAssertion(c, _) => {
+                            walk_expr(c, true, false, &mut left, pos_c, neg_c)
+                        }
+                        K::HasKey(c, ..) => walk_expr(c, true, true, &mut left, pos_c, neg_c),
+                        _ => true,
+                    },
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+
+        // Pass 0 (exact model-preserving redundancy elimination):
+        // If `A ≡ E` (`Item::Def(A, E)`) is in `active`, then `A ⊑ C` is logically entailed
+        // for every top-level conjunct `C` of `E`, and for every named class `D` reachable
+        // from a named conjunct of `E` via non-removed `Def` conjuncts and non-`Def` named
+        // `SubClassOf` edges. Removing such redundant `SubClassOf(A, ...)` axioms preserves
+        // the exact model set and unlocks polarity elimination of unused definitions.
+        fn collect_conjuncts<'b>(e: &'b C, out: &mut Vec<&'b C>, left: &mut usize) {
+            let Some(next) = left.checked_sub(1) else {
+                return;
+            };
+            *left = next;
+            match e {
+                C::ObjectIntersectionOf(cs) => {
+                    for c in cs {
+                        collect_conjuncts(c, out, left);
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        let mut def_conjuncts: FxHashMap<&'a str, Vec<&'a C>> = FxHashMap::default();
+        for (idx, item) in active.iter().enumerate() {
+            if idx % 256 == 0 {
+                poll(s.limits)?;
+            }
+            if let Item::Def(k, e, _) = item {
+                let mut left = EXPR_NODES;
+                let entry = def_conjuncts.entry(k.as_str()).or_default();
+                collect_conjuncts(e, entry, &mut left);
+            }
+        }
+        let mut any_changed = false;
+        if !def_conjuncts.is_empty() {
+            let before = active.len();
+            active.retain(|item| {
+                if let Item::Orig(K::SubClassOf(C::Class(a), rhs)) = item
+                    && let Some(conjs) = def_conjuncts.get(a.as_str())
+                    && conjs.contains(&rhs)
+                {
+                    return false;
+                }
+                true
+            });
+            if active.len() < before {
+                any_changed = true;
+            }
+            // Build non-removable named-class entailment edges:
+            //   - `X -> B` for every `Item::Def(X, E)` and named conjunct `B` of `E`
+            //   - `X -> Y` for every `SubClassOf(X, Y)` whose subject `X` has no `Def`
+            let mut safe_sup: FxHashMap<&'a str, Vec<&'a str>> = FxHashMap::default();
+            for (&a, conjs) in &def_conjuncts {
+                let dst = safe_sup.entry(a).or_default();
+                for &c in conjs {
+                    if let C::Class(b) = c
+                        && !is_builtin(b.as_str())
+                    {
+                        dst.push(b.as_str());
+                    }
+                }
+            }
+            let mut candidate_defs: FxHashSet<&'a str> = FxHashSet::default();
+            for (idx, item) in active.iter().enumerate() {
+                if idx % 256 == 0 {
+                    poll(s.limits)?;
+                }
+                if let Item::Orig(K::SubClassOf(C::Class(x), C::Class(y))) = item
+                    && !is_builtin(x.as_str())
+                    && !is_builtin(y.as_str())
+                {
+                    if def_conjuncts.contains_key(x.as_str()) {
+                        candidate_defs.insert(x.as_str());
+                    } else {
+                        safe_sup.entry(x.as_str()).or_default().push(y.as_str());
+                    }
+                }
+            }
+            if !candidate_defs.is_empty() {
+                let mut reach_of: FxHashMap<&'a str, FxHashSet<&'a str>> = FxHashMap::default();
+                let mut stack: Vec<&'a str> = Vec::new();
+                for (idx, &a) in candidate_defs.iter().enumerate() {
+                    if idx % 64 == 0 {
+                        poll(s.limits)?;
+                    }
+                    let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+                    stack.clear();
+                    if let Some(conjs) = def_conjuncts.get(a) {
+                        for &c in conjs {
+                            if let C::Class(b) = c
+                                && !is_builtin(b.as_str())
+                                && seen.insert(b.as_str())
+                            {
+                                stack.push(b.as_str());
+                            }
+                        }
+                    }
+                    while let Some(u) = stack.pop() {
+                        if let Some(nexts) = safe_sup.get(u) {
+                            for &v in nexts {
+                                if seen.insert(v) {
+                                    stack.push(v);
+                                }
+                            }
+                        }
+                    }
+                    reach_of.insert(a, seen);
+                }
+                let before = active.len();
+                active.retain(|item| {
+                    if let Item::Orig(K::SubClassOf(C::Class(a), C::Class(d))) = item
+                        && let Some(reach) = reach_of.get(a.as_str())
+                        && reach.contains(d.as_str())
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if active.len() < before {
+                    any_changed = true;
+                }
+            }
+        }
+
+        let mut pos_c: FxHashMap<&'a str, usize> = FxHashMap::default();
+        let mut neg_c: FxHashMap<&'a str, usize> = FxHashMap::default();
+        for _round in 0..128 {
+            let mut round_changed = false;
+            if !count_all(&active, &mut pos_c, &mut neg_c)? {
+                return Ok(None);
+            }
+            let before = active.len();
+            active.retain(|item| {
+                let head = match item {
+                    Item::Sub(_, C::Class(a)) => Some(a.as_str()),
+                    Item::Orig(
+                        K::SubClassOf(_, C::Class(a))
+                        | K::ObjectPropertyDomain(_, C::Class(a))
+                        | K::ObjectPropertyRange(_, C::Class(a))
+                        | K::DataPropertyDomain(_, C::Class(a))
+                        | K::ClassAssertion(C::Class(a), _),
+                    ) => Some(a.as_str()),
+                    _ => None,
+                };
+                if let Some(a) = head
+                    && !is_builtin(a)
+                    && !pinned.contains(a)
+                    && neg_c.get(a).copied().unwrap_or(0) == 0
+                {
+                    return false;
+                }
+                true
+            });
+            if active.len() < before {
+                round_changed = true;
+            }
+
+            if !count_all(&active, &mut pos_c, &mut neg_c)? {
+                return Ok(None);
+            }
+            let before = active.len();
+            active.retain(|item| {
+                let mut left = EXPR_NODES;
+                match item {
+                    Item::Sub(l, _) => !lhs_empty(l, &pos_c, &pinned, &mut left),
+                    Item::Orig(K::SubClassOf(l, _)) => !lhs_empty(l, &pos_c, &pinned, &mut left),
+                    Item::Orig(K::DisjointClasses(cs)) if cs.len() == 2 => {
+                        !cs.iter().any(|c| lhs_empty(c, &pos_c, &pinned, &mut left))
+                    }
+                    _ => true,
+                }
+            });
+            if active.len() < before {
+                round_changed = true;
+            }
+
+            if !count_all(&active, &mut pos_c, &mut neg_c)? {
+                return Ok(None);
+            }
+            let mut next_active: Vec<Item<'a>> = Vec::with_capacity(active.len());
+            for item in active {
+                match item {
+                    Item::Def(k, e, orig) => {
+                        let iri = k.as_str();
+                        if !pinned.contains(iri) {
+                            let pc = pos_c.get(iri).copied().unwrap_or(0);
+                            let nc = neg_c.get(iri).copied().unwrap_or(0);
+                            if pc == 1 && nc == 1 {
+                                round_changed = true;
+                                continue;
+                            }
+                            if nc == 1 {
+                                let K::EquivalentClasses(cs) = orig else {
+                                    next_active.push(Item::Def(k, e, orig));
+                                    continue;
+                                };
+                                let mut it = cs.iter();
+                                let c0 = it.next().unwrap();
+                                let c1 = it.next().unwrap();
+                                let (lhs, rhs) = if matches!(c0, C::Class(c) if c == k) {
+                                    (c0, c1)
+                                } else {
+                                    (c1, c0)
+                                };
+                                next_active.push(Item::Sub(lhs, rhs));
+                                round_changed = true;
+                                continue;
+                            }
+                            if pc == 1 {
+                                let K::EquivalentClasses(cs) = orig else {
+                                    next_active.push(Item::Def(k, e, orig));
+                                    continue;
+                                };
+                                let mut it = cs.iter();
+                                let c0 = it.next().unwrap();
+                                let c1 = it.next().unwrap();
+                                let (lhs, rhs) = if matches!(c0, C::Class(c) if c == k) {
+                                    (c1, c0)
+                                } else {
+                                    (c0, c1)
+                                };
+                                next_active.push(Item::Sub(lhs, rhs));
+                                round_changed = true;
+                                continue;
+                            }
+                        }
+                        next_active.push(Item::Def(k, e, orig));
+                    }
+                    other => next_active.push(other),
+                }
+            }
+            active = next_active;
+            if round_changed {
+                any_changed = true;
+            } else {
+                break;
+            }
+        }
+
+        if !any_changed {
+            return Ok(None);
+        }
+        if !count_all(&active, &mut pos_c, &mut neg_c)? {
+            return Ok(None);
+        }
+        let mut kept_refs: Vec<&'a K> = Vec::with_capacity(active.len() + decls.len());
+        let mut owned_subs: Vec<K> = Vec::new();
+        let mut owned_heap = 0usize;
+        for item in active {
+            match item {
+                Item::Orig(ax) | Item::Def(_, _, ax) => kept_refs.push(ax),
+                Item::Sub(l, r) => {
+                    let k = K::SubClassOf(l.clone(), r.clone());
+                    let b = dl_reduce::axiom_retained_heap_bytes(&k);
+                    s.grow(b)?;
+                    owned_heap = owned_heap.saturating_add(b);
+                    s.push(&mut owned_subs, k)?;
+                }
+            }
+        }
+        for ax in decls {
+            let keep_decl = match ax {
+                K::Declaration(Entity::Class(c)) => {
+                    let iri = c.as_str();
+                    pinned.contains(iri) || pos_c.contains_key(iri) || neg_c.contains_key(iri)
+                }
+                _ => true,
+            };
+            if keep_decl {
+                kept_refs.push(ax);
+            }
+        }
+        let kept_bytes = vec_bytes(&kept_refs)
+            .saturating_add(vec_bytes(&owned_subs))
+            .saturating_add(owned_heap);
+        Ok(Some((kept_refs, owned_subs, kept_bytes)))
+    })();
+    let kept = match &res {
+        Ok(Some((_, _, b))) => *b,
+        _ => 0,
+    };
+    s.meter.settle(prune_mark, 0, kept);
+    res
+}
+
+/// Settles a batch of signature-preserving class-subsumption, unsatisfiability, and
+/// named-individual-type queries against a single module using one shared work budget
+/// and caller meter. Returns `Ok(None)` if the module is outside the SROIQ(D) fragment,
+/// is inconsistent, or exceeds the work budget.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_batch(
+    module: &[&K],
+    queries: &BatchQueries<'_>,
+    low: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    work: &mut usize,
+    s: &Scratch<'_>,
+) -> Result<Option<BatchResult>, Error> {
+    let mark = s.meter.mark();
+    let pruned = if !queries.is_bottom_module && module.len() >= 64 {
+        prune_pure_polarity(module, queries, low, s)?
+    } else {
+        None
+    };
+    let kb_opt = if let Some((refs, subs, pbytes)) = pruned {
+        let combined: Vec<&K> = refs.iter().copied().chain(subs.iter()).collect();
+        let r = Kb::read(&combined, s);
+        drop(combined);
+        drop(refs);
+        drop(subs);
+        s.meter.free(pbytes);
+        r?
+    } else {
+        Kb::read(module, s)?
+    };
+    let Some(mut kb) = kb_opt else {
+        debug_assert_eq!(s.meter.mark(), mark);
+        return Ok(None);
+    };
+    if kb.inconsistent {
+        kb.mem.free(s);
+        debug_assert_eq!(s.meter.mark(), mark);
+        return Ok(None);
+    }
+    let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
+    kb.mem.free(s);
+    let kept = match &found {
+        Ok(Some(res)) => vec_bytes(&res.proved)
+            .saturating_add(heap(&res.proved))
+            .saturating_add(vec_bytes(&res.sat_unsat_open))
+            .saturating_add(vec_bytes(&res.proved_unsat))
+            .saturating_add(vec_bytes(&res.settled_class_pairs)),
+        Ok(None) | Err(_) => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_of(
+    kb: &mut Kb,
+    queries: &BatchQueries<'_>,
+    low: &Taxonomy,
+    rows: &Closure,
+    individuals: &[&NamedIndividual],
+    work: &mut usize,
+    s: &Scratch<'_>,
+) -> Result<Option<BatchResult>, Error> {
+    let mut out = OwnedAxioms {
+        meter: s.meter,
+        axioms: Vec::new(),
+        heap: 0,
+    };
+    let mut sat_unsat_open: Vec<u32> = Vec::new();
+    let mut proved_unsat: Vec<u32> = Vec::new();
+    let mut settled_class_pairs: Vec<(u32, u32)> = Vec::new();
+    let allow_partial = !queries.is_bottom_module
+        && queries.unsat_nodes.is_empty()
+        && queries.ind_pairs.is_empty()
+        && queries.top_candidates.is_empty();
+    let mut complete = true;
+    let mut tests = 0usize;
+
+    let node_bytes = kb.atoms.len().saturating_mul(size_of::<u32>());
+    s.grow(node_bytes)?;
+    let _node_guard = MeterFree {
+        meter: s.meter,
+        bytes: node_bytes,
+    };
+    let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
+    for class in &kb.atoms {
+        node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
+    }
+
+    let mut cache_guard = CacheGuard {
+        meter: s.meter,
+        cache: ModelCache::new(),
+    };
+    let mut atoms: Vec<u32> = Vec::new();
+    let mut open: Vec<u32> = Vec::new();
+    let mut proved: Vec<u32> = Vec::new();
+    let mut top_cache: FxHashMap<u32, bool> = FxHashMap::default();
+
+    let mut entails_top = |kb: &mut Kb,
+                           d: u32,
+                           cache: &mut ModelCache,
+                           atoms: &mut Vec<u32>,
+                           work: &mut usize,
+                           tests: &mut usize|
+     -> Result<Option<bool>, Error> {
+        if let Some(&ans) = top_cache.get(&d) {
+            return Ok(Some(ans));
+        }
+        // Any harvested model containing a node without `d` immediately refutes `⊤ ⊑ d`.
+        if cache
+            .labels
+            .iter()
+            .any(|label| label.binary_search(&d).is_err())
+        {
+            top_cache.insert(d, false);
+            return Ok(Some(false));
+        }
+        let not_d = kb.intern(Con::Not(d), s)?;
+        let Some(sat) = run_test(
+            kb,
+            &[not_d],
+            true,
+            None,
+            atoms,
+            Some(cache),
+            None,
+            work,
+            tests,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        let ans = !sat;
+        top_cache.insert(d, ans);
+        Ok(Some(ans))
+    };
+
+    // Phase 1: `unsat_nodes` (ordered top-down by caller so ancestors precede descendants).
+    for &x in queries.unsat_nodes {
+        poll(s.limits)?;
+        if proved_unsat.iter().any(|&u| rows.has(x, u)) {
+            continue;
+        }
+        let Some(class) = low.node(x as usize).classes.first() else {
+            continue;
+        };
+        let Some(&a) = kb.atom_of.get(class) else {
+            if !queries.is_bottom_module {
+                s.push(&mut sat_unsat_open, x)?;
+            } else {
+                // `class` does not appear in its own bottom module: only `⊤ ⊑ D` could apply.
+                if cache_guard.cache.labels.is_empty() {
+                    let Some(sat) = run_test(
+                        kb,
+                        &[],
+                        true,
+                        None,
+                        &mut atoms,
+                        Some(&mut cache_guard.cache),
+                        None,
+                        work,
+                        &mut tests,
+                        s,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if !sat {
+                        return Ok(None);
+                    }
+                }
+                if let Some(first_label) = cache_guard.cache.labels.first() {
+                    open.clear();
+                    for &d in first_label.iter() {
+                        let dn = node_of[d as usize];
+                        if dn != u32::MAX && !rows.has(x, dn) {
+                            open.push(d);
+                        }
+                    }
+                    for label in &cache_guard.cache.labels[1..] {
+                        open.retain(|d| label.binary_search(d).is_ok());
+                    }
+                    for &d in &open {
+                        let Some(holds) = entails_top(
+                            kb,
+                            d,
+                            &mut cache_guard.cache,
+                            &mut atoms,
+                            work,
+                            &mut tests,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        if holds {
+                            out.push(
+                                K::SubClassOf(
+                                    C::Class(class.clone()),
+                                    C::Class(kb.atoms[d as usize].clone()),
+                                ),
+                                s,
+                            )?;
+                        }
+                    }
+                }
+            }
+            continue;
+        };
+        let mut seen_sat = false;
+        open.clear();
+        for label in &cache_guard.cache.labels {
+            if label.binary_search(&a).is_ok() {
+                if !seen_sat {
+                    seen_sat = true;
+                    if queries.is_bottom_module {
+                        open.extend(label.iter().copied().filter(|&d| {
+                            d != a && {
+                                let dn = node_of[d as usize];
+                                dn == u32::MAX || !rows.has(x, dn)
+                            }
+                        }));
+                    } else {
+                        break;
+                    }
+                } else if queries.is_bottom_module {
+                    open.retain(|d| label.binary_search(d).is_ok());
+                }
+            }
+        }
+        let atom_a = kb.intern(Con::Atom(a), s)?;
+        if !seen_sat {
+            let Some(sat) = run_test(
+                kb,
+                &[atom_a],
+                true,
+                None,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                None,
+                work,
+                &mut tests,
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
+            if !sat {
+                out.push(K::SubClassOf(C::Class(class.clone()), nothing()), s)?;
+                s.push(&mut proved_unsat, x)?;
+                continue;
+            }
+            if queries.is_bottom_module {
+                open.extend(atoms.iter().copied().filter(|&d| {
+                    d != a && {
+                        let dn = node_of[d as usize];
+                        dn == u32::MAX || !rows.has(x, dn)
+                    }
+                }));
+            }
+        }
+        if !queries.is_bottom_module {
+            s.push(&mut sat_unsat_open, x)?;
+            continue;
+        }
+        // Bottom module: settle the full row of this satisfiable class.
+        proved.clear();
+        let below = C::Class(class.clone());
+        let mut root = [atom_a, 0u32];
+        while let Some(&d) = open.first() {
+            let dn = node_of[d as usize];
+            if dn == u32::MAX || rows.has(x, dn) {
+                open.remove(0);
+                continue;
+            }
+            let follows = proved.iter().any(|&p| {
+                let pn = node_of[p as usize];
+                pn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
+            });
+            if follows {
+                open.remove(0);
+                continue;
+            }
+            root[1] = kb.intern(Con::Not(d), s)?;
+            let Some(sat) = run_test(
+                kb,
+                &root,
+                true,
+                None,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                None,
+                work,
+                &mut tests,
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
+            if sat {
+                open.retain(|c| atoms.binary_search(c).is_ok());
+                open.retain(|&c| c != d);
+            } else {
+                out.push(
+                    K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                    s,
+                )?;
+                proved.push(d);
+                open.remove(0);
+            }
+        }
+    }
+
+    // Phase 2: named-individual type obligations.
+    if !queries.ind_pairs.is_empty() {
+        let mut ind_open: Vec<Vec<u32>> = vec![Vec::new(); kb.individuals.len()];
+        let mut active_inds: Vec<(usize, u32)> = Vec::new();
+        let mut total_ind_cands = 0usize;
+        for (ind_idx, cand_nodes) in queries.ind_pairs {
+            poll(s.limits)?;
+            let ind = Individual::Named(individuals[*ind_idx].clone());
+            if let Some(&ind_id) = kb.ind_of.get(&ind) {
+                let list = &mut ind_open[ind_id as usize];
+                let before = list.len();
+                for &dn in cand_nodes {
+                    let Some(d_cls) = low.node(dn as usize).classes.first() else {
+                        continue;
+                    };
+                    if let Some(&d_atom) = kb.atom_of.get(d_cls) {
+                        list.push(d_atom);
+                    }
+                }
+                list.sort_unstable();
+                list.dedup();
+                if list.len() > before {
+                    total_ind_cands += list.len() - before;
+                    if before == 0 {
+                        active_inds.push((*ind_idx, ind_id));
+                    }
+                }
+            } else {
+                // Individual is absent from `M` (unconstrained in consistent `M`):
+                // `M ⊨ D(a)` iff `M ⊨ ⊤ ⊑ D`.
+                for &dn in cand_nodes {
+                    let Some(d_cls) = low.node(dn as usize).classes.first() else {
+                        continue;
+                    };
+                    if let Some(&d_atom) = kb.atom_of.get(d_cls) {
+                        let Some(holds) = entails_top(
+                            kb,
+                            d_atom,
+                            &mut cache_guard.cache,
+                            &mut atoms,
+                            work,
+                            &mut tests,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        if holds {
+                            out.push(K::ClassAssertion(C::Class(d_cls.clone()), ind.clone()), s)?;
+                        }
+                    }
+                }
+            }
+        }
+        // One initial model of `kb` refutes most false individual-type candidates at once.
+        if total_ind_cands >= 2 {
+            let Some(sat) = run_test(
+                kb,
+                &[],
+                true,
+                None,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                Some(&mut ind_open),
+                work,
+                &mut tests,
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
+            if !sat {
+                return Ok(None);
+            }
+        }
+        for (ind_idx, ind_id) in active_inds {
+            proved.clear();
+            let ind = Individual::Named(individuals[ind_idx].clone());
+            while let Some(&d) = ind_open[ind_id as usize].first() {
+                let dn = node_of[d as usize];
+                let follows = proved.iter().any(|&p| {
+                    let pn = node_of[p as usize];
+                    pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
+                });
+                if follows {
+                    ind_open[ind_id as usize].remove(0);
+                    continue;
+                }
+                let not_d = kb.intern(Con::Not(d), s)?;
+                let Some(sat) = run_test(
+                    kb,
+                    &[],
+                    false,
+                    Some((ind_id, not_d)),
+                    &mut atoms,
+                    Some(&mut cache_guard.cache),
+                    Some(&mut ind_open),
+                    work,
+                    &mut tests,
+                    s,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if sat {
+                    ind_open[ind_id as usize].retain(|&c| c != d);
+                } else {
+                    out.push(
+                        K::ClassAssertion(C::Class(kb.atoms[d as usize].clone()), ind.clone()),
+                        s,
+                    )?;
+                    proved.push(d);
+                    ind_open[ind_id as usize].remove(0);
+                }
+            }
+        }
+    }
+
+    // Phase 3: `owl:Thing` and open satisfiable class subsumption obligations.
+    if cache_guard.cache.labels.is_empty()
+        && !kb.individuals.is_empty()
+        && queries.class_pairs.len() >= 4
+    {
+        let Some(sat) = run_test(
+            kb,
+            &[],
+            true,
+            None,
+            &mut atoms,
+            Some(&mut cache_guard.cache),
+            None,
+            work,
+            &mut tests,
+            s,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !sat {
+            return Ok(None);
+        }
+    }
+    let top_iter = (!queries.top_candidates.is_empty())
+        .then_some((None, queries.top_candidates))
+        .into_iter();
+    let class_iter = queries
+        .class_pairs
+        .iter()
+        .map(|(x, cands)| (Some(*x), cands.as_slice()));
+    for (subj_opt, cands) in top_iter.chain(class_iter) {
+        poll(s.limits)?;
+        if *work == 0 {
+            complete = false;
+            if !allow_partial {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(x) = subj_opt
+            && proved_unsat.iter().any(|&u| rows.has(x, u))
+        {
+            if allow_partial {
+                for &dn in cands {
+                    s.push(&mut settled_class_pairs, (x, dn))?;
+                }
+            }
+            continue;
+        }
+        let (me, mine, below) = match subj_opt {
+            None => (None, rows.top, thing()),
+            Some(x) => {
+                let Some(c_cls) = low.node(x as usize).classes.first() else {
+                    continue;
+                };
+                let Some(&a) = kb.atom_of.get(c_cls) else {
+                    // Subject `C` is absent from `M`: `M ⊨ C ⊑ D` iff `M ⊨ ⊤ ⊑ D`.
+                    for &dn in cands {
+                        let Some(d_cls) = low.node(dn as usize).classes.first() else {
+                            continue;
+                        };
+                        if let Some(&d_atom) = kb.atom_of.get(d_cls) {
+                            let Some(holds) = entails_top(
+                                kb,
+                                d_atom,
+                                &mut cache_guard.cache,
+                                &mut atoms,
+                                work,
+                                &mut tests,
+                            )?
+                            else {
+                                complete = false;
+                                if !allow_partial {
+                                    return Ok(None);
+                                }
+                                if *work == 0 {
+                                    break;
+                                }
+                                continue;
+                            };
+                            if holds {
+                                out.push(
+                                    K::SubClassOf(C::Class(c_cls.clone()), C::Class(d_cls.clone())),
+                                    s,
+                                )?;
+                            }
+                        }
+                        if allow_partial {
+                            s.push(&mut settled_class_pairs, (x, dn))?;
+                        }
+                    }
+                    continue;
+                };
+                (Some(a), x, C::Class(c_cls.clone()))
+            }
+        };
+        let mut root = Vec::with_capacity(2);
+        if let Some(a) = me {
+            root.push(kb.intern(Con::Atom(a), s)?);
+        }
+        open.clear();
+        let mut missing_target_dns: Vec<u32> = Vec::new();
+        for &dn in cands {
+            if rows.has(mine, dn) {
+                if allow_partial && let Some(x) = subj_opt {
+                    s.push(&mut settled_class_pairs, (x, dn))?;
+                }
+                continue;
+            }
+            let Some(d_cls) = low.node(dn as usize).classes.first() else {
+                continue;
+            };
+            match kb.atom_of.get(d_cls) {
+                Some(&d_atom) if Some(d_atom) != me => open.push(d_atom),
+                Some(_) => {
+                    if allow_partial && let Some(x) = subj_opt {
+                        s.push(&mut settled_class_pairs, (x, dn))?;
+                    }
+                }
+                None => missing_target_dns.push(dn),
+            }
+        }
+        let has_missing_target = !missing_target_dns.is_empty();
+        open.sort_unstable();
+        open.dedup();
+        let mut seen_subj_sat = false;
+        for label in &cache_guard.cache.labels {
+            if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
+                seen_subj_sat = true;
+                if allow_partial && let Some(x) = subj_opt {
+                    for &d in &open {
+                        if label.binary_search(&d).is_err() {
+                            let dn = node_of[d as usize];
+                            if dn != u32::MAX {
+                                s.push(&mut settled_class_pairs, (x, dn))?;
+                            }
+                        }
+                    }
+                }
+                open.retain(|d| label.binary_search(d).is_ok());
+            }
+        }
+        if seen_subj_sat
+            && allow_partial
+            && let Some(x) = subj_opt
+        {
+            for &dn in &missing_target_dns {
+                s.push(&mut settled_class_pairs, (x, dn))?;
+            }
+        }
+        // If any candidate target is absent from `M` (and subject is a named class not yet
+        // witnessed satisfiable), `C ⊑ D` holds iff `C ⊑ ⊥`; test `C` once to settle all
+        // missing targets simultaneously.
+        if (has_missing_target && me.is_some() && !seen_subj_sat) || open.len() >= 2 {
+            let pre = run_test(
+                kb,
+                &root,
+                true,
+                None,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                None,
+                work,
+                &mut tests,
+                s,
+            )?;
+            match pre {
+                Some(false) => {
+                    if let Some(x) = subj_opt {
+                        out.push(K::SubClassOf(below.clone(), nothing()), s)?;
+                        s.push(&mut proved_unsat, x)?;
+                        if allow_partial {
+                            for &dn in cands {
+                                s.push(&mut settled_class_pairs, (x, dn))?;
+                            }
+                        }
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Some(true) => {
+                    if allow_partial && let Some(x) = subj_opt {
+                        if !seen_subj_sat {
+                            for &dn in &missing_target_dns {
+                                s.push(&mut settled_class_pairs, (x, dn))?;
+                            }
+                        }
+                        for &d in &open {
+                            if atoms.binary_search(&d).is_err() {
+                                let dn = node_of[d as usize];
+                                if dn != u32::MAX {
+                                    s.push(&mut settled_class_pairs, (x, dn))?;
+                                }
+                            }
+                        }
+                    }
+                    open.retain(|d| atoms.binary_search(d).is_ok());
+                }
+                None => {
+                    if !allow_partial {
+                        return Ok(None);
+                    }
+                    if has_missing_target && !seen_subj_sat {
+                        complete = false;
+                    }
+                    if *work == 0 {
+                        complete = false;
+                        break;
+                    }
+                    // Fall through to test individual `C ⊓ ¬D` obligations directly so
+                    // entailed pairs that clash quickly are still settled even when `C`
+                    // alone hits the per-test model cap.
+                }
+            }
+        }
+        proved.clear();
+        while let Some(&d) = open.first() {
+            if *work == 0 {
+                complete = false;
+                if !allow_partial {
+                    return Ok(None);
+                }
+                break;
+            }
+            let dn = node_of[d as usize];
+            let follows = proved.iter().any(|&p| {
+                let pn = node_of[p as usize];
+                pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
+            });
+            if follows {
+                if allow_partial
+                    && let Some(x) = subj_opt
+                    && dn != u32::MAX
+                {
+                    s.push(&mut settled_class_pairs, (x, dn))?;
+                }
+                open.remove(0);
+                continue;
+            }
+            root.truncate(usize::from(me.is_some()));
+            root.push(kb.intern(Con::Not(d), s)?);
+            let Some(sat) = run_test(
+                kb,
+                &root,
+                true,
+                None,
+                &mut atoms,
+                Some(&mut cache_guard.cache),
+                None,
+                work,
+                &mut tests,
+                s,
+            )?
+            else {
+                complete = false;
+                if !allow_partial {
+                    return Ok(None);
+                }
+                open.remove(0);
+                if *work == 0 {
+                    break;
+                }
+                continue;
+            };
+            if sat {
+                if allow_partial && let Some(x) = subj_opt {
+                    if dn != u32::MAX {
+                        s.push(&mut settled_class_pairs, (x, dn))?;
+                    }
+                    for &c in &open {
+                        if c != d && atoms.binary_search(&c).is_err() {
+                            let cn = node_of[c as usize];
+                            if cn != u32::MAX {
+                                s.push(&mut settled_class_pairs, (x, cn))?;
+                            }
+                        }
+                    }
+                }
+                open.retain(|c| atoms.binary_search(c).is_ok());
+                open.retain(|&c| c != d);
+            } else {
+                out.push(
+                    K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
+                    s,
+                )?;
+                proved.push(d);
+                if allow_partial
+                    && let Some(x) = subj_opt
+                    && dn != u32::MAX
+                {
+                    s.push(&mut settled_class_pairs, (x, dn))?;
+                }
+                open.remove(0);
+            }
+        }
+    }
+    if !complete
+        && settled_class_pairs.is_empty()
+        && out.axioms.is_empty()
+        && proved_unsat.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(BatchResult {
+        proved: out.into_vec(),
+        sat_unsat_open,
+        proved_unsat,
+        settled_class_pairs,
+        complete,
+        tests,
+    }))
 }
 
 #[cfg(test)]

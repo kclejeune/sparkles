@@ -1478,25 +1478,7 @@ fn model_cache_harvest_skips_indirectly_blocked_witness() {
         let a_con = kb.intern(Con::Atom(a_id), s).unwrap();
         let d_con = kb.intern(Con::Atom(d_id), s).unwrap();
         let mut work = WORK;
-        let mut search = Search {
-            kb: &mut kb,
-            s,
-            st: State {
-                test_root: u32::MAX,
-                ..State::default()
-            },
-            deps: Deps::new(),
-            stack: Vec::new(),
-            next_epoch: 0,
-            cur_epoch: 0,
-            node_stamp: Vec::new(),
-            node_trail: Vec::new(),
-            or_trail: Vec::new(),
-            dirty_trail: Vec::new(),
-            least_trail: Vec::new(),
-            mem: Ledger::new(s.meter),
-            work: &mut work,
-        };
+        let mut search = Search::new(&mut kb, s, &mut work);
         assert_eq!(search.run(&[start_atom], true, None).unwrap(), Some(true));
         let blocked = search.blocking().expect("blocking should succeed");
         let has_blocked_incomplete = search.st.nodes.iter().enumerate().any(|(i, n)| {
@@ -1779,6 +1761,174 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
     );
     kb3.mem.free(&s3);
     assert_eq!(meter3.live(), 0);
+}
+
+#[test]
+fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let body = "
+        SubClassOf(:A ObjectUnionOf(:U1 :U2))
+        SubClassOf(:U1 :Target1)
+        SubClassOf(:U2 :Target1)
+        SubClassOf(:B ObjectUnionOf(:V1 :V2))
+        SubClassOf(:V1 :Target2)
+        SubClassOf(:V2 :Target2)
+        SubClassOf(:C :D)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let decls_only = "
+        Declaration(Class(:A))
+        Declaration(Class(:B))
+        Declaration(Class(:U1))
+        Declaration(Class(:U2))
+        Declaration(Class(:V1))
+        Declaration(Class(:V2))
+        Declaration(Class(:Target1))
+        Declaration(Class(:Target2))
+        Declaration(Class(:C))
+        Declaration(Class(:D))
+    ";
+    let decl_axioms = ontology(decls_only);
+    let decl_rows: Vec<&K> = decl_axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(&decl_rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let closed = closure(
+        &low,
+        false,
+        &Scratch {
+            meter: &Meter::new(None),
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let a_n = low.node_of(&class("A")).unwrap() as u32;
+    let b_n = low.node_of(&class("B")).unwrap() as u32;
+    let t1_n = low.node_of(&class("Target1")).unwrap() as u32;
+    let t2_n = low.node_of(&class("Target2")).unwrap() as u32;
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let p_cl = Arc::clone(&polls);
+    let c_cl = Arc::clone(&cancel);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            let n = p_cl.fetch_add(1, Ordering::Relaxed);
+            if n >= 1 {
+                c_cl.store(true, Ordering::Relaxed);
+            }
+            c_cl.load(Ordering::Relaxed)
+        })),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let pairs = [(a_n, vec![t1_n]), (b_n, vec![t2_n])];
+    let bq = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    let mut work = BATCH_WORK;
+    let res = settle_batch(&rows, &bq, &low, &closed, &[], &mut work, &s);
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "expected Error::Cancelled mid-batch"
+    );
+    assert_eq!(
+        meter.live(),
+        0,
+        "cancellation mid-batch must leak zero meter bytes"
+    );
+}
+
+#[test]
+fn prune_pure_polarity_redundant_def_subclass_preserves_entailments() {
+    // Build an ontology >= 64 axioms so `prune_pure_polarity` runs:
+    // - `:DeadDef` has `EquivalentClasses(:DeadDef, :Base ⊓ ∃:r.:Filler)` PLUS redundant
+    //   `SubClassOf(:DeadDef, :Base)` (should be dropped cleanly).
+    // - `:LiveDef` has `EquivalentClasses(:LiveDef, :Base ⊓ ∃:r.:Trigger)` PLUS non-redundant
+    //   `SubClassOf(:LiveDef, :PinnedSup)` (MUST NOT be dropped; `:Q <= :PinnedSup` holds!).
+    let mut body = String::from(
+        "
+        Declaration(Class(:Filler))
+        SubClassOf(:Base :Root)
+        EquivalentClasses(:DeadDef ObjectIntersectionOf(:Base ObjectSomeValuesFrom(:r :Filler)))
+        SubClassOf(:DeadDef :Base)
+        SubClassOf(:DeadDef :Root)
+        EquivalentClasses(:LiveDef ObjectIntersectionOf(:Base ObjectSomeValuesFrom(:r :Trigger)))
+        SubClassOf(:LiveDef :Base)
+        SubClassOf(:LiveDef :PinnedSup)
+        SubClassOf(:Q :Base)
+        SubClassOf(:Q ObjectSomeValuesFrom(:r :Trigger))
+    ",
+    );
+    for i in 0..64 {
+        body.push_str(&format!("SubClassOf(:Pad{i} :Root)\n"));
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let low_rows: Vec<&K> = axioms
+        .iter()
+        .filter(|a| !matches!(a.kind, K::EquivalentClasses(_)))
+        .map(|a| &a.kind)
+        .collect();
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(&low_rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let meter = Meter::new(None);
+    let limits = Limits::default();
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let closed = closure(&low, false, &s).unwrap().unwrap();
+    let q_n = low.node_of(&class("Q")).unwrap() as u32;
+    let sup_n = low.node_of(&class("PinnedSup")).unwrap() as u32;
+    let filler_n = low.node_of(&class("Filler")).unwrap() as u32;
+    let pairs = [(q_n, vec![sup_n, filler_n])];
+    let bq = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    let mut work = BATCH_WORK;
+    let res = settle_batch(&rows, &bq, &low, &closed, &[], &mut work, &s)
+        .unwrap()
+        .expect("settle_batch must succeed");
+    assert!(
+        res.proved.iter().any(|ax| matches!(
+            ax,
+            K::SubClassOf(C::Class(a), C::Class(b))
+                if a == &class("Q") && b == &class("PinnedSup")
+        )),
+        "Q <= PinnedSup must still be proved after polarity pruning; got {:?}",
+        res.proved
+    );
+    assert!(
+        !res.proved.iter().any(|ax| matches!(
+            ax,
+            K::SubClassOf(C::Class(a), C::Class(b))
+                if a == &class("Q") && b == &class("Filler")
+        )),
+        "Q <= Filler must NOT be proved"
+    );
 }
 
 #[test]

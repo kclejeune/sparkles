@@ -190,6 +190,634 @@ fn bottom_module_iter_refs<'a, 's>(
     result
 }
 
+/// A module extracted from a [`LocalityIndex`] together with its preserved entity IDs
+/// (`seed ∪ sig(module)`). Any entailment over entities whose IDs lie in `preserved_ids`
+/// (or are absent from the index) is preserved between the module and the indexed ontology.
+pub(crate) struct ExtractedModule<'a> {
+    pub(crate) axioms: Vec<&'a AxiomKind>,
+    pub(crate) preserved_ids: Vec<u32>,
+}
+
+impl ExtractedModule<'_> {
+    pub(crate) fn bytes(&self) -> usize {
+        self.axioms
+            .capacity()
+            .saturating_mul(size_of::<&AxiomKind>())
+            .saturating_add(
+                self.preserved_ids
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+    }
+
+    pub(crate) fn free(&mut self, meter: &Meter<'_>) {
+        let b = self.bytes();
+        self.axioms = Vec::new();
+        self.preserved_ids = Vec::new();
+        meter.free(b);
+    }
+
+    /// Whether `iri` is preserved by this module (either present in `seed ∪ sig(module)`
+    /// or absent from every logical non-declaration axiom of `index`).
+    pub(crate) fn preserves(&self, index: &LocalityIndex<'_>, iri: &str) -> bool {
+        match index.id(iri) {
+            None => true,
+            Some(id) => self.preserved_ids.binary_search(&id).is_ok(),
+        }
+    }
+}
+
+/// Reusable, metered syntactic-locality index over a slice of original axioms.
+///
+/// Built once and queried across many arbitrary entity-IRI seeds (classes, properties,
+/// named individuals) for both `⊥` and `⊤⊥*` (star) modules in time proportional to the
+/// extracted module rather than the full ontology.
+pub(crate) struct LocalityIndex<'a> {
+    ix: Index<'a>,
+    given_pos: Vec<usize>,
+    decls: Vec<(&'a str, usize, &'a AxiomKind)>,
+    empty_bottom_axioms: Vec<u32>,
+    empty_bottom_sig: Vec<u32>,
+    empty_top_axioms: Vec<u32>,
+    empty_top_sig: Vec<u32>,
+    sig_stamp: Vec<u32>,
+    mod_stamp: Vec<u32>,
+    active_stamp: Vec<u32>,
+    stamp: u32,
+    bytes: usize,
+}
+
+impl<'a> LocalityIndex<'a> {
+    pub(crate) fn build(
+        given: &[&'a AxiomKind],
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Self, Stopped> {
+        let mark = meter.mark();
+        let res = (|| -> Result<Self, Stopped> {
+            let ix = Index::build(given, Some(meter), stop).map_err(|h| match h {
+                Halt::Stopped => Stopped::Caller,
+                _ => Stopped::Memory,
+            })?;
+            let n = ix.axioms.len();
+            let e_len = ix.names.len();
+            if !meter.grow(
+                n.saturating_mul(size_of::<usize>())
+                    .saturating_add(e_len.saturating_mul(size_of::<u32>()))
+                    .saturating_add(n.saturating_mul(size_of::<u32>()).saturating_mul(2)),
+            ) {
+                return Err(Stopped::Memory);
+            }
+            let mut given_pos = vec![0usize; n];
+            let mut decls: Vec<(&'a str, usize, &'a AxiomKind)> = Vec::new();
+            for (i, &ax) in given.iter().enumerate() {
+                if polled(i, stop) {
+                    return Err(Stopped::Caller);
+                }
+                if let Some(j) = ix.axiom_of(i) {
+                    given_pos[j] = i;
+                } else if let AxiomKind::Declaration(e) = ax
+                    && !meter.push(&mut decls, (e.iri().as_str(), i, ax))
+                {
+                    return Err(Stopped::Memory);
+                }
+            }
+            decls.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let work = Work {
+                done: Cell::new(0),
+                budget: given.len().saturating_mul(64).max(16_384),
+                stop,
+                halted: Cell::new(None),
+                meter,
+            };
+            let collect_empty = |mode: Mode| -> Result<(Vec<u32>, Vec<u32>), Stopped> {
+                let mut x = Extraction::new(&ix, mode, None, &work);
+                x.extend(&[], &mut |_| Step::Go, &mut |_| Step::Go);
+                match work.halted.get() {
+                    Some(Halt::Stopped) => return Err(Stopped::Caller),
+                    Some(Halt::Memory) => return Err(Stopped::Memory),
+                    Some(Halt::Budget) => return Err(Stopped::Memory),
+                    None => {}
+                }
+                let mut axs = Vec::new();
+                for j in 0..n {
+                    if polled(j, stop) {
+                        return Err(Stopped::Caller);
+                    }
+                    if x.in_module(j) && !meter.push(&mut axs, j as u32) {
+                        return Err(Stopped::Memory);
+                    }
+                }
+                let mut sig = Vec::new();
+                for e in 0..e_len as u32 {
+                    if polled(e as usize, stop) {
+                        return Err(Stopped::Caller);
+                    }
+                    if x.has_id(e) && !meter.push(&mut sig, e) {
+                        return Err(Stopped::Memory);
+                    }
+                }
+                drop(x);
+                Ok((axs, sig))
+            };
+            let (empty_bottom_axioms, empty_bottom_sig) = collect_empty(Mode::Bottom)?;
+            let (empty_top_axioms, empty_top_sig) = collect_empty(Mode::Top)?;
+            Ok(LocalityIndex {
+                ix,
+                given_pos,
+                decls,
+                empty_bottom_axioms,
+                empty_bottom_sig,
+                empty_top_axioms,
+                empty_top_sig,
+                sig_stamp: vec![0u32; e_len],
+                mod_stamp: vec![0u32; n],
+                active_stamp: vec![0u32; n],
+                stamp: 0,
+                bytes: 0,
+            })
+        })();
+        match res {
+            Ok(mut out) => {
+                out.bytes = meter.mark().saturating_sub(mark);
+                Ok(out)
+            }
+            Err(e) => {
+                meter.settle(mark, 0, 0);
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn free(&mut self, meter: &Meter<'_>) {
+        if self.bytes == 0 {
+            return;
+        }
+        self.given_pos = Vec::new();
+        self.decls = Vec::new();
+        self.empty_bottom_axioms = Vec::new();
+        self.empty_bottom_sig = Vec::new();
+        self.empty_top_axioms = Vec::new();
+        self.empty_top_sig = Vec::new();
+        self.sig_stamp = Vec::new();
+        self.mod_stamp = Vec::new();
+        self.active_stamp = Vec::new();
+        self.ix = Index {
+            axioms: Vec::new(),
+            place: Vec::new(),
+            sigs: Vec::new(),
+            by_entity: Vec::new(),
+            by_trigger: Vec::new(),
+            needs: Vec::new(),
+            lits: Vec::new(),
+            ids: FxHashMap::default(),
+            names: Vec::new(),
+        };
+        meter.free(self.bytes);
+        self.bytes = 0;
+    }
+
+    pub(crate) fn id(&self, iri: &str) -> Option<u32> {
+        self.ix.id(iri)
+    }
+
+    fn next_stamp(&mut self) -> u32 {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.sig_stamp.fill(0);
+            self.mod_stamp.fill(0);
+            self.active_stamp.fill(0);
+            self.stamp = 1;
+        }
+        self.stamp
+    }
+
+    /// Runs one stamped locality pass (`Mode::Bottom` or `Mode::Top`) starting from `seed_ids`.
+    /// When `active` is `None`, extracts over the full indexed ontology starting from the
+    /// precomputed empty-signature base in `O(|M_empty| + |M|)`. When `active` is `Some(cur)`,
+    /// restricts to axioms in `cur` in `O(|cur|)`.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_pass(
+        &mut self,
+        mode: Mode,
+        seed_ids: &[u32],
+        active: Option<&[u32]>,
+        out_axioms: &mut Vec<u32>,
+        out_sig: &mut Vec<u32>,
+        work: &Work<'_>,
+    ) -> Result<bool, Stopped> {
+        out_axioms.clear();
+        out_sig.clear();
+        let active_st = if active.is_some() {
+            self.next_stamp()
+        } else {
+            0
+        };
+        let st = self.next_stamp();
+        let mut queue: Vec<u32> = Vec::new();
+
+        let res = (|| -> Result<bool, Stopped> {
+            if let Some(cur) = active {
+                for &j in cur {
+                    self.active_stamp[j as usize] = active_st;
+                }
+            } else {
+                let (base_axs, base_sig) = match mode {
+                    Mode::Bottom => (&self.empty_bottom_axioms, &self.empty_bottom_sig),
+                    Mode::Top => (&self.empty_top_axioms, &self.empty_top_sig),
+                };
+                for &j in base_axs {
+                    self.mod_stamp[j as usize] = st;
+                    if !work.push(out_axioms, j) {
+                        return Ok(false);
+                    }
+                }
+                for &e in base_sig {
+                    self.sig_stamp[e as usize] = st;
+                    if !work.push(out_sig, e) {
+                        return Ok(false);
+                    }
+                }
+            }
+            for &e in seed_ids {
+                if self.sig_stamp[e as usize] != st {
+                    self.sig_stamp[e as usize] = st;
+                    if !work.push(out_sig, e) || !work.push(&mut queue, e) {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            // Local mini-adjacency when `active` is a small subset, avoiding scans of
+            // high-degree global posting lists for top-level classes.
+            let mut local_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            let mut local_adj_bytes = 0usize;
+            let use_local_adj = active.is_some_and(|cur| cur.len() <= 16_384);
+
+            let check_and_take = |j: u32,
+                                  ix: &Index<'a>,
+                                  sig_stamp: &mut [u32],
+                                  mod_stamp: &mut [u32],
+                                  out_axioms: &mut Vec<u32>,
+                                  out_sig: &mut Vec<u32>,
+                                  queue: &mut Vec<u32>|
+             -> bool {
+                let ju = j as usize;
+                if mod_stamp[ju] == st {
+                    return true;
+                }
+                if !work.step() {
+                    return false;
+                }
+                if mode == Mode::Bottom
+                    && let Some(alts) = &ix.needs[ju]
+                    && !alts
+                        .iter()
+                        .any(|set| set.iter().all(|&e| sig_stamp[e as usize] == st))
+                {
+                    return true;
+                }
+                let local = {
+                    let has = |iri: &str| ix.id(iri).is_some_and(|e| sig_stamp[e as usize] == st);
+                    let k = ix.axioms[ju];
+                    let lits = ix.lits[ju];
+                    match mode {
+                        Mode::Bottom => bottom_local_with(k, &Sig(&has), lits),
+                        Mode::Top => top_local_with(k, &Sig(&has), lits),
+                    }
+                };
+                if local {
+                    return true;
+                }
+                mod_stamp[ju] = st;
+                if !work.push(out_axioms, j) {
+                    return false;
+                }
+                for &e in &ix.sigs[ju] {
+                    if sig_stamp[e as usize] != st {
+                        sig_stamp[e as usize] = st;
+                        if !work.push(out_sig, e) || !work.push(queue, e) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
+            if let Some(cur) = active {
+                if use_local_adj {
+                    for &j in cur {
+                        if !work.step() {
+                            return Ok(false);
+                        }
+                        for &e in &self.ix.sigs[j as usize] {
+                            let entry = local_adj.entry(e).or_default();
+                            let old = entry.capacity().saturating_mul(size_of::<u32>());
+                            if !work.push(entry, j) {
+                                return Ok(false);
+                            }
+                            let new = entry.capacity().saturating_mul(size_of::<u32>());
+                            local_adj_bytes =
+                                local_adj_bytes.saturating_add(new.saturating_sub(old));
+                        }
+                    }
+                    let table_bytes = crate::classify::hash_table_size(
+                        local_adj.len(),
+                        size_of::<(u32, Vec<u32>)>(),
+                    );
+                    if !work.grow(table_bytes) {
+                        return Ok(false);
+                    }
+                    local_adj_bytes = local_adj_bytes.saturating_add(table_bytes);
+                }
+                for &j in cur {
+                    if !check_and_take(
+                        j,
+                        &self.ix,
+                        &mut self.sig_stamp,
+                        &mut self.mod_stamp,
+                        out_axioms,
+                        out_sig,
+                        &mut queue,
+                    ) {
+                        work.meter.free(local_adj_bytes);
+                        return Ok(false);
+                    }
+                }
+            }
+
+            while let Some(e) = queue.pop() {
+                if use_local_adj {
+                    if let Some(list) = local_adj.get(&e) {
+                        for &j in list {
+                            if !check_and_take(
+                                j,
+                                &self.ix,
+                                &mut self.sig_stamp,
+                                &mut self.mod_stamp,
+                                out_axioms,
+                                out_sig,
+                                &mut queue,
+                            ) {
+                                work.meter.free(local_adj_bytes);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                } else {
+                    let list = match mode {
+                        Mode::Bottom => &self.ix.by_trigger[e as usize],
+                        Mode::Top => &self.ix.by_entity[e as usize],
+                    };
+                    for &j in list {
+                        if active.is_some() && self.active_stamp[j as usize] != active_st {
+                            continue;
+                        }
+                        if !check_and_take(
+                            j,
+                            &self.ix,
+                            &mut self.sig_stamp,
+                            &mut self.mod_stamp,
+                            out_axioms,
+                            out_sig,
+                            &mut queue,
+                        ) {
+                            work.meter.free(local_adj_bytes);
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            work.meter.free(local_adj_bytes);
+            Ok(true)
+        })();
+        work.meter
+            .free(queue.capacity().saturating_mul(size_of::<u32>()));
+        match work.halted.get() {
+            Some(Halt::Stopped) => Err(Stopped::Caller),
+            Some(Halt::Memory) => Err(Stopped::Memory),
+            Some(Halt::Budget) => Ok(false),
+            None => res,
+        }
+    }
+
+    fn materialize_module(
+        &self,
+        axiom_ids: &[u32],
+        mut sig_ids: Vec<u32>,
+        seed_iris: &[&str],
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<ExtractedModule<'a>, Stopped> {
+        sig_ids.sort_unstable();
+        sig_ids.dedup();
+        let mut entries: Vec<(usize, &'a AxiomKind)> = Vec::new();
+        for (idx, &j) in axiom_ids.iter().enumerate() {
+            if polled(idx, stop) {
+                return Err(Stopped::Caller);
+            }
+            if !meter.push(
+                &mut entries,
+                (self.given_pos[j as usize], self.ix.axioms[j as usize]),
+            ) {
+                return Err(Stopped::Memory);
+            }
+        }
+        let add_decls =
+            |iri: &str, entries: &mut Vec<(usize, &'a AxiomKind)>| -> Result<(), Stopped> {
+                let mut at = self.decls.partition_point(|d| d.0 < iri);
+                while let Some(&(d_iri, pos, ax)) = self.decls.get(at) {
+                    if d_iri != iri {
+                        break;
+                    }
+                    if !meter.push(entries, (pos, ax)) {
+                        return Err(Stopped::Memory);
+                    }
+                    at += 1;
+                }
+                Ok(())
+            };
+        for (idx, &e) in sig_ids.iter().enumerate() {
+            if polled(idx, stop) {
+                return Err(Stopped::Caller);
+            }
+            add_decls(self.ix.names[e as usize].as_str(), &mut entries)?;
+        }
+        for &iri in seed_iris {
+            if self.ix.id(iri).is_none() {
+                add_decls(iri, &mut entries)?;
+            }
+        }
+        entries.sort_unstable_by_key(|&(pos, _)| pos);
+        entries.dedup_by_key(|e| e.0);
+        let mut axioms = Vec::new();
+        if !meter.reserve(&mut axioms, entries.len()) {
+            return Err(Stopped::Memory);
+        }
+        for (_, ax) in entries {
+            axioms.push(ax);
+        }
+        Ok(ExtractedModule {
+            axioms,
+            preserved_ids: sig_ids,
+        })
+    }
+
+    /// Extracts a `⊤⊥*` (star) locality module seeded by arbitrary entity IRIs (classes,
+    /// properties, and named individuals). Returns `Ok(None)` when extraction hits its work
+    /// bound or the converged module exceeds `max_axioms`.
+    pub(crate) fn star_module_iris(
+        &mut self,
+        seed_iris: &[&str],
+        max_axioms: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
+        let mark = meter.mark();
+        let result = (|| -> Result<Option<ExtractedModule<'a>>, Stopped> {
+            let work = Work {
+                done: Cell::new(0),
+                budget: self.ix.axioms.len().saturating_mul(256).max(65_536),
+                stop,
+                halted: Cell::new(None),
+                meter,
+            };
+            let mut ids = Vec::new();
+            for &iri in seed_iris {
+                if let Some(id) = self.ix.id(iri)
+                    && !meter.push(&mut ids, id)
+                {
+                    return Err(Stopped::Memory);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            // Start with whichever empty-signature base is smaller; both ⊥⊤* and ⊤⊥*
+            // converge to the same unique star module.
+            let mut mode = if self.empty_bottom_axioms.len() <= self.empty_top_axioms.len() {
+                Mode::Bottom
+            } else {
+                Mode::Top
+            };
+            let mut active: Vec<u32> = Vec::new();
+            let mut next_active: Vec<u32> = Vec::new();
+            let mut active_sig: Vec<u32> = Vec::new();
+            let mut next_sig: Vec<u32> = Vec::new();
+            if !self.extract_pass(mode, &ids, None, &mut active, &mut active_sig, &work)? {
+                return Ok(None);
+            }
+            let mut converged = false;
+            for _step in 1..16 {
+                mode = match mode {
+                    Mode::Top => Mode::Bottom,
+                    Mode::Bottom => Mode::Top,
+                };
+                if !self.extract_pass(
+                    mode,
+                    &ids,
+                    Some(&active),
+                    &mut next_active,
+                    &mut next_sig,
+                    &work,
+                )? {
+                    return Ok(None);
+                }
+                let stopped_shrinking = next_active.len() == active.len();
+                std::mem::swap(&mut active, &mut next_active);
+                std::mem::swap(&mut active_sig, &mut next_sig);
+                if stopped_shrinking {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                // Recompute the exact preserved signature of the remaining module if 16
+                // alternating steps did not yet hit fixpoint.
+                active_sig.clear();
+                for &id in &ids {
+                    if !meter.push(&mut active_sig, id) {
+                        return Err(Stopped::Memory);
+                    }
+                }
+                for &j in &active {
+                    for &e in &self.ix.sigs[j as usize] {
+                        if !meter.push(&mut active_sig, e) {
+                            return Err(Stopped::Memory);
+                        }
+                    }
+                }
+            }
+            if max_axioms.is_some_and(|cap| active.len() > cap) {
+                return Ok(None);
+            }
+            let extracted = self.materialize_module(&active, active_sig, seed_iris, stop, meter)?;
+            Ok(Some(extracted))
+        })();
+        meter.settle(
+            mark,
+            0,
+            result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref())
+                .map_or(0, ExtractedModule::bytes),
+        );
+        result
+    }
+
+    /// Extracts a `⊥`-locality module seeded by arbitrary entity IRIs using the reusable
+    /// precomputed empty-signature base.
+    pub(crate) fn bottom_module_iris(
+        &mut self,
+        seed_iris: &[&str],
+        max_axioms: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        meter: &Meter<'_>,
+    ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
+        let mark = meter.mark();
+        let result = (|| -> Result<Option<ExtractedModule<'a>>, Stopped> {
+            let work = Work {
+                done: Cell::new(0),
+                budget: self.ix.axioms.len().saturating_mul(128).max(65_536),
+                stop,
+                halted: Cell::new(None),
+                meter,
+            };
+            let mut ids = Vec::new();
+            for &iri in seed_iris {
+                if let Some(id) = self.ix.id(iri)
+                    && !meter.push(&mut ids, id)
+                {
+                    return Err(Stopped::Memory);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            let mut active = Vec::new();
+            let mut sig = Vec::new();
+            if !self.extract_pass(Mode::Bottom, &ids, None, &mut active, &mut sig, &work)? {
+                return Ok(None);
+            }
+            if max_axioms.is_some_and(|cap| active.len() > cap) {
+                return Ok(None);
+            }
+            let extracted = self.materialize_module(&active, sig, seed_iris, stop, meter)?;
+            Ok(Some(extracted))
+        })();
+        meter.settle(
+            mark,
+            0,
+            result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref())
+                .map_or(0, ExtractedModule::bytes),
+        );
+        result
+    }
+}
+
 /// Extract a syntactic `⊤⊥*` (star) locality module, borrowing its original rows.
 ///
 /// Alternating `Mode::Bottom` and `Mode::Top` extractions on the same index strictly shrinks
@@ -202,92 +830,24 @@ pub(crate) fn star_module_refs<'a>(
     stop: &dyn Fn() -> bool,
     meter: &Meter<'_>,
 ) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
+    let seed_iris: Vec<&str> = seed.iter().map(|c| c.as_str()).collect();
+    star_module_iris_refs(given, &seed_iris, stop, meter)
+}
+
+/// Extract a syntactic `⊤⊥*` (star) locality module seeded by arbitrary entity IRIs (classes,
+/// properties, and named individuals), borrowing its original rows.
+pub(crate) fn star_module_iris_refs<'a>(
+    given: &[&'a AxiomKind],
+    seed_iris: &[&str],
+    stop: &dyn Fn() -> bool,
+    meter: &Meter<'_>,
+) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
     let mark = meter.mark();
     let result = (|| -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
-        let ix = Index::build(given, Some(meter), stop).map_err(|h| match h {
-            Halt::Stopped => Stopped::Caller,
-            _ => Stopped::Memory,
-        })?;
-        let work = Work {
-            done: Cell::new(0),
-            budget: given.len().saturating_mul(256),
-            stop,
-            halted: Cell::new(None),
-            meter,
-        };
-        let mut ids = Vec::new();
-        for c in seed {
-            if let Some(id) = ix.id(c.as_str())
-                && !meter.push(&mut ids, id)
-            {
-                return Err(Stopped::Memory);
-            }
-        }
-        let n = ix.axioms.len();
-        if !meter.grow(n.saturating_mul(2)) {
-            return Err(Stopped::Memory);
-        }
-        let mut mask = vec![true; n];
-        let mut next_mask = vec![false; n];
-        let mut prev_count = n;
-        let mut mode = Mode::Bottom;
-        let mut final_sig: Vec<bool> = Vec::new();
-        for step in 0..16 {
-            let mut x = Extraction::new(&ix, mode, Some(&mask), &work);
-            x.extend(&ids, &mut |_| Step::Go, &mut |_| Step::Go);
-            match work.halted.get() {
-                Some(Halt::Budget) => return Ok(None),
-                Some(Halt::Stopped) => return Err(Stopped::Caller),
-                Some(Halt::Memory) => return Err(Stopped::Memory),
-                None => {}
-            }
-            let mut count = 0usize;
-            for (j, kept_out) in next_mask.iter_mut().enumerate() {
-                let kept = mask[j] && x.in_module(j);
-                *kept_out = kept;
-                if kept {
-                    count += 1;
-                }
-            }
-            let stopped_shrinking = count == prev_count;
-            prev_count = count;
-            if step > 0 && stopped_shrinking {
-                if !meter.grow(ix.names.len()) {
-                    return Err(Stopped::Memory);
-                }
-                final_sig = (0..ix.names.len() as u32).map(|id| x.has_id(id)).collect();
-                meter.free(x.bytes());
-                drop(x);
-                std::mem::swap(&mut mask, &mut next_mask);
-                break;
-            }
-            meter.free(x.bytes());
-            drop(x);
-            std::mem::swap(&mut mask, &mut next_mask);
-            mode = match mode {
-                Mode::Top => Mode::Bottom,
-                Mode::Bottom => Mode::Top,
-            };
-        }
-        if final_sig.is_empty() {
-            if !meter.grow(ix.names.len()) {
-                return Err(Stopped::Memory);
-            }
-            final_sig = vec![true; ix.names.len()];
-        }
-        let mut out = Vec::new();
-        for (i, &ax) in given.iter().enumerate() {
-            if polled(i, stop) {
-                return Err(Stopped::Caller);
-            }
-            let declared = matches!(ax, AxiomKind::Declaration(e)
-                if ix.id(e.iri().as_str()).is_some_and(|id| final_sig[id as usize])
-                || seed.iter().any(|c| c.as_str() == e.iri().as_str()));
-            if (declared || ix.axiom_of(i).is_some_and(|j| mask[j])) && !meter.push(&mut out, ax) {
-                return Err(Stopped::Memory);
-            }
-        }
-        Ok(Some(out))
+        let mut index = LocalityIndex::build(given, stop, meter)?;
+        let extracted = index.star_module_iris(seed_iris, None, stop, meter);
+        index.free(meter);
+        Ok(extracted?.map(|m| m.axioms))
     })();
     meter.settle(
         mark,

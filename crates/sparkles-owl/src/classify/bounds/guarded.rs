@@ -674,6 +674,7 @@ pub(super) fn witnesses(clauses: &mut Clauses, s: &Scratch<'_>) -> Result<Option
                 up: false,
                 pick: 0,
                 common: None,
+                shun: None,
                 left: EXPR_NODES,
                 width: 0,
                 unions: 0,
@@ -1563,17 +1564,141 @@ fn makes(e: &C, pos: bool, left: &mut usize) -> bool {
     }
 }
 
+/// Collects the object property expressions whose Horn existentials can interact with
+/// functionality or upper-bound cardinality constraints (functional / inverse-functional
+/// properties, properties appearing in positive at-most/exact restrictions, and all their
+/// sub-properties).
+pub(super) fn functional_existential_props<'a>(
+    axioms: impl Iterator<Item = &'a K>,
+    s: &Scratch<'_>,
+) -> Result<Option<BTreeSet<ObjectPropertyExpression>>, Error> {
+    let mut sub_edges: BTreeMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
+        BTreeMap::new();
+    let mut seeds: Vec<ObjectPropertyExpression> = Vec::new();
+    let mut add_sub = |sub: ObjectPropertyExpression, sup: ObjectPropertyExpression| {
+        let sub_inv = sub.inverse();
+        let sup_inv = sup.inverse();
+        sub_edges.entry(sup).or_default().push(sub);
+        sub_edges.entry(sup_inv).or_default().push(sub_inv);
+    };
+    fn collect_max(e: &C, pos: bool, left: &mut usize, seeds: &mut Vec<ObjectPropertyExpression>) {
+        let Some(next) = left.checked_sub(1) else {
+            return;
+        };
+        *left = next;
+        match e {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    collect_max(c, pos, left, seeds);
+                }
+            }
+            C::ObjectComplementOf(c) => collect_max(c, !pos, left, seeds),
+            C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
+                collect_max(f, pos, left, seeds);
+            }
+            C::ObjectMinCardinality(_, _, Some(f)) => collect_max(f, pos, left, seeds),
+            C::ObjectMaxCardinality(_, p, f) => {
+                if pos {
+                    seeds.push(p.clone());
+                }
+                if let Some(f) = f {
+                    collect_max(f, !pos, left, seeds);
+                }
+            }
+            C::ObjectExactCardinality(_, p, f) => {
+                if pos {
+                    seeds.push(p.clone());
+                }
+                if let Some(f) = f {
+                    collect_max(f, true, left, seeds);
+                    collect_max(f, false, left, seeds);
+                }
+            }
+            _ => {}
+        }
+    }
+    for ax in axioms {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        match ax {
+            K::FunctionalObjectProperty(p) => seeds.push(p.clone()),
+            K::InverseFunctionalObjectProperty(p) => seeds.push(p.inverse()),
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
+                add_sub(a.clone(), b.clone());
+            }
+            K::EquivalentObjectProperties(ps) => {
+                let list: Vec<&ObjectPropertyExpression> = ps.iter().collect();
+                for w in list.windows(2) {
+                    add_sub(w[0].clone(), w[1].clone());
+                    add_sub(w[1].clone(), w[0].clone());
+                }
+                if list.len() > 2 {
+                    add_sub(list[list.len() - 1].clone(), list[0].clone());
+                    add_sub(list[0].clone(), list[list.len() - 1].clone());
+                }
+            }
+            K::InverseObjectProperties(a, b) => {
+                add_sub(a.clone(), b.inverse());
+                add_sub(b.inverse(), a.clone());
+            }
+            K::SymmetricObjectProperty(p) => {
+                add_sub(p.clone(), p.inverse());
+            }
+            K::SubClassOf(l, r) => {
+                let mut left = EXPR_NODES;
+                collect_max(l, false, &mut left, &mut seeds);
+                collect_max(r, true, &mut left, &mut seeds);
+            }
+            K::EquivalentClasses(cs) => {
+                let mut left = EXPR_NODES;
+                for c in cs {
+                    collect_max(c, false, &mut left, &mut seeds);
+                    collect_max(c, true, &mut left, &mut seeds);
+                }
+            }
+            K::ClassAssertion(c, _)
+            | K::ObjectPropertyDomain(_, c)
+            | K::ObjectPropertyRange(_, c)
+            | K::DataPropertyDomain(_, c) => {
+                let mut left = EXPR_NODES;
+                collect_max(c, true, &mut left, &mut seeds);
+            }
+            _ => {}
+        }
+    }
+    let mut out: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+    let mut stack = seeds;
+    while let Some(p) = stack.pop() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if out.insert(p.clone())
+            && let Some(subs) = sub_edges.get(&p)
+        {
+            for q in subs {
+                if !out.contains(q) {
+                    stack.push(q.clone());
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Takes the Horn axioms with an existential restriction that makes an element, and
 /// reads each as its clauses. A clause `⊓left ⊑ ∃R.F` over a class or a conjunction of
 /// classes, and with `any` over a filler of any form, joins the guarded clauses, so that
 /// the bound applies it only to an element that no known successor exempts, and the
-/// other clauses join the Horn clauses. The axioms that keep their form go to `kept`.
-/// `None` past the call's bounds.
+/// other clauses join the Horn clauses. When `only_props` is `Some(set)`, only clauses
+/// whose existential property `R` is in `set` are guarded. The axioms that keep their
+/// form go to `kept`. `None` past the call's bounds.
 pub(super) fn elect<'a>(
     axioms: impl Iterator<Item = &'a K>,
     clauses: &mut Clauses,
     kept: &mut Vec<&'a K>,
     any: bool,
+    only_props: Option<&BTreeSet<ObjectPropertyExpression>>,
     s: &Scratch<'_>,
 ) -> Result<Option<()>, Error> {
     let mut done: Vec<(Vec<C>, Vec<C>)> = Vec::new();
@@ -1627,13 +1752,16 @@ pub(super) fn elect<'a>(
                 r = vec![C::ObjectSomeValuesFrom(p.clone(), f)];
             }
             let guarded = match r.as_slice() {
-                [C::ObjectSomeValuesFrom(_, f)] => match f.as_ref() {
-                    C::Class(k) => k.as_str() != crate::vocab::OWL_NOTHING,
-                    C::ObjectIntersectionOf(cs) => {
-                        any || cs.iter().all(|c| matches!(c, C::Class(_)))
-                    }
-                    _ => any,
-                },
+                [C::ObjectSomeValuesFrom(p, f)] => {
+                    only_props.is_none_or(|set| set.contains(p))
+                        && match f.as_ref() {
+                            C::Class(k) => k.as_str() != crate::vocab::OWL_NOTHING,
+                            C::ObjectIntersectionOf(cs) => {
+                                any || cs.iter().all(|c| matches!(c, C::Class(_)))
+                            }
+                            _ => any,
+                        }
+                }
                 _ => false,
             };
             if guarded {
@@ -1739,6 +1867,7 @@ fn strengthened(
         up: true,
         pick: pick / k,
         common: None,
+        shun: None,
         left: EXPR_NODES,
         width: 0,
         unions: 0,
@@ -2883,6 +3012,7 @@ pub(super) fn picked(
             up: true,
             pick,
             common: None,
+            shun: None,
             left: EXPR_NODES,
             width: 0,
             unions: 0,
@@ -3047,6 +3177,7 @@ impl Sites {
                 up: false,
                 pick: 0,
                 common: None,
+                shun: None,
                 left: EXPR_NODES,
                 width: 0,
                 unions: 0,
@@ -4777,9 +4908,9 @@ pub(super) fn refutations<'a>(
 }
 
 /// The most disjuncts of a right side that lemmas are made for.
-const LEMMA_WIDTH: usize = 16;
+const LEMMA_WIDTH: usize = 64;
 /// The most lemmas of one lower bound.
-const LEMMAS: usize = 1 << 14;
+const LEMMAS: usize = 1 << 15;
 
 /// Horn axioms that the ontology entails by one step of case analysis, for a lower
 /// bound. A clause `⊓left ⊑ ⊔right` is the reading of an axiom of the ontology. When the
@@ -5026,21 +5157,46 @@ pub(super) fn lemmas<'a, 'm>(
             let top_lo = ruled.vec.partition_point(|&(n, _)| n < rows.top);
             let top_hi = top_lo + ruled.vec[top_lo..].partition_point(|&(n, _)| n == rows.top);
             let top_out = &ruled.vec[top_lo..top_hi];
+            let mut top_mask = 0u64;
+            for &(_, idx) in top_out {
+                if (idx as usize) < 64 {
+                    top_mask |= 1u64 << idx;
+                }
+            }
             let mut from = 0;
             while from < ruled.vec.len() {
                 let b = ruled.vec[from].0;
                 let to = from + ruled.vec[from..].partition_point(|&(n, _)| n == b);
                 let out = &ruled.vec[from..to];
                 from = to;
-                if !s.spend(right.len())? {
+                let above_b = &rows.above[b as usize];
+                if !s.spend(right.len().saturating_add(above_b.len()))? {
                     return Ok(None);
+                }
+                let mut mask = top_mask;
+                for &(_, idx) in out {
+                    if (idx as usize) < 64 {
+                        mask |= 1u64 << idx;
+                    }
+                }
+                // Any disjunct ruled out by an ancestor of `b` in the lower bound is also
+                // ruled out for `b` itself. Combining `b` with its ancestors detects full
+                // clashes when sibling/parent disjointnesses split across levels of the hierarchy.
+                for &anc in above_b.iter() {
+                    let lo = ruled.vec.partition_point(|&(n, _)| n < anc);
+                    for &(n, idx) in &ruled.vec[lo..] {
+                        if n != anc {
+                            break;
+                        }
+                        if (idx as usize) < 64 {
+                            mask |= 1u64 << idx;
+                        }
+                    }
                 }
                 let mut rest_held = Held::new(s.meter);
                 let mut rest: BTreeSet<C> = BTreeSet::new();
                 for (i, d) in right.iter().enumerate() {
-                    if out.binary_search(&(b, i as u32)).is_err()
-                        && top_out.binary_search(&(rows.top, i as u32)).is_err()
-                    {
+                    if (mask & (1u64 << i)) == 0 {
                         rest_held.grow(
                             size_of::<C>()
                                 .saturating_mul(2)
@@ -5085,82 +5241,91 @@ pub(super) fn lemmas<'a, 'm>(
     let mut out = MeteredAxioms::new(s.meter);
     let mut made = Vec::new();
     let mut made_held = Held::new(s.meter);
-    'lemmas: for clause in &clauses.open {
-        for (b, gives) in &found[clause.right as usize] {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            if out.len() >= LEMMAS {
-                break 'lemmas;
-            }
-            let lemma = match clause.of() {
-                Some(name) => {
-                    // the individual has the class when the lower bound gave it the type
-                    // (or when `b == rows.top`, meaning the disjunct is globally refuted)
-                    if *b != rows.top {
-                        let Ok(i) = common
-                            .names
-                            .binary_search_by(|n| n.as_str().cmp(name.as_str()))
-                        else {
-                            continue;
-                        };
-                        let pair = (i as u64) << 32 | *b as u64;
-                        if common.types.binary_search(&pair).is_err() {
+    // Emit bottom lemmas (`gives == owl:Nothing`) first so large ontologies with many
+    // non-bottom lemmas never crowd out unsatisfiability proofs before hitting `LEMMAS`.
+    'lemmas: for only_bottom in [true, false] {
+        for clause in &clauses.open {
+            for (b, gives) in &found[clause.right as usize] {
+                let is_bot = is(gives, crate::vocab::OWL_NOTHING);
+                if is_bot != only_bottom {
+                    continue;
+                }
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if out.len() >= LEMMAS {
+                    break 'lemmas;
+                }
+                let lemma = match clause.of() {
+                    Some(name) => {
+                        // the individual has the class when the lower bound gave it the type
+                        // (or when `b == rows.top`, meaning the disjunct is globally refuted)
+                        if *b != rows.top {
+                            let Ok(i) = common
+                                .names
+                                .binary_search_by(|n| n.as_str().cmp(name.as_str()))
+                            else {
+                                continue;
+                            };
+                            let pair = (i as u64) << 32 | *b as u64;
+                            if common.types.binary_search(&pair).is_err() {
+                                continue;
+                            }
+                        }
+                        K::ClassAssertion(gives.clone(), Individual::Named(name.clone()))
+                    }
+                    None => {
+                        if clause.left.is_empty()
+                            && let C::Class(gk) = gives
+                            && let Some(gn) = tax.node_of(gk)
+                            && rows.has(*b, gn as u32)
+                        {
                             continue;
                         }
+                        if *b == rows.top {
+                            K::SubClassOf(and(clause.left.clone()), gives.clone())
+                        } else {
+                            let Some(class) = tax.node(*b as usize).classes.first() else {
+                                continue;
+                            };
+                            let mut left = clause.left.clone();
+                            left.push(C::Class(class.clone()));
+                            K::SubClassOf(and(left), gives.clone())
+                        }
                     }
-                    K::ClassAssertion(gives.clone(), Individual::Named(name.clone()))
+                };
+                let mut rw = Rewrite {
+                    up: false,
+                    pick: 0,
+                    common: None,
+                    shun: None,
+                    left: EXPR_NODES,
+                    width: 0,
+                    unions: 0,
+                };
+                let old_cap = vec_bytes(&made);
+                made.clear();
+                let covered = rw.axiom(&lemma, &mut made).is_some();
+                let new_cap = vec_bytes(&made);
+                if new_cap > old_cap {
+                    made_held.grow(new_cap - old_cap, s)?;
                 }
-                None => {
-                    if clause.left.is_empty()
-                        && let C::Class(gk) = gives
-                        && let Some(gn) = tax.node_of(gk)
-                        && rows.has(*b, gn as u32)
-                    {
-                        continue;
+                let mut made_ax_held = Held::new(s.meter);
+                let made_heap: usize = made.iter().map(dl_reduce::axiom_retained_heap_bytes).sum();
+                made_ax_held.grow(made_heap, s)?;
+                if !s.spend(1 + EXPR_NODES - rw.left)? {
+                    return Ok(None);
+                }
+                if !covered {
+                    continue;
+                }
+                for k in made.drain(..) {
+                    if horn(&k, s)? {
+                        out.push(k, s)?;
                     }
-                    if *b == rows.top {
-                        K::SubClassOf(and(clause.left.clone()), gives.clone())
-                    } else {
-                        let Some(class) = tax.node(*b as usize).classes.first() else {
-                            continue;
-                        };
-                        let mut left = clause.left.clone();
-                        left.push(C::Class(class.clone()));
-                        K::SubClassOf(and(left), gives.clone())
-                    }
                 }
-            };
-            let mut rw = Rewrite {
-                up: false,
-                pick: 0,
-                common: None,
-                left: EXPR_NODES,
-                width: 0,
-                unions: 0,
-            };
-            let old_cap = vec_bytes(&made);
-            made.clear();
-            let covered = rw.axiom(&lemma, &mut made).is_some();
-            let new_cap = vec_bytes(&made);
-            if new_cap > old_cap {
-                made_held.grow(new_cap - old_cap, s)?;
+                drop(made_ax_held);
             }
-            let mut made_ax_held = Held::new(s.meter);
-            let made_heap: usize = made.iter().map(dl_reduce::axiom_retained_heap_bytes).sum();
-            made_ax_held.grow(made_heap, s)?;
-            if !s.spend(1 + EXPR_NODES - rw.left)? {
-                return Ok(None);
-            }
-            if !covered {
-                continue;
-            }
-            for k in made.drain(..) {
-                if horn(&k, s)? {
-                    out.push(k, s)?;
-                }
-            }
-            drop(made_ax_held);
         }
     }
     Ok(Some(out))
@@ -5521,6 +5686,7 @@ fn assigned_inner(
             up: true,
             pick,
             common: None,
+            shun: None,
             left: EXPR_NODES,
             width: 0,
             unions: 0,
@@ -5645,6 +5811,7 @@ fn assigned_inner(
                 up: true,
                 pick: 0,
                 common: None,
+                shun: None,
                 left: EXPR_NODES,
                 width: 0,
                 unions: 0,

@@ -68,11 +68,13 @@
 //! caller keeps the answer of the fallback.
 use super::certified::{Rows, Session, admit, sort};
 use super::*;
-use crate::transform::{Meter, Stopped, bottom_module_refs};
+use crate::transform::{LocalityIndex, Meter, Stopped, bottom_module_refs};
 use AxiomKind as K;
 use ClassExpression as C;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 
 pub(super) fn enabled(limits: &Limits) -> bool {
     limits.bounds
@@ -89,7 +91,7 @@ const ROUNDS: usize = 4;
 /// The most nodes of one axiom's expressions that a rewrite visits.
 const EXPR_NODES: usize = 4096;
 /// The most entries of the rows that the closures and comparisons of one call read.
-const ROW_WORK: usize = 1 << 28;
+const ROW_WORK: usize = 1 << 29;
 
 fn thing() -> C {
     C::Class(Class::thing())
@@ -428,6 +430,7 @@ struct Rewrite<'t> {
     up: bool,
     pick: usize,
     common: Option<&'t Common<'t>>,
+    shun: Option<(&'t Taxonomy, &'t Closure, &'t [u64])>,
     left: usize,
     /// the most disjuncts of a union that a pick chose from
     width: usize,
@@ -436,6 +439,29 @@ struct Rewrite<'t> {
 }
 
 impl Rewrite<'_> {
+    /// Counts how many shunned lower-bound nodes (directly or via `rows.above`) are hit by
+    /// named classes in a positive disjunct expression.
+    fn shun_score(expr: &C, tax: &Taxonomy, rows: &Closure, bits: &[u64]) -> usize {
+        let hit = |m: usize| bits.get(m / 64).is_some_and(|&w| w & (1 << (m % 64)) != 0);
+        let class_score = |k: &Class| -> usize {
+            let Some(x) = tax.node_of(k) else {
+                return 0;
+            };
+            if x == rows.bottom as usize {
+                return usize::MAX / 4;
+            }
+            usize::from(hit(x)) + rows.above[x].iter().filter(|&&m| hit(m as usize)).count()
+        };
+        match expr {
+            C::Class(k) => class_score(k),
+            C::ObjectIntersectionOf(cs) => cs
+                .iter()
+                .map(|c| Self::shun_score(c, tax, rows, bits))
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        }
+    }
+
     /// The disjunct index for a choice of `len` alternatives. The first `len` picks visit
     /// each alternative in order; later picks shift by bits of the choice counter so two
     /// unions with opposite orderings are not locked out of phase.
@@ -465,7 +491,20 @@ impl Rewrite<'_> {
             C::ObjectUnionOf(cs) if pos && cs.len() >= 2 => {
                 if small {
                     self.width = self.width.max(cs.len());
-                    let at = self.pick_index(cs.len());
+                    let base = self.pick_index(cs.len());
+                    let at = if let Some((tax, rows, bits)) = self.shun {
+                        cs.iter()
+                            .enumerate()
+                            .min_by_key(|(i, c)| {
+                                (
+                                    Self::shun_score(c, tax, rows, bits),
+                                    (*i + cs.len() - base) % cs.len(),
+                                )
+                            })
+                            .map_or(base, |(i, _)| i)
+                    } else {
+                        base
+                    };
                     self.expr(cs.iter().nth(at)?, pos)?
                 } else {
                     self.common.and_then(|c| c.of(cs)).unwrap_or_else(thing)
@@ -699,6 +738,7 @@ fn variant(
     up: bool,
     pick: usize,
     common: Option<&Common<'_>>,
+    shun: Option<(&Taxonomy, &Closure, &[u64])>,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
     let mut owned = Vec::new();
@@ -713,6 +753,7 @@ fn variant(
             up,
             pick,
             common,
+            shun,
             left: EXPR_NODES,
             width: 0,
             unions,
@@ -886,6 +927,48 @@ struct Live<'m> {
 /// taxonomy, which the caller admits when it keeps it.
 type Ran<'m> = (Live<'m>, bool, Taxonomy, Stats, usize);
 
+/// Outcome of one complete component run, distinguishing a memory refusal from a
+/// logical/budget decline so upper-bound loops stop retrying identical OOM builds.
+#[allow(clippy::large_enum_variant)]
+enum ComponentOutcome {
+    Done(Saturation, bool, Taxonomy, Stats),
+    Declined,
+    Memory,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum RunOutcome<'m> {
+    Done(Ran<'m>),
+    Declined,
+    Memory,
+}
+
+fn component_outcome(
+    session: &Session<'_>,
+    rows: &[&K],
+    beside: usize,
+    horn: bool,
+    counting: bool,
+    runs: &mut usize,
+) -> Result<ComponentOutcome, Error> {
+    *runs += 1;
+    let mut sat = Saturation::new();
+    // the run of Tier D on a module is the certificate's last step, with no fallback
+    sat.settling = !horn;
+    sat.no_counting = !counting;
+    let answer = session.exact(&mut sat, rows, None, beside, horn);
+    // the switches are this run's, and the saturation can become the caller's, whose next
+    // run counts and budgets normally again
+    sat.settling = false;
+    sat.no_counting = false;
+    match answer {
+        Ok(Some((ok, tax, stats))) => Ok(ComponentOutcome::Done(sat, ok, tax, stats)),
+        Ok(None) => Ok(ComponentOutcome::Declined),
+        Err(Error::Memory { .. }) => Ok(ComponentOutcome::Memory),
+        Err(e) => Err(e),
+    }
+}
+
 /// One complete run of a component in a saturation of its own. A run that leaves an
 /// axiom out, passes a bound or is refused memory gives no answer. Without `counting`
 /// the run of Tier D leaves out the axioms that need counting, as the fallback of a run
@@ -898,21 +981,451 @@ fn component(
     counting: bool,
     runs: &mut usize,
 ) -> Result<Option<(Saturation, bool, Taxonomy, Stats)>, Error> {
-    *runs += 1;
-    let mut sat = Saturation::new();
-    // the run of Tier D on a module is the certificate's last step, with no fallback
-    sat.settling = !horn;
-    sat.no_counting = !counting;
-    let answer = session.exact(&mut sat, rows, None, beside, horn);
-    // the switches are this run's, and the saturation can become the caller's, whose next
-    // run counts and budgets normally again
-    sat.settling = false;
-    sat.no_counting = false;
-    match answer {
-        Ok(Some((ok, tax, stats))) => Ok(Some((sat, ok, tax, stats))),
-        Ok(None) | Err(Error::Memory { .. }) => Ok(None),
-        Err(e) => Err(e),
+    match component_outcome(session, rows, beside, horn, counting, runs)? {
+        ComponentOutcome::Done(sat, ok, tax, stats) => Ok(Some((sat, ok, tax, stats))),
+        ComponentOutcome::Declined | ComponentOutcome::Memory => Ok(None),
     }
+}
+
+/// Memoizes normalized (sorted, deduplicated) upper-bound rewrite payloads within one
+/// phase so duplicate picks never pay for a redundant Horn saturation run.
+struct SeenUppers<'m> {
+    meter: &'m Meter<'m>,
+    buckets: FxHashMap<u64, Vec<Vec<K>>>,
+    entries: usize,
+    bytes: usize,
+}
+
+impl<'m> SeenUppers<'m> {
+    const MAX_ENTRIES: usize = 64;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    fn new(meter: &'m Meter<'m>) -> Self {
+        Self {
+            meter,
+            buckets: FxHashMap::default(),
+            entries: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Returns `Ok(true)` if `axioms` (already sorted and deduplicated) has not been seen
+    /// before and records it (up to the memoization cap). Returns `Ok(false)` on duplicate.
+    fn insert_if_new(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<bool, Error> {
+        let mut h = FxHasher::default();
+        axioms.len().hash(&mut h);
+        for ax in axioms {
+            ax.hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some(list) = self.buckets.get(&key)
+            && list.iter().any(|prev| prev.as_slice() == axioms)
+        {
+            return Ok(false);
+        }
+        let add_bytes = axioms
+            .len()
+            .saturating_mul(size_of::<K>())
+            .saturating_add(heap(axioms))
+            .saturating_add(size_of::<Vec<K>>() + 32);
+        if self.entries < Self::MAX_ENTRIES
+            && self.bytes.saturating_add(add_bytes) <= Self::MAX_BYTES
+            && s.meter.grow(add_bytes)
+        {
+            self.buckets.entry(key).or_default().push(axioms.to_vec());
+            self.entries += 1;
+            self.bytes = self.bytes.saturating_add(add_bytes);
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for SeenUppers<'_> {
+    fn drop(&mut self) {
+        self.buckets.clear();
+        self.meter.free(self.bytes);
+        self.bytes = 0;
+    }
+}
+
+/// Checks whether a data range is syntactically well-formed (no ill-typed literals, no
+/// invalid facet restrictions, and bounded size) so an interpretation can always extend to
+/// a singly-defined unused datatype with this definition.
+fn range_well_formed(r: &DataRange, left: &mut usize) -> bool {
+    let Some(next) = left.checked_sub(1) else {
+        return false;
+    };
+    *left = next;
+    match r {
+        DataRange::Datatype(_) => true,
+        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+            rs.iter().all(|r| range_well_formed(r, left))
+        }
+        DataRange::ComplementOf(r) => range_well_formed(r, left),
+        DataRange::OneOf(ls) => ls
+            .iter()
+            .all(|l| crate::datatypes::lexical(l.datatype(), l.value()) != Some(false)),
+        DataRange::DatatypeRestriction(dt, fs) => fs.iter().all(|f| {
+            crate::datatypes::lexical(f.value.datatype(), f.value.value()) != Some(false)
+                && crate::datatypes::facet_problem(dt.as_str(), f.facet.as_str(), &f.value)
+                    .is_none()
+        }),
+    }
+}
+
+fn visit_dr_datatypes<'a>(r: &'a DataRange, f: &mut impl FnMut(&'a str)) {
+    match r {
+        DataRange::Datatype(d) => f(d.as_str()),
+        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+            for r in rs {
+                visit_dr_datatypes(r, f);
+            }
+        }
+        DataRange::ComplementOf(r) => visit_dr_datatypes(r, f),
+        DataRange::OneOf(ls) => {
+            for l in ls {
+                f(l.datatype());
+            }
+        }
+        DataRange::DatatypeRestriction(d, fs) => {
+            f(d.as_str());
+            for fr in fs {
+                f(fr.value.datatype());
+            }
+        }
+    }
+}
+
+/// Identifies row indices of `DatatypeDefinition(dt, range)` axioms whose defined datatype
+/// `dt` is non-builtin, singly defined, has a well-formed `range`, and is never referenced
+/// anywhere else in any logical axiom (excluding declarations and its own LHS), including
+/// as a literal datatype. Every model of `O \ eliminated` extends to a model of `O` by
+/// setting `dt^I = range^I`, preserving all entailments not mentioning `dt`.
+fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet<usize>, Error> {
+    let mark = s.meter.mark();
+    let res = (|| -> Result<FxHashSet<usize>, Error> {
+        let mut defs: Vec<(usize, &str, &DataRange)> = Vec::new();
+        let mut def_counts: FxHashMap<&str, usize> = FxHashMap::default();
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(s.limits)?;
+            }
+            if let K::DatatypeDefinition(dt, range) = ax {
+                s.push(&mut defs, (i, dt.as_str(), range))?;
+                *def_counts.entry(dt.as_str()).or_insert(0) += 1;
+            }
+        }
+        if defs.is_empty() {
+            return Ok(FxHashSet::default());
+        }
+        let mut used_elsewhere: FxHashSet<&str> = FxHashSet::default();
+        let mut mark_used = |iri: &str| -> Result<(), Error> {
+            if let Some((&def_iri, _)) = def_counts.get_key_value(iri)
+                && used_elsewhere.insert(def_iri)
+            {
+                let add = size_of::<&str>() * 2;
+                s.grow(add)?;
+            }
+            Ok(())
+        };
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(128) {
+                poll(s.limits)?;
+            }
+            if !logical(ax) || matches!(ax, K::Declaration(_) | K::DatatypeDefinition(..)) {
+                continue;
+            }
+            visit_axiom_entities(ax, &mut |e| {
+                if let EntityRef::Datatype(d) = e {
+                    mark_used(d)?;
+                }
+                Ok::<(), Error>(())
+            })?;
+        }
+        let mut eliminated = vec![false; defs.len()];
+        let mut well_formed = vec![false; defs.len()];
+        for (idx, &(_, dt, range)) in defs.iter().enumerate() {
+            let mut left = EXPR_NODES;
+            well_formed[idx] = !crate::vocab::is_builtin_datatype(dt)
+                && def_counts.get(dt).copied().unwrap_or(0) == 1
+                && !used_elsewhere.contains(dt)
+                && range_well_formed(range, &mut left);
+        }
+        // Fixpoint: a definition whose RHS references another defined datatype keeps that
+        // datatype live until the referencing definition is itself eliminated.
+        loop {
+            poll(s.limits)?;
+            let mut rhs_used: FxHashSet<&str> = FxHashSet::default();
+            for (idx, &(_, _, range)) in defs.iter().enumerate() {
+                if !eliminated[idx] {
+                    visit_dr_datatypes(range, &mut |d| {
+                        if def_counts.contains_key(d) {
+                            rhs_used.insert(d);
+                        }
+                    });
+                }
+            }
+            let mut changed = false;
+            for (idx, &(_, dt, _)) in defs.iter().enumerate() {
+                if !eliminated[idx] && well_formed[idx] && !rhs_used.contains(dt) {
+                    eliminated[idx] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut out = FxHashSet::default();
+        for (idx, &(row_idx, _, _)) in defs.iter().enumerate() {
+            if eliminated[idx] {
+                out.insert(row_idx);
+            }
+        }
+        Ok(out)
+    })();
+    let kept = res.as_ref().map_or(0, |set| {
+        if set.is_empty() {
+            0
+        } else {
+            crate::classify::hash_table_size(set.len(), size_of::<usize>())
+        }
+    });
+    s.meter.settle(mark, 0, kept);
+    res
+}
+
+/// Identifies row indices of `DataPropertyRange(p, DataOneOf(lits))` (`lits.len() >= 2`,
+/// all literals well-typed) that are conservatively eliminable: `p` is singly enumerated,
+/// non-builtin, has no property hierarchy/disjointness/key axioms, and every other logical
+/// occurrence of `p` is downward-monotone (`FunctionalDataProperty`, `DataPropertyRange`,
+/// `DataPropertyDomain`, `NegativeDataPropertyAssertion`, positive `DataAllValuesFrom` /
+/// `DataMaxCardinality`) or exact on `lits` (`DataHasValue(p, lit)` / `DataPropertyAssertion(p, _, lit)`
+/// with `lit ∈ lits`). Every model `M` of `O \ eliminated` extends to a model `M'` of `O`
+/// by setting `p^{M'} = p^M ∩ (Δ × lits^M)`, preserving all class and individual entailments.
+fn eliminable_data_oneof_ranges(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet<usize>, Error> {
+    let mark = s.meter.mark();
+    let res = (|| -> Result<FxHashSet<usize>, Error> {
+        let mut cands: FxHashMap<&str, (usize, &BTreeSet<Literal>, bool)> = FxHashMap::default();
+        let mut dup: FxHashSet<&str> = FxHashSet::default();
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(s.limits)?;
+            }
+            if let K::DataPropertyRange(p, DataRange::OneOf(lits)) = ax
+                && lits.len() >= 2
+                && !matches!(
+                    p.as_str(),
+                    crate::vocab::OWL_TOP_DATA_PROPERTY | crate::vocab::OWL_BOTTOM_DATA_PROPERTY
+                )
+            {
+                let well_typed = lits
+                    .iter()
+                    .all(|l| crate::datatypes::lexical(l.datatype(), l.value()) != Some(false));
+                if !well_typed || cands.contains_key(p.as_str()) {
+                    dup.insert(p.as_str());
+                } else {
+                    s.grow(size_of::<(&str, usize, usize, bool)>() * 2)?;
+                    cands.insert(p.as_str(), (i, lits, true));
+                }
+            }
+        }
+        for p in dup {
+            if let Some(entry) = cands.get_mut(p) {
+                entry.2 = false;
+            }
+        }
+        if cands.values().all(|&(_, _, ok)| !ok) {
+            return Ok(FxHashSet::default());
+        }
+        fn check_ce(
+            e: &C,
+            pos: bool,
+            left: &mut usize,
+            cands: &mut FxHashMap<&str, (usize, &BTreeSet<Literal>, bool)>,
+        ) -> bool {
+            let Some(next) = left.checked_sub(1) else {
+                return false;
+            };
+            *left = next;
+            match e {
+                C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                    cs.iter().all(|c| check_ce(c, pos, left, cands))
+                }
+                C::ObjectComplementOf(c) => check_ce(c, !pos, left, cands),
+                C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
+                    check_ce(f, pos, left, cands)
+                }
+                C::ObjectMinCardinality(_, _, Some(f)) => check_ce(f, pos, left, cands),
+                C::ObjectMaxCardinality(_, _, Some(f)) => check_ce(f, !pos, left, cands),
+                C::ObjectExactCardinality(_, _, Some(f)) => {
+                    check_ce(f, true, left, cands) && check_ce(f, false, left, cands)
+                }
+                C::DataHasValue(p, lit) => {
+                    if let Some((_, lits, ok)) = cands.get_mut(p.as_str())
+                        && !lits.contains(lit)
+                    {
+                        *ok = false;
+                    }
+                    true
+                }
+                C::DataAllValuesFrom(ps, _) => {
+                    if !pos {
+                        for p in ps {
+                            if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                                *ok = false;
+                            }
+                        }
+                    }
+                    true
+                }
+                C::DataMaxCardinality(_, p, _) => {
+                    if !pos && let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                        *ok = false;
+                    }
+                    true
+                }
+                C::DataSomeValuesFrom(ps, _) => {
+                    for p in ps {
+                        if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                            *ok = false;
+                        }
+                    }
+                    true
+                }
+                C::DataMinCardinality(_, p, _) | C::DataExactCardinality(_, p, _) => {
+                    if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                        *ok = false;
+                    }
+                    true
+                }
+                _ => true,
+            }
+        }
+        for (i, &ax) in rows.iter().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(s.limits)?;
+            }
+            if !logical(ax) || matches!(ax, K::Declaration(_)) {
+                continue;
+            }
+            match ax {
+                K::FunctionalDataProperty(_)
+                | K::DataPropertyRange(_, _)
+                | K::NegativeDataPropertyAssertion(..) => {}
+                K::DataPropertyAssertion(p, _, lit) => {
+                    if let Some((_, lits, ok)) = cands.get_mut(p.as_str())
+                        && !lits.contains(lit)
+                    {
+                        *ok = false;
+                    }
+                }
+                K::SubDataPropertyOf(a, b) => {
+                    for p in [a, b] {
+                        if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                            *ok = false;
+                        }
+                    }
+                }
+                K::EquivalentDataProperties(ps) => {
+                    for p in ps.iter() {
+                        if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                            *ok = false;
+                        }
+                    }
+                }
+                K::DisjointDataProperties(ps) => {
+                    for p in ps.iter() {
+                        if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                            *ok = false;
+                        }
+                    }
+                }
+                K::HasKey(c, _, dps) => {
+                    for p in dps.iter() {
+                        if let Some((_, _, ok)) = cands.get_mut(p.as_str()) {
+                            *ok = false;
+                        }
+                    }
+                    let mut left = EXPR_NODES;
+                    if !check_ce(c, false, &mut left, &mut cands) {
+                        return Ok(FxHashSet::default());
+                    }
+                }
+                K::SubClassOf(l, r) => {
+                    let mut left = EXPR_NODES;
+                    if !check_ce(l, false, &mut left, &mut cands)
+                        || !check_ce(r, true, &mut left, &mut cands)
+                    {
+                        return Ok(FxHashSet::default());
+                    }
+                }
+                K::EquivalentClasses(cs) => {
+                    let mut left = EXPR_NODES;
+                    for c in cs {
+                        if !check_ce(c, true, &mut left, &mut cands)
+                            || !check_ce(c, false, &mut left, &mut cands)
+                        {
+                            return Ok(FxHashSet::default());
+                        }
+                    }
+                }
+                K::DisjointClasses(cs) => {
+                    let mut left = EXPR_NODES;
+                    for c in cs.iter() {
+                        if !check_ce(c, false, &mut left, &mut cands) {
+                            return Ok(FxHashSet::default());
+                        }
+                    }
+                }
+                K::DisjointUnion(_, cs) => {
+                    let mut left = EXPR_NODES;
+                    for c in cs.iter() {
+                        if !check_ce(c, true, &mut left, &mut cands)
+                            || !check_ce(c, false, &mut left, &mut cands)
+                        {
+                            return Ok(FxHashSet::default());
+                        }
+                    }
+                }
+                K::ObjectPropertyDomain(_, c)
+                | K::ObjectPropertyRange(_, c)
+                | K::DataPropertyDomain(_, c)
+                | K::ClassAssertion(c, _) => {
+                    let mut left = EXPR_NODES;
+                    if !check_ce(c, true, &mut left, &mut cands) {
+                        return Ok(FxHashSet::default());
+                    }
+                }
+                _ => {
+                    let _ = visit_axiom_entities(ax, &mut |e| {
+                        if let EntityRef::DataProperty(p) = e
+                            && let Some((_, _, ok)) = cands.get_mut(p.as_str())
+                        {
+                            *ok = false;
+                        }
+                        Ok::<(), Error>(())
+                    });
+                }
+            }
+        }
+        let mut out = FxHashSet::default();
+        for &(row_idx, _, ok) in cands.values() {
+            if ok {
+                out.insert(row_idx);
+            }
+        }
+        Ok(out)
+    })();
+    let kept = res.as_ref().map_or(0, |set| {
+        if set.is_empty() {
+            0
+        } else {
+            crate::classify::hash_table_size(set.len(), size_of::<usize>())
+        }
+    });
+    s.meter.settle(mark, 0, kept);
+    res
 }
 
 /// The named types of a run as pairs of an individual and a node of `tax`, sorted. With
@@ -1452,6 +1965,78 @@ impl Cap {
         Ok(Some(extra))
     }
 
+    /// The lower-bound nodes that the folded bounds still add to some row or to the
+    /// types of some individual, ordered by descending frequency so high-impact targets
+    /// are shunned first.
+    fn extra_by_freq(
+        &self,
+        low: &Taxonomy,
+        rows: &Closure,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let Some(mut all) = self.extra_raw(low, rows, s)? else {
+            return Ok(None);
+        };
+        if all.is_empty() {
+            return Ok(Some(all));
+        }
+        sort(&mut all, s.limits)?;
+        let mut counts: Vec<(usize, u32)> = Vec::new();
+        let mut i = 0usize;
+        while i < all.len() {
+            let v = all[i];
+            let mut j = i + 1;
+            while j < all.len() && all[j] == v {
+                j += 1;
+            }
+            s.push(&mut counts, (j - i, v))?;
+            i = j;
+        }
+        s.meter.free(vec_bytes(&all));
+        drop(all);
+        counts.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut out = Vec::new();
+        for &(_, v) in &counts {
+            s.push(&mut out, v)?;
+        }
+        s.meter.free(vec_bytes(&counts));
+        Ok(Some(out))
+    }
+
+    fn extra_raw(
+        &self,
+        low: &Taxonomy,
+        rows: &Closure,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        let mut extra = Vec::new();
+        for (x, node) in low.nodes().iter().enumerate() {
+            let x = x as u32;
+            if x == rows.bottom || node.classes.is_empty() {
+                continue;
+            }
+            if let Some(v) = &self.extras[x as usize] {
+                for &l in v {
+                    if !s.spend(1)? {
+                        s.meter.free(vec_bytes(&extra));
+                        return Ok(None);
+                    }
+                    s.push(&mut extra, l)?;
+                }
+            }
+        }
+        if let Some(et) = &self.extra_types {
+            for &p in et {
+                if !s.spend(1)? {
+                    s.meter.free(vec_bytes(&extra));
+                    return Ok(None);
+                }
+                s.push(&mut extra, (p & u32::MAX as u64) as u32)?;
+            }
+        }
+        Ok(Some(extra))
+    }
+
     /// The lower-bound nodes that the folded bounds still add to the types of some
     /// individual, sorted.
     fn ind_extra(&self, s: &Scratch<'_>) -> Result<Option<Vec<u32>>, Error> {
@@ -1471,6 +2056,33 @@ impl Cap {
 
     fn is_unsat_in_all(&self, node: u32) -> bool {
         self.extras[node as usize].is_none()
+    }
+
+    /// Summary of remaining open obligations in `cap`:
+    /// `(unsat_in_all_nodes, open_sat_nodes, total_extra_class_pairs, extra_types_len)`.
+    fn open_work(&self, low: &Taxonomy, rows: &Closure) -> (usize, usize, usize, usize) {
+        if self.count == 0 {
+            return (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+        }
+        let mut unsat = 0usize;
+        let mut open_sat = 0usize;
+        let mut pairs = 0usize;
+        for (x, node) in low.nodes().iter().enumerate() {
+            let x = x as u32;
+            if x == rows.bottom || node.classes.is_empty() {
+                continue;
+            }
+            match &self.extras[x as usize] {
+                None => unsat += 1,
+                Some(v) if !v.is_empty() => {
+                    open_sat += 1;
+                    pairs = pairs.saturating_add(v.len());
+                }
+                Some(_) => {}
+            }
+        }
+        let ind_pairs = self.extra_types.as_ref().map_or(0, Vec::len);
+        (unsat, open_sat, pairs, ind_pairs)
     }
 
     fn free(&mut self, meter: &Meter<'_>) {
@@ -1665,8 +2277,89 @@ pub(super) fn classify(
         return Ok(Some(ans));
     }
     let limits = session.limits;
+    let initial_retained =
+        sat.pre_plan_live_bytes_poll(session.held.saturating_add(held), limits)?;
+    // When the fallback ran with `horn_defer = true` (e.g. after `counting_over` -> Horn
+    // deferral, where `classify/mod.rs` did not shed `sat`), `sat` can occupy more than a
+    // quarter of `bounds_limit`, leaving too little headroom for even the initial lower
+    // bound beside it. Shed `sat` locally when there is no tight deadline and restore its
+    // exact deferred-Horn fallback state if bounds decline.
+    let local_shed = fallback_consistent
+        && session.defer.get()
+        && sat.index.is_some()
+        && limits.deadline.is_none()
+        && limits.max_memory.is_some_and(|m| initial_retained > m / 4);
+    let saved_meta = if local_shed {
+        let meta = (
+            sat.query_cache_parent.clone(),
+            sat.distinct_axioms,
+            sat.incremental_intent,
+            sat.no_counting,
+        );
+        sat.kept = None;
+        sat.reset_empty();
+        sat.query_cache_parent = meta.0.clone();
+        sat.distinct_axioms = meta.1;
+        sat.incremental_intent = meta.2;
+        sat.no_counting = meta.3;
+        Some(meta)
+    } else {
+        None
+    };
+    let retained = if local_shed {
+        sat.pre_plan_live_bytes_poll(session.held.saturating_add(held), limits)?
+    } else {
+        initial_retained
+    };
+    let result = classify_inner(sat, rows, session, retained, fallback_consistent, effort);
+    if local_shed
+        && matches!(
+            result,
+            Ok(None) | Err(Error::Memory { .. } | Error::Timeout)
+        )
+    {
+        let mut restore_peak = session.peak.get();
+        let restore_limits = Limits {
+            deadline: None,
+            ..limits.clone()
+        };
+        sat.kept = None;
+        sat.reset_empty();
+        sat.skip_dl = true;
+        sat.horn_defer = true;
+        let _ = sat.run(
+            rows,
+            None,
+            session.held,
+            &restore_limits,
+            session.admitted,
+            &mut restore_peak,
+            false,
+            AttemptProvenance::Ineligible,
+        );
+        sat.horn_defer = false;
+        sat.skip_dl = false;
+        if let Some((qcp, distinct, inc_intent, no_counting)) = saved_meta {
+            sat.query_cache_parent = qcp;
+            sat.distinct_axioms = distinct;
+            sat.incremental_intent = inc_intent;
+            sat.no_counting = no_counting;
+        }
+        session.peak.set(restore_peak);
+    }
+    result
+}
+
+fn classify_inner(
+    sat: &mut Saturation,
+    rows: &[&K],
+    session: &Session<'_>,
+    retained: usize,
+    fallback_consistent: bool,
+    effort: &mut Effort,
+) -> Result<Option<(bool, Taxonomy, Stats)>, Error> {
+    let limits = session.limits;
     let start = Instant::now();
-    let retained = sat.pre_plan_live_bytes_poll(session.held.saturating_add(held), limits)?;
     let accept = |n| {
         retained
             .checked_add(n)
@@ -1683,6 +2376,20 @@ pub(super) fn classify(
             .saturating_sub(session.held)
             .saturating_add(meter.mark())
     };
+
+    // Soundly eliminate fresh, singly-defined, unused datatypes before splitting into
+    // Horn base and non-Horn triggers: every model of the remaining ontology extends to
+    // the full ontology by interpreting each eliminated datatype as its defining range.
+    let mut eliminated_datatypes = unused_datatype_definitions(rows, &s)?;
+    let eliminated_data_oneof = eliminable_data_oneof_ranges(rows, &s)?;
+    if !eliminated_data_oneof.is_empty() {
+        let extra_bytes = crate::classify::hash_table_size(
+            eliminated_datatypes.len() + eliminated_data_oneof.len(),
+            size_of::<usize>(),
+        );
+        s.grow(extra_bytes)?;
+        eliminated_datatypes.extend(eliminated_data_oneof);
+    }
 
     // the axioms that every bound keeps, those it rewrites, and the names of the latter
     let mut base: Vec<&K> = Vec::new();
@@ -1701,7 +2408,7 @@ pub(super) fn classify(
         if i.is_multiple_of(128) {
             poll(limits)?;
         }
-        if !logical(ax) {
+        if !logical(ax) || eliminated_datatypes.contains(&i) {
             continue;
         }
         let horn = matches!(ax, K::Declaration(_)) || dl::is_horn_polled(ax, &mut || poll(limits))?;
@@ -1768,7 +2475,7 @@ pub(super) fn classify(
             s.push(&mut triggers, ax)?;
         }
     }
-    if triggers.is_empty() {
+    if triggers.is_empty() && eliminated_datatypes.is_empty() {
         return Ok(None);
     }
     for v in [&mut individuals, &mut mentioned] {
@@ -1794,18 +2501,48 @@ pub(super) fn classify(
         )?;
     }
     drop((classes, mentioned));
+    // Horn normalization lowers `ObjectPropertyAssertion(p, a, b)` only in the forward
+    // direction (`{a} ⊑ ∃p.{b}`). When the ontology has inverse, symmetric, inverse-
+    // functional, or disjunctive-range object properties, also emit the equivalent
+    // `ObjectPropertyAssertion(p⁻, b, a)` so Horn lower/upper bounds and final realization
+    // fire inverse-role domains and sub-properties on `b`.
+    let needs_inv_assertions = rows.iter().any(|ax| {
+        matches!(
+            ax,
+            K::InverseObjectProperties(..)
+                | K::SymmetricObjectProperty(_)
+                | K::InverseFunctionalObjectProperty(_)
+        )
+    }) || triggers
+        .iter()
+        .any(|ax| matches!(ax, K::ObjectPropertyRange(..)));
+    if needs_inv_assertions {
+        for &ax in &base {
+            if let K::ObjectPropertyAssertion(p, a, b) = ax
+                && !matches!(
+                    p.named().as_str(),
+                    crate::vocab::OWL_TOP_OBJECT_PROPERTY
+                        | crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY
+                )
+            {
+                let inv_ax = K::ObjectPropertyAssertion(p.inverse(), b.clone(), a.clone());
+                s.grow(dl_reduce::axiom_retained_heap_bytes(&inv_ax))?;
+                s.push(&mut names, inv_ax)?;
+            }
+        }
+    }
     for k in &names {
         s.push(&mut base, k)?;
     }
 
     // whether a run of Tier D counts, which only the run on a fallback's axioms does not
     let counting = Cell::new(true);
-    let run_on = |first: &[&K],
-                  owned: &[K],
-                  extra: &[K],
-                  horn: bool,
-                  runs: &mut usize|
-     -> Result<Option<Ran<'_>>, Error> {
+    let run_on_outcome = |first: &[&K],
+                          owned: &[K],
+                          extra: &[K],
+                          horn: bool,
+                          runs: &mut usize|
+     -> Result<RunOutcome<'_>, Error> {
         let len = first.len() + owned.len() + extra.len();
         let bytes = len * size_of::<&K>();
         s.grow(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
@@ -1814,11 +2551,13 @@ pub(super) fn classify(
         refs.extend(owned.iter());
         refs.extend(extra.iter());
         let with = beside(&meter);
-        let answer = component(session, &refs, with, horn, counting.get(), runs);
+        let answer = component_outcome(session, &refs, with, horn, counting.get(), runs);
         drop(refs);
         meter.free(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>());
-        let Some((sat, ok, tax, stats)) = answer? else {
-            return Ok(None);
+        let (sat, ok, tax, stats) = match answer? {
+            ComponentOutcome::Done(sat, ok, tax, stats) => (sat, ok, tax, stats),
+            ComponentOutcome::Declined => return Ok(RunOutcome::Declined),
+            ComponentOutcome::Memory => return Ok(RunOutcome::Memory),
         };
         // The run counts what it keeps above the bytes it was given, the session's and
         // `with`, and its taxonomy within that. The rest is the saturation's state.
@@ -1833,7 +2572,18 @@ pub(super) fn classify(
             meter: s.meter,
             bytes: state,
         };
-        Ok(Some((Live { sat, held }, ok, tax, stats, with)))
+        Ok(RunOutcome::Done((Live { sat, held }, ok, tax, stats, with)))
+    };
+    let run_on = |first: &[&K],
+                  owned: &[K],
+                  extra: &[K],
+                  horn: bool,
+                  runs: &mut usize|
+     -> Result<Option<Ran<'_>>, Error> {
+        match run_on_outcome(first, owned, extra, horn, runs)? {
+            RunOutcome::Done(ran) => Ok(Some(ran)),
+            RunOutcome::Declined | RunOutcome::Memory => Ok(None),
+        }
     };
     let run = |owned: &[K], extra: &[K], horn: bool, runs: &mut usize| {
         run_on(&base, owned, extra, horn, runs)
@@ -1873,8 +2623,18 @@ pub(super) fn classify(
         Ok(Some((consistent, tax, stats)))
     };
 
+    // If unused singly-defined datatype elimination removed every non-Horn axiom, `base`
+    // is already an exact Horn equivalent of the ontology and one Horn run certifies it.
+    if triggers.is_empty() {
+        let Some((answer, consistent, tax, stats, with)) = run(&[], &[], true, &mut effort.runs)?
+        else {
+            return Ok(None);
+        };
+        return finish(sat, answer, consistent, tax, stats, with);
+    }
+
     // the first lower bound
-    let Some((mut lower, _)) = variant(&triggers, false, 0, None, &s)? else {
+    let Some((mut lower, _)) = variant(&triggers, false, 0, None, None, &s)? else {
         return Ok(None);
     };
     let Some((low, consistent, mut low_tax, low_stats, low_with)) =
@@ -1965,17 +2725,31 @@ pub(super) fn classify(
     let skip_plain_uppers = guardable && split::has_counted_pair(&triggers);
     let mut picks = usize::from(!skip_plain_uppers);
     let mut pick = 0;
+    let mut seen_plain = SeenUppers::new(&meter);
     while pick < picks {
-        let Some((owned, width)) = variant(&triggers, true, pick, None, &s)? else {
+        let Some((mut owned, width)) = variant(&triggers, true, pick, None, None, &s)? else {
             break;
         };
         picks = width.clamp(1, UPPERS);
         pick += 1;
-        let answer = run(&owned, &[], true, &mut effort.runs)?;
-        meter.free(heap(&owned) + vec_bytes(&owned));
-        drop(owned);
-        let Some((up, true, tax, _, _)) = answer else {
+        let owned_before_heap = heap(&owned);
+        let owned_before_vec = vec_bytes(&owned);
+        sort(&mut owned, limits)?;
+        owned.dedup();
+        let owned_after_heap = heap(&owned);
+        meter.free(owned_before_heap.saturating_sub(owned_after_heap));
+        if !seen_plain.insert_if_new(&owned, &s)? {
+            meter.free(owned_after_heap + owned_before_vec);
+            drop(owned);
             continue;
+        }
+        let outcome = run_on_outcome(&base, &owned, &[], true, &mut effort.runs)?;
+        meter.free(owned_after_heap + owned_before_vec);
+        drop(owned);
+        let (up, _, tax, _, _) = match outcome {
+            RunOutcome::Done(ran) if ran.1 => ran,
+            RunOutcome::Done(_) | RunOutcome::Declined => continue,
+            RunOutcome::Memory => break,
         };
         let from = meter.mark();
         s.grow(tax.estimated_bytes())?;
@@ -2001,6 +2775,7 @@ pub(super) fn classify(
             },
         )?;
     }
+    drop(seen_plain);
 
     // refine the lower bound by the classes it proved above every disjunct of a union.
     // Without an upper bound nothing proves the ontology consistent, and the refined
@@ -2027,7 +2802,7 @@ pub(super) fn classify(
             s: &s,
             stopped: RefCell::new(None),
         };
-        let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), &s)? else {
+        let Some((refined, _)) = variant(&triggers, false, 0, Some(&common), None, &s)? else {
             return Ok(None);
         };
         let Some(mut refined) = split::counts(rows, refined, &low_tax, &low_rows, &s)? else {
@@ -2180,7 +2955,9 @@ pub(super) fn classify(
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
-            let Some(heads) = split::heads(&triggers, !slots.is_empty(), &s)? else {
+            let allow_dr_unions = !slots.is_empty() || rows.len() > FULL_TABLEAU_CAP;
+            let Some(heads) = split::heads(&triggers, !slots.is_empty(), allow_dr_unions, &s)?
+            else {
                 return Ok(None);
             };
             if slots.is_empty() && heads.is_empty() {
@@ -2215,11 +2992,30 @@ pub(super) fn classify(
             } else {
                 1
             };
-            let run_split = |pick: usize,
-                             shun: Option<&[u64]>,
-                             cap: &mut Cap,
-                             runs: &mut usize|
-             -> Result<Option<usize>, Error> {
+            let mut seen_split = SeenUppers::new(&meter);
+            enum SplitRun {
+                Ran {
+                    width: usize,
+                    folded: bool,
+                    shrunk: bool,
+                    this_unsat: usize,
+                },
+                Duplicate {
+                    width: usize,
+                },
+                Stop,
+            }
+            let mut run_split = |pick: usize,
+                                 variant_pick: usize,
+                                 shun: Option<&[u64]>,
+                                 variant_shun: Option<&[u64]>,
+                                 global_rot: Option<split::RotSpec<'_>>,
+                                 root_alt_mode: Option<split::RootAltPick<'_>>,
+                                 cap: &mut Cap,
+                                 runs: &mut usize|
+             -> Result<SplitRun, Error> {
+                let mut alt_zones = Vec::new();
+                let parted_root = root_alt_mode.map(|mode| (mode, &mut alt_zones));
                 let Some(parted) = split::parted(
                     &triggers,
                     &slots,
@@ -2227,57 +3023,137 @@ pub(super) fn classify(
                     &plain,
                     pick,
                     shun.map(|bits| (&low_tax, &low_rows, bits)),
+                    global_rot,
+                    parted_root,
+                    allow_dr_unions,
                     &s,
                 )?
                 else {
-                    return Ok(None);
+                    return Ok(SplitRun::Stop);
                 };
+                if root_alt_mode.is_some() && !alt_zones.iter().any(|&b| b) {
+                    meter.free(heap(&parted) + vec_bytes(&parted));
+                    drop(parted);
+                    return Ok(SplitRun::Duplicate { width: 1 });
+                }
                 s.grow(parted.len() * size_of::<&K>())?;
                 let refs: Vec<&K> = parted.iter().collect();
-                let Some((owned, width)) = variant(&refs, true, pick, None, &s)? else {
-                    return Ok(None);
+                let Some((mut owned, width)) = variant(
+                    &refs,
+                    true,
+                    variant_pick,
+                    None,
+                    variant_shun.map(|bits| (&low_tax, &low_rows, bits)),
+                    &s,
+                )?
+                else {
+                    return Ok(SplitRun::Stop);
                 };
                 meter.free(refs.len() * size_of::<&K>() + heap(&parted) + vec_bytes(&parted));
                 drop(refs);
                 drop(parted);
+                let owned_before_heap = heap(&owned);
+                let owned_before_vec = vec_bytes(&owned);
+                sort(&mut owned, limits)?;
+                owned.dedup();
+                let owned_after_heap = heap(&owned);
+                meter.free(owned_before_heap.saturating_sub(owned_after_heap));
+                if root_alt_mode.is_none() && !seen_split.insert_if_new(&owned, &s)? {
+                    meter.free(owned_after_heap + owned_before_vec);
+                    drop(owned);
+                    return Ok(SplitRun::Duplicate { width });
+                }
+                let root_alt_cfg = root_alt_mode.map(|_| {
+                    let n = low_tax.nodes().len();
+                    let mut open_nodes = vec![false; n];
+                    for (x, slot) in cap.extras.iter().enumerate() {
+                        if x != low_rows.bottom as usize
+                            && x != low_rows.top as usize
+                            && slot.as_ref().is_none_or(|v| !v.is_empty())
+                        {
+                            open_nodes[x] = true;
+                        }
+                    }
+                    let mut open_ancestors = open_nodes.clone();
+                    for (x, &is_open) in open_nodes.iter().enumerate() {
+                        if is_open {
+                            for &m in low_rows.above[x].iter() {
+                                open_ancestors[m as usize] = true;
+                            }
+                        }
+                    }
+                    split::RootAlt {
+                        alt_zones,
+                        open_nodes,
+                        open_ancestors,
+                    }
+                });
                 let Some(marked) = split::marked(
                     &held,
                     &owned,
                     &slots,
                     &plain,
+                    root_alt_cfg.as_ref(),
                     &individuals,
                     &low_types,
                     &nameless,
                     &s,
                 )?
                 else {
-                    return Ok(None);
+                    meter.free(owned_after_heap + owned_before_vec);
+                    return Ok(SplitRun::Stop);
                 };
-                let answer = run_on(&marked.kept, &marked.owned, &[], true, runs)?;
+                let outcome = run_on_outcome(&marked.kept, &marked.owned, &[], true, runs)?;
                 meter
                     .free(heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept));
                 drop(marked);
-                meter.free(heap(&owned) + vec_bytes(&owned));
+                meter.free(owned_after_heap + owned_before_vec);
                 drop(owned);
-                let Some((up, true, tax, _, _)) = answer else {
-                    return Ok(Some(width));
+                let (up, _, tax, _, _) = match outcome {
+                    RunOutcome::Done(ran) if ran.1 => ran,
+                    RunOutcome::Done(_) => {
+                        return Ok(SplitRun::Ran {
+                            width,
+                            folded: false,
+                            shrunk: false,
+                            this_unsat: usize::MAX,
+                        });
+                    }
+                    RunOutcome::Declined => {
+                        return Ok(SplitRun::Ran {
+                            width,
+                            folded: false,
+                            shrunk: false,
+                            this_unsat: usize::MAX,
+                        });
+                    }
+                    RunOutcome::Memory => {
+                        return Ok(SplitRun::Stop);
+                    }
                 };
                 // the bound proves the ontology consistent from a model with an element
                 // of a probe, which an ontology without an individual needs
                 if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
                     == tax.node_of_iri(crate::vocab::OWL_NOTHING)
                 {
-                    return Ok(Some(width));
+                    return Ok(SplitRun::Ran {
+                        width,
+                        folded: false,
+                        shrunk: false,
+                        this_unsat: usize::MAX,
+                    });
                 }
+                let before_count = cap.count;
+                let before_work = cap.open_work(&low_tax, &low_rows);
                 let state = up.held.bytes;
                 let base_mark = meter.mark().saturating_sub(state);
                 s.grow(tax.estimated_bytes())?;
                 let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
-                    return Ok(None);
+                    return Ok(SplitRun::Stop);
                 };
                 drop(up);
                 let Some(rows) = closure(&tax, true, &s)? else {
-                    return Ok(None);
+                    return Ok(SplitRun::Stop);
                 };
                 let upper = Upper {
                     tax,
@@ -2289,82 +3165,627 @@ pub(super) fn classify(
                     bytes: 0,
                 };
                 let cap_at = cap.bytes;
+                let this_unsat = upper.tax.node(upper.rows.bottom as usize).classes.len();
                 let folded = cap.fold(&upper, &low_tax, &low_rows, &low_types, &s)?;
                 drop(upper);
                 cap.settle_meter(base_mark, cap_at, &meter);
                 if !folded {
-                    return Ok(None);
+                    return Ok(SplitRun::Stop);
                 }
                 cap.split += 1;
-                Ok(Some(width))
+                let after_work = cap.open_work(&low_tax, &low_rows);
+                let shrunk = before_count == 0
+                    || after_work.0 < before_work.0
+                    || after_work.1 < before_work.1
+                    || after_work.2 < before_work.2
+                    || after_work.3 < before_work.3;
+                Ok(SplitRun::Ran {
+                    width,
+                    folded: true,
+                    shrunk,
+                    this_unsat,
+                })
             };
             let closed =
                 |cap: &Cap| cap.count > 0 && !cap.apart() && !cap.has_open(&low_tax, &low_rows);
             let mut picks = 1;
             let mut pick = 0;
             let initial_picks = if split::covers(&heads) { 2 } else { UPPERS };
-            while pick < picks.min(initial_picks) {
-                let Some(width) = run_split(pick, None, cap, runs)? else {
-                    break;
-                };
-                picks = width.clamp(1, UPPERS).max(orders);
-                pick += 1;
-                if closed(cap) {
+            let mut stalled_split = false;
+            let mut best_pick = 0usize;
+            let mut best_unsat = usize::MAX;
+            let mut best_width = 1usize;
+            let mut unsat_no_shrink = 0usize;
+            // First run `0..initial_picks`, and if many classes remain `unsat_in_all`,
+            // advance through phase-breaking cover picks (`pick >= 2`) until `unsat_in_all`
+            // drops to 0 or plateaus, tracking `best_pick` (the pick with the fewest
+            // bottom-collapsed classes) so shunning flips open unions without re-triggering
+            // unrelated cross-union clashes.
+            while pick < picks {
+                let need_unsat_break = split::covers(&heads)
+                    && cap.count > 0
+                    && cap.open_work(&low_tax, &low_rows).0 > 0;
+                if pick >= initial_picks && (!need_unsat_break || unsat_no_shrink >= 1) {
                     break;
                 }
+                let prev_unsat = cap.open_work(&low_tax, &low_rows).0;
+                let cur_pick = pick;
+                match run_split(cur_pick, cur_pick, None, None, None, None, cap, runs)? {
+                    SplitRun::Stop => {
+                        stalled_split = true;
+                        break;
+                    }
+                    SplitRun::Duplicate { width } => {
+                        picks = width.clamp(1, UPPERS).max(orders);
+                        best_width = best_width.max(width);
+                        pick += 1;
+                    }
+                    SplitRun::Ran {
+                        width,
+                        folded,
+                        shrunk,
+                        this_unsat,
+                    } => {
+                        picks = width.clamp(1, UPPERS).max(orders);
+                        best_width = best_width.max(width);
+                        pick += 1;
+                        if folded && this_unsat < best_unsat {
+                            best_unsat = this_unsat;
+                            best_pick = cur_pick;
+                        }
+                        if closed(cap) {
+                            break;
+                        }
+                        let cur_unsat = cap.open_work(&low_tax, &low_rows).0;
+                        if pick > initial_picks {
+                            if cur_unsat < prev_unsat {
+                                unsat_no_shrink = 0;
+                            } else {
+                                unsat_no_shrink += 1;
+                            }
+                        } else if cap.count > 0 && pick >= 2 && folded && !shrunk && cur_unsat == 0
+                        {
+                            stalled_split = true;
+                            break;
+                        }
+                    }
+                }
             }
-            // Bounds whose guarded unions avoid the classes that the bounds in hand still
-            // add to a row or to the types of an individual. Run before extra unshunned
-            // cover picks so binary unions close in 2-3 split runs.
-            if split::covers(&heads) && cap.count > 0 && !closed(cap) {
-                let words = low_tax.nodes().len().div_ceil(64);
-                let mut prev_extra: Vec<u32> = Vec::new();
-                let mut single_idx = 0usize;
-                for turn in 0..4 {
+            // Sweep nested-union `variant` picks when there are no guarded top-level union
+            // covers (when covers exist, Phase 2A/2B already sweep `vp` alongside rotation).
+            if !stalled_split
+                && !split::covers(&heads)
+                && best_width > 1
+                && cap.count > 0
+                && !closed(cap)
+            {
+                let sweep_max = best_width.min(UPPERS);
+                let mut vp_no_shrink = 0usize;
+                for vp in 0..sweep_max {
                     if closed(cap) {
                         break;
                     }
-                    let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
-                        return Ok(None);
-                    };
-                    if extra.is_empty() {
-                        meter.free(vec_bytes(&extra));
-                        break;
+                    if vp == best_pick {
+                        continue;
                     }
-                    let unchanged = turn > 0 && extra == prev_extra;
-                    if unchanged && (extra.len() <= 1 || single_idx >= extra.len()) {
-                        meter.free(vec_bytes(&extra));
-                        break;
-                    }
-                    meter.free(vec_bytes(&prev_extra));
-                    prev_extra = extra;
-                    s.grow(words * size_of::<u64>())?;
-                    let mut shun = vec![0u64; words];
-                    if unchanged {
-                        let l = prev_extra[single_idx];
-                        single_idx += 1;
-                        shun[l as usize / 64] |= 1 << (l as usize % 64);
-                    } else {
-                        single_idx = 0;
-                        for &l in &prev_extra {
-                            shun[l as usize / 64] |= 1 << (l as usize % 64);
+                    match run_split(best_pick, vp, None, None, None, None, cap, runs)? {
+                        SplitRun::Stop => {
+                            stalled_split = true;
+                            break;
+                        }
+                        SplitRun::Duplicate { .. } => {}
+                        SplitRun::Ran {
+                            folded,
+                            shrunk,
+                            this_unsat,
+                            ..
+                        } => {
+                            if folded && this_unsat < best_unsat {
+                                best_unsat = this_unsat;
+                            }
+                            if shrunk {
+                                vp_no_shrink = 0;
+                            } else {
+                                vp_no_shrink += 1;
+                                if vp_no_shrink >= 2 {
+                                    break;
+                                }
+                            }
                         }
                     }
-                    let added = run_split(pick + turn, Some(&shun), cap, runs)?;
-                    meter.free(words * size_of::<u64>());
-                    if added.is_none() {
-                        break;
+                }
+            }
+            // Phase 2: Coherent hierarchy-consistent union rotation (global safe units, then
+            // root-only alternate probes for any poison units, then a bounded target-shun
+            // fallback if a large residual or unsat-in-all set still remains).
+            if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
+                let words = low_tax.nodes().len().div_ceil(64);
+                let max_rot = split::max_union_group_size(&heads).clamp(2, 6);
+                let units = split::rotation_units(&heads, &low_tax, &low_rows);
+                // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
+                // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick
+                // + rot` so nested unions inside existentials rotate in lockstep). If a rotation
+                // triggers a global collapse (`this_unsat > collapse_thresh`), binary-bisect the
+                // active units to pinpoint and quarantine the 1–3 poison units while immediately
+                // folding every non-collapsing half into `cap`.
+                let mut poison_unit = vec![false; units.len()];
+                let build_mask = |unit_idxs: &[usize]| -> Vec<bool> {
+                    let mut m = vec![false; heads.len()];
+                    for &u in unit_idxs {
+                        for &c in &units[u] {
+                            m[c] = true;
+                        }
+                    }
+                    m
+                };
+                if !units.is_empty() {
+                    let mut isolate_runs = 0usize;
+                    const MAX_ISOLATE_RUNS: usize = 28;
+                    const MAX_ISOLATE_PER_ROT: usize = 16;
+                    let mut rot_no_shrink = 0usize;
+                    for rot in 0..max_rot {
+                        if stalled_split || closed(cap) {
+                            break;
+                        }
+                        let active: Vec<usize> = split::changed_rotation_units(
+                            &heads, &units, best_pick, rot, &low_tax, &low_rows,
+                        )
+                        .into_iter()
+                        .filter(|&u| !poison_unit[u])
+                        .collect();
+                        if active.is_empty() {
+                            continue;
+                        }
+                        let collapse_thresh = best_unsat
+                            .saturating_mul(4)
+                            .max(best_unsat.saturating_add(256))
+                            .max(512);
+                        let mask = build_mask(&active);
+                        let spec = split::RotSpec {
+                            rot,
+                            tax: &low_tax,
+                            rows: &low_rows,
+                            active: Some(&mask),
+                        };
+                        let vp = rot;
+                        let res =
+                            run_split(best_pick, vp, None, None, Some(spec), None, cap, runs)?;
+                        match res {
+                            SplitRun::Stop => {
+                                stalled_split = true;
+                                break;
+                            }
+                            SplitRun::Duplicate { .. } => {}
+                            SplitRun::Ran {
+                                folded,
+                                shrunk,
+                                this_unsat,
+                                ..
+                            } => {
+                                let collapsed = !folded || this_unsat > collapse_thresh;
+                                if collapsed && active.len() > 1 && isolate_runs < MAX_ISOLATE_RUNS
+                                {
+                                    let mut rot_iso = 0usize;
+                                    let mut queue: std::collections::VecDeque<Vec<usize>> =
+                                        std::collections::VecDeque::new();
+                                    let mid = active.len() / 2;
+                                    queue.push_back(active[..mid].to_vec());
+                                    queue.push_back(active[mid..].to_vec());
+                                    let mut bisected_shrunk = shrunk;
+                                    while let Some(grp) = queue.pop_front() {
+                                        if stalled_split
+                                            || closed(cap)
+                                            || isolate_runs >= MAX_ISOLATE_RUNS
+                                            || rot_iso >= MAX_ISOLATE_PER_ROT
+                                        {
+                                            break;
+                                        }
+                                        let hmask = build_mask(&grp);
+                                        let hspec = split::RotSpec {
+                                            rot,
+                                            tax: &low_tax,
+                                            rows: &low_rows,
+                                            active: Some(&hmask),
+                                        };
+                                        isolate_runs += 1;
+                                        rot_iso += 1;
+                                        match run_split(
+                                            best_pick,
+                                            vp,
+                                            None,
+                                            None,
+                                            Some(hspec),
+                                            None,
+                                            cap,
+                                            runs,
+                                        )? {
+                                            SplitRun::Stop => {
+                                                stalled_split = true;
+                                                break;
+                                            }
+                                            SplitRun::Duplicate { .. } => {}
+                                            SplitRun::Ran {
+                                                folded: hf,
+                                                shrunk: hs,
+                                                this_unsat: hu,
+                                                ..
+                                            } => {
+                                                if hs {
+                                                    bisected_shrunk = true;
+                                                }
+                                                let hcoll = !hf || hu > collapse_thresh;
+                                                if hcoll {
+                                                    if grp.len() == 1 {
+                                                        poison_unit[grp[0]] = true;
+                                                    } else {
+                                                        let hmid = grp.len() / 2;
+                                                        queue.push_back(grp[..hmid].to_vec());
+                                                        queue.push_back(grp[hmid..].to_vec());
+                                                    }
+                                                } else if hf && hu < best_unsat {
+                                                    best_unsat = hu;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if bisected_shrunk {
+                                        rot_no_shrink = 0;
+                                    }
+                                } else if collapsed && active.len() == 1 {
+                                    poison_unit[active[0]] = true;
+                                } else {
+                                    if folded && this_unsat < best_unsat {
+                                        best_unsat = this_unsat;
+                                    }
+                                    if shrunk {
+                                        rot_no_shrink = 0;
+                                    } else {
+                                        rot_no_shrink += 1;
+                                        let ow = cap.open_work(&low_tax, &low_rows);
+                                        if rot >= 2
+                                            && ow.0 == 0
+                                            && (rot_no_shrink >= 2 || ow.2 <= 100)
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                meter.free(vec_bytes(&prev_extra));
+                // Phase 2B: Root-only hierarchy-consistent cyclic rotation. Existential fillers
+                // and individuals keep the safe `best_pick` default, while open-class probes
+                // rotate coherently through quarantined poison units (such as `UBERON_0001062`
+                // and `RO_0002207`) with zero filler collapse.
+                if !stalled_split && !closed(cap) && cap.open_work(&low_tax, &low_rows).1 > 0 {
+                    let poison_idxs: Vec<usize> =
+                        (0..units.len()).filter(|&u| poison_unit[u]).collect();
+                    let poison_mask = (!poison_idxs.is_empty()).then(|| build_mask(&poison_idxs));
+                    let root_max_rot = if poison_mask.is_some() {
+                        let p_max = poison_idxs
+                            .iter()
+                            .flat_map(|&u| units[u].iter())
+                            .map(|&c| heads[c].group_size())
+                            .max()
+                            .unwrap_or(2);
+                        p_max.clamp(2, max_rot)
+                    } else {
+                        max_rot
+                    };
+                    let mut root_no_shrink = 0usize;
+                    for rot in 0..root_max_rot {
+                        if closed(cap) || cap.open_work(&low_tax, &low_rows).1 == 0 {
+                            break;
+                        }
+                        let spec = split::RotSpec {
+                            rot,
+                            tax: &low_tax,
+                            rows: &low_rows,
+                            active: poison_mask.as_deref(),
+                        };
+                        let vp = rot;
+                        match run_split(
+                            best_pick,
+                            vp,
+                            None,
+                            None,
+                            None,
+                            Some(split::RootAltPick::Rot(spec)),
+                            cap,
+                            runs,
+                        )? {
+                            SplitRun::Stop => {
+                                stalled_split = true;
+                                break;
+                            }
+                            SplitRun::Duplicate { .. } => {}
+                            SplitRun::Ran { shrunk, .. } => {
+                                if shrunk {
+                                    root_no_shrink = 0;
+                                } else {
+                                    root_no_shrink += 1;
+                                    if rot >= 1 && root_no_shrink >= 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Phase 2B.5: Target-shunned nested-union pass (`variant_shun`). When nested
+                // unions inside existentials (e.g. `∃has_part.(Complete ⊔ Partial)`) appear
+                // with inverted disjunct orders across subclasses, uniform `vp = 0/1` leaves
+                // one branch open; shunning open targets in `Rewrite::expr` resolves all of
+                // them consistently in one Horn run.
+                if !stalled_split
+                    && best_width > 1
+                    && !closed(cap)
+                    && cap.open_work(&low_tax, &low_rows).2 > 0
+                {
+                    let Some(open_targets) = cap.extra(&low_tax, &low_rows, &s)? else {
+                        return Ok(None);
+                    };
+                    let ot_bytes = vec_bytes(&open_targets);
+                    if !open_targets.is_empty() {
+                        s.grow(words * size_of::<u64>())?;
+                        let mut vshun = vec![0u64; words];
+                        for &l in &open_targets {
+                            vshun[l as usize / 64] |= 1 << (l as usize % 64);
+                        }
+                        drop(open_targets);
+                        meter.free(ot_bytes);
+                        let safe_idxs: Vec<usize> =
+                            (0..units.len()).filter(|&u| !poison_unit[u]).collect();
+                        let safe_mask = (!safe_idxs.is_empty()).then(|| build_mask(&safe_idxs));
+                        let safe_spec = safe_mask.as_deref().map(|m| split::RotSpec {
+                            rot: 1,
+                            tax: &low_tax,
+                            rows: &low_rows,
+                            active: Some(m),
+                        });
+                        if matches!(
+                            run_split(
+                                best_pick,
+                                best_pick,
+                                None,
+                                Some(&vshun),
+                                safe_spec,
+                                None,
+                                cap,
+                                runs,
+                            )?,
+                            SplitRun::Stop
+                        ) {
+                            stalled_split = true;
+                        }
+                        meter.free(words * size_of::<u64>());
+                    } else {
+                        drop(open_targets);
+                        meter.free(ot_bytes);
+                    }
+                }
+                // Phase 2C: Targeted global shunning fallback ONLY when unsat-in-all classes
+                // or a large open-obligation residual (> 256) remain after coherent rotation.
+                let rem_work = cap.open_work(&low_tax, &low_rows);
+                if !stalled_split && !closed(cap) && (rem_work.0 > 0 || rem_work.2 > 256) {
+                    let disj_nodes =
+                        split::union_disjunct_nodes(&heads, &low_tax, low_rows.bottom as usize);
+                    let next_shun_targets =
+                        |cap: &Cap, poison: &FxHashSet<u32>| -> Result<Option<Vec<u32>>, Error> {
+                            let Some(mut all) = cap.extra_by_freq(&low_tax, &low_rows, &s)? else {
+                                return Ok(None);
+                            };
+                            all.retain(|l| !poison.contains(l));
+                            let has_direct = all.iter().any(|l| disj_nodes.contains(l));
+                            if has_direct {
+                                all.retain(|l| disj_nodes.contains(l));
+                            } else {
+                                let diff = split::differentiating_shun_nodes(
+                                    &heads, &low_tax, &low_rows, &all,
+                                );
+                                if !diff.is_empty() {
+                                    all.retain(|l| diff.contains(l));
+                                }
+                            }
+                            Ok(Some(all))
+                        };
+                    let mut shun_queue: std::collections::VecDeque<Vec<u32>> =
+                        std::collections::VecDeque::new();
+                    let mut poison: FxHashSet<u32> = FxHashSet::default();
+                    let Some(init_extra) = next_shun_targets(cap, &poison)? else {
+                        return Ok(None);
+                    };
+                    if !init_extra.is_empty() {
+                        shun_queue.push_back(init_extra);
+                    } else {
+                        meter.free(vec_bytes(&init_extra));
+                    }
+                    let mut shun_runs = 0usize;
+                    let mut no_shrink_runs = 0usize;
+                    while let Some(mut batch) = shun_queue.pop_front() {
+                        const MAX_SHUN_RUNS: usize = 12;
+                        if closed(cap) || shun_runs >= MAX_SHUN_RUNS {
+                            meter.free(vec_bytes(&batch));
+                            break;
+                        }
+                        let Some(live_extra) = cap.extra(&low_tax, &low_rows, &s)? else {
+                            meter.free(vec_bytes(&batch));
+                            for b in shun_queue.drain(..) {
+                                meter.free(vec_bytes(&b));
+                            }
+                            return Ok(None);
+                        };
+                        batch
+                            .retain(|l| !poison.contains(l) && live_extra.binary_search(l).is_ok());
+                        meter.free(vec_bytes(&live_extra));
+                        if batch.is_empty() {
+                            meter.free(vec_bytes(&batch));
+                            continue;
+                        }
+                        s.grow(words * size_of::<u64>())?;
+                        let mut shun = vec![0u64; words];
+                        for &l in &batch {
+                            shun[l as usize / 64] |= 1 << (l as usize % 64);
+                        }
+                        shun_runs += 1;
+                        let added = run_split(
+                            best_pick,
+                            best_pick,
+                            Some(&shun),
+                            None,
+                            None,
+                            None,
+                            cap,
+                            runs,
+                        )?;
+                        meter.free(words * size_of::<u64>());
+                        match added {
+                            SplitRun::Stop => {
+                                meter.free(vec_bytes(&batch));
+                                stalled_split = true;
+                                break;
+                            }
+                            SplitRun::Duplicate { .. } => {
+                                if batch.len() > 1 {
+                                    let mid = batch.len() / 2;
+                                    let mut right = Vec::new();
+                                    for &x in &batch[mid..] {
+                                        s.push(&mut right, x)?;
+                                    }
+                                    batch.truncate(mid);
+                                    shun_queue.push_front(right);
+                                    shun_queue.push_back(batch);
+                                } else {
+                                    meter.free(vec_bytes(&batch));
+                                    no_shrink_runs += 1;
+                                    if no_shrink_runs >= 2
+                                        && cap.open_work(&low_tax, &low_rows).0 == 0
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            SplitRun::Ran {
+                                folded,
+                                shrunk,
+                                this_unsat,
+                                ..
+                            } => {
+                                let collapsed =
+                                    !folded || this_unsat > best_unsat.saturating_add(128);
+                                if collapsed && batch.len() > 1 {
+                                    let mid = batch.len() / 2;
+                                    let mut right = Vec::new();
+                                    for &x in &batch[mid..] {
+                                        s.push(&mut right, x)?;
+                                    }
+                                    batch.truncate(mid);
+                                    shun_queue.push_front(right);
+                                    shun_queue.push_back(batch);
+                                    if shrunk {
+                                        no_shrink_runs = 0;
+                                    }
+                                } else {
+                                    if collapsed && batch.len() == 1 {
+                                        poison.insert(batch[0]);
+                                    }
+                                    meter.free(vec_bytes(&batch));
+                                    if shrunk {
+                                        no_shrink_runs = 0;
+                                        if folded && this_unsat < best_unsat {
+                                            best_unsat = this_unsat;
+                                        }
+                                        if shun_queue.is_empty() && !closed(cap) {
+                                            let Some(next_extra) = next_shun_targets(cap, &poison)?
+                                            else {
+                                                return Ok(None);
+                                            };
+                                            if !next_extra.is_empty() {
+                                                shun_queue.push_back(next_extra);
+                                            } else {
+                                                meter.free(vec_bytes(&next_extra));
+                                            }
+                                        }
+                                    } else if !collapsed {
+                                        no_shrink_runs += 1;
+                                        if no_shrink_runs >= 3
+                                            && cap.open_work(&low_tax, &low_rows).0 == 0
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for b in shun_queue.drain(..) {
+                        meter.free(vec_bytes(&b));
+                    }
+                }
+                // Phase 2D: If any differentiating open target still remains (e.g. from a
+                // union group of size > 6), do one targeted RootAlt shun run.
+                if !stalled_split && !closed(cap) && cap.open_work(&low_tax, &low_rows).1 > 0 {
+                    let Some(rem) = cap.extra_by_freq(&low_tax, &low_rows, &s)? else {
+                        return Ok(None);
+                    };
+                    let rem_bytes = vec_bytes(&rem);
+                    let rem_diff =
+                        split::differentiating_shun_nodes(&heads, &low_tax, &low_rows, &rem);
+                    drop(rem);
+                    meter.free(rem_bytes);
+                    if !rem_diff.is_empty() {
+                        s.grow(words * size_of::<u64>())?;
+                        let mut rshun = vec![0u64; words];
+                        for &l in &rem_diff {
+                            rshun[l as usize / 64] |= 1 << (l as usize % 64);
+                        }
+                        let _ = run_split(
+                            best_pick,
+                            best_pick,
+                            None,
+                            None,
+                            None,
+                            Some(split::RootAltPick::Shun(&low_tax, &low_rows, &rshun)),
+                            cap,
+                            runs,
+                        )?;
+                        meter.free(words * size_of::<u64>());
+                    }
+                }
             }
-            while pick < picks && !closed(cap) {
-                let Some(width) = run_split(pick, None, cap, runs)? else {
+            // Remaining unshunned picks only when unsat-in-all classes remain.
+            let mut extra_no_shrink = 0usize;
+            while !stalled_split
+                && pick < picks
+                && !closed(cap)
+                && (cap.count == 0 || cap.open_work(&low_tax, &low_rows).0 > 0)
+            {
+                if slots.is_empty() && cap.count == 0 && pick >= 2 {
                     break;
-                };
-                picks = width.clamp(1, UPPERS).max(orders);
-                pick += 1;
+                }
+                match run_split(pick, pick, None, None, None, None, cap, runs)? {
+                    SplitRun::Stop => break,
+                    SplitRun::Duplicate { width } => {
+                        picks = width.clamp(1, UPPERS).max(orders);
+                        pick += 1;
+                    }
+                    SplitRun::Ran { width, shrunk, .. } => {
+                        picks = width.clamp(1, UPPERS).max(orders);
+                        pick += 1;
+                        if cap.count > 0 && !shrunk {
+                            extra_no_shrink += 1;
+                            let has_unsat = cap.open_work(&low_tax, &low_rows).0 > 0;
+                            if !has_unsat || extra_no_shrink >= 3 {
+                                break;
+                            }
+                        } else if shrunk {
+                            extra_no_shrink = 0;
+                        }
+                    }
+                }
             }
+            drop(seen_split);
             Ok(Some(()))
         };
         match round(&mut cap, &mut effort.runs) {
@@ -2385,411 +3806,504 @@ pub(super) fn classify(
     // the restrictions, so that an individual with a known successor makes no other. The
     // last also gives each profile picks of its own.
     // One round of guarded bounds, which says whether it added a bound.
-    let guard = |guard_restrictions: bool,
-                 assign: bool,
-                 cap: &mut Cap,
-                 runs: &mut usize|
-     -> Result<bool, Error> {
-        let before = cap.count;
-        let mark = meter.mark();
-        let cap_before = cap.bytes;
-        let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
-            let deep = if assign {
-                guarded::Deep::Nested
-            } else {
-                guarded::Deep::Unions
-            };
-            let Some(mut clauses) = guarded::clauses(&triggers, deep, &s)? else {
-                return Ok(None);
-            };
-            // a bound that assigns its picks also guards the restrictions of the Horn
-            // clauses that the axioms that are not Horn were read as
-            let split = if assign && guard_restrictions {
-                std::mem::take(&mut clauses.horn)
-            } else {
-                Vec::new()
-            };
-            let low_hierarchy = if guard_restrictions {
-                Rows::from_taxonomy(&low_tax, &meter, limits)?
-            } else {
-                Rows::default()
-            };
-            let mut plain: Vec<&K> = Vec::new();
-            if guard_restrictions {
-                let elected = guarded::elect(
-                    base.iter().copied().chain(lower.iter()).chain(split.iter()),
-                    &mut clauses,
-                    &mut plain,
-                    assign,
-                    &s,
-                )?;
-                if elected.is_none() {
-                    return Ok(None);
-                }
-                for ax in &low_hierarchy.axioms {
-                    s.push(&mut plain, ax)?;
-                }
-            } else {
-                for ax in base.iter().copied().chain(lower.iter()) {
-                    s.push(&mut plain, ax)?;
-                }
-            }
-            let mut spec_horn: Vec<K> = Vec::new();
-            let mut spec_witness: Vec<K> = Vec::new();
-            if guard_restrictions && assign {
-                if let Some((eh, ew)) = guarded::specialize_existentials(
-                    &plain,
-                    &triggers,
-                    &mut clauses,
-                    &low_tax,
-                    &low_rows,
-                    &individuals,
-                    &low_types,
-                    &s,
-                )? {
-                    spec_horn = eh;
-                    spec_witness = ew;
-                }
-                for ax in &spec_horn {
-                    s.push(&mut plain, ax)?;
-                }
-            }
-            let min_specs = if guard_restrictions && assign {
-                let Some(specs) = guarded::min_card_specs(
-                    &plain,
-                    &clauses,
-                    &triggers,
-                    &low_tax,
-                    &low_rows,
-                    &individuals,
-                    &low_types,
-                    &s,
-                )?
-                else {
+    // `elect_mode`: 0 = none, 1 = functional/counted properties only, 2 = all Horn existentials.
+    let guard =
+        |elect_mode: u8, assign: bool, cap: &mut Cap, runs: &mut usize| -> Result<bool, Error> {
+            let guard_restrictions = elect_mode > 0;
+            let before = cap.count;
+            let mark = meter.mark();
+            let cap_before = cap.bytes;
+            let round = |cap: &mut Cap, runs: &mut usize| -> Result<Option<()>, Error> {
+                let deep = if assign {
+                    guarded::Deep::Nested
+                } else {
+                    guarded::Deep::Unions
+                };
+                let Some(mut clauses) = guarded::clauses(&triggers, deep, &s)? else {
                     return Ok(None);
                 };
-                specs
-            } else {
-                Vec::new()
-            };
-            let Some(mut witness) = guarded::witnesses(&mut clauses, &s)? else {
-                return Ok(None);
-            };
-            if !guarded::min_card_witnesses(&min_specs, &clauses, &mut witness, &s)? {
-                return Ok(None);
-            }
-            for ax in spec_witness {
-                s.push(&mut witness, ax)?;
-            }
-            // the classes of the restrictions that make an element, which only the
-            // witness run holds
-            let mut sites = None;
-            let mut beside: Vec<K> = Vec::new();
-            if assign
-                && let Some((found, axioms)) = guarded::sites(
-                    plain.iter().copied().chain(clauses.horn.iter()),
-                    &clauses,
-                    &s,
-                )?
-            {
-                sites = Some(found);
-                beside = axioms;
-            }
-            // the witness run: the lower bound with the witness axioms, less the
-            // restrictions that the bound guards
-            let ran = if beside.is_empty() {
-                run_on(&plain, &clauses.horn, &witness, true, runs)?
-            } else {
-                s.grow((plain.len() + beside.len()) * size_of::<&K>())?;
-                let with: Vec<&K> = plain.iter().copied().chain(beside.iter()).collect();
-                run_on(&with, &clauses.horn, &witness, true, runs)?
-            };
-            let Some((plus, true, plus_tax, _, _)) = ran else {
-                return Ok(None);
-            };
-            s.grow(plus_tax.estimated_bytes())?;
-            let Some(plus_types) = types(&plus.sat, &plus_tax, &individuals, false, &s)? else {
-                return Ok(None);
-            };
-            drop(plus);
-            let Some(plus_rows) = closure(&plus_tax, false, &s)? else {
-                return Ok(None);
-            };
-            let mut refute = Vec::new();
-            let mut refute_ind = Vec::new();
-            let mut asserted = Vec::new();
-            let mut valued = Vec::new();
-            if assign {
-                let Some(found) =
-                    guarded::asserted(plain.iter().copied(), &nameless, &plus_tax, &s)?
-                else {
-                    return Ok(None);
+                // a bound that assigns its picks also guards the restrictions of the Horn
+                // clauses that the axioms that are not Horn were read as
+                let split = if assign && guard_restrictions {
+                    std::mem::take(&mut clauses.horn)
+                } else {
+                    Vec::new()
                 };
-                asserted = found;
-                if let Some(sites) = &sites {
-                    let Some(found) = sites.valued(&individuals, &plus_tax, &s)? else {
+                let low_hierarchy = if guard_restrictions {
+                    Rows::from_taxonomy(&low_tax, &meter, limits)?
+                } else {
+                    Rows::default()
+                };
+                let mut plain: Vec<&K> = Vec::new();
+                if guard_restrictions {
+                    let func_props = if elect_mode == 1 {
+                        let Some(fp) = guarded::functional_existential_props(
+                            base.iter()
+                                .copied()
+                                .chain(lower.iter())
+                                .chain(triggers.iter().copied()),
+                            &s,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        Some(fp)
+                    } else {
+                        None
+                    };
+                    let elected = guarded::elect(
+                        base.iter().copied().chain(lower.iter()).chain(split.iter()),
+                        &mut clauses,
+                        &mut plain,
+                        assign,
+                        func_props.as_ref(),
+                        &s,
+                    )?;
+                    if elected.is_none() {
+                        return Ok(None);
+                    }
+                    for ax in &low_hierarchy.axioms {
+                        s.push(&mut plain, ax)?;
+                    }
+                } else {
+                    for ax in base.iter().copied().chain(lower.iter()) {
+                        s.push(&mut plain, ax)?;
+                    }
+                }
+                let mut spec_horn: Vec<K> = Vec::new();
+                let mut spec_witness: Vec<K> = Vec::new();
+                if guard_restrictions && assign {
+                    if let Some((eh, ew)) = guarded::specialize_existentials(
+                        &plain,
+                        &triggers,
+                        &mut clauses,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &low_types,
+                        &s,
+                    )? {
+                        spec_horn = eh;
+                        spec_witness = ew;
+                    }
+                    for ax in &spec_horn {
+                        s.push(&mut plain, ax)?;
+                    }
+                }
+                let min_specs = if guard_restrictions && assign {
+                    let Some(specs) = guarded::min_card_specs(
+                        &plain,
+                        &clauses,
+                        &triggers,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &low_types,
+                        &s,
+                    )?
+                    else {
                         return Ok(None);
                     };
-                    valued = found;
+                    specs
+                } else {
+                    Vec::new()
+                };
+                let Some(mut witness) = guarded::witnesses(&mut clauses, &s)? else {
+                    return Ok(None);
+                };
+                if !guarded::min_card_witnesses(&min_specs, &clauses, &mut witness, &s)? {
+                    return Ok(None);
                 }
-                let Some((found_n, found_i)) = guarded::refutations(
+                for ax in spec_witness {
+                    s.push(&mut witness, ax)?;
+                }
+                // the classes of the restrictions that make an element, which only the
+                // witness run holds
+                let mut sites = None;
+                let mut beside: Vec<K> = Vec::new();
+                if assign
+                    && let Some((found, axioms)) = guarded::sites(
+                        plain.iter().copied().chain(clauses.horn.iter()),
+                        &clauses,
+                        &s,
+                    )?
+                {
+                    sites = Some(found);
+                    beside = axioms;
+                }
+                // the witness run: the lower bound with the witness axioms, less the
+                // restrictions that the bound guards
+                let ran = if beside.is_empty() {
+                    run_on(&plain, &clauses.horn, &witness, true, runs)?
+                } else {
+                    s.grow((plain.len() + beside.len()) * size_of::<&K>())?;
+                    let with: Vec<&K> = plain.iter().copied().chain(beside.iter()).collect();
+                    run_on(&with, &clauses.horn, &witness, true, runs)?
+                };
+                let Some((plus, true, plus_tax, _, _)) = ran else {
+                    return Ok(None);
+                };
+                s.grow(plus_tax.estimated_bytes())?;
+                let Some(plus_types) = types(&plus.sat, &plus_tax, &individuals, false, &s)? else {
+                    return Ok(None);
+                };
+                drop(plus);
+                let Some(plus_rows) = closure(&plus_tax, false, &s)? else {
+                    return Ok(None);
+                };
+                let mut refute = Vec::new();
+                let mut refute_ind = Vec::new();
+                let mut asserted = Vec::new();
+                let mut valued = Vec::new();
+                if assign {
+                    let Some(found) =
+                        guarded::asserted(plain.iter().copied(), &nameless, &plus_tax, &s)?
+                    else {
+                        return Ok(None);
+                    };
+                    asserted = found;
+                    if let Some(sites) = &sites {
+                        let Some(found) = sites.valued(&individuals, &plus_tax, &s)? else {
+                            return Ok(None);
+                        };
+                        valued = found;
+                    }
+                    let Some((found_n, found_i)) = guarded::refutations(
+                        &plain,
+                        &beside,
+                        &triggers,
+                        &plus_tax,
+                        &plus_rows,
+                        &individuals,
+                        &plus_types,
+                        &mut clauses,
+                        &s,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    refute = found_n;
+                    refute_ind = found_i;
+                }
+                let allow_direct = (plus_tax.nodes().len() > 2048
+                    || (individuals.is_empty() && nameless.is_empty()))
+                    && (assign || nameless.is_empty());
+                let Some(profiles) = guarded::profiles(
                     &plain,
-                    &beside,
                     &triggers,
                     &plus_tax,
                     &plus_rows,
-                    &individuals,
                     &plus_types,
-                    &mut clauses,
+                    individuals.len(),
+                    allow_direct,
+                    &clauses,
+                    &refute,
+                    &refute_ind,
+                    &asserted,
+                    &valued,
                     &s,
                 )?
                 else {
                     return Ok(None);
                 };
-                refute = found_n;
-                refute_ind = found_i;
-            }
-            let allow_direct = (plus_tax.nodes().len() > 2048
-                || (individuals.is_empty() && nameless.is_empty()))
-                && (assign || nameless.is_empty());
-            let Some(profiles) = guarded::profiles(
-                &plain,
-                &triggers,
-                &plus_tax,
-                &plus_rows,
-                &plus_types,
-                individuals.len(),
-                allow_direct,
-                &clauses,
-                &refute,
-                &refute_ind,
-                &asserted,
-                &valued,
-                &s,
-            )?
-            else {
-                return Ok(None);
-            };
-            let bottom = plus_rows.bottom as usize;
-            // only the picks that a bound assigns read the rows and types again
-            let plus_rows = assign.then_some(plus_rows);
-            let plus_types = if assign { plus_types } else { Vec::new() };
-            drop((refute, refute_ind, asserted, valued));
-            let Some(fixed) = guarded::fixed(
-                &plain,
-                &witness,
-                &clauses,
-                &profiles,
-                &plus_tax,
-                bottom,
-                &individuals,
-                &nameless,
-                sites.as_ref(),
-                &min_specs,
-                assign,
-                &s,
-            )?
-            else {
-                return Ok(None);
-            };
-            // One bound from the axioms of a pick. `Some(true)` for a bound that folds
-            // into `cap`, and `None` past the call's bound on rows.
-            let bound = |mut owned: Vec<K>,
-                         pick_idx: usize,
-                         cap: &mut Cap,
-                         runs: &mut usize|
-             -> Result<Option<bool>, Error> {
-                if !min_specs.is_empty()
-                    && !guarded::min_card_pick_axioms(&min_specs, pick_idx, &mut owned, &s)?
-                {
-                    meter.free(heap(&owned) + vec_bytes(&owned));
+                let bottom = plus_rows.bottom as usize;
+                // only the picks that a bound assigns read the rows and types again
+                let plus_rows = assign.then_some(plus_rows);
+                let plus_types = if assign { plus_types } else { Vec::new() };
+                drop((refute, refute_ind, asserted, valued));
+                let Some(fixed) = guarded::fixed(
+                    &plain,
+                    &witness,
+                    &clauses,
+                    &profiles,
+                    &plus_tax,
+                    bottom,
+                    &individuals,
+                    &nameless,
+                    sites.as_ref(),
+                    &min_specs,
+                    assign,
+                    &s,
+                )?
+                else {
                     return Ok(None);
+                };
+                enum BoundRun {
+                    Folded { shrunk: bool },
+                    Rejected,
+                    Duplicate,
+                    Memory,
+                    Stop,
                 }
-                let answer = run_on(&fixed.kept, &fixed.owned, &owned, true, runs)?;
-                meter.free(heap(&owned) + vec_bytes(&owned));
-                drop(owned);
-                let Some((up, true, tax, _, _)) = answer else {
-                    return Ok(Some(false));
-                };
-                // the bound proves the ontology consistent from a model with an element
-                // that takes every pick, which an ontology without an individual needs
-                if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
-                    == tax.node_of_iri(crate::vocab::OWL_NOTHING)
-                {
-                    return Ok(Some(false));
-                }
-                let state = up.held.bytes;
-                let base_mark = meter.mark().saturating_sub(state);
-                s.grow(tax.estimated_bytes())?;
-                let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
-                    return Ok(None);
-                };
-                drop(up);
-                let Some(rows) = closure(&tax, true, &s)? else {
-                    return Ok(None);
-                };
-                let direct_words = if profiles.direct.iter().any(|&d| d) {
-                    tax.nodes().len().div_ceil(64)
-                } else {
-                    0
-                };
-                let direct = if direct_words > 0 {
-                    s.grow(direct_words * size_of::<u64>())?;
-                    let mut bits = vec![0u64; direct_words];
-                    for (x, &is_dir) in profiles.direct.iter().enumerate() {
-                        if !is_dir {
-                            continue;
-                        }
-                        for c in &plus_tax.node(x).classes {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            if let Some(m) = tax.node_of(c) {
-                                bits[m / 64] |= 1 << (m % 64);
-                            }
-                        }
+                let mut seen_guard = SeenUppers::new(&meter);
+                // One bound from the axioms of a pick, memoized against prior normalized picks
+                // in this round and stopping immediately on memory refusal.
+                let mut bound = |mut owned: Vec<K>,
+                                 pick_idx: usize,
+                                 cap: &mut Cap,
+                                 runs: &mut usize|
+                 -> Result<BoundRun, Error> {
+                    if !min_specs.is_empty()
+                        && !guarded::min_card_pick_axioms(&min_specs, pick_idx, &mut owned, &s)?
+                    {
+                        meter.free(heap(&owned) + vec_bytes(&owned));
+                        return Ok(BoundRun::Stop);
                     }
-                    bits.into_boxed_slice()
-                } else {
-                    Box::default()
+                    let owned_before_heap = heap(&owned);
+                    let owned_before_vec = vec_bytes(&owned);
+                    sort(&mut owned, limits)?;
+                    owned.dedup();
+                    let owned_after_heap = heap(&owned);
+                    meter.free(owned_before_heap.saturating_sub(owned_after_heap));
+                    if !seen_guard.insert_if_new(&owned, &s)? {
+                        meter.free(owned_after_heap + owned_before_vec);
+                        drop(owned);
+                        return Ok(BoundRun::Duplicate);
+                    }
+                    let outcome = run_on_outcome(&fixed.kept, &fixed.owned, &owned, true, runs)?;
+                    meter.free(owned_after_heap + owned_before_vec);
+                    drop(owned);
+                    let (up, _, tax, _, _) = match outcome {
+                        RunOutcome::Done(ran) if ran.1 => ran,
+                        RunOutcome::Done(_) | RunOutcome::Declined => {
+                            return Ok(BoundRun::Rejected);
+                        }
+                        RunOutcome::Memory => return Ok(BoundRun::Memory),
+                    };
+                    // the bound proves the ontology consistent from a model with an element
+                    // that takes every pick, which an ontology without an individual needs
+                    if tax.node_of_iri(&guarded::probe(crate::vocab::OWL_THING))
+                        == tax.node_of_iri(crate::vocab::OWL_NOTHING)
+                    {
+                        return Ok(BoundRun::Rejected);
+                    }
+                    let before_count = cap.count;
+                    let before_work = cap.open_work(&low_tax, &low_rows);
+                    let state = up.held.bytes;
+                    let base_mark = meter.mark().saturating_sub(state);
+                    s.grow(tax.estimated_bytes())?;
+                    let Some(types) = types(&up.sat, &tax, &individuals, true, &s)? else {
+                        return Ok(BoundRun::Stop);
+                    };
+                    drop(up);
+                    let Some(rows) = closure(&tax, true, &s)? else {
+                        return Ok(BoundRun::Stop);
+                    };
+                    let direct_words = if profiles.direct.iter().any(|&d| d) {
+                        tax.nodes().len().div_ceil(64)
+                    } else {
+                        0
+                    };
+                    let direct = if direct_words > 0 {
+                        s.grow(direct_words * size_of::<u64>())?;
+                        let mut bits = vec![0u64; direct_words];
+                        for (x, &is_dir) in profiles.direct.iter().enumerate() {
+                            if !is_dir {
+                                continue;
+                            }
+                            for c in &plus_tax.node(x).classes {
+                                if !s.spend(1)? {
+                                    return Ok(BoundRun::Stop);
+                                }
+                                if let Some(m) = tax.node_of(c) {
+                                    bits[m / 64] |= 1 << (m % 64);
+                                }
+                            }
+                        }
+                        bits.into_boxed_slice()
+                    } else {
+                        Box::default()
+                    };
+                    let upper = Upper {
+                        tax,
+                        rows,
+                        types,
+                        probed: true,
+                        own: false,
+                        direct,
+                        bytes: 0,
+                    };
+                    let cap_at = cap.bytes;
+                    let folded = cap.fold(&upper, &low_tax, &low_rows, &low_types, &s)?;
+                    drop(upper);
+                    cap.settle_meter(base_mark, cap_at, &meter);
+                    if !folded {
+                        return Ok(BoundRun::Stop);
+                    }
+                    cap.guarded += 1;
+                    let after_work = cap.open_work(&low_tax, &low_rows);
+                    let shrunk = before_count == 0
+                        || after_work.0 < before_work.0
+                        || after_work.1 < before_work.1
+                        || after_work.2 < before_work.2
+                        || after_work.3 < before_work.3;
+                    Ok(BoundRun::Folded { shrunk })
                 };
-                let upper = Upper {
-                    tax,
-                    rows,
-                    types,
-                    probed: true,
-                    own: false,
-                    direct,
-                    bytes: 0,
-                };
-                let cap_at = cap.bytes;
-                let folded = cap.fold(&upper, &low_tax, &low_rows, &low_types, &s)?;
-                drop(upper);
-                cap.settle_meter(base_mark, cap_at, &meter);
-                if !folded {
-                    return Ok(None);
-                }
-                cap.guarded += 1;
-                Ok(Some(true))
-            };
-            let mut picks = 1;
-            let mut pick = 0;
-            let mut base_pick: Option<usize> = None;
-            while pick < picks {
-                let made = if let Some(plus_rows) = &plus_rows {
-                    guarded::assigned(
-                        &plain,
-                        &triggers,
-                        &clauses,
-                        &profiles,
-                        &plus_tax,
-                        plus_rows,
-                        &individuals,
-                        &plus_types,
-                        sites.as_ref(),
-                        pick,
-                        None,
-                        None,
-                        &s,
-                    )?
-                } else {
-                    guarded::picked(
-                        &triggers,
-                        &clauses,
-                        &profiles,
-                        &plus_tax,
-                        bottom,
-                        &individuals,
-                        pick,
-                        &s,
-                    )?
-                };
-                let Some((owned, width)) = made else {
-                    break;
-                };
-                let limit = if guard_restrictions && assign && cap.count == 0 {
-                    GUARDED * 4
-                } else {
-                    GUARDED
-                };
-                picks = width.clamp(1, limit);
-                if guard_restrictions && assign && cap.count == 0 && picks < limit {
-                    picks = limit;
-                }
-                let cur_pick = pick;
-                pick += 1;
-                match bound(owned, cur_pick, cap, runs)? {
-                    None => return Ok(None),
-                    Some(true) => {
-                        base_pick.get_or_insert(cur_pick);
-                        if pick >= GUARDED || (!cap.apart() && !cap.has_open(&low_tax, &low_rows)) {
+                let mut picks = 1;
+                let mut pick = 0;
+                let mut base_pick: Option<usize> = None;
+                let mut guard_mem_over = false;
+                while pick < picks {
+                    let made = if let Some(plus_rows) = &plus_rows {
+                        guarded::assigned(
+                            &plain,
+                            &triggers,
+                            &clauses,
+                            &profiles,
+                            &plus_tax,
+                            plus_rows,
+                            &individuals,
+                            &plus_types,
+                            sites.as_ref(),
+                            pick,
+                            None,
+                            None,
+                            &s,
+                        )?
+                    } else {
+                        guarded::picked(
+                            &triggers,
+                            &clauses,
+                            &profiles,
+                            &plus_tax,
+                            bottom,
+                            &individuals,
+                            pick,
+                            &s,
+                        )?
+                    };
+                    let Some((owned, width)) = made else {
+                        break;
+                    };
+                    let limit = if guard_restrictions && assign && cap.count == 0 {
+                        GUARDED * 4
+                    } else {
+                        GUARDED
+                    };
+                    picks = width.clamp(1, limit);
+                    if guard_restrictions && assign && cap.count == 0 && picks < limit {
+                        picks = limit;
+                    }
+                    let cur_pick = pick;
+                    pick += 1;
+                    match bound(owned, cur_pick, cap, runs)? {
+                        BoundRun::Stop => return Ok(None),
+                        BoundRun::Memory => {
+                            guard_mem_over = true;
                             break;
                         }
-                    }
-                    Some(false) => {}
-                }
-            }
-            // Bounds whose picks avoid the classes that the bounds in hand still add to
-            // a row or to the types of an individual. A pick that is below such a class
-            // gives the class to every element that takes it, and another disjunct of
-            // the same right side may not.
-            let Some(plus_rows) = &plus_rows else {
-                return Ok(Some(()));
-            };
-            let words = plus_tax.nodes().len().div_ceil(64);
-            let make_shun = |nodes: &[u32]| -> Result<Vec<u64>, Error> {
-                s.grow(words * size_of::<u64>())?;
-                let mut shun = vec![0u64; words];
-                for &l in nodes {
-                    if let Some(class) = low_tax.node(l as usize).classes.first()
-                        && let Some(n) = plus_tax.node_of(class)
-                    {
-                        shun[n / 64] |= 1 << (n % 64);
+                        BoundRun::Folded { shrunk } => {
+                            base_pick.get_or_insert(cur_pick);
+                            if pick >= GUARDED
+                                || (!cap.apart() && !cap.has_open(&low_tax, &low_rows))
+                                || (cap.count > 1 && !shrunk)
+                            {
+                                break;
+                            }
+                        }
+                        BoundRun::Rejected | BoundRun::Duplicate => {}
                     }
                 }
-                Ok(shun)
-            };
-            // Helper: profiles of individuals that currently have an apart type in `cap`,
-            // or profiles of nodes in `open`.
-            let apart_ind_profiles = |cap: &Cap| -> Result<Vec<bool>, Error> {
-                s.grow(profiles.count())?;
-                let mut mask = vec![false; profiles.count()];
-                if let Some(et) = &cap.extra_types {
-                    for &p in et {
-                        let ind = (p >> 32) as usize;
-                        if ind < individuals.len() {
-                            mask[profiles.of_individual(ind) as usize] = true;
+                if guard_mem_over {
+                    drop(seen_guard);
+                    return Ok(Some(()));
+                }
+                // Bounds whose picks avoid the classes that the bounds in hand still add to
+                // a row or to the types of an individual. A pick that is below such a class
+                // gives the class to every element that takes it, and another disjunct of
+                // the same right side may not.
+                let Some(plus_rows) = &plus_rows else {
+                    drop(seen_guard);
+                    return Ok(Some(()));
+                };
+                let words = plus_tax.nodes().len().div_ceil(64);
+                let make_shun = |nodes: &[u32]| -> Result<Vec<u64>, Error> {
+                    s.grow(words * size_of::<u64>())?;
+                    let mut shun = vec![0u64; words];
+                    for &l in nodes {
+                        if let Some(class) = low_tax.node(l as usize).classes.first()
+                            && let Some(n) = plus_tax.node_of(class)
+                        {
+                            shun[n / 64] |= 1 << (n % 64);
                         }
                     }
-                }
-                Ok(mask)
-            };
-            let open_class_profiles = |open: &[u32]| -> Result<Vec<bool>, Error> {
-                s.grow(profiles.count())?;
-                let mut mask = vec![false; profiles.count()];
-                for &x in open {
-                    if let Some(class) = low_tax.node(x as usize).classes.first()
-                        && let Some(n) = plus_tax.node_of(class)
-                    {
-                        mask[profiles.of_node(n) as usize] = true;
-                    }
-                }
-                Ok(mask)
-            };
-            // When individuals are apart, first target only the classes added to
-            // individuals, scoped to the profiles of the apart individuals (then globally,
-            // then one class at a time) so unrelated open classes do not force conflicts.
-            if cap.count > 0 && cap.apart() {
-                let Some(mut ind_extra) = cap.ind_extra(&s)? else {
-                    return Ok(None);
+                    Ok(shun)
                 };
-                if !ind_extra.is_empty() {
-                    let bp = base_pick.unwrap_or(0);
-                    let shun = make_shun(&ind_extra)?;
-                    let mut still_apart = true;
-                    let ind_mask = apart_ind_profiles(cap)?;
-                    if ind_mask.iter().any(|&b| b)
-                        && let Some((owned, _)) = guarded::assigned(
+                // Helper: profiles of individuals that currently have an apart type in `cap`,
+                // or profiles of nodes in `open`.
+                let apart_ind_profiles = |cap: &Cap| -> Result<Vec<bool>, Error> {
+                    s.grow(profiles.count())?;
+                    let mut mask = vec![false; profiles.count()];
+                    if let Some(et) = &cap.extra_types {
+                        for &p in et {
+                            let ind = (p >> 32) as usize;
+                            if ind < individuals.len() {
+                                mask[profiles.of_individual(ind) as usize] = true;
+                            }
+                        }
+                    }
+                    Ok(mask)
+                };
+                let open_class_profiles = |open: &[u32]| -> Result<Vec<bool>, Error> {
+                    s.grow(profiles.count())?;
+                    let mut mask = vec![false; profiles.count()];
+                    for &x in open {
+                        if let Some(class) = low_tax.node(x as usize).classes.first()
+                            && let Some(n) = plus_tax.node_of(class)
+                        {
+                            mask[profiles.of_node(n) as usize] = true;
+                        }
+                    }
+                    Ok(mask)
+                };
+                // When individuals are apart, first target only the classes added to
+                // individuals, scoped to the profiles of the apart individuals (then globally,
+                // then one class at a time) so unrelated open classes do not force conflicts.
+                if cap.count > 0 && cap.apart() {
+                    let Some(mut ind_extra) = cap.ind_extra(&s)? else {
+                        return Ok(None);
+                    };
+                    if !ind_extra.is_empty() {
+                        let bp = base_pick.unwrap_or(0);
+                        let shun = make_shun(&ind_extra)?;
+                        let mut still_apart = true;
+                        let ind_mask = apart_ind_profiles(cap)?;
+                        if ind_mask.iter().any(|&b| b)
+                            && let Some((owned, _)) = guarded::assigned(
+                                &plain,
+                                &triggers,
+                                &clauses,
+                                &profiles,
+                                &plus_tax,
+                                plus_rows,
+                                &individuals,
+                                &plus_types,
+                                sites.as_ref(),
+                                bp,
+                                Some(&shun),
+                                Some(&ind_mask),
+                                &s,
+                            )?
+                        {
+                            match bound(owned, bp, cap, runs)? {
+                                BoundRun::Stop => return Ok(None),
+                                BoundRun::Memory => {
+                                    guard_mem_over = true;
+                                }
+                                BoundRun::Folded { .. } => {
+                                    meter.free(vec_bytes(&ind_extra));
+                                    let Some(next_extra) = cap.ind_extra(&s)? else {
+                                        return Ok(None);
+                                    };
+                                    ind_extra = next_extra;
+                                    still_apart = cap.apart();
+                                }
+                                BoundRun::Rejected | BoundRun::Duplicate => {}
+                            }
+                        }
+                        let all_ok = if guard_mem_over || !still_apart {
+                            true
+                        } else if let Some((owned, _)) = guarded::assigned(
                             &plain,
                             &triggers,
                             &clauses,
@@ -2801,26 +4315,167 @@ pub(super) fn classify(
                             sites.as_ref(),
                             bp,
                             Some(&shun),
-                            Some(&ind_mask),
+                            None,
                             &s,
-                        )?
-                    {
-                        match bound(owned, bp, cap, runs)? {
-                            None => return Ok(None),
-                            Some(true) => {
-                                meter.free(vec_bytes(&ind_extra));
-                                let Some(next_extra) = cap.ind_extra(&s)? else {
-                                    return Ok(None);
-                                };
-                                ind_extra = next_extra;
-                                still_apart = cap.apart();
+                        )? {
+                            match bound(owned, bp, cap, runs)? {
+                                BoundRun::Stop => return Ok(None),
+                                BoundRun::Memory => {
+                                    guard_mem_over = true;
+                                    true
+                                }
+                                BoundRun::Folded { .. } => true,
+                                BoundRun::Rejected | BoundRun::Duplicate => false,
                             }
-                            Some(false) => {}
+                        } else {
+                            false
+                        };
+                        meter.free(words * size_of::<u64>());
+                        drop(shun);
+                        if !guard_mem_over && still_apart && !all_ok {
+                            let mut tried_ind: Vec<u32> = Vec::new();
+                            let mut ind_no_shrink = 0usize;
+                            for _ in 0..8 {
+                                let Some(&l) = ind_extra.iter().find(|&&l| !tried_ind.contains(&l))
+                                else {
+                                    break;
+                                };
+                                tried_ind.push(l);
+                                let shun = make_shun(&[l])?;
+                                let ind_mask = apart_ind_profiles(cap)?;
+                                let mask_ref =
+                                    ind_mask.iter().any(|&b| b).then_some(ind_mask.as_slice());
+                                let made = guarded::assigned(
+                                    &plain,
+                                    &triggers,
+                                    &clauses,
+                                    &profiles,
+                                    &plus_tax,
+                                    plus_rows,
+                                    &individuals,
+                                    &plus_types,
+                                    sites.as_ref(),
+                                    bp,
+                                    Some(&shun),
+                                    mask_ref,
+                                    &s,
+                                )?;
+                                meter.free(words * size_of::<u64>());
+                                drop(shun);
+                                let Some((owned, _)) = made else {
+                                    continue;
+                                };
+                                match bound(owned, bp, cap, runs)? {
+                                    BoundRun::Stop => return Ok(None),
+                                    BoundRun::Memory => {
+                                        guard_mem_over = true;
+                                        break;
+                                    }
+                                    BoundRun::Folded { shrunk } => {
+                                        if shrunk {
+                                            ind_no_shrink = 0;
+                                        } else {
+                                            ind_no_shrink += 1;
+                                        }
+                                        meter.free(vec_bytes(&ind_extra));
+                                        let Some(next_extra) = cap.ind_extra(&s)? else {
+                                            return Ok(None);
+                                        };
+                                        ind_extra = next_extra;
+                                        if !cap.apart() || ind_no_shrink >= 2 {
+                                            break;
+                                        }
+                                    }
+                                    BoundRun::Rejected => {
+                                        ind_no_shrink += 1;
+                                        if ind_no_shrink >= 3 {
+                                            break;
+                                        }
+                                    }
+                                    BoundRun::Duplicate => {}
+                                }
+                            }
                         }
                     }
-                    let all_ok = if !still_apart {
-                        true
-                    } else if let Some((owned, _)) = guarded::assigned(
+                    meter.free(vec_bytes(&ind_extra));
+                }
+                let mut scoped_open_tried = false;
+                let mut single_tried = false;
+                let mut no_shrink_turns = 0usize;
+                for turn in 0..AVOIDING {
+                    if guard_mem_over || cap.count == 0 {
+                        break;
+                    }
+                    if !cap.apart() && !cap.has_open(&low_tax, &low_rows) {
+                        break;
+                    }
+                    let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
+                        return Ok(None);
+                    };
+                    if extra.is_empty() {
+                        meter.free(vec_bytes(&extra));
+                        break;
+                    }
+                    let shun = make_shun(&extra)?;
+                    // First try shunning `extra` scoped only to the profiles of `open` classes
+                    // from a known-consistent base pick (and its opposite `follow` parity), so
+                    // unrelated classes and individuals never conflict with the shunned picks.
+                    if !scoped_open_tried && cap.has_open(&low_tax, &low_rows) {
+                        scoped_open_tried = true;
+                        let open = cap.open(&low_tax, &low_rows, &s)?;
+                        let open_mask = open_class_profiles(&open)?;
+                        meter.free(vec_bytes(&open));
+                        drop(open);
+                        if open_mask.iter().any(|&b| b) {
+                            let bp = base_pick.unwrap_or(0);
+                            let mut ran_any = false;
+                            let mut any_shrunk = false;
+                            for offset in 0..2 {
+                                if let Some((owned, _)) = guarded::assigned(
+                                    &plain,
+                                    &triggers,
+                                    &clauses,
+                                    &profiles,
+                                    &plus_tax,
+                                    plus_rows,
+                                    &individuals,
+                                    &plus_types,
+                                    sites.as_ref(),
+                                    bp + offset,
+                                    Some(&shun),
+                                    Some(&open_mask),
+                                    &s,
+                                )? {
+                                    ran_any = true;
+                                    match bound(owned, bp + offset, cap, runs)? {
+                                        BoundRun::Stop => return Ok(None),
+                                        BoundRun::Memory => {
+                                            guard_mem_over = true;
+                                            break;
+                                        }
+                                        BoundRun::Folded { shrunk } => any_shrunk |= shrunk,
+                                        BoundRun::Rejected | BoundRun::Duplicate => {}
+                                    }
+                                }
+                            }
+                            if ran_any {
+                                meter.free(words * size_of::<u64>());
+                                drop(shun);
+                                meter.free(vec_bytes(&extra));
+                                drop(extra);
+                                if !any_shrunk {
+                                    no_shrink_turns += 1;
+                                    if no_shrink_turns >= 2 {
+                                        break;
+                                    }
+                                } else {
+                                    no_shrink_turns = 0;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let made = guarded::assigned(
                         &plain,
                         &triggers,
                         &clauses,
@@ -2830,32 +4485,38 @@ pub(super) fn classify(
                         &individuals,
                         &plus_types,
                         sites.as_ref(),
-                        bp,
+                        turn,
                         Some(&shun),
                         None,
                         &s,
-                    )? {
-                        match bound(owned, bp, cap, runs)? {
-                            None => return Ok(None),
-                            Some(ok) => ok,
-                        }
-                    } else {
-                        false
-                    };
+                    )?;
                     meter.free(words * size_of::<u64>());
                     drop(shun);
-                    if still_apart && !all_ok {
-                        let mut tried_ind: Vec<u32> = Vec::new();
-                        for _ in 0..24 {
-                            let Some(&l) = ind_extra.iter().find(|&&l| !tried_ind.contains(&l))
-                            else {
-                                break;
-                            };
-                            tried_ind.push(l);
+                    let Some((owned, _)) = made else {
+                        meter.free(vec_bytes(&extra));
+                        break;
+                    };
+                    let (ok, turn_shrunk) = match bound(owned, turn, cap, runs)? {
+                        BoundRun::Stop => return Ok(None),
+                        BoundRun::Memory => {
+                            meter.free(vec_bytes(&extra));
+                            break;
+                        }
+                        BoundRun::Folded { shrunk } => (true, shrunk),
+                        BoundRun::Rejected => (false, false),
+                        BoundRun::Duplicate => (true, false),
+                    };
+                    if !ok && !single_tried && extra.len() > 1 {
+                        single_tried = true;
+                        let bp = base_pick.unwrap_or(0);
+                        let open = cap.open(&low_tax, &low_rows, &s)?;
+                        let open_mask = open_class_profiles(&open)?;
+                        meter.free(vec_bytes(&open));
+                        drop(open);
+                        let mask_ref = open_mask.iter().any(|&b| b).then_some(open_mask.as_slice());
+                        let mut single_shrunk = false;
+                        for &l in extra.iter().take(4) {
                             let shun = make_shun(&[l])?;
-                            let ind_mask = apart_ind_profiles(cap)?;
-                            let mask_ref =
-                                ind_mask.iter().any(|&b| b).then_some(ind_mask.as_slice());
                             let made = guarded::assigned(
                                 &plain,
                                 &triggers,
@@ -2877,159 +4538,44 @@ pub(super) fn classify(
                                 continue;
                             };
                             match bound(owned, bp, cap, runs)? {
-                                None => return Ok(None),
-                                Some(true) => {
-                                    meter.free(vec_bytes(&ind_extra));
-                                    let Some(next_extra) = cap.ind_extra(&s)? else {
-                                        return Ok(None);
-                                    };
-                                    ind_extra = next_extra;
-                                    if !cap.apart() {
-                                        break;
-                                    }
+                                BoundRun::Stop => return Ok(None),
+                                BoundRun::Memory => {
+                                    guard_mem_over = true;
+                                    break;
                                 }
-                                Some(false) => {}
+                                BoundRun::Folded { shrunk } => single_shrunk |= shrunk,
+                                BoundRun::Rejected | BoundRun::Duplicate => {}
                             }
                         }
+                        if single_shrunk {
+                            no_shrink_turns = 0;
+                        } else {
+                            no_shrink_turns += 1;
+                        }
+                    } else if turn_shrunk {
+                        no_shrink_turns = 0;
+                    } else {
+                        no_shrink_turns += 1;
                     }
-                }
-                meter.free(vec_bytes(&ind_extra));
-            }
-            let mut scoped_open_tried = false;
-            let mut single_tried = false;
-            for turn in 0..AVOIDING {
-                if cap.count == 0 {
-                    break;
-                }
-                if !cap.apart() && !cap.has_open(&low_tax, &low_rows) {
-                    break;
-                }
-                let Some(extra) = cap.extra(&low_tax, &low_rows, &s)? else {
-                    return Ok(None);
-                };
-                if extra.is_empty() {
                     meter.free(vec_bytes(&extra));
-                    break;
-                }
-                let shun = make_shun(&extra)?;
-                // First try shunning `extra` scoped only to the profiles of `open` classes
-                // from a known-consistent base pick (and its opposite `follow` parity), so
-                // unrelated classes and individuals never conflict with the shunned picks.
-                if !scoped_open_tried && cap.has_open(&low_tax, &low_rows) {
-                    scoped_open_tried = true;
-                    let open = cap.open(&low_tax, &low_rows, &s)?;
-                    let open_mask = open_class_profiles(&open)?;
-                    meter.free(vec_bytes(&open));
-                    drop(open);
-                    if open_mask.iter().any(|&b| b) {
-                        let bp = base_pick.unwrap_or(0);
-                        let mut ran_any = false;
-                        for offset in 0..2 {
-                            if let Some((owned, _)) = guarded::assigned(
-                                &plain,
-                                &triggers,
-                                &clauses,
-                                &profiles,
-                                &plus_tax,
-                                plus_rows,
-                                &individuals,
-                                &plus_types,
-                                sites.as_ref(),
-                                bp + offset,
-                                Some(&shun),
-                                Some(&open_mask),
-                                &s,
-                            )? {
-                                ran_any = true;
-                                if bound(owned, bp + offset, cap, runs)?.is_none() {
-                                    return Ok(None);
-                                }
-                            }
-                        }
-                        if ran_any {
-                            meter.free(words * size_of::<u64>());
-                            drop(shun);
-                            meter.free(vec_bytes(&extra));
-                            drop(extra);
-                            continue;
-                        }
+                    drop(extra);
+                    if no_shrink_turns >= 2 {
+                        break;
                     }
                 }
-                let made = guarded::assigned(
-                    &plain,
-                    &triggers,
-                    &clauses,
-                    &profiles,
-                    &plus_tax,
-                    plus_rows,
-                    &individuals,
-                    &plus_types,
-                    sites.as_ref(),
-                    turn,
-                    Some(&shun),
-                    None,
-                    &s,
-                )?;
-                meter.free(words * size_of::<u64>());
-                drop(shun);
-                let Some((owned, _)) = made else {
-                    meter.free(vec_bytes(&extra));
-                    break;
-                };
-                let ok = match bound(owned, turn, cap, runs)? {
-                    None => return Ok(None),
-                    Some(ok) => ok,
-                };
-                if !ok && !single_tried && extra.len() > 1 {
-                    single_tried = true;
-                    let bp = base_pick.unwrap_or(0);
-                    let open = cap.open(&low_tax, &low_rows, &s)?;
-                    let open_mask = open_class_profiles(&open)?;
-                    meter.free(vec_bytes(&open));
-                    drop(open);
-                    let mask_ref = open_mask.iter().any(|&b| b).then_some(open_mask.as_slice());
-                    for &l in extra.iter().take(AVOIDING) {
-                        let shun = make_shun(&[l])?;
-                        let made = guarded::assigned(
-                            &plain,
-                            &triggers,
-                            &clauses,
-                            &profiles,
-                            &plus_tax,
-                            plus_rows,
-                            &individuals,
-                            &plus_types,
-                            sites.as_ref(),
-                            bp,
-                            Some(&shun),
-                            mask_ref,
-                            &s,
-                        )?;
-                        meter.free(words * size_of::<u64>());
-                        drop(shun);
-                        let Some((owned, _)) = made else {
-                            continue;
-                        };
-                        if bound(owned, bp, cap, runs)?.is_none() {
-                            return Ok(None);
-                        }
-                    }
-                }
-                meter.free(vec_bytes(&extra));
-                drop(extra);
+                drop(seen_guard);
+                Ok(Some(()))
+            };
+            let rr = round(cap, runs);
+            match rr {
+                // a refusal of memory ends the round and keeps the bounds it made
+                Ok(_) | Err(Error::Memory { .. }) => {}
+                Err(e) => return Err(e),
             }
-            Ok(Some(()))
+            // the clauses, the witness run and the axioms of the bounds are dropped
+            cap.settle_meter(mark, cap_before, &meter);
+            Ok(cap.count > before)
         };
-        let rr = round(cap, runs);
-        match rr {
-            // a refusal of memory ends the round and keeps the bounds it made
-            Ok(_) | Err(Error::Memory { .. }) => {}
-            Err(e) => return Err(e),
-        }
-        // the clauses, the witness run and the axioms of the bounds are dropped
-        cap.settle_meter(mark, cap_before, &meter);
-        Ok(cap.count > before)
-    };
 
     // The rows that a run of Tier D on the module of the classes left gives them, or
     // `None` when the module does not settle them.
@@ -3183,7 +4729,7 @@ pub(super) fn classify(
                 if i.is_multiple_of(RANGE_POLL_STEP) {
                     poll(limits)?;
                 }
-                if logical(ax) {
+                if logical(ax) && !eliminated_datatypes.contains(&i) {
                     s.push(&mut logical_rows, ax)?;
                 }
             }
@@ -3457,34 +5003,969 @@ pub(super) fn classify(
         }
     };
 
-    // The rounds of guarded bounds, each made once: while no bound is consistent or
-    // the bounds leave the types of an individual apart, and once more for the classes
-    // that a module does not settle.
-    let rounds = [(false, false), (true, false), (true, true)];
-    let mut round = 0;
-    let mut generators = Rows::default();
-    loop {
-        while round < rounds.len() && guardable && (cap.count == 0 || cap.apart()) {
-            let (guard_restrictions, assign) = rounds[round];
-            round += 1;
-            let added = guard(guard_restrictions, assign, &mut cap, &mut effort.runs)?;
-            if !added && !cap.broken && guard_restrictions && assign {
-                guard(false, true, &mut cap, &mut effort.runs)?;
-            }
-            if cap.broken {
-                return Ok(None);
-            }
+    // Batched signature-preserving module settlement for any combination of open class
+    // subsumptions (`C ⊑ D`), `unsat_in_all` classes (with top-down bottom propagation and
+    // bottom-module backup when satisfiable), and open named-individual types (`D(a)`).
+    // Requires global consistency to have been proved separately (`cap.count > 0`) and
+    // returns `Ok(Some(..))` ONLY when every open obligation is soundly decided.
+    let settle_batched = |cap: &Cap,
+                          runs: &mut usize,
+                          settled_count: &mut usize,
+                          tableau_tests: &mut usize|
+     -> Result<Option<Rows>, Error> {
+        if cap.count == 0 {
+            return Ok(None);
         }
-        if cap.count == 0 || cap.apart() {
-            // When Horn upper bounds leave consistency or individual types unsettled, try
-            // settling the full logical ontology directly via the SROIQ(D) tableau if small.
-            const FULL_TABLEAU_CAP: usize = 3500;
+        let mark = meter.mark();
+        // Give batched module settlement its own row-work counter while sharing the same
+        // memory meter, cancellation/deadline limits, and one shared tableau work budget.
+        let s = Scratch {
+            meter: &meter,
+            limits,
+            work: Cell::new(0),
+        };
+        let res = (|| -> Result<Option<Rows>, Error> {
+            let max_batch_module: usize = if rows.len() <= 200_000 { 32_768 } else { 8_192 };
+            const SINGLETON_MODULE_CAP: usize = 65_536;
+            const UNSAT_BATCH_SIZE: usize = 32;
+            const BACKUP_BATCH_SIZE: usize = 16;
+            const QUERY_BATCH_OBLS: usize = 64;
+            const QUERY_BATCH_SEEDS: usize = 64;
+            const REUSE_WINDOW: usize = 4096;
+            const REUSE_EXTRA_CAP: usize = 2048;
+            const PER_BATCH_WORK: usize = 4_000_000;
+            const PER_SINGLETON_WORK: usize = 8_000_000;
+
             let mut logical_rows: Vec<&K> = Vec::new();
             for (i, &ax) in rows.iter().enumerate() {
                 if i.is_multiple_of(RANGE_POLL_STEP) {
                     poll(limits)?;
                 }
-                if logical(ax) {
+                if logical(ax) && !eliminated_datatypes.contains(&i) {
+                    s.push(&mut logical_rows, ax)?;
+                }
+            }
+            let stopped = OnceCell::new();
+            let stop = || record_stop(limits, &stopped);
+            let mut loc = match LocalityIndex::build(&logical_rows, &stop, &meter) {
+                Ok(ix) => ix,
+                Err(Stopped::Memory) => return Ok(None),
+                Err(Stopped::Caller) => {
+                    return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                }
+            };
+            let n_nodes = low_tax.nodes().len();
+            s.grow(n_nodes.saturating_add(n_nodes.saturating_mul(size_of::<Vec<u32>>())))?;
+            let mut kids: Vec<Vec<u32>> = vec![Vec::new(); n_nodes];
+            for (x, node) in low_tax.nodes().iter().enumerate() {
+                if !s.spend(1 + node.parents.len())? {
+                    loc.free(&meter);
+                    return Ok(None);
+                }
+                for &p in &node.parents {
+                    s.push(&mut kids[p], x as u32)?;
+                }
+            }
+            let mut proved_unsat = vec![false; n_nodes];
+            let mark_unsat_subtree = |root: u32, kids: &[Vec<u32>], proved_unsat: &mut [bool]| {
+                if proved_unsat[root as usize] {
+                    return;
+                }
+                let mut stack = vec![root];
+                proved_unsat[root as usize] = true;
+                while let Some(u) = stack.pop() {
+                    for &k in &kids[u as usize] {
+                        if !proved_unsat[k as usize] {
+                            proved_unsat[k as usize] = true;
+                            stack.push(k);
+                        }
+                    }
+                }
+            };
+
+            let mut proved_all: Vec<K> = Vec::new();
+            let mut shared_work = tableau::BATCH_WORK;
+            let mut total_tests = 0usize;
+            let mut total_settled = 0usize;
+
+            let push_proved = |proved_all: &mut Vec<K>, items: Vec<K>| -> Result<(), Error> {
+                for ax in items {
+                    s.grow(dl_reduce::axiom_retained_heap_bytes(&ax))?;
+                    s.push(proved_all, ax)?;
+                }
+                Ok(())
+            };
+
+            // Collect `unsat_nodes` ordered top-down (ancestors before descendants) so
+            // proving an ancestor `⊑ ⊥` settles its entire descendant subtree immediately.
+            let mut unsat_nodes: Vec<u32> = Vec::new();
+            for (x, node) in low_tax.nodes().iter().enumerate() {
+                let x = x as u32;
+                if x == low_rows.bottom || node.classes.is_empty() {
+                    continue;
+                }
+                if cap.is_unsat_in_all(x) {
+                    s.push(&mut unsat_nodes, x)?;
+                }
+            }
+            unsat_nodes.sort_unstable_by_key(|&x| (low_rows.above[x as usize].len(), x));
+
+            if unsat_nodes.len() > 2048 {
+                loc.free(&meter);
+                return Ok(None);
+            }
+            // Phase 1a: settle `unsat_nodes` in top-down star-module batches.
+            let mut need_bottom_backup: Vec<u32> = Vec::new();
+            let mut unsat_queue: Vec<Vec<u32>> = unsat_nodes
+                .chunks(UNSAT_BATCH_SIZE)
+                .rev()
+                .map(|c| c.to_vec())
+                .collect();
+            while let Some(mut batch) = unsat_queue.pop() {
+                poll(limits)?;
+                batch.retain(|&x| !proved_unsat[x as usize]);
+                if batch.is_empty() {
+                    continue;
+                }
+                let seed_iris: Vec<&str> = batch
+                    .iter()
+                    .filter_map(|&x| low_tax.node(x as usize).classes.first().map(Class::as_str))
+                    .collect();
+                let cap_limit = if batch.len() > 1 {
+                    Some(max_batch_module)
+                } else {
+                    Some(SINGLETON_MODULE_CAP)
+                };
+                let stopped = OnceCell::new();
+                let stop = || record_stop(limits, &stopped);
+                let extracted = match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                    Ok(m) => m,
+                    Err(Stopped::Memory) => None,
+                    Err(Stopped::Caller) => {
+                        loc.free(&meter);
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                };
+                let Some(mut m) = extracted else {
+                    if batch.len() > 1 {
+                        let mid = batch.len() / 2;
+                        let right = batch.split_off(mid);
+                        unsat_queue.push(right);
+                        unsat_queue.push(batch);
+                        continue;
+                    }
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+                let bq = tableau::BatchQueries {
+                    top_candidates: &[],
+                    class_pairs: &[],
+                    unsat_nodes: &batch,
+                    ind_pairs: &[],
+                    is_bottom_module: false,
+                };
+                let tab_res = if limits.dl_attempt_work.is_none() {
+                    let slice_cap = if batch.len() > 1 {
+                        PER_BATCH_WORK
+                    } else {
+                        PER_SINGLETON_WORK
+                    };
+                    let mut slice = shared_work.min(slice_cap);
+                    let before_slice = slice;
+                    let r = tableau::settle_batch(
+                        &m.axioms,
+                        &bq,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &mut slice,
+                        &s,
+                    );
+                    shared_work = shared_work.saturating_sub(before_slice - slice);
+                    match r {
+                        Ok(r) => r,
+                        Err(Error::Memory { .. }) => None,
+                        Err(e) => {
+                            m.free(&meter);
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(res) = tab_res {
+                    total_tests += res.tests;
+                    total_settled += batch.len();
+                    for u in res.proved_unsat {
+                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                    }
+                    for u in res.sat_unsat_open {
+                        if !proved_unsat[u as usize] {
+                            s.push(&mut need_bottom_backup, u)?;
+                        }
+                    }
+                    push_proved(&mut proved_all, res.proved)?;
+                    m.free(&meter);
+                    continue;
+                }
+                if batch.len() > 1 {
+                    m.free(&meter);
+                    let mid = batch.len() / 2;
+                    let right = batch.split_off(mid);
+                    unsat_queue.push(right);
+                    unsat_queue.push(batch);
+                    continue;
+                }
+                // Singleton fallback: Tier D on the star module.
+                let x = batch[0];
+                let c_cls = &low_tax.node(x as usize).classes[0];
+                let td = match component(session, &m.axioms, beside(&meter), false, true, runs)? {
+                    Some(ans) => Some(ans),
+                    None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
+                };
+                m.free(&meter);
+                let Some((_, true, hierarchy, _)) = td else {
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+                total_settled += 1;
+                let bot = hierarchy.node_of_iri(crate::vocab::OWL_NOTHING);
+                if hierarchy.node_of(c_cls).is_some() && hierarchy.node_of(c_cls) == bot {
+                    mark_unsat_subtree(x, &kids, &mut proved_unsat);
+                    push_proved(
+                        &mut proved_all,
+                        vec![K::SubClassOf(C::Class(c_cls.clone()), nothing())],
+                    )?;
+                } else {
+                    s.push(&mut need_bottom_backup, x)?;
+                }
+            }
+
+            // Phase 1b: bottom-module backup for any `unsat_in_all` class proved satisfiable.
+            need_bottom_backup.sort_unstable();
+            need_bottom_backup.dedup();
+            need_bottom_backup.retain(|&x| !proved_unsat[x as usize]);
+            let mut backup_queue: Vec<Vec<u32>> = need_bottom_backup
+                .chunks(BACKUP_BATCH_SIZE)
+                .rev()
+                .map(|c| c.to_vec())
+                .collect();
+            while let Some(mut batch) = backup_queue.pop() {
+                poll(limits)?;
+                batch.retain(|&x| !proved_unsat[x as usize]);
+                if batch.is_empty() {
+                    continue;
+                }
+                let seed_iris: Vec<&str> = batch
+                    .iter()
+                    .filter_map(|&x| low_tax.node(x as usize).classes.first().map(Class::as_str))
+                    .collect();
+                let cap_limit = if batch.len() > 1 {
+                    Some(max_batch_module)
+                } else {
+                    Some(SINGLETON_MODULE_CAP)
+                };
+                let stopped = OnceCell::new();
+                let stop = || record_stop(limits, &stopped);
+                let extracted = match loc.bottom_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                    Ok(m) => m,
+                    Err(Stopped::Memory) => None,
+                    Err(Stopped::Caller) => {
+                        loc.free(&meter);
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                };
+                let Some(mut m) = extracted else {
+                    if batch.len() > 1 {
+                        let mid = batch.len() / 2;
+                        let right = batch.split_off(mid);
+                        backup_queue.push(right);
+                        backup_queue.push(batch);
+                        continue;
+                    }
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+                let bq = tableau::BatchQueries {
+                    top_candidates: &[],
+                    class_pairs: &[],
+                    unsat_nodes: &batch,
+                    ind_pairs: &[],
+                    is_bottom_module: true,
+                };
+                let tab_res = if limits.dl_attempt_work.is_none() {
+                    let slice_cap = if batch.len() > 1 {
+                        PER_BATCH_WORK
+                    } else {
+                        PER_SINGLETON_WORK
+                    };
+                    let mut slice = shared_work.min(slice_cap);
+                    let before_slice = slice;
+                    let r = tableau::settle_batch(
+                        &m.axioms,
+                        &bq,
+                        &low_tax,
+                        &low_rows,
+                        &individuals,
+                        &mut slice,
+                        &s,
+                    );
+                    shared_work = shared_work.saturating_sub(before_slice - slice);
+                    match r {
+                        Ok(r) => r,
+                        Err(Error::Memory { .. }) => None,
+                        Err(e) => {
+                            m.free(&meter);
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(res) = tab_res {
+                    total_tests += res.tests;
+                    for u in res.proved_unsat {
+                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                    }
+                    push_proved(&mut proved_all, res.proved)?;
+                    m.free(&meter);
+                    continue;
+                }
+                if batch.len() > 1 {
+                    m.free(&meter);
+                    let mid = batch.len() / 2;
+                    let right = batch.split_off(mid);
+                    backup_queue.push(right);
+                    backup_queue.push(batch);
+                    continue;
+                }
+                let x = batch[0];
+                let td = match component(session, &m.axioms, beside(&meter), false, true, runs)? {
+                    Some(ans) => Some(ans),
+                    None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
+                };
+                m.free(&meter);
+                let Some((_, true, hierarchy, _)) = td else {
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+                let c_cls = &low_tax.node(x as usize).classes[0];
+                let bot = hierarchy.node_of_iri(crate::vocab::OWL_NOTHING);
+                if hierarchy.node_of(c_cls).is_some() && hierarchy.node_of(c_cls) == bot {
+                    mark_unsat_subtree(x, &kids, &mut proved_unsat);
+                    push_proved(
+                        &mut proved_all,
+                        vec![K::SubClassOf(C::Class(c_cls.clone()), nothing())],
+                    )?;
+                } else {
+                    let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
+                    push_proved(&mut proved_all, h_rows.axioms)?;
+                }
+            }
+
+            // Phase 2: settle remaining satisfiable class subsumptions (`C ⊑ D`), `owl:Thing`,
+            // and open named-individual types (`D(a)`) in shared-signature star-module batches.
+            #[derive(Clone, Copy)]
+            enum Obl {
+                Top(u32),
+                Sub(u32, u32),
+                Ind(usize, u32),
+            }
+            let mut obls: Vec<Obl> = Vec::new();
+            for (x, node) in low_tax.nodes().iter().enumerate() {
+                let x = x as u32;
+                if x == low_rows.bottom || node.classes.is_empty() || proved_unsat[x as usize] {
+                    continue;
+                }
+                if let Some(cands) = &cap.extras[x as usize] {
+                    for &d in cands {
+                        if !low_rows.has(x, d) {
+                            if x == low_rows.top {
+                                s.push(&mut obls, Obl::Top(d))?;
+                            } else {
+                                s.push(&mut obls, Obl::Sub(x, d))?;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(et) = &cap.extra_types {
+                for &p in et {
+                    let ind_idx = (p >> 32) as usize;
+                    let d = (p & u32::MAX as u64) as u32;
+                    if ind_idx < individuals.len()
+                        && d != low_rows.top
+                        && d != low_rows.bottom
+                        && !low_tax.node(d as usize).classes.is_empty()
+                    {
+                        s.push(&mut obls, Obl::Ind(ind_idx, d))?;
+                    }
+                }
+            }
+            // Group obligations top-down by ancestor count and target class so proving
+            // `A ⊑ D` automatically settles all descendants of `A` and batches share signatures.
+            obls.sort_unstable_by_key(|o| match *o {
+                Obl::Top(d) => (0u8, 0usize, d, 0usize),
+                Obl::Sub(x, d) => (1u8, low_rows.above[x as usize].len(), d, x as usize),
+                Obl::Ind(i, d) => (2u8, 0usize, d, i),
+            });
+            let mut proved_sub: FxHashSet<(u32, u32)> = FxHashSet::default();
+            let mark_sub_subtree =
+                |sub: u32, sup: u32, kids: &[Vec<u32>], proved_sub: &mut FxHashSet<(u32, u32)>| {
+                    let mut st = vec![sub];
+                    while let Some(u) = st.pop() {
+                        if proved_sub.insert((u, sup)) {
+                            for &ch in &kids[u as usize] {
+                                st.push(ch);
+                            }
+                        }
+                    }
+                };
+            let record_proved_subs =
+                |axioms: &[K],
+                 low_tax: &Taxonomy,
+                 kids: &[Vec<u32>],
+                 proved_sub: &mut FxHashSet<(u32, u32)>| {
+                    for ax in axioms {
+                        if let K::SubClassOf(C::Class(sub), C::Class(sup)) = ax
+                            && let (Some(sn), Some(dn)) =
+                                (low_tax.node_of(sub), low_tax.node_of(sup))
+                        {
+                            mark_sub_subtree(sn as u32, dn as u32, kids, proved_sub);
+                        }
+                    }
+                };
+
+            let mut obl_settled = vec![false; obls.len()];
+            let mut worklist: Vec<Vec<usize>> = Vec::new();
+            let mut cur_batch: Vec<usize> = Vec::new();
+            let mut cur_seeds: FxHashSet<&str> = FxHashSet::default();
+            for (idx, &o) in obls.iter().enumerate() {
+                match o {
+                    Obl::Top(d) => {
+                        if let Some(c) = low_tax.node(d as usize).classes.first() {
+                            cur_seeds.insert(c.as_str());
+                        }
+                    }
+                    Obl::Sub(x, d) => {
+                        if let Some(c) = low_tax.node(x as usize).classes.first() {
+                            cur_seeds.insert(c.as_str());
+                        }
+                        if let Some(c) = low_tax.node(d as usize).classes.first() {
+                            cur_seeds.insert(c.as_str());
+                        }
+                    }
+                    Obl::Ind(i, d) => {
+                        cur_seeds.insert(individuals[i].as_str());
+                        if let Some(c) = low_tax.node(d as usize).classes.first() {
+                            cur_seeds.insert(c.as_str());
+                        }
+                    }
+                }
+                cur_batch.push(idx);
+                if cur_batch.len() >= QUERY_BATCH_OBLS || cur_seeds.len() >= QUERY_BATCH_SEEDS {
+                    worklist.push(std::mem::take(&mut cur_batch));
+                    cur_seeds.clear();
+                }
+            }
+            if !cur_batch.is_empty() {
+                worklist.push(cur_batch);
+            }
+            worklist.reverse();
+
+            let mut next_scan = 0usize;
+            while let Some(mut batch_idxs) = worklist.pop() {
+                poll(limits)?;
+                batch_idxs.retain(|&idx| {
+                    if obl_settled[idx] {
+                        return false;
+                    }
+                    if let Obl::Sub(x, d) = obls[idx]
+                        && (proved_unsat[x as usize] || proved_sub.contains(&(x, d)))
+                    {
+                        obl_settled[idx] = true;
+                        return false;
+                    }
+                    true
+                });
+                if batch_idxs.is_empty() {
+                    continue;
+                }
+                let mut seed_iris: Vec<&str> = Vec::new();
+                for &idx in &batch_idxs {
+                    match obls[idx] {
+                        Obl::Top(d) => {
+                            if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                seed_iris.push(c.as_str());
+                            }
+                        }
+                        Obl::Sub(x, d) => {
+                            if let Some(c) = low_tax.node(x as usize).classes.first() {
+                                seed_iris.push(c.as_str());
+                            }
+                            if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                seed_iris.push(c.as_str());
+                            }
+                        }
+                        Obl::Ind(i, d) => {
+                            seed_iris.push(individuals[i].as_str());
+                            if let Some(c) = low_tax.node(d as usize).classes.first() {
+                                seed_iris.push(c.as_str());
+                            }
+                        }
+                    }
+                }
+                seed_iris.sort_unstable();
+                seed_iris.dedup();
+                let cap_limit = if batch_idxs.len() > 1 {
+                    Some(max_batch_module)
+                } else {
+                    Some(SINGLETON_MODULE_CAP)
+                };
+                let stopped = OnceCell::new();
+                let stop = || record_stop(limits, &stopped);
+                let extracted = match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                    Ok(m) => m,
+                    Err(Stopped::Memory) => None,
+                    Err(Stopped::Caller) => {
+                        loc.free(&meter);
+                        return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                };
+                let Some(mut m) = extracted else {
+                    if batch_idxs.len() > 1 {
+                        let mid = batch_idxs.len() / 2;
+                        let right = batch_idxs.split_off(mid);
+                        worklist.push(right);
+                        worklist.push(batch_idxs);
+                        continue;
+                    }
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+
+                // Opportunistically pull in pending obligations whose ENTIRE query
+                // signature (both subject and target) is preserved by `m`.
+                let mut extra_idxs: Vec<usize> = Vec::new();
+                while next_scan < obls.len() && obl_settled[next_scan] {
+                    next_scan += 1;
+                }
+                let scan_end = (next_scan + REUSE_WINDOW).min(obls.len());
+                for scan_idx in next_scan..scan_end {
+                    if extra_idxs.len() >= REUSE_EXTRA_CAP {
+                        break;
+                    }
+                    if obl_settled[scan_idx] || batch_idxs.contains(&scan_idx) {
+                        continue;
+                    }
+                    let preserved = match obls[scan_idx] {
+                        Obl::Top(d) => low_tax
+                            .node(d as usize)
+                            .classes
+                            .first()
+                            .is_some_and(|c| m.preserves(&loc, c.as_str())),
+                        Obl::Sub(x, d) => {
+                            !proved_unsat[x as usize]
+                                && low_tax
+                                    .node(x as usize)
+                                    .classes
+                                    .first()
+                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
+                                && low_tax
+                                    .node(d as usize)
+                                    .classes
+                                    .first()
+                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
+                        }
+                        Obl::Ind(i, d) => {
+                            m.preserves(&loc, individuals[i].as_str())
+                                && low_tax
+                                    .node(d as usize)
+                                    .classes
+                                    .first()
+                                    .is_some_and(|c| m.preserves(&loc, c.as_str()))
+                        }
+                    };
+                    if preserved {
+                        extra_idxs.push(scan_idx);
+                    }
+                }
+
+                let run_query_slice =
+                    |idxs: &[usize],
+                     module_axioms: &[&K],
+                     shared_work: &mut usize|
+                     -> Result<Option<tableau::BatchResult>, Error> {
+                        let mut top_cands: Vec<u32> = Vec::new();
+                        let mut class_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                        let mut ind_map: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+                        for &idx in idxs {
+                            match obls[idx] {
+                                Obl::Top(d) => top_cands.push(d),
+                                Obl::Sub(x, d) => class_map.entry(x).or_default().push(d),
+                                Obl::Ind(i, d) => ind_map.entry(i).or_default().push(d),
+                            }
+                        }
+                        top_cands.sort_unstable();
+                        top_cands.dedup();
+                        let mut class_pairs: Vec<(u32, Vec<u32>)> = class_map.into_iter().collect();
+                        class_pairs
+                            .sort_unstable_by_key(|&(x, _)| (low_rows.above[x as usize].len(), x));
+                        for (_, v) in &mut class_pairs {
+                            v.sort_unstable();
+                            v.dedup();
+                        }
+                        let mut ind_pairs: Vec<(usize, Vec<u32>)> = ind_map.into_iter().collect();
+                        ind_pairs.sort_unstable_by_key(|&(i, _)| i);
+                        for (_, v) in &mut ind_pairs {
+                            v.sort_unstable();
+                            v.dedup();
+                        }
+                        let bq = tableau::BatchQueries {
+                            top_candidates: &top_cands,
+                            class_pairs: &class_pairs,
+                            unsat_nodes: &[],
+                            ind_pairs: &ind_pairs,
+                            is_bottom_module: false,
+                        };
+                        if limits.dl_attempt_work.is_some() {
+                            return Ok(None);
+                        }
+                        let slice_cap = if idxs.len() > 1 {
+                            PER_BATCH_WORK
+                                .max(idxs.len().saturating_mul(250_000))
+                                .min(128_000_000)
+                        } else {
+                            PER_SINGLETON_WORK
+                        };
+                        let mut slice = (*shared_work).min(slice_cap);
+                        let before_slice = slice;
+                        let r = tableau::settle_batch(
+                            module_axioms,
+                            &bq,
+                            &low_tax,
+                            &low_rows,
+                            &individuals,
+                            &mut slice,
+                            &s,
+                        );
+                        *shared_work = (*shared_work).saturating_sub(before_slice - slice);
+                        match r {
+                            Ok(r) => Ok(r),
+                            Err(Error::Memory { .. }) => Ok(None),
+                            Err(e) => Err(e),
+                        }
+                    };
+
+                let mut combined = Vec::with_capacity(batch_idxs.len() + extra_idxs.len());
+                combined.extend_from_slice(&batch_idxs);
+                combined.extend_from_slice(&extra_idxs);
+                let tab_res = match run_query_slice(&combined, &m.axioms, &mut shared_work) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        m.free(&meter);
+                        loc.free(&meter);
+                        return Err(e);
+                    }
+                };
+                if let Some(res) = tab_res {
+                    total_tests += res.tests;
+                    for u in res.proved_unsat {
+                        mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                    }
+                    record_proved_subs(&res.proved, &low_tax, &kids, &mut proved_sub);
+                    push_proved(&mut proved_all, res.proved)?;
+                    if res.complete {
+                        total_settled += combined.len();
+                        for &idx in &combined {
+                            obl_settled[idx] = true;
+                        }
+                        m.free(&meter);
+                        continue;
+                    }
+                    if !res.settled_class_pairs.is_empty() {
+                        let settled_set: FxHashSet<(u32, u32)> =
+                            res.settled_class_pairs.into_iter().collect();
+                        for &idx in &combined {
+                            if !obl_settled[idx]
+                                && let Obl::Sub(x, d) = obls[idx]
+                                && (proved_unsat[x as usize]
+                                    || proved_sub.contains(&(x, d))
+                                    || settled_set.contains(&(x, d)))
+                            {
+                                obl_settled[idx] = true;
+                                total_settled += 1;
+                            }
+                        }
+                    }
+                    let before_len = batch_idxs.len();
+                    batch_idxs.retain(|&idx| !obl_settled[idx]);
+                    if batch_idxs.is_empty() {
+                        m.free(&meter);
+                        continue;
+                    }
+                    if batch_idxs.len() < before_len {
+                        // Partial progress shrunk the core batch; re-extract a smaller module
+                        // for only the remaining unsettled obligations instead of repeating
+                        // already-settled queries.
+                        m.free(&meter);
+                        worklist.push(batch_idxs);
+                        continue;
+                    }
+                }
+                if !extra_idxs.is_empty() {
+                    // Retry the core batch without opportunistically pulled obligations.
+                    let retry = match run_query_slice(&batch_idxs, &m.axioms, &mut shared_work) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            m.free(&meter);
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                    };
+                    if let Some(res) = retry {
+                        total_tests += res.tests;
+                        for u in res.proved_unsat {
+                            mark_unsat_subtree(u, &kids, &mut proved_unsat);
+                        }
+                        record_proved_subs(&res.proved, &low_tax, &kids, &mut proved_sub);
+                        push_proved(&mut proved_all, res.proved)?;
+                        if res.complete {
+                            total_settled += batch_idxs.len();
+                            for &idx in &batch_idxs {
+                                obl_settled[idx] = true;
+                            }
+                            m.free(&meter);
+                            continue;
+                        }
+                        if !res.settled_class_pairs.is_empty() {
+                            let settled_set: FxHashSet<(u32, u32)> =
+                                res.settled_class_pairs.into_iter().collect();
+                            for &idx in &batch_idxs {
+                                if !obl_settled[idx]
+                                    && let Obl::Sub(x, d) = obls[idx]
+                                    && (proved_unsat[x as usize]
+                                        || proved_sub.contains(&(x, d))
+                                        || settled_set.contains(&(x, d)))
+                                {
+                                    obl_settled[idx] = true;
+                                    total_settled += 1;
+                                }
+                            }
+                        }
+                        let before_len = batch_idxs.len();
+                        batch_idxs.retain(|&idx| !obl_settled[idx]);
+                        if batch_idxs.is_empty() {
+                            m.free(&meter);
+                            continue;
+                        }
+                        if batch_idxs.len() < before_len {
+                            m.free(&meter);
+                            worklist.push(batch_idxs);
+                            continue;
+                        }
+                    }
+                }
+                if batch_idxs.len() > 1 {
+                    m.free(&meter);
+                    let mid = batch_idxs.len() / 2;
+                    let right = batch_idxs.split_off(mid);
+                    worklist.push(right);
+                    worklist.push(batch_idxs);
+                    continue;
+                }
+                // Singleton fallback: Tier D on the star module.
+                let idx = batch_idxs[0];
+                let td = match component(session, &m.axioms, beside(&meter), false, true, runs)? {
+                    Some(ans) => Some(ans),
+                    None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
+                };
+                m.free(&meter);
+                let Some((td_sat, true, hierarchy, _)) = td else {
+                    loc.free(&meter);
+                    return Ok(None);
+                };
+                match obls[idx] {
+                    Obl::Top(d) => {
+                        let d_cls = &low_tax.node(d as usize).classes[0];
+                        if hierarchy.is_subclass(&Class::thing(), d_cls) {
+                            push_proved(
+                                &mut proved_all,
+                                vec![K::SubClassOf(thing(), C::Class(d_cls.clone()))],
+                            )?;
+                        }
+                    }
+                    Obl::Sub(x, d) => {
+                        let c_cls = &low_tax.node(x as usize).classes[0];
+                        let d_cls = &low_tax.node(d as usize).classes[0];
+                        if hierarchy.is_subclass(c_cls, d_cls) {
+                            mark_sub_subtree(x, d, &kids, &mut proved_sub);
+                            push_proved(
+                                &mut proved_all,
+                                vec![K::SubClassOf(
+                                    C::Class(c_cls.clone()),
+                                    C::Class(d_cls.clone()),
+                                )],
+                            )?;
+                        }
+                    }
+                    Obl::Ind(i, d) => {
+                        let ind = individuals[i];
+                        let d_cls = &low_tax.node(d as usize).classes[0];
+                        let mut found = false;
+                        let visited = td_sat.visit_realization(&mut |name, classes| {
+                            if name == ind.as_str() {
+                                for c in classes {
+                                    if c == d_cls.as_str() {
+                                        found = true;
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        });
+                        if visited != Some(Some(true)) && !found {
+                            loc.free(&meter);
+                            return Ok(None);
+                        }
+                        if found {
+                            push_proved(
+                                &mut proved_all,
+                                vec![K::ClassAssertion(
+                                    C::Class(d_cls.clone()),
+                                    Individual::Named(ind.clone()),
+                                )],
+                            )?;
+                        }
+                    }
+                }
+                obl_settled[idx] = true;
+                total_settled += 1;
+            }
+
+            // Checkable `complete = true` invariant: every obligation must have been settled.
+            debug_assert!(obl_settled.iter().all(|&done| done));
+            if !obl_settled.iter().all(|&done| done) {
+                loc.free(&meter);
+                return Ok(None);
+            }
+            loc.free(&meter);
+            *settled_count = total_settled;
+            *tableau_tests = total_tests;
+            sort(&mut proved_all, limits)?;
+            proved_all.dedup();
+            let after_heap = heap(&proved_all);
+            Ok(Some(Rows::proved(proved_all, after_heap)))
+        })();
+        let kept = res
+            .as_ref()
+            .ok()
+            .and_then(|r| r.as_ref())
+            .map_or(0, Rows::bytes);
+        meter.settle(mark, 0, kept);
+        res
+    };
+
+    // The rounds of guarded bounds, each made once: while no bound is consistent or
+    // the bounds leave the types of an individual apart, and once more for the classes
+    // that a module does not settle.
+    const FULL_TABLEAU_CAP: usize = 3500;
+    let large_ontology = rows.len() > FULL_TABLEAU_CAP;
+    let rounds = if large_ontology {
+        [(0u8, false), (1u8, true), (2u8, true)]
+    } else {
+        [(0u8, false), (2u8, false), (2u8, true)]
+    };
+    let mut round = 0;
+    let mut generators = Rows::default();
+    let mut last_batched_work: Option<(usize, usize, usize, usize)> = None;
+    loop {
+        // Early handoff on large ontologies: once consistency is proved (`cap.count > 0`)
+        // and the remaining open obligations are already small, settle them directly via
+        // batched signature-preserving star modules instead of spending global guarded rounds.
+        if large_ontology && cap.count > 0 {
+            let cur_work = cap.open_work(&low_tax, &low_rows);
+            let (unsat_cnt, _, class_pairs, ind_pairs) = cur_work;
+            if unsat_cnt == 0 && class_pairs == 0 && ind_pairs == 0 {
+                break;
+            }
+            if last_batched_work != Some(cur_work)
+                && unsat_cnt <= 512
+                && class_pairs.saturating_add(ind_pairs) <= 1024
+            {
+                last_batched_work = Some(cur_work);
+                if let Some(rows) = settle_batched(
+                    &cap,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )? {
+                    generators = rows;
+                    break;
+                }
+                effort.settled = 0;
+                effort.tableau = 0;
+            }
+        }
+        while round < rounds.len() && guardable && (cap.count == 0 || cap.apart()) {
+            let (elect_mode, assign) = rounds[round];
+            round += 1;
+            let before_work = cap.open_work(&low_tax, &low_rows);
+            let had_consistent = cap.count > 0;
+            let added = guard(elect_mode, assign, &mut cap, &mut effort.runs)?;
+            if !added && !cap.broken && elect_mode == 2 && assign {
+                let func_added = guard(1, true, &mut cap, &mut effort.runs)?;
+                if !func_added && !cap.broken {
+                    guard(0, true, &mut cap, &mut effort.runs)?;
+                }
+            }
+            if cap.broken {
+                return Ok(None);
+            }
+            if large_ontology && cap.count > 0 {
+                let after_work = cap.open_work(&low_tax, &low_rows);
+                let shrunk = !had_consistent
+                    || after_work.0 < before_work.0
+                    || after_work.1 < before_work.1
+                    || after_work.2 < before_work.2
+                    || after_work.3 < before_work.3;
+                // Stop repeating global guarded rounds once a round fails to shrink the
+                // candidate set or reduces open work to a small residual for module settlement.
+                if (after_work.0 <= 512 && after_work.2.saturating_add(after_work.3) <= 1024)
+                    || (had_consistent && !shrunk)
+                {
+                    break;
+                }
+            }
+        }
+        if large_ontology && cap.count > 0 && cap.apart() {
+            let cur_work = cap.open_work(&low_tax, &low_rows);
+            if last_batched_work != Some(cur_work) {
+                last_batched_work = Some(cur_work);
+                if let Some(rows) = settle_batched(
+                    &cap,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )? {
+                    generators = rows;
+                    break;
+                }
+                effort.settled = 0;
+                effort.tableau = 0;
+            }
+        }
+        if cap.count == 0 || cap.apart() {
+            // When Horn upper bounds leave consistency or individual types unsettled, try
+            // settling the full logical ontology directly via the SROIQ(D) tableau if small.
+            let mut logical_rows: Vec<&K> = Vec::new();
+            for (i, &ax) in rows.iter().enumerate() {
+                if i.is_multiple_of(RANGE_POLL_STEP) {
+                    poll(limits)?;
+                }
+                if logical(ax) && !eliminated_datatypes.contains(&i) {
                     s.push(&mut logical_rows, ax)?;
                 }
             }
@@ -3541,7 +6022,24 @@ pub(super) fn classify(
                     generators = Rows::proved(proved, after_heap);
                     break;
                 }
-                None => return Ok(None),
+                None => {
+                    let cur_work = cap.open_work(&low_tax, &low_rows);
+                    if cap.count > 0
+                        && last_batched_work != Some(cur_work)
+                        && let Some(rows) = settle_batched(
+                            &cap,
+                            &mut effort.runs,
+                            &mut effort.settled,
+                            &mut effort.tableau,
+                        )?
+                    {
+                        generators = rows;
+                        break;
+                    }
+                    effort.settled = 0;
+                    effort.tableau = 0;
+                    return Ok(None);
+                }
             }
         }
         let open = cap.open(&low_tax, &low_rows, &s)?;
@@ -3549,19 +6047,41 @@ pub(super) fn classify(
             meter.free(vec_bytes(&open));
             break;
         }
-        // the classes left take their rows from a run of Tier D on their module
-        if let Some(rows) = settle(
-            &open,
-            &mut cap,
-            round >= rounds.len(),
-            !guardable || round >= rounds.len(),
-            &mut effort.runs,
-            &mut effort.settled,
-            &mut effort.tableau,
-        )? {
+        // First try the existing terminology / single-module settlement when small, then
+        // batched signature-preserving star/bottom modules on large ontologies or after
+        // guarded rounds are exhausted.
+        if (!large_ontology || open.len() <= 64)
+            && let Some(rows) = settle(
+                &open,
+                &mut cap,
+                round >= rounds.len(),
+                !guardable || round >= rounds.len(),
+                &mut effort.runs,
+                &mut effort.settled,
+                &mut effort.tableau,
+            )?
+        {
             meter.free(vec_bytes(&open));
             generators = rows;
             break;
+        }
+        effort.settled = 0;
+        effort.tableau = 0;
+        if large_ontology || round >= rounds.len() {
+            let cur_work = cap.open_work(&low_tax, &low_rows);
+            if last_batched_work != Some(cur_work) {
+                last_batched_work = Some(cur_work);
+                if let Some(rows) = settle_batched(
+                    &cap,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                )? {
+                    meter.free(vec_bytes(&open));
+                    generators = rows;
+                    break;
+                }
+            }
         }
         effort.settled = 0;
         effort.tableau = 0;
@@ -3573,16 +6093,9 @@ pub(super) fn classify(
             return Ok(None);
         }
         round = rounds.len();
-        let added = if guard(true, true, &mut cap, &mut effort.runs)? {
-            true
-        } else if !cap.broken {
-            // If guarding all Horn existential restrictions exceeded `PROFILE_AXIOMS`
-            // (e.g. tens of thousands of Horn existentials alongside ~100 disjunctive
-            // triggers), fall back to assigned picks without electing Horn existentials.
-            guard(false, true, &mut cap, &mut effort.runs)?
-        } else {
-            false
-        };
+        let added = guard(2, true, &mut cap, &mut effort.runs)?
+            || (!cap.broken && guard(1, true, &mut cap, &mut effort.runs)?)
+            || (!cap.broken && guard(0, true, &mut cap, &mut effort.runs)?);
         if !added || cap.broken {
             return Ok(None);
         }

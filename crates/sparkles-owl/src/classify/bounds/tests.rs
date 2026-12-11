@@ -804,6 +804,7 @@ fn rewritten(axiom: &str, up: bool, pick: usize) -> BTreeSet<K> {
             up,
             pick,
             common: None,
+            shun: None,
             left: EXPR_NODES,
             width: 0,
             unions: 0,
@@ -1442,7 +1443,7 @@ fn the_common_superclasses_are_metered_and_stop() {
         // the rewrite of the trigger spends one unit before it reads the union
         s.work.set(work.saturating_sub(1));
         let trigger = [rows[3]];
-        let bound = variant(&trigger, false, 0, Some(&common), &s);
+        let bound = variant(&trigger, false, 0, Some(&common), None, &s);
         (found, stopped, bound)
     };
 
@@ -1737,7 +1738,9 @@ fn a_value_of_an_enumerated_data_range_keeps_its_pick_in_every_bound() {
         panic!("{triggers:?}");
     };
     let values: Vec<_> = values.iter().collect();
-    let (lower, _) = variant(&triggers, false, 0, None, &s).unwrap().unwrap();
+    let (lower, _) = variant(&triggers, false, 0, None, None, &s)
+        .unwrap()
+        .unwrap();
     let mut clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s)
         .unwrap()
         .unwrap();
@@ -3163,4 +3166,417 @@ fn pure_complement_prune_by_clash_work_exhaustion_declines_cleanly() {
         exhausted.is_none(),
         "work exhaustion during prune_by_clash must decline complement classification"
     );
+}
+
+#[test]
+fn inverse_union_domain_realizes_named_individual() {
+    let body = "
+        SubClassOf(:ScientificTheory :ConceptualWork)
+        DisjointClasses(:ConceptualWork :TextualMaterial)
+        InverseObjectProperties(:wasAuthoredBy :isTheAuthorOf)
+        ObjectPropertyDomain(:wasAuthoredBy ObjectUnionOf(:TextualMaterial :AbstractText))
+        ObjectPropertyRange(:isTheAuthorOf ObjectUnionOf(:AbstractText :ConceptualWork :Proposition :TextualMaterial))
+        ObjectPropertyAssertion(:isTheAuthorOf :Einstein :SpecialRelativity)
+        ClassAssertion(:ScientificTheory :SpecialRelativity)
+        ObjectPropertyAssertion(:isTheAuthorOf :Author2 :Book2)
+        ClassAssertion(:TextualMaterial :Book2)
+        DisjointClasses(:AbstractText :TextualMaterial)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let sr = NamedIndividual::new("urn:bounds:SpecialRelativity");
+    for lim in [
+        tight(),
+        Limits {
+            dl_work: Some(1),
+            bounds: true,
+            ..Limits::default()
+        },
+    ] {
+        let mut sat = Saturation::new();
+        let out = sat.classify(&rows, None, &lim).unwrap();
+        assert!(out.complete && out.consistent);
+        assert!(out.stats.bounds_certified);
+        let types = sat
+            .realization()
+            .unwrap()
+            .types
+            .into_iter()
+            .find(|(ind, _)| ind == &sr)
+            .map(|(_, cs)| cs)
+            .unwrap_or_default();
+        assert!(
+            types.contains(&class("AbstractText")),
+            "SpecialRelativity must realize AbstractText via inverse + union domain; got {types:?}"
+        );
+    }
+}
+
+#[test]
+fn inverse_union_domain_does_not_overderive_disjunct() {
+    let body = "
+        SubClassOf(:EventType :InheritableType)
+        SubClassOf(:TopicType :InheritableType)
+        SubClassOf(:NonEarthSolarPlanet :PhysicalObject)
+        DisjointClasses(:PhysicalObject :Event)
+        DisjointClasses(:PhysicalObject :FunctionalProcess)
+        DisjointClasses(:PhysicalObject :WavePropagationEvent)
+        InverseObjectProperties(:wasEmittedByObject :emittedTheWave)
+        SubObjectPropertyOf(:emittedTheWave :hasParticipant)
+        ObjectPropertyDomain(:wasEmittedByObject ObjectUnionOf(:WavePropagationEvent :EventType))
+        ObjectPropertyRange(:emittedTheWave ObjectUnionOf(:WavePropagationEvent :EventType))
+        ObjectPropertyDomain(:hasParticipant ObjectUnionOf(:Event :EventType :FunctionalProcess :TopicType))
+        ObjectPropertyAssertion(:wasEmittedByObject :Light :Jupiter)
+        ClassAssertion(:NonEarthSolarPlanet :Jupiter)
+        ClassAssertion(:WavePropagationEvent :Light)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let jup = NamedIndividual::new("urn:bounds:Jupiter");
+    let mut sat = Saturation::new();
+    let out = sat.classify(&rows, None, &tight()).unwrap();
+    assert!(out.complete && out.consistent);
+    let types = sat
+        .realization()
+        .unwrap()
+        .types
+        .into_iter()
+        .find(|(ind, _)| ind == &jup)
+        .map(|(_, cs)| cs)
+        .unwrap_or_default();
+    assert!(
+        types.contains(&class("InheritableType")),
+        "Jupiter must realize InheritableType; got {types:?}"
+    );
+    assert!(
+        !types.contains(&class("EventType")),
+        "Jupiter must NOT spuriously realize EventType; got {types:?}"
+    );
+}
+
+#[test]
+fn unused_singly_defined_datatype_eliminated_but_used_controls_preserved() {
+    // Unused singly-defined enumerated datatype should be eliminated so bounds certify.
+    let unused_body = r#"
+        DatatypeDefinition(:UnusedEnum DataOneOf("a" "b" "c"))
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B :D)
+        SubClassOf(:C :D)
+    "#;
+    let axioms = ontology(unused_body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let elim = unused_datatype_definitions(&rows, &s).unwrap();
+    assert!(
+        elim.contains(&0),
+        "unused singly-defined datatype at index 0 must be eliminable"
+    );
+    let mut sat = Saturation::new();
+    let out = sat.classify(&rows, None, &tight()).unwrap();
+    assert!(out.complete && out.consistent);
+    assert!(out.stats.bounds_certified);
+    assert!(out.taxonomy.is_subclass(&class("A"), &class("D")));
+    assert!(!out.taxonomy.is_subclass(&class("A"), &class("B")));
+
+    // Control 1: datatype used as a literal datatype MUST NOT be eliminated.
+    let lit_used = r#"
+        DatatypeDefinition(:LitDt DataOneOf("a" "b"))
+        DataPropertyAssertion(:dp :i "a"^^:LitDt)
+        SubClassOf(:A :B)
+    "#;
+    let lit_axioms = ontology(lit_used);
+    let lit_rows: Vec<_> = lit_axioms.iter().map(|a| &a.kind).collect();
+    let elim_lit = unused_datatype_definitions(&lit_rows, &s).unwrap();
+    assert!(
+        elim_lit.is_empty(),
+        "datatype referenced by a literal MUST NOT be eliminated"
+    );
+
+    // Control 2: datatype used in a restriction MUST NOT be eliminated.
+    let restr_used = r#"
+        DatatypeDefinition(:RestrDt DataOneOf("a" "b"))
+        SubClassOf(:A DataSomeValuesFrom(:dp :RestrDt))
+    "#;
+    let restr_axioms = ontology(restr_used);
+    let restr_rows: Vec<_> = restr_axioms.iter().map(|a| &a.kind).collect();
+    let elim_restr = unused_datatype_definitions(&restr_rows, &s).unwrap();
+    assert!(
+        elim_restr.is_empty(),
+        "datatype referenced by a DataSomeValuesFrom restriction MUST NOT be eliminated"
+    );
+
+    // Control 3: doubly-defined datatype MUST NOT be eliminated.
+    let double_def = r#"
+        DatatypeDefinition(:DoubleDt DataOneOf("a" "b"))
+        DatatypeDefinition(:DoubleDt DataOneOf("b" "c"))
+        SubClassOf(:A :B)
+    "#;
+    let dbl_axioms = ontology(double_def);
+    let dbl_rows: Vec<_> = dbl_axioms.iter().map(|a| &a.kind).collect();
+    let elim_dbl = unused_datatype_definitions(&dbl_rows, &s).unwrap();
+    assert!(
+        elim_dbl.is_empty(),
+        "doubly-defined datatype MUST NOT be eliminated"
+    );
+}
+
+#[test]
+fn upper_inconsistent_but_satisfiable_class_settled_by_bottom_backup() {
+    // `:S` has `>=2 r.B` and `<=2 r.B` alongside a non-Horn union; plain Horn upper bounds
+    // tighten `<=2` to `<=1` making `:S` unsatisfiable in plain bounds while `:S` is
+    // satisfiable in the ontology and entails `:S <= :Sup` but not `:S <= :Other`.
+    let body = "
+        SubClassOf(:S ObjectMinCardinality(2 :r :B))
+        SubClassOf(:S ObjectMaxCardinality(2 :r :B))
+        SubClassOf(:S ObjectUnionOf(:U1 :U2))
+        SubClassOf(:U1 :Sup)
+        SubClassOf(:U2 :Sup)
+        SubClassOf(:Other :ThingTag)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(!b.taxonomy.is_unsatisfiable(&class("S")));
+    assert!(b.taxonomy.is_subclass(&class("S"), &class("Sup")));
+    assert!(!b.taxonomy.is_subclass(&class("S"), &class("Other")));
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
+}
+
+#[test]
+fn star_seed_pair_preserves_target_lost_by_subject_only_seed() {
+    // `ObjectAllValuesFrom(:r :B) <= :D` is top-local when `:D` is outside the seed, so
+    // a subject-only `{:C}` star module drops it; seeding `{:C, :D}` preserves it.
+    let body = "
+        SubClassOf(:C ObjectUnionOf(:C1 :C2))
+        SubClassOf(:C1 ObjectAllValuesFrom(:r :B))
+        SubClassOf(:C2 ObjectAllValuesFrom(:r :B))
+        SubClassOf(ObjectAllValuesFrom(:r :B) :D)
+        SubClassOf(:B :Tag)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let meter = Meter::new(None);
+    let stop = || false;
+    let mut loc = crate::transform::LocalityIndex::build(&rows, &stop, &meter).unwrap();
+    let mut sub_only = loc
+        .star_module_iris(&["urn:bounds:C"], None, &stop, &meter)
+        .unwrap()
+        .unwrap();
+    let sub_has_d = sub_only.preserves(&loc, "urn:bounds:D");
+    sub_only.free(&meter);
+    assert!(
+        !sub_has_d,
+        "subject-only star module of {{C}} should not preserve target D"
+    );
+    let mut pair_mod = loc
+        .star_module_iris(&["urn:bounds:C", "urn:bounds:D"], None, &stop, &meter)
+        .unwrap()
+        .unwrap();
+    assert!(pair_mod.preserves(&loc, "urn:bounds:C"));
+    assert!(pair_mod.preserves(&loc, "urn:bounds:D"));
+    pair_mod.free(&meter);
+    loc.free(&meter);
+    assert_eq!(meter.live(), 0);
+
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(b.taxonomy.is_subclass(&class("C"), &class("D")));
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
+}
+
+#[test]
+fn abox_nominal_changes_tbox_subsumption() {
+    let body = "
+        SubClassOf(:A ObjectOneOf(:i))
+        SubClassOf(:A ObjectUnionOf(:U1 :U2))
+        ClassAssertion(:B :i)
+        SubClassOf(:U1 :Tag)
+        SubClassOf(:U2 :Tag)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(
+        b.taxonomy.is_subclass(&class("A"), &class("B")),
+        "ABox assertion B(i) with A <= {{i}} must entail A <= B"
+    );
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
+}
+
+#[test]
+fn inconsistency_elsewhere_in_ontology_detected_with_bounds() {
+    let body = "
+        SubClassOf(:A ObjectUnionOf(:B :C))
+        SubClassOf(:B :D)
+        SubClassOf(:C :D)
+        DisjointClasses(:Good :Bad)
+        ClassAssertion(:Good :x)
+        ClassAssertion(:Bad :x)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let out = sat.classify(&rows, None, &tight()).unwrap();
+    assert!(out.complete);
+    assert!(
+        !out.consistent,
+        "global inconsistency unrelated to union classes must still be detected"
+    );
+}
+
+#[test]
+fn hp_mp_nested_existential_union_equivalence() {
+    // Pattern of `HP_0000235 ≡ HP_0011329` / `MP_0000822 ≡ MP_0002200`: nested existential
+    // over a union with transitive `part_of` and equivalent defined classes.
+    let body = "
+        TransitiveObjectProperty(:part_of)
+        InverseObjectProperties(:part_of :has_part)
+        EquivalentClasses(:P1 ObjectSomeValuesFrom(:has_part ObjectIntersectionOf(:Qual ObjectSomeValuesFrom(:inheres_in ObjectUnionOf(:OrgA :OrgB)))))
+        EquivalentClasses(:OrgUnion ObjectUnionOf(:OrgA :OrgB))
+        EquivalentClasses(:P2 ObjectSomeValuesFrom(:has_part ObjectIntersectionOf(:Qual ObjectSomeValuesFrom(:inheres_in :OrgUnion))))
+        SubClassOf(:SubOrgA :OrgA)
+        SubClassOf(:SubOrgB :OrgB)
+        DisjointClasses(:OrgA :OrgB)
+        SubClassOf(:P3 ObjectSomeValuesFrom(:has_part ObjectIntersectionOf(:Qual ObjectSomeValuesFrom(:inheres_in :SubOrgA))))
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(b.taxonomy.is_subclass(&class("P1"), &class("P2")));
+    assert!(b.taxonomy.is_subclass(&class("P2"), &class("P1")));
+    assert!(b.taxonomy.is_subclass(&class("P3"), &class("P1")));
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
+}
+
+#[test]
+fn fma_union_domain_bottom_propagation() {
+    // Pattern of `fma`: union-valued ObjectPropertyDomain forces an unsat class `:Mid`
+    // because both disjuncts clash with `:E`, propagating bottom to all descendants `:Leaf`.
+    let body = "
+        ObjectPropertyDomain(:has_part ObjectUnionOf(:D1 :D2))
+        DisjointClasses(:E :D1)
+        DisjointClasses(:E :D2)
+        SubClassOf(:Mid :E)
+        SubClassOf(:Mid ObjectSomeValuesFrom(:has_part :X))
+        SubClassOf(:Leaf :Mid)
+        SubClassOf(:Ok ObjectSomeValuesFrom(:has_part :X))
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(b.taxonomy.is_unsatisfiable(&class("Mid")));
+    assert!(b.taxonomy.is_unsatisfiable(&class("Leaf")));
+    assert!(!b.taxonomy.is_unsatisfiable(&class("Ok")));
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
+}
+
+#[test]
+fn root_alt_cyclic_rotation_closes_overlapping_unions_without_poison() {
+    // Combines a globally poisonous union (`Entity ≡ Mat ⊔ Immat` with `range(rel) = Mat`
+    // and `A ⊑ Entity ⊓ ∃rel.Entity`) with overlapping 2/3-way unions (`U12`, `U234`),
+    // exercising `RootAlt` coherent cyclic rotation.
+    let body = "
+        EquivalentClasses(:Entity ObjectUnionOf(:Mat :Immat))
+        DisjointClasses(:Mat :Immat)
+        ObjectPropertyRange(:rel :Mat)
+        SubClassOf(:Holder :Entity)
+        SubClassOf(:Holder ObjectSomeValuesFrom(:rel :Entity))
+        EquivalentClasses(:U12 ObjectUnionOf(:L1 :L2))
+        EquivalentClasses(:U234 ObjectUnionOf(:L2 :L3 :L4))
+        DisjointClasses(:L1 :L2 :L3 :L4)
+        SubClassOf(:L1 :Mat)
+        SubClassOf(:L2 :Mat)
+        SubClassOf(:L3 :Mat)
+        SubClassOf(:L4 :Mat)
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat_dl = Saturation::new();
+    let dl = sat_dl
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    let mut sat_b = Saturation::new();
+    let b = sat_b.classify(&rows, None, &tight()).unwrap();
+    assert!(b.complete && b.consistent);
+    assert!(!b.taxonomy.is_subclass(&class("Holder"), &class("Mat")));
+    assert!(!b.taxonomy.is_subclass(&class("U12"), &class("U234")));
+    assert!(!b.taxonomy.is_subclass(&class("U234"), &class("U12")));
+    assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
 }
