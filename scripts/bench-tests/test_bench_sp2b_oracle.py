@@ -415,3 +415,113 @@ class SP2BOracleTests(unittest.TestCase):
             self.assertEqual(proc2.returncode, 0, proc2.stderr)
             self.assertTrue(json.loads(ora_out.read_text())["skipped"])
             self.assertTrue(json.loads(val_out.read_text())["skipped"])
+
+    def test_q2_ordered_streamed_tsv_matches_json_order_digest_and_detects_misorder(self):
+        import http.server
+        import json
+        import subprocess
+        import sys
+        import threading
+
+        xsd_int = "http://www.w3.org/2001/XMLSchema#integer"
+        # Two rows tied on ?yr (1998) followed by 2001, plus an unbound ?abstract on one row.
+        rows_ordered = [
+            {"inproc": {"type": "uri", "value": "urn:p1"}, "yr": {"type": "literal", "value": "1998", "datatype": xsd_int},
+             "abstract": {"type": "literal", "value": "First"}},
+            {"inproc": {"type": "uri", "value": "urn:p2"}, "yr": {"type": "literal", "value": "1998", "datatype": xsd_int}},
+            {"inproc": {"type": "uri", "value": "urn:p3"}, "yr": {"type": "literal", "value": "2001", "datatype": xsd_int},
+             "abstract": {"type": "literal", "value": "Later"}},
+        ]
+        # Same rows with the two tied 1998 rows swapped (valid ORDER BY ?yr tie-break)
+        rows_tie_swapped = [rows_ordered[1], rows_ordered[0], rows_ordered[2]]
+        # Wrong order (2001 before 1998)
+        rows_wrong_order = [rows_ordered[2], rows_ordered[0], rows_ordered[1]]
+
+        def to_tsv(rows):
+            lines = ["?inproc\t?yr\t?abstract"]
+            for r in rows:
+                inproc = f"<{r['inproc']['value']}>"
+                yr = r["yr"]["value"]  # TSV integer shorthand
+                ab = f'"{r["abstract"]["value"]}"' if "abstract" in r else ""
+                lines.append(f"{inproc}\t{yr}\t{ab}")
+            return ("\n".join(lines) + "\n").encode("utf-8")
+
+        def to_json(rows):
+            return json.dumps({
+                "head": {"vars": ["inproc", "yr", "abstract"]},
+                "results": {"bindings": rows},
+            }).encode("utf-8")
+
+        routes = {
+            "/ordered": rows_ordered,
+            "/tie-swapped": rows_tie_swapped,
+            "/wrong-order": rows_wrong_order,
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                rows = routes[self.path]
+                accept = self.headers.get("Accept", "")
+                if "tab-separated-values" in accept:
+                    body = to_tsv(rows)
+                    ctype = "text/tab-separated-values"
+                else:
+                    body = to_json(rows)
+                    ctype = "application/sparql-results+json"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        retained_q2 = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "docs/benchmarks/sp2bench/runs/2026-10-25-error-recovery-wally/raw/data/queries/q2.rq"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            q2_path = root / "q2.rq"
+            q2_path.write_bytes(retained_q2.read_bytes())
+            ans_path = root / "answers.json"
+            port = server.server_address[1]
+            ba_script = str(SCRIPT.parents[1] / "bench-answers.py")
+
+            for label, route, extra in (
+                ("json_ordered", "/ordered", []),
+                ("tsv_ordered", "/ordered", ["--stream-tsv"]),
+                ("tsv_tie_swapped", "/tie-swapped", ["--stream-tsv"]),
+                ("tsv_wrong_order", "/wrong-order", ["--stream-tsv"]),
+            ):
+                proc = subprocess.run(
+                    [sys.executable, ba_script, f"127.0.0.1:{port}{route}", str(q2_path), str(ans_path), "q2", label, *extra],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertEqual(proc.stdout.strip(), "3")
+
+            ans = json.loads(ans_path.read_text())["q2"]
+            # Exact parity between JSON and streamed TSV for rows and ORDER BY ?yr digest
+            self.assertEqual(ans["tsv_ordered"]["rows"], ans["json_ordered"]["rows"])
+            self.assertIn("order", ans["tsv_ordered"])
+            self.assertEqual(ans["tsv_ordered"]["order"], ans["json_ordered"]["order"])
+            self.assertTrue(ans["tsv_ordered"]["exact"].startswith("row-sha256-v1:"))
+            self.assertEqual(ans["tsv_ordered"]["first_row"]["inproc"], "<urn:p1>")
+            self.assertEqual(ans["tsv_ordered"]["last_row"]["inproc"], "<urn:p3>")
+
+            # Tie-swapped rows keep identical multiset digests AND identical order digest
+            self.assertEqual(ans["tsv_tie_swapped"]["exact"], ans["tsv_ordered"]["exact"])
+            self.assertEqual(ans["tsv_tie_swapped"]["value"], ans["tsv_ordered"]["value"])
+            self.assertEqual(ans["tsv_tie_swapped"]["order"], ans["tsv_ordered"]["order"])
+
+            # Misordered rows keep identical multiset digests but produce a different order digest
+            self.assertEqual(ans["tsv_wrong_order"]["value"], ans["tsv_ordered"]["value"])
+            self.assertNotEqual(ans["tsv_wrong_order"]["order"], ans["tsv_ordered"]["order"])

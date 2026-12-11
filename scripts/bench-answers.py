@@ -958,7 +958,8 @@ def sorted_row_digest(path, directory):
 def canonical_tsv_field(text):
     """Cache a bounded number of repeated RDF terms, never solution rows."""
     parsed = tsv_term(text)
-    return repr(term(parsed, False)), repr(term(parsed, True))
+    va = term(parsed, True)
+    return repr(term(parsed, False)), repr(va), va
 
 
 def response_lines(response):
@@ -975,13 +976,18 @@ def response_lines(response):
 
 
 def streamed_tsv_record(response, query, count_only, raw_path=None, finish_response=None):
-    """Consume a complete unordered SELECT response with one row in memory.
+    """Consume a complete SELECT response with one row in memory.
 
     Disk holds one SHA-256 per solution, and a second copy only when value normalization
-    changes a term. ORDER BY and blank nodes need the legacy structure-aware checker.
+    changes a term. Ordered SELECT queries without LIMIT/OFFSET stream the ORDER BY key
+    sequence digest in O(1) memory, matching select_record's `order` digest. Blank nodes
+    and sliced ORDER BY queries (LIMIT/OFFSET) need the legacy structure-aware checker.
     """
-    if form(query) != "select" or _order_by_tail(query) is not None:
-        raise ValueError("streamed TSV fingerprints require an unordered SELECT")
+    if form(query) != "select":
+        raise ValueError("streamed TSV fingerprints require a SELECT query")
+    limit, offset = slice_of(query)
+    if limit is not None or offset:
+        raise ValueError("streamed TSV fingerprints do not support ORDER BY with LIMIT or OFFSET")
     raw = open(raw_path + ".tmp", "wb") if raw_path else None
     try:
         lines = iter(response_lines(response))
@@ -1000,12 +1006,18 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
             raise ValueError("invalid SPARQL TSV header")
         order = sorted(range(len(names)), key=lambda i: names[i])
         var_names = [names[i].lstrip("?") for i in order]
+        keys = None if count_only else order_keys(query, var_names)
+        key_indices = [var_names.index(k) for k in keys] if keys is not None else None
+        order_hasher = hashlib.sha256(b"[") if keys is not None else None
+        col_classes = [set() for _ in keys] if keys is not None else None
+        is_orderable = keys is not None
         with tempfile.TemporaryDirectory(prefix="bench-answer-") as directory:
             exact_path = os.path.join(directory, "exact")
             value_path = os.path.join(directory, "value")
             value = None
             rows = 0
             first_key = last_key = first_row = last_row = None
+            seq_first_vals = seq_last_vals = None
             try:
                 with open(exact_path, "wb") as exact:
                     while (text := line()) is not None:
@@ -1017,6 +1029,9 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                         if count_only:
                             continue
                         row_vals = tuple(_clip(fields[i]) if fields[i] else None for i in order)
+                        if seq_first_vals is None:
+                            seq_first_vals = row_vals
+                        seq_last_vals = row_vals
                         row_key = tuple("" if v is None else v for v in row_vals)
                         if first_key is None or row_key < first_key:
                             first_key = row_key
@@ -1024,6 +1039,25 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                         if last_key is None or row_key > last_key:
                             last_key = row_key
                             last_row = dict(zip(var_names, row_vals))
+                        if is_orderable and key_indices is not None and order_hasher is not None and col_classes is not None:
+                            key_tuple = tuple(terms[idx][2] for idx in key_indices)
+                            for j, t in enumerate(key_tuple):
+                                if t[0] in ("undef", "uri"):
+                                    continue
+                                if t[0] == "num":
+                                    col_classes[j].add("num")
+                                elif t[0] == "lit" and t[2] in LITERAL_CLASS:
+                                    col_classes[j].add(LITERAL_CLASS[t[2]])
+                                else:
+                                    is_orderable = False
+                                    break
+                                if len(col_classes[j]) > 1:
+                                    is_orderable = False
+                                    break
+                            if is_orderable:
+                                if rows > 1:
+                                    order_hasher.update(b", ")
+                                order_hasher.update(repr(key_tuple).encode())
                         end = ",)" if len(terms) == 1 else ")"
                         ex = ("(" + ", ".join(t[0] for t in terms) + end).encode()
                         va = ("(" + ", ".join(t[1] for t in terms) + end).encode()
@@ -1046,10 +1080,18 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                     value.close()
             rec = {"rows": rows}
             if not count_only:
+                ordered = keys is not None and is_orderable and order_hasher is not None
+                if ordered:
+                    order_hasher.update(b"]")
+                    rec["order"] = order_hasher.hexdigest()[:16]
                 rec["exact"] = sorted_row_digest(exact_path, directory)
                 rec["value"] = sorted_row_digest(value_path, directory) if value is not None else rec["exact"]
-                rec["first_row"] = first_row
-                rec["last_row"] = last_row
+                if ordered:
+                    rec["first_row"] = dict(zip(var_names, seq_first_vals)) if seq_first_vals is not None else None
+                    rec["last_row"] = dict(zip(var_names, seq_last_vals)) if seq_last_vals is not None else None
+                else:
+                    rec["first_row"] = first_row
+                    rec["last_row"] = last_row
             if raw:
                 raw.close()
                 os.replace(raw_path + ".tmp", raw_path)

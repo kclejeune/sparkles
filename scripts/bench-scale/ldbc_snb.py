@@ -302,8 +302,30 @@ def _normalize_csv_headers(fieldnames: list[str] | None) -> list[str] | None:
     return [f.strip().lstrip("\ufeff").lower() for f in fieldnames]
 
 
+class _NonSeekableBinaryReader(io.BufferedIOBase):
+    """Wrap a streaming binary file object (such as tarfile.ExFileObject in r|* mode) so
+    io.TextIOWrapper does not crash calling seekable() on tarfile._Stream in Python 3.14."""
+
+    def __init__(self, raw: object) -> None:
+        self._raw = raw
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def read(self, size: int | None = -1) -> bytes:
+        return self._raw.read(-1 if size is None else size)  # type: ignore[union-attr]
+
+    def read1(self, size: int = -1) -> bytes:
+        if hasattr(self._raw, "read1"):
+            return self._raw.read1(size)  # type: ignore[union-attr]
+        return self._raw.read(size)  # type: ignore[union-attr]
+
+
 def _iter_ldbc_csv_rows(fobj: object, *, compressed: bool):
-    raw_stream = gzip.GzipFile(fileobj=fobj, mode="rb") if compressed else fobj  # type: ignore[arg-type]
+    raw_stream = gzip.GzipFile(fileobj=fobj, mode="rb") if compressed else _NonSeekableBinaryReader(fobj)  # type: ignore[arg-type]
     text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")  # type: ignore[arg-type]
     try:
         reader = csv.DictReader(text_stream, delimiter="|")

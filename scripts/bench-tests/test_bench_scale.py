@@ -733,6 +733,268 @@ class BenchScaleTests(unittest.TestCase):
             self.assertTrue(rec_path.exists())
             self.assertTrue(archived.exists())
 
+    def test_is_ready_probes_sparql_endpoint_and_restarts_when_ping_ok_but_sparql_fails(self):
+        import http.server
+        import threading
+
+        sparql_healthy = {"ok": False}
+
+        class PartialFailureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/$/ping":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"pong\n")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n).decode("utf-8", errors="replace")
+                if self.path == "/ds/sparql" and "query=" in body and sparql_healthy["ok"]:
+                    resp = b'{"head":{},"boolean":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/sparql-results+json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                else:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"sparql executor hung\n")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PartialFailureHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        srv = common.EngineServer(
+            engine="jena",
+            port=port,
+            endpoint_url=f"http://127.0.0.1:{port}/ds/sparql",
+            ready_url=f"http://127.0.0.1:{port}/$/ping",
+            proc=proc,
+        )
+        try:
+            # /$/ping returns 200, but /ds/sparql returns 500 -> is_ready() must be False and trigger restart.
+            self.assertFalse(srv.is_ready(timeout_s=2.0))
+            restarted = {"count": 0}
+            replacement = common.EngineServer(
+                engine="jena",
+                port=port,
+                endpoint_url=f"http://127.0.0.1:{port}/ds/sparql",
+                ready_url=f"http://127.0.0.1:{port}/$/ping",
+                external=True,
+            )
+
+            def _restart():
+                restarted["count"] += 1
+                return replacement
+
+            got = common.ensure_engine_server_alive(srv, check_ready=True, restart_fn=_restart)
+            self.assertIs(got, replacement)
+            self.assertEqual(restarted["count"], 1)
+
+            # Once SPARQL endpoint is healthy too, is_ready() returns True and does not restart.
+            sparql_healthy["ok"] = True
+            proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            srv2 = common.EngineServer(
+                engine="jena",
+                port=port,
+                endpoint_url=f"http://127.0.0.1:{port}/ds/sparql",
+                ready_url=f"http://127.0.0.1:{port}/$/ping",
+                proc=proc2,
+            )
+            try:
+                self.assertTrue(srv2.is_ready(timeout_s=2.0))
+                got2 = common.ensure_engine_server_alive(srv2, check_ready=True, restart_fn=_restart)
+                self.assertIs(got2, srv2)
+                self.assertEqual(restarted["count"], 1)
+            finally:
+                srv2.stop()
+        finally:
+            srv.stop()
+
+    def test_hyperfine_ignore_failure_nonzero_exit_codes_triggers_readiness_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ok_hf = root / "ok.hf.json"
+            ok_hf.write_text(json.dumps({"results": [{"command": "sparkles", "exit_codes": [0, 0, 0]}]}))
+            self.assertFalse(common.hyperfine_json_has_failures(ok_hf))
+
+            fail_hf = root / "fail.hf.json"
+            fail_hf.write_text(json.dumps({"results": [{"command": "sparkles", "exit_codes": [0, 28, 0]}]}))
+            self.assertTrue(common.hyperfine_json_has_failures(fail_hf))
+
+            empty_hf = root / "empty.hf.json"
+            empty_hf.write_text(json.dumps({"results": []}))
+            self.assertTrue(common.hyperfine_json_has_failures(empty_hf))
+
+            # End-to-end check on run_suite's Hyperfine timing loop:
+            # q1's probe succeeds, hyperfine (--ignore-failure) exits 0 with exit_codes=[0, 28],
+            # so before q2, ensure_engine_server_alive must be called with check_ready=True.
+            wd = root / "work"
+            res_dir = wd / "results"
+            logs_dir = wd / "logs"
+            qdir = wd / "queries"
+            for d in (res_dir, logs_dir, qdir):
+                d.mkdir(parents=True)
+            q1 = qdir / "q1.rq"
+            q2 = qdir / "q2.rq"
+            q1.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
+            q2.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
+            data_nt = wd / "data.nt"
+            data_nt.write_text("<urn:s> <urn:p> <urn:o> .\n")
+            spec = common.SuiteRunSpec(
+                suite="smoke",
+                scale="tiny",
+                dataset_name="smoke",
+                data_files=[data_nt],
+                data_format="nt",
+                data_license="CC0",
+                data_params="tiny",
+                queries=[("q1", q1), ("q2", q2)],
+            )
+            parser = common.argparse.ArgumentParser()
+            common.add_common_args(parser, "smoke", "tiny")
+            args = parser.parse_args([
+                "run",
+                "--engine", "sparkles",
+                "--warmup", "0",
+                "--runs", "2",
+            ])
+
+            srv1 = mock.Mock(spec=common.EngineServer)
+            srv1.engine = "sparkles"
+            srv1.port = 28100
+            srv1.endpoint_url = "http://127.0.0.1:28100/smoke/sparql"
+            srv1.ready_url = "http://127.0.0.1:28100/$/ready"
+            srv1.external = False
+            srv1.rss_mib.return_value = 64
+
+            srv2 = mock.Mock(spec=common.EngineServer)
+            srv2.engine = "sparkles"
+            srv2.port = 28101
+            srv2.endpoint_url = "http://127.0.0.1:28101/smoke/sparql"
+            srv2.ready_url = "http://127.0.0.1:28101/$/ready"
+            srv2.external = False
+            srv2.rss_mib.return_value = 64
+
+            started = [srv1, srv2]
+            start_calls = {"n": 0}
+            check_ready_calls: list[bool] = []
+
+            def fake_start(*a, **kw):
+                idx = start_calls["n"]
+                start_calls["n"] += 1
+                return started[min(idx, len(started) - 1)]
+
+            def fake_ensure(srv, *, check_ready=False, restart_fn):
+                check_ready_calls.append(check_ready)
+                if check_ready:
+                    return restart_fn()
+                return srv
+
+            def fake_run(cmd, *a, **kw):
+                cmd_list = [str(c) for c in cmd]
+                if cmd_list and cmd_list[0] == "du":
+                    return mock.Mock(returncode=0, stdout="0\t/tmp\n", stderr="")
+                if any("bench-answers.py" in c for c in cmd_list):
+                    return mock.Mock(returncode=0, stdout="1\n", stderr="")
+                if cmd_list and (cmd_list[0] == "hyperfine" or cmd_list[0].endswith("/hyperfine")):
+                    out_idx = cmd_list.index("--export-json") + 1
+                    out_path = Path(cmd_list[out_idx])
+                    # q1 fails one timed run under --ignore-failure (exit code 0 overall); q2 succeeds cleanly
+                    codes = [0, 28] if "q1." in out_path.name else [0, 0]
+                    out_path.write_text(json.dumps({
+                        "results": [{
+                            "command": "sparkles",
+                            "mean": 0.01,
+                            "stddev": 0.0,
+                            "times": [0.01, 0.02],
+                            "exit_codes": codes,
+                        }]
+                    }))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if any("bench-record.py" in c for c in cmd_list) and "build" in cmd_list:
+                    out_idx = cmd_list.index("--out") + 1
+                    Path(cmd_list[out_idx]).write_text(json.dumps({
+                        "record": 3, "suite": "smoke", "scale": "tiny", "manifest": {}, "settings": {}, "results": []
+                    }))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(common.shutil, "which", return_value="hyperfine"),
+                mock.patch.object(common, "resolve_engine_tools", return_value={"sparkles": {"bin": "/bin/true"}}),
+                mock.patch.object(common, "load_engines"),
+                mock.patch.object(common, "start_engine_server", side_effect=fake_start),
+                mock.patch.object(common, "ensure_engine_server_alive", side_effect=fake_ensure),
+                mock.patch.object(common.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(common.time, "sleep"),
+            ):
+                common.run_benchmark_suite(spec, args, wd)
+
+            # Call sequence: answer(q1)=False, answer(q2)=False, timing(q1)=False, timing(q2)=True (after q1's non-zero exit_codes!)
+            self.assertEqual(check_ready_calls, [False, False, False, True])
+            self.assertEqual(start_calls["n"], 2)
+
+    def test_ldbc_mixed_csv_and_csv_gz_streaming_tar_archive(self):
+        import gzip
+        import io
+        import shutil
+        import tarfile
+
+        plain_csv = "\ufeffid|firstName|lastName|locationCityId\n1|Alice|Smith|10\n".encode("utf-8")
+        gz_csv = gzip.compress("id|firstName|lastName|locationCityId\n2|Bob|Jones|20\n".encode("utf-8"))
+
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+            for name, payload in (("dynamic/Person/part-00000.csv", plain_csv), ("dynamic/Person/part-00001.csv.gz", gz_csv)):
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        tar_bytes = tar_buf.getvalue()
+
+        # Streaming tar mode r|* wraps members in tarfile.ExFileObject backed by tarfile._Stream,
+        # which has no .seekable() in Python 3.14. Both plain .csv and .csv.gz must stream cleanly.
+        collected = []
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r|*") as tf:
+            for member in tf:
+                fobj = tf.extractfile(member)
+                self.assertIsNotNone(fobj)
+                rows = list(ldbc_snb._iter_ldbc_csv_rows(fobj, compressed=member.name.endswith(".csv.gz")))
+                collected.extend((member.name, r["id"], r["firstname"]) for r in rows)
+        self.assertEqual(
+            collected,
+            [
+                ("dynamic/Person/part-00000.csv", "1", "Alice"),
+                ("dynamic/Person/part-00001.csv.gz", "2", "Bob"),
+            ],
+        )
+
+        # If zstd is available, also test convert_ldbc_tar_zst_to_nt end-to-end on the mixed archive.
+        zstd = shutil.which("zstd")
+        if zstd:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                tar_zst = root / "ldbc.tar.zst"
+                out_nt_zst = root / "ldbc.nt.zst"
+                params_out = root / "params.json"
+                subprocess.run([zstd, "-q", "-o", str(tar_zst)], input=tar_bytes, check=True)
+                ldbc_snb.convert_ldbc_tar_zst_to_nt(tar_zst, out_nt_zst, params_out, max_rows=0, dry_run=False)
+                nt_text = subprocess.run([zstd, "-dc", str(out_nt_zst)], capture_output=True, text=True, check=True).stdout
+                self.assertIn("pers1", nt_text)
+                self.assertIn("Alice", nt_text)
+                self.assertIn("pers2", nt_text)
+                self.assertIn("Bob", nt_text)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -100,7 +100,9 @@ class StreamedTSVTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 self.record(text)
         with self.assertRaises(ValueError):
-            ba.streamed_tsv_record(io.BytesIO(b'?a\n'), 'SELECT ?a {} ORDER BY ?a', False)
+            ba.streamed_tsv_record(io.BytesIO(b'?a\n'), 'SELECT ?a {} ORDER BY ?a LIMIT 10', False)
+        with self.assertRaises(ValueError):
+            ba.streamed_tsv_record(io.BytesIO(b'?a\n'), 'ASK {}', False)
         truncated = io.BytesIO(b'?a\t?b\n<urn:a>\t"x"\n')
         truncated.length = 20  # The server declared more bytes, even though the last row is whole.
         with self.assertRaisesRegex(ValueError, "incomplete HTTP"):

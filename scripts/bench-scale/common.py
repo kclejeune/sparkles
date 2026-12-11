@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -682,11 +683,30 @@ class EngineServer:
             return True
         if not self.is_alive():
             return False
-        try:
-            with urllib.request.urlopen(self.ready_url, timeout=timeout_s) as resp:
-                return 200 <= resp.status < 300
-        except Exception:  # noqa: BLE001
-            return False
+        if self.ready_url:
+            try:
+                with urllib.request.urlopen(self.ready_url, timeout=timeout_s) as resp:
+                    if not (200 <= resp.status < 300):
+                        return False
+            except Exception:  # noqa: BLE001
+                return False
+        if self.endpoint_url:
+            try:
+                probe_body = urllib.parse.urlencode({"query": "ASK {}"}).encode("utf-8")
+                req = urllib.request.Request(
+                    self.endpoint_url,
+                    data=probe_body,
+                    headers={
+                        "Accept": "application/sparql-results+json",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    if not (200 <= resp.status < 300):
+                        return False
+            except Exception:  # noqa: BLE001
+                return False
+        return bool(self.ready_url or self.endpoint_url)
 
     def rss_mib(self) -> int | None:
         if self.external or self.proc is None or self.proc.poll() is not None:
@@ -934,12 +954,9 @@ def start_engine_server(
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             die(f"{engine}: server exited early (code {proc.returncode}), see {log_path}")
-        try:
-            with urllib.request.urlopen(ready, timeout=5) as resp:
-                if 200 <= resp.status < 300:
-                    return srv
-        except Exception:  # noqa: BLE001
-            time.sleep(0.25)
+        if srv.is_ready(timeout_s=5.0):
+            return srv
+        time.sleep(0.25)
     srv.stop()
     die(f"{engine}: server failed to become ready on {ready} within 300s (see {log_path})")
     return srv
@@ -1101,6 +1118,26 @@ def _curl_query_cmd(endpoint: str, qpath: Path, timeout_s: int, accept: str) -> 
         f"--data-urlencode {shlex.quote('query@' + str(qpath))} "
         f"{shlex.quote(endpoint)}"
     )
+
+
+def hyperfine_json_has_failures(hf_json: Path) -> bool:
+    """Return True if a hyperfine export JSON is unreadable, empty, or contains any non-zero exit code."""
+    try:
+        data = json.loads(hf_json.read_text())
+    except Exception:  # noqa: BLE001
+        return True
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results:
+        return True
+    for entry in results:
+        if not isinstance(entry, dict):
+            return True
+        exit_codes = entry.get("exit_codes")
+        if not isinstance(exit_codes, list) or not exit_codes:
+            return True
+        if any(code != 0 for code in exit_codes):
+            return True
+    return False
 
 
 def _record_failed_hyperfine(dest: Path, engine_label: str, elapsed_s: float, exit_code: int, timed: bool = False) -> None:
@@ -1399,12 +1436,12 @@ def _execute_staged_benchmark(
                         ]
                         rc = subprocess.run(hf_cmd).returncode
                         if rc == 0 and hf_json.exists():
+                            last_failed = hyperfine_json_has_failures(hf_json)
                             subprocess.run(
                                 [sys.executable, str(ROOT / "scripts" / "bench_hyperfine.py"), "merge", str(hf_json), str(new_json)],
                                 check=True,
                             )
                             hf_json.unlink(missing_ok=True)
-                            last_failed = False
                         else:
                             _record_failed_hyperfine(new_json, label, 0.0, rc or 1, timed=True)
                             last_failed = True
