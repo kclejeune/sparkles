@@ -18,6 +18,16 @@
   import ClassificationFrame from '$components/ClassificationFrame.svelte';
   import InferredTreeView from '$components/InferredTree.svelte';
   import MaterializedFrame from '$components/MaterializedFrame.svelte';
+  import ReasoningTelemetry from '$components/ReasoningTelemetry.svelte';
+  import UnsatDebugger from '$components/UnsatDebugger.svelte';
+  import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
+  import {
+    diffNodeBadge,
+    mergeHierarchyDiff,
+    parentsFromChildrenMap,
+    RDFS_SUBCLASS_OF,
+    type HierarchyViewMode,
+  } from '$lib/reasoning-ux';
   import { ExplicitClassification } from '$lib/explicit-classification.svelte';
   import { InferredPins } from '$lib/inferred-read';
   import type { InferredKind } from '$lib/inferred-tree.svelte';
@@ -165,7 +175,16 @@
   const view = $derived(
     (['usage', 'history', 'discussion'] as const).find((v) => v === q.get('view')) ?? 'frame',
   );
-  const inferredOn = $derived(q.get('inferred') === '1');
+  const hierarchyParam = $derived(q.get('hierarchy'));
+  const hierarchyMode = $derived<HierarchyViewMode>(
+    hierarchyParam === 'diff'
+      ? 'diff'
+      : hierarchyParam === 'inferred' || q.get('inferred') === '1'
+        ? 'inferred'
+        : 'asserted',
+  );
+  const inferredOn = $derived(hierarchyMode !== 'asserted');
+  let whyTarget = $state<WhyDrawerTarget | null>(null);
   const inferredKind = $derived<InferredKind | null>(
     kindTab && ['Class', 'ObjectProperty', 'DataProperty', 'NamedIndividual'].includes(kindTab)
       ? (kindTab as InferredKind)
@@ -857,6 +876,65 @@
     if (!n || !inferred) return [];
     return (inferred.tree.parents.get(n) ?? []).flatMap((p) => inferred.classesOf.get(p) ?? []);
   };
+  // Build asserted parent map from currently loaded asserted Class tree levels for diff/unsat clustering.
+  const assertedClassParents = $derived.by(() => {
+    const lv = level;
+    if (!lv || kindTab !== 'Class') return new Map<string, string[]>();
+    const childMap = new Map<string, string[]>();
+    const roots = lv.roots();
+    const visit = (id: string, seen: Set<string>) => {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const kids = lv.children(id);
+      if (kids.length) {
+        childMap.set(id, kids);
+        for (const k of kids) visit(k, seen);
+      }
+    };
+    const seen = new Set<string>();
+    for (const r of roots) visit(r, seen);
+    return parentsFromChildrenMap(roots, childMap);
+  });
+  // Known disjoint partner classes for the currently loaded entity frame.
+  const knownDisjoints = $derived.by(() => {
+    const map = new Map<string, string[]>();
+    if (!frameItems.length) return map;
+    for (const { axiom } of frameItems) {
+      if (axiom.type === 'DisjointClasses' && Array.isArray(axiom.classes)) {
+        const named = axiom.classes.filter((c): c is string => typeof c === 'string');
+        for (const c of named) {
+          const others = named.filter((x) => x !== c);
+          if (others.length) {
+            map.set(c, [...new Set([...(map.get(c) ?? []), ...others])]);
+          }
+        }
+      }
+    }
+    return map;
+  });
+  const mergedDiff = $derived(
+    kindTab === 'Class' && classification
+      ? mergeHierarchyDiff({
+          mode: hierarchyMode,
+          assertedParents: assertedClassParents,
+          classification,
+          disjoints: knownDisjoints,
+        })
+      : null,
+  );
+  function setHierarchyMode(mode: HierarchyViewMode) {
+    if (mode === 'asserted') {
+      void nav({ inferred: null, hierarchy: null });
+    } else if (mode === 'inferred') {
+      void nav({ inferred: '1', hierarchy: null });
+    } else {
+      void nav({ inferred: '1', hierarchy: 'diff' });
+      // Explicit click into Diff mode triggers on-demand classification when none is loaded yet.
+      if (kindTab === 'Class' && summary && !classification && !classifying) {
+        void classify();
+      }
+    }
+  }
   $effect(() => {
     const iri = selected;
     const inf = inferred;
@@ -1887,14 +1965,29 @@
                 >
               {/if}
               {#if inferredKind}
-                <label class="inferred-toggle"
-                  ><input
-                    type="checkbox"
-                    checked={inferredOn}
-                    onchange={(e) => nav({ inferred: e.currentTarget.checked ? '1' : null })}
-                  />
-                  Inferred</label
-                >
+                <div class="segmented sm hierarchy-mode" role="group" aria-label="Hierarchy mode">
+                  <button
+                    type="button"
+                    aria-pressed={hierarchyMode === 'asserted'}
+                    onclick={() => setHierarchyMode('asserted')}
+                    title="Show asserted ontology hierarchy">Asserted</button
+                  >
+                  <button
+                    type="button"
+                    aria-pressed={hierarchyMode === 'inferred'}
+                    onclick={() => setHierarchyMode('inferred')}
+                    title="Show kept and inferred hierarchy beside asserted">Inferred</button
+                  >
+                  {#if kindTab === 'Class'}
+                    <button
+                      type="button"
+                      aria-pressed={hierarchyMode === 'diff'}
+                      onclick={() => setHierarchyMode('diff')}
+                      title="Overlay inferred superclasses, equivalences, disjoints, and unsatisfiable classes over the asserted hierarchy"
+                      >Diff</button
+                    >
+                  {/if}
+                </div>
               {/if}
               <button
                 class="btn ghost icon sm"
@@ -1904,265 +1997,394 @@
                 ><Icon name="key" size={13} /></button
               >
             </div>
-            <div class="tree-cols" class:dual={!!inferredKind && inferredOn}>
-              <div class="tree-col">
-                {#if inferredKind && inferredOn}<h2 class="col-title">Asserted</h2>{/if}
-                <div class="tree-scroll">
-                  {#if (level || kindTab === 'NamedIndividual') && filtered}
-                    {#if kindTab === 'NamedIndividual'}<p class="faint small">
-                        Names are searched at the current branch head. Matching individuals stay at
-                        the displayed revision.
-                      </p>{/if}
-                    {#if filtered.pending}
-                      <p class="empty">Searching…</p>
-                    {:else}
-                      {#if filtered.error}<p class="error-box" role="alert">
-                          {filtered.error}
+            {#if kindTab === 'Class' && hierarchyMode === 'diff'}
+              <div class="diff-pane">
+                <div class="diff-head">
+                  <h2 class="col-title">
+                    Asserted vs. Inferred Diff
+                    {#if classification}
+                      <span class="faint">{classificationNote(classification)}</span>
+                    {/if}
+                  </h2>
+                  <button
+                    type="button"
+                    class="btn sm ghost"
+                    disabled={classifying || !summary || !!parsedDeadline.error}
+                    onclick={() => void classify()}
+                  >
+                    {#if classifying}<span class="spinner"></span>{/if}
+                    {classification ? 'Re-classify' : 'Classify tree'}
+                  </button>
+                </div>
+                {#if classifyError}
+                  <p class="error-box pad-x" role="alert">{classifyError}</p>
+                {/if}
+                {#if classification}
+                  <div class="pad-x">
+                    <ReasoningTelemetry {classification} compact />
+                  </div>
+                {/if}
+                {#if mergedDiff && mergedDiff.unsatReport.total > 0 && summary}
+                  <div class="pad-x">
+                    <UnsatDebugger
+                      report={mergedDiff.unsatReport}
+                      {prefixes}
+                      nameOf={inferredIriName}
+                      compact
+                      onopen={(iri) => nav({ iri })}
+                      onjustify={(iri, role) => {
+                        whyTarget = {
+                          kind: 'class',
+                          classIri: iri,
+                          commit: summary!.commit,
+                          title:
+                            role === 'root'
+                              ? 'Root unsatisfiable class justification'
+                              : 'Propagated unsatisfiable class justification',
+                          subtitle:
+                            role === 'root'
+                              ? 'Root cause — fix these axioms first'
+                              : 'Propagated from a root unsatisfiable superclass',
+                        };
+                      }}
+                    />
+                  </div>
+                {/if}
+                {#if mergedDiff}
+                  <div
+                    class="diff-summary pad-x"
+                    role="status"
+                    data-testid="hierarchy-diff-summary"
+                  >
+                    <span class="badge warn"
+                      >+{fmtInt(mergedDiff.stats.newInferredEdges)} inferred</span
+                    >
+                    {#if mergedDiff.stats.equivalentGroups > 0}
+                      <span class="badge">≡ {fmtInt(mergedDiff.stats.equivalentGroups)} equiv</span>
+                    {/if}
+                    {#if mergedDiff.stats.unsatisfiableTotal > 0}
+                      <span class="badge danger">
+                        {fmtInt(mergedDiff.stats.unsatisfiableTotal)} unsat ({fmtInt(
+                          mergedDiff.stats.rootUnsatisfiable,
+                        )} root)
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="tree-scroll">
+                    <OntoTree
+                      label="Classes (asserted vs inferred diff)"
+                      roots={mergedDiff.roots}
+                      children={(id) => mergedDiff?.children.get(id) ?? []}
+                      name={(id) => inferredIriName(id)}
+                      sub={subOf}
+                      badge={(id) => diffNodeBadge(mergedDiff?.meta.get(id), 'diff').text}
+                      badgeTone={(id) => diffNodeBadge(mergedDiff?.meta.get(id), 'diff').tone}
+                      open={openSet('diff')}
+                      {selected}
+                      onselect={(id) => nav({ iri: id })}
+                      ontoggle={(id) => toggle('diff', id)}
+                    />
+                  </div>
+                {:else if classifying}
+                  <p class="empty">
+                    <span class="spinner"></span> Classifying ontology for diff view…
+                  </p>
+                {:else}
+                  <p class="empty">
+                    Run <strong>Classify tree</strong> to compare asserted and inferred class hierarchies.
+                  </p>
+                {/if}
+              </div>
+            {:else}
+              <div class="tree-cols" class:dual={!!inferredKind && inferredOn}>
+                <div class="tree-col">
+                  {#if inferredKind && inferredOn}<h2 class="col-title">Asserted</h2>{/if}
+                  <div class="tree-scroll">
+                    {#if (level || kindTab === 'NamedIndividual') && filtered}
+                      {#if kindTab === 'NamedIndividual'}<p class="faint small">
+                          Names are searched at the current branch head. Matching individuals stay
+                          at the displayed revision.
                         </p>{/if}
-                      {#if filtered.absent}<p class="faint small">
-                          Some search matches are absent at the displayed revision.
-                        </p>{/if}
-                      {#if filtered.tree.roots.length}
+                      {#if filtered.pending}
+                        <p class="empty">Searching…</p>
+                      {:else}
+                        {#if filtered.error}<p class="error-box" role="alert">
+                            {filtered.error}
+                          </p>{/if}
+                        {#if filtered.absent}<p class="faint small">
+                            Some search matches are absent at the displayed revision.
+                          </p>{/if}
+                        {#if filtered.tree.roots.length}
+                          <OntoTree
+                            bind:this={assertedTreeRef}
+                            label="{KIND_LABEL[kindTab]} (asserted)"
+                            roots={filtered.tree.roots}
+                            children={(id) => filtered?.tree.children.get(id) ?? []}
+                            name={kindTab === 'NamedIndividual' ? individualName : treeName}
+                            sub={kindTab === 'NamedIndividual' ? individualSub : subOf}
+                            open={filtered.tree.nodes}
+                            {selected}
+                            keep={filtered.tree.nodes}
+                            onselect={(id) =>
+                              kindTab === 'NamedIndividual'
+                                ? individualSelect(id)
+                                : nav({ iri: id })}
+                            ontoggle={() => {}}
+                          />
+                        {:else if !filtered.error}
+                          <p class="empty">
+                            {kindTab === 'NamedIndividual'
+                              ? 'No current search matches are present at the displayed revision.'
+                              : `Nothing matches “${filtered.text}”.`}
+                          </p>
+                        {/if}
+                      {/if}
+                    {:else if level}
+                      {#if level.roots().length}
                         <OntoTree
                           bind:this={assertedTreeRef}
                           label="{KIND_LABEL[kindTab]} (asserted)"
-                          roots={filtered.tree.roots}
-                          children={(id) => filtered?.tree.children.get(id) ?? []}
-                          name={kindTab === 'NamedIndividual' ? individualName : treeName}
-                          sub={kindTab === 'NamedIndividual' ? individualSub : subOf}
-                          open={filtered.tree.nodes}
+                          roots={level.roots()}
+                          children={(id) => level?.children(id) ?? []}
+                          more={(id) => level?.more(id) ?? false}
+                          clipped={(p) => level?.clippedOf(p) ?? null}
+                          onmore={(p) => level?.loadMore(p)}
+                          name={treeName}
+                          sub={subOf}
+                          open={openSet(kindTab)}
                           {selected}
-                          keep={filtered.tree.nodes}
-                          onselect={(id) =>
-                            kindTab === 'NamedIndividual' ? individualSelect(id) : nav({ iri: id })}
-                          ontoggle={() => {}}
+                          onselect={(id) => nav({ iri: id })}
+                          ontoggle={(id) => toggleLevel(kindTab!, id)}
                         />
-                      {:else if !filtered.error}
-                        <p class="empty">
-                          {kindTab === 'NamedIndividual'
-                            ? 'No current search matches are present at the displayed revision.'
-                            : `Nothing matches “${filtered.text}”.`}
-                        </p>
+                      {:else if level.loading}
+                        <p class="empty">Reading the {KIND_LABEL[kindTab].toLowerCase()}…</p>
+                      {:else if level.error}
+                        <p class="empty">{level.error}</p>
+                      {:else}
+                        <p class="empty">No {KIND_LABEL[kindTab].toLowerCase()}.</p>
                       {/if}
-                    {/if}
-                  {:else if level}
-                    {#if level.roots().length}
-                      <OntoTree
-                        bind:this={assertedTreeRef}
-                        label="{KIND_LABEL[kindTab]} (asserted)"
-                        roots={level.roots()}
-                        children={(id) => level?.children(id) ?? []}
-                        more={(id) => level?.more(id) ?? false}
-                        clipped={(p) => level?.clippedOf(p) ?? null}
-                        onmore={(p) => level?.loadMore(p)}
-                        name={treeName}
-                        sub={subOf}
-                        open={openSet(kindTab)}
-                        {selected}
-                        onselect={(id) => nav({ iri: id })}
-                        ontoggle={(id) => toggleLevel(kindTab!, id)}
-                      />
-                    {:else if level.loading}
-                      <p class="empty">Reading the {KIND_LABEL[kindTab].toLowerCase()}…</p>
-                    {:else if level.error}
-                      <p class="empty">{level.error}</p>
-                    {:else}
-                      <p class="empty">No {KIND_LABEL[kindTab].toLowerCase()}.</p>
-                    {/if}
-                  {:else if kindTab === 'NamedIndividual'}
-                    {#if individualLevel.error}<p class="error-box" role="alert">
-                        {individualLevel.error}
-                      </p>{/if}
-                    {#if individualLevel.roots().length}
-                      <OntoTree
-                        bind:this={assertedTreeRef}
-                        label="Individuals (asserted)"
-                        roots={individualLevel.roots()}
-                        children={(id) => individualLevel.children(id)}
-                        more={(id) => individualLevel.more(id)}
-                        clipped={(p) => individualLevel.clippedOf(p)}
-                        onmore={(p) => individualLevel.loadMore(p)}
-                        name={individualName}
-                        sub={individualSub}
-                        count={(id) => (isGroup(id) ? individualLevel.counts[id] : 0)}
-                        badge={(id) =>
-                          isGroup(id)
-                            ? null
-                            : (individualLevel.types[id] ?? []).map(nameOf).join(', ') || null}
-                        open={openSet(kindTab)}
-                        {selected}
-                        onselect={individualSelect}
-                        ontoggle={(id) => individualSelect(id)}
-                      />
-                    {:else if individualLevel.loading || !summary}
-                      <p class="empty">Reading the individuals…</p>
-                    {:else}
-                      <p class="empty">No individuals.</p>
-                    {/if}
-                  {/if}
-                </div>
-              </div>
-              {#if inferredKind && inferredOn}
-                <div class="tree-col">
-                  <div class="tree-scroll">
-                    {#key importsRev}
-                      <InferredTreeView
-                        {target}
-                        {graph}
-                        imports={sel.imports}
-                        commit={summary?.commit ?? null}
-                        kind={inferredKind}
-                        {selected}
-                        pins={inferredPins}
-                        onopen={(iri) => nav({ iri })}
-                      />
-                    {/key}
-                  </div>
-                  {#if kindTab === 'Class'}
-                    <h2 class="col-title">
-                      Inferred
-                      {#if classification}<span class="faint"
-                          >{classificationNote(classification)}</span
-                        >{/if}
-                    </h2>
-                    <div class="classify-controls">
-                      <label
-                        class="check"
-                        title="Ask the disjunctive classifier to return proved subsumptions if the deadline stops it"
-                      >
-                        <input type="checkbox" bind:checked={explicit.partial} />
-                        Allow partial
-                      </label>
-                      <label class="classify-field">
-                        <span>Deadline (s)</span>
-                        <input
-                          class="input sm"
-                          type="text"
-                          inputmode="decimal"
-                          size="12"
-                          placeholder="Server default"
-                          aria-label="Classification deadline in seconds"
-                          aria-invalid={!!parsedDeadline.error}
-                          bind:value={explicit.deadline}
-                        />
-                      </label>
-                      <label class="classify-field">
-                        <span>Expansion</span>
-                        <select
-                          class="select sm"
-                          aria-label="Expansion strategy"
-                          bind:value={explicit.expansion}
-                        >
-                          <option value="cautious">Cautious</option>
-                          <option value="eager">Eager</option>
-                        </select>
-                      </label>
-                      <button
-                        class="btn sm ghost"
-                        disabled={classifying || !summary || !!parsedDeadline.error}
-                        onclick={() => void classify()}>Classify tree</button
-                      >
-                    </div>
-                    {#if parsedDeadline.error}<p class="problem pad-x" role="alert">
-                        {parsedDeadline.error}
-                      </p>{/if}
-                    <p class="faint pad-x small">
-                      This explicit action reads the taxonomy in POST pages.
-                    </p>
-                    {#if classification?.nodesTruncated}<p class="note pad-x">
-                        {classification.partial
-                          ? 'This partial classification is not retained across pages, so only its first page of taxonomy nodes is shown.'
-                          : "The browser's taxonomy display limit was reached."}
-                      </p>{/if}
-                    <div class="tree-scroll">
-                      {#if classifying}<p class="faint">
-                          <span class="spinner"></span> Classifying…
+                    {:else if kindTab === 'NamedIndividual'}
+                      {#if individualLevel.error}<p class="error-box" role="alert">
+                          {individualLevel.error}
                         </p>{/if}
-                      {#if classifyError}<p class="error-box" role="alert">{classifyError}</p>{/if}
-                      {#if inferred && classification}
-                        <div class="classify-status" role="status">
-                          {#if classification.tier}
-                            <span class="badge">{classification.tier.toUpperCase()}</span>
-                          {/if}
-                          {#if classification.partial}
-                            <span class="badge warn"
-                              >Partial · {fmtCount(
-                                classification.incompleteCount ?? inferredIncomplete.size,
-                                'open class',
-                                'open classes',
-                              )}</span
-                            >
-                          {/if}
-                          {#if inferredConsistency}
-                            <span
-                              class="badge"
-                              class:ok={inferredConsistency.tone === 'ok'}
-                              class:warn={inferredConsistency.tone === 'warn'}
-                              class:danger={inferredConsistency.tone === 'danger'}
-                              >{inferredConsistency.label}</span
-                            >
-                          {/if}
-                        </div>
-                        {#if classification.partial}
-                          <p class="warn-box" role="status">
-                            Partial hierarchy ({classification.tier?.toUpperCase() ??
-                              'classification'}). Proved subsumptions are shown;
-                            {fmtCount(
-                              classification.incompleteCount ?? inferredIncomplete.size,
-                              'class',
-                              'classes',
-                            )} marked open may miss inferred superclasses or equivalences.
-                            {#if (classification.incompleteCount ?? 0) > (classification.incomplete?.length ?? 0)}
-                              Showing markers for the first {fmtInt(
-                                classification.incomplete?.length ?? 0,
-                              )} of {fmtInt(classification.incompleteCount ?? 0)} open classes.
-                            {/if}
-                          </p>
-                        {:else if (classification.incompleteCount ?? 0) > (classification.incomplete?.length ?? 0)}
-                          <p class="warn-box" role="status">
-                            Showing open-class markers for the first {fmtInt(
-                              classification.incomplete?.length ?? 0,
-                            )} of {fmtInt(classification.incompleteCount ?? 0)} incomplete classes.
-                          </p>
-                        {/if}
-                        {#if inferredConsistency?.state === 'inconsistent'}
-                          <p class="error-box" role="alert">
-                            {inferredConsistency.detail}
-                          </p>
-                        {:else if inferredConsistency?.state === 'unknown'}
-                          <p class="warn-box" role="status">
-                            {inferredConsistency.detail}
-                          </p>
-                        {/if}
+                      {#if individualLevel.roots().length}
                         <OntoTree
-                          label="Classes (inferred)"
-                          roots={inferred.tree.roots}
-                          children={(id) => inferred?.tree.children.get(id) ?? []}
-                          name={inferredName}
-                          onview={(ids) => {
-                            for (const id of ids)
-                              for (const c of inferred?.classesOf.get(id) ?? [])
-                                explicit.wantLabel(c);
-                          }}
+                          bind:this={assertedTreeRef}
+                          label="Individuals (asserted)"
+                          roots={individualLevel.roots()}
+                          children={(id) => individualLevel.children(id)}
+                          more={(id) => individualLevel.more(id)}
+                          clipped={(p) => individualLevel.clippedOf(p)}
+                          onmore={(p) => individualLevel.loadMore(p)}
+                          name={individualName}
+                          sub={individualSub}
+                          count={(id) => (isGroup(id) ? individualLevel.counts[id] : 0)}
                           badge={(id) =>
-                            inferredNodeStatus(id, inferred.classesOf, inferredIncomplete).badge}
-                          badgeTone={(id) =>
-                            inferredNodeStatus(id, inferred.classesOf, inferredIncomplete).tone}
-                          open={openSet('inferred')}
-                          selected={selected ? (inferred.nodeOf.get(selected) ?? null) : null}
-                          keep={inferredKeep}
-                          onselect={(id) => {
-                            const c = inferred?.classesOf.get(id)?.[0];
-                            if (c) void nav({ iri: c });
-                          }}
-                          ontoggle={(id) => toggle('inferred', id)}
+                            isGroup(id)
+                              ? null
+                              : (individualLevel.types[id] ?? []).map(nameOf).join(', ') || null}
+                          open={openSet(kindTab)}
+                          {selected}
+                          onselect={individualSelect}
+                          ontoggle={(id) => individualSelect(id)}
                         />
+                      {:else if individualLevel.loading || !summary}
+                        <p class="empty">Reading the individuals…</p>
+                      {:else}
+                        <p class="empty">No individuals.</p>
                       {/if}
-                    </div>
-                  {/if}
+                    {/if}
+                  </div>
                 </div>
-              {/if}
-            </div>
+                {#if inferredKind && inferredOn}
+                  <div class="tree-col">
+                    <div class="tree-scroll">
+                      {#key importsRev}
+                        <InferredTreeView
+                          {target}
+                          {graph}
+                          imports={sel.imports}
+                          commit={summary?.commit ?? null}
+                          kind={inferredKind}
+                          {selected}
+                          pins={inferredPins}
+                          onopen={(iri) => nav({ iri })}
+                        />
+                      {/key}
+                    </div>
+                    {#if kindTab === 'Class'}
+                      <h2 class="col-title">
+                        Inferred
+                        {#if classification}<span class="faint"
+                            >{classificationNote(classification)}</span
+                          >{/if}
+                      </h2>
+                      <div class="classify-controls">
+                        <label
+                          class="check"
+                          title="Ask the disjunctive classifier to return proved subsumptions if the deadline stops it"
+                        >
+                          <input type="checkbox" bind:checked={explicit.partial} />
+                          Allow partial
+                        </label>
+                        <label class="classify-field">
+                          <span>Deadline (s)</span>
+                          <input
+                            class="input sm"
+                            type="text"
+                            inputmode="decimal"
+                            size="12"
+                            placeholder="Server default"
+                            aria-label="Classification deadline in seconds"
+                            aria-invalid={!!parsedDeadline.error}
+                            bind:value={explicit.deadline}
+                          />
+                        </label>
+                        <label class="classify-field">
+                          <span>Expansion</span>
+                          <select
+                            class="select sm"
+                            aria-label="Expansion strategy"
+                            bind:value={explicit.expansion}
+                          >
+                            <option value="cautious">Cautious</option>
+                            <option value="eager">Eager</option>
+                          </select>
+                        </label>
+                        <button
+                          class="btn sm ghost"
+                          disabled={classifying || !summary || !!parsedDeadline.error}
+                          onclick={() => void classify()}>Classify tree</button
+                        >
+                      </div>
+                      {#if parsedDeadline.error}<p class="problem pad-x" role="alert">
+                          {parsedDeadline.error}
+                        </p>{/if}
+                      <p class="faint pad-x small">
+                        This explicit action reads the taxonomy in POST pages.
+                      </p>
+                      {#if classification?.nodesTruncated}<p class="note pad-x">
+                          {classification.partial
+                            ? 'This partial classification is not retained across pages, so only its first page of taxonomy nodes is shown.'
+                            : "The browser's taxonomy display limit was reached."}
+                        </p>{/if}
+                      <div class="tree-scroll">
+                        {#if classifying}<p class="faint">
+                            <span class="spinner"></span> Classifying…
+                          </p>{/if}
+                        {#if classifyError}<p class="error-box" role="alert">
+                            {classifyError}
+                          </p>{/if}
+                        {#if inferred && classification}
+                          <ReasoningTelemetry {classification} compact />
+                          {#if mergedDiff && mergedDiff.unsatReport.total > 0 && summary}
+                            <UnsatDebugger
+                              report={mergedDiff.unsatReport}
+                              {prefixes}
+                              nameOf={inferredIriName}
+                              compact
+                              onopen={(iri) => nav({ iri })}
+                              onjustify={(iri, role) => {
+                                whyTarget = {
+                                  kind: 'class',
+                                  classIri: iri,
+                                  commit: summary!.commit,
+                                  title:
+                                    role === 'root'
+                                      ? 'Root unsatisfiable class justification'
+                                      : 'Propagated unsatisfiable class justification',
+                                  subtitle:
+                                    role === 'root'
+                                      ? 'Root cause — fix these axioms first'
+                                      : 'Propagated from a root unsatisfiable superclass',
+                                };
+                              }}
+                            />
+                          {/if}
+                          <div class="classify-status" role="status">
+                            {#if classification.tier}
+                              <span class="badge">{classification.tier.toUpperCase()}</span>
+                            {/if}
+                            {#if classification.partial}
+                              <span class="badge warn"
+                                >Partial · {fmtCount(
+                                  classification.incompleteCount ?? inferredIncomplete.size,
+                                  'open class',
+                                  'open classes',
+                                )}</span
+                              >
+                            {/if}
+                            {#if inferredConsistency}
+                              <span
+                                class="badge"
+                                class:ok={inferredConsistency.tone === 'ok'}
+                                class:warn={inferredConsistency.tone === 'warn'}
+                                class:danger={inferredConsistency.tone === 'danger'}
+                                >{inferredConsistency.label}</span
+                              >
+                            {/if}
+                          </div>
+                          {#if classification.partial}
+                            <p class="warn-box" role="status">
+                              Partial hierarchy ({classification.tier?.toUpperCase() ??
+                                'classification'}). Proved subsumptions are shown;
+                              {fmtCount(
+                                classification.incompleteCount ?? inferredIncomplete.size,
+                                'class',
+                                'classes',
+                              )} marked open may miss inferred superclasses or equivalences.
+                              {#if (classification.incompleteCount ?? 0) > (classification.incomplete?.length ?? 0)}
+                                Showing markers for the first {fmtInt(
+                                  classification.incomplete?.length ?? 0,
+                                )} of {fmtInt(classification.incompleteCount ?? 0)} open classes.
+                              {/if}
+                            </p>
+                          {:else if (classification.incompleteCount ?? 0) > (classification.incomplete?.length ?? 0)}
+                            <p class="warn-box" role="status">
+                              Showing open-class markers for the first {fmtInt(
+                                classification.incomplete?.length ?? 0,
+                              )} of {fmtInt(classification.incompleteCount ?? 0)} incomplete classes.
+                            </p>
+                          {/if}
+                          {#if inferredConsistency?.state === 'inconsistent'}
+                            <p class="error-box" role="alert">
+                              {inferredConsistency.detail}
+                            </p>
+                          {:else if inferredConsistency?.state === 'unknown'}
+                            <p class="warn-box" role="status">
+                              {inferredConsistency.detail}
+                            </p>
+                          {/if}
+                          <OntoTree
+                            label="Classes (inferred)"
+                            roots={inferred.tree.roots}
+                            children={(id) => inferred?.tree.children.get(id) ?? []}
+                            name={inferredName}
+                            onview={(ids) => {
+                              for (const id of ids)
+                                for (const c of inferred?.classesOf.get(id) ?? [])
+                                  explicit.wantLabel(c);
+                            }}
+                            badge={(id) =>
+                              inferredNodeStatus(id, inferred.classesOf, inferredIncomplete).badge}
+                            badgeTone={(id) =>
+                              inferredNodeStatus(id, inferred.classesOf, inferredIncomplete).tone}
+                            open={openSet('inferred')}
+                            selected={selected ? (inferred.nodeOf.get(selected) ?? null) : null}
+                            keep={inferredKeep}
+                            onselect={(id) => {
+                              const c = inferred?.classesOf.get(id)?.[0];
+                              if (c) void nav({ iri: c });
+                            }}
+                            ontoggle={(id) => toggle('inferred', id)}
+                          />
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
           {/if}
           {#if tab === 'dlquery'}
             {@render dlPanel()}
@@ -2290,6 +2512,21 @@
                     {#each sup as c, i (c)}{#if i},
                       {/if}<button class="link" onclick={() => nav({ iri: c })}
                         >{inferredIriName(c)}</button
+                      ><button
+                        type="button"
+                        class="btn xs ghost why-inline"
+                        title="Explain why {inferredIriName(c)} is an inferred superclass"
+                        onclick={() => {
+                          whyTarget = {
+                            kind: 'triple',
+                            badge: 'Inferred SubClassOf',
+                            triple: {
+                              s: { type: 'uri', value: selected! },
+                              p: { type: 'uri', value: RDFS_SUBCLASS_OF },
+                              o: { type: 'uri', value: c },
+                            },
+                          };
+                        }}>Why?</button
                       >{/each}
                   </p>
                 {/if}
@@ -2331,6 +2568,7 @@
                         pins={frameCommit === summary?.commit ? inferredPins : undefined}
                         classifyOptions={parsedDeadline.error ? undefined : classifyOptions}
                         onopen={(iri) => nav({ iri, view: null })}
+                        onwhy={(t) => (whyTarget = t)}
                       />
                     {/key}
                   {:else if ['ObjectProperty', 'DataProperty', 'NamedIndividual'].includes(frameKind)}
@@ -2552,6 +2790,14 @@
     >
   {/snippet}
 </Modal>
+
+<WhyDrawer
+  ds={target}
+  target={whyTarget}
+  {prefixes}
+  onopen={(iri) => nav({ iri, view: null })}
+  onclose={() => (whyTarget = null)}
+/>
 
 {#snippet dlList(key: DlAnswer, title: string)}
   {@const list = dlResult?.[key]}
@@ -2818,12 +3064,6 @@
     flex: 1 1 10em;
     min-width: 0;
   }
-  .inferred-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--fs-sm);
-  }
   .tree-cols {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -3014,6 +3254,35 @@
   .problem {
     color: var(--danger);
     font-size: var(--fs-sm);
+  }
+  .hierarchy-mode {
+    flex: none;
+  }
+  .diff-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    gap: 8px;
+    padding-bottom: 8px;
+  }
+  .diff-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 10px 0;
+    flex-wrap: wrap;
+  }
+  .diff-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .why-inline {
+    margin-left: 4px;
+    padding: 0 5px;
+    font-size: var(--fs-xs);
   }
   @media (max-width: 760px) {
     .panes {

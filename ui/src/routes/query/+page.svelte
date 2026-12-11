@@ -116,6 +116,15 @@
   import GraphListView, { type ListRow } from '$components/GraphListView.svelte';
   import LensMenu from '$components/LensMenu.svelte';
   import LensLegend from '$components/LensLegend.svelte';
+  import QlRewriteInspector from '$components/QlRewriteInspector.svelte';
+  import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
+  import {
+    compareReasoningRuns,
+    extractQlRewriteInfo,
+    isSameAsPredicate,
+    processSameAsGraph,
+    type ReasoningRunSnapshot,
+  } from '$lib/reasoning-ux';
   import { describe as lensDescribe, entryIds, OTHER } from '$lib/lens';
   import { Lenses, resultState } from '$lib/lenses.svelte';
 
@@ -374,6 +383,14 @@
   // graph options
   let hideTypes = $state(false);
   let hideLiterals = $state(false);
+  let collapseSameAs = $state(false);
+  let whyTarget = $state<WhyDrawerTarget | null>(null);
+  let queryReasoningConfig = $state<api.QueryReasoningConfig | null>(null);
+  /** Per-tab snapshots of recent reasoning runs on the same query text for live comparison. */
+  let reasoningSnapshots = $state<
+    Record<string, { query: string; off?: ReasoningRunSnapshot; last?: ReasoningRunSnapshot }>
+  >({});
+  let comparingReasoning = $state(false);
   let maxNodes = $state(400);
   /** The renderer the toolbar switch chose; `null` follows the node count (spec U06 §2.1). */
   let rendererOverride = $state<Renderer | null>(null);
@@ -390,6 +407,122 @@
   const prefixes = $derived(app.prefixes(outcome?.ds ?? ds));
   const kind = $derived(queryKind(active.query));
   const reasoningInfo = $derived(app.datasets.find((d) => d.name === ds)?.reasoning ?? null);
+
+  // Load dataset query-time reasoning configuration (including OWL 2 QL profile compatibility).
+  $effect(() => {
+    const t = target;
+    if (!t) {
+      queryReasoningConfig = null;
+      return;
+    }
+    const ctl = new AbortController();
+    void api
+      .queryReasoningStatus(t, ctl.signal)
+      .then((cfg) => {
+        if (!ctl.signal.aborted) queryReasoningConfig = cfg;
+      })
+      .catch(() => {
+        if (!ctl.signal.aborted) queryReasoningConfig = null;
+      });
+    return () => ctl.abort();
+  });
+
+  function snapshotLabel(
+    r: api.Reasoning | undefined,
+    p: api.QueryTimeProfile | undefined,
+  ): string {
+    if (r === false) return 'Off';
+    if (r === 'materialized' || r === true) return 'Materialized';
+    if (r === 'demand' || r === 'auto') {
+      return p ? `${r} (${p})` : r;
+    }
+    return 'Default';
+  }
+
+  function recordReasoningSnapshot(
+    tabId: string,
+    queryText: string,
+    r: api.Reasoning | undefined,
+    p: api.QueryTimeProfile | undefined,
+    result: api.SparklesResult,
+    elapsedMs: number,
+  ) {
+    const rows =
+      result.queryType === 'ASK'
+        ? result.boolean
+          ? 1
+          : 0
+        : result.queryType === 'CONSTRUCT' || result.queryType === 'DESCRIBE'
+          ? (result.triples?.length ?? 0)
+          : (result.rows?.length ?? 0);
+    const snap: ReasoningRunSnapshot = {
+      mode: r === undefined ? '' : String(r),
+      profile: p ?? '',
+      label: snapshotLabel(r, p),
+      rows,
+      elapsedMs,
+    };
+    const prev = reasoningSnapshots[tabId];
+    const sameQuery = prev?.query === queryText;
+    if (r === false) {
+      reasoningSnapshots[tabId] = {
+        query: queryText,
+        off: snap,
+        last: sameQuery ? prev.last : undefined,
+      };
+    } else {
+      reasoningSnapshots[tabId] = {
+        query: queryText,
+        off: sameQuery ? prev.off : undefined,
+        last: snap,
+      };
+    }
+  }
+
+  async function compareAgainstOff() {
+    if (!target || !active.query.trim() || kind === 'UPDATE' || comparingReasoning) return;
+    const tabId = active.id;
+    const text = withPrefixes(active, active.query, ds!);
+    comparingReasoning = true;
+    const t0 = performance.now();
+    try {
+      const res = await api.query(target, text, {
+        send: limit,
+        reasoning: false,
+        at: atOk && app.queryAt.trim() ? app.queryAt.trim() : undefined,
+      });
+      const elapsed = res.meta?.timing?.totalMs ?? performance.now() - t0;
+      recordReasoningSnapshot(tabId, text, false, undefined, res, elapsed);
+    } catch (e) {
+      toasts.error('Could not compare against Off reasoning', e);
+    } finally {
+      comparingReasoning = false;
+    }
+  }
+
+  const activeComparison = $derived.by(() => {
+    const o = outcome;
+    if (!o?.result || o.view === 'explain') return null;
+    const entry = reasoningSnapshots[activeId];
+    if (!entry?.off || !entry.last) return null;
+    if (o.query && entry.query !== o.query) return null;
+    if (o.reasoning === false) return null;
+    return compareReasoningRuns(entry.off, entry.last);
+  });
+
+  const qlSummary = $derived(
+    extractQlRewriteInfo({
+      explain: outcome?.explain ?? null,
+      plan: outcome?.result?.meta.plan ?? null,
+      derivation: outcome?.result?.derivation ?? null,
+      owlQl: queryReasoningConfig?.owlQl ?? null,
+      profile:
+        outcome?.reasoningProfile ??
+        (queryTime && reasoningProfile
+          ? reasoningProfile
+          : (queryReasoningConfig?.profile ?? null)),
+    }),
+  );
   /** The run options that differ from their defaults, on the Options button. */
   const optionsSummary = $derived(
     [
@@ -1709,6 +1842,16 @@
           query: stored ? undefined : text,
         };
         lastShown[tabId] = outcomes[tabId];
+        if (!stored) {
+          recordReasoningSnapshot(
+            tabId,
+            text,
+            reasoning,
+            reasoningProfile,
+            result,
+            result.meta?.timing?.totalMs ?? elapsed,
+          );
+        }
         autoPickColumns(result);
         // an empty result gets a diagnosis, after the result is on screen
         if (!stored && isEmptyResult(result))
@@ -2308,6 +2451,52 @@
         })
       : graph,
   );
+  const activeRuleBadge = $derived(
+    outcome?.reasoningProfile ??
+      reasoningInfo?.profile ??
+      (outcome?.result?.derivation?.mode ? outcome.result.derivation.mode : undefined),
+  );
+  const sameAsGraph = $derived.by(() => {
+    const baseNodes = pathGraph?.nodes ?? canvasGraph.nodes;
+    const baseEdges = (pathGraph?.edges ?? canvasGraph.edges).map((e) =>
+      lenses.encoding.inferred.has(e.id) ? { ...e, inferred: true, ruleBadge: activeRuleBadge } : e,
+    );
+    return processSameAsGraph(baseNodes, baseEdges, collapseSameAs);
+  });
+
+  function openWhyGraphEdge(edgeId: string) {
+    const edge = sameAsGraph.edges.find((e) => e.id === edgeId);
+    if (!edge) return;
+    const isInf = !!edge.inferred || lenses.encoding.inferred.has(edge.id);
+    const sameAs = isSameAsPredicate(edge);
+    if (!isInf && !sameAs) return;
+    const t = edge.triple;
+    if (sameAs) {
+      const sTerm = t?.[0];
+      const oTerm = t?.[2];
+      const sIri = sTerm?.type === 'uri' ? sTerm.value : edge.source.replace(/^<|>$/g, '');
+      const oIri = oTerm?.type === 'uri' ? oTerm.value : edge.target.replace(/^<|>$/g, '');
+      const cluster = sameAsGraph.clusters.find(
+        (c) => c.members.includes(edge.source) || c.members.includes(edge.target),
+      );
+      whyTarget = {
+        kind: 'sameAs',
+        subject: sIri,
+        object: oIri,
+        cluster: cluster?.members.map((m) => m.replace(/^<|>$/g, '')),
+        past: !!outcome?.result?.at?.historical,
+      };
+      return;
+    }
+    if (!t) return;
+    const [s, p, o] = t;
+    whyTarget = {
+      kind: 'triple',
+      badge: activeRuleBadge ? `Inferred · ${activeRuleBadge}` : 'Inferred edge',
+      triple: { s, p, o },
+      past: !!outcome?.result?.at?.historical,
+    };
+  }
   const largeNodes: LNode[] = $derived.by(() => {
     if (choice.renderer !== 'webgl') return [];
     const colors = graphColors();
@@ -3301,6 +3490,40 @@
             {lintSummary(lintDiagnostics)}
           </span>
         {/if}
+        {#if kind !== 'UPDATE'}
+          <div
+            class="reasoning-switcher"
+            role="group"
+            aria-label="Query reasoning mode"
+            data-testid="sparql-reasoning-switcher"
+          >
+            <Icon name="wand" size={12} />
+            <select
+              class="select sm"
+              bind:value={reasoningMode}
+              aria-label="Reasoning mode"
+              title={reasoningInfo
+                ? `Materialized: ${reasoningInfo.profile} (${fmtInt(reasoningInfo.inferred)} inferred). ${REASONING_CHOICES.find((c) => c.value === reasoningMode)?.title ?? ''}`
+                : (REASONING_CHOICES.find((c) => c.value === reasoningMode)?.title ?? '')}
+            >
+              {#each REASONING_CHOICES as c (c.value)}
+                <option value={c.value} title={c.title}>{c.label}</option>
+              {/each}
+            </select>
+            {#if queryTime}
+              <select
+                class="select sm"
+                bind:value={reasoningProfile}
+                aria-label="Query reasoning profile"
+                title="Query-time reasoning profile (reasoningProfile=)"
+              >
+                {#each PROFILE_CHOICES as c (c.value)}
+                  <option value={c.value}>{c.label}</option>
+                {/each}
+              </select>
+            {/if}
+          </div>
+        {/if}
         <button
           class="btn sm"
           onclick={runExplain}
@@ -3636,6 +3859,38 @@
               >{d.mode} · {fmtCompact(d.derived)} derived · {d.cached}/{d.tables} cached</span
             >
           {/if}
+          {#if activeComparison}
+            <span
+              class="badge comparison mono"
+              class:pos={activeComparison.rowDelta > 0}
+              data-testid="reasoning-comparison"
+              title="Compared {activeComparison.current.label} ({fmtInt(
+                activeComparison.current.rows,
+              )} rows, {fmtMs(activeComparison.current.elapsedMs)}) vs Off ({fmtInt(
+                activeComparison.baseline.rows,
+              )} rows, {fmtMs(activeComparison.baseline.elapsedMs)})"
+            >
+              {activeComparison.rowDelta >= 0 ? '+' : ''}{fmtInt(activeComparison.rowDelta)} rows{#if activeComparison.rowDeltaPct != null}
+                ({activeComparison.rowDeltaPct >= 0 ? '+' : ''}{Math.round(
+                  activeComparison.rowDeltaPct,
+                )}%){/if}
+              · {fmtMs(activeComparison.current.elapsedMs)} vs {fmtMs(
+                activeComparison.baseline.elapsedMs,
+              )} (Off)
+            </span>
+          {:else if outcome.result && outcome.reasoning !== false && outcome.view !== 'explain' && kind !== 'UPDATE'}
+            <button
+              type="button"
+              class="btn xs ghost"
+              disabled={comparingReasoning}
+              onclick={() => void compareAgainstOff()}
+              title="Run this query with reasoning=false to compare row count and latency"
+              data-testid="compare-off-btn"
+            >
+              {#if comparingReasoning}<span class="spinner"></span>{/if}
+              Compare vs Off
+            </button>
+          {/if}
           <span class="spacer"></span>
           {#if outcome.result?.at?.historical && outcome.view !== 'explain'}
             {@const at = outcome.result.at}
@@ -3686,6 +3941,15 @@
             </div>
           {/if}
         </div>
+      {/if}
+
+      {#if qlSummary.hasReasoningOps}
+        <QlRewriteInspector
+          summary={qlSummary}
+          explaining={outcome?.status === 'running' && outcome?.view === 'explain'}
+          onexplain={runExplain}
+          initialOpen={outcome?.view === 'explain' && qlSummary.isQlRewrite}
+        />
       {/if}
 
       {#if outcome.result && ['table', 'graph', 'map', 'facets'].includes(outcome.view)}
@@ -4004,6 +4268,15 @@
                 <label class="row check"
                   ><input type="checkbox" bind:checked={hideLiterals} /> Hide literals</label
                 >
+                {#if sameAsGraph.sameAsEdgeCount > 0}
+                  <label
+                    class="row check"
+                    title="Fold owl:sameAs equivalent nodes into collapsible cluster nodes"
+                  >
+                    <input type="checkbox" bind:checked={collapseSameAs} />
+                    Collapse sameAs ({sameAsGraph.clusters.length})
+                  </label>
+                {/if}
                 <label class="row">
                   <span class="faint">Max nodes</span>
                   <select class="select sm" bind:value={maxNodes}>
@@ -4126,8 +4399,9 @@
                       marked={lensMarked}
                       highlight={selection.active ? selection.ids : null}
                       onselect={(id) => (id ? selection.set([id], 'the graph') : selection.clear())}
-                      nodes={pathGraph?.nodes ?? canvasGraph.nodes}
-                      edges={pathGraph?.edges ?? canvasGraph.edges}
+                      onedge={openWhyGraphEdge}
+                      nodes={sameAsGraph.nodes}
+                      edges={sameAsGraph.edges}
                       {pathFocus}
                       onmenu={(id, at) => (pathMenu = pickedOf(id) ? { id, ...at } : null)}
                       onexpand={(id) => id.startsWith('<') && openIri(id.slice(1, -1))}
@@ -4524,6 +4798,14 @@
     </button>
   {/snippet}
 </Modal>
+
+<WhyDrawer
+  ds={outcome ? onBranch(outcome.ds, outcome.branch) : (target ?? '')}
+  target={whyTarget}
+  {prefixes}
+  onopen={openIri}
+  onclose={() => (whyTarget = null)}
+/>
 
 <style>
   .page {
@@ -5306,6 +5588,29 @@
       clip: rect(0 0 0 0);
       white-space: nowrap;
     }
+  }
+  .reasoning-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px 0 6px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+  .reasoning-switcher .select {
+    border: 0;
+    background: transparent;
+    padding-left: 2px;
+  }
+  .badge.comparison {
+    background: var(--surface-2);
+    color: var(--text-2);
+  }
+  .badge.comparison.pos {
+    color: var(--ok);
+    background: var(--ok-soft);
   }
   @media (max-width: 900px) {
     .explain {

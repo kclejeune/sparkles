@@ -37,12 +37,14 @@
   import { launcher, useCommands } from '$lib/launcher.svelte';
   import type { NameOption } from '$lib/manchester-complete';
   import {
+    classifyOntology,
     describeAxiom,
     iriName,
     KIND_SINGULAR,
     parseManchester,
     usedQuery,
     type AxiomInput,
+    type Classification,
     type ParseAs,
     literalDatatype,
   } from '$lib/ontology';
@@ -126,8 +128,17 @@
   import DatatypeChip from '$components/browse/DatatypeChip.svelte';
   import TermAxioms from '$components/browse/TermAxioms.svelte';
   import InferredTreeView from '$components/InferredTree.svelte';
+  import ReasoningTelemetry from '$components/ReasoningTelemetry.svelte';
+  import UnsatDebugger from '$components/UnsatDebugger.svelte';
+  import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
   import { InferredPins } from '$lib/inferred-read';
   import type { InferredKind } from '$lib/inferred-tree.svelte';
+  import {
+    mergeHierarchyDiff,
+    OWL_EQUIVALENT_CLASS,
+    RDFS_SUBCLASS_OF,
+    type HierarchyViewMode,
+  } from '$lib/reasoning-ux';
   import StatChips from '$components/StatChips.svelte';
   import LeadBlock from '$components/browse/LeadBlock.svelte';
   import PageActions from '$components/PageActions.svelte';
@@ -599,6 +610,116 @@
   );
   const inferredPins = $derived(
     new InferredPins(JSON.stringify([target, graph, sel.imports, term?.commit])),
+  );
+
+  // On-demand classification & Asserted / Inferred / Diff toggle for Browse hierarchy
+  let browseHierarchyMode = $state<HierarchyViewMode>('asserted');
+  let browseClassification = $state<Classification | null>(null);
+  let browseClassifying = $state(false);
+  let browseClassifyError = $state<string | null>(null);
+  let browseClassifyKey = '';
+  let browseClassifyCtl: AbortController | null = null;
+  let whyTarget = $state<WhyDrawerTarget | null>(null);
+
+  $effect(() => {
+    const k = JSON.stringify([target, graph, sel.imports ?? true, term?.commit ?? null]);
+    if (k !== browseClassifyKey) {
+      browseClassifyKey = k;
+      browseClassifyCtl?.abort();
+      browseClassifyCtl = null;
+      browseClassification = null;
+      browseClassifyError = null;
+      browseClassifying = false;
+    }
+  });
+
+  async function runBrowseClassify() {
+    if (!term || browseClassifying) return;
+    const key = browseClassifyKey;
+    browseClassifyCtl?.abort();
+    const ctl = new AbortController();
+    browseClassifyCtl = ctl;
+    browseClassifying = true;
+    browseClassifyError = null;
+    try {
+      const c = await classifyOntology(
+        target,
+        { graph, imports: sel.imports ?? true },
+        ctl.signal,
+        `commit:${term.commit}`,
+      );
+      if (browseClassifyKey === key) browseClassification = c;
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'AbortError') && browseClassifyKey === key) {
+        browseClassifyError = api.errorMessage(e);
+      }
+    } finally {
+      if (browseClassifyKey === key) {
+        browseClassifying = false;
+        browseClassifyCtl = null;
+      }
+    }
+  }
+
+  function setBrowseHierarchyMode(next: HierarchyViewMode) {
+    browseHierarchyMode = next;
+    treeOpen = true;
+    if (
+      next === 'diff' &&
+      inferredKind === 'Class' &&
+      term &&
+      !browseClassification &&
+      !browseClassifying
+    ) {
+      void runBrowseClassify();
+    }
+  }
+
+  const browseAssertedParents = $derived.by(() => {
+    const map = new Map<string, string[]>();
+    if (!tree?.ancestors?.edges) return map;
+    for (const [child, parent] of tree.ancestors.edges) {
+      const list = map.get(child) ?? [];
+      if (!list.includes(parent)) list.push(parent);
+      map.set(child, list);
+    }
+    if (term) {
+      for (const ch of tree.children) {
+        const list = map.get(ch.iri) ?? [];
+        if (!list.includes(term.iri)) list.push(term.iri);
+        map.set(ch.iri, list);
+      }
+    }
+    return map;
+  });
+
+  const browseDisjoints = $derived.by(() => {
+    const map = new Map<string, string[]>();
+    if (!term) return map;
+    for (const ax of term.axioms) {
+      if (ax.axiom.type === 'DisjointClasses' && Array.isArray(ax.axiom.classes)) {
+        const named = ax.axiom.classes.filter((c): c is string => typeof c === 'string');
+        for (const c of named) {
+          const others = named.filter((x) => x !== c);
+          if (others.length) map.set(c, [...new Set([...(map.get(c) ?? []), ...others])]);
+        }
+      }
+    }
+    return map;
+  });
+
+  const browseDiff = $derived(
+    inferredKind === 'Class' && browseClassification
+      ? mergeHierarchyDiff({
+          mode: browseHierarchyMode,
+          assertedParents: browseAssertedParents,
+          classification: browseClassification,
+          disjoints: browseDisjoints,
+        })
+      : null,
+  );
+  const termDiffMeta = $derived(
+    term && browseDiff ? (browseDiff.meta.get(term.iri) ?? null) : null,
   );
   const canWrite = $derived(auth.loaded && auth.can(name, 'write'));
   /** Edit mode needs write access, a branch head (not a past state) and the term's tag. */
@@ -1800,6 +1921,39 @@
                 />
               {:else}
                 <div class="panel-head">{@render treeHead()}</div>
+                {#if inferredKind === 'Class' && !editing}
+                  <div class="browse-hmode">
+                    <div class="segmented sm" role="group" aria-label="Hierarchy reasoning mode">
+                      <button
+                        type="button"
+                        aria-pressed={browseHierarchyMode === 'asserted'}
+                        onclick={() => setBrowseHierarchyMode('asserted')}>Asserted</button
+                      >
+                      <button
+                        type="button"
+                        aria-pressed={browseHierarchyMode === 'inferred'}
+                        onclick={() => setBrowseHierarchyMode('inferred')}>Inferred</button
+                      >
+                      <button
+                        type="button"
+                        aria-pressed={browseHierarchyMode === 'diff'}
+                        onclick={() => setBrowseHierarchyMode('diff')}>Diff</button
+                      >
+                    </div>
+                    {#if browseHierarchyMode !== 'asserted'}
+                      <button
+                        type="button"
+                        class="btn xs ghost"
+                        disabled={browseClassifying}
+                        onclick={() => void runBrowseClassify()}
+                        title="Classify this ontology on demand"
+                      >
+                        {#if browseClassifying}<span class="spinner"></span>{/if}
+                        {browseClassification ? 'Re-classify' : 'Classify'}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
                 <div class="tree-edit">
                   {#if editing && isSkos && treeKind === 'concept'}
                     <div class="skos-parents">
@@ -1848,7 +2002,151 @@
                   {/if}
                 </div>
                 <div class="tree-body" id="tree-body" bind:this={treeBox}>
-                  {#if tree}
+                  {#if inferredKind === 'Class' && browseHierarchyMode === 'diff' && !editing}
+                    <div class="browse-diff">
+                      {#if browseClassifying}
+                        <p class="faint"><span class="spinner"></span> Classifying ontology…</p>
+                      {/if}
+                      {#if browseClassifyError}
+                        <p class="error-box" role="alert">{browseClassifyError}</p>
+                      {/if}
+                      {#if browseClassification}
+                        <ReasoningTelemetry classification={browseClassification} compact />
+                      {/if}
+                      {#if browseDiff && term}
+                        {#if termDiffMeta?.unsatisfiable}
+                          <div class="diff-alert">
+                            <span class="badge danger">
+                              {termDiffMeta.unsatRole === 'root'
+                                ? 'Unsatisfiable (Root)'
+                                : 'Unsatisfiable (Propagated)'}
+                            </span>
+                            <button
+                              type="button"
+                              class="btn xs ghost"
+                              onclick={() => {
+                                whyTarget = {
+                                  kind: 'class',
+                                  classIri: term!.iri,
+                                  commit: term!.commit,
+                                  title: 'Why is this class unsatisfiable?',
+                                  subtitle:
+                                    termDiffMeta?.unsatRole === 'root'
+                                      ? 'Root unsatisfiable cause'
+                                      : 'Propagated unsatisfiable class',
+                                };
+                              }}>Why?</button
+                            >
+                          </div>
+                        {/if}
+                        {#if termDiffMeta?.newParents.length}
+                          <div class="diff-group">
+                            <span class="badge warn"
+                              >+{termDiffMeta.newParents.length} Inferred superclasses</span
+                            >
+                            <ul class="diff-links">
+                              {#each termDiffMeta.newParents as sup (sup)}
+                                <li>
+                                  <a href={hrefOf(sup)} title={sup}>{linker.name(sup)}</a>
+                                  <button
+                                    type="button"
+                                    class="btn xs ghost"
+                                    onclick={() => {
+                                      whyTarget = {
+                                        kind: 'triple',
+                                        badge: 'Inferred SubClassOf',
+                                        triple: {
+                                          s: { type: 'uri', value: term!.iri },
+                                          p: { type: 'uri', value: RDFS_SUBCLASS_OF },
+                                          o: { type: 'uri', value: sup },
+                                        },
+                                      };
+                                    }}>Why?</button
+                                  >
+                                </li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if termDiffMeta?.equivalents.length}
+                          <div class="diff-group">
+                            <span class="badge">≡ {termDiffMeta.equivalents.length} Equivalent</span
+                            >
+                            <ul class="diff-links">
+                              {#each termDiffMeta.equivalents as eq (eq)}
+                                <li>
+                                  <a href={hrefOf(eq)} title={eq}>{linker.name(eq)}</a>
+                                  <button
+                                    type="button"
+                                    class="btn xs ghost"
+                                    onclick={() => {
+                                      whyTarget = {
+                                        kind: 'triple',
+                                        badge: 'Inferred EquivalentTo',
+                                        triple: {
+                                          s: { type: 'uri', value: term!.iri },
+                                          p: { type: 'uri', value: OWL_EQUIVALENT_CLASS },
+                                          o: { type: 'uri', value: eq },
+                                        },
+                                      };
+                                    }}>Why?</button
+                                  >
+                                </li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if termDiffMeta?.disjoints.length}
+                          <div class="diff-group">
+                            <span class="badge">⊥ {termDiffMeta.disjoints.length} Disjoint</span>
+                            <ul class="diff-links">
+                              {#each termDiffMeta.disjoints as dj (dj)}
+                                <li><a href={hrefOf(dj)} title={dj}>{linker.name(dj)}</a></li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+                        {#if browseDiff.unsatReport.total > 0}
+                          <UnsatDebugger
+                            report={browseDiff.unsatReport}
+                            {prefixes}
+                            nameOf={(i) => linker.name(i)}
+                            compact
+                            onopen={(i) => void goto(hrefOf(i))}
+                            onjustify={(i, role) => {
+                              whyTarget = {
+                                kind: 'class',
+                                classIri: i,
+                                commit: term!.commit,
+                                title:
+                                  role === 'root'
+                                    ? 'Root unsatisfiable class justification'
+                                    : 'Propagated unsatisfiable class justification',
+                              };
+                            }}
+                          />
+                        {/if}
+                        {#if !termDiffMeta?.newParents.length && !termDiffMeta?.equivalents.length && !termDiffMeta?.unsatisfiable}
+                          <p class="faint small">
+                            No inferred superclass, equivalence, or unsatisfiability differences for
+                            this class beyond the asserted lineage below.
+                          </p>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if inferredKind === 'Class' && browseHierarchyMode === 'inferred' && !editing}
+                    <InferredTreeView
+                      {target}
+                      {graph}
+                      imports={sel.imports}
+                      commit={term.commit}
+                      kind={inferredKind}
+                      selected={term.iri}
+                      pins={inferredPins}
+                      onopen={(i) => void goto(hrefOf(i))}
+                    />
+                  {:else if tree}
                     <LineageTree
                       {langs}
                       {prefixes}
@@ -2061,6 +2359,14 @@
   {describe}
   oncommitted={(op, a) => void session.committed(op, a)}
   onstale={() => void session.stale()}
+/>
+
+<WhyDrawer
+  ds={target}
+  target={whyTarget}
+  {prefixes}
+  onopen={(i) => void goto(hrefOf(i))}
+  onclose={() => (whyTarget = null)}
 />
 
 <style>
@@ -2487,6 +2793,47 @@
   }
   .add-map {
     justify-self: start;
+  }
+  .browse-hmode {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    flex-wrap: wrap;
+  }
+  .browse-diff {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .diff-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .diff-group {
+    display: grid;
+    gap: 4px;
+  }
+  .diff-links {
+    list-style: none;
+    margin: 0;
+    padding: 0 0 0 8px;
+    display: grid;
+    gap: 3px;
+    font-size: var(--fs-sm);
+  }
+  .diff-links li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
   @media (max-width: 760px) {
     .browse.editing {

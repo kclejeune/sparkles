@@ -89,6 +89,7 @@
   import { Lenses } from '$lib/lenses.svelte';
   import ValidationOverlay from '$components/ValidationOverlay.svelte';
   import WhyPanel from '$components/WhyPanel.svelte';
+  import { isSameAsPredicate, processSameAsGraph } from '$lib/reasoning-ux';
   import WhyNotPanel from '$components/WhyNotPanel.svelte';
   import type { WhyTriple } from '$lib/why';
   import ShapeForm from '$components/ShapeForm.svelte';
@@ -358,8 +359,9 @@
   let whyMarked = $state<{ nodes: string[]; edges: string[] } | null>(null);
   /** Open Why? for a drawn edge that the inferred-edge lens marks; false for another edge. */
   function openWhyEdge(id: string): boolean {
-    const e = gEdges.find((x) => x.id === id);
-    if (!e?.triple || !lenses.encoding.inferred.has(id)) return false;
+    const e = sameAsGraph.edges.find((x) => x.id === id) ?? gEdges.find((x) => x.id === id);
+    if (!e?.triple) return false;
+    if (!lenses.encoding.inferred.has(id) && !isSameAsPredicate(e)) return false;
     const [s, p, o] = e.triple;
     whyMarked = null;
     whyFor = { s, p, o };
@@ -808,6 +810,18 @@
   const drawn = $derived(applyFilters(allNodes, allEdges, filters, keepIds));
   const gNodes = $derived(drawn.nodes);
   const gEdges = $derived(drawn.edges);
+  let collapseSameAs = $state(false);
+  const exploreRuleBadge = $derived(
+    app.datasets.find((d) => d.name === ds)?.reasoning?.profile ?? undefined,
+  );
+  const sameAsGraph = $derived.by(() => {
+    const tagged = gEdges.map((e) =>
+      lenses.encoding.inferred.has(e.id)
+        ? { ...e, inferred: true, ruleBadge: exploreRuleBadge }
+        : e,
+    );
+    return processSameAsGraph(gNodes, tagged, collapseSameAs);
+  });
   /** The visible node count at which the page draws with WebGL, `localStorage` for tests. */
   const webglFrom = loadPref<number>('sparkles.explore.webglFrom', WEBGL_FROM);
   let useWebgl = $state(false);
@@ -2860,6 +2874,17 @@
                     onclick={() => view.relayout()}><Icon name="refresh" size={14} /></button
                   >
                 {/if}
+                {#if sameAsGraph.sameAsEdgeCount > 0 && !listView}
+                  <button
+                    class="btn sm"
+                    aria-pressed={collapseSameAs}
+                    title="Fold owl:sameAs equivalence clusters into single cluster nodes"
+                    onclick={() => (collapseSameAs = !collapseSameAs)}
+                    ><Icon name="merge" size={13} /><span class="lbl"
+                      >sameAs ({sameAsGraph.clusters.length})</span
+                    ></button
+                  >
+                {/if}
                 <button
                   class="btn sm"
                   aria-pressed={listView}
@@ -3030,8 +3055,8 @@
                   bind:this={graphView}
                   showControls={!nodeCount}
                   animate={graphTimeOpen}
-                  nodes={gNodes}
-                  edges={gEdges}
+                  nodes={sameAsGraph.nodes}
+                  edges={sameAsGraph.edges}
                   selected={selectedId}
                   onselect={select}
                   onexpand={expand}

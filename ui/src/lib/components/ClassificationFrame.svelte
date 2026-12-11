@@ -16,6 +16,8 @@
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
   import type { PrefixMap } from '$lib/rdf';
+  import { OWL_EQUIVALENT_CLASS, RDFS_SUBCLASS_OF } from '$lib/reasoning-ux';
+  import type { WhyDrawerTarget } from './WhyDrawer.svelte';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
   let {
@@ -28,6 +30,7 @@
     items,
     prefixes = {},
     onopen,
+    onwhy,
     href,
     pins,
     classifyOptions,
@@ -41,6 +44,8 @@
     items: AxiomItem[];
     prefixes?: PrefixMap;
     onopen?: (iri: string) => void;
+    /** Open the Why? / Justification Drawer for an inferred clause or unsatisfiable class. */
+    onwhy?: (target: WhyDrawerTarget) => void;
     href?: (iri: string) => string | null;
     pins?: InferredPins;
     classifyOptions?: ClassifyOptions;
@@ -257,8 +262,24 @@
         The ontology is inconsistent. Normal superclass and equivalence clauses are not displayed.
       </p>
     {:else}
-      {#if model.reply?.entity?.unsatisfiable}<p class="note error">
-          This class is unsatisfiable.
+      {#if model.reply?.entity?.unsatisfiable}<p class="note error unsat-row">
+          <span>This class is unsatisfiable.</span>
+          {#if onwhy && commit != null}
+            <button
+              type="button"
+              class="btn xs ghost"
+              onclick={() =>
+                onwhy({
+                  kind: 'class',
+                  classIri: iri,
+                  commit,
+                  title: 'Why is this class unsatisfiable?',
+                  subtitle: 'Minimal asserted support axioms',
+                })}
+            >
+              Why?
+            </button>
+          {/if}
         </p>{/if}
       {#if outcome.consistency === 'unknown'}<p class="note warn" role="status">
           {outcome.partial
@@ -295,6 +316,31 @@
                     >{:else}<span title={row.iri}>{display(row)}</span>{/if}
                   <span class="badge inferred">Inferred</span>
                   {#if row.asserted}<span class="badge asserted">Asserted</span>{/if}
+                  {#if onwhy}
+                    <button
+                      type="button"
+                      class="btn xs ghost"
+                      title="Explain why this {key === 'parents'
+                        ? 'superclass'
+                        : 'equivalence'} is inferred"
+                      onclick={() =>
+                        onwhy({
+                          kind: 'triple',
+                          badge:
+                            key === 'parents' ? 'Inferred SubClassOf' : 'Inferred EquivalentTo',
+                          triple: {
+                            s: { type: 'uri', value: iri },
+                            p: {
+                              type: 'uri',
+                              value: key === 'parents' ? RDFS_SUBCLASS_OF : OWL_EQUIVALENT_CLASS,
+                            },
+                            o: { type: 'uri', value: row.iri },
+                          },
+                        })}
+                    >
+                      Why?
+                    </button>
+                  {/if}
                   {#if (row.equivalenceCount ?? 0) > 1}<span class="note"
                       >parent group of {row.equivalenceCount} equivalent classes</span
                     >{/if}

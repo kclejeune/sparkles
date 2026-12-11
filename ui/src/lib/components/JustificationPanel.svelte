@@ -15,6 +15,7 @@
     classIri,
     profile,
     onopen,
+    autoStart = false,
   }: {
     ds: string;
     finding?: api.DiagnosticFinding;
@@ -27,6 +28,8 @@
     classIri?: string;
     profile?: string;
     onopen?: (iri: string) => void;
+    /** Automatically request justifications when opened (used by WhyDrawer). */
+    autoStart?: boolean;
   } = $props();
   let results = $state<api.Justification[]>([]);
   let complete = $state<boolean | null>(null);
@@ -47,6 +50,9 @@
     complete = initialComplete ?? null;
     error = '';
     busy = false;
+    if (autoStart && !results.length && (classIri || finding)) {
+      void justify();
+    }
   });
   async function justify() {
     controller?.abort();

@@ -31,6 +31,10 @@
     term?: Term;
     /** For a group node: the predicate it stands for. */
     via?: string;
+    /** When collapsed from an owl:sameAs cluster: how many equivalent IRIs share this node. */
+    sameAsCount?: number;
+    /** Member IRIs folded into this owl:sameAs cluster node. */
+    sameAsMembers?: string[];
   };
   export type GEdge = {
     id: string;
@@ -44,6 +48,12 @@
     order?: number;
     /** The triple the edge stands for, for the inferred-edge lens. */
     triple?: EdgeTriple;
+    /** Explicit inferred flag (in addition to lens.inferred). */
+    inferred?: boolean;
+    /** True when the edge represents owl:sameAs identity equivalence. */
+    isSameAs?: boolean;
+    /** Optional short rule/profile badge shown on inferred edges (e.g. "OWL-RL"). */
+    ruleBadge?: string;
   };
   /**
    * The validation overlay (docs/specs/U07-data-quality-and-schema-diagram.md §11): a badge
@@ -257,6 +267,18 @@
           'font-weight': 600,
         },
       },
+      {
+        selector: 'node[sameAsCount > 1]',
+        style: {
+          'border-style': 'double',
+          'border-width': 4,
+          'border-color': bnode,
+          'underlay-color': bnode,
+          'underlay-opacity': 0.16,
+          'underlay-padding': 4,
+          'font-weight': 600,
+        },
+      },
       // lenses: size by step, colour by palette, a badge in the corner
       { selector: 'node[lw > 0]', style: { width: 'data(lw)', height: 'data(lw)' } },
       { selector: 'node[kind != "literal"][lc != ""]', style: { 'background-color': 'data(lc)' } },
@@ -324,10 +346,30 @@
         },
       },
       { selector: 'edge[?isType]', style: { 'line-style': 'dashed', 'line-dash-pattern': [4, 3] } },
-      // the inferred-edge lens: dashed, with an "i" marker in the label
+      // inferred edges: accent-tinted dashed line with "ⓘ" marker in the label
       {
         selector: 'edge[?inferred]',
-        style: { 'line-style': 'dashed', 'line-dash-pattern': [6, 4], width: 1.6 },
+        style: {
+          'line-style': 'dashed',
+          'line-dash-pattern': [6, 4],
+          'line-color': spark,
+          'target-arrow-color': spark,
+          width: 1.7,
+        },
+      },
+      // owl:sameAs identity links: distinct dotted bidirectional styling
+      {
+        selector: 'edge[?isSameAs]',
+        style: {
+          'line-style': 'dotted',
+          'line-color': bnode,
+          'target-arrow-color': bnode,
+          'source-arrow-color': bnode,
+          'source-arrow-shape': 'triangle',
+          'target-arrow-shape': 'triangle',
+          width: 2,
+          color: bnode,
+        },
       },
       {
         selector: 'edge[change = "added"]',
@@ -438,8 +480,12 @@
    * An edge's label: its change sign, an "i" when it was inferred, the predicate and the
    * numbers of the paths it is on.
    */
-  const edgeLabel = (e: GEdge) =>
-    sign(e.change) + (lens.inferred.has(e.id) ? 'ⓘ ' : '') + e.label + pathSuffix(e);
+  const edgeLabel = (e: GEdge) => {
+    const isInf = !!e.inferred || lens.inferred.has(e.id);
+    const ruleTag = isInf && e.ruleBadge ? ` [${e.ruleBadge}]` : '';
+    const sameTag = e.isSameAs ? '≡ ' : '';
+    return sign(e.change) + (isInf ? 'ⓘ ' : '') + sameTag + e.label + ruleTag + pathSuffix(e);
+  };
 
   /** The data a node's lens look draws from. */
   function nodeLens(n: Pick<GNode, 'id' | 'kind'>) {
@@ -462,7 +508,8 @@
 
   /** The data an edge's lens look draws from. */
   const edgeLens = (e: GEdge) => ({
-    inferred: lens.inferred.has(e.id),
+    inferred: !!e.inferred || lens.inferred.has(e.id),
+    isSameAs: !!e.isSameAs,
     // while inferred edges are dashed, a dash means nothing else
     isType: !!e.isType && !lens.edge,
     label: edgeLabel(e),
@@ -480,6 +527,7 @@
         focus: !!n.focus,
         expanded: !!n.expanded,
         color: n.color ?? '',
+        sameAsCount: n.sameAsCount ?? 0,
         w: Math.min(190, n.label.length * 6 + 14),
         paths: (n.paths ?? []).join(','),
         onpath: !!n.paths?.length,
@@ -620,6 +668,7 @@
             d.title !== n.title ||
             d.color !== color ||
             d.paths !== paths ||
+            d.sameAsCount !== (n.sameAsCount ?? 0) ||
             d.lw !== look.lw ||
             d.lc !== look.lc ||
             d.badge !== look.badge
@@ -632,6 +681,7 @@
               expanded: !!n.expanded,
               title: n.title,
               color,
+              sameAsCount: n.sameAsCount ?? 0,
               w: Math.min(190, n.label.length * 6 + 14),
               paths,
               onpath: !!n.paths?.length,
@@ -696,6 +746,7 @@
             have.data('change') !== (e.change ?? '') ||
             have.data('paths') !== paths ||
             have.data('inferred') !== look.inferred ||
+            have.data('isSameAs') !== look.isSameAs ||
             have.data('isType') !== look.isType
           )
             have.data({ change: e.change ?? '', paths, onpath: !!e.paths?.length, ...look });

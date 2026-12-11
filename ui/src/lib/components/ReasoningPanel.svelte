@@ -6,8 +6,10 @@
   import { fmtInt, fmtRelative } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
   import { poll } from '$lib/poll';
+  import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import DiagnosticsPanel from './DiagnosticsPanel.svelte';
   import Icon from './Icon.svelte';
+  import ReasoningTelemetry from './ReasoningTelemetry.svelte';
 
   let {
     name,
@@ -104,6 +106,11 @@
   });
 
   const r = $derived(info?.reasoning ?? null);
+  const activeReasonTask = $derived(
+    taskFeed.tasks.find(
+      (t) => taskActive(t) && t.kind === 'reason' && (t.dataset === name || t.dataset === target),
+    ) ?? null,
+  );
   const stale = $derived(status ? status.stale : (r?.stale ?? null));
   const since = $derived(status ? status.commitsSince : (r?.commitsSince ?? null));
   const commit = $derived(status ? status.commit : (r?.commit ?? null));
@@ -228,6 +235,9 @@
           <span class="faint">Warnings: {status.warnings.join('; ')}</span>
         {/if}
       </div>
+    {/if}
+    {#if activeReasonTask || status}
+      <ReasoningTelemetry {status} activeTask={activeReasonTask} />
     {/if}
     <div class="profiles" role="radiogroup" aria-label="Reasoning profile">
       {#each [{ v: 'rdfs', l: 'RDFS', d: 'subClassOf, subPropertyOf, domain, range' }, { v: 'owl-rl', l: 'OWL 2 RL', d: 'RDFS plus inverse, symmetric, transitive, sameAs…' }, { v: 'rules', l: 'Custom rules', d: 'Your own rules, Jena rule syntax' }] as const as p (p.v)}

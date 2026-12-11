@@ -1796,6 +1796,60 @@ export function errorMessage(e: unknown): string {
 
 // --- reasoning status and diagnostics -------------------------------------------
 
+/** `GET /$/reason/{ds}`: a SHACL-AF rule group's execution rounds. */
+export type ReasoningRuleGroupInfo = {
+  shapeOrder: number;
+  order: number;
+  rules: number;
+  rounds: number;
+};
+
+/** `GET /$/reason/{ds}`: incremental reasoning delta breakdown. */
+export type ReasoningRunChanges = {
+  explicitAdded: number;
+  explicitRemoved: number;
+  checked: number;
+  removed: number;
+  derived: number;
+  source: string;
+};
+
+/** `GET /$/reason/{ds}`: telemetry from the last materialization run. */
+export type ReasoningRunInfo = {
+  method: string;
+  fallback?: string;
+  inferredAdded: number;
+  inferredRemoved: number;
+  changes?: ReasoningRunChanges;
+  peakBytes?: number;
+  baseScans?: number;
+  threads?: number;
+  maxRounds?: number;
+  ruleGroups?: ReasoningRuleGroupInfo[];
+};
+
+/** `GET /$/reason/{ds}/query`: OWL 2 QL profile compatibility summary. */
+export type OwlQlStatus = {
+  axioms?: number;
+  outsideCount?: number;
+  outside?: { type?: string; ofn?: string; rule?: string; message?: string }[];
+  checkedAt?: number;
+  untyped?: number;
+  error?: string;
+};
+
+/** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning configuration and cache stats. */
+export type QueryReasoningConfig = {
+  default?: ReasoningMode | 'off' | boolean;
+  profile?: string;
+  rules?: string;
+  maxDerived?: number;
+  maxRewriteBranches?: number;
+  stale?: string;
+  owlQl?: OwlQlStatus;
+  tables?: Record<string, unknown>;
+};
+
 /** `GET /$/reason/{ds}`: the recorded reasoning and whether it is up to date. */
 export type ReasoningStatus = {
   profile: string;
@@ -1817,6 +1871,13 @@ export type ReasoningStatus = {
     scheduledAt?: string;
   };
   warnings: string[];
+  run?: ReasoningRunInfo;
+  vocabularies?: string[];
+  geoDefaultGeometry?: boolean;
+  inputGraphs?: string[];
+  watchedGraphs?: string[];
+  imports?: unknown[];
+  fetchedImports?: string[];
 };
 
 /** Parsed `Sparkles-Inferences` response header (sent only when not fresh). */
@@ -1858,6 +1919,19 @@ export const clearAutoReasoning = (ds: string) =>
 /** Re-run the recorded profile (including custom rules). */
 export const rerunReasoning = (ds: string) =>
   json<Task>(`/$/reason/${enc(ds)}`, jsonBody({ rerun: true }));
+
+/** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning setting and OWL 2 QL check. */
+export async function queryReasoningStatus(
+  ds: string,
+  signal?: AbortSignal,
+): Promise<QueryReasoningConfig | null> {
+  try {
+    return await json<QueryReasoningConfig>(`/$/reason/${enc(ds)}/query`, { signal });
+  } catch (e) {
+    if (e instanceof ApiError && (e.status === 404 || e.status === 501)) return null;
+    throw e;
+  }
+}
 
 export const DIAGNOSTIC_CHECKS = [
   'nothing-member',

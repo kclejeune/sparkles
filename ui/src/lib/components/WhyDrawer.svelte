@@ -1,0 +1,373 @@
+<script lang="ts" module>
+  import type { MaterializationPin, WhyTriple } from '$lib/why';
+  import type { DiagnosticFinding } from '$lib/api';
+
+  export type WhyDrawerTarget =
+    | {
+        kind: 'triple';
+        triple: WhyTriple;
+        title?: string;
+        badge?: string;
+        pinnedMaterialization?: MaterializationPin | null;
+        past?: boolean;
+      }
+    | {
+        kind: 'class';
+        classIri: string;
+        commit: number;
+        profile?: string;
+        title?: string;
+        subtitle?: string;
+        finding?: DiagnosticFinding;
+      }
+    | {
+        kind: 'sameAs';
+        subject: string;
+        object: string;
+        cluster?: string[];
+        pinnedMaterialization?: MaterializationPin | null;
+        past?: boolean;
+      };
+</script>
+
+<script lang="ts">
+  import { displayIri, type PrefixMap } from '$lib/rdf';
+  import { OWL_SAME_AS } from '$lib/reasoning-ux';
+  import type { WhyTriple as Triple } from '$lib/why';
+  import Icon from './Icon.svelte';
+  import JustificationPanel from './JustificationPanel.svelte';
+  import WhyPanel from './WhyPanel.svelte';
+
+  let {
+    ds,
+    target,
+    prefixes = {},
+    onshow,
+    onopen,
+    onclose,
+  }: {
+    /** Dataset target (e.g. `ds` or `ds@branch`). */
+    ds: string;
+    /** Target to explain, or null when closed. */
+    target: WhyDrawerTarget | null;
+    prefixes?: PrefixMap;
+    /** Optional callback to highlight premise triples on an active graph canvas. */
+    onshow?: (triples: Triple[]) => void;
+    /** Navigate to a clicked IRI inside the proof or justification. */
+    onopen?: (iri: string) => void;
+    onclose: () => void;
+  } = $props();
+
+  let sameAsPair = $state<{ s: string; o: string } | null>(null);
+
+  $effect(() => {
+    if (target?.kind === 'sameAs') {
+      sameAsPair = { s: target.subject, o: target.object };
+    } else {
+      sameAsPair = null;
+    }
+  });
+
+  const activeSameAsTriple = $derived<Triple | null>(
+    target?.kind === 'sameAs' && sameAsPair
+      ? {
+          s: { type: 'uri', value: sameAsPair.s },
+          p: { type: 'uri', value: OWL_SAME_AS },
+          o: { type: 'uri', value: sameAsPair.o },
+        }
+      : null,
+  );
+
+  function onKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && target) {
+      e.preventDefault();
+      e.stopPropagation();
+      onclose();
+    }
+  }
+</script>
+
+<svelte:window onkeydown={onKeydown} />
+
+{#if target}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="why-backdrop" onclick={onclose} data-testid="why-drawer-backdrop">
+    <div
+      class="why-drawer"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label="Why? Proof and Justification"
+      data-testid="why-drawer"
+      onclick={(e) => e.stopPropagation()}
+    >
+      {#if target.kind === 'triple'}
+        <div class="drawer-banner">
+          <div class="banner-title">
+            <span class="badge inferred">{target.badge ?? 'Inferred triple'}</span>
+            {#if target.title}<span class="faint small">{target.title}</span>{/if}
+          </div>
+        </div>
+        <div class="drawer-body">
+          <WhyPanel
+            {ds}
+            triple={target.triple}
+            {prefixes}
+            past={target.past}
+            pinnedMaterialization={target.pinnedMaterialization ?? null}
+            {onshow}
+            {onopen}
+            {onclose}
+          />
+        </div>
+      {:else if target.kind === 'class'}
+        <div class="drawer-head">
+          <div class="head-meta">
+            <h2>
+              <Icon name="alert" size={15} />
+              {target.title ?? 'Class justification'}
+            </h2>
+            {#if target.subtitle}
+              <span class="faint small">{target.subtitle}</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="btn sm icon ghost"
+            aria-label="Close Why? drawer"
+            title="Close (Escape)"
+            onclick={onclose}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+        <div class="drawer-target">
+          <span class="badge danger">Unsatisfiable</span>
+          {#if onopen}
+            <button
+              type="button"
+              class="iri-btn mono"
+              title={target.classIri}
+              onclick={() => {
+                onopen(target.classIri);
+                onclose();
+              }}
+            >
+              {displayIri(target.classIri, prefixes)}
+            </button>
+          {:else}
+            <code class="mono" title={target.classIri}>{displayIri(target.classIri, prefixes)}</code
+            >
+          {/if}
+        </div>
+        <div class="drawer-body padded">
+          <JustificationPanel
+            {ds}
+            classIri={target.finding ? undefined : target.classIri}
+            finding={target.finding}
+            commit={target.commit}
+            profile={target.profile}
+            {prefixes}
+            autoStart
+            onopen={onopen
+              ? (iri) => {
+                  onopen(iri);
+                  onclose();
+                }
+              : undefined}
+          />
+        </div>
+      {:else if target.kind === 'sameAs'}
+        <div class="drawer-head">
+          <div class="head-meta">
+            <h2>
+              <Icon name="merge" size={15} />
+              Why are these owl:sameAs?
+            </h2>
+            <span class="faint small">Identity equivalence derivation</span>
+          </div>
+          <button
+            type="button"
+            class="btn sm icon ghost"
+            aria-label="Close Why? drawer"
+            title="Close (Escape)"
+            onclick={onclose}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+        {#if target.cluster && target.cluster.length > 2}
+          <div class="cluster-bar" aria-label="Equivalence cluster members">
+            <span class="faint small">Cluster ({target.cluster.length} equivalent IRIs):</span>
+            <div class="cluster-chips">
+              {#each target.cluster as member (member)}
+                <button
+                  type="button"
+                  class="cluster-chip mono"
+                  class:active={sameAsPair?.s === member || sameAsPair?.o === member}
+                  title={member}
+                  onclick={() => {
+                    if (member !== target.subject) {
+                      sameAsPair = { s: target.subject, o: member };
+                    } else {
+                      const other = target.cluster?.find((m) => m !== member);
+                      if (other) sameAsPair = { s: member, o: other };
+                    }
+                  }}
+                >
+                  {displayIri(member, prefixes)}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+        {#if activeSameAsTriple}
+          <div class="drawer-body">
+            <WhyPanel
+              {ds}
+              triple={activeSameAsTriple}
+              {prefixes}
+              past={target.past}
+              pinnedMaterialization={target.pinnedMaterialization ?? null}
+              {onshow}
+              {onopen}
+              {onclose}
+            />
+          </div>
+        {/if}
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .why-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: color-mix(in srgb, var(--bg, #000) 42%, transparent);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .why-drawer {
+    width: min(560px, 94vw);
+    height: 100%;
+    background: var(--surface);
+    border-left: 1px solid var(--border-strong);
+    box-shadow: -8px 0 28px color-mix(in srgb, #000 22%, transparent);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    animation: slide-in 0.16s ease-out;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .why-drawer {
+      animation: none;
+    }
+  }
+  @keyframes slide-in {
+    from {
+      transform: translateX(28px);
+      opacity: 0;
+    }
+    to {
+      transform: translateX(0);
+      opacity: 1;
+    }
+  }
+  .drawer-banner {
+    padding: 8px 16px 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .banner-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .drawer-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .head-meta {
+    display: grid;
+    gap: 2px;
+  }
+  .head-meta h2 {
+    margin: 0;
+    font-size: var(--fs-md);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .drawer-target {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 16px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+    font-size: var(--fs-sm);
+  }
+  .iri-btn {
+    border: 0;
+    background: none;
+    color: var(--iri);
+    cursor: pointer;
+    padding: 0;
+    text-align: left;
+    font-size: var(--fs-sm);
+    word-break: break-all;
+  }
+  .iri-btn:hover {
+    text-decoration: underline;
+  }
+  .cluster-bar {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    display: grid;
+    gap: 6px;
+  }
+  .cluster-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .cluster-chip {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-2);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: var(--fs-xs);
+    cursor: pointer;
+  }
+  .cluster-chip.active {
+    border-color: var(--bnode);
+    color: var(--text);
+    background: color-mix(in srgb, var(--bnode) 14%, var(--surface));
+  }
+  .drawer-body {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer-body.padded {
+    padding: 6px 8px;
+  }
+  .badge.inferred {
+    background: color-mix(in srgb, var(--spark) 16%, transparent);
+    color: var(--spark);
+  }
+</style>

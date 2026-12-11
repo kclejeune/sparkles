@@ -5,11 +5,14 @@
   import { onBranch } from '$lib/branches';
   import { fmtInt, fmtMs } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
+  import { clusterUnsatisfiableClasses } from '$lib/reasoning-ux';
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
   import ClassJustificationProbe from './ClassJustificationProbe.svelte';
   import SupportRemovalPreview from './SupportRemovalPreview.svelte';
   import TermView from './TermView.svelte';
+  import UnsatDebugger from './UnsatDebugger.svelte';
+  import WhyDrawer, { type WhyDrawerTarget } from './WhyDrawer.svelte';
 
   let {
     name,
@@ -68,6 +71,7 @@
   let error = $state<string | null>(null);
   let report = $state<api.DiagnosticsReport | null>(null);
   let removal = $state<{ fact: api.SupportFact; commit: number; profile?: string } | null>(null);
+  let whyTarget = $state<WhyDrawerTarget | null>(null);
   let ms = $state(0);
   let lastLimit = $state(100);
   let ctl: AbortController | null = null;
@@ -131,6 +135,28 @@
   const checkLabel = (id: string) => CHECKS.find((c) => c.id === id)?.label ?? id;
   const evidenceTerms = (v: api.Term | api.Term[]) => (Array.isArray(v) ? v : [v]);
   const openIri = (iri: string) => goto(explore(iri));
+
+  // Cluster unsatisfiable-class findings into Root vs Propagated using evidence superclass hints.
+  const unsatReport = $derived.by(() => {
+    if (!report) return null;
+    const unsatFindings = report.findings.filter((f) => f.check === 'unsatisfiable-class');
+    if (!unsatFindings.length) return null;
+    const unsatIris: string[] = [];
+    const parentHints = new Map<string, string[]>();
+    for (const f of unsatFindings) {
+      if (f.focus.type !== 'uri') continue;
+      unsatIris.push(f.focus.value);
+      const parents: string[] = [];
+      for (const [k, v] of Object.entries(f.evidence)) {
+        if (!/super|parent|class/i.test(k)) continue;
+        for (const t of evidenceTerms(v)) {
+          if (t.type === 'uri' && t.value !== f.focus.value) parents.push(t.value);
+        }
+      }
+      if (parents.length) parentHints.set(f.focus.value, parents);
+    }
+    return clusterUnsatisfiableClasses(unsatIris, parentHints);
+  });
 </script>
 
 <div class="diag">
@@ -212,6 +238,34 @@
         {checkLabel(c.id)}: {c.status === 'timeout' ? 'timed out' : `error: ${c.error ?? ''}`}
       </div>
     {/each}
+    {#if unsatReport && unsatReport.total > 0 && report}
+      <UnsatDebugger
+        report={unsatReport}
+        {prefixes}
+        onopen={openIri}
+        onjustify={(iri, role) => {
+          const finding = report!.findings.find(
+            (f) =>
+              f.check === 'unsatisfiable-class' && f.focus.type === 'uri' && f.focus.value === iri,
+          );
+          whyTarget = {
+            kind: 'class',
+            classIri: iri,
+            commit: report!.commit,
+            profile: report!.scope.inferences.included ? undefined : 'asserted',
+            title:
+              role === 'root'
+                ? 'Root unsatisfiable class justification'
+                : 'Propagated unsatisfiable class justification',
+            subtitle:
+              role === 'root'
+                ? 'Root cause — resolving these axioms may fix downstream classes'
+                : 'Downstream class inheriting unsatisfiability',
+            finding,
+          };
+        }}
+      />
+    {/if}
     {#if report.findings.length}
       <div class="findings">
         <table class="data">
@@ -316,6 +370,14 @@
       removal = null;
     }}
   />{/if}
+
+<WhyDrawer
+  ds={target}
+  target={whyTarget}
+  {prefixes}
+  onopen={openIri}
+  onclose={() => (whyTarget = null)}
+/>
 
 <style>
   .diag {

@@ -231,7 +231,23 @@ export type Classification = {
   /** the first triples of the input that map to no axiom, as N-Triples terms */
   unmappedTriples?: { subject: string; predicate: string; object: string }[];
   unmappedTruncated?: boolean;
-  stats: { incremental: boolean; saturationMs: number; unmapped?: number };
+  stats: {
+    incremental: boolean;
+    added?: number;
+    removed?: number;
+    cleared?: number;
+    contexts?: number;
+    conclusions?: number;
+    estimatedBytes?: number;
+    threads?: number;
+    indexMs?: number;
+    saturationMs: number;
+    taxonomyMs?: number;
+    coverageMs?: number;
+    coverageOver?: number;
+    coverageStopped?: boolean;
+    unmapped?: number;
+  };
 };
 
 export type ClassificationExpansion = 'cautious' | 'eager';
