@@ -16,7 +16,12 @@
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
   import type { PrefixMap } from '$lib/rdf';
-  import { OWL_EQUIVALENT_CLASS, RDFS_SUBCLASS_OF } from '$lib/reasoning-ux';
+  import {
+    buildClassJustificationInputs,
+    classJustificationScopeNotice,
+    OWL_EQUIVALENT_CLASS,
+    RDFS_SUBCLASS_OF,
+  } from '$lib/reasoning-ux';
   import type { WhyDrawerTarget } from './WhyDrawer.svelte';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
@@ -273,6 +278,9 @@
                   kind: 'class',
                   classIri: iri,
                   commit,
+                  profile: 'owl-rl',
+                  inputs: buildClassJustificationInputs(graph, imports),
+                  scopeNotice: classJustificationScopeNotice(outcome.tier, graph, imports),
                   title: 'Why is this class unsatisfiable?',
                   subtitle: 'Minimal asserted support axioms',
                 })}

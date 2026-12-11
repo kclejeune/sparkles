@@ -57,180 +57,225 @@
         <strong>Unsatisfiability debugger</strong>
       </div>
       <div class="pills" role="status">
-        <span class="badge danger" data-testid="unsat-root-count">
-          {fmtInt(report.roots.length)} root {report.roots.length === 1 ? 'cause' : 'causes'}
-        </span>
-        {#if report.downstream.length > 0}
-          <span class="badge warn" data-testid="unsat-downstream-count">
-            {fmtInt(report.downstream.length)} propagated
+        {#if report.clustered === false}
+          <span class="badge danger" data-testid="unsat-unclustered-count">
+            {fmtInt(report.total)} unsatisfiable
           </span>
+        {:else}
+          <span class="badge danger" data-testid="unsat-root-count">
+            {fmtInt(report.roots.length)} root {report.roots.length === 1 ? 'cause' : 'causes'}
+          </span>
+          {#if report.downstream.length > 0}
+            <span class="badge warn" data-testid="unsat-downstream-count">
+              {fmtInt(report.downstream.length)} propagated
+            </span>
+          {/if}
+          <span class="faint small">{fmtInt(report.total)} total</span>
         {/if}
-        <span class="faint small">{fmtInt(report.total)} total</span>
       </div>
     </div>
 
-    <div class="section">
-      <h4 class="subhead">
-        Root unsatisfiable
-        <span class="faint"
-          >— fix these first; downstream classes inherit unsatisfiability from them</span
-        >
-      </h4>
-      <ul class="root-list" data-testid="unsat-root-list">
-        {#each report.roots as root (root.iri)}
-          <li class="root-item" class:filtered={filterRoot === root.iri}>
-            <div class="item-main">
-              {#if onopen}
+    {#if report.clustered === false}
+      <div class="section">
+        <p class="faint small unclustered-note">
+          Root-cause clustering requires the full asserted hierarchy for these classes. Expand the
+          asserted tree to separate root causes from propagated subclasses.
+        </p>
+        <ul class="root-list" data-testid="unsat-unclustered-list">
+          {#each (report.unclustered ?? []).slice(0, 100) as iri (iri)}
+            <li class="root-item">
+              <div class="item-main">
+                {#if onopen}
+                  <button type="button" class="iri-link" title={iri} onclick={() => onopen(iri)}>
+                    {label(iri)}
+                  </button>
+                {:else}
+                  <span class="mono" title={iri}>{label(iri)}</span>
+                {/if}
+              </div>
+              {#if onjustify}
                 <button
                   type="button"
-                  class="iri-link"
-                  title={root.iri}
-                  onclick={() => onopen(root.iri)}
+                  class="btn xs ghost"
+                  onclick={() => onjustify(iri, 'root')}
+                  title="Find minimal asserted axioms explaining why {label(iri)} is unsatisfiable"
                 >
-                  {label(root.iri)}
+                  <Icon name="info" size={12} /> Why?
                 </button>
-              {:else}
-                <span class="mono" title={root.iri}>{label(root.iri)}</span>
               {/if}
-              {#if root.members.length > 1}
-                <span
-                  class="badge"
-                  title="Cyclic or equivalent root classes: {root.members.join(', ')}"
-                >
-                  cycle · {root.members.length} classes
-                </span>
-              {/if}
-              {#if root.downstreamCount > 0}
-                <button
-                  type="button"
-                  class="blast-btn"
-                  aria-pressed={filterRoot === root.iri}
-                  title="Filter propagated subclasses caused by {label(root.iri)}"
-                  onclick={() => {
-                    if (filterRoot === root.iri) {
-                      filterRoot = null;
-                    } else {
-                      filterRoot = root.iri;
-                      showDownstream = true;
-                    }
-                  }}
-                >
-                  blocks {fmtInt(root.downstreamCount)}{' '}{root.downstreamCount === 1
-                    ? 'subclass'
-                    : 'subclasses'}
-                </button>
-              {:else}
-                <span class="faint small">isolated</span>
-              {/if}
-            </div>
-            {#if onjustify}
-              <button
-                type="button"
-                class="btn xs ghost"
-                onclick={() => onjustify(root.iri, 'root')}
-                title="Find minimal asserted axioms explaining why {label(
-                  root.iri,
-                )} is unsatisfiable"
-              >
-                <Icon name="info" size={12} /> Why?
-              </button>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    </div>
-
-    {#if report.downstream.length > 0}
-      <div class="section downstream">
-        <div class="downstream-head">
-          <button
-            type="button"
-            class="toggle-btn"
-            aria-expanded={showDownstream}
-            onclick={() => (showDownstream = !showDownstream)}
+            </li>
+          {/each}
+          {#if (report.unclustered?.length ?? 0) > 100}
+            <li class="faint small">
+              Showing first 100 of {fmtInt(report.unclustered?.length ?? 0)} unsatisfiable classes.
+            </li>
+          {/if}
+        </ul>
+      </div>
+    {:else}
+      <div class="section">
+        <h4 class="subhead">
+          Root unsatisfiable
+          <span class="faint"
+            >— fix these first; downstream classes inherit unsatisfiability from them</span
           >
-            <span class="caret" class:open={showDownstream}>▸</span>
-            Downstream / propagated unsatisfiable ({fmtInt(visibleDownstream.length)}
-            {#if filterRoot}
-              of {fmtInt(report.downstream.length)} under {label(filterRoot)}
-            {/if})
-          </button>
-          {#if filterRoot}
-            <button type="button" class="btn xs ghost" onclick={() => (filterRoot = null)}>
-              Show all
-            </button>
-          {/if}
-        </div>
-        {#if showDownstream}
-          {#if report.downstream.length > 6}
-            <input
-              type="search"
-              class="input sm filter-input"
-              placeholder="Filter propagated classes…"
-              aria-label="Filter propagated unsatisfiable classes"
-              bind:value={search}
-            />
-          {/if}
-          <ul class="downstream-list" data-testid="unsat-downstream-list">
-            {#each visibleDownstream.slice(0, 100) as item (item.iri)}
-              <li class="ds-item">
-                <div class="ds-main">
-                  {#if onopen}
-                    <button
-                      type="button"
-                      class="iri-link"
-                      title={item.iri}
-                      onclick={() => onopen(item.iri)}
-                    >
-                      {label(item.iri)}
-                    </button>
-                  {:else}
-                    <span class="mono" title={item.iri}>{label(item.iri)}</span>
-                  {/if}
-                  {#if item.chain.length > 1}
-                    <span
-                      class="chain faint small"
-                      title="Asserted propagation chain to root cause"
-                    >
-                      {#each item.chain.slice(1) as hop, idx (hop)}
-                        <span aria-hidden="true">⊑</span>
-                        {#if onopen}
-                          <button
-                            type="button"
-                            class="hop-link"
-                            class:root-hop={idx === item.chain.length - 2}
-                            title={hop}
-                            onclick={() => onopen(hop)}
-                          >
-                            {label(hop)}
-                          </button>
-                        {:else}
-                          <span class:root-hop={idx === item.chain.length - 2}>{label(hop)}</span>
-                        {/if}
-                      {/each}
-                    </span>
-                  {/if}
-                </div>
-                {#if onjustify}
+        </h4>
+        <ul class="root-list" data-testid="unsat-root-list">
+          {#each report.roots as root (root.iri)}
+            <li class="root-item" class:filtered={filterRoot === root.iri}>
+              <div class="item-main">
+                {#if onopen}
                   <button
                     type="button"
-                    class="btn xs ghost"
-                    onclick={() => onjustify(item.iri, 'downstream')}
+                    class="iri-link"
+                    title={root.iri}
+                    onclick={() => onopen(root.iri)}
                   >
-                    Why?
+                    {label(root.iri)}
                   </button>
+                {:else}
+                  <span class="mono" title={root.iri}>{label(root.iri)}</span>
                 {/if}
-              </li>
-            {/each}
-            {#if visibleDownstream.length > 100}
-              <li class="faint small">
-                Showing first 100 of {fmtInt(visibleDownstream.length)} propagated classes. Filter above
-                to narrow down.
-              </li>
-            {/if}
-          </ul>
-        {/if}
+                {#if root.members.length > 1}
+                  <span
+                    class="badge"
+                    title="Cyclic or equivalent root classes: {root.members.join(', ')}"
+                  >
+                    cycle · {root.members.length} classes
+                  </span>
+                {/if}
+                {#if root.downstreamCount > 0}
+                  <button
+                    type="button"
+                    class="blast-btn"
+                    aria-pressed={filterRoot === root.iri}
+                    title="Filter propagated subclasses caused by {label(root.iri)}"
+                    onclick={() => {
+                      if (filterRoot === root.iri) {
+                        filterRoot = null;
+                      } else {
+                        filterRoot = root.iri;
+                        showDownstream = true;
+                      }
+                    }}
+                  >
+                    blocks {fmtInt(root.downstreamCount)}{' '}{root.downstreamCount === 1
+                      ? 'subclass'
+                      : 'subclasses'}
+                  </button>
+                {:else}
+                  <span class="faint small">isolated</span>
+                {/if}
+              </div>
+              {#if onjustify}
+                <button
+                  type="button"
+                  class="btn xs ghost"
+                  onclick={() => onjustify(root.iri, 'root')}
+                  title="Find minimal asserted axioms explaining why {label(
+                    root.iri,
+                  )} is unsatisfiable"
+                >
+                  <Icon name="info" size={12} /> Why?
+                </button>
+              {/if}
+            </li>
+          {/each}
+        </ul>
       </div>
+
+      {#if report.downstream.length > 0}
+        <div class="section downstream">
+          <div class="downstream-head">
+            <button
+              type="button"
+              class="toggle-btn"
+              aria-expanded={showDownstream}
+              onclick={() => (showDownstream = !showDownstream)}
+            >
+              <span class="caret" class:open={showDownstream}>▸</span>
+              Downstream / propagated unsatisfiable ({fmtInt(visibleDownstream.length)}
+              {#if filterRoot}
+                of {fmtInt(report.downstream.length)} under {label(filterRoot)}
+              {/if})
+            </button>
+            {#if filterRoot}
+              <button type="button" class="btn xs ghost" onclick={() => (filterRoot = null)}>
+                Show all
+              </button>
+            {/if}
+          </div>
+          {#if showDownstream}
+            {#if report.downstream.length > 6}
+              <input
+                type="search"
+                class="input sm filter-input"
+                placeholder="Filter propagated classes…"
+                aria-label="Filter propagated unsatisfiable classes"
+                bind:value={search}
+              />
+            {/if}
+            <ul class="downstream-list" data-testid="unsat-downstream-list">
+              {#each visibleDownstream.slice(0, 100) as item (item.iri)}
+                <li class="ds-item">
+                  <div class="ds-main">
+                    {#if onopen}
+                      <button
+                        type="button"
+                        class="iri-link"
+                        title={item.iri}
+                        onclick={() => onopen(item.iri)}
+                      >
+                        {label(item.iri)}
+                      </button>
+                    {:else}
+                      <span class="mono" title={item.iri}>{label(item.iri)}</span>
+                    {/if}
+                    {#if item.chain.length > 1}
+                      <span
+                        class="chain faint small"
+                        title="Asserted propagation chain to root cause"
+                      >
+                        {#each item.chain.slice(1) as hop, idx (hop)}
+                          <span aria-hidden="true">⊑</span>
+                          {#if onopen}
+                            <button
+                              type="button"
+                              class="hop-link"
+                              class:root-hop={idx === item.chain.length - 2}
+                              title={hop}
+                              onclick={() => onopen(hop)}
+                            >
+                              {label(hop)}
+                            </button>
+                          {:else}
+                            <span class:root-hop={idx === item.chain.length - 2}>{label(hop)}</span>
+                          {/if}
+                        {/each}
+                      </span>
+                    {/if}
+                  </div>
+                  {#if onjustify}
+                    <button
+                      type="button"
+                      class="btn xs ghost"
+                      onclick={() => onjustify(item.iri, 'downstream')}
+                    >
+                      Why?
+                    </button>
+                  {/if}
+                </li>
+              {/each}
+              {#if visibleDownstream.length > 100}
+                <li class="faint small">
+                  Showing first 100 of {fmtInt(visibleDownstream.length)} propagated classes. Filter above
+                  to narrow down.
+                </li>
+              {/if}
+            </ul>
+          {/if}
+        </div>
+      {/if}
     {/if}
   </section>
 {/if}
@@ -276,6 +321,9 @@
   }
   .subhead .faint {
     font-weight: 400;
+  }
+  .unclustered-note {
+    margin: 0 0 6px;
   }
   .root-list,
   .downstream-list {

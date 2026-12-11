@@ -134,6 +134,8 @@
   import { InferredPins } from '$lib/inferred-read';
   import type { InferredKind } from '$lib/inferred-tree.svelte';
   import {
+    buildClassJustificationInputs,
+    classJustificationScopeNotice,
     mergeHierarchyDiff,
     OWL_EQUIVALENT_CLASS,
     RDFS_SUBCLASS_OF,
@@ -708,11 +710,23 @@
     return map;
   });
 
+  const browseAssertedParentsKnown = $derived.by(() => {
+    const known = new Set<string>();
+    if (tree?.ancestors?.nodes) {
+      for (const n of tree.ancestors.nodes) known.add(n.iri);
+    }
+    if (tree?.node) known.add(tree.node.iri);
+    if (term && tree) known.add(term.iri);
+    return known;
+  });
+
   const browseDiff = $derived(
     inferredKind === 'Class' && browseClassification
       ? mergeHierarchyDiff({
           mode: browseHierarchyMode,
           assertedParents: browseAssertedParents,
+          assertedParentsKnown: browseAssertedParentsKnown,
+          assertedComplete: false,
           classification: browseClassification,
           disjoints: browseDisjoints,
         })
@@ -2019,7 +2033,9 @@
                             <span class="badge danger">
                               {termDiffMeta.unsatRole === 'root'
                                 ? 'Unsatisfiable (Root)'
-                                : 'Unsatisfiable (Propagated)'}
+                                : termDiffMeta.unsatRole === 'downstream'
+                                  ? 'Unsatisfiable (Propagated)'
+                                  : 'Unsatisfiable'}
                             </span>
                             <button
                               type="button"
@@ -2029,11 +2045,20 @@
                                   kind: 'class',
                                   classIri: term!.iri,
                                   commit: term!.commit,
+                                  profile: 'owl-rl',
+                                  inputs: buildClassJustificationInputs(graph, sel.imports),
+                                  scopeNotice: classJustificationScopeNotice(
+                                    browseClassification?.tier,
+                                    graph,
+                                    sel.imports,
+                                  ),
                                   title: 'Why is this class unsatisfiable?',
                                   subtitle:
                                     termDiffMeta?.unsatRole === 'root'
                                       ? 'Root unsatisfiable cause'
-                                      : 'Propagated unsatisfiable class',
+                                      : termDiffMeta?.unsatRole === 'downstream'
+                                        ? 'Propagated unsatisfiable class'
+                                        : 'Minimal asserted support axioms',
                                 };
                               }}>Why?</button
                             >
@@ -2118,10 +2143,19 @@
                                 kind: 'class',
                                 classIri: i,
                                 commit: term!.commit,
+                                profile: 'owl-rl',
+                                inputs: buildClassJustificationInputs(graph, sel.imports),
+                                scopeNotice: classJustificationScopeNotice(
+                                  browseClassification?.tier,
+                                  graph,
+                                  sel.imports,
+                                ),
                                 title:
-                                  role === 'root'
-                                    ? 'Root unsatisfiable class justification'
-                                    : 'Propagated unsatisfiable class justification',
+                                  browseDiff?.unsatReport.clustered === false
+                                    ? 'Unsatisfiable class justification'
+                                    : role === 'root'
+                                      ? 'Root unsatisfiable class justification'
+                                      : 'Propagated unsatisfiable class justification',
                               };
                             }}
                           />

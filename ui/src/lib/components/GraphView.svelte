@@ -727,7 +727,10 @@
       }
       for (const e of wantEdges.values()) {
         const have = cy!.getElementById(e.id);
-        if (have.empty()) {
+        const endpointsChanged =
+          have.nonempty() && (have.source().id() !== e.source || have.target().id() !== e.target);
+        if (have.empty() || endpointsChanged) {
+          if (endpointsChanged) have.remove();
           const el = cy!.add(toEl.edge(e));
           if (e.order != null) {
             pathAdded = true;

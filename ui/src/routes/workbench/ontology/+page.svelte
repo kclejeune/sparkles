@@ -22,6 +22,8 @@
   import UnsatDebugger from '$components/UnsatDebugger.svelte';
   import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
   import {
+    buildClassJustificationInputs,
+    classJustificationScopeNotice,
     diffNodeBadge,
     mergeHierarchyDiff,
     parentsFromChildrenMap,
@@ -876,24 +878,75 @@
     if (!n || !inferred) return [];
     return (inferred.tree.parents.get(n) ?? []).flatMap((p) => inferred.classesOf.get(p) ?? []);
   };
-  // Build asserted parent map from currently loaded asserted Class tree levels for diff/unsat clustering.
-  const assertedClassParents = $derived.by(() => {
+  // Build asserted parent map and loaded-subtree coverage from the lazy Class LevelTree.
+  // Unloaded/clipped subtrees stay uncompared rather than falsely flagging asserted edges as inferred.
+  const assertedClassInfo = $derived.by(() => {
     const lv = level;
-    if (!lv || kindTab !== 'Class') return new Map<string, string[]>();
+    if (!lv || kindTab !== 'Class') {
+      return {
+        parents: new Map<string, string[]>(),
+        loadedParents: new Set<string>(),
+        knownChildren: new Set<string>(),
+        complete: false,
+      };
+    }
+    const rootsLoaded = '' in lv.levels;
+    const rootsClipped = '' in lv.clipped;
     const childMap = new Map<string, string[]>();
+    const loadedParents = new Set<string>();
+    let complete = rootsLoaded && !rootsClipped;
     const roots = lv.roots();
-    const visit = (id: string, seen: Set<string>) => {
+    const seen = new Set<string>();
+    const visit = (id: string) => {
       if (seen.has(id)) return;
       seen.add(id);
-      const kids = lv.children(id);
-      if (kids.length) {
-        childMap.set(id, kids);
-        for (const k of kids) visit(k, seen);
+      const count = lv.counts[id] ?? 0;
+      const isLoaded = id in lv.levels;
+      const isClipped = id in lv.clipped;
+      if ((isLoaded || count === 0) && !isClipped) {
+        loadedParents.add(id);
+      } else {
+        complete = false;
+      }
+      if (isLoaded) {
+        const kids = lv.children(id);
+        if (kids.length) {
+          childMap.set(id, kids);
+          for (const k of kids) visit(k);
+        }
       }
     };
-    const seen = new Set<string>();
-    for (const r of roots) visit(r, seen);
-    return parentsFromChildrenMap(roots, childMap);
+    for (const r of roots) visit(r);
+    for (const [id, kids] of Object.entries(lv.levels)) {
+      if (!id) continue;
+      if (!(id in lv.clipped)) loadedParents.add(id);
+      else complete = false;
+      if (kids.length && !childMap.has(id)) childMap.set(id, kids);
+    }
+    const parents = parentsFromChildrenMap(roots, childMap);
+    const knownChildren = new Set<string>();
+    // When the selected class frame is loaded at the current commit, its asserted direct
+    // superclasses are also completely known from its frame axioms.
+    if (frameFor && frameCommit === summary?.commit) {
+      const frameSupers: string[] = [];
+      for (const { axiom } of frameItems) {
+        if (
+          axiom.type === 'SubClassOf' &&
+          axiom.subClass === frameFor &&
+          typeof axiom.superClass === 'string'
+        ) {
+          frameSupers.push(axiom.superClass);
+        }
+      }
+      if (frameSupers.length || !parents.has(frameFor)) {
+        parents.set(
+          frameFor,
+          [...new Set([...(parents.get(frameFor) ?? []), ...frameSupers])].sort(),
+        );
+      }
+      knownChildren.add(frameFor);
+    }
+    return { parents, loadedParents, knownChildren, complete };
   });
   // Known disjoint partner classes for the currently loaded entity frame.
   const knownDisjoints = $derived.by(() => {
@@ -916,7 +969,10 @@
     kindTab === 'Class' && classification
       ? mergeHierarchyDiff({
           mode: hierarchyMode,
-          assertedParents: assertedClassParents,
+          assertedParents: assertedClassInfo.parents,
+          assertedChildrenLoaded: assertedClassInfo.loadedParents,
+          assertedParentsKnown: assertedClassInfo.knownChildren,
+          assertedComplete: assertedClassInfo.complete,
           classification,
           disjoints: knownDisjoints,
         })
@@ -2037,14 +2093,25 @@
                           kind: 'class',
                           classIri: iri,
                           commit: summary!.commit,
+                          profile: 'owl-rl',
+                          inputs: buildClassJustificationInputs(sel.graph, sel.imports),
+                          scopeNotice: classJustificationScopeNotice(
+                            classification?.tier,
+                            sel.graph,
+                            sel.imports,
+                          ),
                           title:
-                            role === 'root'
-                              ? 'Root unsatisfiable class justification'
-                              : 'Propagated unsatisfiable class justification',
+                            mergedDiff?.unsatReport.clustered === false
+                              ? 'Unsatisfiable class justification'
+                              : role === 'root'
+                                ? 'Root unsatisfiable class justification'
+                                : 'Propagated unsatisfiable class justification',
                           subtitle:
-                            role === 'root'
-                              ? 'Root cause — fix these axioms first'
-                              : 'Propagated from a root unsatisfiable superclass',
+                            mergedDiff?.unsatReport.clustered === false
+                              ? 'Minimal asserted support axioms'
+                              : role === 'root'
+                                ? 'Root cause — fix these axioms first'
+                                : 'Propagated from a root unsatisfiable superclass',
                         };
                       }}
                     />
@@ -2059,14 +2126,26 @@
                     <span class="badge warn"
                       >+{fmtInt(mergedDiff.stats.newInferredEdges)} inferred</span
                     >
+                    {#if mergedDiff.stats.uncomparedInferredEdges > 0}
+                      <span
+                        class="badge"
+                        title="Inferred edges under unloaded asserted subtrees are not flagged as +inferred until those subtrees are expanded"
+                      >
+                        {fmtInt(mergedDiff.stats.uncomparedInferredEdges)} uncompared
+                      </span>
+                    {/if}
                     {#if mergedDiff.stats.equivalentGroups > 0}
                       <span class="badge">≡ {fmtInt(mergedDiff.stats.equivalentGroups)} equiv</span>
                     {/if}
                     {#if mergedDiff.stats.unsatisfiableTotal > 0}
                       <span class="badge danger">
-                        {fmtInt(mergedDiff.stats.unsatisfiableTotal)} unsat ({fmtInt(
-                          mergedDiff.stats.rootUnsatisfiable,
-                        )} root)
+                        {#if mergedDiff.unsatReport.clustered === false}
+                          {fmtInt(mergedDiff.stats.unsatisfiableTotal)} unsat
+                        {:else}
+                          {fmtInt(mergedDiff.stats.unsatisfiableTotal)} unsat ({fmtInt(
+                            mergedDiff.stats.rootUnsatisfiable,
+                          )} root)
+                        {/if}
                       </span>
                     {/if}
                   </div>
@@ -2289,14 +2368,25 @@
                                   kind: 'class',
                                   classIri: iri,
                                   commit: summary!.commit,
+                                  profile: 'owl-rl',
+                                  inputs: buildClassJustificationInputs(sel.graph, sel.imports),
+                                  scopeNotice: classJustificationScopeNotice(
+                                    classification?.tier,
+                                    sel.graph,
+                                    sel.imports,
+                                  ),
                                   title:
-                                    role === 'root'
-                                      ? 'Root unsatisfiable class justification'
-                                      : 'Propagated unsatisfiable class justification',
+                                    mergedDiff?.unsatReport.clustered === false
+                                      ? 'Unsatisfiable class justification'
+                                      : role === 'root'
+                                        ? 'Root unsatisfiable class justification'
+                                        : 'Propagated unsatisfiable class justification',
                                   subtitle:
-                                    role === 'root'
-                                      ? 'Root cause — fix these axioms first'
-                                      : 'Propagated from a root unsatisfiable superclass',
+                                    mergedDiff?.unsatReport.clustered === false
+                                      ? 'Minimal asserted support axioms'
+                                      : role === 'root'
+                                        ? 'Root cause — fix these axioms first'
+                                        : 'Propagated from a root unsatisfiable superclass',
                                 };
                               }}
                             />

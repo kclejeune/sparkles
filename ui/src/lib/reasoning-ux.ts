@@ -4,11 +4,16 @@
 import type {
   CursorPlan,
   Derivation,
+  DiagnosticFinding,
   ExplainResult,
+  JustificationInputs,
   OwlQlStatus,
   PlanNode,
   ReasoningStatus,
+  SparklesResult,
+  Term,
 } from './api';
+import { errorMessage } from './api';
 import type { Classification, TaxonomyNode } from './ontology';
 import { OWL_NOTHING, OWL_THING } from './ontology';
 import type { GEdge, GNode } from './components/GraphView.svelte';
@@ -19,8 +24,131 @@ export const OWL_EQUIVALENT_CLASS = 'http://www.w3.org/2002/07/owl#equivalentCla
 export const OWL_DISJOINT_WITH = 'http://www.w3.org/2002/07/owl#disjointWith';
 
 export type HierarchyViewMode = 'asserted' | 'inferred' | 'diff';
-export type HierarchyEdgeOrigin = 'asserted' | 'inferred' | 'redundant';
+export type HierarchyEdgeOrigin = 'asserted' | 'inferred' | 'redundant' | 'unknown';
 export type UnsatRole = 'root' | 'downstream';
+
+/** Maximum chain hops materialized per downstream entry to keep large-chain memory O(N). */
+const MAX_CHAIN_HOPS = 64;
+
+// --- Class Justification Scope & Error Helpers ----------------------------------------
+
+/**
+ * Build explicit `inputs` for `POST /$/reason/{ds}/justify` matching an ontology view's
+ * graph and `owl:imports` selection.
+ */
+export function buildClassJustificationInputs(
+  graph: string | null | undefined,
+  imports?: boolean,
+): JustificationInputs {
+  const g = graph && graph !== 'default' ? graph : 'default';
+  return {
+    dataGraphs: [g],
+    imports: imports === false ? 'none' : 'dataset',
+  };
+}
+
+/**
+ * Short scope notice displayed when justifying an OWL classification's unsatisfiable class
+ * via the OWL 2 RL justification endpoint.
+ */
+export function classJustificationScopeNotice(
+  tier: string | null | undefined,
+  graph: string | null | undefined,
+  imports?: boolean,
+): string {
+  const graphLabel = graph && graph !== 'default' ? graph : 'the default graph';
+  const importsLabel = imports === false ? 'without owl:imports' : 'with dataset owl:imports';
+  const tierLabel = tier ? `OWL ${tier.toUpperCase()}` : 'OWL';
+  return `Justification runs under OWL 2 RL on ${graphLabel} (${importsLabel}). ${tierLabel} unsatisfiability relying on constructs outside OWL 2 RL may not yield an RL support.`;
+}
+
+/**
+ * Translate justification endpoint errors into clear inline messages, specifically
+ * explaining the 4xx "no recorded materialization" error.
+ */
+export function formatJustificationError(failure: unknown): string {
+  const raw = errorMessage(failure);
+  if (/recorded materialization|explicit program/i.test(raw)) {
+    return 'RL justification requires a recorded materialization on this dataset or an explicit reasoning profile (such as OWL 2 RL). Materialize the dataset first or pass an explicit profile.';
+  }
+  return raw;
+}
+
+// --- Iterative Tarjan SCC -------------------------------------------------------------
+
+/**
+ * Iterative Tarjan strongly connected components algorithm using an explicit call stack
+ * so chains of 10,000+ nodes never overflow the JavaScript call stack.
+ *
+ * Emits SCCs in reverse topological order: for any edge `u -> v` between distinct SCCs,
+ * `sccOf(v) < sccOf(u)`.
+ */
+function tarjanScc(
+  nodes: readonly string[],
+  adj: ReadonlyMap<string, readonly string[]>,
+): { sccs: string[][]; sccOf: Map<string, number> } {
+  let nextIndex = 0;
+  const indices = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccs: string[][] = [];
+  const sccOf = new Map<string, number>();
+
+  type Frame = { v: string; neighbors: readonly string[]; i: number };
+  const callStack: Frame[] = [];
+
+  for (const start of nodes) {
+    if (indices.has(start)) continue;
+
+    indices.set(start, nextIndex);
+    lowlink.set(start, nextIndex);
+    nextIndex++;
+    stack.push(start);
+    onStack.add(start);
+    callStack.push({ v: start, neighbors: adj.get(start) ?? [], i: 0 });
+
+    while (callStack.length > 0) {
+      const frame = callStack[callStack.length - 1];
+      if (frame.i < frame.neighbors.length) {
+        const w = frame.neighbors[frame.i++];
+        if (!indices.has(w)) {
+          indices.set(w, nextIndex);
+          lowlink.set(w, nextIndex);
+          nextIndex++;
+          stack.push(w);
+          onStack.add(w);
+          callStack.push({ v: w, neighbors: adj.get(w) ?? [], i: 0 });
+        } else if (onStack.has(w)) {
+          const wIdx = indices.get(w)!;
+          if (wIdx < lowlink.get(frame.v)!) lowlink.set(frame.v, wIdx);
+        }
+      } else {
+        const vLow = lowlink.get(frame.v)!;
+        if (vLow === indices.get(frame.v)!) {
+          const comp: string[] = [];
+          for (;;) {
+            const w = stack.pop()!;
+            onStack.delete(w);
+            comp.push(w);
+            if (w === frame.v) break;
+          }
+          comp.sort();
+          const id = sccs.length;
+          sccs.push(comp);
+          for (const m of comp) sccOf.set(m, id);
+        }
+        callStack.pop();
+        if (callStack.length > 0) {
+          const parent = callStack[callStack.length - 1];
+          if (vLow < lowlink.get(parent.v)!) lowlink.set(parent.v, vLow);
+        }
+      }
+    }
+  }
+
+  return { sccs, sccOf };
+}
 
 export type RootUnsatEntry = {
   /** Representative IRI (first member in sorted order). */
@@ -43,6 +171,10 @@ export type DownstreamUnsatEntry = {
 
 export type UnsatClusterReport = {
   total: number;
+  /** False when asserted parent coverage was incomplete so root-cause clustering was withheld. */
+  clustered?: boolean;
+  /** Flat list of unsatisfiable classes when `clustered === false`. */
+  unclustered?: string[];
   roots: RootUnsatEntry[];
   downstream: DownstreamUnsatEntry[];
   /** Fast lookup from any unsatisfiable class IRI to its role. */
@@ -53,8 +185,8 @@ export type UnsatClusterReport = {
 
 /**
  * Partition unsatisfiable classes into Root Unsatisfiable causes vs Downstream / Propagated
- * unsatisfiable classes using Tarjan SCC condensation over the asserted superclass/dependency
- * subgraph restricted to the unsatisfiable set.
+ * unsatisfiable classes using iterative Tarjan SCC condensation over the asserted
+ * superclass/dependency subgraph restricted to the unsatisfiable set.
  *
  * A class (or cycle of classes) in `unsatisfiable` that has no asserted superclass or
  * dependency in another unsatisfiable component is a root cause. Any unsatisfiable class
@@ -70,59 +202,30 @@ export function clusterUnsatisfiableClasses(
   const causesOf = new Map<string, string[]>();
 
   if (!unique.length) {
-    return { total: 0, roots: [], downstream: [], roleOf, causesOf };
+    return { total: 0, clustered: true, roots: [], downstream: [], roleOf, causesOf };
   }
 
   // Build adjacency: class -> unsatisfiable asserted parents (excluding self-loops).
   const parentsInUnsat = new Map<string, string[]>();
+  const childrenInUnsat = new Map<string, string[]>();
   for (const c of unique) {
-    const ps = (assertedParents.get(c) ?? []).filter((p) => p !== c && unsatSet.has(p));
-    parentsInUnsat.set(c, [...new Set(ps)].sort());
-  }
-
-  // Tarjan's SCC on (unique, parentsInUnsat)
-  let nextIndex = 0;
-  const indices = new Map<string, number>();
-  const lowlink = new Map<string, number>();
-  const onStack = new Set<string>();
-  const stack: string[] = [];
-  const sccs: string[][] = [];
-  const sccOf = new Map<string, number>();
-
-  function strongConnect(v: string) {
-    indices.set(v, nextIndex);
-    lowlink.set(v, nextIndex);
-    nextIndex++;
-    stack.push(v);
-    onStack.add(v);
-
-    for (const w of parentsInUnsat.get(v) ?? []) {
-      if (!indices.has(w)) {
-        strongConnect(w);
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-      } else if (onStack.has(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+    const ps = [
+      ...new Set((assertedParents.get(c) ?? []).filter((p) => p !== c && unsatSet.has(p))),
+    ].sort();
+    parentsInUnsat.set(c, ps);
+    for (const p of ps) {
+      let kids = childrenInUnsat.get(p);
+      if (!kids) {
+        kids = [];
+        childrenInUnsat.set(p, kids);
       }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const comp: string[] = [];
-      for (;;) {
-        const w = stack.pop()!;
-        onStack.delete(w);
-        comp.push(w);
-        if (w === v) break;
-      }
-      comp.sort();
-      const id = sccs.length;
-      sccs.push(comp);
-      for (const m of comp) sccOf.set(m, id);
+      kids.push(c);
     }
   }
 
-  for (const c of unique) {
-    if (!indices.has(c)) strongConnect(c);
-  }
+  // Iterative Tarjan SCC on (unique, parentsInUnsat).
+  // Emitted in reverse topological order: for any edge cid -> pid, pid < cid.
+  const { sccs, sccOf } = tarjanScc(unique, parentsInUnsat);
 
   // Condensation DAG edges: compId -> set of parent compIds
   const compParents = sccs.map(() => new Set<number>());
@@ -140,21 +243,24 @@ export function clusterUnsatisfiableClasses(
     if (compParents[i].size === 0) rootSccIds.add(i);
   }
 
-  // Memoized reachable root SCCs for every SCC.
-  const reachableRoots = new Map<number, Set<number>>();
-  function getReachableRoots(cid: number): Set<number> {
-    const cached = reachableRoots.get(cid);
-    if (cached) return cached;
-    const out = new Set<number>();
+  // Iterative bottom-up computation of reachable root SCCs using Tarjan's reverse topological order.
+  const reachableRoots: Set<number>[] = new Array(sccs.length);
+  for (let cid = 0; cid < sccs.length; cid++) {
     if (rootSccIds.has(cid)) {
-      out.add(cid);
-    } else {
-      for (const pid of compParents[cid]) {
-        for (const r of getReachableRoots(pid)) out.add(r);
-      }
+      reachableRoots[cid] = new Set([cid]);
+      continue;
     }
-    reachableRoots.set(cid, out);
-    return out;
+    const parents = compParents[cid];
+    if (parents.size === 1) {
+      const [onlyPid] = parents;
+      reachableRoots[cid] = reachableRoots[onlyPid];
+      continue;
+    }
+    const out = new Set<number>();
+    for (const pid of parents) {
+      for (const r of reachableRoots[pid]) out.add(r);
+    }
+    reachableRoots[cid] = out;
   }
 
   const rootMemberSet = new Set<string>();
@@ -171,21 +277,47 @@ export function clusterUnsatisfiableClasses(
     }
   }
 
-  // BFS shortest path from a downstream class to the nearest root class.
-  function shortestChainToRoot(start: string): string[] {
-    const queue: string[][] = [[start]];
-    const seen = new Set<string>([start]);
-    while (queue.length) {
-      const path = queue.shift()!;
-      const cur = path[path.length - 1];
-      if (rootMemberSet.has(cur) && path.length > 1) return path;
-      for (const p of parentsInUnsat.get(cur) ?? []) {
-        if (seen.has(p)) continue;
-        seen.add(p);
-        queue.push([...path, p]);
-      }
+  // Single O(V + E) multi-source reverse BFS from all root members to compute exact
+  // shortest distances and parent pointers to the nearest root cause.
+  const distToRoot = new Map<string, number>();
+  const nextHopToRoot = new Map<string, string>();
+  const nearestRoot = new Map<string, string>();
+  const bfsQueue: string[] = [];
+  for (const r of [...rootMemberSet].sort()) {
+    distToRoot.set(r, 0);
+    nearestRoot.set(r, r);
+    bfsQueue.push(r);
+  }
+  for (let head = 0; head < bfsQueue.length; head++) {
+    const cur = bfsQueue[head];
+    const nextDist = distToRoot.get(cur)! + 1;
+    const curRoot = nearestRoot.get(cur)!;
+    for (const child of childrenInUnsat.get(cur) ?? []) {
+      if (distToRoot.has(child)) continue;
+      distToRoot.set(child, nextDist);
+      nextHopToRoot.set(child, cur);
+      nearestRoot.set(child, curRoot);
+      bfsQueue.push(child);
     }
-    return [start];
+  }
+
+  function shortestChainToRoot(start: string): string[] {
+    const dist = distToRoot.get(start);
+    if (dist == null || dist === 0) return [start];
+    const path: string[] = [start];
+    let cur = start;
+    const maxSteps = Math.min(dist, MAX_CHAIN_HOPS);
+    for (let step = 0; step < maxSteps; step++) {
+      const next = nextHopToRoot.get(cur);
+      if (!next) break;
+      path.push(next);
+      cur = next;
+    }
+    const terminalRoot = nearestRoot.get(start);
+    if (dist > MAX_CHAIN_HOPS && terminalRoot && path[path.length - 1] !== terminalRoot) {
+      path[path.length - 1] = terminalRoot;
+    }
+    return path;
   }
 
   const downstream: DownstreamUnsatEntry[] = [];
@@ -193,7 +325,7 @@ export function clusterUnsatisfiableClasses(
     const cid = sccOf.get(c)!;
     if (rootSccIds.has(cid)) continue;
     roleOf.set(c, 'downstream');
-    const causedBy = [...getReachableRoots(cid)].map((rid) => rootRepByScc.get(rid)!).sort();
+    const causedBy = [...reachableRoots[cid]].map((rid) => rootRepByScc.get(rid)!).sort();
     causesOf.set(c, causedBy);
     for (const rep of causedBy) {
       downstreamByRoot.get(rep)!.push(c);
@@ -219,15 +351,95 @@ export function clusterUnsatisfiableClasses(
     })
     .sort((a, b) => b.downstreamCount - a.downstreamCount || a.iri.localeCompare(b.iri));
 
-  downstream.sort((a, b) => a.chain.length - b.chain.length || a.iri.localeCompare(b.iri));
+  downstream.sort(
+    (a, b) =>
+      (distToRoot.get(a.iri) ?? a.chain.length) - (distToRoot.get(b.iri) ?? b.chain.length) ||
+      a.iri.localeCompare(b.iri),
+  );
 
   return {
     total: unique.length,
+    clustered: true,
     roots,
     downstream,
     roleOf,
     causesOf,
   };
+}
+
+/**
+ * Build a root-cause unsatisfiability report from `unsatisfiable-class` diagnostics findings.
+ * Uses the server's `evidence.path` (`[c, p1, ..., root, owl:Nothing]`, see
+ * `diagnostics.rs::path_to_nothing`) so propagated classes are grouped under their actual
+ * root cause rather than every finding appearing as an independent root.
+ */
+export function clusterDiagnosticUnsatFindings(
+  findings: readonly Pick<DiagnosticFinding, 'check' | 'focus' | 'evidence'>[],
+): UnsatClusterReport {
+  const unsatFindings = findings.filter((f) => f.check === 'unsatisfiable-class');
+  if (!unsatFindings.length) {
+    return {
+      total: 0,
+      clustered: true,
+      roots: [],
+      downstream: [],
+      roleOf: new Map(),
+      causesOf: new Map(),
+    };
+  }
+
+  const unsatIris = new Set<string>();
+  const parentHints = new Map<string, Set<string>>();
+
+  const addParent = (child: string, parent: string) => {
+    if (!child || !parent || child === parent) return;
+    if (child === OWL_NOTHING || parent === OWL_NOTHING) return;
+    let set = parentHints.get(child);
+    if (!set) {
+      set = new Set();
+      parentHints.set(child, set);
+    }
+    set.add(parent);
+  };
+
+  const toTerms = (v: Term | Term[] | undefined): Term[] => (!v ? [] : Array.isArray(v) ? v : [v]);
+
+  for (const f of unsatFindings) {
+    if (f.focus.type === 'uri' && f.focus.value !== OWL_NOTHING) {
+      unsatIris.add(f.focus.value);
+    }
+    const pathTerms = toTerms(f.evidence.path);
+    if (pathTerms.length >= 2) {
+      // Server emits `path` as `[c, p1, p2, ..., root, owl:Nothing]` along rdfs:subClassOf.
+      for (let i = 0; i < pathTerms.length; i++) {
+        const cur = pathTerms[i];
+        if (cur.type === 'uri' && cur.value !== OWL_NOTHING) {
+          unsatIris.add(cur.value);
+        }
+        if (i + 1 < pathTerms.length) {
+          const next = pathTerms[i + 1];
+          if (cur.type === 'uri' && next.type === 'uri') {
+            addParent(cur.value, next.value);
+          }
+        }
+      }
+      continue;
+    }
+    // Fallback for custom evidence keys naming superclasses/parents when `path` is absent.
+    if (f.focus.type !== 'uri') continue;
+    for (const [k, v] of Object.entries(f.evidence)) {
+      if (!/super|parent|class/i.test(k)) continue;
+      for (const t of toTerms(v)) {
+        if (t.type === 'uri') addParent(f.focus.value, t.value);
+      }
+    }
+  }
+
+  const parentMap = new Map<string, string[]>();
+  for (const [child, parents] of parentHints) {
+    parentMap.set(child, [...parents].sort());
+  }
+  return clusterUnsatisfiableClasses([...unsatIris], parentMap);
 }
 
 // --- Asserted / Inferred / Diff Hierarchy Merger --------------------------------------
@@ -236,8 +448,10 @@ export type ClassDiffMeta = {
   iri: string;
   assertedParents: string[];
   inferredParents: string[];
-  /** Direct inferred parents not present in assertedParents. */
+  /** Direct inferred parents confirmed absent from assertedParents. */
   newParents: string[];
+  /** Direct inferred parents under unloaded asserted subtrees whose asserted status is unknown. */
+  uncomparedParents: string[];
   /** Asserted parents not kept as direct inferred parents (e.g., superseded or redundant). */
   supersededParents: string[];
   /** Other classes in the same inferred equivalence class. */
@@ -260,6 +474,7 @@ export type MergedHierarchy = {
   stats: {
     totalClasses: number;
     newInferredEdges: number;
+    uncomparedInferredEdges: number;
     redundantAssertedEdges: number;
     equivalentGroups: number;
     unsatisfiableTotal: number;
@@ -304,14 +519,61 @@ export function parentsFromChildrenMap(
 export function mergeHierarchyDiff(input: {
   mode: HierarchyViewMode;
   assertedParents: ReadonlyMap<string, readonly string[]>;
+  /**
+   * Optional set of parent class IRIs whose complete asserted child list has been loaded
+   * (e.g. from a lazy-loaded `LevelTree`). When provided alongside a partial asserted tree,
+   * an inferred edge `p -> c` absent from `assertedParents` is marked `'inferred'` only if
+   * `p` is in this set (or `c` is in `assertedParentsKnown`); otherwise it is treated as
+   * `'unknown'` (uncompared) rather than falsely flagged as `+inferred`.
+   */
+  assertedChildrenLoaded?: ReadonlySet<string>;
+  /**
+   * Optional set of child class IRIs whose complete asserted parent list is known (for
+   * example, a term and its ancestors from `hierarchy?ancestors=true` or an entity frame).
+   */
+  assertedParentsKnown?: ReadonlySet<string>;
+  /**
+   * Whether `assertedParents` covers the entire ontology. Defaults to `true` when neither
+   * `assertedChildrenLoaded` nor `assertedParentsKnown` is supplied, and `false` otherwise.
+   */
+  assertedComplete?: boolean;
   classification: Pick<Classification, 'nodes' | 'unsatisfiable' | 'incomplete'> | null;
   disjoints?: ReadonlyMap<string, readonly string[]>;
 }): MergedHierarchy {
-  const { mode, assertedParents, classification, disjoints } = input;
+  const {
+    mode,
+    assertedParents,
+    assertedChildrenLoaded,
+    assertedParentsKnown,
+    classification,
+    disjoints,
+  } = input;
+  const hasPartialScope =
+    assertedChildrenLoaded !== undefined || assertedParentsKnown !== undefined;
+  const isAssertedComplete = input.assertedComplete ?? !hasPartialScope;
   const incompleteSet = new Set(classification?.incomplete ?? []);
   const unsatList = classification?.unsatisfiable ?? [];
-  const unsatSet = new Set(unsatList.filter((c) => c !== OWL_NOTHING));
-  const unsatReport = clusterUnsatisfiableClasses(unsatList, assertedParents);
+  const uniqueUnsat = [...new Set(unsatList.filter((c) => c && c !== OWL_NOTHING))].sort();
+  const unsatSet = new Set(uniqueUnsat);
+
+  const unsatParentsComplete =
+    isAssertedComplete ||
+    uniqueUnsat.length === 0 ||
+    (assertedChildrenLoaded !== undefined &&
+      uniqueUnsat.every((u) => assertedChildrenLoaded.has(u))) ||
+    (assertedParentsKnown !== undefined && uniqueUnsat.every((u) => assertedParentsKnown.has(u)));
+
+  const unsatReport: UnsatClusterReport = unsatParentsComplete
+    ? clusterUnsatisfiableClasses(uniqueUnsat, assertedParents)
+    : {
+        total: uniqueUnsat.length,
+        clustered: false,
+        unclustered: uniqueUnsat,
+        roots: [],
+        downstream: [],
+        roleOf: new Map(),
+        causesOf: new Map(),
+      };
 
   // Extract inferred direct parents and equivalences per class from taxonomy nodes.
   const inferredParentsMap = new Map<string, Set<string>>();
@@ -360,9 +622,11 @@ export function mergeHierarchyDiff(input: {
 
   const meta = new Map<string, ClassDiffMeta>();
   const children = new Map<string, Set<string>>();
+  const activeParents = new Map<string, Set<string>>();
   const edgeOrigin = new Map<string, HierarchyEdgeOrigin>();
   const hasParent = new Set<string>();
   let newInferredEdges = 0;
+  let uncomparedInferredEdges = 0;
   let redundantAssertedEdges = 0;
 
   const addEdge = (parent: string, child: string, origin: HierarchyEdgeOrigin) => {
@@ -370,6 +634,9 @@ export function mergeHierarchyDiff(input: {
     const set = children.get(parent) ?? new Set<string>();
     set.add(child);
     children.set(parent, set);
+    const pSet = activeParents.get(child) ?? new Set<string>();
+    pSet.add(parent);
+    activeParents.set(child, pSet);
     edgeOrigin.set(edgeKey(parent, child), origin);
     hasParent.add(child);
   };
@@ -386,10 +653,21 @@ export function mergeHierarchyDiff(input: {
     const iParents = [...(inferredParentsMap.get(c) ?? new Set<string>())].sort();
     const iSet = new Set(iParents);
 
-    const newParents = iParents.filter((p) => !aSet.has(p));
+    const newParents: string[] = [];
+    const uncomparedParents: string[] = [];
+    for (const p of iParents) {
+      if (aSet.has(p)) continue;
+      const canCompare =
+        isAssertedComplete ||
+        (assertedChildrenLoaded?.has(p) ?? false) ||
+        (assertedParentsKnown?.has(c) ?? false);
+      if (canCompare) newParents.push(p);
+      else uncomparedParents.push(p);
+    }
     const supersededParents = classification ? aParents.filter((p) => !iSet.has(p)) : [];
 
     newInferredEdges += newParents.length;
+    uncomparedInferredEdges += uncomparedParents.length;
     redundantAssertedEdges += supersededParents.length;
 
     meta.set(c, {
@@ -397,6 +675,7 @@ export function mergeHierarchyDiff(input: {
       assertedParents: aParents,
       inferredParents: iParents,
       newParents,
+      uncomparedParents,
       supersededParents,
       equivalents: equivalentsMap.get(c) ?? [],
       disjoints: [...new Set((disjoints?.get(c) ?? []).filter((d) => d !== c))].sort(),
@@ -409,31 +688,91 @@ export function mergeHierarchyDiff(input: {
       for (const p of aParents) addEdge(p, c, 'asserted');
     } else if (mode === 'inferred') {
       for (const p of iParents) {
-        addEdge(p, c, aSet.has(p) ? 'asserted' : 'inferred');
+        if (aSet.has(p)) addEdge(p, c, 'asserted');
+        else if (
+          isAssertedComplete ||
+          (assertedChildrenLoaded?.has(p) ?? false) ||
+          (assertedParentsKnown?.has(c) ?? false)
+        )
+          addEdge(p, c, 'inferred');
+        else addEdge(p, c, 'unknown');
       }
     } else {
-      // diff mode: keep asserted edges (marking superseded ones) AND overlay newly inferred edges
+      // diff mode: keep asserted edges (marking superseded ones) AND overlay inferred edges
       for (const p of aParents) {
         addEdge(p, c, iSet.has(p) ? 'asserted' : 'redundant');
       }
       for (const p of newParents) {
         addEdge(p, c, 'inferred');
       }
+      for (const p of uncomparedParents) {
+        addEdge(p, c, 'unknown');
+      }
     }
   }
 
   // Roots: classes with no parent in the active mode (unsatisfiable classes with no parent stay visible as roots)
+  const sortedClasses = [...allClasses].sort();
   const roots: string[] = [];
-  for (const c of [...allClasses].sort()) {
+  for (const c of sortedClasses) {
     if (!hasParent.has(c)) {
       roots.push(c);
       edgeOrigin.set(edgeKey(null, c), 'asserted');
     }
   }
-  // If a cycle left every node with a parent, promote deterministic cycle seeds to roots
-  if (!roots.length && allClasses.size > 0) {
-    const sorted = [...allClasses].sort();
-    roots.push(sorted[0]);
+
+  // Promote deterministic cycle roots for any disconnected cycles unreachable from natural roots.
+  const reachable = new Set<string>();
+  const markReachable = (starts: readonly string[]) => {
+    const queue = [...starts];
+    for (const s of starts) reachable.add(s);
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      for (const child of children.get(cur) ?? []) {
+        if (!reachable.has(child)) {
+          reachable.add(child);
+          queue.push(child);
+        }
+      }
+    }
+  };
+  markReachable(roots);
+
+  if (reachable.size < allClasses.size) {
+    const unreachable = sortedClasses.filter((c) => !reachable.has(c));
+    const unreachableSet = new Set(unreachable);
+    const parentAdj = new Map<string, string[]>();
+    for (const c of unreachable) {
+      const ps = [...(activeParents.get(c) ?? [])].filter((p) => unreachableSet.has(p)).sort();
+      parentAdj.set(c, ps);
+    }
+    // Source cycles in parent->child order are sink SCCs in the parent-pointer graph.
+    const { sccs, sccOf } = tarjanScc(unreachable, parentAdj);
+    const cycleSeeds: string[] = [];
+    for (let sid = 0; sid < sccs.length; sid++) {
+      let hasExternalParent = false;
+      for (const m of sccs[sid]) {
+        for (const p of parentAdj.get(m) ?? []) {
+          if (sccOf.get(p) !== sid) {
+            hasExternalParent = true;
+            break;
+          }
+        }
+        if (hasExternalParent) break;
+      }
+      if (!hasExternalParent) {
+        cycleSeeds.push(sccs[sid][0]);
+      }
+    }
+    cycleSeeds.sort();
+    for (const seed of cycleSeeds) {
+      if (!reachable.has(seed)) {
+        roots.push(seed);
+        edgeOrigin.set(edgeKey(null, seed), 'asserted');
+        markReachable([seed]);
+      }
+    }
+    roots.sort();
   }
 
   const childrenArr = new Map<string, string[]>();
@@ -451,6 +790,7 @@ export function mergeHierarchyDiff(input: {
     stats: {
       totalClasses: allClasses.size,
       newInferredEdges,
+      uncomparedInferredEdges,
       redundantAssertedEdges,
       equivalentGroups,
       unsatisfiableTotal: unsatReport.total,
@@ -514,23 +854,127 @@ export type QlRewriteSummary = {
   algebraText: string | null;
 };
 
-function countUnionsInAlgebra(algebra: unknown): number {
-  if (typeof algebra === 'string') {
-    const matches = algebra.match(/\b(union|Union)\b/g);
-    return matches ? matches.length : 0;
+/**
+ * Count structural `union` algebra operators in an SSE S-expression string,
+ * skipping string literals, IRIs (`<...>`), comments, variables, and prefixed names.
+ */
+function countUnionsInSse(src: string): number {
+  let count = 0;
+  let i = 0;
+  const n = src.length;
+  let afterOpenParen = false;
+
+  while (i < n) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '(') {
+      afterOpenParen = true;
+      i++;
+      continue;
+    }
+    if (ch === ')') {
+      afterOpenParen = false;
+      i++;
+      continue;
+    }
+    if (ch === '#') {
+      // Skip line comment
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '<') {
+      // Skip IRI token `<...>`
+      afterOpenParen = false;
+      i++;
+      while (i < n && src[i] !== '>') {
+        if (src[i] === '\\' && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      // Skip single-quoted or triple-quoted string literal
+      afterOpenParen = false;
+      const triple = src[i + 1] === ch && src[i + 2] === ch;
+      i += triple ? 3 : 1;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (triple) {
+          if (src[i] === ch && src[i + 1] === ch && src[i + 2] === ch) {
+            i += 3;
+            break;
+          }
+          i++;
+        } else {
+          if (src[i] === ch) {
+            i++;
+            break;
+          }
+          i++;
+        }
+      }
+      continue;
+    }
+
+    // Bare token (operator keyword, variable, prefixed name, numeric literal, etc.)
+    const start = i;
+    while (
+      i < n &&
+      src[i] !== ' ' &&
+      src[i] !== '\t' &&
+      src[i] !== '\n' &&
+      src[i] !== '\r' &&
+      src[i] !== '(' &&
+      src[i] !== ')' &&
+      src[i] !== '"' &&
+      src[i] !== "'" &&
+      src[i] !== '<' &&
+      src[i] !== '#'
+    ) {
+      i++;
+    }
+    if (afterOpenParen) {
+      const token = src.slice(start, i);
+      if (token.toLowerCase() === 'union') count++;
+      afterOpenParen = false;
+    }
   }
-  if (!algebra || typeof algebra !== 'object') return 0;
-  if (Array.isArray(algebra)) {
-    return algebra.reduce((acc, item) => acc + countUnionsInAlgebra(item), 0);
+
+  return count;
+}
+
+function countUnionsInAlgebraObject(node: unknown): number {
+  if (!node || typeof node !== 'object') return 0;
+  if (Array.isArray(node)) {
+    let sum = 0;
+    for (const item of node) sum += countUnionsInAlgebraObject(item);
+    return sum;
   }
   let count = 0;
-  for (const [k, v] of Object.entries(algebra as Record<string, unknown>)) {
-    if ((k === 'op' || k === 'type' || k === 'kind') && typeof v === 'string' && /union/i.test(v)) {
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (
+      (k === 'op' || k === 'type' || k === 'kind') &&
+      typeof v === 'string' &&
+      v.trim().toLowerCase() === 'union'
+    ) {
       count += 1;
+    } else if (v && typeof v === 'object') {
+      count += countUnionsInAlgebraObject(v);
     }
-    count += countUnionsInAlgebra(v);
   }
   return count;
+}
+
+export function countUnionsInAlgebra(algebra: unknown): number {
+  if (typeof algebra === 'string') return countUnionsInSse(algebra);
+  return countUnionsInAlgebraObject(algebra);
 }
 
 function walkPlanNodes(
@@ -559,10 +1003,40 @@ export function extractQlRewriteInfo(input: {
   derivation?: Derivation | null;
   owlQl?: OwlQlStatus | null;
   profile?: string | null;
+  /** Active query reasoning mode (`false` / `'false'` / `'off'` suppresses rewrite attribution). */
+  reasoning?: boolean | string | null;
 }): QlRewriteSummary {
+  const algebra = input.explain?.algebra;
+  const unionCount = countUnionsInAlgebra(algebra);
+  const algebraText =
+    algebra == null
+      ? null
+      : typeof algebra === 'string'
+        ? algebra
+        : JSON.stringify(algebra, null, 2);
+
+  const reasoningOff =
+    input.reasoning === false ||
+    (typeof input.reasoning === 'string' &&
+      (input.reasoning.toLowerCase() === 'false' || input.reasoning.toLowerCase() === 'off'));
+
+  if (reasoningOff) {
+    return {
+      hasReasoningOps: false,
+      isQlRewrite: false,
+      operators: [],
+      totalBranches: 0,
+      unionCount,
+      derivation: null,
+      owlQl: null,
+      algebraText,
+    };
+  }
+
   const operators: RewriteOperatorInfo[] = [];
   let totalBranches = 0;
   let sawRewrite = false;
+  let sawQlReasonOp = false;
   let seq = 0;
 
   const targetPlan = input.explain?.plan ?? input.plan ?? null;
@@ -572,6 +1046,7 @@ export function extractQlRewriteInfo(input: {
     const isReason = opLower === 'reason' || opLower === 'derive' || isRewrite;
     if (!isReason) return;
     if (isRewrite) sawRewrite = true;
+    if (/\bowl[- ]?ql\b/i.test(n.description ?? '')) sawQlReasonOp = true;
     const c = (n.counters ?? {}) as Record<string, unknown>;
     const num = (key: string) => (typeof c[key] === 'number' ? (c[key] as number) : null);
     const branches = num('branches') ?? num('rewrites') ?? num('unions');
@@ -588,18 +1063,12 @@ export function extractQlRewriteInfo(input: {
     });
   });
 
-  const algebra = input.explain?.algebra;
-  const unionCount = countUnionsInAlgebra(algebra);
-  const algebraText =
-    algebra == null
-      ? null
-      : typeof algebra === 'string'
-        ? algebra
-        : JSON.stringify(algebra, null, 2);
-
+  const hasExecutionReasoning = operators.length > 0 || input.derivation != null;
   const isQlProfile = input.profile === 'owl-ql';
-  const isQlRewrite = sawRewrite || isQlProfile || input.owlQl != null;
-  const hasReasoningOps = operators.length > 0 || input.derivation != null || isQlRewrite;
+  // Dataset-level `owlQl` coverage metadata alone never claims a query was QL-rewritten:
+  // require an actual Rewrite/Reason/Derive plan operator or a Sparkles-Reasoning derivation header.
+  const isQlRewrite = sawRewrite || sawQlReasonOp || (hasExecutionReasoning && isQlProfile);
+  const hasReasoningOps = hasExecutionReasoning || isQlRewrite;
 
   return {
     hasReasoningOps,
@@ -608,7 +1077,7 @@ export function extractQlRewriteInfo(input: {
     totalBranches: totalBranches || (isQlRewrite && unionCount > 0 ? unionCount + 1 : 0),
     unionCount,
     derivation: input.derivation ?? null,
-    owlQl: input.owlQl ?? null,
+    owlQl: hasReasoningOps ? (input.owlQl ?? null) : null,
     algebraText,
   };
 }
@@ -631,6 +1100,69 @@ export type ReasoningComparison = {
   latencyDeltaMs: number;
   latencyRatio: number | null;
 };
+
+export type ReasoningSnapshotScope = {
+  tabId: string;
+  dataset: string;
+  branch: string | null;
+  /** Commit number or `at` revision selector identifying the exact data revision read. */
+  revision: string;
+  queryText: string;
+};
+
+export type ReasoningSnapshotEntry = {
+  scopeKey: string;
+  off?: ReasoningRunSnapshot;
+  last?: ReasoningRunSnapshot;
+};
+
+export function reasoningSnapshotKey(scope: ReasoningSnapshotScope): string {
+  return JSON.stringify([
+    scope.tabId,
+    scope.dataset,
+    scope.branch ?? '',
+    scope.revision,
+    scope.queryText,
+  ]);
+}
+
+export function snapshotRevisionOf(
+  result: Pick<SparklesResult, 'meta' | 'at'> | null | undefined,
+  fallbackAt?: string | null,
+): string {
+  if (result?.meta?.commit != null) return `commit:${result.meta.commit}`;
+  if (result?.at?.commit != null) return `commit:${result.at.commit}`;
+  if (result?.at?.selector) return `at:${result.at.selector}`;
+  const trimmed = fallbackAt?.trim();
+  return trimmed ? `at:${trimmed}` : 'head';
+}
+
+export function upsertReasoningSnapshot(
+  store: Readonly<Record<string, ReasoningSnapshotEntry>>,
+  scope: ReasoningSnapshotScope,
+  isOff: boolean,
+  snapshot: ReasoningRunSnapshot,
+): Record<string, ReasoningSnapshotEntry> {
+  const scopeKey = reasoningSnapshotKey(scope);
+  const prev = store[scope.tabId];
+  const sameScope = prev?.scopeKey === scopeKey;
+  return {
+    ...store,
+    [scope.tabId]: isOff
+      ? { scopeKey, off: snapshot, last: sameScope ? prev.last : undefined }
+      : { scopeKey, off: sameScope ? prev.off : undefined, last: snapshot },
+  };
+}
+
+export function lookupReasoningComparison(
+  store: Readonly<Record<string, ReasoningSnapshotEntry>>,
+  scope: ReasoningSnapshotScope,
+): ReasoningComparison | null {
+  const entry = store[scope.tabId];
+  if (!entry?.off || !entry.last) return null;
+  if (entry.scopeKey !== reasoningSnapshotKey(scope)) return null;
+  return compareReasoningRuns(entry.off, entry.last);
+}
 
 export function compareReasoningRuns(
   baseline: ReasoningRunSnapshot,
@@ -669,10 +1201,18 @@ export type SameAsClusterResult = {
 
 export function isSameAsPredicate(edge: Pick<GEdge, 'label' | 'title' | 'triple'>): boolean {
   const predTerm = edge.triple?.[1];
-  if (predTerm && predTerm.type === 'uri' && predTerm.value === OWL_SAME_AS) return true;
-  if (edge.title && edge.title.includes(OWL_SAME_AS)) return true;
-  const lbl = edge.label.trim().toLowerCase();
-  return lbl === 'owl:sameas' || lbl === 'sameas';
+  if (predTerm) {
+    return predTerm.type === 'uri' && predTerm.value === OWL_SAME_AS;
+  }
+  const title = edge.title?.trim();
+  if (title) {
+    const bare = title.startsWith('<') && title.endsWith('>') ? title.slice(1, -1) : title;
+    if (bare === OWL_SAME_AS) return true;
+    // When `title` carries another full IRI, do not fall back to display-label matching.
+    if (/^[a-z][a-z0-9+.-]*:/i.test(bare)) return false;
+  }
+  const lbl = edge.label.trim();
+  return lbl === OWL_SAME_AS || lbl === `<${OWL_SAME_AS}>` || lbl === 'owl:sameAs';
 }
 
 /**
@@ -709,8 +1249,8 @@ export function processSameAsGraph(
     const comp: string[] = [];
     const queue = [start];
     visited.add(start);
-    while (queue.length) {
-      const cur = queue.shift()!;
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
       comp.push(cur);
       for (const next of adj.get(cur) ?? []) {
         if (!visited.has(next)) {
@@ -760,7 +1300,6 @@ export function processSameAsGraph(
     if (emittedCluster.has(cl.id)) continue;
     emittedCluster.add(cl.id);
     const repNode = nodeById.get(cl.representative) ?? n;
-    const extra = cl.members.length - 1;
     outNodes.push({
       ...repNode,
       id: cl.representative,
@@ -770,7 +1309,6 @@ export function processSameAsGraph(
       sameAsMembers: cl.members,
       focus: cl.members.some((m) => nodeById.get(m)?.focus),
       expanded: cl.members.some((m) => nodeById.get(m)?.expanded),
-      ...(extra > 0 ? {} : {}),
     });
   }
 
@@ -788,8 +1326,10 @@ export function processSameAsGraph(
     const dedupeKey = `${source}\0${e.label}\0${target}`;
     if (seenEdge.has(dedupeKey)) continue;
     seenEdge.add(dedupeKey);
+    const remapped = source !== e.source || target !== e.target;
     outEdges.push({
       ...e,
+      id: remapped ? `sameas-folded:${e.id}:${source}->${target}` : e.id,
       source,
       target,
       isSameAs: isSameAsPredicate(e),

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import * as api from '$lib/api';
+  import { JustificationPanelState } from '$lib/justification-panel.svelte';
   import type { PrefixMap } from '$lib/rdf';
   import TermView from './TermView.svelte';
   let {
@@ -14,6 +15,8 @@
     onremove,
     classIri,
     profile,
+    inputs,
+    scopeNotice,
     onopen,
     autoStart = false,
   }: {
@@ -27,74 +30,47 @@
     onremove?: (fact: api.SupportFact) => void;
     classIri?: string;
     profile?: string;
+    inputs?: api.JustificationInputs;
+    /** Optional inline note clarifying reasoning profile or graph scope for justification. */
+    scopeNotice?: string;
     onopen?: (iri: string) => void;
     /** Automatically request justifications when opened (used by WhyDrawer). */
     autoStart?: boolean;
   } = $props();
-  let results = $state<api.Justification[]>([]);
-  let complete = $state<boolean | null>(null);
-  let busy = $state(false);
-  let error = $state('');
-  let controller: AbortController | null = null;
-  let generation = 0;
-  onDestroy(() => controller?.abort());
+  const state = new JustificationPanelState();
+  onDestroy(() => state.destroy());
   $effect(() => {
-    void ds;
-    void finding;
-    void commit;
-    void classIri;
-    void profile;
-    controller?.abort();
-    generation++;
-    results = initials ?? (initial ? [initial] : []);
-    complete = initialComplete ?? null;
-    error = '';
-    busy = false;
-    if (autoStart && !results.length && (classIri || finding)) {
-      void justify();
-    }
+    state.sync({
+      ds,
+      finding,
+      commit,
+      initial,
+      initials,
+      initialComplete,
+      classIri,
+      profile,
+      inputs,
+      autoStart,
+    });
   });
-  async function justify() {
-    controller?.abort();
-    controller = new AbortController();
-    const current = ++generation;
-    busy = true;
-    error = '';
-    try {
-      const query = classIri ? { class: classIri } : finding ? { finding } : null;
-      if (!query) return;
-      const report = await api.justify(ds, query, {
-        at: String(commit),
-        profile,
-        signal: controller.signal,
-      });
-      if (generation === current) {
-        results = report.results[0]?.justifications ?? [];
-        complete = report.complete;
-      }
-    } catch (failure) {
-      if (
-        generation === current &&
-        !(failure instanceof DOMException && failure.name === 'AbortError')
-      )
-        error = api.errorMessage(failure);
-    } finally {
-      if (generation === current) busy = false;
-    }
-  }
 </script>
 
 <div class="supports">
   <div class="row">
     <strong>Minimal asserted supports</strong><button
       class="btn ghost sm"
-      onclick={justify}
-      disabled={busy}
-      >{busy ? 'Searching…' : results.length ? 'Find alternatives' : 'Find a justification'}</button
+      onclick={() => void state.justify()}
+      disabled={state.busy}
+      >{state.busy
+        ? 'Searching…'
+        : state.results.length
+          ? 'Find alternatives'
+          : 'Find a justification'}</button
     >
   </div>
-  {#if error}<p class="error-box">{error}</p>{/if}
-  {#each results as support, i (i)}
+  {#if scopeNotice}<p class="faint scope-notice">{scopeNotice}</p>{/if}
+  {#if state.error}<p class="error-box">{state.error}</p>{/if}
+  {#each state.results as support, i (i)}
     <section aria-label={`Justification ${i + 1}`}>
       <h4>Justification {i + 1}</h4>
       {#if !support.facts.length}<p class="faint">
@@ -125,9 +101,9 @@
       {/each}
     </section>
   {/each}
-  {#if complete === false}<p class="faint">
+  {#if state.complete === false}<p class="faint">
       The search is incomplete. Other justifications may exist.
-    </p>{:else if complete && !results.length}<p class="faint">
+    </p>{:else if state.complete && !state.results.length}<p class="faint">
       No asserted support for this finding was found under the current program.
     </p>{/if}
 </div>

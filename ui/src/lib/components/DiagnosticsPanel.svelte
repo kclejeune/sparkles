@@ -5,7 +5,7 @@
   import { onBranch } from '$lib/branches';
   import { fmtInt, fmtMs } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
-  import { clusterUnsatisfiableClasses } from '$lib/reasoning-ux';
+  import { clusterDiagnosticUnsatFindings } from '$lib/reasoning-ux';
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
   import ClassJustificationProbe from './ClassJustificationProbe.svelte';
@@ -136,26 +136,11 @@
   const evidenceTerms = (v: api.Term | api.Term[]) => (Array.isArray(v) ? v : [v]);
   const openIri = (iri: string) => goto(explore(iri));
 
-  // Cluster unsatisfiable-class findings into Root vs Propagated using evidence superclass hints.
+  // Cluster unsatisfiable-class findings into Root vs Propagated using the server's `path` evidence.
   const unsatReport = $derived.by(() => {
     if (!report) return null;
-    const unsatFindings = report.findings.filter((f) => f.check === 'unsatisfiable-class');
-    if (!unsatFindings.length) return null;
-    const unsatIris: string[] = [];
-    const parentHints = new Map<string, string[]>();
-    for (const f of unsatFindings) {
-      if (f.focus.type !== 'uri') continue;
-      unsatIris.push(f.focus.value);
-      const parents: string[] = [];
-      for (const [k, v] of Object.entries(f.evidence)) {
-        if (!/super|parent|class/i.test(k)) continue;
-        for (const t of evidenceTerms(v)) {
-          if (t.type === 'uri' && t.value !== f.focus.value) parents.push(t.value);
-        }
-      }
-      if (parents.length) parentHints.set(f.focus.value, parents);
-    }
-    return clusterUnsatisfiableClasses(unsatIris, parentHints);
+    const clustered = clusterDiagnosticUnsatFindings(report.findings);
+    return clustered.total > 0 ? clustered : null;
   });
 </script>
 

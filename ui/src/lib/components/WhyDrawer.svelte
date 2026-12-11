@@ -1,6 +1,6 @@
 <script lang="ts" module>
   import type { MaterializationPin, WhyTriple } from '$lib/why';
-  import type { DiagnosticFinding } from '$lib/api';
+  import type { DiagnosticFinding, JustificationInputs } from '$lib/api';
 
   export type WhyDrawerTarget =
     | {
@@ -16,6 +16,8 @@
         classIri: string;
         commit: number;
         profile?: string;
+        inputs?: JustificationInputs;
+        scopeNotice?: string;
         title?: string;
         subtitle?: string;
         finding?: DiagnosticFinding;
@@ -168,6 +170,8 @@
             finding={target.finding}
             commit={target.commit}
             profile={target.profile}
+            inputs={target.inputs}
+            scopeNotice={target.scopeNotice}
             {prefixes}
             autoStart
             onopen={onopen

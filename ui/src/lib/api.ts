@@ -2043,10 +2043,21 @@ export function entailmentDiff(
     cache: 'no-store',
   });
 }
+export type JustificationInputs = {
+  dataGraphs: string[];
+  ontologyGraphs?: string[];
+  imports?: 'none' | 'dataset' | 'fetch';
+};
+
 export function justify(
   ds: string,
   target: { finding?: DiagnosticFinding; class?: string; classes?: 'all' },
-  opts: { at?: string; profile?: string; signal?: AbortSignal } = {},
+  opts: {
+    at?: string;
+    profile?: string;
+    inputs?: JustificationInputs;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<JustificationReport> {
   return json<JustificationReport>(`/$/reason/${enc(ds)}/justify`, {
     ...jsonBody({
@@ -2054,6 +2065,7 @@ export function justify(
       at: opts.at,
       profile: opts.profile === 'asserted' ? 'rules' : opts.profile,
       rules: opts.profile === 'asserted' ? '' : undefined,
+      inputs: opts.inputs,
     }),
     signal: opts.signal,
   });

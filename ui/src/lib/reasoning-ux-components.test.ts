@@ -38,6 +38,30 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
     expect(body).toContain('Why?');
   });
 
+  it('renders UnsatDebugger in unclustered mode without false root-cause counts (P1-3)', () => {
+    const { body } = render(UnsatDebugger, {
+      props: {
+        report: {
+          total: 2,
+          clustered: false,
+          unclustered: [`${EX}BadA`, `${EX}BadB`],
+          roots: [],
+          downstream: [],
+          roleOf: new Map(),
+          causesOf: new Map(),
+        },
+        prefixes: { ex: EX },
+        onopen: () => {},
+        onjustify: () => {},
+      },
+    });
+    expect(body).toContain('data-testid="unsat-unclustered-count"');
+    expect(body).toContain('2 unsatisfiable');
+    expect(body).not.toContain('data-testid="unsat-root-count"');
+    expect(body).toContain('Expand the');
+    expect(body).toContain('ex:BadA');
+  });
+
   it('renders WhyDrawer for triple derivations, unsatisfiable classes, and owl:sameAs clusters', () => {
     const tripleRes = render(WhyDrawer, {
       props: {
@@ -67,6 +91,8 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
           kind: 'class',
           classIri: `${EX}RootBad`,
           commit: 12,
+          profile: 'owl-rl',
+          scopeNotice: 'Justification runs under OWL 2 RL on the default graph.',
           title: 'Root unsatisfiable class justification',
         },
         onclose: () => {},
@@ -75,6 +101,7 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
     expect(classRes.body).toContain('Root unsatisfiable class justification');
     expect(classRes.body).toContain('Unsatisfiable');
     expect(classRes.body).toContain('ex:RootBad');
+    expect(classRes.body).toContain('Justification runs under OWL 2 RL');
 
     const sameAsRes = render(WhyDrawer, {
       props: {

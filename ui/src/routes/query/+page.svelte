@@ -119,11 +119,15 @@
   import QlRewriteInspector from '$components/QlRewriteInspector.svelte';
   import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
   import {
-    compareReasoningRuns,
     extractQlRewriteInfo,
     isSameAsPredicate,
+    lookupReasoningComparison,
     processSameAsGraph,
+    snapshotRevisionOf,
+    upsertReasoningSnapshot,
     type ReasoningRunSnapshot,
+    type ReasoningSnapshotEntry,
+    type ReasoningSnapshotScope,
   } from '$lib/reasoning-ux';
   import { describe as lensDescribe, entryIds, OTHER } from '$lib/lens';
   import { Lenses, resultState } from '$lib/lenses.svelte';
@@ -167,6 +171,8 @@
     diagnosis?: EmptyDiagnosis;
     /** The text that ran, for the explanation of its plan (none for a stored query). */
     query?: string;
+    /** The `at=` selector the query ran with, for revision-pinned reasoning comparisons. */
+    at?: string;
     /** The text of an **Explain** outcome. */
     explainQuery?: string;
     /** Whether **Explain why** is open on a failed query. */
@@ -386,10 +392,8 @@
   let collapseSameAs = $state(false);
   let whyTarget = $state<WhyDrawerTarget | null>(null);
   let queryReasoningConfig = $state<api.QueryReasoningConfig | null>(null);
-  /** Per-tab snapshots of recent reasoning runs on the same query text for live comparison. */
-  let reasoningSnapshots = $state<
-    Record<string, { query: string; off?: ReasoningRunSnapshot; last?: ReasoningRunSnapshot }>
-  >({});
+  /** Per-tab snapshots keyed by (tabId, dataset, branch, revision, queryText) for live comparison. */
+  let reasoningSnapshots = $state<Record<string, ReasoningSnapshotEntry>>({});
   let comparingReasoning = $state(false);
   let maxNodes = $state(400);
   /** The renderer the toolbar switch chose; `null` follows the node count (spec U06 §2.1). */
@@ -440,8 +444,7 @@
   }
 
   function recordReasoningSnapshot(
-    tabId: string,
-    queryText: string,
+    scope: ReasoningSnapshotScope,
     r: api.Reasoning | undefined,
     p: api.QueryTimeProfile | undefined,
     result: api.SparklesResult,
@@ -462,37 +465,45 @@
       rows,
       elapsedMs,
     };
-    const prev = reasoningSnapshots[tabId];
-    const sameQuery = prev?.query === queryText;
-    if (r === false) {
-      reasoningSnapshots[tabId] = {
-        query: queryText,
-        off: snap,
-        last: sameQuery ? prev.last : undefined,
-      };
-    } else {
-      reasoningSnapshots[tabId] = {
-        query: queryText,
-        off: sameQuery ? prev.off : undefined,
-        last: snap,
-      };
-    }
+    reasoningSnapshots = upsertReasoningSnapshot(reasoningSnapshots, scope, r === false, snap);
   }
 
   async function compareAgainstOff() {
-    if (!target || !active.query.trim() || kind === 'UPDATE' || comparingReasoning) return;
+    const o = outcome;
+    if (!o?.result || !o.query || kind === 'UPDATE' || comparingReasoning) return;
     const tabId = active.id;
-    const text = withPrefixes(active, active.query, ds!);
+    const compareTarget = onBranch(o.ds, o.branch);
+    const text = o.query;
+    const pinnedAt =
+      o.result.meta?.commit != null
+        ? `commit:${o.result.meta.commit}`
+        : o.result.at?.commit != null
+          ? `commit:${o.result.at.commit}`
+          : (o.result.at?.selector ?? o.at);
     comparingReasoning = true;
     const t0 = performance.now();
     try {
-      const res = await api.query(target, text, {
+      const res = await api.query(compareTarget, text, {
         send: limit,
         reasoning: false,
-        at: atOk && app.queryAt.trim() ? app.queryAt.trim() : undefined,
+        at: pinnedAt,
       });
       const elapsed = res.meta?.timing?.totalMs ?? performance.now() - t0;
-      recordReasoningSnapshot(tabId, text, false, undefined, res, elapsed);
+      if (outcomes[tabId] === o) {
+        recordReasoningSnapshot(
+          {
+            tabId,
+            dataset: o.ds,
+            branch: o.branch,
+            revision: snapshotRevisionOf(res, pinnedAt),
+            queryText: text,
+          },
+          false,
+          undefined,
+          res,
+          elapsed,
+        );
+      }
     } catch (e) {
       toasts.error('Could not compare against Off reasoning', e);
     } finally {
@@ -502,27 +513,32 @@
 
   const activeComparison = $derived.by(() => {
     const o = outcome;
-    if (!o?.result || o.view === 'explain') return null;
-    const entry = reasoningSnapshots[activeId];
-    if (!entry?.off || !entry.last) return null;
-    if (o.query && entry.query !== o.query) return null;
-    if (o.reasoning === false) return null;
-    return compareReasoningRuns(entry.off, entry.last);
+    if (!o?.result || o.view === 'explain' || !o.query || o.reasoning === false) return null;
+    return lookupReasoningComparison(reasoningSnapshots, {
+      tabId: activeId,
+      dataset: o.ds,
+      branch: o.branch,
+      revision: snapshotRevisionOf(o.result, o.at),
+      queryText: o.query,
+    });
   });
 
-  const qlSummary = $derived(
-    extractQlRewriteInfo({
-      explain: outcome?.explain ?? null,
-      plan: outcome?.result?.meta.plan ?? null,
-      derivation: outcome?.result?.derivation ?? null,
+  const qlSummary = $derived.by(() => {
+    const o = outcome;
+    const activeReasoning = o ? o.reasoning : reasoningFor(ds);
+    return extractQlRewriteInfo({
+      explain: o?.explain ?? null,
+      plan: o?.result?.meta.plan ?? null,
+      derivation: o?.result?.derivation ?? null,
       owlQl: queryReasoningConfig?.owlQl ?? null,
+      reasoning: activeReasoning,
       profile:
-        outcome?.reasoningProfile ??
+        o?.reasoningProfile ??
         (queryTime && reasoningProfile
           ? reasoningProfile
           : (queryReasoningConfig?.profile ?? null)),
-    }),
-  );
+    });
+  });
   /** The run options that differ from their defaults, on the Options button. */
   const optionsSummary = $derived(
     [
@@ -1759,6 +1775,7 @@
         delete lastShown[tabId];
         // the update was applied either way; only the outcome display is ownership-bound
         delete app.vocab[dsName];
+        reasoningSnapshots = {};
         void app.refreshDatasets();
         if (!owns()) return;
         outcomes[tabId] = {
@@ -1840,12 +1857,18 @@
           reasoning,
           reasoningProfile,
           query: stored ? undefined : text,
+          at,
         };
         lastShown[tabId] = outcomes[tabId];
         if (!stored) {
           recordReasoningSnapshot(
-            tabId,
-            text,
+            {
+              tabId,
+              dataset: dsName,
+              branch: dsBranch,
+              revision: snapshotRevisionOf(result, at),
+              queryText: text,
+            },
             reasoning,
             reasoningProfile,
             result,
@@ -1954,15 +1977,18 @@
     outcomes[tabId] = { ...base, status: 'running', view: 'explain' } as Outcome;
     try {
       const reasoning = reasoningFor(dsName);
+      const reasoningProfile = profileFor(reasoning);
       const ex = await api.explain(onBranch(dsName, branch), text, {
         reasoning,
-        reasoningProfile: profileFor(reasoning),
+        reasoningProfile,
       });
       if (!owns()) return;
       outcomes[tabId] = {
         ...base,
         status: 'done',
         explain: ex,
+        reasoning,
+        reasoningProfile,
         view: 'explain',
         explainQuery: text,
       } as Outcome;
@@ -3878,7 +3904,7 @@
                 activeComparison.baseline.elapsedMs,
               )} (Off)
             </span>
-          {:else if outcome.result && outcome.reasoning !== false && outcome.view !== 'explain' && kind !== 'UPDATE'}
+          {:else if outcome.result && outcome.query && outcome.reasoning !== false && outcome.view !== 'explain' && kind !== 'UPDATE'}
             <button
               type="button"
               class="btn xs ghost"
