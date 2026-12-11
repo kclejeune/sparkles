@@ -877,6 +877,62 @@ fn drop_charged_vec<T>(v: Vec<T>, held: &mut Held) {
     }
 }
 
+/// Sort `v` in ascending order and remove duplicate elements in place, polling
+/// `poll.tick()?` on every heapsort sift step and dedup step so large retained
+/// buckets cannot delay cancellation or deadline handling.
+fn sort_and_dedup_polled(v: &mut Vec<u64>, poll: &mut Poll<'_>) -> anyhow::Result<()> {
+    let n = v.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let slice = v.as_mut_slice();
+    for start in (0..n / 2).rev() {
+        sift_down_polled(slice, start, n, poll)?;
+    }
+    for end in (1..n).rev() {
+        slice.swap(0, end);
+        sift_down_polled(slice, 0, end, poll)?;
+    }
+    let mut write = 1usize;
+    for read in 1..n {
+        poll.tick()?;
+        if v[read] != v[write - 1] {
+            v[write] = v[read];
+            write += 1;
+        }
+    }
+    v.truncate(write);
+    Ok(())
+}
+
+fn sift_down_polled(
+    slice: &mut [u64],
+    mut root: usize,
+    end: usize,
+    poll: &mut Poll<'_>,
+) -> anyhow::Result<()> {
+    loop {
+        poll.tick()?;
+        let left = 2 * root + 1;
+        if left >= end {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < end && slice[right] > slice[left] {
+            right
+        } else {
+            left
+        };
+        if slice[largest] > slice[root] {
+            slice.swap(root, largest);
+            root = largest;
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn set_insert_charged<T: Eq + std::hash::Hash>(
     set: &mut FxHashSet<T>,
     held: &mut Held,
@@ -1165,6 +1221,19 @@ struct LiteralAnchor {
     members: Vec<u64>,
 }
 
+fn release_literal_anchor(lit: LiteralAnchor, work_held: &mut Held) {
+    let LiteralAnchor {
+        same_first,
+        same_alt,
+        members,
+        ..
+    } = lit;
+    drop_charged_vec(same_first, work_held);
+    drop_charged_vec(same_alt, work_held);
+    drop_charged_vec(members, work_held);
+    work_held.shrink(size_of::<LiteralAnchor>());
+}
+
 /// Spanning-star anchor for one equality bucket. Holds 16 bytes on the common non-literal
 /// path and emits strictly `k - 1` spanning edges for a `k`-member bucket.
 struct BucketAnchor {
@@ -1199,6 +1268,14 @@ impl BucketAnchor {
         Ok(Self { first: y, lit })
     }
 
+    /// Release all heap scratch buffers (`same_first`, `same_alt`, `members`) and
+    /// `Box<LiteralAnchor>` charges held by this bucket back into `work_held`.
+    fn release(self, work_held: &mut Held) {
+        if let Some(lit) = self.lit {
+            release_literal_anchor(*lit, work_held);
+        }
+    }
+
     /// Feed a candidate member `y` into this bucket, emitting grounded spanning edges
     /// sufficient for `eq-sym` + `eq-trans` (including `notEqual`-guarded transitivity
     /// over value-equal and non-transitive numeric literal buckets) to derive the exact
@@ -1222,39 +1299,55 @@ impl BucketAnchor {
         if emitter.terms.kind(y) != Kind::Literal {
             let lit = self.lit.take().expect("checked above");
             let mut ok = true;
+            let mut emit_res: anyhow::Result<()> = Ok(());
             if lit.all_pairs {
                 // In mixed-numeric `all_pairs` mode a prior literal may be `same_value`
                 // with every other prior literal and thus have zero edges; connect `y`
                 // directly to every recorded member (which includes `self.first`).
                 for &m in &lit.members {
-                    poll.tick()?;
-                    if !emitter.emit_edge(y, m)? {
-                        ok = false;
+                    if let Err(e) = poll.tick() {
+                        emit_res = Err(e);
                         break;
                     }
-                }
-            } else {
-                ok = emitter.emit_edge(self.first, y)?;
-                if ok && lit.alt.is_none() {
-                    for &d in &lit.same_first {
-                        poll.tick()?;
-                        if !emitter.emit_edge(y, d)? {
+                    match emitter.emit_edge(y, m) {
+                        Ok(true) => {}
+                        Ok(false) => {
                             ok = false;
+                            break;
+                        }
+                        Err(e) => {
+                            emit_res = Err(e);
                             break;
                         }
                     }
                 }
+            } else {
+                match emitter.emit_edge(self.first, y) {
+                    Ok(v) => ok = v,
+                    Err(e) => emit_res = Err(e),
+                }
+                if emit_res.is_ok() && ok && lit.alt.is_none() {
+                    for &d in &lit.same_first {
+                        if let Err(e) = poll.tick() {
+                            emit_res = Err(e);
+                            break;
+                        }
+                        match emitter.emit_edge(y, d) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                ok = false;
+                                break;
+                            }
+                            Err(e) => {
+                                emit_res = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            let LiteralAnchor {
-                same_first,
-                same_alt,
-                members,
-                ..
-            } = *lit;
-            drop_charged_vec(same_first, emitter.work_held);
-            drop_charged_vec(same_alt, emitter.work_held);
-            drop_charged_vec(members, emitter.work_held);
-            emitter.work_held.shrink(size_of::<LiteralAnchor>());
+            release_literal_anchor(*lit, emitter.work_held);
+            emit_res?;
             self.first = y;
             return Ok(ok);
         }
@@ -1320,8 +1413,7 @@ impl BucketAnchor {
                 }
                 drop_charged_vec(std::mem::take(&mut lit.same_alt), emitter.work_held);
             } else {
-                lit.members.sort_unstable();
-                lit.members.dedup();
+                sort_and_dedup_polled(&mut lit.members, poll)?;
             }
             lit.all_pairs = true;
             // All cross-value pairs strictly among prior `lit.members` were already closed
@@ -2055,7 +2147,7 @@ fn eval_functional(
                 poll.tick()?;
                 let mut anchor: Option<BucketAnchor> = None;
                 let mut hit_cap = false;
-                scan_triples_emit(
+                let res = scan_triples_emit(
                     g,
                     &mut memo,
                     Some(x),
@@ -2072,7 +2164,11 @@ fn eval_functional(
                         }
                         Ok(go)
                     },
-                )?;
+                );
+                if let Some(a) = anchor {
+                    a.release(emitter.work_held);
+                }
+                res?;
                 if hit_cap {
                     return Ok(());
                 }
@@ -2141,7 +2237,7 @@ fn eval_inverse_functional(
                 poll.tick()?;
                 let mut anchor: Option<BucketAnchor> = None;
                 let mut hit_cap = false;
-                scan_triples_emit(
+                let res = scan_triples_emit(
                     g,
                     &mut memo,
                     None,
@@ -2158,7 +2254,11 @@ fn eval_inverse_functional(
                         }
                         Ok(go)
                     },
-                )?;
+                );
+                if let Some(a) = anchor {
+                    a.release(emitter.work_held);
+                }
+                res?;
                 if hit_cap {
                     return Ok(());
                 }
@@ -2308,7 +2408,7 @@ fn eval_max_card(
             poll.tick()?;
             let mut anchor: Option<BucketAnchor> = None;
             let mut hit_cap = false;
-            scan_triples_emit(
+            let res = scan_triples_emit(
                 g,
                 &mut memo,
                 Some(u),
@@ -2328,7 +2428,11 @@ fn eval_max_card(
                     }
                     Ok(go)
                 },
-            )?;
+            );
+            if let Some(a) = anchor {
+                a.release(emitter.work_held);
+            }
+            res?;
             if hit_cap {
                 return Ok(());
             }
@@ -2583,7 +2687,7 @@ fn eval_has_key_1(
                 poll.tick()?;
                 let mut anchor: Option<BucketAnchor> = None;
                 let mut hit_cap = false;
-                scan_triples_emit(
+                let res = scan_triples_emit(
                     g,
                     &mut memo,
                     None,
@@ -2603,7 +2707,11 @@ fn eval_has_key_1(
                         }
                         Ok(go)
                     },
-                )?;
+                );
+                if let Some(a) = anchor {
+                    a.release(emitter.work_held);
+                }
+                res?;
                 if hit_cap {
                     return Ok(());
                 }
@@ -2890,7 +2998,7 @@ fn eval_has_key_multi_delta(
         poll.tick()?;
         let mut anchor: Option<BucketAnchor> = None;
         let mut hit_cap = false;
-        scan_triples_emit(
+        let res = scan_triples_emit(
             g,
             &mut memo0,
             None,
@@ -2917,7 +3025,11 @@ fn eval_has_key_multi_delta(
                 }
                 Ok(go)
             },
-        )?;
+        );
+        if let Some(a) = anchor {
+            a.release(emitter.work_held);
+        }
+        res?;
         if hit_cap {
             return Ok(());
         }
@@ -4630,6 +4742,348 @@ mod tests {
         assert!(
             res.is_err(),
             "restriction-membership loop must abort mid-loop on cancellation"
+        );
+    }
+
+    #[test]
+    fn numeric_promotion_sort_and_dedup_polls_cancellation() {
+        // First verify `sort_and_dedup_polled` matches `sort_unstable` + `dedup`.
+        let mut poll_ok = Poll::new(None, None, None);
+        for case in [
+            vec![],
+            vec![42u64],
+            vec![7, 7, 7],
+            vec![5, 4, 3, 2, 1],
+            vec![9, 1, 5, 1, 9, 3, 3, 2, 8, 5, 0, 7, 4, 6, 2],
+        ] {
+            let mut got = case.clone();
+            let mut expected = case;
+            sort_and_dedup_polled(&mut got, &mut poll_ok).unwrap();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(got, expected);
+        }
+
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let g = Graph::default();
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+
+        let mut out = Vec::new();
+        let mut out_held = Held::new(&budget);
+        let mut seen = FxHashSet::default();
+        let mut work_held = Held::new(&budget);
+        let abort = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let mut poll = Poll::new(Some(&abort), Some(&cancel), None);
+        let mut anchor = None;
+
+        // Populate a Phase-2 numeric bucket (`third.is_some()`) with 2,500 distinct
+        // `xsd:integer` literals plus duplicates so `lit.members` is large and unsorted.
+        let n = 2_500usize;
+        let mut ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = terms
+                .id_for(&Term::Literal(Literal::new_typed_literal(
+                    i.to_string(),
+                    xsd::INTEGER,
+                )))
+                .unwrap();
+            ids.push(id);
+        }
+        {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            for &id in ids.iter().rev() {
+                assert!(
+                    feed_single_bucket(&mut anchor, id, false, &mut emitter, &mut poll).unwrap()
+                );
+            }
+            // Re-feed some members in Phase 2 so `lit.members` contains duplicates too.
+            for &id in &ids[..100] {
+                assert!(
+                    feed_single_bucket(&mut anchor, id, false, &mut emitter, &mut poll).unwrap()
+                );
+            }
+        }
+        let edges_before = out.len();
+        assert_eq!(edges_before, n - 1);
+
+        // Flip cancel and start ticks at 1 so only polling inside `sort_and_dedup_polled`
+        // can hit tick 1,024 before reaching the all-pairs emission loop.
+        cancel.store(true, Ordering::Relaxed);
+        poll.ticks = 1;
+        let trigger_float = terms
+            .id_for(&Term::Literal(Literal::new_typed_literal(
+                "999999",
+                xsd::FLOAT,
+            )))
+            .unwrap();
+        let res = {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            feed_single_bucket(&mut anchor, trigger_float, false, &mut emitter, &mut poll)
+        };
+        assert!(
+            res.is_err(),
+            "numeric promotion sort/dedup must abort promptly on cancellation"
+        );
+        assert_eq!(
+            out.len(),
+            edges_before,
+            "cancellation must trigger during sort/dedup before emitting all-pairs edges"
+        );
+        assert_eq!(poll.ticks, 1024);
+
+        // Also verify uncancelled promotion deduplicates `lit.members` properly.
+        cancel.store(false, Ordering::Relaxed);
+        abort.store(false, Ordering::Relaxed);
+        let mut anchor2 = None;
+        let mut out2 = Vec::new();
+        let mut seen2 = FxHashSet::default();
+        let mut out_held2 = Held::new(&budget);
+        let mut work_held2 = Held::new(&budget);
+        let mut poll2 = Poll::new(None, None, None);
+        {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out2,
+                out_held: &mut out_held2,
+                seen: &mut seen2,
+                work_held: &mut work_held2,
+            };
+            for &id in &ids[..10] {
+                assert!(
+                    feed_single_bucket(&mut anchor2, id, false, &mut emitter, &mut poll2).unwrap()
+                );
+            }
+            for &id in &ids[3..10] {
+                assert!(
+                    feed_single_bucket(&mut anchor2, id, false, &mut emitter, &mut poll2).unwrap()
+                );
+            }
+            assert!(
+                feed_single_bucket(&mut anchor2, trigger_float, false, &mut emitter, &mut poll2)
+                    .unwrap()
+            );
+        }
+        let lit = anchor2
+            .as_ref()
+            .and_then(|a| a.lit.as_ref())
+            .expect("literal anchor");
+        assert!(lit.all_pairs);
+        assert_eq!(
+            lit.members.len(),
+            11,
+            "10 deduplicated integers plus promoted float"
+        );
+    }
+
+    #[test]
+    fn sparse_functional_buckets_release_literal_anchor_budget_per_bucket() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+        let prop = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/fp",
+            )))
+            .unwrap();
+
+        // 1. Direct unit check: `BucketAnchor::release` shrinks `work_held` back to 0
+        //    for both Phase-1 (`same_first` + `same_alt`) and Phase-2 (`members`) buckets.
+        {
+            let budget = Budget::unlimited();
+            let g = Graph::default();
+            let mut out = Vec::new();
+            let mut out_held = Held::new(&budget);
+            let mut seen = FxHashSet::default();
+            let mut work_held = Held::new(&budget);
+            let mut poll = Poll::new(None, None, None);
+
+            // Phase 1: two value classes with multiple lexical forms (`same_first` & `same_alt`).
+            let mut anchor_p1 = None;
+            {
+                let mut emitter = Emitter {
+                    g: &g,
+                    terms: &terms,
+                    same_as,
+                    max_out: 10_000,
+                    out: &mut out,
+                    out_held: &mut out_held,
+                    seen: &mut seen,
+                    work_held: &mut work_held,
+                };
+                for lex in ["1", "01", "001", "2", "02", "002"] {
+                    let id = terms
+                        .id_for(&Term::Literal(Literal::new_typed_literal(
+                            lex,
+                            xsd::INTEGER,
+                        )))
+                        .unwrap();
+                    assert!(
+                        feed_single_bucket(&mut anchor_p1, id, false, &mut emitter, &mut poll)
+                            .unwrap()
+                    );
+                }
+            }
+            let seen_bytes = table_bytes(seen.capacity(), size_of::<[u64; 2]>());
+            assert!(
+                work_held.bytes() > seen_bytes,
+                "Phase-1 bucket must hold LiteralAnchor + same_first + same_alt bytes"
+            );
+            anchor_p1.unwrap().release(&mut work_held);
+            assert_eq!(
+                work_held.bytes(),
+                seen_bytes,
+                "releasing Phase-1 bucket must return all LiteralAnchor/same_first/same_alt bytes"
+            );
+
+            // Phase 2: 3+ distinct integers populate `members`.
+            let mut anchor_p2 = None;
+            {
+                let mut emitter = Emitter {
+                    g: &g,
+                    terms: &terms,
+                    same_as,
+                    max_out: 10_000,
+                    out: &mut out,
+                    out_held: &mut out_held,
+                    seen: &mut seen,
+                    work_held: &mut work_held,
+                };
+                for i in 0..64u64 {
+                    let id = terms
+                        .id_for(&Term::Literal(Literal::new_typed_literal(
+                            i.to_string(),
+                            xsd::INTEGER,
+                        )))
+                        .unwrap();
+                    assert!(
+                        feed_single_bucket(&mut anchor_p2, id, false, &mut emitter, &mut poll)
+                            .unwrap()
+                    );
+                }
+            }
+            let seen_bytes2 = table_bytes(seen.capacity(), size_of::<[u64; 2]>());
+            assert!(
+                work_held.bytes() > seen_bytes2,
+                "Phase-2 bucket must hold LiteralAnchor + members bytes"
+            );
+            anchor_p2.unwrap().release(&mut work_held);
+            assert_eq!(
+                work_held.bytes(),
+                seen_bytes2,
+                "releasing Phase-2 bucket must return all LiteralAnchor/members bytes"
+            );
+        }
+
+        // 2. End-to-end sparse `eval_functional` check under a tight budget:
+        //    40 sparse subjects each with 500 distinct integer literals (499 in [0, ds),
+        //    1 in [ds, de)), so `delta_p * 4 = 160 < 20_000 = total_p`.
+        //    Each bucket's `lit.members` grows to 512 * 8 = 4,096 bytes (~164 KiB across
+        //    40 buckets if leaked). A 96 KiB budget succeeds only when each bucket
+        //    releases its `LiteralAnchor` scratch buffers on loop advance.
+        let num_buckets = 40usize;
+        let vals_per_bucket = 500usize;
+        let lits: Vec<u64> = (0..vals_per_bucket)
+            .map(|i| {
+                terms
+                    .id_for(&Term::Literal(Literal::new_typed_literal(
+                        i.to_string(),
+                        xsd::INTEGER,
+                    )))
+                    .unwrap()
+            })
+            .collect();
+        let subjects: Vec<u64> = (0..num_buckets)
+            .map(|i| {
+                terms
+                    .id_for(&Term::NamedNode(NamedNode::new_unchecked(format!(
+                        "http://ex.org/s{i}"
+                    ))))
+                    .unwrap()
+            })
+            .collect();
+
+        let mut g = Graph::default();
+        let mut prior = Vec::with_capacity(num_buckets * (vals_per_bucket - 1));
+        for &s in &subjects {
+            for &v in &lits[..vals_per_bucket - 1] {
+                prior.push([s, prop, v]);
+            }
+        }
+        g.add_batch(prior);
+        let ds = g.len();
+        let delta: Vec<Triple> = subjects
+            .iter()
+            .map(|&s| [s, prop, lits[vals_per_bucket - 1]])
+            .collect();
+        g.add_batch(delta);
+        let de = g.len();
+
+        assert!(g.count_p(prop, ds, de).saturating_mul(4) < g.count_p(prop, 0, de));
+
+        let tight_limit = 96 * 1024;
+        let tight_budget = Budget::new(Some(tight_limit));
+        let mut out = Vec::new();
+        let mut out_held = Held::new(&tight_budget);
+        let mut seen = FxHashSet::default();
+        let mut work_held = Held::new(&tight_budget);
+        let mut poll = Poll::new(None, None, None);
+        {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            eval_functional(
+                &g,
+                &terms,
+                prop,
+                false,
+                false,
+                ds,
+                de,
+                &mut emitter,
+                &mut poll,
+            )
+            .expect("sparse functional-property buckets must release scratch budget per bucket");
+        }
+        assert_eq!(out.len(), vals_per_bucket - 1);
+        assert!(
+            work_held.bytes() < 32 * 1024,
+            "work_held retained stale per-bucket charges: {} bytes",
+            work_held.bytes()
         );
     }
 }
