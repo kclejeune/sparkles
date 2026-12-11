@@ -57,8 +57,11 @@ fn key_kind(k: &[u8]) -> Kind {
 pub(crate) enum LocalTerm {
     /// vocabulary key of an IRI or literal
     Key(Vec<u8>),
-    /// a blank node that must be created when writing
+    /// an unkeyed fresh blank node (`makeTemp` or restricted chase null)
     BNode,
+    /// a deterministically keyed blank node (`makeSkolem` `\0sk` or chase null `\0ch`),
+    /// retaining its canonical key for thread-count-independent ordering while rendering as `r<hex>`
+    KeyedBNode(Vec<u8>),
     /// A rule-level constant, keyed by its original label rather than a session slot.
     RuleBNode(Vec<u8>),
     /// The tail of a relation fact of arity 3 or more (item 839): its key, `\0tl`, the
@@ -68,10 +71,13 @@ pub(crate) enum LocalTerm {
 }
 
 /// The prefix of a tail's key.
-const TAIL: &[u8] = b"\0tl";
+pub(crate) const TAIL: &[u8] = b"\0tl";
+
+/// The prefix of a `makeSkolem` blank node's key (`\0sk`).
+pub(crate) const SKOLEM_BNODE: &[u8] = b"\0sk";
 
 /// The prefix of a deterministic existential chase null's key (`\0ch`).
-const CHASE_NULL: &[u8] = b"\0ch";
+pub(crate) const CHASE_NULL: &[u8] = b"\0ch";
 
 #[derive(Default)]
 struct Locals {
@@ -786,7 +792,10 @@ impl Terms {
                 };
                 let copy = matches!(
                     term,
-                    LocalTerm::Key(_) | LocalTerm::RuleBNode(_) | LocalTerm::Tail(_)
+                    LocalTerm::Key(_)
+                        | LocalTerm::KeyedBNode(_)
+                        | LocalTerm::RuleBNode(_)
+                        | LocalTerm::Tail(_)
                 );
                 let bytes = key
                     .len()
@@ -816,9 +825,13 @@ impl Terms {
                 drop(prepared);
                 continue;
             }
-            let is_bnode = matches!(term, LocalTerm::BNode | LocalTerm::RuleBNode(_));
+            let is_bnode = matches!(
+                term,
+                LocalTerm::BNode | LocalTerm::KeyedBNode(_) | LocalTerm::RuleBNode(_)
+            );
             let value = match &term {
                 LocalTerm::Key(_) => LocalTerm::Key(key.clone()),
+                LocalTerm::KeyedBNode(_) => LocalTerm::KeyedBNode(key.clone()),
                 LocalTerm::RuleBNode(_) => LocalTerm::RuleBNode(key.clone()),
                 LocalTerm::BNode => LocalTerm::BNode,
                 LocalTerm::Tail(_) => LocalTerm::Tail(key.clone()),
@@ -884,11 +897,16 @@ impl Terms {
             .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
         let temporary = Held::try_new_exact(&self.budget(), bytes)?;
         let mut key = Vec::with_capacity(bytes);
-        key.extend_from_slice(b"\0sk");
+        key.extend_from_slice(SKOLEM_BNODE);
         for a in args {
             key.extend_from_slice(&a.to_le_bytes());
         }
-        self.local_keyed(Some(temporary), key, LocalTerm::BNode, true)
+        self.local_keyed(
+            Some(temporary),
+            key,
+            LocalTerm::KeyedBNode(Vec::new()),
+            true,
+        )
     }
 
     /// Look up a previously allocated chase null keyed by `(rule_id, exist_idx, frontier)`
@@ -941,7 +959,12 @@ impl Terms {
         for &a in frontier {
             key.extend_from_slice(&a.to_le_bytes());
         }
-        self.local_keyed(Some(temporary), key, LocalTerm::BNode, true)
+        self.local_keyed(
+            Some(temporary),
+            key,
+            LocalTerm::KeyedBNode(Vec::new()),
+            true,
+        )
     }
 
     /// Whether an isolated entailment analysis context is attached.
@@ -1016,6 +1039,15 @@ impl Terms {
             .flatten()
     }
 
+    /// Borrow the local term metadata for `id` without cloning.
+    pub(crate) fn local_ref(&self, id: u64) -> Option<&LocalTerm> {
+        let i = Id(id);
+        if i.tag() != Tag::Local {
+            return None;
+        }
+        self.table.get(i.payload())
+    }
+
     /// The vocabulary key of a local id's IRI or literal, without cloning it, or
     /// `None` for a blank node or an id that is not local.
     pub(crate) fn local_key(&self, id: u64) -> Option<&[u8]> {
@@ -1032,7 +1064,9 @@ impl Terms {
     /// The kind of a local id's term, without cloning it.
     fn local_kind(&self, id: u64) -> Kind {
         match self.table.get(Id(id).payload()) {
-            Some(LocalTerm::BNode | LocalTerm::RuleBNode(_)) => Kind::BNode,
+            Some(LocalTerm::BNode | LocalTerm::KeyedBNode(_) | LocalTerm::RuleBNode(_)) => {
+                Kind::BNode
+            }
             Some(LocalTerm::Key(k)) => key_kind(k),
             Some(LocalTerm::Tail(_)) | None => Kind::Other,
         }
@@ -1074,7 +1108,7 @@ impl Terms {
         if i.tag() == Tag::Local {
             return Some(match self.local(id)? {
                 LocalTerm::Key(k) => id::key_to_term(&k),
-                LocalTerm::BNode => {
+                LocalTerm::BNode | LocalTerm::KeyedBNode(_) => {
                     Term::BlankNode(BlankNode::new_unchecked(format!("r{:x}", i.payload())))
                 }
                 LocalTerm::RuleBNode(key) => rule_bnode_term(&key),
@@ -1176,7 +1210,7 @@ impl Terms {
                     retained.try_grow(rule_bnode_label_len(key).saturating_add(slot))?;
                     Some(rule_bnode_term(key))
                 }
-                Some(LocalTerm::BNode) => {
+                Some(LocalTerm::BNode | LocalTerm::KeyedBNode(_)) => {
                     retained.try_grow(32 + slot)?;
                     self.term(raw)
                 }
@@ -1232,7 +1266,7 @@ impl Terms {
                     rule_bnode_label_len(key).max(32).saturating_add(slot),
                     0,
                 ))),
-                Some(LocalTerm::BNode) => Ok(Some((32 + slot, 0))),
+                Some(LocalTerm::BNode | LocalTerm::KeyedBNode(_)) => Ok(Some((32 + slot, 0))),
                 _ => Ok(None),
             },
             Tag::Vocab => {
@@ -1269,7 +1303,10 @@ impl Terms {
         match i.tag() {
             Tag::Local => match self.local(id)? {
                 LocalTerm::Key(k) => Some(k),
-                LocalTerm::BNode | LocalTerm::RuleBNode(_) | LocalTerm::Tail(_) => None,
+                LocalTerm::BNode
+                | LocalTerm::KeyedBNode(_)
+                | LocalTerm::RuleBNode(_)
+                | LocalTerm::Tail(_) => None,
             },
             Tag::Vocab | Tag::Delta => self.snap.key(i).map(|k| k.into_owned()),
             _ => self.snap.term(i).map(|t| id::term_key(&t)),

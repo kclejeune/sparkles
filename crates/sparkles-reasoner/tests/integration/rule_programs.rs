@@ -1627,3 +1627,312 @@ fn chasebench_tgd_scenario_end_to_end() {
     assert!(r_cyc.warnings.is_empty(), "{:?}", r_cyc.warnings);
     assert_eq!(r_cyc.inferred, 2);
 }
+
+/// P0-2 + P1-4 regression: existential rules with `listMapAsObject` / `listMapAsSubject`
+/// head actions must replay when `rdf:first`/`rdf:rest` list cells arrive in later rounds
+/// in both Restricted and SemiOblivious modes, and weak acyclicity must reject cycles
+/// through frontier variables used only in a head action's list argument.
+#[test]
+fn existential_list_head_action_replays_on_list_delta_and_checks_acyclicity() {
+    let text_obj = "@prefix ex: <http://ex.org/> .
+[r_chase: (?x ex:hasList ?l) -> (?x ex:witness !w) listMapAsObject(?x, ex:item, ?l)]
+[r_build: (?x ex:witness ?w), (?x ex:hasList ?l), (?x ex:lateMember ?m) -> (?l rdf:first ?m) (?l rdf:rest rdf:nil)]
+";
+    let data_obj = "ex:s1 ex:hasList ex:list1 ; ex:lateMember ex:v1 .";
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let s = store(data_obj);
+        let rep = reason_with(
+            &s,
+            &rules(text_obj),
+            None,
+            None,
+            &ReasonOptions {
+                chase_mode: mode,
+                ..Default::default()
+            },
+        );
+        assert!(rep.warnings.is_empty(), "{mode:?}: {:?}", rep.warnings);
+        let ts = inferred_triples(&s);
+        assert!(
+            ts.iter().any(
+                |t| t.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("s1"))
+                    && t.predicate == iri("item")
+                    && t.object == Term::NamedNode(iri("v1"))
+            ),
+            "{mode:?}: expected late list member (ex:s1 ex:item ex:v1) in {ts:?}"
+        );
+    }
+
+    let text_subj = "@prefix ex: <http://ex.org/> .
+[r_chase: (?x ex:hasList ?l) -> (?x ex:witness !w) listMapAsSubject(?l, ex:markedBy, ?x)]
+[r_build: (?x ex:witness ?w), (?x ex:hasList ?l), (?x ex:lateMember ?m) -> (?l rdf:first ?m) (?l rdf:rest rdf:nil)]
+";
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let s = store(data_obj);
+        let rep = reason_with(
+            &s,
+            &rules(text_subj),
+            None,
+            None,
+            &ReasonOptions {
+                chase_mode: mode,
+                ..Default::default()
+            },
+        );
+        assert!(rep.warnings.is_empty(), "{mode:?}: {:?}", rep.warnings);
+        let ts = inferred_triples(&s);
+        assert!(
+            ts.iter().any(
+                |t| t.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("v1"))
+                    && t.predicate == iri("markedBy")
+                    && t.object == Term::NamedNode(iri("s1"))
+            ),
+            "{mode:?}: expected late list member (ex:v1 ex:markedBy ex:s1) in {ts:?}"
+        );
+    }
+
+    // P1-4 end-to-end: existential rule whose list-action variable `?l` feeds a cycle
+    // through `!e` must be rejected by weak acyclicity.
+    let cyclic_list_frontier = "@prefix ex: <http://ex.org/> .
+[loop: (?l ex:tag ex:go) -> (!e ex:tag ex:go) listMapAsObject(ex:root, ex:item, ?l)]
+";
+    let s_cyc = store("ex:l0 ex:tag ex:go .");
+    let err = materialize_incremental(
+        &s_cyc,
+        &rules(cyclic_list_frontier),
+        &Extras::default(),
+        Incremental::default(),
+        &ReasonOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("weakly acyclic"),
+        "expected weak-acyclicity refusal, got {err:#}"
+    );
+}
+
+/// P0-3 regression: a 512-atom connected conjunctive head probe runs iteratively on an
+/// explicit budget-metered stack without overflowing a 2 MiB thread stack, both when a
+/// full witness chain exists and when it is absent (plus rejects under a tight budget).
+#[test]
+fn existential_deep_conjunctive_head_uses_iterative_metered_stack() {
+    const DEPTH: usize = 512;
+
+    let handle = std::thread::Builder::new()
+        .name("deep-chase-probe".into())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut head_atoms = Vec::with_capacity(DEPTH);
+            head_atoms.push("edge(?x, ?e0)".to_string());
+            for i in 1..DEPTH {
+                head_atoms.push(format!("edge(?e{}, ?e{})", i - 1, i));
+            }
+            let rule_text = format!(
+                "@prefix ex: <http://ex.org/> .\n\
+                 .decl edge(a, b)\n\
+                 edge(?a, ?b) :- (?a ex:e ?b).\n\
+                 {} :- (?x rdf:type ex:Start).\n\
+                 (?a ex:out ?b) :- edge(?a, ?b).\n",
+                head_atoms.join(", ")
+            );
+            let parsed = rules(&rule_text);
+
+            // 1. Full 512-edge witness chain already exists -> probe walks all 512 frames
+            //    iteratively and fires 0 new triples.
+            let mut ttl_full = String::from("ex:n0 a ex:Start .\n");
+            for i in 0..DEPTH {
+                ttl_full.push_str(&format!("ex:n{i} ex:e ex:n{} .\n", i + 1));
+            }
+            let s_full = store(&ttl_full);
+            let (_triples, rep_full) =
+                infer(s_full.snapshot(), &parsed, &ReasonOptions::default()).unwrap();
+            assert!(rep_full.warnings.is_empty(), "{:?}", rep_full.warnings);
+            // Only the 512 `ex:out` projections of existing edges should be derived (no new nulls).
+            assert_eq!(rep_full.inferred, DEPTH as u64);
+
+            // 2. Truncated 511-edge chain -> probe walks 511 frames, backtracks, and fires
+            //    the existential rule to derive a fresh 512-edge chain.
+            let mut ttl_short = String::from("ex:n0 a ex:Start .\n");
+            for i in 0..(DEPTH - 1) {
+                ttl_short.push_str(&format!("ex:n{i} ex:e ex:n{} .\n", i + 1));
+            }
+            let s_short = store(&ttl_short);
+            let (_triples, rep_short) =
+                infer(s_short.snapshot(), &parsed, &ReasonOptions::default()).unwrap();
+            assert!(rep_short.warnings.is_empty(), "{:?}", rep_short.warnings);
+            assert_eq!(rep_short.inferred, ((DEPTH - 1) + DEPTH) as u64);
+
+            // 3. Tight memory budget rejects the explicit probe stack cleanly.
+            let err = infer(
+                s_full.snapshot(),
+                &parsed,
+                &ReasonOptions {
+                    max_memory: Some(128 * 1024),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.is::<MemoryLimitExceeded>() || format!("{err:#}").contains("memory"),
+                "expected memory refusal on deep probe stack, got {err:#}"
+            );
+        })
+        .expect("spawn 2 MiB stack thread");
+
+    handle
+        .join()
+        .expect("deep witness probe must not overflow 2 MiB stack");
+}
+
+/// P1-5 regression: tight memory budget when EVERY frontier already has a witness (so
+/// zero triples are emitted) must still pre-admit all parallel witness-check buffers and
+/// wide (>4-var) frontier keys before allocating.
+#[test]
+fn existential_tight_budget_when_all_frontiers_already_have_witnesses() {
+    let mut ttl = String::new();
+    for i in 0..256 {
+        ttl.push_str(&format!(
+            "ex:s{i} a ex:S ; ex:k1 ex:a{i} ; ex:k2 ex:b{i} ; ex:k3 ex:c{i} ; ex:k4 ex:d{i} ; ex:w ex:w{i} .\n\
+             ex:w{i} ex:m1 ex:a{i} ; ex:m2 ex:b{i} ; ex:m3 ex:c{i} ; ex:m4 ex:d{i} .\n"
+        ));
+    }
+    // 5-variable wide frontier (?s, ?k1, ?k2, ?k3, ?k4) where every frontier already has
+    // a complete witness `ex:w{i}` -> 0 triples should be emitted under ample budget, and
+    // tight budget must fail cleanly with MemoryLimitExceeded before allocating.
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:w ?w), (?w ex:m1 ?k1), (?w ex:m2 ?k2), (?w ex:m3 ?k3), (?w ex:m4 ?k4)
+    :- (?s rdf:type ex:S), (?s ex:k1 ?k1), (?s ex:k2 ?k2), (?s ex:k3 ?k3), (?s ex:k4 ?k4).
+";
+    let p = rules(text);
+    let s = store(&ttl);
+
+    let (triples, rep) = infer(
+        s.snapshot(),
+        &p,
+        &ReasonOptions {
+            threads: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    assert!(triples.is_empty(), "all frontiers already had witnesses");
+
+    let err = infer(
+        s.snapshot(),
+        &p,
+        &ReasonOptions {
+            threads: Some(4),
+            max_memory: Some(12 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.is::<MemoryLimitExceeded>() || format!("{err:#}").contains("memory"),
+        "expected tight-budget memory refusal, got {err:#}"
+    );
+}
+
+/// P1-7 regression: blank-node frontiers produced by `makeSkolem(?k, ?x)` must be sorted
+/// deterministically by their canonical Skolem key (never raw worker-arrival local IDs),
+/// yielding identical chase-null assignment across 1, 4, and 16 threads.
+#[test]
+fn existential_makeskolem_blank_node_frontier_determinism_across_1_4_16_threads() {
+    let mut ttl = String::new();
+    for i in 0..160 {
+        ttl.push_str(&format!("ex:item{i:03} a ex:Item .\n"));
+    }
+    // Rule 1 creates a `makeSkolem` blank node `?k` in parallel across workers.
+    // Rule 2 has ONLY the blank node `?k` as its frontier variable and invents `!w`.
+    // Rule 3 projects each `ex:item{i}` to its assigned `!w` so any frontier-order drift
+    // across thread counts immediately shows up in the `(ex:item{i} ex:assigned ?w)` labels!
+    // Rule 4 tests nested `makeSkolem(?k2, ?k)` as a sole blank-node frontier as well.
+    let text = "@prefix ex: <http://ex.org/> .
+[r1: (?x rdf:type ex:Item), makeSkolem(?k, ?x) -> (?x ex:sk ?k)]
+[r2: (?x ex:sk ?k) -> (?k ex:has !w)]
+[r3: (?x ex:sk ?k), (?k ex:has ?w) -> (?x ex:assigned ?w)]
+[r4: (?x ex:sk ?k), makeSkolem(?k2, ?k) -> (?x ex:sk2 ?k2)]
+[r5: (?x ex:sk2 ?k2) -> (?k2 ex:has2 !w2)]
+[r6: (?x ex:sk2 ?k2), (?k2 ex:has2 ?w2) -> (?x ex:assigned2 ?w2)]
+";
+    let p = rules(text);
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let mut baseline: Option<Vec<(String, String, String)>> = None;
+        for threads in [1usize, 4, 16] {
+            let s = store(&ttl);
+            let (triples, rep) = infer(
+                s.snapshot(),
+                &p,
+                &ReasonOptions {
+                    threads: Some(threads),
+                    chase_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                rep.warnings.is_empty(),
+                "{mode:?} t={threads}: {:?}",
+                rep.warnings
+            );
+            let mut assigned: Vec<(String, String, String)> = triples
+                .iter()
+                .filter(|t| t.predicate == iri("assigned") || t.predicate == iri("assigned2"))
+                .map(|t| {
+                    (
+                        t.subject.to_string(),
+                        t.predicate.to_string(),
+                        t.object.to_string(),
+                    )
+                })
+                .collect();
+            assigned.sort();
+            assert_eq!(assigned.len(), 320);
+            match &baseline {
+                None => baseline = Some(assigned),
+                Some(want) => assert_eq!(
+                    &assigned, want,
+                    "blank-node frontier order drifted for {mode:?} at threads={threads}"
+                ),
+            }
+        }
+    }
+}
+
+/// P1-8 regression: `@include <owl> .` combined with a range-restricted triple-only `:-`
+/// Datalog clause succeeds end-to-end on the OWL-RL path and derives both OWL and Datalog
+/// triples.
+#[test]
+fn owl_include_with_range_restricted_triple_datalog_clause_succeeds() {
+    let text = "@prefix ex: <http://ex.org/> .
+@include <owl> .
+(?s ex:q ?o) :- (?s ex:p ?o).
+";
+    let data = "
+        ex:p a owl:SymmetricProperty .
+        ex:a ex:p ex:b .
+    ";
+    let s = store(data);
+    let rep = reason(&s, &rules(text), None, None);
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    let ts = inferred_triples(&s);
+    // OWL symmetry derives `(ex:b ex:p ex:a)`, and the Datalog clause derives both
+    // `(ex:a ex:q ex:b)` and `(ex:b ex:q ex:a)`.
+    assert!(
+        ts.iter().any(
+            |t| t.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("a"))
+                && t.predicate == iri("q")
+                && t.object == Term::NamedNode(iri("b"))
+        ),
+        "missing (ex:a ex:q ex:b) in {ts:?}"
+    );
+    assert!(
+        ts.iter().any(
+            |t| t.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("b"))
+                && t.predicate == iri("q")
+                && t.object == Term::NamedNode(iri("a"))
+        ),
+        "missing (ex:b ex:q ex:a) in {ts:?}"
+    );
+}

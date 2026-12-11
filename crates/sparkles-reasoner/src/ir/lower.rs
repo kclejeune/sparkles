@@ -652,6 +652,19 @@ fn chase_rule_bytes(r: &ChaseRule) -> usize {
 
 fn chase_rule_bound(r: &Rule) -> usize {
     let body_bound = lowered_bound(r, &[]);
+    let action_heads = r
+        .head
+        .iter()
+        .filter(|h| matches!(h, Head::Action(..)))
+        .count();
+    let action_slots: usize = r
+        .head
+        .iter()
+        .filter_map(|h| match h {
+            Head::Action(_, args) => Some(args.len()),
+            Head::Atom(_) => None,
+        })
+        .sum();
     let head_slots: usize = r
         .head
         .iter()
@@ -660,9 +673,15 @@ fn chase_rule_bound(r: &Rule) -> usize {
             Head::Action(_, args) => args.len(),
         })
         .sum();
-    // Generous exact upper bound for frontier, exists, heads, witness components, and
-    // planning scratch (rounded capacities).
+    // Generous exact upper bound for frontier, exists, heads, action heads kept on body,
+    // witness components, and planning scratch (rounded capacities).
     body_bound
+        + if action_heads > 0 {
+            action_heads.next_power_of_two() * size_of::<CHead>()
+        } else {
+            0
+        }
+        + action_slots * size_of::<Slot>()
         + (r.nvars.next_power_of_two() * 2 + r.head.len().next_power_of_two() * 4)
             * size_of::<usize>()
         + r.head.len().next_power_of_two()
@@ -711,7 +730,26 @@ fn lower_chase_rule(
     // before physical lowering adds fresh tail variables.
     let frontier = r.logical_frontier();
     let exists = r.logical_exists();
-    let body = lower_rule(p, ri, &[], replays, first_origin)?;
+    let mut body = lower_rule(p, ri, &[], replays, first_origin)?;
+    // Preserve list head actions in `body.head` so `reads_lists(&cr.body)` and
+    // `list_delta` replay this chase rule whenever new `rdf:first`/`rdf:rest` cells
+    // arrive in later rounds.
+    for h in &r.head {
+        if let Head::Action(act, args) = h {
+            body.head.push(CHead::Action(*act, args.to_vec()));
+        }
+    }
+    if replays
+        && reads_lists(&body)
+        && body
+            .builtins
+            .iter()
+            .any(|b| b.kind == BuiltinKind::MakeTemp)
+    {
+        return Err(LowerError::TempOverLists {
+            rule: r.name.clone(),
+        });
+    }
 
     let mut heads = Vec::with_capacity(r.head.len());
     for h in &r.head {

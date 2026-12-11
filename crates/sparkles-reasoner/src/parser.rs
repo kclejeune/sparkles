@@ -1041,9 +1041,63 @@ impl Parser {
             ));
         }
         let mut existentials = Vec::new();
-        for (v, _, _) in head_explicit {
-            if !existentials.contains(&v) {
-                existentials.push(v);
+        if !head_explicit.is_empty() {
+            // Order explicit existential names by their first appearance in the head
+            // (matching `fmt_clause`/`fmt_node` traversal) so mixed `?a` / `!a` spellings
+            // round-trip with identical `Rule::existentials` metadata.
+            let explicit_set: std::collections::HashSet<&str> =
+                head_explicit.iter().map(|(v, _, _)| v.as_str()).collect();
+            fn collect_node_order(
+                n: &Node,
+                explicit: &std::collections::HashSet<&str>,
+                out: &mut Vec<String>,
+            ) {
+                match n {
+                    Node::Var(v)
+                        if explicit.contains(v.as_str()) && !out.iter().any(|e| e == v) =>
+                    {
+                        out.push(v.clone());
+                    }
+                    Node::Functor(_, args) => {
+                        for a in args {
+                            collect_node_order(a, explicit, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn collect_clause_order(
+                c: &Clause,
+                explicit: &std::collections::HashSet<&str>,
+                out: &mut Vec<String>,
+            ) {
+                match c {
+                    Clause::Triple(t) => {
+                        collect_node_order(&t.subject, explicit, out);
+                        collect_node_order(&t.predicate, explicit, out);
+                        collect_node_order(&t.object, explicit, out);
+                    }
+                    Clause::Builtin(b) => {
+                        for a in &b.args {
+                            collect_node_order(a, explicit, out);
+                        }
+                    }
+                    Clause::Relation(a) => {
+                        for arg in &a.args {
+                            collect_node_order(arg, explicit, out);
+                        }
+                    }
+                    Clause::Not(inner) => collect_clause_order(inner, explicit, out),
+                    Clause::Rule(_) => {}
+                }
+            }
+            for c in &head {
+                collect_clause_order(c, &explicit_set, &mut existentials);
+            }
+            for (v, _, _) in head_explicit {
+                if !existentials.contains(&v) {
+                    existentials.push(v);
+                }
             }
         }
         Ok(Rule {
@@ -1526,13 +1580,88 @@ fn check_clause(r: &Rule) -> Result<(), RuleParseError> {
     Ok(())
 }
 
+/// Whether a Datalog `:-` rule has a head variable not bound by any positive triple,
+/// relation, or binding builtin output in its body (making it an implicit existential
+/// TGD rather than a range-restricted triple-only Datalog clause).
+fn datalog_has_unbound_head_var(r: &Rule) -> bool {
+    if !r.datalog {
+        return false;
+    }
+    fn collect_node<'a>(n: &'a Node, out: &mut std::collections::HashSet<&'a str>) {
+        match n {
+            Node::Var(v) => {
+                out.insert(v.as_str());
+            }
+            Node::Functor(_, args) => {
+                for a in args {
+                    collect_node(a, out);
+                }
+            }
+            Node::Any | Node::Const(_) => {}
+        }
+    }
+    let mut body_bound = std::collections::HashSet::new();
+    for c in &r.body {
+        match c {
+            Clause::Triple(t) => {
+                collect_node(&t.subject, &mut body_bound);
+                collect_node(&t.predicate, &mut body_bound);
+                collect_node(&t.object, &mut body_bound);
+            }
+            Clause::Relation(a) => {
+                for arg in &a.args {
+                    collect_node(arg, &mut body_bound);
+                }
+            }
+            Clause::Builtin(b) => {
+                if let Some(kind) = crate::builtins::BuiltinKind::from_name(&b.name)
+                    && kind.accepts_arity(b.args.len())
+                {
+                    for i in kind.output_positions(b.args.len()) {
+                        if let Some(arg) = b.args.get(i) {
+                            collect_node(arg, &mut body_bound);
+                        }
+                    }
+                }
+            }
+            Clause::Not(_) | Clause::Rule(_) => {}
+        }
+    }
+    let mut head_vars = std::collections::HashSet::new();
+    for c in &r.head {
+        match c {
+            Clause::Triple(t) => {
+                collect_node(&t.subject, &mut head_vars);
+                collect_node(&t.predicate, &mut head_vars);
+                collect_node(&t.object, &mut head_vars);
+            }
+            Clause::Relation(a) => {
+                for arg in &a.args {
+                    collect_node(arg, &mut head_vars);
+                }
+            }
+            Clause::Builtin(b) => {
+                for arg in &b.args {
+                    collect_node(arg, &mut head_vars);
+                }
+            }
+            Clause::Not(_) | Clause::Rule(_) => {}
+        }
+    }
+    head_vars.iter().any(|v| !body_bound.contains(v))
+}
+
 /// Whether `rules` use the syntax of a rule program (spec C24 §6.2, item 839): a
-/// relation atom, a `not`, a Datalog `:-` clause, or an explicit `!var` existential, in
-/// a rule or a nested rule. Rules without any of these are Jena rules, and every path
-/// reads them as before.
+/// relation atom, a `not`, an explicit `!var` existential, or an existential Datalog
+/// `:-` clause (with an unbound head variable), in a rule or a nested rule. Rules without
+/// any of these — including range-restricted triple-only `:-` clauses — stay on the Jena
+/// / OWL path as before.
 pub fn uses_program(rules: &[Rule]) -> bool {
     fn rule_uses(r: &Rule) -> bool {
-        r.datalog || !r.existentials.is_empty() || clauses(&r.body) || clauses(&r.head)
+        !r.existentials.is_empty()
+            || datalog_has_unbound_head_var(r)
+            || clauses(&r.body)
+            || clauses(&r.head)
     }
     fn clauses(cs: &[Clause]) -> bool {
         cs.iter().any(|c| match c {

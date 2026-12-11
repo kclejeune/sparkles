@@ -304,6 +304,69 @@ impl<'a> Cands<'a> {
             self.parts.push(p);
         }
     }
+
+    /// Convert into an owning cursor for iterative stepping without holding borrows.
+    #[inline]
+    pub fn into_cursor(self) -> CandsCursor<'a> {
+        CandsCursor {
+            cands: self,
+            part: 0,
+            pos: 0,
+        }
+    }
+}
+
+/// Owning iterative cursor over a [`Cands`] slice set.
+pub(crate) struct CandsCursor<'a> {
+    cands: Cands<'a>,
+    part: usize,
+    pos: usize,
+}
+
+impl<'a> CandsCursor<'a> {
+    /// Heap bytes owned by the cursor when `parts` spilled beyond inline capacity.
+    #[inline]
+    pub fn spilled_bytes(&self) -> usize {
+        if self.cands.parts.spilled() {
+            self.cands.parts.capacity() * std::mem::size_of::<Part<'a>>()
+        } else {
+            0
+        }
+    }
+
+    /// Yield the next admitted candidate row id, or `None` when exhausted.
+    #[inline]
+    pub fn next(&mut self) -> Option<u32> {
+        let (lo, hi) = (self.cands.lo, self.cands.hi);
+        while let Some(&p) = self.cands.parts.get(self.part) {
+            match p {
+                Part::Ids(s, false) => {
+                    if let Some(&id) = s.get(self.pos) {
+                        self.pos += 1;
+                        return Some(id);
+                    }
+                }
+                Part::Ids(s, true) => {
+                    while let Some(&id) = s.get(self.pos) {
+                        self.pos += 1;
+                        if id >= lo && id < hi {
+                            return Some(id);
+                        }
+                    }
+                }
+                Part::Range(a, b) => {
+                    let cur = a.saturating_add(self.pos as u32);
+                    if cur < b {
+                        self.pos += 1;
+                        return Some(cur);
+                    }
+                }
+            }
+            self.part += 1;
+            self.pos = 0;
+        }
+        None
+    }
 }
 
 impl<'a> Part<'a> {

@@ -4562,7 +4562,11 @@ fn store_ids(
                     } else {
                         match terms.local(x) {
                             Some(LocalTerm::Key(k)) => txn.intern_key(&k)?,
-                            Some(LocalTerm::BNode | LocalTerm::RuleBNode(_)) => txn.new_bnode(),
+                            Some(
+                                LocalTerm::BNode
+                                | LocalTerm::KeyedBNode(_)
+                                | LocalTerm::RuleBNode(_),
+                            ) => txn.new_bnode(),
                             Some(LocalTerm::Tail(_)) => {
                                 anyhow::bail!("a relation tail {x:#x} reached the store")
                             }

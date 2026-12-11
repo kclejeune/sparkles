@@ -357,11 +357,24 @@ pub(crate) fn check(rules: &[Rule], vocab: &Vocab, budget: &Arc<Budget>) -> Resu
                 break;
             }
         }
-        // the sources of the head's values other than its existentials
+        // the sources of the head's values other than its existentials, matching
+        // `Rule::logical_frontier` (including variables used only in head-action
+        // arguments such as the list slot of `listMapAsSubject` / `listMapAsObject`)
         frontier.clear();
         for &(w, _) in &head {
             if !r.exists.contains(&w) {
                 union(&mut frontier, sources[w].iter().copied(), &mut seen);
+            }
+        }
+        for h in &r.head {
+            if let Head::Action(_, args) = h {
+                for s in args {
+                    if let Slot::Var(w) = *s
+                        && !r.exists.contains(&w)
+                    {
+                        union(&mut frontier, sources[w].iter().copied(), &mut seen);
+                    }
+                }
             }
         }
         for &(v, to) in &head {

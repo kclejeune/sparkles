@@ -258,10 +258,16 @@ fn lex(input: &str) -> Result<Vec<Token>, ChaseBenchError> {
                     if ch == '-' && chars.get(i + 1) == Some(&'>') {
                         break;
                     }
+                    if ch == '/' && chars.get(i + 1) == Some(&'/') {
+                        break;
+                    }
                     if is_word_end(ch) {
                         break;
                     }
                     w.push(bump!());
+                }
+                if w.is_empty() {
+                    return Err(err(tl, tc, format!("unexpected character '{c}'")));
                 }
                 out.push(Token {
                     tok: Tok::Word(w),
@@ -719,5 +725,28 @@ mod tests {
         // Empty head rejected
         let e = parse_tgds("r(X) -> .").unwrap_err();
         assert!(e.message.contains("at least one atom"), "{e}");
+    }
+
+    #[test]
+    fn rejects_stray_angle_bracket_and_punctuation_without_looping() {
+        // P0-1 regression: stray `>` previously spun forever in the fallback word loop
+        // because `is_word_end('>')` broke before consuming any character.
+        for bad in [
+            ">",
+            ">>>",
+            "p(X) > q(X) .",
+            "p(X>) -> q(X) .",
+            "p(X) -> q(X)> .",
+            ";",
+            "{}",
+            "[p(X) -> q(X)]",
+            "@",
+        ] {
+            let err = parse_tgds(bad).unwrap_err();
+            assert!(
+                !err.message.is_empty(),
+                "expected non-empty syntax error for {bad:?}"
+            );
+        }
     }
 }

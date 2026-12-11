@@ -1015,6 +1015,46 @@ fn head_actions_take_part_in_weak_acyclicity() {
     acyclic(rels, vec![make, map]).unwrap();
 }
 
+#[test]
+fn head_action_list_frontier_variable_participates_in_weak_acyclicity() {
+    // P1-4 regression: a frontier variable appearing ONLY in a `Head::Action`'s list slot
+    // (`listMapAsObject` / `listMapAsSubject`) must contribute its body positions to
+    // `frontier` in weak acyclicity so cycles through that variable and an existential
+    // head are rejected.
+    let (l, e) = (V(0), V(1));
+    let list_as_obj = exists(
+        rule(
+            "loop_obj",
+            vec![pos(tri(l, 100, C(300)))],
+            vec![
+                head(tri(e, 100, C(300))),
+                Head::Action(
+                    HeadAction::ListMapAsObject,
+                    SmallVec::from_slice(&[C(301), C(101), l]),
+                ),
+            ],
+        ),
+        &[1],
+    );
+    acyclic(Relations::default(), vec![list_as_obj]).unwrap_err();
+
+    let list_as_subj = exists(
+        rule(
+            "loop_subj",
+            vec![pos(tri(l, 100, C(300)))],
+            vec![
+                head(tri(e, 100, C(300))),
+                Head::Action(
+                    HeadAction::ListMapAsSubject,
+                    SmallVec::from_slice(&[l, C(101), C(301)]),
+                ),
+            ],
+        ),
+        &[1],
+    );
+    acyclic(Relations::default(), vec![list_as_subj]).unwrap_err();
+}
+
 // ------------------------------------------------- relations and safety ---
 
 #[test]

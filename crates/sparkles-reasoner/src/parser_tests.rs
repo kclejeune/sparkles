@@ -348,4 +348,51 @@ fn includes_are_named() {
     // a rule of the user's that only looks like one of the set's is the user's own
     let copy = program(".decl chainCell(c)\n[prp-spo2-cell: (?p ex:chain ?l) -> chainCell(?l)]");
     assert!(!owl_program(&copy));
+
+    // P1-8 regression: range-restricted triple-only `:-` Datalog clauses without
+    // existentials preserve OWL-RL include dispatch (`owl_program` and
+    // `check_program_includes`).
+    let owl_datalog = program("@include <owl> .\n(?s ex:q ?o) :- (?s ex:p ?o).");
+    assert!(uses_program(&owl_datalog));
+    assert!(owl_program(&owl_datalog));
+    check_program_includes(&owl_datalog).unwrap();
+
+    // A triple-only `:-` clause WITH an unbound existential head variable is still
+    // treated as a rule program and refused with `@include <owl>`.
+    let owl_existential = program("@include <owl> .\n(?s ex:q ?e) :- (?s ex:p ?o).");
+    assert!(uses_program(&owl_existential));
+    assert!(!owl_program(&owl_existential));
+    let e = check_program_includes(&owl_existential)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("cannot include <owl>"), "{e}");
+
+    // A standalone range-restricted triple-only `:-` clause does not set `uses_program`.
+    let plain_datalog = program("(?s ex:q ?o) :- (?s ex:p ?o).");
+    assert!(!uses_program(&plain_datalog));
+}
+
+#[test]
+fn mixed_question_and_bang_existentials_round_trip_identically() {
+    // P2-9 regression: mixed `?a`, `!b`, `!a` spellings in one head must record
+    // `Rule::existentials` in canonical head-appearance order so `rules_text` ->
+    // `parse_rules` produces identical `Rule` metadata.
+    let rs = program(
+        "(?x ex:r1 ?a), (?x ex:r2 !b), (?a ex:r3 !a) :- (?x rdf:type ex:C).
+         [br: (?x rdf:type ex:C) -> (?x ex:r1 ?a) (?x ex:r2 !b) (?a ex:r3 !a)]",
+    );
+    assert_eq!(rs.len(), 2);
+    assert_eq!(rs[0].existentials, vec!["a", "b"]);
+    assert_eq!(rs[1].existentials, vec!["a", "b"]);
+
+    let printed = rules_text(&rs);
+    let again = parse_rules(&printed).unwrap();
+    assert_eq!(rs.len(), again.len());
+    for (a, b) in rs.iter().zip(&again) {
+        assert_eq!(a.to_string(), b.to_string());
+        assert_eq!(a.datalog, b.datalog);
+        assert_eq!(a.existentials, b.existentials);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.head, b.head);
+    }
 }

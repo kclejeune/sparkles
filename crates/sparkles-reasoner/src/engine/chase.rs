@@ -24,19 +24,61 @@ use super::{
 use crate::ChaseMode;
 use crate::budget::{BudgetFailure, table_bytes, table_grown};
 use crate::builtins::HeadAction;
-use crate::facts::Memo;
+use crate::facts::{BaseCursor, Memo};
 use crate::graph::{Graph, Triple};
 use crate::ir::lower::{ChaseHead, ChaseRule, NIL};
-use crate::terms::Terms;
+use crate::terms::{CHASE_NULL, LocalTerm, SKOLEM_BNODE, TAIL, Terms};
+use crate::tier::CandsCursor;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use sparkles_core::id::{Id, Tag};
 use std::cmp::Ordering as CmpOrdering;
 use std::mem::size_of;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 type FrontierTuple = SmallVec<[u64; 4]>;
+
+const BASE_BATCH: usize = 8;
+
+#[cfg(test)]
+type BaseMeterHook = Box<dyn FnMut(u64) + Send>;
+
+#[cfg(test)]
+static WITNESS_BASE_METER_HOOK: Mutex<Option<BaseMeterHook>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_witness_base_meter_hook(hook: Option<BaseMeterHook>) {
+    *WITNESS_BASE_METER_HOOK.lock().unwrap() = hook;
+}
+
+fn reserve_vec_charged<T>(
+    v: &mut Vec<T>,
+    held: &mut Held,
+    additional: usize,
+) -> Result<(), BudgetFailure> {
+    let need = v
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+    if need <= v.capacity() {
+        return Ok(());
+    }
+    let old_cap = v.capacity();
+    let next = need.max(old_cap.saturating_mul(2)).max(8);
+    let next_bytes = next
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+    held.try_grow(next_bytes)?;
+    v.reserve_exact(next - v.len());
+    held.shrink(old_cap.saturating_mul(size_of::<T>()));
+    let spare = v.capacity().saturating_sub(next);
+    if spare > 0 {
+        held.grow(spare.saturating_mul(size_of::<T>()))?;
+    }
+    Ok(())
+}
 
 /// Run one stratum containing existential rules (`chase`) and optional non-existential
 /// rules (`datalog`) to its fixpoint. Returns the updated total iteration count.
@@ -239,6 +281,7 @@ fn collect_frontiers(
     let abort = AtomicBool::new(false);
     let split_min = rayon::current_num_threads().max(1) * 4;
     let mut work: Vec<Item<'_>> = Vec::new();
+    let mut work_held = Held::new(&limits.budget);
     let mut split_held = Held::new(&limits.budget);
 
     for (_, p) in tasks {
@@ -277,11 +320,13 @@ fn collect_frontiers(
                 }
             }
             if let Some((items, held)) = best {
+                reserve_vec_charged(&mut work, &mut work_held, items.len()).map_err(memory)?;
                 work.extend(items);
                 split_held.absorb(held);
                 continue;
             }
         }
+        reserve_vec_charged(&mut work, &mut work_held, first.len()).map_err(memory)?;
         work.extend(first.into_iter().map(|f| Item {
             ri: 0,
             steps: p.as_slice(),
@@ -295,6 +340,11 @@ fn collect_frontiers(
     let empty_matched = AtomicBool::new(false);
     let spilled_bytes = if cr.frontier.len() > 4 {
         cr.frontier.len() * size_of::<u64>()
+    } else {
+        0
+    };
+    let buf_bytes = if cr.body.nvars > 16 {
+        cr.body.nvars * size_of::<u64>()
     } else {
         0
     };
@@ -312,32 +362,51 @@ fn collect_frontiers(
         let mut local_out: Vec<FrontierTuple> = Vec::new();
         let mut matched_empty = false;
 
+        // Pre-admit reusable wide frontier probe buffer and bindings buffer before allocating.
+        let probe_bytes = if empty_frontier { 0 } else { spilled_bytes };
+        if let Err(e) = local_held.try_grow(probe_bytes.saturating_add(buf_bytes)) {
+            abort.store(true, Ordering::Relaxed);
+            return (Vec::new(), Held::new(&limits.budget), Some(e.into()));
+        }
+        let mut probe_key: FrontierTuple = if probe_bytes > 0 {
+            FrontierTuple::with_capacity(cr.frontier.len())
+        } else {
+            FrontierTuple::new()
+        };
+
         let mut sink = |b: &[u64]| -> anyhow::Result<bool> {
             if empty_frontier {
                 matched_empty = true;
                 empty_matched.store(true, Ordering::Relaxed);
                 return Ok(false);
             }
-            let mut key: FrontierTuple = FrontierTuple::with_capacity(cr.frontier.len());
+            probe_key.clear();
             for &v in &cr.frontier {
-                key.push(b[v]);
+                probe_key.push(b[v]);
             }
-            if local_seen.contains(&key) {
+            if local_seen.contains(&probe_key) {
                 return Ok(true);
             }
-            // Charge hash-table growth before inserting into `local_seen`.
+            // Charge spilled key storage AND hash-table growth BEFORE allocating/inserting.
+            if spilled_bytes > 0 {
+                local_held.try_grow(spilled_bytes)?;
+            }
             let (cap, len) = (local_seen.capacity(), local_seen.len());
             if len == cap {
                 let next = table_bytes(table_grown(cap, len, 1), size_of::<FrontierTuple>());
-                local_held.try_grow(next)?;
+                if let Err(e) = local_held.try_grow(next) {
+                    if spilled_bytes > 0 {
+                        local_held.shrink(spilled_bytes.min(local_held.bytes()));
+                    }
+                    return Err(e.into());
+                }
                 local_seen.reserve(1);
                 local_held.shrink(table_bytes(cap, size_of::<FrontierTuple>()) + next);
                 let new_cap = local_seen.capacity();
                 local_held.grow(table_bytes(new_cap, size_of::<FrontierTuple>()))?;
             }
-            if spilled_bytes > 0 {
-                local_held.try_grow(spilled_bytes)?;
-            }
+            let mut key: FrontierTuple = FrontierTuple::with_capacity(cr.frontier.len());
+            key.extend_from_slice(&probe_key);
             local_seen.insert(key);
             Ok(true)
         };
@@ -377,11 +446,21 @@ fn collect_frontiers(
         }
         let err = ev.err.take();
         drop(ev);
+        drop(buf);
+        drop(probe_key);
+        let scratch_bytes = probe_bytes.saturating_add(buf_bytes);
+        if scratch_bytes > 0 {
+            local_held.shrink(scratch_bytes.min(local_held.bytes()));
+        }
         if err.is_some() {
             abort.store(true, Ordering::Relaxed);
             return (Vec::new(), Held::new(&limits.budget), err);
         }
         if matched_empty {
+            if let Err(e) = local_held.try_grow(size_of::<FrontierTuple>()) {
+                abort.store(true, Ordering::Relaxed);
+                return (Vec::new(), Held::new(&limits.budget), Some(e.into()));
+            }
             return (vec![FrontierTuple::new()], local_held, None);
         }
         if !local_seen.is_empty() {
@@ -395,11 +474,16 @@ fn collect_frontiers(
             local_out = Vec::with_capacity(n);
             local_out.extend(local_seen.drain());
             drop(local_seen);
-            local_held.shrink(set_bytes);
+            local_held.shrink(set_bytes.min(local_held.bytes()));
         }
         (local_out, local_held, None)
     };
 
+    let parts_held = Held::try_new_exact(
+        &limits.budget,
+        work.len().saturating_mul(size_of::<WorkerResult>()),
+    )
+    .map_err(memory)?;
     let parts: Vec<WorkerResult> = if work.is_empty() {
         Vec::new()
     } else if work.len() == 1 {
@@ -407,12 +491,21 @@ fn collect_frontiers(
     } else {
         work.par_iter().map(eval_item).collect()
     };
+    drop(work);
+    drop(work_held);
     drop(split_held);
 
     if limits.stopped() {
         return Err(limits.stop_error());
     }
 
+    let part_vecs_held = Held::try_new_exact(
+        &limits.budget,
+        parts
+            .len()
+            .saturating_mul(size_of::<(Vec<FrontierTuple>, Held)>()),
+    )
+    .map_err(memory)?;
     let mut total = 0usize;
     let mut part_vecs: Vec<(Vec<FrontierTuple>, Held)> = Vec::with_capacity(parts.len());
     for (v, h, err) in parts {
@@ -425,16 +518,23 @@ fn collect_frontiers(
         total = total.saturating_add(v.len());
         part_vecs.push((v, h));
     }
+    drop(parts_held);
 
     if empty_frontier {
+        drop(part_vecs);
+        drop(part_vecs_held);
         return if total > 0 {
-            Ok((vec![FrontierTuple::new()], Held::new(&limits.budget)))
+            let h =
+                Held::try_new_exact(&limits.budget, size_of::<FrontierTuple>()).map_err(memory)?;
+            Ok((vec![FrontierTuple::new()], h))
         } else {
             Ok((Vec::new(), Held::new(&limits.budget)))
         };
     }
 
     if total == 0 {
+        drop(part_vecs);
+        drop(part_vecs_held);
         return Ok((Vec::new(), Held::new(&limits.budget)));
     }
 
@@ -452,6 +552,7 @@ fn collect_frontiers(
         h.shrink(vec_cap_bytes.min(h.bytes()));
         drop(h);
     }
+    drop(part_vecs_held);
 
     // Sort deterministically across 1, 4, and 16 threads, then deduplicate.
     frontiers.sort_unstable_by(|a, b| cmp_frontier(terms, a, b));
@@ -466,8 +567,98 @@ fn collect_frontiers(
 
 #[inline]
 fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
+    cmp_term_id_depth(terms, a, b, 0)
+}
+
+fn cmp_u64_slice_canonical(terms: &Terms, a: &[u8], b: &[u8], depth: usize) -> CmpOrdering {
+    let (wa, _) = a.as_chunks::<8>();
+    let (wb, _) = b.as_chunks::<8>();
+    for (xa, xb) in wa.iter().zip(wb.iter()) {
+        let ord = cmp_term_id_depth(
+            terms,
+            u64::from_le_bytes(*xa),
+            u64::from_le_bytes(*xb),
+            depth + 1,
+        );
+        if ord != CmpOrdering::Equal {
+            return ord;
+        }
+    }
+    wa.len().cmp(&wb.len()).then_with(|| a.cmp(b))
+}
+
+fn local_rank(t: Option<&LocalTerm>) -> u8 {
+    match t {
+        Some(LocalTerm::Key(_)) => 0,
+        Some(LocalTerm::RuleBNode(_)) => 1,
+        Some(LocalTerm::KeyedBNode(_)) => 2,
+        Some(LocalTerm::Tail(_)) => 3,
+        Some(LocalTerm::BNode) => 4,
+        None => 5,
+    }
+}
+
+fn cmp_keyed_bnode(terms: &Terms, ka: &[u8], kb: &[u8], depth: usize) -> CmpOrdering {
+    let kind_of = |k: &[u8]| -> u8 {
+        if k.starts_with(SKOLEM_BNODE) {
+            0
+        } else if k.starts_with(CHASE_NULL) {
+            1
+        } else {
+            2
+        }
+    };
+    let (ta, tb) = (kind_of(ka), kind_of(kb));
+    if ta != tb {
+        return ta.cmp(&tb);
+    }
+    match ta {
+        0 => cmp_u64_slice_canonical(
+            terms,
+            &ka[SKOLEM_BNODE.len()..],
+            &kb[SKOLEM_BNODE.len()..],
+            depth,
+        ),
+        1 => {
+            let ra = &ka[CHASE_NULL.len()..];
+            let rb = &kb[CHASE_NULL.len()..];
+            if ra.len() >= 16 && rb.len() >= 16 {
+                let rule_a = u64::from_le_bytes(ra[0..8].try_into().unwrap());
+                let rule_b = u64::from_le_bytes(rb[0..8].try_into().unwrap());
+                let ex_a = u64::from_le_bytes(ra[8..16].try_into().unwrap());
+                let ex_b = u64::from_le_bytes(rb[8..16].try_into().unwrap());
+                (rule_a, ex_a)
+                    .cmp(&(rule_b, ex_b))
+                    .then_with(|| cmp_u64_slice_canonical(terms, &ra[16..], &rb[16..], depth))
+            } else {
+                ka.cmp(kb)
+            }
+        }
+        _ => ka.cmp(kb),
+    }
+}
+
+fn cmp_tail_key(terms: &Terms, ka: &[u8], kb: &[u8], depth: usize) -> CmpOrdering {
+    let (Some(ra), Some(rb)) = (ka.strip_prefix(TAIL), kb.strip_prefix(TAIL)) else {
+        return ka.cmp(kb);
+    };
+    if ra.len() >= 8 && rb.len() >= 8 {
+        let rel_a = u64::from_le_bytes(ra[0..8].try_into().unwrap());
+        let rel_b = u64::from_le_bytes(rb[0..8].try_into().unwrap());
+        rel_a
+            .cmp(&rel_b)
+            .then_with(|| cmp_u64_slice_canonical(terms, &ra[8..], &rb[8..], depth))
+    } else {
+        ka.cmp(kb)
+    }
+}
+
+fn cmp_term_id_depth(terms: &Terms, a: u64, b: u64, depth: usize) -> CmpOrdering {
     if a == b {
         return CmpOrdering::Equal;
+    }
+    if depth >= 32 {
+        return a.cmp(&b);
     }
     let la = Id(a).tag() == Tag::Local;
     let lb = Id(b).tag() == Tag::Local;
@@ -475,12 +666,25 @@ fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
         (false, false) => a.cmp(&b),
         (false, true) => CmpOrdering::Less,
         (true, false) => CmpOrdering::Greater,
-        (true, true) => match (terms.local_key(a), terms.local_key(b)) {
-            (Some(ka), Some(kb)) => ka.cmp(kb).then_with(|| a.cmp(&b)),
-            (Some(_), None) => CmpOrdering::Less,
-            (None, Some(_)) => CmpOrdering::Greater,
-            (None, None) => a.cmp(&b),
-        },
+        (true, true) => {
+            let ta = terms.local_ref(a);
+            let tb = terms.local_ref(b);
+            let rank_ord = local_rank(ta).cmp(&local_rank(tb));
+            if rank_ord != CmpOrdering::Equal {
+                return rank_ord;
+            }
+            match (ta, tb) {
+                (Some(LocalTerm::Key(ka)), Some(LocalTerm::Key(kb)))
+                | (Some(LocalTerm::RuleBNode(ka)), Some(LocalTerm::RuleBNode(kb))) => ka.cmp(kb),
+                (Some(LocalTerm::KeyedBNode(ka)), Some(LocalTerm::KeyedBNode(kb))) => {
+                    cmp_keyed_bnode(terms, ka, kb, depth)
+                }
+                (Some(LocalTerm::Tail(ka)), Some(LocalTerm::Tail(kb))) => {
+                    cmp_tail_key(terms, ka, kb, depth)
+                }
+                _ => a.cmp(&b),
+            }
+        }
     }
 }
 
@@ -502,7 +706,7 @@ fn filter_unsatisfied_frontiers(
     cr: &ChaseRule,
     terms: &Terms,
     limits: &Limits,
-    frontiers: Vec<FrontierTuple>,
+    mut frontiers: Vec<FrontierTuple>,
     frontiers_held: &mut Held,
     iteration: usize,
 ) -> anyhow::Result<Vec<FrontierTuple>> {
@@ -516,37 +720,55 @@ fn filter_unsatisfied_frontiers(
     };
 
     let abort = AtomicBool::new(false);
-    let check_one = |f: &FrontierTuple| -> anyhow::Result<bool> {
-        if abort.load(Ordering::Relaxed) || limits.stopped() {
-            return Err(limits.stop_error());
-        }
-        let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
-        match probe.has_witness(f) {
-            Ok(yes) => Ok(yes),
-            Err(e) => {
-                abort.store(true, Ordering::Relaxed);
-                Err(e)
-            }
-        }
-    };
-
-    let flags_bytes = frontiers.len().saturating_mul(size_of::<bool>());
+    // Charge a single compact `Vec<u8>` flag array (1 byte per frontier) + shared error
+    // slot so the parallel path allocates zero unmetered `Vec<anyhow::Result<bool>>`.
+    let flags_bytes = frontiers.len().saturating_mul(size_of::<u8>());
     let flags_held = Held::try_new_exact(&limits.budget, flags_bytes).map_err(memory)?;
+    let mut satisfied: Vec<u8> = vec![0u8; frontiers.len()];
 
-    let satisfied: Vec<bool> = if frontiers.len() >= 64 && rayon::current_num_threads() > 1 {
-        let res: Vec<anyhow::Result<bool>> = frontiers.par_iter().map(check_one).collect();
-        let mut flags = Vec::with_capacity(res.len());
-        for r in res {
-            flags.push(r?);
+    if frontiers.len() >= 64 && rayon::current_num_threads() > 1 {
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        frontiers
+            .par_iter()
+            .zip(satisfied.par_iter_mut())
+            .for_each(|(f, slot)| {
+                if abort.load(Ordering::Relaxed) || limits.stopped() {
+                    abort.store(true, Ordering::Relaxed);
+                    return;
+                }
+                let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
+                match probe.has_witness(f) {
+                    Ok(yes) => *slot = u8::from(yes),
+                    Err(e) => {
+                        abort.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                }
+            });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m),
+                None => e,
+            });
         }
-        flags
     } else {
-        let mut flags = Vec::with_capacity(frontiers.len());
-        for f in &frontiers {
-            flags.push(check_one(f)?);
+        for (f, slot) in frontiers.iter().zip(satisfied.iter_mut()) {
+            if limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
+            let yes = probe
+                .has_witness(f)
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m),
+                    None => e,
+                })?;
+            *slot = u8::from(yes);
         }
-        flags
-    };
+    }
 
     if limits.stopped() {
         return Err(limits.stop_error());
@@ -557,29 +779,147 @@ fn filter_unsatisfied_frontiers(
     } else {
         0
     };
-    let mut kept = Vec::new();
-    let keep_count = satisfied.iter().filter(|&&yes| !yes).count();
-    let kept_bytes = keep_count.saturating_mul(size_of::<FrontierTuple>());
-    let old_cap_bytes = frontiers
-        .capacity()
-        .saturating_mul(size_of::<FrontierTuple>());
-    frontiers_held.try_grow(kept_bytes).map_err(memory)?;
-    kept.reserve_exact(keep_count);
-    let mut dropped = 0usize;
-    for (f, yes) in frontiers.into_iter().zip(satisfied) {
-        if !yes {
-            kept.push(f);
-        } else {
-            dropped += 1;
+    let mut idx = 0usize;
+    frontiers.retain(|_| {
+        let keep = satisfied[idx] == 0;
+        idx += 1;
+        keep
+    });
+    let dropped = satisfied.len() - frontiers.len();
+    drop(satisfied);
+    drop(flags_held);
+    if frontiers.is_empty() {
+        frontiers = Vec::new();
+        frontiers_held.shrink(frontiers_held.bytes());
+    } else if dropped > 0 && spilled_bytes > 0 {
+        frontiers_held.shrink(
+            dropped
+                .saturating_mul(spilled_bytes)
+                .min(frontiers_held.bytes()),
+        );
+    }
+    Ok(frontiers)
+}
+
+/// Base-tier resumable batch scan state inside an iterative witness probe frame.
+struct BaseScanState {
+    cursor: BaseCursor,
+    buf: [Triple; BASE_BATCH],
+    len: u8,
+    pos: u8,
+}
+
+enum FrameIter<'g> {
+    Rel1 {
+        key: u64,
+        a0: Slot,
+        cursor: CandsCursor<'g>,
+    },
+    Rel2 {
+        key: u64,
+        a0: Slot,
+        a1: Slot,
+        cursor: CandsCursor<'g>,
+    },
+    RelNTailBound {
+        key: u64,
+        h: u64,
+        a0: Slot,
+        cursor: CandsCursor<'g>,
+    },
+    RelNScan {
+        key: u64,
+        a0: Slot,
+        cursor: CandsCursor<'g>,
+    },
+    Triple {
+        sa: Slot,
+        pa: Slot,
+        oa: Slot,
+        s: Option<u64>,
+        p: Option<u64>,
+        o: Option<u64>,
+        derived: Option<CandsCursor<'g>>,
+        base: Option<Box<BaseScanState>>,
+    },
+}
+
+struct ProbeFrame<'g> {
+    idx: usize,
+    newly: SmallVec<[usize; 4]>,
+    cursor_extra_bytes: usize,
+    newly_extra_bytes: usize,
+    base_extra_bytes: usize,
+    iter: FrameIter<'g>,
+}
+
+impl ProbeFrame<'_> {
+    fn new(idx: usize, iter: FrameIter<'_>) -> ProbeFrame<'_> {
+        let cursor_extra_bytes = match &iter {
+            FrameIter::Rel1 { cursor, .. }
+            | FrameIter::Rel2 { cursor, .. }
+            | FrameIter::RelNTailBound { cursor, .. }
+            | FrameIter::RelNScan { cursor, .. } => cursor.spilled_bytes(),
+            FrameIter::Triple { derived, .. } => {
+                derived.as_ref().map_or(0, CandsCursor::spilled_bytes)
+            }
+        };
+        ProbeFrame {
+            idx,
+            newly: SmallVec::new(),
+            cursor_extra_bytes,
+            newly_extra_bytes: 0,
+            base_extra_bytes: 0,
+            iter,
         }
     }
-    drop(flags_held);
-    frontiers_held.shrink(
-        old_cap_bytes
-            .saturating_add(dropped.saturating_mul(spilled_bytes))
-            .min(frontiers_held.bytes()),
-    );
-    Ok(kept)
+}
+
+enum EnterOutcome {
+    Matched,
+    Failed,
+    Pushed,
+}
+
+enum AdvanceOutcome {
+    Bound,
+    Exhausted,
+    Stopped,
+}
+
+fn push_probe_frame<'g>(
+    stack: &mut Vec<ProbeFrame<'g>>,
+    held: &mut Held,
+    frame: ProbeFrame<'g>,
+) -> Result<(), BudgetFailure> {
+    let extra = frame.cursor_extra_bytes;
+    if extra > 0 {
+        held.try_grow(extra)?;
+    }
+    if let Err(e) = reserve_vec_charged(stack, held, 1) {
+        if extra > 0 {
+            held.shrink(extra.min(held.bytes()));
+        }
+        return Err(e);
+    }
+    stack.push(frame);
+    Ok(())
+}
+
+fn sync_newly_charge(frame: &mut ProbeFrame<'_>, held: &mut Held) -> Result<(), BudgetFailure> {
+    let live = if frame.newly.spilled() {
+        frame.newly.capacity().saturating_mul(size_of::<usize>())
+    } else {
+        0
+    };
+    if live > frame.newly_extra_bytes {
+        held.try_grow(live - frame.newly_extra_bytes)?;
+        frame.newly_extra_bytes = live;
+    } else if live < frame.newly_extra_bytes {
+        held.shrink((frame.newly_extra_bytes - live).min(held.bytes()));
+        frame.newly_extra_bytes = live;
+    }
+    Ok(())
 }
 
 /// Read-only conjunctive witness probe for one frontier tuple in restricted chase mode.
@@ -652,7 +992,7 @@ impl<'a> WitnessProbe<'a> {
     }
 
     #[inline(always)]
-    fn unify_slot(s: Slot, v: u64, b: &mut [u64], newly: &mut SmallVec<[usize; 8]>) -> bool {
+    fn unify_slot(s: Slot, v: u64, b: &mut [u64], newly: &mut SmallVec<[usize; 4]>) -> bool {
         match s {
             Slot::Const(c) => c == v,
             Slot::Any => true,
@@ -669,6 +1009,12 @@ impl<'a> WitnessProbe<'a> {
     }
 
     fn has_witness(&mut self, frontier: &[u64]) -> anyhow::Result<bool> {
+        let b_bytes = if self.cr.body.nvars > 16 {
+            self.cr.body.nvars.saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
+        let _b_held = Held::try_new_exact(&self.limits.budget, b_bytes)?;
         let mut b: SmallVec<[u64; 16]> = smallvec::smallvec![0u64; self.cr.body.nvars];
         for (&v, &val) in self.cr.frontier.iter().zip(frontier.iter()) {
             b[v] = val;
@@ -677,7 +1023,7 @@ impl<'a> WitnessProbe<'a> {
             if self.poll_stop() {
                 return Err(self.limits.stop_error());
             }
-            let ok = self.satisfies_component(&comp.atoms, 0, &mut b);
+            let ok = self.satisfies_component(&comp.atoms, &mut b);
             if let Some(e) = self.err.take() {
                 return Err(e);
             }
@@ -691,257 +1037,262 @@ impl<'a> WitnessProbe<'a> {
         Ok(true)
     }
 
-    fn satisfies_component(&mut self, atoms: &[usize], idx: usize, b: &mut [u64]) -> bool {
-        if self.poll_stop() {
-            return false;
+    /// Iteratively check whether `atoms` can be simultaneously satisfied using an explicit,
+    /// budget-metered backtracking stack (zero native recursion).
+    fn satisfies_component(&mut self, atoms: &[usize], b: &mut [u64]) -> bool {
+        let mut stack: Vec<ProbeFrame<'a>> = Vec::new();
+        let mut stack_held = Held::new(&self.limits.budget);
+        let mut next_idx: Option<usize> = Some(0);
+
+        let result = loop {
+            if self.poll_stop() {
+                break false;
+            }
+            if let Some(idx) = next_idx.take() {
+                if idx == atoms.len() {
+                    break true;
+                }
+                match self.enter_atom(atoms[idx], idx, b, &mut stack, &mut stack_held) {
+                    EnterOutcome::Matched => {
+                        next_idx = Some(idx + 1);
+                    }
+                    EnterOutcome::Failed | EnterOutcome::Pushed => {}
+                }
+                continue;
+            }
+
+            let Some(top) = stack.last_mut() else {
+                break false;
+            };
+            for &v in &top.newly {
+                b[v] = 0;
+            }
+            top.newly.clear();
+
+            let head = &self.cr.heads[atoms[top.idx]];
+            match self.advance_frame(top, head, b, &mut stack_held) {
+                AdvanceOutcome::Bound => {
+                    if let Err(e) = sync_newly_charge(top, &mut stack_held) {
+                        self.err.get_or_insert(e.into());
+                        self.stopped = true;
+                        break false;
+                    }
+                    next_idx = Some(top.idx + 1);
+                }
+                AdvanceOutcome::Exhausted => {
+                    let popped = stack.pop().unwrap();
+                    let extra = popped
+                        .cursor_extra_bytes
+                        .saturating_add(popped.newly_extra_bytes)
+                        .saturating_add(popped.base_extra_bytes);
+                    drop(popped);
+                    if extra > 0 {
+                        stack_held.shrink(extra.min(stack_held.bytes()));
+                    }
+                }
+                AdvanceOutcome::Stopped => {
+                    break false;
+                }
+            }
+        };
+
+        for frame in stack.iter().rev() {
+            for &v in &frame.newly {
+                b[v] = 0;
+            }
         }
-        if idx == atoms.len() {
-            return true;
+        drop(stack);
+        drop(stack_held);
+        result
+    }
+
+    fn push_frame(
+        &mut self,
+        stack: &mut Vec<ProbeFrame<'a>>,
+        stack_held: &mut Held,
+        frame: ProbeFrame<'a>,
+    ) -> EnterOutcome {
+        match push_probe_frame(stack, stack_held, frame) {
+            Ok(()) => EnterOutcome::Pushed,
+            Err(e) => {
+                self.err.get_or_insert(e.into());
+                self.stopped = true;
+                EnterOutcome::Failed
+            }
         }
-        let head = &self.cr.heads[atoms[idx]];
+    }
+
+    fn enter_atom(
+        &mut self,
+        head_idx: usize,
+        idx: usize,
+        b: &[u64],
+        stack: &mut Vec<ProbeFrame<'a>>,
+        stack_held: &mut Held,
+    ) -> EnterOutcome {
+        let head = &self.cr.heads[head_idx];
         match head {
             ChaseHead::Rel0 { key } => {
                 if self.g.position(&[NIL, *key, NIL]).is_some() {
-                    self.satisfies_component(atoms, idx + 1, b)
+                    EnterOutcome::Matched
                 } else {
-                    false
+                    EnterOutcome::Failed
                 }
             }
             ChaseHead::Rel1 { key, a0 } => {
                 if let Some(sv) = Self::opt(*a0, b) {
                     if self.g.position(&[sv, *key, NIL]).is_some() {
-                        self.satisfies_component(atoms, idx + 1, b)
+                        EnterOutcome::Matched
                     } else {
-                        false
+                        EnterOutcome::Failed
                     }
                 } else {
-                    let cands = self.g.cands(None, Some(*key), Some(NIL), 0, self.g.len());
-                    let mut found = false;
-                    cands.try_each(|row| {
-                        if self.poll_stop() {
-                            return false;
-                        }
-                        if self.has_dead && !self.g.alive(row) {
-                            return true;
-                        }
-                        let t = self.g.triple(row);
-                        if t[1] != *key || t[2] != NIL {
-                            return true;
-                        }
-                        let mut newly = SmallVec::<[usize; 8]>::new();
-                        if Self::unify_slot(*a0, t[0], b, &mut newly)
-                            && self.satisfies_component(atoms, idx + 1, b)
-                        {
-                            found = true;
-                        }
-                        for &v in &newly {
-                            b[v] = 0;
-                        }
-                        !found && !self.stopped
-                    });
-                    found
+                    let cursor = self
+                        .g
+                        .cands(None, Some(*key), Some(NIL), 0, self.g.len())
+                        .into_cursor();
+                    self.push_frame(
+                        stack,
+                        stack_held,
+                        ProbeFrame::new(
+                            idx,
+                            FrameIter::Rel1 {
+                                key: *key,
+                                a0: *a0,
+                                cursor,
+                            },
+                        ),
+                    )
                 }
             }
             ChaseHead::Rel2 { key, a0, a1 } => {
                 let (s, o) = (Self::opt(*a0, b), Self::opt(*a1, b));
                 if let (Some(sv), Some(ov)) = (s, o) {
                     if self.g.position(&[sv, *key, ov]).is_some() {
-                        self.satisfies_component(atoms, idx + 1, b)
+                        EnterOutcome::Matched
                     } else {
-                        false
+                        EnterOutcome::Failed
                     }
                 } else {
-                    let cands = self.g.cands(s, Some(*key), o, 0, self.g.len());
-                    let mut found = false;
-                    cands.try_each(|row| {
-                        if self.poll_stop() {
-                            return false;
-                        }
-                        if self.has_dead && !self.g.alive(row) {
-                            return true;
-                        }
-                        let t = self.g.triple(row);
-                        if t[1] != *key {
-                            return true;
-                        }
-                        let mut newly = SmallVec::<[usize; 8]>::new();
-                        let ok = Self::unify_slot(*a0, t[0], b, &mut newly)
-                            && Self::unify_slot(*a1, t[2], b, &mut newly);
-                        if ok && self.satisfies_component(atoms, idx + 1, b) {
-                            found = true;
-                        }
-                        for &v in &newly {
-                            b[v] = 0;
-                        }
-                        !found && !self.stopped
-                    });
-                    found
+                    let cursor = self
+                        .g
+                        .cands(s, Some(*key), o, 0, self.g.len())
+                        .into_cursor();
+                    self.push_frame(
+                        stack,
+                        stack_held,
+                        ProbeFrame::new(
+                            idx,
+                            FrameIter::Rel2 {
+                                key: *key,
+                                a0: *a0,
+                                a1: *a1,
+                                cursor,
+                            },
+                        ),
+                    )
                 }
             }
             ChaseHead::RelN { key, a0, tail } => {
                 let tail_bound = tail.iter().all(|&s| Self::opt(s, b).is_some());
                 if tail_bound {
+                    let cols_bytes = if tail.len() > 8 {
+                        tail.len().saturating_mul(size_of::<u64>())
+                    } else {
+                        0
+                    };
+                    let _cols_held = match Held::try_new_exact(&self.limits.budget, cols_bytes) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return EnterOutcome::Failed;
+                        }
+                    };
                     let cols: SmallVec<[u64; 8]> =
                         tail.iter().map(|&s| Self::opt(s, b).unwrap()).collect();
                     let Some(h) = self.terms.find_tail(*key, &cols) else {
-                        return false;
+                        return EnterOutcome::Failed;
                     };
                     if let Some(sv) = Self::opt(*a0, b) {
                         if self.g.position(&[sv, *key, h]).is_some() {
-                            self.satisfies_component(atoms, idx + 1, b)
+                            EnterOutcome::Matched
                         } else {
-                            false
+                            EnterOutcome::Failed
                         }
                     } else {
-                        let cands = self.g.cands(None, Some(*key), Some(h), 0, self.g.len());
-                        let mut found = false;
-                        cands.try_each(|row| {
-                            if self.poll_stop() {
-                                return false;
-                            }
-                            if self.has_dead && !self.g.alive(row) {
-                                return true;
-                            }
-                            let t = self.g.triple(row);
-                            if t[1] != *key || t[2] != h {
-                                return true;
-                            }
-                            let mut newly = SmallVec::<[usize; 8]>::new();
-                            if Self::unify_slot(*a0, t[0], b, &mut newly)
-                                && self.satisfies_component(atoms, idx + 1, b)
-                            {
-                                found = true;
-                            }
-                            for &v in &newly {
-                                b[v] = 0;
-                            }
-                            !found && !self.stopped
-                        });
-                        found
+                        let cursor = self
+                            .g
+                            .cands(None, Some(*key), Some(h), 0, self.g.len())
+                            .into_cursor();
+                        self.push_frame(
+                            stack,
+                            stack_held,
+                            ProbeFrame::new(
+                                idx,
+                                FrameIter::RelNTailBound {
+                                    key: *key,
+                                    h,
+                                    a0: *a0,
+                                    cursor,
+                                },
+                            ),
+                        )
                     }
                 } else {
                     let s = Self::opt(*a0, b);
-                    let cands = self.g.cands(s, Some(*key), None, 0, self.g.len());
-                    let mut found = false;
-                    cands.try_each(|row| {
-                        if self.poll_stop() {
-                            return false;
-                        }
-                        if self.has_dead && !self.g.alive(row) {
-                            return true;
-                        }
-                        let t = self.g.triple(row);
-                        if t[1] != *key {
-                            return true;
-                        }
-                        let Some((k2, cols)) = self.terms.tail(t[2]) else {
-                            return true;
-                        };
-                        if k2 != *key {
-                            return true;
-                        }
-                        let mut newly = SmallVec::<[usize; 8]>::new();
-                        let mut ok = Self::unify_slot(*a0, t[0], b, &mut newly);
-                        if ok {
-                            let mut count = 0usize;
-                            for (slot, val) in tail.iter().zip(cols) {
-                                count += 1;
-                                if !Self::unify_slot(*slot, val, b, &mut newly) {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if count != tail.len() {
-                                ok = false;
-                            }
-                        }
-                        if ok && self.satisfies_component(atoms, idx + 1, b) {
-                            found = true;
-                        }
-                        for &v in &newly {
-                            b[v] = 0;
-                        }
-                        !found && !self.stopped
-                    });
-                    found
+                    let cursor = self
+                        .g
+                        .cands(s, Some(*key), None, 0, self.g.len())
+                        .into_cursor();
+                    self.push_frame(
+                        stack,
+                        stack_held,
+                        ProbeFrame::new(
+                            idx,
+                            FrameIter::RelNScan {
+                                key: *key,
+                                a0: *a0,
+                                cursor,
+                            },
+                        ),
+                    )
                 }
             }
             ChaseHead::Triple([sa, pa, oa]) => {
                 let (s, p, o) = (Self::opt(*sa, b), Self::opt(*pa, b), Self::opt(*oa, b));
                 if let (Some(sv), Some(pv), Some(ov)) = (s, p, o) {
                     match self.g.try_contains(&[sv, pv, ov]) {
-                        Ok(true) => return self.satisfies_component(atoms, idx + 1, b),
-                        Ok(false) => return false,
+                        Ok(true) => return EnterOutcome::Matched,
+                        Ok(false) => return EnterOutcome::Failed,
                         Err(e) => {
                             self.err.get_or_insert(e);
                             self.stopped = true;
-                            return false;
+                            return EnterOutcome::Failed;
                         }
                     }
                 }
-                // Check derived tier first (in-memory).
-                let cands = self.g.cands(s, p, o, 0, self.g.len());
-                let mut found = false;
-                cands.try_each(|row| {
-                    if self.poll_stop() {
-                        return false;
-                    }
-                    if self.has_dead && !self.g.alive(row) {
-                        return true;
-                    }
-                    let t = self.g.triple(row);
-                    if p.is_none() && self.g.is_hidden(t[1]) {
-                        return true;
-                    }
-                    let mut newly = SmallVec::<[usize; 8]>::new();
-                    let ok = Self::unify_slot(*sa, t[0], b, &mut newly)
-                        && Self::unify_slot(*pa, t[1], b, &mut newly)
-                        && Self::unify_slot(*oa, t[2], b, &mut newly);
-                    if ok && self.satisfies_component(atoms, idx + 1, b) {
-                        found = true;
-                    }
-                    for &v in &newly {
-                        b[v] = 0;
-                    }
-                    !found && !self.stopped
-                });
-                if found || self.stopped {
-                    return found;
-                }
-                // Check base tier (asserted facts).
-                if let Some(base) = self.g.base() {
-                    let mut memo = std::mem::take(&mut self.memo);
-                    let res = base.for_each_with(&mut memo, s, p, o, |t| {
-                        if !self.g.base_triple_visible(&t) {
-                            return true;
-                        }
-                        if self.poll_stop() {
-                            return false;
-                        }
-                        let mut newly = SmallVec::<[usize; 8]>::new();
-                        let ok = Self::unify_slot(*sa, t[0], b, &mut newly)
-                            && Self::unify_slot(*pa, t[1], b, &mut newly)
-                            && Self::unify_slot(*oa, t[2], b, &mut newly);
-                        if ok && self.satisfies_component(atoms, idx + 1, b) {
-                            found = true;
-                        }
-                        for &v in &newly {
-                            b[v] = 0;
-                        }
-                        !found && !self.stopped
-                    });
-                    memo.scans += self.memo.scans;
-                    self.memo = memo;
-                    if let Err(e) = res {
-                        self.err.get_or_insert(e);
-                        self.stopped = true;
-                        return false;
-                    }
-                }
-                found
+                let derived = Some(self.g.cands(s, p, o, 0, self.g.len()).into_cursor());
+                self.push_frame(
+                    stack,
+                    stack_held,
+                    ProbeFrame::new(
+                        idx,
+                        FrameIter::Triple {
+                            sa: *sa,
+                            pa: *pa,
+                            oa: *oa,
+                            s,
+                            p,
+                            o,
+                            derived,
+                            base: None,
+                        },
+                    ),
+                )
             }
             ChaseHead::Action(action, args) => {
-                // All head-action variables are bound by frontier.
+                // All head-action variables are bound by frontier (`ir.rs` enforces this).
                 let vals: SmallVec<[u64; 4]> =
                     args.iter().map(|&s| Self::opt(s, b).unwrap_or(0)).collect();
                 let list_head = match action {
@@ -960,11 +1311,11 @@ impl<'a> WitnessProbe<'a> {
                 memo.scans += self.memo.scans;
                 self.memo = memo;
                 let Some(members) = members else {
-                    return self.satisfies_component(atoms, idx + 1, b);
+                    return EnterOutcome::Matched;
                 };
                 for m in members {
                     if self.poll_stop() {
-                        return false;
+                        return EnterOutcome::Failed;
                     }
                     let t = match action {
                         HeadAction::ListMapAsSubject => [m, vals[1], vals[2]],
@@ -972,15 +1323,260 @@ impl<'a> WitnessProbe<'a> {
                     };
                     match self.g.try_contains(&t) {
                         Ok(true) => {}
-                        Ok(false) => return false,
+                        Ok(false) => return EnterOutcome::Failed,
                         Err(e) => {
                             self.err.get_or_insert(e);
                             self.stopped = true;
-                            return false;
+                            return EnterOutcome::Failed;
                         }
                     }
                 }
-                self.satisfies_component(atoms, idx + 1, b)
+                EnterOutcome::Matched
+            }
+        }
+    }
+
+    fn advance_frame(
+        &mut self,
+        frame: &mut ProbeFrame<'a>,
+        head: &ChaseHead,
+        b: &mut [u64],
+        stack_held: &mut Held,
+    ) -> AdvanceOutcome {
+        match &mut frame.iter {
+            FrameIter::Rel1 { key, a0, cursor } => {
+                while let Some(row) = cursor.next() {
+                    if self.poll_stop() {
+                        return AdvanceOutcome::Stopped;
+                    }
+                    if self.has_dead && !self.g.alive(row) {
+                        continue;
+                    }
+                    let t = self.g.triple(row);
+                    if t[1] != *key || t[2] != NIL {
+                        continue;
+                    }
+                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly) {
+                        return AdvanceOutcome::Bound;
+                    }
+                    for &v in &frame.newly {
+                        b[v] = 0;
+                    }
+                    frame.newly.clear();
+                }
+                AdvanceOutcome::Exhausted
+            }
+            FrameIter::Rel2 {
+                key,
+                a0,
+                a1,
+                cursor,
+            } => {
+                while let Some(row) = cursor.next() {
+                    if self.poll_stop() {
+                        return AdvanceOutcome::Stopped;
+                    }
+                    if self.has_dead && !self.g.alive(row) {
+                        continue;
+                    }
+                    let t = self.g.triple(row);
+                    if t[1] != *key {
+                        continue;
+                    }
+                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly)
+                        && Self::unify_slot(*a1, t[2], b, &mut frame.newly)
+                    {
+                        return AdvanceOutcome::Bound;
+                    }
+                    for &v in &frame.newly {
+                        b[v] = 0;
+                    }
+                    frame.newly.clear();
+                }
+                AdvanceOutcome::Exhausted
+            }
+            FrameIter::RelNTailBound { key, h, a0, cursor } => {
+                while let Some(row) = cursor.next() {
+                    if self.poll_stop() {
+                        return AdvanceOutcome::Stopped;
+                    }
+                    if self.has_dead && !self.g.alive(row) {
+                        continue;
+                    }
+                    let t = self.g.triple(row);
+                    if t[1] != *key || t[2] != *h {
+                        continue;
+                    }
+                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly) {
+                        return AdvanceOutcome::Bound;
+                    }
+                    for &v in &frame.newly {
+                        b[v] = 0;
+                    }
+                    frame.newly.clear();
+                }
+                AdvanceOutcome::Exhausted
+            }
+            FrameIter::RelNScan { key, a0, cursor } => {
+                let ChaseHead::RelN { tail, .. } = head else {
+                    unreachable!("RelNScan frame matches ChaseHead::RelN");
+                };
+                while let Some(row) = cursor.next() {
+                    if self.poll_stop() {
+                        return AdvanceOutcome::Stopped;
+                    }
+                    if self.has_dead && !self.g.alive(row) {
+                        continue;
+                    }
+                    let t = self.g.triple(row);
+                    if t[1] != *key {
+                        continue;
+                    }
+                    let Some((k2, cols)) = self.terms.tail(t[2]) else {
+                        continue;
+                    };
+                    if k2 != *key {
+                        continue;
+                    }
+                    let mut ok = Self::unify_slot(*a0, t[0], b, &mut frame.newly);
+                    if ok {
+                        let mut count = 0usize;
+                        for (slot, val) in tail.iter().zip(cols) {
+                            count += 1;
+                            if !Self::unify_slot(*slot, val, b, &mut frame.newly) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if count != tail.len() {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        return AdvanceOutcome::Bound;
+                    }
+                    for &v in &frame.newly {
+                        b[v] = 0;
+                    }
+                    frame.newly.clear();
+                }
+                AdvanceOutcome::Exhausted
+            }
+            FrameIter::Triple {
+                sa,
+                pa,
+                oa,
+                s,
+                p,
+                o,
+                derived,
+                base,
+            } => {
+                if let Some(cursor) = derived.as_mut() {
+                    while let Some(row) = cursor.next() {
+                        if self.poll_stop() {
+                            return AdvanceOutcome::Stopped;
+                        }
+                        if self.has_dead && !self.g.alive(row) {
+                            continue;
+                        }
+                        let t = self.g.triple(row);
+                        if p.is_none() && self.g.is_hidden(t[1]) {
+                            continue;
+                        }
+                        if Self::unify_slot(*sa, t[0], b, &mut frame.newly)
+                            && Self::unify_slot(*pa, t[1], b, &mut frame.newly)
+                            && Self::unify_slot(*oa, t[2], b, &mut frame.newly)
+                        {
+                            return AdvanceOutcome::Bound;
+                        }
+                        for &v in &frame.newly {
+                            b[v] = 0;
+                        }
+                        frame.newly.clear();
+                    }
+                    *derived = None;
+                }
+
+                let Some(base_tier) = self.g.base() else {
+                    return AdvanceOutcome::Exhausted;
+                };
+                if base.is_none() {
+                    let state_bytes = size_of::<BaseScanState>();
+                    if let Err(e) = stack_held.try_grow(state_bytes) {
+                        self.err.get_or_insert(e.into());
+                        self.stopped = true;
+                        return AdvanceOutcome::Stopped;
+                    }
+                    frame.base_extra_bytes = state_bytes;
+                    *base = Some(Box::new(BaseScanState {
+                        cursor: base_tier.cursor(*s, *p, *o),
+                        buf: [[0u64; 3]; BASE_BATCH],
+                        len: 0,
+                        pos: 0,
+                    }));
+                }
+                let state = base.as_deref_mut().unwrap();
+
+                loop {
+                    while state.pos < state.len {
+                        if self.poll_stop() {
+                            return AdvanceOutcome::Stopped;
+                        }
+                        let t = state.buf[state.pos as usize];
+                        state.pos += 1;
+                        if Self::unify_slot(*sa, t[0], b, &mut frame.newly)
+                            && Self::unify_slot(*pa, t[1], b, &mut frame.newly)
+                            && Self::unify_slot(*oa, t[2], b, &mut frame.newly)
+                        {
+                            return AdvanceOutcome::Bound;
+                        }
+                        for &v in &frame.newly {
+                            b[v] = 0;
+                        }
+                        frame.newly.clear();
+                    }
+
+                    let abort = self.abort;
+                    let limits = self.limits;
+                    let mut meter = |rows: u64| -> anyhow::Result<()> {
+                        #[cfg(test)]
+                        if let Some(hook) = WITNESS_BASE_METER_HOOK.lock().unwrap().as_mut() {
+                            hook(rows);
+                        }
+                        let _ = rows;
+                        if abort.load(Ordering::Relaxed) || limits.stopped() {
+                            return Err(limits.stop_error());
+                        }
+                        Ok(())
+                    };
+                    let mut memo = std::mem::take(&mut self.memo);
+                    let res = base_tier.next_batch_metered(
+                        &mut memo,
+                        &mut state.cursor,
+                        &mut meter,
+                        &mut state.buf,
+                        |t| self.g.base_triple_visible(t),
+                    );
+                    memo.scans += self.memo.scans;
+                    self.memo = memo;
+                    match res {
+                        Ok(0) => return AdvanceOutcome::Exhausted,
+                        Ok(n) => {
+                            state.len = n as u8;
+                            state.pos = 0;
+                        }
+                        Err(e) => {
+                            if self.abort.load(Ordering::Relaxed) || self.limits.stopped() {
+                                self.stopped = true;
+                            } else {
+                                self.err.get_or_insert(e);
+                                self.stopped = true;
+                            }
+                            return AdvanceOutcome::Stopped;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1019,6 +1615,12 @@ fn emit_and_merge(
     let mut new_counted = 0usize;
     let mut new_rels = 0usize;
 
+    let b_bytes = if cr.body.nvars > 16 {
+        cr.body.nvars.saturating_mul(size_of::<u64>())
+    } else {
+        0
+    };
+    let b_held = Held::try_new_exact(&limits.budget, b_bytes).map_err(memory)?;
     let mut b: SmallVec<[u64; 16]> = smallvec::smallvec![0u64; cr.body.nvars];
     let mut list_memo = Memo::default();
 
@@ -1127,6 +1729,7 @@ fn emit_and_merge(
 
     let semi_oblivious = limits.chase_mode == ChaseMode::SemiOblivious;
     let keyed_nulls = semi_oblivious || terms.has_analysis();
+    let has_list_head = cr.heads.iter().any(|h| matches!(h, ChaseHead::Action(..)));
 
     for (fi, f) in frontiers.iter().enumerate() {
         if (fi & 0xFF) == 0 && limits.stopped() {
@@ -1136,8 +1739,11 @@ fn emit_and_merge(
             return Err(limits.stop_error());
         }
         // In semi-oblivious mode, a `(rule_id, frontier_tuple)` that already fired in an
-        // earlier round already emitted all of its head atoms using its deterministic nulls.
-        if semi_oblivious && terms.find_chase_null(cr.rule_id, 0, f).is_some() {
+        // earlier round already emitted all of its head atoms using its deterministic nulls,
+        // unless the rule has a list-mapping head action whose RDF list may have gained new
+        // members in a later round (in which case we reuse the same deterministic nulls and
+        // re-evaluate the list action).
+        if semi_oblivious && !has_list_head && terms.find_chase_null(cr.rule_id, 0, f).is_some() {
             continue;
         }
         for (&v, &x) in cr.frontier.iter().zip(f.iter()) {
@@ -1207,6 +1813,13 @@ fn emit_and_merge(
                     )?;
                 }
                 ChaseHead::RelN { key, a0, tail } => {
+                    let cols_bytes = if tail.len() > 8 {
+                        tail.len().saturating_mul(size_of::<u64>())
+                    } else {
+                        0
+                    };
+                    let _cols_held =
+                        Held::try_new_exact(&limits.budget, cols_bytes).map_err(memory)?;
                     let cols: SmallVec<[u64; 8]> = tail.iter().map(|&s| val(s, &b)).collect();
                     let h = terms.try_tail(*key, &cols).map_err(memory)?;
                     push_triple(
@@ -1261,6 +1874,8 @@ fn emit_and_merge(
     if let Some(base) = g.base() {
         base.add_scans(list_memo.scans);
     }
+    drop(b);
+    drop(b_held);
     drop(seen);
     drop(seen_held);
     drop(frontiers_held);
@@ -1304,4 +1919,111 @@ fn emit_and_merge(
     }
     limits.budget.check().map_err(memory)?;
     Ok(g.len() - before)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::{Budget, WorkingWarnings};
+    use crate::engine::frontend;
+    use crate::facts::Base;
+    use crate::parser::parse_rules;
+    use oxrdf::{NamedNode, Term};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    /// P1-6 regression: base-tier witness probe scans over excluded graphs must poll
+    /// cancellation through the raw-row metering hook even when zero visible candidates
+    /// are yielded.
+    #[test]
+    fn witness_probe_base_scan_honors_cancellation_over_excluded_graph_rows() {
+        const EXCLUDED_ROWS: u64 = 3_500;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let intern = |txn: &mut sparkles_core::store::WriteTxn<'_>, iri: &str| {
+            txn.intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+                .unwrap()
+        };
+        let included = intern(&mut txn, "http://ex.org/g_included");
+        let excluded = intern(&mut txn, "http://ex.org/g_excluded");
+        let rdf_type = intern(&mut txn, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let seed_cls = intern(&mut txn, "http://ex.org/Seed");
+        let rel = intern(&mut txn, "http://ex.org/link");
+        let s0 = intern(&mut txn, "http://ex.org/s0");
+
+        // Included graph has only the trigger seed; zero visible `ex:link` triples!
+        txn.insert([s0, rdf_type, seed_cls, included]).unwrap();
+        // Excluded graph has thousands of `ex:link` triples matching `(None, Some(rel), Some(s0))`
+        // so `Perm::Pos` sweeps the excluded rows before graph filtering and yields zero visible rows.
+        for i in 0..EXCLUDED_ROWS {
+            let subj = intern(&mut txn, &format!("http://ex.org/excl_s/{i}"));
+            txn.insert([subj, rel, s0, excluded]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let budget = Budget::new(Some(16 << 20));
+        let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+        let base = Arc::new(Base::new(snap, &[included]).unwrap());
+        let mut g = Graph::with_base_in(base, &budget).unwrap();
+
+        let parsed = parse_rules(
+            "@prefix ex: <http://ex.org/> .
+             (?w ex:link ?x) :- (?x rdf:type ex:Seed).",
+        )
+        .unwrap();
+        let mut warnings = WorkingWarnings::new(&budget);
+        let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let lowered = info.program.lower(&budget).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen_rows = Arc::new(AtomicU64::new(0));
+        let cancel_hook = cancel.clone();
+        let seen_hook = seen_rows.clone();
+        set_witness_base_meter_hook(Some(Box::new(move |n| {
+            let total = seen_hook.fetch_add(n, Ordering::Relaxed) + n;
+            if total >= 1_024 {
+                cancel_hook.store(true, Ordering::Relaxed);
+            }
+        })));
+
+        let limits = Limits {
+            max_iterations: 100,
+            max_inferred: 100_000,
+            cancel: Some(cancel),
+            deadline: None,
+            progress: None,
+            budget: budget.clone(),
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
+            chase_mode: ChaseMode::Restricted,
+        };
+        let base_len = g.len();
+        let res = run_chase_stratum(
+            &mut g,
+            &lowered.strata[0],
+            &lowered.chase[0],
+            &terms,
+            &limits,
+            base_len,
+            0,
+            Some((terms.rdf_first, terms.rdf_rest)),
+        );
+        set_witness_base_meter_hook(None);
+
+        let err = res.expect_err("excluded-graph base scan must abort mid-scan on cancellation");
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error, got {err:#}"
+        );
+        let seen = seen_rows.load(Ordering::Relaxed);
+        assert!(
+            (1_024..EXCLUDED_ROWS).contains(&seen),
+            "expected cancellation strictly inside excluded-graph raw scan (1024 <= seen < {EXCLUDED_ROWS}), got seen={seen}"
+        );
+    }
 }

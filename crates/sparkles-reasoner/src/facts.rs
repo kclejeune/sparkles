@@ -256,6 +256,30 @@ fn pred(mut k: Key) -> Key {
     k
 }
 
+/// The key immediately after `k`, or `None` when `k` is `[u64::MAX; 4]`.
+fn succ(mut k: Key) -> Option<Key> {
+    for c in (0..4).rev() {
+        if k[c] < u64::MAX {
+            k[c] += 1;
+            return Some(k);
+        }
+        k[c] = 0;
+    }
+    None
+}
+
+/// Resumable scan cursor over a [`Base`] pattern for iterative callers.
+#[derive(Clone, Copy)]
+pub(crate) struct BaseCursor {
+    perm: Perm,
+    orig_lo: Key,
+    lo: Key,
+    hi: Key,
+    bound: [Option<u64>; 3],
+    pass: usize,
+    done: bool,
+}
+
 /// With one input graph, the place of `t` in the scan of the lookup with the bound
 /// positions of `k`: its components in the order of the permutation the lookup reads (see
 /// [`Base::access`]), which sorts as the scan visits them.
@@ -492,6 +516,104 @@ impl Base {
             cb: meter,
         };
         self.for_each_with_impl(memo, s, p, o, &mut batch, f)
+    }
+
+    /// Create a resumable cursor over the base-tier facts matching `(s, p, o)`.
+    pub(crate) fn cursor(&self, s: Option<u64>, p: Option<u64>, o: Option<u64>) -> BaseCursor {
+        let (perm, lo, hi) = self.access(s, p, o);
+        BaseCursor {
+            perm,
+            orig_lo: lo,
+            lo,
+            hi,
+            bound: [s, p, o],
+            pass: 0,
+            done: false,
+        }
+    }
+
+    /// Fill `out` with up to `out.len()` accepted triples from `cursor`, metering every
+    /// raw store row inspected (including excluded-graph rows) via `meter`.
+    pub(crate) fn next_batch_metered(
+        &self,
+        memo: &mut Memo,
+        cursor: &mut BaseCursor,
+        meter: &mut dyn FnMut(u64) -> anyhow::Result<()>,
+        out: &mut [Triple],
+        mut accept: impl FnMut(&Triple) -> bool,
+    ) -> anyhow::Result<usize> {
+        let mut count = 0usize;
+        if cursor.done || out.is_empty() {
+            return Ok(0);
+        }
+        let mut batch = BatchMeter {
+            pending: 0,
+            cb: meter,
+        };
+        let passes = self.passes();
+        while !cursor.done && count < out.len() {
+            let mut last_seen: Option<Triple> = None;
+            let finished = self.scan_impl(
+                memo,
+                cursor.perm,
+                cursor.lo,
+                cursor.hi,
+                cursor.bound,
+                Some(cursor.pass),
+                None,
+                &mut batch,
+                |t| {
+                    last_seen = Some(t);
+                    if accept(&t) {
+                        out[count] = t;
+                        count += 1;
+                        if count >= out.len() {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )?;
+            if finished {
+                cursor.pass += 1;
+                if cursor.pass >= passes {
+                    cursor.done = true;
+                } else {
+                    cursor.lo = cursor.orig_lo;
+                }
+            } else if let Some(t) = last_seen {
+                match self.next_triple_key(cursor.perm, t) {
+                    Some(next_lo) if next_lo <= cursor.hi => {
+                        cursor.lo = next_lo;
+                    }
+                    _ => {
+                        cursor.pass += 1;
+                        if cursor.pass >= passes {
+                            cursor.done = true;
+                        } else {
+                            cursor.lo = cursor.orig_lo;
+                        }
+                    }
+                }
+            } else {
+                cursor.done = true;
+            }
+        }
+        batch.flush()?;
+        Ok(count)
+    }
+
+    fn next_triple_key(&self, perm: Perm, t: Triple) -> Option<Key> {
+        let at = positions(perm);
+        let mut k = [0u64; 4];
+        k[at[0]] = t[0];
+        k[at[1]] = t[1];
+        k[at[2]] = t[2];
+        k[at[3]] = match self.single() {
+            Some(g) if perm == Perm::Gspo => g,
+            _ => u64::MAX,
+        };
+        succ(k)
     }
 
     fn for_each_with_impl<M: RawMeter>(
