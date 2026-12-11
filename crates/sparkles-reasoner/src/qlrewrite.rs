@@ -1293,12 +1293,34 @@ fn reserved_test(v: &Variable) -> Expression {
         .expect("three namespaces")
 }
 
+/// Whether `iri` names a built-in ARQ/Sparkles property function (including legacy
+/// pre-Apache HPL ARQ namespaces recognized by `arqpf::PfKind::of`) or a registered
+/// application property function, which must remain a constant predicate outside `VALUES`
+/// tables and outside `read_in` graph `UNION`s so the planner sees its preceding bindings.
+fn is_property_function_with(
+    extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    iri: &str,
+) -> bool {
+    static BUILTIN_PFS: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
+    let builtins = BUILTIN_PFS.get_or_init(|| {
+        sparkles_core::sparql::catalog::property_functions()
+            .into_iter()
+            .collect()
+    });
+    sparkles_core::sparql::arqpf::PfKind::of(iri).is_some()
+        || builtins.contains(iri)
+        || extensions.is_some_and(|ext| ext.property(iri).is_some())
+}
+
 /// A pattern over the stored facts of the query's default graph and of the named input
-/// graphs `graphs`, as demand derivation reads the input graphs: each triple pattern is
-/// matched in each of them. A named input graph is read with its graph name of
+/// graphs `graphs`, as demand derivation reads the input graphs: each stored triple
+/// pattern is matched in each of them. A named input graph is read with its graph name of
 /// [`INPUT_GRAPH_PREFIX`](sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX), which
 /// the planner reads whatever the query's `FROM NAMED` holds, and only when the rewriting
 /// lists the graph in `Rewritten::inputs` and the caller may read it.
+///
+/// Property-function patterns must NOT be passed to `read_in`: wrapping them in a `UNION`
+/// causes the planner to plan each union arm independently of preceding bindings.
 fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
     if graphs.is_empty() || patterns.is_empty() {
         return GraphPattern::Bgp { patterns };
@@ -3710,17 +3732,7 @@ impl Rewriter<'_> {
     /// application property function, which must remain a constant predicate for the
     /// planner to recognize it.
     fn is_property_function(&self, iri: &str) -> bool {
-        static BUILTIN_PFS: std::sync::OnceLock<FxHashSet<String>> = std::sync::OnceLock::new();
-        let builtins = BUILTIN_PFS.get_or_init(|| {
-            sparkles_core::sparql::catalog::property_functions()
-                .into_iter()
-                .collect()
-        });
-        sparkles_core::sparql::arqpf::PfKind::of(iri).is_some()
-            || builtins.contains(iri)
-            || self
-                .extensions
-                .is_some_and(|ext| ext.property(iri).is_some())
+        is_property_function_with(self.extensions, iri)
     }
 
     /// A variable the query does not name.
@@ -4054,11 +4066,20 @@ impl Rewriter<'_> {
         let n: usize = groups.iter().map(|(_, g)| g.len()).sum();
         drop(branches);
         drop(branches_held);
-        // a branch: its triple patterns read in the default graph and the named input
-        // graphs, the individuals of its individual atoms, its `VALUES` tables, its datatype
-        // filters and a `LET` for each variable unification gave a value
+        // a branch: its stored triple patterns read in the default graph and the named
+        // input graphs, the individuals of its individual atoms, its `VALUES` tables, its
+        // bare property-function patterns (kept outside `read_in` `UNION`s and after the
+        // patterns that bind their inputs), its datatype filters and a `LET` for each
+        // variable unification gave a value
+        let extensions = self.extensions;
+        let is_pf = |tp: &TriplePattern| match &tp.predicate {
+            NamedNodePattern::NamedNode(p) => is_property_function_with(extensions, p.as_str()),
+            NamedNodePattern::Variable(_) => false,
+        };
         let render = |b: &Rendered| -> GraphPattern {
-            let mut gp = read_in(b.patterns.clone(), &graphs);
+            let (pf_patterns, plain_patterns): (Vec<TriplePattern>, Vec<TriplePattern>) =
+                b.patterns.iter().cloned().partition(is_pf);
+            let mut gp = read_in(plain_patterns, &graphs);
             for e in &b.extra {
                 gp = if matches!(&gp, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
                     e.clone()
@@ -4079,6 +4100,20 @@ impl Rewriter<'_> {
                             .map(|n| vec![Some(GroundTerm::NamedNode(n.clone()))])
                             .collect(),
                     }),
+                };
+            }
+            if !pf_patterns.is_empty() {
+                gp = match gp {
+                    GraphPattern::Bgp { mut patterns } => {
+                        patterns.extend(pf_patterns);
+                        GraphPattern::Bgp { patterns }
+                    }
+                    other => GraphPattern::Join {
+                        left: Box::new(other),
+                        right: Box::new(GraphPattern::Bgp {
+                            patterns: pf_patterns,
+                        }),
+                    },
                 };
             }
             for f in &b.filters {

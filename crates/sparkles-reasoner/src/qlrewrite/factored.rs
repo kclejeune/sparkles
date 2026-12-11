@@ -2073,8 +2073,7 @@ impl ChoiceShapes {
             let pat = term_len(s)
                 .saturating_add(iri.get(p).len())
                 .saturating_add(term_len(o))
-                .saturating_add(pattern_slot)
-                .saturating_mul(graph_factor);
+                .saturating_add(pattern_slot);
             total = total.saturating_add(pat);
         }
         for (&(x, _d), ps) in &self.data_normal {
@@ -2103,7 +2102,6 @@ impl ChoiceShapes {
                 .saturating_add(iri.get(p).len())
                 .saturating_add(FRESH_NAME_BYTES)
                 .saturating_add(pattern_slot)
-                .saturating_mul(graph_factor)
                 .saturating_add(FILTER_BYTES);
             total = total.saturating_add(pat);
         }
@@ -2700,7 +2698,7 @@ fn lower_fconj(
                 branch = join_gp(branch, e);
             }
             if !pf_pats.is_empty() {
-                branch = join_gp(branch, read_in(pf_pats, graphs));
+                branch = join_gp(branch, GraphPattern::Bgp { patterns: pf_pats });
             }
             let mut branch = branch.unwrap_or_else(|| GraphPattern::Bgp {
                 patterns: Vec::new(),
@@ -2744,7 +2742,12 @@ fn lower_fconj(
             base = join_gp(base, c);
         }
         if !plain_pf_patterns.is_empty() {
-            base = join_gp(base, read_in(plain_pf_patterns, graphs));
+            base = join_gp(
+                base,
+                GraphPattern::Bgp {
+                    patterns: plain_pf_patterns,
+                },
+            );
         }
         base.unwrap_or_else(|| GraphPattern::Bgp {
             patterns: Vec::new(),
@@ -2900,7 +2903,7 @@ pub(super) fn rewrite_bgp_factored(
     for comp in &comp_results {
         (rw.stop)()?;
         let mut comp_unit_sum = 0usize;
-        let mut mask_counts: Vec<(Vec<u32>, usize)> = Vec::new();
+        let mut mask_units: Vec<(Vec<u32>, usize)> = Vec::new();
         for conj in &comp.conjs {
             let conj_units = count_fconj_units(conj, &arena, rw, iri)?;
             comp_unit_sum = comp_unit_sum.saturating_add(conj_units);
@@ -2913,7 +2916,7 @@ pub(super) fn rewrite_bgp_factored(
                     .fold(comp_unit_sum, usize::saturating_add)
             };
             if running_units > rw.max_union {
-                drop(mask_counts);
+                drop(mask_units);
                 drop(comp_results);
                 drop(arena);
                 drop(work_held);
@@ -2923,30 +2926,30 @@ pub(super) fn rewrite_bgp_factored(
                 )));
             }
             fill_bound_vars_fconj(conj, &arena, &mut bvars_buf);
-            if let Some((_, cnt)) = mask_counts.iter_mut().find(|(s, _)| *s == bvars_buf) {
-                *cnt += 1;
+            if let Some((_, units)) = mask_units.iter_mut().find(|(s, _)| *s == bvars_buf) {
+                *units = units.saturating_add(conj_units);
             } else {
-                mask_counts.push((bvars_buf.clone(), 1));
+                mask_units.push((bvars_buf.clone(), conj_units));
             }
         }
         comp_units.push(comp_unit_sum);
 
-        if mask_counts.len() > 1 {
+        if mask_units.len() > 1 {
             let mask_idx = MaskIndex::build(
-                mask_counts.iter().map(|(s, _)| s.as_slice()).collect(),
+                mask_units.iter().map(|(s, _)| s.as_slice()).collect(),
                 &rw.budget,
                 rw.stop,
             )?;
             let mut wider_ids: Vec<usize> = Vec::new();
-            for (set, _) in &mask_counts {
+            for (set, _) in &mask_units {
                 mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
                 for &w_idx in &wider_ids {
-                    total_copies = total_copies.saturating_add(mask_counts[w_idx].1);
+                    total_copies = total_copies.saturating_add(mask_units[w_idx].1);
                 }
             }
             drop(mask_idx);
             if total_copies > rw.max_union {
-                drop(mask_counts);
+                drop(mask_units);
                 drop(comp_results);
                 drop(arena);
                 drop(work_held);

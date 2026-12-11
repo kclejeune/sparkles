@@ -3800,3 +3800,143 @@ fn factored_wide_values_estimation_and_construction_poll_cancellation() {
         );
     }
 }
+
+#[test]
+fn factored_witness_suppression_copy_cap_sums_conj_units_by_mask() {
+    // P1-1 (r2): witness-suppression copy preflight must sum `conj_units` per bound-variable
+    // mask before checking `maxUnion` (not add `1` per wider `FConj`).
+    // Here `SELECT ?z { ?x ex:p1 ?z . ?y ex:p2 ?z }` has 4 masks emitting 1, 2, 2, and 4
+    // branch units (9 total emitted units), requiring (2 + 2 + 4) + 4 + 4 = 16 copied units
+    // across strict-superset anti-joins. `maxUnion = 9` (and `15`) must cleanly overflow to
+    // `Outcome::Derive`, while `maxUnion = 16` admits all 9 emitted units.
+    const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    const APF_ASSIGN: &str = "http://jena.apache.org/ARQ/property#assign";
+    let ttl = format!(
+        "{PREFIXES}\n\
+         ex:p1 a owl:ObjectProperty .\n\
+         <{APF_STR}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:p1 .\n\
+         ex:C1 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ;\n\
+             owl:onProperty [ owl:inverseOf ex:p1 ] ; owl:someValuesFrom owl:Thing ] .\n\
+         ex:p2 a owl:ObjectProperty .\n\
+         <{APF_ASSIGN}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:p2 .\n\
+         ex:C2 a owl:Class ; rdfs:subClassOf [ a owl:Restriction ;\n\
+             owl:onProperty [ owl:inverseOf ex:p2 ] ; owl:someValuesFrom owl:Thing ] .\n"
+    );
+    let t = tbox(&ttl);
+    let q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?z {{ ?x ex:p1 ?z . ?y ex:p2 ?z }}"
+    ));
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    for cap in [9usize, 15] {
+        let guarded = rewrite_query_guarded_with_parent(
+            &q,
+            &[],
+            &t,
+            cap,
+            None,
+            Some(pool.work_parent()),
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            guarded.rewritten.derive.len(),
+            1,
+            "16 witness-suppression copied units must overflow maxUnion={cap}: {:?}",
+            guarded.rewritten.nodes
+        );
+        assert!(
+            guarded
+                .rewritten
+                .warnings
+                .iter()
+                .any(|w| w.contains("16 copies") && w.contains("budget.maxUnion")),
+            "expected 16-copy budget.maxUnion overflow warning at cap={cap}: {:?}",
+            guarded.rewritten.warnings
+        );
+        drop(guarded);
+        assert_eq!(pool.granted(), 0, "leaked pool credit at cap={cap}");
+    }
+
+    let rw_cap16 = rewrite_query(&q, &[], &t, 16, None, &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(
+        rw_cap16.derive.is_empty(),
+        "maxUnion=16 must admit 9 emitted units / 16 copied units: {:?}",
+        rw_cap16.warnings
+    );
+    assert_eq!(branches(&rw_cap16), vec![9]);
+}
+
+#[test]
+fn factored_property_function_with_named_reasoning_graphs_matches_flat() {
+    // P1-2 (r2): when named reasoning graphs are configured, property-function patterns
+    // must NOT be wrapped in a `read_in` `UNION` whose arms are planned independently of
+    // preceding bindings (`plan.rs:2000`), losing bound inputs such as `?x` in `apf:str`.
+    const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    let store =
+        sparkles_core::store::Store::in_memory(sparkles_core::store::StoreOptions::default());
+    store
+        .load(&[sparkles_core::io::Source::from_bytes(
+            format!(
+                "@prefix ex: <{EX}> .\n\
+                 @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                 ex:A a owl:Class .\n\
+                 ex:p a owl:ObjectProperty ; rdfs:domain ex:A .\n\
+                 ex:labelProp a owl:ObjectProperty .\n\
+                 <{APF_STR}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:labelProp .\n\
+                 ex:a ex:p ex:o .\n\
+                 GRAPH <{EX}g1> {{ ex:b ex:p ex:o2 . }}\n"
+            )
+            .into_bytes(),
+            sparkles_core::io::RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+
+    let inputs = crate::Inputs {
+        data_graphs: vec![
+            crate::GraphRef::Default,
+            crate::GraphRef::Named(format!("{EX}g1")),
+        ],
+        ..crate::Inputs::default()
+    };
+    let r =
+        crate::query::QueryReasoner::new(crate::Profile::OwlQl, &crate::Extras::default(), inputs)
+            .unwrap();
+    let opts = sparkles_core::sparql::QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        no_cache: true,
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FACTORING.set(false);
+        }
+    }
+
+    for q in [
+        format!("SELECT ?label {{ ?x a ex:A . ?label <{APF_STR}> ?x }}"),
+        "SELECT ?label { ?x a ex:A . ?label ex:labelProp ?x }".to_string(),
+    ] {
+        let factored = run_sparql(&store, &q, &opts);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        let got = sorted_rows(&factored);
+
+        DISABLE_FACTORING.set(true);
+        let _reset = Reset;
+        let flat = run_sparql(&store, &q, &opts);
+        drop(_reset);
+        assert_eq!(flat.reasoning().unwrap().report.tables, 0, "{q}");
+        let want = sorted_rows(&flat);
+
+        assert_eq!(got, want, "{q}");
+        assert_eq!(got, vec![format!("\"{EX}a\""), format!("\"{EX}b\"")], "{q}");
+    }
+}
