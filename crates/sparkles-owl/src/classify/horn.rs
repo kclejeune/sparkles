@@ -65,10 +65,12 @@ pub struct HornAx {
 
 impl HornAx {
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.clash.capacity() * 8 + self.premises.capacity() * 4;
+        let mut total = self.clash.capacity() * 8
+            + self.premises.capacity() * 4
+            + self.autos.capacity() * std::mem::size_of::<(Role, Nfa)>();
         for a in self.autos.values() {
             tick(1)?;
-            total += 64 + a.trans.capacity() * 16;
+            total += a.trans.capacity() * std::mem::size_of::<(u32, Option<Role>, u32)>();
         }
         Ok(total)
     }
@@ -76,10 +78,11 @@ impl HornAx {
     pub fn logical_bytes(&self) -> usize {
         self.clash.len() * 8
             + self.premises.len() * 4
+            + self.autos.len() * std::mem::size_of::<(Role, Nfa)>()
             + self
                 .autos
                 .values()
-                .map(|a| 64 + a.trans.len() * 16)
+                .map(|a| a.trans.len() * std::mem::size_of::<(u32, Option<Role>, u32)>())
                 .sum::<usize>()
     }
 }
@@ -1700,22 +1703,48 @@ impl Nfa {
     /// or `None` when its start is final, found without building the closure: a labelled
     /// transition from a state that the start reaches to one whose ε-transitions reach the
     /// end. The work is linear in the automaton up to the sort of the labels, and it polls
-    /// `stop` every [`POLL_WORK`] steps and once more after the sort. Its scratch is a few
-    /// words for each state and transition, of which it counts an upper bound before it
-    /// allocates and refuses past `limit` bytes, as the role box refuses its closure.
+    /// `stop` every [`POLL_WORK`] steps and once more after the sort. Its scratch is
+    /// admitted before allocation and refuses past `limit` bytes.
+    #[cfg(test)]
     pub fn final_labels(
         &self,
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<Role>>, Halt> {
-        // an upper bound: the two lists of each state and their entries, the two marks of
-        // each state, a stack that holds at most every transition's target once more than
-        // the transitions, and the labels, each vector at up to twice its length by growth
+        self.final_labels_admit(
+            &mut |bytes| {
+                if limit.is_some_and(|l| bytes > l) {
+                    Err(Halt::Memory(bytes))
+                } else {
+                    Ok(())
+                }
+            },
+            stop,
+        )
+    }
+
+    /// Like [`Self::final_labels`], admitting CSR and output scratch allocations through
+    /// `admit` before allocation or growth.
+    pub(super) fn final_labels_admit(
+        &self,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Role>>, Halt> {
         let (n, m) = (self.states as usize, self.trans.len());
-        let bytes = n * (2 * 24 + 2) + 2 * (2 * m * 4 + (m + 1) * 4 + m * 4);
-        if limit.is_some_and(|l| bytes > l) {
-            return Err(Halt::Memory(bytes));
+        if n == 0 {
+            return Ok(Some(Vec::new()));
         }
+        // CSR scratch allocated upfront with exact capacities:
+        // out_off: (n + 1) * 4, back_off: (n + 1) * 4,
+        // out_pos: n * 4, back_pos: n * 4,
+        // out_edges: m * 4, back_edges: eps_m * 4 (<= m * 4),
+        // ends: n, reached: n, stack: n * 4.
+        let csr_bytes = (n + 1)
+            .saturating_mul(2 * std::mem::size_of::<u32>())
+            .saturating_add(n.saturating_mul(3 * std::mem::size_of::<u32>() + 2))
+            .saturating_add(m.saturating_mul(2 * std::mem::size_of::<u32>()));
+        admit(csr_bytes)?;
+
         let mut work = 0usize;
         let mut tick = || {
             work += 1;
@@ -1725,33 +1754,67 @@ impl Nfa {
                 Ok(())
             }
         };
-        let n = self.states as usize;
-        let mut back: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut out: Vec<Vec<u32>> = vec![Vec::new(); n];
+
+        let mut out_off = vec![0u32; n + 1];
+        let mut back_off = vec![0u32; n + 1];
+        let mut eps_m = 0usize;
         for &(p, l, q) in &self.trans {
             tick()?;
-            out[p as usize].push(q);
+            out_off[p as usize + 1] += 1;
             if l.is_none() {
-                back[q as usize].push(p);
+                back_off[q as usize + 1] += 1;
+                eps_m += 1;
+            }
+        }
+        for i in 0..n {
+            out_off[i + 1] += out_off[i];
+            back_off[i + 1] += back_off[i];
+        }
+        let mut out_edges = vec![0u32; m];
+        let mut back_edges = vec![0u32; eps_m];
+        let mut out_pos = out_off[..n].to_vec();
+        let mut back_pos = back_off[..n].to_vec();
+        for &(p, l, q) in &self.trans {
+            tick()?;
+            let pi = p as usize;
+            out_edges[out_pos[pi] as usize] = q;
+            out_pos[pi] += 1;
+            if l.is_none() {
+                let qi = q as usize;
+                back_edges[back_pos[qi] as usize] = p;
+                back_pos[qi] += 1;
             }
         }
         let mut ends = vec![false; n];
-        let mut stack = vec![self.end];
+        let mut stack: Vec<u32> = Vec::with_capacity(n);
+        ends[self.end as usize] = true;
+        stack.push(self.end);
         while let Some(x) = stack.pop() {
             tick()?;
-            if !std::mem::replace(&mut ends[x as usize], true) {
-                stack.extend(back[x as usize].iter().copied());
+            let a = back_off[x as usize] as usize;
+            let b = back_off[x as usize + 1] as usize;
+            for &prev in &back_edges[a..b] {
+                tick()?;
+                if !std::mem::replace(&mut ends[prev as usize], true) {
+                    stack.push(prev);
+                }
             }
         }
         if ends[self.start as usize] {
             return Ok(None);
         }
         let mut reached = vec![false; n];
-        let mut stack = vec![self.start];
+        reached[self.start as usize] = true;
+        stack.push(self.start);
         while let Some(x) = stack.pop() {
             tick()?;
-            if !std::mem::replace(&mut reached[x as usize], true) {
-                stack.extend(out[x as usize].iter().copied());
+            let a = out_off[x as usize] as usize;
+            let b = out_off[x as usize + 1] as usize;
+            for &next in &out_edges[a..b] {
+                tick()?;
+                if !std::mem::replace(&mut reached[next as usize], true) {
+                    stack.push(next);
+                }
             }
         }
         let mut ls: Vec<Role> = Vec::new();
@@ -1761,6 +1824,12 @@ impl Nfa {
                 && reached[p as usize]
                 && ends[q as usize]
             {
+                if ls.len() == ls.capacity() {
+                    let next_cap = ls.capacity().saturating_mul(2).max(4);
+                    let ls_bytes = next_cap.saturating_mul(std::mem::size_of::<Role>());
+                    admit(csr_bytes.saturating_add(ls_bytes))?;
+                    ls.reserve_exact(next_cap - ls.len());
+                }
                 ls.push(l);
             }
         }
@@ -1935,6 +2004,77 @@ pub fn unfolded_exist() -> UnfoldedExist {
 /// ([`super::index`]'s `horn_index`), and a loop takes the ranges of its role and its
 /// inverse. The empty word, which a final start would accept, and the top property,
 /// which relates every pair, are left to the universal.
+/// Shared admission callback for on-demand role automaton construction and
+/// `final_labels` scratch, avoiding overlapping borrows across the caller's budget.
+trait AutoMeter {
+    fn admit(&mut self, extra: usize) -> Result<(), Halt>;
+    fn set_rb(&mut self, rb_bytes: usize);
+    fn add_aux(&mut self, rb_bytes: usize, added: usize) {
+        let _ = (rb_bytes, added);
+    }
+}
+
+struct LimitAutoMeter {
+    limit: Option<usize>,
+    held: usize,
+}
+
+impl AutoMeter for LimitAutoMeter {
+    fn admit(&mut self, extra: usize) -> Result<(), Halt> {
+        let live = self.held.saturating_add(extra);
+        if self.limit.is_some_and(|l| live > l) {
+            Err(Halt::Memory(live))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_rb(&mut self, rb_bytes: usize) {
+        self.held = rb_bytes;
+    }
+}
+
+struct PairAutoMeter<'a, 'b> {
+    budget: &'a mut PairBudget<'b>,
+    it: &'a Interner,
+    aux_held: usize,
+}
+
+impl AutoMeter for PairAutoMeter<'_, '_> {
+    fn admit(&mut self, extra: usize) -> Result<(), Halt> {
+        self.budget.check(self.it, extra)
+    }
+
+    fn set_rb(&mut self, rb_bytes: usize) {
+        self.budget
+            .set_fixed(rb_bytes.saturating_add(self.aux_held));
+    }
+}
+
+struct DetachedAutoMeter<'a> {
+    budget: &'a mut DetachedBudget,
+    it: &'a Interner,
+    aux_held: &'a mut usize,
+}
+
+impl AutoMeter for DetachedAutoMeter<'_> {
+    fn admit(&mut self, extra: usize) -> Result<(), Halt> {
+        self.budget.check(self.it, extra)
+    }
+
+    fn set_rb(&mut self, rb_bytes: usize) {
+        self.budget
+            .set_fixed(rb_bytes.saturating_add(*self.aux_held));
+    }
+
+    fn add_aux(&mut self, rb_bytes: usize, added: usize) {
+        *self.aux_held = self.aux_held.saturating_add(added);
+        self.budget
+            .set_fixed(rb_bytes.saturating_add(*self.aux_held));
+    }
+}
+
+#[cfg(test)]
 fn ends_in_range(
     rb: &mut RoleBox,
     labels: &mut FxHashMap<Role, Option<Vec<Role>>>,
@@ -1944,24 +2084,63 @@ fn ends_in_range(
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
+    let mut meter = LimitAutoMeter {
+        limit,
+        held: rb.retained_bytes(),
+    };
+    ends_in_range_admit(rb, labels, told, tops, r, &mut meter, stop)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ends_in_range_admit(
+    rb: &mut RoleBox,
+    labels: &mut FxHashMap<Role, Option<Vec<Role>>>,
+    told: &[Role],
+    tops: &[Role],
+    r: Role,
+    meter: &mut dyn AutoMeter,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, Halt> {
     if tops.contains(&r) {
         return Ok(false);
     }
     // the labels into final states, once for each role whatever its ranges
-    let ls = match labels.entry(r) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => {
-            let ls = match rb.autos.get(&r) {
-                Some(a) => a.final_labels(limit, stop)?,
-                None => match rb.auto(r, &mut Vec::new()) {
-                    Some(a) => a.final_labels(limit, stop)?,
-                    None => None,
-                },
-            };
-            e.insert(ls.filter(|ls| !ls.is_empty()))
+    if !labels.contains_key(&r) {
+        let ls = match rb.autos.get(&r) {
+            Some(a) => a.final_labels_admit(&mut |extra| meter.admit(extra), stop)?,
+            None => match rb.ensure_auto_admit(r, meter, stop)? {
+                true => rb.autos[&r].final_labels_admit(&mut |extra| meter.admit(extra), stop)?,
+                false => None,
+            },
+        };
+        let entry_val = ls.filter(|ls| !ls.is_empty());
+        let val_bytes = entry_val.as_ref().map_or(0, |v| {
+            v.capacity().saturating_mul(std::mem::size_of::<Role>())
+        });
+        let old_cap = labels.capacity();
+        let map_growth = if labels.len() >= old_cap {
+            old_cap
+                .saturating_mul(2)
+                .max(8)
+                .saturating_sub(old_cap)
+                .saturating_mul(std::mem::size_of::<(Role, Option<Vec<Role>>)>() + 1)
+        } else {
+            0
+        };
+        if val_bytes > 0 || map_growth > 0 {
+            meter.admit(val_bytes.saturating_add(map_growth))?;
         }
-    };
-    let Some(ls) = ls else {
+        labels.insert(r, entry_val);
+        let actual_map_growth = labels
+            .capacity()
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<(Role, Option<Vec<Role>>)>() + 1);
+        meter.add_aux(
+            rb.retained_bytes(),
+            val_bytes.saturating_add(actual_map_growth),
+        );
+    }
+    let Some(ls) = labels.get(&r).and_then(|o| o.as_ref()) else {
         return Ok(false);
     };
     // a test for each pair of a label and a top or told property, polling the stop
@@ -2281,21 +2460,133 @@ impl EpsFree {
     }
 }
 
+const TRANS_BYTES: usize = std::mem::size_of::<(u32, Option<Role>, u32)>();
+
 impl Nfa {
     fn state(&mut self) -> u32 {
         self.states += 1;
         self.states - 1
     }
 
-    /// Adds a copy of `sub` between `from` and `to`.
-    fn embed(&mut self, from: u32, sub: &Nfa, to: u32) {
+    /// Adds a copy of `sub` between `from` and `to`, polling `stop` along its transitions.
+    /// Caller must pre-admit and reserve space for `2 + sub.trans.len()` transitions so
+    /// `self.trans` does not reallocate past the admitted capacity.
+    fn embed_polled_reserved(
+        &mut self,
+        from: u32,
+        sub: &Nfa,
+        to: u32,
+        stop: &dyn Fn() -> bool,
+        work: &mut usize,
+    ) -> Result<(), Halt> {
+        let needed = self
+            .trans
+            .len()
+            .saturating_add(2)
+            .saturating_add(sub.trans.len());
+        debug_assert!(self.trans.capacity() >= needed);
         let off = self.states;
         self.states += sub.states;
         self.trans.push((from, None, sub.start + off));
         self.trans.push((sub.end + off, None, to));
-        self.trans
-            .extend(sub.trans.iter().map(|&(a, l, b)| (a + off, l, b + off)));
+        for &(a, l, b) in &sub.trans {
+            *work += 1;
+            if (*work).is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            self.trans.push((a + off, l, b + off));
+        }
+        Ok(())
     }
+
+    fn trans_bytes(&self) -> usize {
+        self.trans.capacity().saturating_mul(TRANS_BYTES)
+    }
+}
+
+/// Helper for growing a `Vec<T>` with exact doubling while admitting the capacity delta
+/// through `admit` before allocation.
+fn admit_vec_push<T>(
+    v: &mut Vec<T>,
+    value: T,
+    scratch: &mut usize,
+    admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+) -> Result<(), Halt> {
+    if v.len() == v.capacity() {
+        let old_cap = v.capacity();
+        let next_cap = old_cap.saturating_mul(2).max(4);
+        let delta = next_cap
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<T>());
+        admit(scratch.saturating_add(delta))?;
+        v.reserve_exact(next_cap - v.len());
+        let actual_delta = v
+            .capacity()
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<T>());
+        *scratch = scratch.saturating_add(actual_delta);
+    }
+    v.push(value);
+    Ok(())
+}
+
+/// Helper for ensuring `v` has room for `additional` more items, admitting the capacity
+/// delta through `admit` before calling `reserve_exact`.
+fn admit_vec_reserve<T>(
+    v: &mut Vec<T>,
+    additional: usize,
+    scratch: &mut usize,
+    admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+) -> Result<(), Halt> {
+    let needed = v.len().saturating_add(additional);
+    if needed > v.capacity() {
+        let old_cap = v.capacity();
+        let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
+        let delta = next_cap
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<T>());
+        admit(scratch.saturating_add(delta))?;
+        v.reserve_exact(next_cap - v.len());
+        let actual_delta = v
+            .capacity()
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<T>());
+        *scratch = scratch.saturating_add(actual_delta);
+    }
+    Ok(())
+}
+
+/// Phase of one frame on the iterative postorder workstack of [`RoleBox::ensure_auto_admit`].
+enum FramePhase {
+    NextChain,
+    EmbedBelow {
+        t: Role,
+    },
+    ChainStep {
+        idx: usize,
+        k: usize,
+        end_k: usize,
+        cur: u32,
+        to: u32,
+    },
+    EmbedOp {
+        idx: usize,
+        k: usize,
+        end_k: usize,
+        cur: u32,
+        next: u32,
+        to: u32,
+        op: Role,
+    },
+}
+
+struct AutoFrame {
+    role: Role,
+    a: Nfa,
+    chain_idxs: Vec<usize>,
+    below: Vec<Role>,
+    ci: usize,
+    phase: FramePhase,
 }
 
 /// The role box of a Horn run: the closure of the role inclusions under inverses, the
@@ -2306,6 +2597,9 @@ pub(super) struct RoleBox {
     simple: Vec<bool>,
     pub(super) autos: FxHashMap<Role, Nfa>,
     states: usize,
+    bytes: usize,
+    auto_trans_bytes: usize,
+    auto_bytes: usize,
 }
 
 impl RoleBox {
@@ -2331,6 +2625,16 @@ impl RoleBox {
         self.simple.get(r as usize).copied().unwrap_or(true)
     }
 
+    fn autos_table_bytes(&self) -> usize {
+        self.autos
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Role, Nfa)>() + 1)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.auto_bytes)
+    }
+
     /// The role box, or why it stopped: its closure passed `limit` bytes, or `stop`
     /// said the run's deadline or cancellation came, as the index's closure of the roles
     /// checks.
@@ -2341,126 +2645,794 @@ impl RoleBox {
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<RoleBox, Halt> {
+        let pool = it
+            .ranges
+            .budget
+            .as_ref()
+            .filter(|b| b.may_refuse() && b.pair_base().is_some())
+            .cloned();
+        let mut peak_admitted = 0usize;
+        Self::new_admit(
+            it,
+            role_subs,
+            chains,
+            &mut |bytes| {
+                if bytes <= peak_admitted {
+                    return Ok(());
+                }
+                if limit.is_some_and(|l| bytes > l) {
+                    return Err(Halt::Memory(bytes));
+                }
+                if let Some(b) = &pool {
+                    let memory = |e: crate::classify::Error| {
+                        Halt::Memory(match e {
+                            crate::classify::Error::Memory { used, .. } => used,
+                            _ => bytes,
+                        })
+                    };
+                    b.charge_scratch(bytes).map_err(memory)?;
+                    b.release_scratch(bytes);
+                }
+                peak_admitted = bytes;
+                Ok(())
+            },
+            stop,
+        )
+    }
+
+    /// Like [`Self::new`], admitting closure, mirror-chain and scratch allocations
+    /// before growth through `admit`.
+    pub(super) fn new_admit(
+        it: &Interner,
+        role_subs: &[(Role, Role)],
+        chains: &[(Vec<Role>, Role)],
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<RoleBox, Halt> {
         let n = it.roles.len();
+        let inv_bytes = n.saturating_mul(std::mem::size_of::<Role>());
+        let direct_hdr = n.saturating_mul(std::mem::size_of::<Vec<Role>>());
+        let mut live = inv_bytes.saturating_add(direct_hdr);
+        admit(live)?;
         let inv = inverses(it);
         let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
-        for &(r, s) in role_subs {
-            direct[r as usize].push(s);
-        }
-        let mut bytes = 0usize;
+        let mut direct_edges_bytes = 0usize;
         let mut work = 0usize;
+        for &(r, s) in role_subs {
+            work += 1;
+            if work.is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            let row = &mut direct[r as usize];
+            if row.len() == row.capacity() {
+                let old_cap = row.capacity();
+                let next_cap = old_cap.saturating_mul(2).max(4);
+                let delta = next_cap
+                    .saturating_sub(old_cap)
+                    .saturating_mul(std::mem::size_of::<Role>());
+                admit(live.saturating_add(delta))?;
+                row.reserve_exact(next_cap - row.len());
+                let actual = row
+                    .capacity()
+                    .saturating_sub(old_cap)
+                    .saturating_mul(std::mem::size_of::<Role>());
+                direct_edges_bytes = direct_edges_bytes.saturating_add(actual);
+                live = live.saturating_add(actual);
+            }
+            row.push(s);
+        }
+
+        let sup_hdr = n.saturating_mul(std::mem::size_of::<Vec<Role>>());
+        live = live.saturating_add(sup_hdr);
+        admit(live)?;
         let mut sup: Vec<Vec<Role>> = Vec::with_capacity(n);
+        let mut sup_bytes = sup
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<Role>>());
+        live = live.saturating_sub(sup_hdr).saturating_add(sup_bytes);
+
+        let mut stack: Vec<Role> = Vec::new();
+        let mut stack_bytes = 0usize;
         for r in 0..n as Role {
             let mut seen: BTreeSet<Role> = BTreeSet::new();
-            let mut stack = vec![r];
+            stack.clear();
+            // Admit initial seen entry and stack push.
+            let add_seen = super::dl_reduce::btree_set_bytes::<Role>(1);
+            admit(live.saturating_add(add_seen))?;
+            seen.insert(r);
+            let mut seen_bytes = add_seen;
+            live = live.saturating_add(add_seen);
+            admit_vec_push(&mut stack, r, &mut live, admit)?;
+            stack_bytes = stack.capacity().saturating_mul(std::mem::size_of::<Role>());
+
             while let Some(x) = stack.pop() {
                 work += 1;
                 if work.is_multiple_of(POLL_WORK) && stop() {
                     return Err(Halt::Stopped);
                 }
-                if seen.insert(x) {
-                    stack.extend(direct[x as usize].iter().copied());
+                for &y in &direct[x as usize] {
+                    work += 1;
+                    if work.is_multiple_of(POLL_WORK) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    if !seen.contains(&y) {
+                        let next_seen = super::dl_reduce::btree_set_bytes::<Role>(seen.len() + 1);
+                        let delta = next_seen.saturating_sub(seen_bytes);
+                        admit(live.saturating_add(delta))?;
+                        seen.insert(y);
+                        seen_bytes = next_seen;
+                        live = live.saturating_add(delta);
+                        let before_stack =
+                            stack.capacity().saturating_mul(std::mem::size_of::<Role>());
+                        admit_vec_push(&mut stack, y, &mut live, admit)?;
+                        let after_stack =
+                            stack.capacity().saturating_mul(std::mem::size_of::<Role>());
+                        stack_bytes =
+                            stack_bytes.saturating_add(after_stack.saturating_sub(before_stack));
+                    }
                 }
             }
-            bytes += 48 + seen.len() * 8;
-            if limit.is_some_and(|l| bytes > l) {
-                return Err(Halt::Memory(bytes));
-            }
-            sup.push(seen.into_iter().collect());
+            let row_bytes = seen.len().saturating_mul(std::mem::size_of::<Role>());
+            admit(live.saturating_add(row_bytes))?;
+            let row: Vec<Role> = seen.into_iter().collect();
+            let actual_row = row.capacity().saturating_mul(std::mem::size_of::<Role>());
+            sup_bytes = sup_bytes.saturating_add(actual_row);
+            live = live.saturating_sub(seen_bytes).saturating_add(actual_row);
+            sup.push(row);
         }
-        let mut all: Vec<(Vec<Role>, Role)> = Vec::with_capacity(2 * chains.len());
+        drop(stack);
+        drop(direct);
+        live = live
+            .saturating_sub(stack_bytes)
+            .saturating_sub(direct_hdr)
+            .saturating_sub(direct_edges_bytes);
+
+        let all_cap = chains.len().saturating_mul(2);
+        let all_hdr = all_cap.saturating_mul(std::mem::size_of::<(Vec<Role>, Role)>());
+        admit(live.saturating_add(all_hdr))?;
+        let mut all: Vec<(Vec<Role>, Role)> = Vec::with_capacity(all_cap);
+        let mut chains_bytes = all
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Vec<Role>, Role)>());
+        live = live.saturating_add(chains_bytes);
         for (ops, t) in chains {
-            all.push((ops.clone(), *t));
-            let mirror: Option<Vec<Role>> = ops
-                .iter()
-                .rev()
-                .map(|&o| Some(inv[o as usize]).filter(|&i| i != NO_ROLE))
-                .collect();
-            if let (Some(m), Some(i)) = (mirror, Some(inv[*t as usize]).filter(|&i| i != NO_ROLE)) {
-                all.push((m, i));
+            work += 1;
+            if work.is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            let op_bytes = ops.len().saturating_mul(std::mem::size_of::<Role>());
+            admit(live.saturating_add(op_bytes))?;
+            let cloned = ops.clone();
+            let actual = cloned
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Role>());
+            chains_bytes = chains_bytes.saturating_add(actual);
+            live = live.saturating_add(actual);
+            all.push((cloned, *t));
+
+            let has_inv_t = inv.get(*t as usize).copied().is_some_and(|i| i != NO_ROLE);
+            if has_inv_t
+                && ops
+                    .iter()
+                    .all(|&o| inv.get(o as usize).copied().is_some_and(|i| i != NO_ROLE))
+            {
+                admit(live.saturating_add(op_bytes))?;
+                let mut m = Vec::with_capacity(ops.len());
+                for &o in ops.iter().rev() {
+                    m.push(inv[o as usize]);
+                }
+                let actual_m = m.capacity().saturating_mul(std::mem::size_of::<Role>());
+                chains_bytes = chains_bytes.saturating_add(actual_m);
+                live = live.saturating_add(actual_m);
+                all.push((m, inv[*t as usize]));
             }
         }
+        drop(inv);
+        live = live.saturating_sub(inv_bytes);
         all.sort();
         all.dedup();
+        // Recompute exact retained bytes of `all` after dedup.
+        let actual_chains_bytes: usize = all
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Vec<Role>, Role)>())
+            .saturating_add(
+                all.iter()
+                    .map(|(ops, _)| ops.capacity().saturating_mul(std::mem::size_of::<Role>()))
+                    .sum::<usize>(),
+            );
+        live = live
+            .saturating_sub(chains_bytes)
+            .saturating_add(actual_chains_bytes);
+
+        admit(live.saturating_add(n))?;
         let mut simple = vec![true; n];
+        let simple_bytes = simple.capacity();
         for (_, t) in &all {
             for &s in &sup[*t as usize] {
                 simple[s as usize] = false;
             }
         }
+        let bytes = sup_bytes
+            .saturating_add(actual_chains_bytes)
+            .saturating_add(simple_bytes);
         Ok(RoleBox {
             sup,
             chains: all,
             simple,
             autos: FxHashMap::default(),
             states: 0,
+            bytes,
+            auto_trans_bytes: 0,
+            auto_bytes: 0,
         })
+    }
+
+    /// Checks whether the normalized role hierarchy admits an acyclic
+    /// Horrocks-Kutz-Sattler automaton decomposition without materializing automaton
+    /// states. This checks the exact normalized decomposition condition required by
+    /// [`Self::ensure_auto`] (every chain for a non-simple equivalence class is
+    /// transitive, left-recursive, right-recursive, or non-recursive with strictly lower
+    /// non-simple interior dependencies), rather than the stricter OWL 2 DL syntactic
+    /// property-ordering restriction.
+    #[cfg(test)]
+    pub(super) fn is_regular(
+        &self,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Halt> {
+        let base = self.retained_bytes();
+        self.is_regular_admit(
+            &mut |scratch| {
+                let live = base.saturating_add(scratch);
+                if limit.is_some_and(|l| live > l) {
+                    Err(Halt::Memory(live))
+                } else {
+                    Ok(())
+                }
+            },
+            stop,
+        )
+    }
+
+    /// Like [`Self::is_regular`], admitting all temporary scratch allocations before
+    /// growth through `admit`.
+    pub(super) fn is_regular_admit(
+        &self,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Halt> {
+        let n = self.simple.len();
+        let mut work = 0usize;
+        let mut tick = |w: usize| -> Result<(), Halt> {
+            let before = work;
+            work += w;
+            if before / POLL_WORK != work / POLL_WORK && stop() {
+                return Err(Halt::Stopped);
+            }
+            Ok(())
+        };
+        let mut scratch = 0usize;
+
+        // Canonical minimum representative of each role equivalence class under `equiv`.
+        let rep_bytes = n.saturating_mul(std::mem::size_of::<Role>());
+        admit(scratch.saturating_add(rep_bytes))?;
+        let mut rep: Vec<Role> = vec![0; n];
+        scratch =
+            scratch.saturating_add(rep.capacity().saturating_mul(std::mem::size_of::<Role>()));
+        for r in 0..n as Role {
+            tick(1)?;
+            let mut canon = r;
+            for &s in &self.sup[r as usize] {
+                tick(1)?;
+                if self.sub(s, r) {
+                    canon = s;
+                    break;
+                }
+            }
+            rep[r as usize] = canon;
+        }
+
+        // Dependency graph on canonical non-simple equivalence classes.
+        let deps_hdr = n.saturating_mul(std::mem::size_of::<Vec<Role>>());
+        admit(scratch.saturating_add(deps_hdr))?;
+        let mut deps: Vec<Vec<Role>> = vec![Vec::new(); n];
+        scratch = scratch.saturating_add(
+            deps.capacity()
+                .saturating_mul(std::mem::size_of::<Vec<Role>>()),
+        );
+
+        for (ops, t) in &self.chains {
+            tick(1)?;
+            if ops.is_empty() {
+                return Ok(false);
+            }
+            let rt = rep[*t as usize];
+            for &r in &self.sup[*t as usize] {
+                tick(1)?;
+                // `sup[*t]` is transitively closed, so every equivalence class above `*t`
+                // has its unique canonical representative in `sup[*t]`.
+                if rep[r as usize] != r {
+                    continue;
+                }
+                if rt != r {
+                    let row = &mut deps[r as usize];
+                    tick(row.len().max(1))?;
+                    if !row.contains(&rt) {
+                        admit_vec_push(row, rt, &mut scratch, admit)?;
+                    }
+                    continue;
+                }
+                let len = ops.len();
+                let first = rep[ops[0] as usize] == r;
+                let last = rep[ops[len - 1] as usize] == r;
+                let mid = match (first, last) {
+                    (true, true) if len == 2 => continue,
+                    (true, true) => return Ok(false),
+                    (true, false) => &ops[1..],
+                    (false, true) => &ops[..len - 1],
+                    (false, false) => &ops[..],
+                };
+                for &op in mid {
+                    tick(1)?;
+                    if !self.simple(op) {
+                        let v = rep[op as usize];
+                        let row = &mut deps[r as usize];
+                        tick(row.len().max(1))?;
+                        if !row.contains(&v) {
+                            admit_vec_push(row, v, &mut scratch, admit)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Iterative 3-color cycle detection over all non-simple canonical classes.
+        admit(scratch.saturating_add(n))?;
+        let mut color = vec![0u8; n];
+        scratch = scratch.saturating_add(color.capacity());
+        let mut stack: Vec<(Role, usize)> = Vec::new();
+        for start in 0..n as Role {
+            tick(1)?;
+            if rep[start as usize] != start || self.simple(start) || color[start as usize] != 0 {
+                continue;
+            }
+            color[start as usize] = 1;
+            admit_vec_push(&mut stack, (start, 0), &mut scratch, admit)?;
+            while let Some((u, idx)) = stack.last_mut() {
+                tick(1)?;
+                let u = *u;
+                if *idx < deps[u as usize].len() {
+                    let v = deps[u as usize][*idx];
+                    *idx += 1;
+                    match color[v as usize] {
+                        1 => return Ok(false),
+                        0 => {
+                            color[v as usize] = 1;
+                            admit_vec_push(&mut stack, (v, 0), &mut scratch, admit)?;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color[u as usize] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Builds `r`'s automaton on demand into [`Self::autos`], polling `stop` and metering
+    /// allocations against `limit`. Returns `Ok(false)` when the role hierarchy is not
+    /// regular or the built automata would pass [`MAX_STATES`].
+    #[cfg(test)]
+    pub(super) fn ensure_auto(
+        &mut self,
+        r: Role,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Halt> {
+        let mut meter = LimitAutoMeter {
+            limit,
+            held: self.retained_bytes(),
+        };
+        self.ensure_auto_admit(r, &mut meter, stop)
+    }
+
+    /// Iterative postorder builder for `r`'s role automaton. Charges workstack, active
+    /// frames, transition-vector growth, and `autos` map growth before allocation through
+    /// `meter`, updates retained bytes via `meter.set_rb` as each automaton commits, and
+    /// charges in-flight states against [`MAX_STATES`] before descending into dependencies.
+    fn ensure_auto_admit(
+        &mut self,
+        root: Role,
+        meter: &mut dyn AutoMeter,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Halt> {
+        self.ensure_auto_seeded(root, &[], meter, stop)
+    }
+
+    fn ensure_auto_seeded(
+        &mut self,
+        root: Role,
+        initial_stack: &[Role],
+        meter: &mut dyn AutoMeter,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, Halt> {
+        if self.autos.contains_key(&root) {
+            return Ok(true);
+        }
+        let n_roles = self.simple.len();
+        let mut work = 0usize;
+        let mut scratch = 0usize;
+        meter.admit(n_roles)?;
+        let mut on_stack = vec![false; n_roles];
+        scratch = scratch.saturating_add(on_stack.capacity());
+        for &s in initial_stack {
+            if let Some(sup_s) = self.sup.get(s as usize) {
+                for &eq in sup_s {
+                    if self.sub(eq, s) {
+                        on_stack[eq as usize] = true;
+                    }
+                }
+            }
+        }
+        if on_stack.get(root as usize).copied().unwrap_or(false) {
+            return Ok(false);
+        }
+
+        let mut frames: Vec<AutoFrame> = Vec::new();
+        let mut in_flight_states = 0usize;
+
+        let push_frame = |rb: &RoleBox,
+                          role: Role,
+                          frames: &mut Vec<AutoFrame>,
+                          on_stack: &mut [bool],
+                          in_flight_states: &mut usize,
+                          scratch: &mut usize,
+                          work: &mut usize,
+                          meter: &mut dyn AutoMeter|
+         -> Result<bool, Halt> {
+            *work += 1;
+            if (*work).is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            if on_stack.get(role as usize).copied().unwrap_or(false) {
+                return Ok(false);
+            }
+            if rb
+                .states
+                .saturating_add(*in_flight_states)
+                .saturating_add(2)
+                > MAX_STATES
+            {
+                return Ok(false);
+            }
+            let mut a = Nfa::default();
+            a.start = a.state();
+            a.end = a.state();
+            admit_vec_push(
+                &mut a.trans,
+                (a.start, Some(role), a.end),
+                scratch,
+                &mut |e| meter.admit(e),
+            )?;
+            let mut chain_idxs: Vec<usize> = Vec::new();
+            for (idx, (_, t)) in rb.chains.iter().enumerate() {
+                *work += 1;
+                if (*work).is_multiple_of(POLL_WORK) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                if rb.sub(*t, role) {
+                    admit_vec_push(&mut chain_idxs, idx, scratch, &mut |e| meter.admit(e))?;
+                }
+            }
+            let frame = AutoFrame {
+                role,
+                a,
+                chain_idxs,
+                below: Vec::new(),
+                ci: 0,
+                phase: FramePhase::NextChain,
+            };
+            admit_vec_push(frames, frame, scratch, &mut |e| meter.admit(e))?;
+            if let Some(sup_r) = rb.sup.get(role as usize) {
+                for &eq in sup_r {
+                    if rb.sub(eq, role) {
+                        on_stack[eq as usize] = true;
+                    }
+                }
+            } else if let Some(slot) = on_stack.get_mut(role as usize) {
+                *slot = true;
+            }
+            *in_flight_states = in_flight_states.saturating_add(2);
+            Ok(true)
+        };
+
+        if !push_frame(
+            self,
+            root,
+            &mut frames,
+            &mut on_stack,
+            &mut in_flight_states,
+            &mut scratch,
+            &mut work,
+            meter,
+        )? {
+            return Ok(false);
+        }
+
+        while let Some(top) = frames.last_mut() {
+            work += 1;
+            if work.is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            match top.phase {
+                FramePhase::NextChain => {
+                    if top.ci >= top.chain_idxs.len() {
+                        // Frame finished: admit hash-table growth before committing into `self.autos`.
+                        let old_map_cap = self.autos.capacity();
+                        if self.autos.len() >= old_map_cap {
+                            let map_growth = old_map_cap
+                                .saturating_mul(2)
+                                .max(8)
+                                .saturating_sub(old_map_cap)
+                                .saturating_mul(std::mem::size_of::<(Role, Nfa)>() + 1);
+                            meter.admit(scratch.saturating_add(map_growth))?;
+                        }
+                        let frame = frames.pop().expect("non-empty workstack");
+                        if let Some(sup_r) = self.sup.get(frame.role as usize) {
+                            for &eq in sup_r {
+                                if self.sub(eq, frame.role) {
+                                    on_stack[eq as usize] = false;
+                                }
+                            }
+                        } else if let Some(slot) = on_stack.get_mut(frame.role as usize) {
+                            *slot = false;
+                        }
+                        let trans_bytes = frame.a.trans_bytes();
+                        let frame_bufs = trans_bytes
+                            .saturating_add(
+                                frame
+                                    .chain_idxs
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<usize>()),
+                            )
+                            .saturating_add(
+                                frame
+                                    .below
+                                    .capacity()
+                                    .saturating_mul(std::mem::size_of::<Role>()),
+                            );
+                        scratch = scratch.saturating_sub(frame_bufs);
+                        let frame_states = frame.a.states as usize;
+                        in_flight_states = in_flight_states.saturating_sub(frame_states);
+                        let new_states = self.states.saturating_add(frame_states);
+                        if new_states > MAX_STATES {
+                            return Ok(false);
+                        }
+                        self.states = new_states;
+                        self.auto_trans_bytes = self.auto_trans_bytes.saturating_add(trans_bytes);
+                        self.autos.insert(frame.role, frame.a);
+                        self.auto_bytes = self
+                            .autos_table_bytes()
+                            .saturating_add(self.auto_trans_bytes);
+                        meter.set_rb(self.retained_bytes());
+                        continue;
+                    }
+                    let idx = top.chain_idxs[top.ci];
+                    top.ci += 1;
+                    let t = self.chains[idx].1;
+                    if !self.equiv(t, top.role) {
+                        if !top.below.contains(&t) {
+                            admit_vec_push(&mut top.below, t, &mut scratch, &mut |e| {
+                                meter.admit(e)
+                            })?;
+                            top.phase = FramePhase::EmbedBelow { t };
+                            if !self.autos.contains_key(&t)
+                                && !push_frame(
+                                    self,
+                                    t,
+                                    &mut frames,
+                                    &mut on_stack,
+                                    &mut in_flight_states,
+                                    &mut scratch,
+                                    &mut work,
+                                    meter,
+                                )?
+                            {
+                                return Ok(false);
+                            }
+                        }
+                        continue;
+                    }
+                    let n = self.chains[idx].0.len();
+                    if n == 0 {
+                        return Ok(false);
+                    }
+                    let first = self.equiv(self.chains[idx].0[0], top.role);
+                    let last = self.equiv(self.chains[idx].0[n - 1], top.role);
+                    match (first, last) {
+                        (true, true) if n == 2 => {
+                            let (end, start) = (top.a.end, top.a.start);
+                            admit_vec_push(
+                                &mut top.a.trans,
+                                (end, None, start),
+                                &mut scratch,
+                                &mut |e| meter.admit(e),
+                            )?;
+                        }
+                        (true, true) => return Ok(false),
+                        (true, false) => {
+                            top.phase = FramePhase::ChainStep {
+                                idx,
+                                k: 1,
+                                end_k: n,
+                                cur: top.a.end,
+                                to: top.a.end,
+                            };
+                        }
+                        (false, true) => {
+                            top.phase = FramePhase::ChainStep {
+                                idx,
+                                k: 0,
+                                end_k: n - 1,
+                                cur: top.a.start,
+                                to: top.a.start,
+                            };
+                        }
+                        (false, false) => {
+                            top.phase = FramePhase::ChainStep {
+                                idx,
+                                k: 0,
+                                end_k: n,
+                                cur: top.a.start,
+                                to: top.a.end,
+                            };
+                        }
+                    }
+                }
+                FramePhase::EmbedBelow { t } => {
+                    let sub = &self.autos[&t];
+                    let add_states = sub.states as usize;
+                    if self
+                        .states
+                        .saturating_add(in_flight_states)
+                        .saturating_add(add_states)
+                        > MAX_STATES
+                    {
+                        return Ok(false);
+                    }
+                    admit_vec_reserve(
+                        &mut top.a.trans,
+                        2usize.saturating_add(sub.trans.len()),
+                        &mut scratch,
+                        &mut |e| meter.admit(e),
+                    )?;
+                    let (start, end) = (top.a.start, top.a.end);
+                    top.a
+                        .embed_polled_reserved(start, sub, end, stop, &mut work)?;
+                    in_flight_states = in_flight_states.saturating_add(add_states);
+                    top.phase = FramePhase::NextChain;
+                }
+                FramePhase::ChainStep {
+                    idx,
+                    k,
+                    end_k,
+                    cur,
+                    to,
+                } => {
+                    if k >= end_k {
+                        top.phase = FramePhase::NextChain;
+                        continue;
+                    }
+                    let op = self.chains[idx].0[k];
+                    let next = if k + 1 == end_k {
+                        to
+                    } else {
+                        if self
+                            .states
+                            .saturating_add(in_flight_states)
+                            .saturating_add(1)
+                            > MAX_STATES
+                        {
+                            return Ok(false);
+                        }
+                        in_flight_states = in_flight_states.saturating_add(1);
+                        top.a.state()
+                    };
+                    if self.simple(op) {
+                        admit_vec_push(
+                            &mut top.a.trans,
+                            (cur, Some(op), next),
+                            &mut scratch,
+                            &mut |e| meter.admit(e),
+                        )?;
+                        top.phase = FramePhase::ChainStep {
+                            idx,
+                            k: k + 1,
+                            end_k,
+                            cur: next,
+                            to,
+                        };
+                    } else {
+                        top.phase = FramePhase::EmbedOp {
+                            idx,
+                            k,
+                            end_k,
+                            cur,
+                            next,
+                            to,
+                            op,
+                        };
+                        if !self.autos.contains_key(&op)
+                            && !push_frame(
+                                self,
+                                op,
+                                &mut frames,
+                                &mut on_stack,
+                                &mut in_flight_states,
+                                &mut scratch,
+                                &mut work,
+                                meter,
+                            )?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                }
+                FramePhase::EmbedOp {
+                    idx,
+                    k,
+                    end_k,
+                    cur,
+                    next,
+                    to,
+                    op,
+                } => {
+                    let sub = &self.autos[&op];
+                    let add_states = sub.states as usize;
+                    if self
+                        .states
+                        .saturating_add(in_flight_states)
+                        .saturating_add(add_states)
+                        > MAX_STATES
+                    {
+                        return Ok(false);
+                    }
+                    admit_vec_reserve(
+                        &mut top.a.trans,
+                        2usize.saturating_add(sub.trans.len()),
+                        &mut scratch,
+                        &mut |e| meter.admit(e),
+                    )?;
+                    top.a
+                        .embed_polled_reserved(cur, sub, next, stop, &mut work)?;
+                    in_flight_states = in_flight_states.saturating_add(add_states);
+                    top.phase = FramePhase::ChainStep {
+                        idx,
+                        k: k + 1,
+                        end_k,
+                        cur: next,
+                        to,
+                    };
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// The automaton of a role, whose words are the role paths that imply it, built as
     /// Horrocks, Kutz and Sattler do. `None` when the role inclusions are not regular or
     /// the automata pass [`MAX_STATES`].
-    pub(super) fn auto(&mut self, r: Role, stack: &mut Vec<Role>) -> Option<Nfa> {
-        if let Some(a) = self.autos.get(&r) {
-            return Some(a.clone());
+    pub(super) fn auto(&mut self, r: Role, stack: &mut [Role]) -> Option<Nfa> {
+        let mut meter = LimitAutoMeter {
+            limit: None,
+            held: 0,
+        };
+        match self.ensure_auto_seeded(r, stack, &mut meter, &|| false) {
+            Ok(true) => self.autos.get(&r).cloned(),
+            Ok(false) | Err(_) => None,
         }
-        if stack.iter().any(|&s| self.equiv(s, r)) {
-            return None;
-        }
-        stack.push(r);
-        let mut a = Nfa::default();
-        a.start = a.state();
-        a.end = a.state();
-        a.trans.push((a.start, Some(r), a.end));
-        let chains: Vec<(Vec<Role>, Role)> = self
-            .chains
-            .iter()
-            .filter(|(_, t)| self.sub(*t, r))
-            .cloned()
-            .collect();
-        let mut below: Vec<Role> = Vec::new();
-        for (ops, t) in chains {
-            if !self.equiv(t, r) {
-                // a chain under a role strictly below r: the automaton of that role
-                if !below.contains(&t) {
-                    below.push(t);
-                    let sub = self.auto(t, stack)?;
-                    a.embed(a.start, &sub, a.end);
-                }
-                continue;
-            }
-            let n = ops.len();
-            let first = self.equiv(ops[0], r);
-            let last = self.equiv(ops[n - 1], r);
-            let (from, mid, to) = match (first, last) {
-                (true, true) if n == 2 => {
-                    a.trans.push((a.end, None, a.start));
-                    continue;
-                }
-                (true, true) => return None,
-                (true, false) => (a.end, &ops[1..], a.end),
-                (false, true) => (a.start, &ops[..n - 1], a.start),
-                (false, false) => (a.start, &ops[..], a.end),
-            };
-            let mut cur = from;
-            for (k, &op) in mid.iter().enumerate() {
-                let next = if k + 1 == mid.len() { to } else { a.state() };
-                if self.simple(op) {
-                    a.trans.push((cur, Some(op), next));
-                } else {
-                    let sub = self.auto(op, stack)?;
-                    a.embed(cur, &sub, next);
-                }
-                cur = next;
-            }
-        }
-        stack.pop();
-        self.states += a.states as usize;
-        if self.states > MAX_STATES {
-            return None;
-        }
-        self.autos.insert(r, a.clone());
-        Some(a)
     }
 }
 
@@ -2650,51 +3622,155 @@ impl<'a> PairBudget<'a> {
         if !self.is_bounded() {
             return Ok(());
         }
-        let dt_static = *self
-            .dt_static_bytes
-            .get_or_insert_with(|| it.dt_run_static_bytes());
-        let it_bytes = it
-            .core_bytes()
-            .checked_add(dt_static)
-            .and_then(|t| t.checked_add(it.dt_run_memo_bytes()))
-            .ok_or(Halt::Memory(usize::MAX))?;
-        if let Some(limit) = self.limit {
-            let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
-            let total = it_bytes
-                .checked_add(ax_bytes)
-                .and_then(|t| t.checked_add(self.fixed_bytes))
-                .and_then(|t| t.checked_add(self.accum_bytes))
-                .and_then(|t| t.checked_add(extra_bytes));
-            match total {
-                Some(total) if total <= limit => {}
-                Some(total) => return Err(Halt::Memory(total)),
-                None => return Err(Halt::Memory(usize::MAX)),
-            }
-        }
-        if let Some(b) = &self.pool
-            && let Some(outside) = b.pair_base()
-        {
-            let memory = |e: crate::classify::Error, more: usize| {
-                Halt::Memory(match e {
-                    crate::classify::Error::Memory { used, .. } => used,
-                    _ => more,
-                })
-            };
-            // the baseline the build would give the interner and the axioms now, which
-            // counts once what a conversion transferred into it, beside the held bytes
-            let live = it_bytes
-                .checked_add(it.canon_bytes())
-                .and_then(|t| t.checked_add(outside))
-                .ok_or(Halt::Memory(usize::MAX))?;
-            b.refresh_base(live).map_err(|e| memory(e, live))?;
-            // charged and released at once, so the build's peak and the pool's grant
-            // keep the bytes, which the held bytes count once they are made
-            b.charge_scratch(extra_bytes)
-                .map_err(|e| memory(e, extra_bytes))?;
-            b.release_scratch(extra_bytes);
-        }
-        Ok(())
+        let ax_bytes = if self.limit.is_some() {
+            *self.ax_bytes.get_or_insert_with(|| self.ax.bytes())
+        } else {
+            0
+        };
+        check_budget_core(
+            self.limit,
+            ax_bytes,
+            &mut self.dt_static_bytes,
+            self.fixed_bytes,
+            self.accum_bytes,
+            self.pool.as_ref(),
+            it,
+            extra_bytes,
+        )
     }
+
+    /// Detaches the immutable borrow of [`Axioms`] once `horn::normalize` begins
+    /// mutating `ax`, caching the pre-commit `ax.bytes()` baseline so post-commit
+    /// checks continue through the exact same reservation and admission callback.
+    fn detach(mut self) -> DetachedBudget {
+        let initial_ax_bytes = if self.is_bounded() {
+            *self.ax_bytes.get_or_insert_with(|| self.ax.bytes())
+        } else {
+            0
+        };
+        DetachedBudget {
+            limit: self.limit,
+            initial_ax_bytes,
+            dt_static_bytes: self.dt_static_bytes,
+            fixed_bytes: self.fixed_bytes,
+            accum_bytes: self.accum_bytes,
+            pool: self.pool,
+        }
+    }
+}
+
+/// Owned continuation of [`PairBudget`] used across the post-commit range-universal
+/// checks and [`HornAx`] transfer in [`normalize`].
+struct DetachedBudget {
+    limit: Option<usize>,
+    initial_ax_bytes: usize,
+    dt_static_bytes: Option<usize>,
+    fixed_bytes: usize,
+    accum_bytes: usize,
+    pool: Option<std::sync::Arc<super::numeric::Budget>>,
+}
+
+impl DetachedBudget {
+    fn is_bounded(&self) -> bool {
+        self.limit.is_some() || self.pool.is_some()
+    }
+
+    fn set_fixed(&mut self, bytes: usize) {
+        if self.is_bounded() {
+            self.fixed_bytes = bytes;
+            self.hold();
+        }
+    }
+
+    fn set_accum(&mut self, bytes: usize) {
+        if self.is_bounded() {
+            self.accum_bytes = bytes;
+            self.hold();
+        }
+    }
+
+    fn add_accum(&mut self, bytes: usize) {
+        if self.is_bounded() {
+            self.accum_bytes = self.accum_bytes.saturating_add(bytes);
+            self.hold();
+        }
+    }
+
+    fn hold(&self) {
+        if let Some(b) = &self.pool {
+            b.hold_pairs(self.fixed_bytes.saturating_add(self.accum_bytes));
+        }
+    }
+
+    fn check(&mut self, it: &Interner, extra_bytes: usize) -> Result<(), Halt> {
+        if !self.is_bounded() {
+            return Ok(());
+        }
+        check_budget_core(
+            self.limit,
+            self.initial_ax_bytes,
+            &mut self.dt_static_bytes,
+            self.fixed_bytes,
+            self.accum_bytes,
+            self.pool.as_ref(),
+            it,
+            extra_bytes,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_budget_core(
+    limit: Option<usize>,
+    ax_bytes: usize,
+    dt_static_bytes: &mut Option<usize>,
+    fixed_bytes: usize,
+    accum_bytes: usize,
+    pool: Option<&std::sync::Arc<super::numeric::Budget>>,
+    it: &Interner,
+    extra_bytes: usize,
+) -> Result<(), Halt> {
+    let dt_static = *dt_static_bytes.get_or_insert_with(|| it.dt_run_static_bytes());
+    let it_bytes = it
+        .core_bytes()
+        .checked_add(dt_static)
+        .and_then(|t| t.checked_add(it.dt_run_memo_bytes()))
+        .ok_or(Halt::Memory(usize::MAX))?;
+    if let Some(limit) = limit {
+        let total = it_bytes
+            .checked_add(ax_bytes)
+            .and_then(|t| t.checked_add(fixed_bytes))
+            .and_then(|t| t.checked_add(accum_bytes))
+            .and_then(|t| t.checked_add(extra_bytes));
+        match total {
+            Some(total) if total <= limit => {}
+            Some(total) => return Err(Halt::Memory(total)),
+            None => return Err(Halt::Memory(usize::MAX)),
+        }
+    }
+    if let Some(b) = pool
+        && let Some(outside) = b.pair_base()
+    {
+        let memory = |e: crate::classify::Error, more: usize| {
+            Halt::Memory(match e {
+                crate::classify::Error::Memory { used, .. } => used,
+                _ => more,
+            })
+        };
+        // the baseline the build would give the interner and the axioms now, which
+        // counts once what a conversion transferred into it, beside the held bytes
+        let live = it_bytes
+            .checked_add(it.canon_bytes())
+            .and_then(|t| t.checked_add(outside))
+            .ok_or(Halt::Memory(usize::MAX))?;
+        b.refresh_base(live).map_err(|e| memory(e, live))?;
+        // charged and released at once, so the build's peak and the pool's grant
+        // keep the bytes, which the held bytes count once they are made
+        b.charge_scratch(extra_bytes)
+            .map_err(|e| memory(e, extra_bytes))?;
+        b.release_scratch(extra_bytes);
+    }
+    Ok(())
 }
 
 struct Norm<'a, 'b> {
@@ -3728,8 +4804,10 @@ pub fn normalize(
             role_taken.push(i);
         }
     }
-    let mut role_subs: Vec<(Role, Role)> = ax.role_subs.clone();
-    role_subs.extend(roles.role_subs.iter().copied());
+    let mut budget = PairBudget::new(limit, ax).pooled(it);
+    if budget.is_bounded() {
+        budget.add_accum(roles.bytes());
+    }
     // the universal role is its own inverse, also when a class expression here is the
     // first to name it, since the role box is built before the class axioms
     let names_top = it
@@ -3740,50 +4818,114 @@ pub fn normalize(
                 matches!(e, Entity::ObjectProperty(p) if p.as_str() == vocab::OWL_TOP_OBJECT_PROPERTY)
             })
         });
+    let top_pairs = if names_top { 2usize } else { 0 };
+    let base_subs_len = ax
+        .role_subs
+        .len()
+        .saturating_add(roles.role_subs.len())
+        .saturating_add(top_pairs);
+    let base_subs_bytes = base_subs_len.saturating_mul(std::mem::size_of::<(Role, Role)>());
+    budget.check(it, base_subs_bytes)?;
+    let mut role_subs: Vec<(Role, Role)> = Vec::with_capacity(base_subs_len);
+    role_subs.extend_from_slice(&ax.role_subs);
+    role_subs.extend_from_slice(&roles.role_subs);
     if names_top {
         let t = it.role(RoleName::Object(ObjectProperty::top()));
         let ti = it.role(RoleName::Inverse(ObjectProperty::top()));
         role_subs.push((t, ti));
         role_subs.push((ti, t));
     }
+    let inv_bytes = it.roles.len().saturating_mul(std::mem::size_of::<Role>());
+    let live_role_subs_bytes = role_subs
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Role, Role)>());
+    budget.check(it, live_role_subs_bytes.saturating_add(inv_bytes))?;
     let inv = inverses(it);
-    let mirror = |subs: &mut Vec<(Role, Role)>| {
-        let n = subs.len();
+    let mirror_extra = role_subs
+        .iter()
+        .filter(|&&(r, s)| {
+            matches!(
+                (inv.get(r as usize), inv.get(s as usize)),
+                (Some(&a), Some(&b)) if a != NO_ROLE && b != NO_ROLE
+            )
+        })
+        .count();
+    let mirrored_subs_bytes = role_subs
+        .len()
+        .saturating_add(mirror_extra)
+        .max(role_subs.capacity())
+        .saturating_mul(std::mem::size_of::<(Role, Role)>());
+    budget.check(it, mirrored_subs_bytes.saturating_add(inv_bytes))?;
+    role_subs.reserve_exact(mirror_extra);
+    {
+        let n = role_subs.len();
         for k in 0..n {
-            let (r, s) = subs[k];
+            let (r, s) = role_subs[k];
             if let (Some(&a), Some(&b)) = (inv.get(r as usize), inv.get(s as usize))
                 && a != NO_ROLE
                 && b != NO_ROLE
             {
-                subs.push((a, b));
+                role_subs.push((a, b));
             }
         }
-        subs.sort_unstable();
-        subs.dedup();
-    };
-    mirror(&mut role_subs);
-    let mut chains = ax.chains.clone();
+        role_subs.sort_unstable();
+        role_subs.dedup();
+    }
+    drop(inv);
+    let role_subs_bytes = role_subs
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Role, Role)>());
+    let total_chains_len = ax.chains.len().saturating_add(roles.chains.len());
+    let chains_est_bytes = total_chains_len
+        .saturating_mul(std::mem::size_of::<(Vec<Role>, Role)>())
+        .saturating_add(
+            ax.chains
+                .iter()
+                .chain(roles.chains.iter())
+                .map(|(c, _)| c.len().saturating_mul(std::mem::size_of::<Role>()))
+                .sum::<usize>(),
+        );
+    budget.check(it, role_subs_bytes.saturating_add(chains_est_bytes))?;
+    let mut chains: Vec<(Vec<Role>, Role)> = Vec::with_capacity(total_chains_len);
+    chains.extend(ax.chains.iter().cloned());
     chains.extend(roles.chains.iter().cloned());
-    let mut rb = RoleBox::new(it, &role_subs, &chains, limit, stop)?;
-    let nonsimple: Vec<Role> = (0..rb.simple.len() as Role)
-        .filter(|&r| !rb.simple(r))
-        .collect();
-    for r in nonsimple {
-        if rb.auto(r, &mut Vec::new()).is_none() {
-            return Ok(vec![false; axioms.len()]);
-        }
+    let chains_tmp_bytes = chains
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Vec<Role>, Role)>())
+        .saturating_add(
+            chains
+                .iter()
+                .map(|(c, _)| c.capacity().saturating_mul(std::mem::size_of::<Role>()))
+                .sum::<usize>(),
+        );
+    let tmp_role_bytes = role_subs_bytes.saturating_add(chains_tmp_bytes);
+    budget.check(it, tmp_role_bytes)?;
+    let mut rb = RoleBox::new_admit(
+        it,
+        &role_subs,
+        &chains,
+        &mut |extra| budget.check(it, tmp_role_bytes.saturating_add(extra)),
+        stop,
+    )?;
+    drop(chains);
+    budget.set_fixed(rb.retained_bytes());
+    if !rb.is_regular_admit(
+        &mut |extra| budget.check(it, role_subs_bytes.saturating_add(extra)),
+        stop,
+    )? {
+        return Ok(vec![false; axioms.len()]);
     }
     for i in role_taken {
         taken[i] = true;
     }
     roles.role_subs = role_subs;
+    if budget.is_bounded() {
+        budget.set_accum(roles.bytes());
+        budget.check(it, 0)?;
+    }
     // the class axioms and the role axioms that need simple roles, which go to `ax` only
     // once one is taken
     let mut class_out: Vec<Out> = Vec::new();
-    let mut budget = PairBudget::new(limit, ax).pooled(it);
-    if budget.is_bounded() {
-        budget.add_accum(roles.bytes());
-    }
     for (i, k) in axioms.iter().enumerate() {
         if taken[i] || Norm::is_role_axiom(k) {
             continue;
@@ -3821,6 +4963,326 @@ pub fn normalize(
     if !taken.contains(&true) {
         return Ok(taken);
     }
+    // Build role automata on demand only for non-simple roles whose path languages the
+    // accepted rules or range checks actually inspect, before mutating `ax` so a cap or
+    // budget halt leaves `ax` unchanged.
+    let n_roles = rb.simple.len();
+    let inv_bytes = it.roles.len().saturating_mul(std::mem::size_of::<Role>());
+    budget.check(it, inv_bytes.saturating_add(n_roles))?;
+    let inv = inverses(it);
+    let mode = range_universals();
+    let tops: Vec<Role> = [
+        RoleName::Object(ObjectProperty::top()),
+        RoleName::Inverse(ObjectProperty::top()),
+    ]
+    .iter()
+    .filter_map(|n| it.role_id(n))
+    .collect();
+    let tops_bytes = tops.capacity().saturating_mul(std::mem::size_of::<Role>());
+    let mut keep_auto = vec![false; n_roles];
+    let keep_auto_bytes = keep_auto.capacity();
+    let post_scan_held = inv_bytes
+        .saturating_add(tops_bytes)
+        .saturating_add(keep_auto_bytes);
+    {
+        let n_nodes = it.nodes.len();
+        budget.check(
+            it,
+            post_scan_held
+                .saturating_add(n_roles)
+                .saturating_add(n_nodes),
+        )?;
+        let mut need_auto = vec![false; n_roles];
+        let scan_held = post_scan_held.saturating_add(need_auto.capacity());
+        budget.set_fixed(rb.retained_bytes().saturating_add(scan_held));
+        let mut mark_need = |r: Role, keep: bool| {
+            if (r as usize) < n_roles && !rb.simple(r) && !tops.contains(&r) {
+                need_auto[r as usize] = true;
+                if keep {
+                    keep_auto[r as usize] = true;
+                }
+            }
+        };
+        let mut work = 0usize;
+        let mut tick = || -> Result<(), Halt> {
+            work += 1;
+            if work.is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            Ok(())
+        };
+
+        // 1. Negative existentials `∃r.F` (F != TOP): `index.rs` inspects `inv(r)`.
+        let mut neg_seen = vec![false; n_nodes];
+        let mut stack: Vec<Ex> = Vec::new();
+        let mut walk_scratch = neg_seen.capacity();
+        let walk_neg = |root: Ex,
+                        stack: &mut Vec<Ex>,
+                        neg_seen: &mut [bool],
+                        walk_scratch: &mut usize,
+                        budget: &mut PairBudget<'_>,
+                        mark_need: &mut dyn FnMut(Role, bool),
+                        tick: &mut dyn FnMut() -> Result<(), Halt>|
+         -> Result<(), Halt> {
+            admit_vec_push(stack, root, walk_scratch, &mut |extra| {
+                budget.check(it, extra)
+            })?;
+            while let Some(e) = stack.pop() {
+                tick()?;
+                let idx = e as usize;
+                if idx >= neg_seen.len() || neg_seen[idx] {
+                    continue;
+                }
+                neg_seen[idx] = true;
+                match it.nodes[idx] {
+                    Node::Conj(a, b) => {
+                        admit_vec_push(stack, b, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                        admit_vec_push(stack, a, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                    }
+                    Node::Exist(r, f) => {
+                        if f != TOP
+                            && let Some(&i) = inv.get(r as usize)
+                            && i != NO_ROLE
+                        {
+                            mark_need(i, true);
+                        }
+                        admit_vec_push(stack, f, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        for &(a, _) in &ax.subs {
+            walk_neg(
+                a,
+                &mut stack,
+                &mut neg_seen,
+                &mut walk_scratch,
+                &mut budget,
+                &mut mark_need,
+                &mut tick,
+            )?;
+        }
+        for set in &ax.disjoint {
+            for &e in set {
+                walk_neg(
+                    e,
+                    &mut stack,
+                    &mut neg_seen,
+                    &mut walk_scratch,
+                    &mut budget,
+                    &mut mark_need,
+                    &mut tick,
+                )?;
+            }
+        }
+        for k in &ax.keys {
+            walk_neg(
+                k.class,
+                &mut stack,
+                &mut neg_seen,
+                &mut walk_scratch,
+                &mut budget,
+                &mut mark_need,
+                &mut tick,
+            )?;
+        }
+        for o in &class_out {
+            for &(a, _) in &o.subs {
+                walk_neg(
+                    a,
+                    &mut stack,
+                    &mut neg_seen,
+                    &mut walk_scratch,
+                    &mut budget,
+                    &mut mark_need,
+                    &mut tick,
+                )?;
+            }
+            for set in &o.disjoint {
+                for &e in set {
+                    walk_neg(
+                        e,
+                        &mut stack,
+                        &mut neg_seen,
+                        &mut walk_scratch,
+                        &mut budget,
+                        &mut mark_need,
+                        &mut tick,
+                    )?;
+                }
+            }
+            for &e in &o.premises {
+                walk_neg(
+                    e,
+                    &mut stack,
+                    &mut neg_seen,
+                    &mut walk_scratch,
+                    &mut budget,
+                    &mut mark_need,
+                    &mut tick,
+                )?;
+            }
+        }
+        drop(neg_seen);
+
+        // 2. Positive universals `∀r.F`: `index.rs` unfolds `r` when non-simple.
+        let mut pos_seen = vec![false; n_nodes];
+        let walk_pos = |root: Ex,
+                        stack: &mut Vec<Ex>,
+                        pos_seen: &mut [bool],
+                        walk_scratch: &mut usize,
+                        budget: &mut PairBudget<'_>,
+                        mark_need: &mut dyn FnMut(Role, bool),
+                        tick: &mut dyn FnMut() -> Result<(), Halt>|
+         -> Result<(), Halt> {
+            admit_vec_push(stack, root, walk_scratch, &mut |extra| {
+                budget.check(it, extra)
+            })?;
+            while let Some(e) = stack.pop() {
+                tick()?;
+                let idx = e as usize;
+                if idx >= pos_seen.len() || pos_seen[idx] {
+                    continue;
+                }
+                pos_seen[idx] = true;
+                match it.nodes[idx] {
+                    Node::Conj(a, b) => {
+                        admit_vec_push(stack, b, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                        admit_vec_push(stack, a, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                    }
+                    Node::Exist(_, f) => {
+                        admit_vec_push(stack, f, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                    }
+                    Node::Forall(r, f) => {
+                        if !it.made_by_automaton(e) {
+                            mark_need(r, true);
+                        }
+                        admit_vec_push(stack, f, walk_scratch, &mut |extra| {
+                            budget.check(it, extra)
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        for &(_, b) in &ax.subs {
+            walk_pos(
+                b,
+                &mut stack,
+                &mut pos_seen,
+                &mut walk_scratch,
+                &mut budget,
+                &mut mark_need,
+                &mut tick,
+            )?;
+        }
+        for &(_, c) in &ax.ranges {
+            walk_pos(
+                c,
+                &mut stack,
+                &mut pos_seen,
+                &mut walk_scratch,
+                &mut budget,
+                &mut mark_need,
+                &mut tick,
+            )?;
+        }
+        for o in &class_out {
+            for &(_, b) in &o.subs {
+                walk_pos(
+                    b,
+                    &mut stack,
+                    &mut pos_seen,
+                    &mut walk_scratch,
+                    &mut budget,
+                    &mut mark_need,
+                    &mut tick,
+                )?;
+            }
+            for &(_, c) in &o.ranges {
+                walk_pos(
+                    c,
+                    &mut stack,
+                    &mut pos_seen,
+                    &mut walk_scratch,
+                    &mut budget,
+                    &mut mark_need,
+                    &mut tick,
+                )?;
+            }
+        }
+        drop((pos_seen, stack));
+
+        // 3. Range constraints (and domains `∃r.⊤ ⊑ C` translated to ranges on `r⁻`).
+        //    Needed for `ends_in_range`; kept in `h.autos` only if uncovered (`!skip`).
+        let inspect_ranges = match mode {
+            RangeUniversals::Covered => true,
+            #[cfg(test)]
+            RangeUniversals::Keep => true,
+            #[cfg(test)]
+            RangeUniversals::Drop => false,
+        };
+        if inspect_ranges {
+            for &(r, _) in &ax.ranges {
+                tick()?;
+                mark_need(r, false);
+            }
+            for &(a, _) in &ax.subs {
+                tick()?;
+                if let Node::Exist(r, TOP) = it.nodes[a as usize]
+                    && let Some(&i) = inv.get(r as usize)
+                    && i != NO_ROLE
+                {
+                    mark_need(i, false);
+                }
+            }
+            for o in &class_out {
+                for &(r, _) in &o.ranges {
+                    tick()?;
+                    mark_need(r, false);
+                }
+                for &(a, _) in &o.subs {
+                    tick()?;
+                    if let Node::Exist(r, TOP) = it.nodes[a as usize]
+                        && let Some(&i) = inv.get(r as usize)
+                        && i != NO_ROLE
+                    {
+                        mark_need(i, false);
+                    }
+                }
+            }
+        }
+
+        for (r, &need) in need_auto.iter().enumerate() {
+            if !need {
+                continue;
+            }
+            let mut meter = PairAutoMeter {
+                budget: &mut budget,
+                it,
+                aux_held: scan_held,
+            };
+            if !rb.ensure_auto_admit(r as Role, &mut meter, stop)? {
+                return Ok(vec![false; axioms.len()]);
+            }
+        }
+    }
+    budget.set_fixed(rb.retained_bytes().saturating_add(post_scan_held));
     let clash_sources = class_out.iter().filter(|o| !o.clash.is_empty()).count();
     let total_clash: usize = class_out.iter().map(|o| o.clash.len()).sum();
     let dt_sources = class_out
@@ -3851,6 +5313,8 @@ pub fn normalize(
     if clash_extra > 0 || dt_extra > 0 {
         budget.check(it, clash_extra.saturating_add(dt_extra))?;
     }
+    let mut post = budget.detach();
+    let initial_ax_bytes = post.initial_ax_bytes;
     ax.role_subs.clear();
     if clash_sources > 1 {
         h.clash.reserve_exact(total_clash);
@@ -3862,41 +5326,92 @@ pub fn normalize(
         o.commit(ax, &mut h);
     }
     roles.commit(ax, &mut h);
+    let sync_post_accum = |post: &mut DetachedBudget, ax: &Axioms, h: &HornAx| {
+        if post.is_bounded() {
+            let h_bytes = h
+                .clash
+                .capacity()
+                .saturating_mul(8)
+                .saturating_add(h.premises.capacity().saturating_mul(4));
+            let delta = ax
+                .bytes()
+                .saturating_add(h_bytes)
+                .saturating_sub(initial_ax_bytes);
+            post.set_accum(delta);
+        }
+    };
+    sync_post_accum(&mut post, ax, &h);
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
-    let inv = inverses(it);
-    let domains: Vec<(Role, Ex)> = ax
-        .subs
-        .iter()
-        .filter_map(|&(a, c)| match it.nodes[a as usize] {
-            Node::Exist(r, TOP) => Some((inv[r as usize], c)).filter(|&(i, _)| i != NO_ROLE),
-            _ => None,
-        })
-        .collect();
-    ax.ranges.extend(domains);
+    let mut domains: Vec<(Role, Ex)> = Vec::new();
+    let mut dom_scratch = 0usize;
+    for &(a, c) in &ax.subs {
+        if let Node::Exist(r, TOP) = it.nodes[a as usize]
+            && let Some(&i) = inv.get(r as usize)
+            && i != NO_ROLE
+        {
+            admit_vec_push(&mut domains, (i, c), &mut dom_scratch, &mut |extra| {
+                post.check(it, extra)
+            })?;
+        }
+    }
+    if !domains.is_empty() {
+        let needed = ax.ranges.len().saturating_add(domains.len());
+        if needed > ax.ranges.capacity() {
+            let grow_bytes = needed
+                .saturating_sub(ax.ranges.capacity())
+                .saturating_mul(std::mem::size_of::<(Role, Ex)>());
+            post.check(it, dom_scratch.saturating_add(grow_bytes))?;
+            ax.ranges.reserve_exact(domains.len());
+        }
+        ax.ranges.extend(domains);
+        sync_post_accum(&mut post, ax, &h);
+    }
     // a range of a role that a chain reaches holds along the chain's paths too, unless the
     // ranges of the links that end every such path give it already (roadmap item 693)
-    let mut ranges: Vec<(Role, Ex)> = ax
-        .ranges
-        .iter()
-        .copied()
-        .filter(|&(r, _)| !rb.simple(r))
-        .collect();
+    let mut ranges: Vec<(Role, Ex)> = Vec::new();
+    let mut aux_held = post_scan_held;
+    let mut range_scratch = 0usize;
+    for &(r, c) in &ax.ranges {
+        if !rb.simple(r) {
+            admit_vec_push(&mut ranges, (r, c), &mut range_scratch, &mut |extra| {
+                post.check(it, extra)
+            })?;
+        }
+    }
+    aux_held = aux_held.saturating_add(range_scratch);
+    post.set_fixed(rb.retained_bytes().saturating_add(aux_held));
     // a range told twice, such as a range of r and a domain of r⁻, is one universal
     ranges.sort_unstable();
     ranges.dedup();
-    let mode = range_universals();
-    let tops: Vec<Role> = [
-        RoleName::Object(ObjectProperty::top()),
-        RoleName::Inverse(ObjectProperty::top()),
-    ]
-    .iter()
-    .filter_map(|n| it.role_id(n))
-    .collect();
     // the roles with each told range, so that a label's test reads only those of its filler
     let mut by_filler: FxHashMap<Ex, Vec<Role>> = FxHashMap::default();
+    let mut filler_scratch = 0usize;
     for &(l, c) in &ax.ranges {
-        by_filler.entry(c).or_default().push(l);
+        if !by_filler.contains_key(&c) {
+            let old_map_cap = by_filler.capacity();
+            if by_filler.len() >= old_map_cap {
+                let grow = old_map_cap
+                    .saturating_mul(2)
+                    .max(8)
+                    .saturating_sub(old_map_cap)
+                    .saturating_mul(std::mem::size_of::<(Ex, Vec<Role>)>() + 1);
+                post.check(it, filler_scratch.saturating_add(grow))?;
+            }
+            by_filler.insert(c, Vec::new());
+            let map_delta = by_filler
+                .capacity()
+                .saturating_sub(old_map_cap)
+                .saturating_mul(std::mem::size_of::<(Ex, Vec<Role>)>() + 1);
+            filler_scratch = filler_scratch.saturating_add(map_delta);
+        }
+        let entry = by_filler.get_mut(&c).expect("inserted above");
+        admit_vec_push(entry, l, &mut filler_scratch, &mut |extra| {
+            post.check(it, extra)
+        })?;
     }
+    aux_held = aux_held.saturating_add(filler_scratch);
+    post.set_fixed(rb.retained_bytes().saturating_add(aux_held));
+
     let mut labels: FxHashMap<Role, Option<Vec<Role>>> = FxHashMap::default();
     for (i, (r, c)) in ranges.into_iter().enumerate() {
         if i % 64 == 63 && stop() {
@@ -3905,7 +5420,12 @@ pub fn normalize(
         let skip = match mode {
             RangeUniversals::Covered if c != TOP => {
                 let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
-                ends_in_range(&mut rb, &mut labels, told, &tops, r, limit, stop)?
+                let mut meter = DetachedAutoMeter {
+                    budget: &mut post,
+                    it,
+                    aux_held: &mut aux_held,
+                };
+                ends_in_range_admit(&mut rb, &mut labels, told, &tops, r, &mut meter, stop)?
             }
             RangeUniversals::Covered => false,
             #[cfg(test)]
@@ -3917,12 +5437,43 @@ pub fn normalize(
             h.ranges_covered += 1;
             continue;
         }
+        if let Some(slot) = keep_auto.get_mut(r as usize)
+            && !tops.contains(&r)
+        {
+            *slot = true;
+        }
+        let old_subs_cap = ax.subs.capacity();
+        if ax.subs.len() == old_subs_cap {
+            let next_cap = old_subs_cap.saturating_mul(2).max(4);
+            let grow = next_cap
+                .saturating_sub(old_subs_cap)
+                .saturating_mul(std::mem::size_of::<(Ex, Ex)>());
+            post.check(it, grow)?;
+        }
         let e = it.node(Node::Forall(r, c));
         ax.subs.push((TOP, e));
+        let cap_delta = ax
+            .subs
+            .capacity()
+            .saturating_sub(old_subs_cap)
+            .saturating_mul(std::mem::size_of::<(Ex, Ex)>());
+        if cap_delta > 0 {
+            post.add_accum(cap_delta);
+        }
     }
+    sync_post_accum(&mut post, ax, &h);
     h.taken = taken.iter().filter(|t| **t).count();
+    rb.autos
+        .retain(|&r, _| keep_auto.get(r as usize).copied().unwrap_or(false));
     h.autos = std::mem::take(&mut rb.autos);
+    drop((rb, labels, by_filler, keep_auto, inv, tops));
+    post.set_fixed(0);
     ax.horn = Some(Box::new(h));
+    if post.is_bounded() {
+        let retained_delta = ax.bytes().saturating_sub(initial_ax_bytes);
+        post.set_accum(retained_delta);
+        post.check(it, 0)?;
+    }
     Ok(taken)
 }
 
@@ -4670,5 +6221,456 @@ mod reduction_tests {
             b.release_scratch(room - 4096);
             it.ranges.end();
         }
+    }
+
+    /// Independent ground-truth grammar fixpoint computing every role word `w`
+    /// (`1 <= |w| <= max_len`) derivable under `(role_subs, chains)` closed under inverses,
+    /// without invoking `RoleBox`'s automaton builder.
+    fn ref_derivable_words(
+        it: &Interner,
+        role_subs: &[(Role, Role)],
+        chains: &[(Vec<Role>, Role)],
+        max_len: usize,
+    ) -> Vec<BTreeSet<Vec<Role>>> {
+        let n = it.roles.len();
+        let inv = inverses(it);
+        let mut all_subs = role_subs.to_vec();
+        for &(r, s) in role_subs {
+            let (ir, is) = (inv[r as usize], inv[s as usize]);
+            if ir != NO_ROLE && is != NO_ROLE {
+                all_subs.push((ir, is));
+            }
+        }
+        let mut all_chains = chains.to_vec();
+        for (ops, t) in chains {
+            let it_r = inv[*t as usize];
+            if it_r != NO_ROLE && ops.iter().all(|&o| inv[o as usize] != NO_ROLE) {
+                let rev: Vec<Role> = ops.iter().rev().map(|&o| inv[o as usize]).collect();
+                all_chains.push((rev, it_r));
+            }
+        }
+        let mut lang: Vec<BTreeSet<Vec<Role>>> =
+            (0..n as Role).map(|r| BTreeSet::from([vec![r]])).collect();
+        loop {
+            let mut changed = false;
+            for &(s, t) in &all_subs {
+                let src: Vec<Vec<Role>> = lang[s as usize].iter().cloned().collect();
+                for w in src {
+                    changed |= lang[t as usize].insert(w);
+                }
+            }
+            for (ops, t) in &all_chains {
+                let mut acc: Vec<Vec<Role>> = vec![Vec::new()];
+                for &op in ops {
+                    let mut next = Vec::new();
+                    for prefix in &acc {
+                        for w in &lang[op as usize] {
+                            if prefix.len() + w.len() <= max_len {
+                                let mut combined = prefix.clone();
+                                combined.extend_from_slice(w);
+                                next.push(combined);
+                            }
+                        }
+                    }
+                    acc = next;
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                for w in acc {
+                    if !w.is_empty() && w.len() <= max_len {
+                        changed |= lang[*t as usize].insert(w);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        lang
+    }
+
+    /// Independent subrole-closed language expansion of an [`EpsFree`] automaton up to
+    /// `max_len`, mapping each accepted role-label word `l_1 ... l_k` to all subrole words
+    /// `s_1 ... s_k` with `s_i ⊑* l_i`.
+    fn expand_nfa_under_sub(
+        nfa: &Nfa,
+        rb: &RoleBox,
+        roles_count: Role,
+        max_len: usize,
+    ) -> BTreeSet<Vec<Role>> {
+        let raw = words(&nfa.eps_free(), roles_count, max_len);
+        let subs_of: Vec<Vec<Role>> = (0..roles_count)
+            .map(|r| (0..roles_count).filter(|&s| rb.sub(s, r)).collect())
+            .collect();
+        let mut out = BTreeSet::new();
+        for w in raw {
+            if w.is_empty() {
+                continue;
+            }
+            let mut acc: Vec<Vec<Role>> = vec![Vec::new()];
+            for &l in &w {
+                let mut next = Vec::new();
+                for prefix in &acc {
+                    for &s in &subs_of[l as usize] {
+                        let mut v = prefix.clone();
+                        v.push(s);
+                        next.push(v);
+                    }
+                }
+                acc = next;
+            }
+            out.extend(acc);
+        }
+        out
+    }
+
+    /// Differential tests comparing on-demand `RoleBox::ensure_auto` + `is_regular`
+    /// against an independent grammar-fixpoint language reference across inverses,
+    /// recursive chains, shared subautomata, and genuinely irregular hierarchies.
+    #[test]
+    fn on_demand_role_automata_match_eager_and_reject_irregular() {
+        let mut it = Interner::new();
+        let names = [
+            "a", "b", "c", "sub", "left", "right", "tr", "caller1", "caller2",
+        ];
+        let mut obj = Vec::new();
+        let mut inv = Vec::new();
+        for name in names {
+            let p = ObjectProperty::new(format!("http://ex.org/{name}"));
+            obj.push(it.role(RoleName::Object(p.clone())));
+            inv.push(it.role(RoleName::Inverse(p)));
+        }
+        let [a, b, c, sub, left, right, tr, caller1, caller2] = obj.try_into().unwrap();
+        let [
+            a_i,
+            b_i,
+            c_i,
+            sub_i,
+            left_i,
+            right_i,
+            tr_i,
+            caller1_i,
+            caller2_i,
+        ] = inv.try_into().unwrap();
+
+        let role_subs = vec![(a, sub), (a_i, sub_i), (sub, caller1), (sub_i, caller1_i)];
+        // Includes:
+        // - simple chain a ∘ b ⊑ sub (shared subautomaton)
+        // - two callers of `sub`: sub ∘ c ⊑ caller1 and b ∘ sub ⊑ caller2
+        // - left-recursive: left ∘ a ⊑ left
+        // - right-recursive: b ∘ right ⊑ right
+        // - transitive: tr ∘ tr ⊑ tr, plus sub ∘ tr ⊑ caller2
+        let chains = vec![
+            (vec![a, b], sub),
+            (vec![sub, c], caller1),
+            (vec![b, sub], caller2),
+            (vec![left, a], left),
+            (vec![b, right], right),
+            (vec![tr, tr], tr),
+            (vec![sub, tr], caller2),
+        ];
+
+        let max_len = 4;
+        let ref_lang = ref_derivable_words(&it, &role_subs, &chains, max_len);
+        let mut on_demand = RoleBox::new(&it, &role_subs, &chains, None, &|| false).unwrap();
+        assert!(on_demand.is_regular(None, &|| false).unwrap());
+        assert!(
+            on_demand.autos.is_empty(),
+            "no automata built before demand"
+        );
+
+        // Build only a subset on demand (including inverses and both callers of `sub`)
+        // and verify each automaton's subrole-closed language matches the independent
+        // grammar fixpoint word-for-word up to length 4.
+        let queried = [
+            caller1, caller1_i, caller2, caller2_i, left, left_i, right, right_i, tr, tr_i,
+        ];
+        let roles_count = it.roles.len() as Role;
+        for &r in &queried {
+            assert!(on_demand.ensure_auto(r, None, &|| false).unwrap());
+            let got = expand_nfa_under_sub(&on_demand.autos[&r], &on_demand, roles_count, max_len);
+            assert_eq!(
+                got, ref_lang[r as usize],
+                "accepted path language mismatch against independent grammar for role {r}"
+            );
+        }
+        // `sub` and `sub_i` were cached once and reused by both callers.
+        assert!(on_demand.autos.contains_key(&sub));
+        assert!(on_demand.autos.contains_key(&sub_i));
+        assert_eq!(
+            expand_nfa_under_sub(&on_demand.autos[&sub], &on_demand, roles_count, max_len),
+            ref_lang[sub as usize]
+        );
+        assert_eq!(
+            expand_nfa_under_sub(&on_demand.autos[&sub_i], &on_demand, roles_count, max_len),
+            ref_lang[sub_i as usize]
+        );
+        // Simple roles (`a`, `b`, `c`) were never materialized as automata.
+        assert!(!on_demand.autos.contains_key(&a));
+        assert!(!on_demand.autos.contains_key(&b));
+        assert!(!on_demand.autos.contains_key(&c));
+        assert!(!on_demand.autos.contains_key(&a_i));
+        assert!(!on_demand.autos.contains_key(&b_i));
+        assert!(!on_demand.autos.contains_key(&c_i));
+
+        // Genuinely irregular hierarchies MUST still be rejected by both `is_regular` and `ensure_auto`.
+        type IrregularCase<'a> = (&'a str, Vec<(Role, Role)>, Vec<(Vec<Role>, Role)>);
+        let irregular_cases: Vec<IrregularCase<'_>> = vec![
+            (
+                "sandwich r ∘ a ∘ r ⊑ r",
+                vec![],
+                vec![(vec![left, a, left], left)],
+            ),
+            (
+                "double-prefix r ∘ r ∘ a ⊑ r",
+                vec![],
+                vec![(vec![left, left, a], left)],
+            ),
+            (
+                "mutual recursion p ∘ a ⊑ q and q ∘ b ⊑ p",
+                vec![],
+                vec![(vec![caller1, a], caller2), (vec![caller2, b], caller1)],
+            ),
+            (
+                "subrole cycle r ∘ a ⊑ t with t ⊑ r",
+                vec![(sub, left), (sub_i, left_i)],
+                vec![(vec![left, a], sub)],
+            ),
+        ];
+        for (label, subs, ch) in irregular_cases {
+            let mut rb = RoleBox::new(&it, &subs, &ch, None, &|| false).unwrap();
+            assert!(
+                !rb.is_regular(None, &|| false).unwrap(),
+                "is_regular must reject irregular case: {label}"
+            );
+            let mut any_rejected = false;
+            for r in 0..rb.simple.len() as Role {
+                if !rb.simple(r) && !rb.ensure_auto(r, None, &|| false).unwrap() {
+                    any_rejected = true;
+                    break;
+                }
+            }
+            assert!(
+                any_rejected,
+                "ensure_auto must also reject irregular case: {label}"
+            );
+        }
+
+        // Cooperative polling and memory limits halt `is_regular` and `ensure_auto`.
+        let rb_poll = RoleBox::new(&it, &role_subs, &chains, None, &|| false).unwrap();
+        assert!(matches!(
+            rb_poll.is_regular(Some(1), &|| false),
+            Err(Halt::Memory(_))
+        ));
+        let mut rb_mem = RoleBox::new(&it, &role_subs, &chains, None, &|| false).unwrap();
+        assert!(matches!(
+            rb_mem.ensure_auto(caller2, Some(1), &|| false),
+            Err(Halt::Memory(_))
+        ));
+    }
+
+    /// Deep regular ladder `p_i ∘ s ⊑ p_{i+1}` (2,500 levels) run on a 2 MiB worker thread
+    /// stack must neither overflow the stack nor bypass `MAX_STATES` / memory caps.
+    #[test]
+    fn on_demand_deep_ladder_iterative_no_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .name("horn-deep-ladder".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 2_500usize;
+                let mut it = Interner::new();
+                let s_prop = ObjectProperty::new("http://ex.org/step");
+                let s = it.role(RoleName::Object(s_prop.clone()));
+                it.role(RoleName::Inverse(s_prop));
+                let mut ps = Vec::with_capacity(depth + 1);
+                for i in 0..=depth {
+                    let p = ObjectProperty::new(format!("http://ex.org/lad_{i}"));
+                    ps.push(it.role(RoleName::Object(p.clone())));
+                    it.role(RoleName::Inverse(p));
+                }
+                let mut chains = Vec::with_capacity(depth);
+                for i in 0..depth {
+                    chains.push((vec![ps[i], s], ps[i + 1]));
+                }
+                let mut rb = RoleBox::new(&it, &[], &chains, None, &|| false).unwrap();
+                assert!(
+                    rb.is_regular(None, &|| false).unwrap(),
+                    "deep acyclic ladder is regular"
+                );
+                // Total states across 2,500 levels exceed MAX_STATES -> clean Ok(false), no stack overflow.
+                assert!(
+                    !rb.ensure_auto(ps[depth], None, &|| false).unwrap(),
+                    "2,500-level ladder must cleanly hit MAX_STATES without stack overflow"
+                );
+                // Under a tight memory budget, the workstack itself is admitted before growth and halts cleanly.
+                let mut rb_tight = RoleBox::new(&it, &[], &chains, None, &|| false).unwrap();
+                let tight = rb_tight.retained_bytes() + 4096;
+                assert!(
+                    matches!(
+                        rb_tight.ensure_auto(ps[depth], Some(tight), &|| false),
+                        Err(Halt::Memory(_))
+                    ),
+                    "tight budget must halt workstack growth cleanly"
+                );
+            })
+            .expect("spawn 2 MiB worker thread");
+        handle
+            .join()
+            .expect("worker thread must not overflow stack");
+    }
+
+    /// Tight memory budget and shared `Limits::charge` callback are enforced across
+    /// `RoleBox`, on-demand NFA construction, and `final_labels` scratch in `horn::normalize`.
+    #[test]
+    fn horn_normalize_on_demand_nfa_and_final_labels_share_admission_budget() {
+        use crate::classify::Limits;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Regular doubling hierarchy p_0 .. p_11 (2^11 = 2048 states, ~60 KiB transitions)
+        // inspected by both a positive universal and a range constraint (exercising
+        // `ensure_auto_admit` and `final_labels_admit`).
+        let mut axioms: Vec<AxiomKind> = Vec::new();
+        let mut props = Vec::new();
+        for i in 0..=11 {
+            let p = ObjectProperty::new(format!("http://ex.org/mem_{i}"));
+            axioms.push(AxiomKind::Declaration(Entity::ObjectProperty(p.clone())));
+            props.push(p);
+        }
+        for i in 0..11 {
+            axioms.push(AxiomKind::SubObjectPropertyOf(
+                SubObjectPropertyExpression::Chain(vec![
+                    ObjectPropertyExpression::Property(props[i].clone()),
+                    ObjectPropertyExpression::Property(props[i].clone()),
+                ]),
+                ObjectPropertyExpression::Property(props[i + 1].clone()),
+            ));
+        }
+        let a = Class::new("http://ex.org/A");
+        let b = Class::new("http://ex.org/B");
+        let c = Class::new("http://ex.org/C");
+        axioms.push(AxiomKind::SubClassOf(
+            ClassExpression::Class(a),
+            ClassExpression::ObjectAllValuesFrom(
+                ObjectPropertyExpression::Property(props[11].clone()),
+                Box::new(ClassExpression::Class(b)),
+            ),
+        ));
+        axioms.push(AxiomKind::ObjectPropertyRange(
+            ObjectPropertyExpression::Property(props[11].clone()),
+            ClassExpression::Class(c),
+        ));
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+
+        // Measure unconstrained peak through the shared pool charge callback.
+        let peak_unbounded = Arc::new(AtomicUsize::new(0));
+        let p_cb = peak_unbounded.clone();
+        let limits_unbounded = Limits {
+            charge: Some(Arc::new(move |n| {
+                p_cb.fetch_add(n, Ordering::Relaxed);
+                true
+            })),
+            ..Limits::default()
+        };
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let b_unbounded = super::super::numeric::Budget::new(&limits_unbounded, 0, None);
+        it.ranges.begin(b_unbounded.clone());
+        b_unbounded.refresh_base(it.bytes()).unwrap();
+        b_unbounded.begin_pairs(ax.bytes());
+        let taken = normalize(&refs, &mut it, &mut ax, None, &|| false).unwrap();
+        b_unbounded.end_pairs();
+        it.ranges.end();
+        assert!(taken.iter().any(|&t| t));
+        let total_charged = peak_unbounded.load(Ordering::Relaxed);
+        assert!(
+            total_charged > 64 * 1024,
+            "shared charge callback must observe on-demand NFA and final_labels bytes, got {total_charged}"
+        );
+
+        // Enforce a tight cap via the shared `Limits::charge` callback (strictly below
+        // the peak observed above, with `limit: None` so only the shared pool enforces it).
+        let tight_cap = total_charged / 2;
+        let granted = Arc::new(AtomicUsize::new(0));
+        let g_cb = granted.clone();
+        let limits_tight = Limits {
+            charge: Some(Arc::new(move |n| {
+                let was = g_cb.load(Ordering::Relaxed);
+                if was.saturating_add(n) > tight_cap {
+                    return false;
+                }
+                g_cb.store(was + n, Ordering::Relaxed);
+                true
+            })),
+            ..Limits::default()
+        };
+        let mut it2 = Interner::new();
+        let mut ax2 = Axioms::default();
+        let b_tight = super::super::numeric::Budget::new(&limits_tight, 0, None);
+        it2.ranges.begin(b_tight.clone());
+        b_tight.refresh_base(it2.bytes()).unwrap();
+        b_tight.begin_pairs(ax2.bytes());
+        let res = normalize(&refs, &mut it2, &mut ax2, None, &|| false);
+        b_tight.end_pairs();
+        it2.ranges.end();
+        assert!(
+            matches!(res, Err(Halt::Memory(_))),
+            "shared charge callback cap must halt on-demand NFA / final_labels growth, got {res:?}"
+        );
+    }
+
+    /// On-demand automata in `horn::normalize` recover the Horn tier even when an
+    /// uninspected deep regular role hierarchy would exceed `MAX_STATES` if built eagerly.
+    #[test]
+    fn horn_normalize_skips_uninspected_huge_automata() {
+        let mut axioms: Vec<AxiomKind> = Vec::new();
+        // Build a regular doubling hierarchy p_0, p_1, ..., p_17 where p_{k} ∘ p_{k} ⊑ p_{k+1}
+        // (strictly regular, acyclic, 2^17 > MAX_STATES if eagerly built), never inspected by
+        // any universal, negative existential, or range constraint.
+        let mut props = Vec::new();
+        for i in 0..=17 {
+            let p = ObjectProperty::new(format!("http://ex.org/big_{i}"));
+            axioms.push(AxiomKind::Declaration(Entity::ObjectProperty(p.clone())));
+            props.push(p);
+        }
+        for i in 0..17 {
+            axioms.push(AxiomKind::SubObjectPropertyOf(
+                SubObjectPropertyExpression::Chain(vec![
+                    ObjectPropertyExpression::Property(props[i].clone()),
+                    ObjectPropertyExpression::Property(props[i].clone()),
+                ]),
+                ObjectPropertyExpression::Property(props[i + 1].clone()),
+            ));
+        }
+        // Add a simple Horn universal axiom on an unrelated small transitive role `small`.
+        let small = ObjectProperty::new("http://ex.org/small");
+        let a = Class::new("http://ex.org/A");
+        let b = Class::new("http://ex.org/B");
+        axioms.push(AxiomKind::TransitiveObjectProperty(
+            ObjectPropertyExpression::Property(small.clone()),
+        ));
+        axioms.push(AxiomKind::SubClassOf(
+            ClassExpression::Class(a),
+            ClassExpression::ObjectAllValuesFrom(
+                ObjectPropertyExpression::Property(small),
+                Box::new(ClassExpression::Class(b)),
+            ),
+        ));
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let taken = normalize(&refs, &mut it, &mut ax, None, &|| false).unwrap();
+        assert!(
+            taken.iter().any(|&t| t),
+            "on-demand Horn normalization must admit the Horn axioms when huge roles are uninspected"
+        );
+        let horn_ax = ax.horn.expect("horn axioms committed");
+        assert!(
+            horn_ax.autos.len() <= 2,
+            "only the inspected `small` role automaton should be built, got {}",
+            horn_ax.autos.len()
+        );
     }
 }

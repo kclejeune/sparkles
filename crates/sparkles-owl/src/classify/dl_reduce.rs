@@ -76,6 +76,16 @@ const KEY_LINK_IRI: &str = "urn:sparkles:internal:data-key-link";
 /// The most axioms that the keys' reductions make, whatever the memory budget.
 const KEY_AXIOMS: usize = 1 << 17;
 
+/// Upper bound on retained `(scc, key_column)` reachability pairs in [`build_key_targets`].
+const KEY_REACH_PAIRS_CAP: usize = KEY_AXIOMS * 4;
+
+/// Upper bound on reverse-graph edge/node visits in [`build_key_targets`].
+const KEY_REACH_VISITS_CAP: usize = KEY_AXIOMS * 16;
+
+/// Upper bound on total `(value, key_column)` and holder distribution steps in
+/// [`build_key_columns`], bounding fanout when a subproperty reaches many key SCCs.
+const KEY_VALUE_DIST_WORK_CAP: usize = KEY_AXIOMS * 16;
+
 /// The bytes of memory budget that one reduction axiom may take.
 const AXIOM_BYTES: usize = 2048;
 
@@ -3071,7 +3081,27 @@ fn key_subjects<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
 }
 
 type KeyColumn<'a> = BTreeMap<DVal, KeyValue<'a>>;
-type KeyColumns<'a> = BTreeMap<&'a DataProperty, KeyColumn<'a>>;
+
+/// Per-key data value alphabets shared across strongly connected components of
+/// equivalent data properties so an equivalence clique of `N` key properties stores one
+/// shared column instead of `N` copies.
+struct KeyColumns<'a> {
+    by_prop: BTreeMap<&'a DataProperty, usize>,
+    cols: Vec<KeyColumn<'a>>,
+}
+
+impl<'a> KeyColumns<'a> {
+    fn new() -> Self {
+        Self {
+            by_prop: BTreeMap::new(),
+            cols: Vec::new(),
+        }
+    }
+
+    fn get(&self, d: &DataProperty) -> &KeyColumn<'a> {
+        &self.cols[self.by_prop[d]]
+    }
+}
 
 struct KeyValue<'a> {
     literal: &'a Literal,
@@ -3131,73 +3161,492 @@ fn insert_key_ref<'a, T: Ord, F: FnMut(usize) -> bool>(
         ) && set.insert(value))
 }
 
-/// The finite alphabet of one key property. Restricting it and its subproperties
-/// to those values preserves positive existential and minimum restrictions, and
-/// can only weaken conditions on the left that test for general existentials.
-/// Deletion also preserves ranges, domains, functionality and negative assertions.
-fn key_column<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
-    property: &'a DataProperty,
-    axioms: &[&'a AxiomKind],
-    canon: Option<&'a super::index::CanonMap>,
-    work: &mut usize,
+type KeySubEdges<'a> = BTreeMap<&'a DataProperty, BTreeSet<&'a DataProperty>>;
+
+/// SCC-collapsed reverse reachability from every reachable data property `p` to the
+/// distinct key-SCC column indices `col` with `p ⊑* key_scc(col)`.
+struct KeyTargets<'a> {
+    prop_scc: BTreeMap<&'a DataProperty, usize>,
+    scc_cols: Vec<Vec<usize>>,
+    scc_to_col: Vec<Option<usize>>,
+    num_key_cols: usize,
+}
+
+impl<'a> KeyTargets<'a> {
+    fn scc_of(&self, d: &DataProperty) -> Option<usize> {
+        self.prop_scc.get(d).copied()
+    }
+
+    fn contains_key(&self, d: &DataProperty) -> bool {
+        self.prop_scc.contains_key(d)
+    }
+}
+
+fn insert_data_sub<'a, F: FnMut(usize) -> bool>(
+    sub_edges: &mut KeySubEdges<'a>,
+    sup: &'a DataProperty,
+    sub: &'a DataProperty,
+    budget: &mut PlanBudget<'_, F>,
+) -> bool {
+    if sup == sub {
+        return true;
+    }
+    if !sub_edges.contains_key(sup) {
+        let len = sub_edges.len();
+        let bytes = btree_map_bytes::<&DataProperty, BTreeSet<&DataProperty>>(len + 1)
+            .saturating_sub(btree_map_bytes::<&DataProperty, BTreeSet<&DataProperty>>(
+                len,
+            ));
+        if !budget.try_add(bytes) {
+            return false;
+        }
+        sub_edges.insert(sup, BTreeSet::new());
+    }
+    let set = sub_edges.get_mut(sup).expect("inserted above");
+    insert_key_ref(set, sub, budget)
+}
+
+/// Collects actual data properties appearing in `HasKey` axioms during the initial scan.
+fn collect_key_data_props<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    k: &'a AxiomKind,
+    key_props: &mut BTreeSet<&'a DataProperty>,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
-) -> Result<Option<KeyColumn<'a>>, E> {
-    use AxiomKind as K;
-    use KeyPolarity as Pol;
-
-    let mut props = BTreeSet::new();
-    if !insert_key_ref(&mut props, property, budget) {
-        return Ok(None);
-    }
-    loop {
-        let old = props.len();
-        for &k in axioms {
+) -> Result<bool, E> {
+    if let AxiomKind::HasKey(_, _, ds) = k {
+        for d in ds {
             poller.tick()?;
-            *work += 1;
-            if *work > KEY_AXIOMS {
-                return Ok(None);
+            if !insert_key_ref(key_props, d, budget) {
+                return Ok(false);
             }
-            match k {
-                K::SubDataPropertyOf(sub, sup) if props.contains(sup) => {
-                    if !insert_key_ref(&mut props, sub, budget) {
+        }
+    }
+    Ok(true)
+}
+
+/// Builds the reverse data-subproperty graph only when at least one `HasKey` axiom names
+/// a data property.
+fn build_key_sub_edges<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    axioms: &[&'a AxiomKind],
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<KeySubEdges<'a>>, E> {
+    use AxiomKind as K;
+
+    let mut sub_edges = KeySubEdges::new();
+    for &k in axioms {
+        poller.tick()?;
+        if super::index::top_inclusion(k) {
+            continue;
+        }
+        match k {
+            K::SubDataPropertyOf(sub, sup) => {
+                poller.tick()?;
+                if !insert_data_sub(&mut sub_edges, sup, sub, budget) {
+                    return Ok(None);
+                }
+            }
+            K::EquivalentDataProperties(ds) if ds.len() >= 2 => {
+                // A directed cycle preserves exact equivalence reachability with O(|ds|) edges.
+                let mut iter = ds.iter();
+                let first = iter.next().expect("len >= 2");
+                let mut prev = first;
+                for next in iter {
+                    poller.tick()?;
+                    if !insert_data_sub(&mut sub_edges, prev, next, budget) {
                         return Ok(None);
                     }
+                    prev = next;
                 }
-                K::EquivalentDataProperties(ds) => {
-                    let mut reaches_key = false;
-                    for d in ds {
-                        poller.tick()?;
-                        if props.contains(d) {
-                            reaches_key = true;
+                poller.tick()?;
+                if !insert_data_sub(&mut sub_edges, prev, first, budget) {
+                    return Ok(None);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(sub_edges))
+}
+
+fn push_budgeted_vec<T, F: FnMut(usize) -> bool>(
+    v: &mut Vec<T>,
+    value: T,
+    tracked_bytes: &mut usize,
+    budget: &mut PlanBudget<'_, F>,
+) -> bool {
+    let old_cap = v.capacity();
+    if v.len() == old_cap {
+        let next_cap = old_cap.saturating_mul(2).max(4);
+        let Some(next_bytes) = next_cap.checked_mul(std::mem::size_of::<T>()) else {
+            return false;
+        };
+        let add = next_bytes.saturating_sub(*tracked_bytes);
+        if !budget.try_add(add) {
+            return false;
+        }
+        v.reserve_exact(next_cap - v.len());
+        *tracked_bytes = v.capacity().saturating_mul(std::mem::size_of::<T>());
+    }
+    v.push(value);
+    true
+}
+
+/// Computes SCC-collapsed reverse reachability from every reachable data property `p` to
+/// the distinct key-SCC columns with `p ⊑* key_scc`. Equivalent data properties collapse
+/// into a single SCC so an `N`-property equivalence clique takes `O(N)` work and memory,
+/// while general DAG reachability is bounded by [`KEY_REACH_VISITS_CAP`],
+/// [`KEY_REACH_PAIRS_CAP`], and `budget` before growth.
+fn build_key_targets<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    key_props: &BTreeSet<&'a DataProperty>,
+    sub_edges: &KeySubEdges<'a>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<KeyTargets<'a>>, E> {
+    let mut visits = 0usize;
+    let mut tick_visit = |poller: &mut Poller<'_, E, P>| -> Result<bool, E> {
+        poller.tick()?;
+        visits += 1;
+        Ok(visits <= KEY_REACH_VISITS_CAP)
+    };
+
+    // 1. Discover only the data properties reachable from `key_props` in `sub_edges`.
+    let mut prop_id: BTreeMap<&'a DataProperty, usize> = BTreeMap::new();
+    let mut verts: Vec<&'a DataProperty> = Vec::new();
+    let mut verts_bytes = 0usize;
+    let mut bfs_idx = 0usize;
+    for &kp in key_props {
+        if !tick_visit(poller)? {
+            return Ok(None);
+        }
+        if !prop_id.contains_key(kp) {
+            let len = prop_id.len();
+            let add = btree_map_bytes::<&DataProperty, usize>(len + 1)
+                .saturating_sub(btree_map_bytes::<&DataProperty, usize>(len));
+            if !budget.try_add(add) || !push_budgeted_vec(&mut verts, kp, &mut verts_bytes, budget)
+            {
+                return Ok(None);
+            }
+            prop_id.insert(kp, len);
+        }
+    }
+    while bfs_idx < verts.len() {
+        let p = verts[bfs_idx];
+        bfs_idx += 1;
+        if !tick_visit(poller)? {
+            return Ok(None);
+        }
+        if let Some(subs) = sub_edges.get(p) {
+            for &sub in subs {
+                if !tick_visit(poller)? {
+                    return Ok(None);
+                }
+                if !prop_id.contains_key(sub) {
+                    let len = prop_id.len();
+                    let add = btree_map_bytes::<&DataProperty, usize>(len + 1)
+                        .saturating_sub(btree_map_bytes::<&DataProperty, usize>(len));
+                    if !budget.try_add(add)
+                        || !push_budgeted_vec(&mut verts, sub, &mut verts_bytes, budget)
+                    {
+                        return Ok(None);
+                    }
+                    prop_id.insert(sub, len);
+                }
+            }
+        }
+    }
+    let v_count = verts.len();
+
+    // 2. Iterative Tarjan SCC over the reachable subgraph `0..v_count`.
+    type SubIter<'b, 'a> = Option<std::collections::btree_set::Iter<'b, &'a DataProperty>>;
+    let tarjan_bytes = v_count
+        .checked_mul(
+            std::mem::size_of::<u32>() * 2
+                + std::mem::size_of::<bool>()
+                + std::mem::size_of::<usize>() * 2
+                + std::mem::size_of::<(usize, SubIter<'_, 'a>)>(),
+        )
+        .filter(|&b| budget.try_add(b));
+    let Some(tarjan_bytes) = tarjan_bytes else {
+        return Ok(None);
+    };
+    let mut index = vec![u32::MAX; v_count];
+    let mut lowlink = vec![0u32; v_count];
+    let mut on_stack = vec![false; v_count];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(v_count);
+    let mut scc_of = vec![usize::MAX; v_count];
+    let mut dfs_stack: Vec<(usize, SubIter<'_, 'a>)> = Vec::with_capacity(v_count);
+    let mut next_index = 0u32;
+    let mut num_sccs = 0usize;
+
+    for start in 0..v_count {
+        if index[start] != u32::MAX {
+            continue;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        dfs_stack.push((start, sub_edges.get(verts[start]).map(BTreeSet::iter)));
+        while let Some((u, iter_opt)) = dfs_stack.last_mut() {
+            if !tick_visit(poller)? {
+                return Ok(None);
+            }
+            if let Some(&next_prop) = iter_opt.as_mut().and_then(Iterator::next) {
+                let v = prop_id[next_prop];
+                if index[v] == u32::MAX {
+                    index[v] = next_index;
+                    lowlink[v] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    let it = sub_edges.get(verts[v]).map(BTreeSet::iter);
+                    dfs_stack.push((v, it));
+                } else if on_stack[v] {
+                    lowlink[*u] = lowlink[*u].min(index[v]);
+                }
+            } else {
+                let (u, _) = dfs_stack.pop().expect("non-empty dfs stack");
+                if lowlink[u] == index[u] {
+                    let scc_id = num_sccs;
+                    num_sccs += 1;
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_of[w] = scc_id;
+                        if w == u {
                             break;
                         }
                     }
-                    if reaches_key {
-                        for d in ds {
-                            poller.tick()?;
-                            if !insert_key_ref(&mut props, d, budget) {
-                                return Ok(None);
-                            }
-                        }
-                    }
                 }
-                _ => {}
+                if let Some(&(parent, _)) = dfs_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                }
             }
         }
-        if props.len() == old {
-            break;
+    }
+    drop((index, lowlink, on_stack, tarjan_stack, dfs_stack));
+    let scc_of_bytes = v_count.saturating_mul(std::mem::size_of::<usize>());
+    budget.release(tarjan_bytes.saturating_sub(scc_of_bytes));
+
+    // 3. Build condensed SCC DAG edges (deduplicated).
+    let Some(scc_edges_hdr) = num_sccs.checked_mul(std::mem::size_of::<Vec<usize>>()) else {
+        return Ok(None);
+    };
+    if !budget.try_add(scc_edges_hdr) {
+        return Ok(None);
+    }
+    let mut scc_edges: Vec<Vec<usize>> = vec![Vec::new(); num_sccs];
+    let mut scc_edges_elem_bytes = 0usize;
+    for (u, &p) in verts.iter().enumerate() {
+        let cu = scc_of[u];
+        if let Some(subs) = sub_edges.get(p) {
+            for &sub in subs {
+                if !tick_visit(poller)? {
+                    return Ok(None);
+                }
+                let cv = scc_of[prop_id[sub]];
+                if cu != cv {
+                    let row = &mut scc_edges[cu];
+                    let old_cap = row.capacity();
+                    if row.len() == old_cap {
+                        let next_cap = old_cap.saturating_mul(2).max(4);
+                        let Some(add) = next_cap
+                            .saturating_sub(old_cap)
+                            .checked_mul(std::mem::size_of::<usize>())
+                        else {
+                            return Ok(None);
+                        };
+                        if !budget.try_add(add) {
+                            return Ok(None);
+                        }
+                        row.reserve_exact(next_cap - row.len());
+                        scc_edges_elem_bytes = scc_edges_elem_bytes.saturating_add(
+                            row.capacity()
+                                .saturating_sub(old_cap)
+                                .saturating_mul(std::mem::size_of::<usize>()),
+                        );
+                    }
+                    row.push(cv);
+                }
+            }
+        }
+    }
+    for row in &mut scc_edges {
+        if row.len() > 1 {
+            row.sort_unstable();
+            row.dedup();
+        }
+    }
+    drop(verts);
+    budget.release(verts_bytes);
+
+    // 4. Map each key SCC to a single shared column index.
+    let Some(scc_to_col_bytes) = num_sccs.checked_mul(std::mem::size_of::<Option<usize>>()) else {
+        return Ok(None);
+    };
+    let Some(scc_cols_hdr) = num_sccs.checked_mul(std::mem::size_of::<Vec<usize>>()) else {
+        return Ok(None);
+    };
+    let Some(bfs_scratch_bytes) = num_sccs.checked_mul(std::mem::size_of::<usize>() * 2) else {
+        return Ok(None);
+    };
+    if !budget.try_add(
+        scc_to_col_bytes
+            .saturating_add(scc_cols_hdr)
+            .saturating_add(bfs_scratch_bytes),
+    ) {
+        return Ok(None);
+    }
+    let mut scc_to_col: Vec<Option<usize>> = vec![None; num_sccs];
+    let mut key_sccs: Vec<usize> = Vec::new();
+    let mut key_sccs_bytes = 0usize;
+    for &kp in key_props {
+        if !tick_visit(poller)? {
+            return Ok(None);
+        }
+        let scc = scc_of[prop_id[kp]];
+        if scc_to_col[scc].is_none() {
+            let col = key_sccs.len();
+            if !push_budgeted_vec(&mut key_sccs, scc, &mut key_sccs_bytes, budget) {
+                return Ok(None);
+            }
+            scc_to_col[scc] = Some(col);
+        }
+    }
+    let num_key_cols = key_sccs.len();
+
+    // 5. Reverse reachability over the condensed SCC DAG with work & pair caps.
+    let mut scc_cols: Vec<Vec<usize>> = vec![Vec::new(); num_sccs];
+    let mut seen_mark = vec![usize::MAX; num_sccs];
+    let mut stack: Vec<usize> = Vec::with_capacity(num_sccs);
+    let mut total_pairs = 0usize;
+    for (col_idx, &start_scc) in key_sccs.iter().enumerate() {
+        if !tick_visit(poller)? {
+            return Ok(None);
+        }
+        seen_mark[start_scc] = col_idx;
+        stack.clear();
+        stack.push(start_scc);
+        while let Some(c) = stack.pop() {
+            if !tick_visit(poller)? {
+                return Ok(None);
+            }
+            total_pairs += 1;
+            if total_pairs > KEY_REACH_PAIRS_CAP {
+                return Ok(None);
+            }
+            let list = &mut scc_cols[c];
+            let old_cap = list.capacity();
+            if list.len() == old_cap {
+                let next_cap = old_cap.saturating_mul(2).max(1);
+                let Some(add) = next_cap
+                    .saturating_sub(old_cap)
+                    .checked_mul(std::mem::size_of::<usize>())
+                else {
+                    return Ok(None);
+                };
+                if !budget.try_add(add) {
+                    return Ok(None);
+                }
+                list.reserve_exact(next_cap - list.len());
+            }
+            list.push(col_idx);
+
+            for &next_c in &scc_edges[c] {
+                if !tick_visit(poller)? {
+                    return Ok(None);
+                }
+                if seen_mark[next_c] != col_idx {
+                    seen_mark[next_c] = col_idx;
+                    stack.push(next_c);
+                }
+            }
         }
     }
 
-    let mut values = KeyColumn::new();
-    for &k in axioms {
+    // 6. Remap `prop_id` in place to SCC ids and release all temporary traversal scratch.
+    for id in prop_id.values_mut() {
+        *id = scc_of[*id];
+    }
+    drop((scc_of, scc_edges, key_sccs, seen_mark, stack));
+    budget.release(
+        scc_of_bytes
+            .saturating_add(scc_edges_hdr)
+            .saturating_add(scc_edges_elem_bytes)
+            .saturating_add(key_sccs_bytes)
+            .saturating_add(bfs_scratch_bytes),
+    );
+    Ok(Some(KeyTargets {
+        prop_scc: prop_id,
+        scc_cols,
+        scc_to_col,
+        num_key_cols,
+    }))
+}
+
+struct KeyDistState<'a> {
+    columns: KeyColumns<'a>,
+    /// Per-SCC staged values for SCCs that fan out to more than one key column,
+    /// deduplicating repeated `(scc, parsed_value)` occurrences before distribution.
+    staged: BTreeMap<usize, KeyColumn<'a>>,
+    staged_bytes: usize,
+    dist_work: usize,
+}
+
+/// Builds the finite value alphabet of every data key property in a single pass over
+/// `axioms`. Restricting a key property and its subproperties to those values preserves
+/// positive existential and minimum restrictions, and can only weaken conditions on the
+/// left that test for general existentials. Deletion also preserves ranges, domains,
+/// functionality and negative assertions.
+fn build_key_columns<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
+    targets: &KeyTargets<'a>,
+    key_props: &BTreeSet<&'a DataProperty>,
+    axioms: &[&'a AxiomKind],
+    canon: Option<&'a super::index::CanonMap>,
+    budget: &mut PlanBudget<'_, F>,
+    poller: &mut Poller<'_, E, P>,
+) -> Result<Option<KeyColumns<'a>>, E> {
+    use AxiomKind as K;
+    use KeyPolarity as Pol;
+
+    let Some(cols_bytes) = targets
+        .num_key_cols
+        .checked_mul(std::mem::size_of::<KeyColumn<'_>>())
+    else {
+        return Ok(None);
+    };
+    if !budget.try_add(cols_bytes) {
+        return Ok(None);
+    }
+    let mut by_prop: BTreeMap<&'a DataProperty, usize> = BTreeMap::new();
+    for &d in key_props {
         poller.tick()?;
-        *work += 1;
-        if *work > KEY_AXIOMS {
+        let len = by_prop.len();
+        let bytes = btree_map_bytes::<&DataProperty, usize>(len + 1)
+            .saturating_sub(btree_map_bytes::<&DataProperty, usize>(len));
+        if !budget.try_add(bytes) {
             return Ok(None);
         }
-        let mut visit = |c, pol| key_ce_values(c, pol, &props, &mut values, budget, poller);
+        let scc = targets.prop_scc[d];
+        let col = targets.scc_to_col[scc].expect("key property SCC has column");
+        by_prop.insert(d, col);
+    }
+    let mut state = KeyDistState {
+        columns: KeyColumns {
+            by_prop,
+            cols: (0..targets.num_key_cols)
+                .map(|_| KeyColumn::new())
+                .collect(),
+        },
+        staged: BTreeMap::new(),
+        staged_bytes: 0,
+        dist_work: 0,
+    };
+
+    for &k in axioms {
+        poller.tick()?;
+        let mut visit = |c, pol| key_ce_values(c, pol, targets, &mut state, budget, poller);
         let fits = match k {
             K::SubClassOf(a, b) => visit(a, Pol::NEGATIVE)? && visit(b, Pol::POSITIVE)?,
             K::EquivalentClasses(cs) => {
@@ -3230,12 +3679,16 @@ fn key_column<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
             | K::DataPropertyDomain(_, c)
             | K::ClassAssertion(c, _) => visit(c, Pol::POSITIVE)?,
             K::HasKey(c, _, _) => visit(c, Pol::NEGATIVE)?,
-            K::DataPropertyAssertion(d, a, v) if props.contains(d) => {
-                let holder = match a {
-                    Individual::Named(a) => Some(canon.and_then(|m| m.get(a)).unwrap_or(a)),
-                    Individual::Anonymous(_) => None,
-                };
-                add_key_value(&mut values, v, holder, budget)
+            K::DataPropertyAssertion(d, a, v) => {
+                if let Some(scc) = targets.scc_of(d) {
+                    let holder = match a {
+                        Individual::Named(a) => Some(canon.and_then(|m| m.get(a)).unwrap_or(a)),
+                        Individual::Anonymous(_) => None,
+                    };
+                    add_key_value_for_scc(&mut state, targets, scc, v, holder, budget)
+                } else {
+                    true
+                }
             }
             _ => true,
         };
@@ -3243,10 +3696,111 @@ fn key_column<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
             return Ok(None);
         }
     }
-    let props_bytes = btree_set_bytes::<&DataProperty>(props.len());
-    drop(props);
-    budget.release(props_bytes);
-    Ok(Some(values))
+
+    // Distribute deduplicated per-SCC values across their target key columns under a
+    // bounded work cap, parsing each literal at most once and never reparsing per column.
+    let staged = std::mem::take(&mut state.staged);
+    for (scc, col_map) in staged {
+        let cols = &targets.scc_cols[scc];
+        for (value, group) in col_map {
+            let val_bytes = value.bytes().saturating_mul(2);
+            for &col_idx in cols {
+                poller.tick()?;
+                state.dist_work += 1;
+                if state.dist_work > KEY_VALUE_DIST_WORK_CAP {
+                    return Ok(None);
+                }
+                let target_col = &mut state.columns.cols[col_idx];
+                if let Some(existing) = target_col.get_mut(&value) {
+                    if group.unrestricted {
+                        existing.unrestricted = true;
+                    } else if !existing.unrestricted {
+                        for &h in &group.holders {
+                            poller.tick()?;
+                            state.dist_work += 1;
+                            if state.dist_work > KEY_VALUE_DIST_WORK_CAP {
+                                return Ok(None);
+                            }
+                            if !insert_key_ref(&mut existing.holders, h, budget) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                } else {
+                    let tree = btree_map_bytes::<DVal, KeyValue<'_>>(target_col.len() + 1)
+                        .saturating_sub(btree_map_bytes::<DVal, KeyValue<'_>>(target_col.len()));
+                    if !budget.try_add(tree.saturating_add(val_bytes)) {
+                        return Ok(None);
+                    }
+                    let mut new_group = KeyValue {
+                        literal: group.literal,
+                        unrestricted: group.unrestricted,
+                        holders: BTreeSet::new(),
+                    };
+                    if !group.unrestricted {
+                        for &h in &group.holders {
+                            poller.tick()?;
+                            state.dist_work += 1;
+                            if state.dist_work > KEY_VALUE_DIST_WORK_CAP {
+                                return Ok(None);
+                            }
+                            if !insert_key_ref(&mut new_group.holders, h, budget) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    target_col.insert(value.clone(), new_group);
+                }
+            }
+        }
+    }
+    budget.release(state.staged_bytes);
+    Ok(Some(state.columns))
+}
+
+fn add_key_value_for_scc<'a, F: FnMut(usize) -> bool>(
+    state: &mut KeyDistState<'a>,
+    targets: &KeyTargets<'a>,
+    scc: usize,
+    literal: &'a Literal,
+    holder: Option<&'a NamedIndividual>,
+    budget: &mut PlanBudget<'_, F>,
+) -> bool {
+    let cols = &targets.scc_cols[scc];
+    if cols.is_empty() {
+        return true;
+    }
+    state.dist_work += 1;
+    if state.dist_work > KEY_VALUE_DIST_WORK_CAP {
+        return false;
+    }
+    if cols.len() == 1 {
+        return add_key_value(
+            &mut state.columns.cols[cols[0]],
+            literal,
+            holder,
+            budget,
+            None,
+        );
+    }
+    if !state.staged.contains_key(&scc) {
+        let len = state.staged.len();
+        let add = btree_map_bytes::<usize, KeyColumn<'_>>(len + 1)
+            .saturating_sub(btree_map_bytes::<usize, KeyColumn<'_>>(len));
+        if !budget.try_add(add) {
+            return false;
+        }
+        state.staged_bytes = state.staged_bytes.saturating_add(add);
+        state.staged.insert(scc, KeyColumn::new());
+    }
+    let staged_col = state.staged.get_mut(&scc).expect("inserted above");
+    add_key_value(
+        staged_col,
+        literal,
+        holder,
+        budget,
+        Some(&mut state.staged_bytes),
+    )
 }
 
 fn add_key_value<'a, F: FnMut(usize) -> bool>(
@@ -3254,6 +3808,7 @@ fn add_key_value<'a, F: FnMut(usize) -> bool>(
     literal: &'a Literal,
     holder: Option<&'a NamedIndividual>,
     budget: &mut PlanBudget<'_, F>,
+    tracked: Option<&mut usize>,
 ) -> bool {
     // Parsing a rational or time also holds intermediate integers and strings.
     let Some(scratch) = lit_retained_bytes(literal)
@@ -3271,8 +3826,23 @@ fn add_key_value<'a, F: FnMut(usize) -> bool>(
     if let Some(group) = values.get_mut(&value) {
         drop(value);
         budget.release(scratch);
+        if group.unrestricted {
+            return true;
+        }
         if let Some(holder) = holder {
-            return insert_key_ref(&mut group.holders, holder, budget);
+            if group.holders.contains(holder) {
+                return true;
+            }
+            let h_add = btree_set_bytes::<&NamedIndividual>(group.holders.len() + 1)
+                .saturating_sub(btree_set_bytes::<&NamedIndividual>(group.holders.len()));
+            if !budget.try_add(h_add) {
+                return false;
+            }
+            group.holders.insert(holder);
+            if let Some(t) = tracked {
+                *t = t.saturating_add(h_add);
+            }
+            return true;
         }
         group.unrestricted = true;
     } else {
@@ -3286,14 +3856,24 @@ fn add_key_value<'a, F: FnMut(usize) -> bool>(
             unrestricted: holder.is_none(),
             holders: BTreeSet::new(),
         };
-        if let Some(holder) = holder
-            && !insert_key_ref(&mut group.holders, holder, budget)
-        {
-            return false;
+        let mut h_add = 0usize;
+        if let Some(holder) = holder {
+            h_add = btree_set_bytes::<&NamedIndividual>(1)
+                .saturating_sub(btree_set_bytes::<&NamedIndividual>(0));
+            if !budget.try_add(h_add) {
+                return false;
+            }
+            group.holders.insert(holder);
         }
         let kept = value.bytes().saturating_mul(2).min(scratch);
         values.insert(value, group);
         budget.release(scratch - kept);
+        if let Some(t) = tracked {
+            *t = t
+                .saturating_add(tree)
+                .saturating_add(h_add)
+                .saturating_add(kept);
+        }
     }
     true
 }
@@ -3301,46 +3881,46 @@ fn add_key_value<'a, F: FnMut(usize) -> bool>(
 fn key_ce_values<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     c: &'a ClassExpression,
     pol: KeyPolarity,
-    props: &BTreeSet<&DataProperty>,
-    values: &mut KeyColumn<'a>,
+    targets: &KeyTargets<'a>,
+    state: &mut KeyDistState<'a>,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<bool, E> {
     use ClassExpression as C;
 
     poller.tick()?;
-    let qualifier = match c {
+    let (scc, qualifier) = match c {
         C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
             for child in cs {
-                if !key_ce_values(child, pol, props, values, budget, poller)? {
+                if !key_ce_values(child, pol, targets, state, budget, poller)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
         C::ObjectComplementOf(child) | C::ObjectMaxCardinality(_, _, Some(child)) => {
-            return key_ce_values(child, pol.flip(), props, values, budget, poller);
+            return key_ce_values(child, pol.flip(), targets, state, budget, poller);
         }
         C::ObjectSomeValuesFrom(_, child)
         | C::ObjectAllValuesFrom(_, child)
         | C::ObjectMinCardinality(1.., _, Some(child)) => {
-            return key_ce_values(child, pol, props, values, budget, poller);
+            return key_ce_values(child, pol, targets, state, budget, poller);
         }
         C::ObjectExactCardinality(_, _, Some(child)) => {
-            return key_ce_values(child, KeyPolarity::BOTH, props, values, budget, poller);
+            return key_ce_values(child, KeyPolarity::BOTH, targets, state, budget, poller);
         }
         C::DataSomeValuesFrom(ds, r) | C::DataAllValuesFrom(ds, r) => {
-            let mut relevant = false;
+            let mut relevant = None;
             for d in ds {
                 poller.tick()?;
-                if props.contains(d) {
-                    relevant = true;
+                if let Some(scc) = targets.scc_of(d) {
+                    relevant = Some(scc);
                     break;
                 }
             }
-            if !relevant {
+            let Some(scc) = relevant else {
                 return Ok(true);
-            }
+            };
             if ds.len() != 1 {
                 return Ok(false);
             }
@@ -3350,20 +3930,39 @@ fn key_ce_values<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
             if !pol.positive {
                 return Ok(true);
             }
-            Some(r)
+            (scc, Some(r))
         }
-        C::DataMinCardinality(1.., d, r) if pol.positive && props.contains(d) => r.as_ref(),
-        C::DataMaxCardinality(_, d, _) | C::DataExactCardinality(0, d, _) if props.contains(d) => {
+        C::DataMinCardinality(1.., d, r) if pol.positive => {
+            let Some(scc) = targets.scc_of(d) else {
+                return Ok(true);
+            };
+            (scc, r.as_ref())
+        }
+        C::DataMaxCardinality(_, d, _) | C::DataExactCardinality(0, d, _)
+            if targets.contains_key(d) =>
+        {
             return Ok(!pol.negative);
         }
-        C::DataExactCardinality(1.., d, _) if props.contains(d) => return Ok(false),
-        C::DataHasValue(d, v) if pol.positive && props.contains(d) => {
-            return Ok(add_key_value(values, v, None, budget));
+        C::DataExactCardinality(1.., d, _) if targets.contains_key(d) => return Ok(false),
+        C::DataHasValue(d, v) if pol.positive => {
+            let Some(scc) = targets.scc_of(d) else {
+                return Ok(true);
+            };
+            return Ok(add_key_value_for_scc(state, targets, scc, v, None, budget));
         }
         _ => return Ok(true),
     };
-    Ok(matches!(qualifier, Some(DataRange::OneOf(vs))
-        if vs.len() == 1 && add_key_value(values, vs.first().expect("singleton"), None, budget)))
+    match qualifier {
+        Some(DataRange::OneOf(vs)) if vs.len() == 1 => Ok(add_key_value_for_scc(
+            state,
+            targets,
+            scc,
+            vs.first().expect("singleton"),
+            None,
+            budget,
+        )),
+        _ => Ok(false),
+    }
 }
 
 struct KeyExpansion<'a, 'b> {
@@ -3399,7 +3998,7 @@ impl<'a, 'b> KeyExpansion<'a, 'b> {
         for d in properties {
             poller.tick()?;
             let mut count = 0usize;
-            for v in columns[d].values() {
+            for v in columns.get(d).values() {
                 poller.tick()?;
                 told_only &= !v.unrestricted;
                 if v.unrestricted || v.holders.len() >= 2 {
@@ -3434,7 +4033,7 @@ impl<'a, 'b> KeyExpansion<'a, 'b> {
         let d = properties.first().expect("one property");
         let mut pairs = BTreeSet::new();
         let mut reads = 0usize;
-        for v in columns[d].values() {
+        for v in columns.get(d).values() {
             poller.tick()?;
             if v.holders.len() < 2 {
                 continue;
@@ -3973,6 +4572,8 @@ fn plan_keyed<'a, E>(
     let mut data = allow_data.then_some(false);
     let mut inds: BTreeSet<&'a NamedIndividual> = BTreeSet::new();
     let mut bounds = KeyBounds::new();
+    let mut key_props: BTreeSet<&'a DataProperty> = BTreeSet::new();
+    let mut key_props_bytes = 0usize;
     let mut min_domain = 1;
     for (i, &k) in axioms.iter().enumerate() {
         poller.tick()?;
@@ -3996,6 +4597,13 @@ fn plan_keyed<'a, E>(
         }
         if has_keys && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)? {
             return Ok(Plan::Declined);
+        }
+        if has_keys && allow_data {
+            let before = budget.held;
+            if !collect_key_data_props(k, &mut key_props, &mut budget, &mut poller)? {
+                return Ok(Plan::Declined);
+            }
+            key_props_bytes += budget.held - before;
         }
     }
     let mut has_disj = false;
@@ -4033,35 +4641,45 @@ fn plan_keyed<'a, E>(
     if data == Some(true) && inds.is_empty() {
         return Ok(Plan::NotNeeded);
     }
-    let columns_base = budget.held;
-    let mut columns = KeyColumns::new();
-    if data == Some(true) && has_keys {
-        let mut work = 0;
-        for &k in axioms {
-            poller.tick()?;
-            if let AxiomKind::HasKey(_, _, ds) = k {
-                for d in ds {
-                    poller.tick()?;
-                    if columns.contains_key(d) {
-                        continue;
-                    }
-                    let len = columns.len();
-                    let bytes = btree_map_bytes::<&DataProperty, KeyColumn<'_>>(len + 1)
-                        .saturating_sub(btree_map_bytes::<&DataProperty, KeyColumn<'_>>(len));
-                    if !budget.try_add(bytes) {
-                        return Ok(Plan::Declined);
-                    }
-                    let Some(col) =
-                        key_column(d, axioms, canon, &mut work, &mut budget, &mut poller)?
-                    else {
-                        return Ok(Plan::Declined);
-                    };
-                    columns.insert(d, col);
-                }
-            }
-        }
-    }
-    let columns_bytes = budget.held - columns_base;
+    let (columns, columns_bytes) = if data == Some(true) && has_keys && !key_props.is_empty() {
+        let sub_edges_before = budget.held;
+        let Some(sub_edges) = build_key_sub_edges(axioms, &mut budget, &mut poller)? else {
+            return Ok(Plan::Declined);
+        };
+        let sub_edges_bytes = budget.held - sub_edges_before;
+
+        let targets_before = budget.held;
+        let Some(targets) = build_key_targets(&key_props, &sub_edges, &mut budget, &mut poller)?
+        else {
+            return Ok(Plan::Declined);
+        };
+        let targets_bytes = budget.held - targets_before;
+        drop(sub_edges);
+        budget.release(sub_edges_bytes);
+
+        let columns_base = budget.held;
+        let Some(columns) = build_key_columns(
+            &targets,
+            &key_props,
+            axioms,
+            canon,
+            &mut budget,
+            &mut poller,
+        )?
+        else {
+            return Ok(Plan::Declined);
+        };
+        let columns_bytes = budget.held - columns_base;
+        drop(key_props);
+        budget.release(key_props_bytes);
+        drop(targets);
+        budget.release(targets_bytes);
+        (columns, columns_bytes)
+    } else {
+        drop(key_props);
+        budget.release(key_props_bytes);
+        (KeyColumns::new(), 0)
+    };
     let inds_tree_bytes = btree_set_bytes::<&NamedIndividual>(inds.len());
     let Some(inds_vec_bytes) = inds
         .len()
@@ -4794,7 +5412,7 @@ fn pair_key_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
                 let j = ops.len() + column;
                 let mark_len = m_len(j, a, b);
                 m_total_len = m_total_len.saturating_add(mark_len);
-                for value in data.columns[d].values() {
+                for value in data.columns.get(d).values() {
                     poller.tick()?;
                     data_reads += 1;
                     if data_reads > KEY_AXIOMS {
@@ -5463,7 +6081,7 @@ mod tests {
                 true
             },
         };
-        let empty_cols = BTreeMap::new();
+        let empty_cols = KeyColumns::new();
         let inds: Vec<NamedIndividual> = (0..4)
             .map(|i| NamedIndividual::new(format!("urn:test:i{i}")))
             .collect();
@@ -6549,5 +7167,569 @@ mod tests {
             poll: &mut err_after_two_eq,
         };
         assert_eq!(eq_ce_polled(&ce1, &ce2, &mut poller2), Err("stop"));
+    }
+
+    #[test]
+    fn data_key_single_pass_non_science_below_college_discipline() {
+        use crate::classify::{Consistency, Limits, Saturation};
+        use crate::ofn_read;
+
+        // Mirrors OWL2Bench DL:
+        // - NonScience ≡ ¬Science, NonScience ⊑ CollegeDiscipline, Science ⊑ CollegeDiscipline
+        //   => owl:Thing ⊑ CollegeDiscipline
+        // - HasKey(:Student () (:hasID)) with EquivalentDataProperties(:hasCode :hasID)
+        // - Datatype-value equality ("1"^^xsd:integer == "01"^^xsd:integer) merges :s1 and :s2.
+        let src = r#"
+            Prefix(:=<http://ex.org/>)
+            Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+            Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+            Ontology(<http://ex.org/test>
+                Declaration(Class(:CollegeDiscipline))
+                Declaration(Class(:Science))
+                Declaration(Class(:NonScience))
+                Declaration(Class(:Student))
+                Declaration(Class(:Honors))
+                Declaration(DataProperty(:hasID))
+                Declaration(DataProperty(:hasCode))
+                Declaration(NamedIndividual(:s1))
+                Declaration(NamedIndividual(:s2))
+                EquivalentDataProperties(:hasCode :hasID)
+                SubDataPropertyOf(:hasCode owl:topDataProperty)
+                SubDataPropertyOf(:hasID owl:topDataProperty)
+                HasKey(:Student () (:hasID))
+                EquivalentClasses(:NonScience ObjectComplementOf(:Science))
+                SubClassOf(:NonScience :CollegeDiscipline)
+                SubClassOf(:Science :CollegeDiscipline)
+                ClassAssertion(:Student :s1)
+                ClassAssertion(:Student :s2)
+                ClassAssertion(:Honors :s1)
+                DataPropertyAssertion(:hasID :s1 "1"^^xsd:integer)
+                DataPropertyAssertion(:hasCode :s2 "01"^^xsd:integer)
+            )
+        "#;
+        let doc = ofn_read::parse(src).unwrap();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let c = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            c.taxonomy.is_subclass(
+                &Class::thing(),
+                &Class::new("http://ex.org/CollegeDiscipline")
+            ),
+            "Thing must be subsumed by CollegeDiscipline via NonScience ≡ ¬Science"
+        );
+        let mut s2_types = BTreeSet::new();
+        let _ = sat.visit_realization(&mut |ind, classes| {
+            if ind == "http://ex.org/s2" {
+                for cl in classes {
+                    s2_types.insert(cl.to_owned());
+                }
+            }
+            true
+        });
+        assert!(
+            s2_types.contains("http://ex.org/Honors"),
+            "hasCode ≡ hasID with value-equal integer literals must identify s1 and s2"
+        );
+        assert!(
+            s2_types.contains("http://ex.org/CollegeDiscipline"),
+            "every named individual must realize CollegeDiscipline"
+        );
+    }
+
+    #[test]
+    fn data_key_exact_cardinality_nominal_and_distinct_fillers() {
+        use crate::classify::{Consistency, Limits, Saturation};
+        use crate::ofn_read;
+
+        // Mirrors OWL2Bench DL PeopleWithManyHobbies & PGStudent alongside HasKey(Student () (hasID)):
+        // - Interest ≡ {i1, i2, i3} with DifferentIndividuals(i1, i2, i3)
+        // - PeopleWithManyHobbies ≡ Person ⊓ ≥3 likes.Interest
+        // - PGStudent ≡ Student ⊓ =1 enrollFor.PGProgram, FunctionalObjectProperty(enrollFor)
+        let src = r#"
+            Prefix(:=<http://ex.org/>)
+            Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+            Ontology(<http://ex.org/test>
+                Declaration(Class(:Person))
+                Declaration(Class(:Student))
+                Declaration(Class(:PGStudent))
+                Declaration(Class(:PGProgram))
+                Declaration(Class(:Interest))
+                Declaration(Class(:PeopleWithManyHobbies))
+                Declaration(ObjectProperty(:likes))
+                Declaration(ObjectProperty(:enrollFor))
+                Declaration(DataProperty(:hasID))
+                Declaration(DataProperty(:hasCode))
+                Declaration(NamedIndividual(:alice))
+                Declaration(NamedIndividual(:prog1))
+                Declaration(NamedIndividual(:i1))
+                Declaration(NamedIndividual(:i2))
+                Declaration(NamedIndividual(:i3))
+                SubClassOf(:Student :Person)
+                FunctionalObjectProperty(:enrollFor)
+                EquivalentDataProperties(:hasCode :hasID)
+                HasKey(:Student () (:hasID))
+                EquivalentClasses(:Interest ObjectOneOf(:i1 :i2 :i3))
+                DifferentIndividuals(:i1 :i2 :i3)
+                EquivalentClasses(
+                    :PeopleWithManyHobbies
+                    ObjectIntersectionOf(:Person ObjectMinCardinality(3 :likes :Interest))
+                )
+                EquivalentClasses(
+                    :PGStudent
+                    ObjectIntersectionOf(:Student ObjectExactCardinality(1 :enrollFor :PGProgram))
+                )
+                ClassAssertion(:Student :alice)
+                ClassAssertion(:PGProgram :prog1)
+                ObjectPropertyAssertion(:enrollFor :alice :prog1)
+                ObjectPropertyAssertion(:likes :alice :i1)
+                ObjectPropertyAssertion(:likes :alice :i2)
+                ObjectPropertyAssertion(:likes :alice :i3)
+                DataPropertyAssertion(:hasID :alice "alice-1"^^xsd:string)
+            )
+        "#;
+        let doc = ofn_read::parse(src).unwrap();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        let c = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        let mut alice_types = BTreeSet::new();
+        let _ = sat.visit_realization(&mut |ind, classes| {
+            if ind == "http://ex.org/alice" {
+                for cl in classes {
+                    alice_types.insert(cl.to_owned());
+                }
+            }
+            true
+        });
+        assert!(
+            alice_types.contains("http://ex.org/PeopleWithManyHobbies"),
+            "3 provably distinct nominal fillers must trigger ≥3 likes.Interest: {alice_types:?}"
+        );
+        assert!(
+            alice_types.contains("http://ex.org/PGStudent"),
+            "functional enrollFor + filler in PGProgram must trigger =1 enrollFor.PGProgram: {alice_types:?}"
+        );
+    }
+
+    #[test]
+    fn data_key_three_named_fillers_without_distinctness_do_not_trigger_min3() {
+        use crate::classify::{Consistency, Limits, Saturation};
+        use crate::ofn_read;
+
+        // Negative UNA fixture: i1, i2, i3 are three different individual names WITHOUT
+        // DifferentIndividuals, so they can denote fewer than three domain elements and
+        // MUST NOT falsely trigger `≥3 likes.Interest`.
+        let src = r#"
+            Prefix(:=<http://ex.org/>)
+            Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+            Ontology(<http://ex.org/test>
+                Declaration(Class(:Person))
+                Declaration(Class(:Student))
+                Declaration(Class(:Interest))
+                Declaration(Class(:PeopleWithManyHobbies))
+                Declaration(ObjectProperty(:likes))
+                Declaration(DataProperty(:hasID))
+                Declaration(DataProperty(:hasCode))
+                Declaration(NamedIndividual(:alice))
+                Declaration(NamedIndividual(:i1))
+                Declaration(NamedIndividual(:i2))
+                Declaration(NamedIndividual(:i3))
+                SubClassOf(:Student :Person)
+                EquivalentDataProperties(:hasCode :hasID)
+                HasKey(:Student () (:hasID))
+                EquivalentClasses(:Interest ObjectOneOf(:i1 :i2 :i3))
+                EquivalentClasses(
+                    :PeopleWithManyHobbies
+                    ObjectIntersectionOf(:Person ObjectMinCardinality(3 :likes :Interest))
+                )
+                ClassAssertion(:Student :alice)
+                ObjectPropertyAssertion(:likes :alice :i1)
+                ObjectPropertyAssertion(:likes :alice :i2)
+                ObjectPropertyAssertion(:likes :alice :i3)
+                DataPropertyAssertion(:hasID :alice "alice-1"^^xsd:string)
+            )
+        "#;
+        let doc = ofn_read::parse(src).unwrap();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let planned = plan_budgeted_for_data(
+            &kinds,
+            None,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(planned, Plan::Ready(_)),
+            "single-pass data-key planner must accept the negative UNA fixture"
+        );
+        let mut sat = Saturation::new();
+        let c = sat.classify(&kinds, None, &Limits::default()).unwrap();
+        assert_ne!(c.consistency, Consistency::Inconsistent);
+        let mut alice_types = BTreeSet::new();
+        let _ = sat.visit_realization(&mut |ind, classes| {
+            if ind == "http://ex.org/alice" {
+                for cl in classes {
+                    alice_types.insert(cl.to_owned());
+                }
+            }
+            true
+        });
+        assert!(
+            !alice_types.contains("http://ex.org/PeopleWithManyHobbies"),
+            "three names without DifferentIndividuals must NOT falsely trigger ≥3: {alice_types:?}"
+        );
+    }
+
+    #[test]
+    fn data_key_single_pass_handles_large_axiom_count_past_key_axioms_cap() {
+        // Reproduces the owl2bench_dl_u1/u5 failure: > KEY_AXIOMS / 2 axioms with
+        // EquivalentDataProperties(:hasCode :hasID) and HasKey(:Student () (:hasID))
+        // previously tripped `work > KEY_AXIOMS` after 3 passes; single-pass indexing
+        // plans cleanly in one pass.
+        let student = Class::new("urn:t:Student");
+        let a = Class::new("urn:t:A");
+        let b = Class::new("urn:t:B");
+        let has_id = DataProperty::new("urn:t:hasID");
+        let has_code = DataProperty::new("urn:t:hasCode");
+        let other = DataProperty::new("urn:t:other");
+        let mut owned: Vec<AxiomKind> = Vec::with_capacity(KEY_AXIOMS + 16);
+        owned.push(AxiomKind::EquivalentDataProperties(
+            [has_id.clone(), has_code.clone()].into(),
+        ));
+        owned.push(AxiomKind::HasKey(
+            ClassExpression::Class(student.clone()),
+            BTreeSet::new(),
+            [has_id.clone()].into(),
+        ));
+        owned.push(AxiomKind::SubClassOf(
+            ClassExpression::Class(student.clone()),
+            ClassExpression::ObjectUnionOf(
+                [
+                    ClassExpression::Class(a.clone()),
+                    ClassExpression::Class(b.clone()),
+                ]
+                .into(),
+            ),
+        ));
+        let s1 = Individual::named("urn:t:s1");
+        let s2 = Individual::named("urn:t:s2");
+        owned.push(AxiomKind::ClassAssertion(
+            ClassExpression::Class(student.clone()),
+            s1.clone(),
+        ));
+        owned.push(AxiomKind::ClassAssertion(
+            ClassExpression::Class(student),
+            s2.clone(),
+        ));
+        owned.push(AxiomKind::DataPropertyAssertion(
+            has_id,
+            s1.clone(),
+            Literal::simple("id-1"),
+        ));
+        owned.push(AxiomKind::DataPropertyAssertion(
+            has_code,
+            s2,
+            Literal::simple("id-2"),
+        ));
+        // Pad past KEY_AXIOMS with unrelated non-key data assertions.
+        let pad_lit = Literal::simple("pad");
+        for _ in 0..=KEY_AXIOMS {
+            owned.push(AxiomKind::DataPropertyAssertion(
+                other.clone(),
+                s1.clone(),
+                pad_lit.clone(),
+            ));
+        }
+        let refs: Vec<&AxiomKind> = owned.iter().collect();
+        let planned = plan_budgeted_for_data(
+            &refs,
+            None,
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(planned, Plan::Ready(_)),
+            "single-pass key column planner must succeed past KEY_AXIOMS input axioms"
+        );
+    }
+
+    #[test]
+    fn data_key_equivalent_clique_uses_linear_scc_sharing_and_bounds_dag() {
+        // 1. Large equivalent-property clique (5,000 equivalent data properties in one
+        //    HasKey list): SCC collapsing must share a single column in O(N) memory
+        //    rather than materializing O(N^2) = 25M reachability pairs.
+        let n = 5_000usize;
+        let props: Vec<DataProperty> = (0..n)
+            .map(|i| DataProperty::new(format!("urn:t:eq_{i}")))
+            .collect();
+        let student = Class::new("urn:t:Student");
+        let a = Class::new("urn:t:A");
+        let b = Class::new("urn:t:B");
+        let s1 = Individual::named("urn:t:s1");
+        let s2 = Individual::named("urn:t:s2");
+        let eq_set: BTreeSet<DataProperty> = props.iter().cloned().collect();
+        let owned = [
+            AxiomKind::EquivalentDataProperties(eq_set.clone()),
+            AxiomKind::HasKey(
+                ClassExpression::Class(student.clone()),
+                BTreeSet::new(),
+                eq_set,
+            ),
+            AxiomKind::SubClassOf(
+                ClassExpression::Class(student.clone()),
+                ClassExpression::ObjectUnionOf(
+                    [ClassExpression::Class(a), ClassExpression::Class(b)].into(),
+                ),
+            ),
+            AxiomKind::ClassAssertion(ClassExpression::Class(student.clone()), s1.clone()),
+            AxiomKind::ClassAssertion(ClassExpression::Class(student), s2.clone()),
+            AxiomKind::DataPropertyAssertion(props[0].clone(), s1, Literal::simple("v1")),
+            AxiomKind::DataPropertyAssertion(props[n - 1].clone(), s2, Literal::simple("v2")),
+        ];
+        let refs: Vec<&AxiomKind> = owned.iter().collect();
+
+        // Directly verify SCC collapse in `build_key_targets`: 5,000 properties -> 1 SCC, 1 pair.
+        let mut peak = 0usize;
+        let mut admit = |bytes: usize| {
+            peak = peak.max(bytes);
+            true
+        };
+        let mut poll_ok = || Ok::<(), ()>(());
+        let mut poller = Poller::<(), _, true> {
+            steps: 0,
+            poll: &mut poll_ok,
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut admit,
+        };
+        let mut key_props: BTreeSet<&DataProperty> = BTreeSet::new();
+        for &k in &refs {
+            assert!(collect_key_data_props(k, &mut key_props, &mut budget, &mut poller).unwrap());
+        }
+        let sub_edges = build_key_sub_edges(&refs, &mut budget, &mut poller)
+            .unwrap()
+            .expect("linear sub_edges");
+        let targets = build_key_targets(&key_props, &sub_edges, &mut budget, &mut poller)
+            .unwrap()
+            .expect("O(N) SCC targets");
+        assert_eq!(
+            targets.num_key_cols, 1,
+            "entire clique shares 1 key SCC column"
+        );
+        assert_eq!(targets.scc_cols.len(), 1);
+        assert_eq!(targets.scc_cols[0].len(), 1);
+        drop(targets);
+        drop(sub_edges);
+        // Linear memory: well under 4 MiB for 5,000 properties (naive O(N^2) would exceed 200 MiB).
+        assert!(
+            peak < 4 * 1024 * 1024,
+            "SCC sharing must keep peak memory linear in N, got {peak} bytes"
+        );
+
+        // Full planner must also succeed cleanly under a modest 4 MiB memory cap.
+        let planned = plan_budgeted_for_data(
+            &refs,
+            Some(4 * 1024 * 1024),
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |_| true,
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(planned, Plan::Ready(_)),
+            "5,000-property equivalent data-key clique must plan under 4 MiB cap"
+        );
+
+        // 2. Acyclic chain of 1,500 distinct key properties (1,500 * 1,501 / 2 = 1.125M pairs >
+        //    KEY_REACH_PAIRS_CAP = 524,288) must be cleanly declined by the reachability cap.
+        let m = 1_500usize;
+        let chain_props: Vec<DataProperty> = (0..m)
+            .map(|i| DataProperty::new(format!("urn:t:ch_{i}")))
+            .collect();
+        let mut chain_axioms = Vec::with_capacity(m + 2);
+        for i in 0..m - 1 {
+            chain_axioms.push(AxiomKind::SubDataPropertyOf(
+                chain_props[i].clone(),
+                chain_props[i + 1].clone(),
+            ));
+        }
+        let chain_refs: Vec<&AxiomKind> = chain_axioms.iter().collect();
+        let key_set: BTreeSet<&DataProperty> = chain_props.iter().collect();
+        let mut admit2 = |_: usize| true;
+        let mut poll_ok2 = || Ok::<(), ()>(());
+        let mut poller2 = Poller::<(), _, true> {
+            steps: 0,
+            poll: &mut poll_ok2,
+        };
+        let mut budget2 = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut admit2,
+        };
+        let sub_edges2 = build_key_sub_edges(&chain_refs, &mut budget2, &mut poller2)
+            .unwrap()
+            .expect("linear chain edges");
+        let capped = build_key_targets(&key_set, &sub_edges2, &mut budget2, &mut poller2).unwrap();
+        assert!(
+            capped.is_none(),
+            "quadratic acyclic reachability must hit KEY_REACH_PAIRS_CAP cleanly"
+        );
+    }
+
+    #[test]
+    fn object_only_has_key_skips_data_subproperty_graph() {
+        // Object-only HasKey alongside 4,000 unrelated SubDataPropertyOf axioms must not
+        // construct or charge a reverse data-property graph.
+        let c = Class::new("urn:t:C");
+        let a = Class::new("urn:t:A");
+        let b = Class::new("urn:t:B");
+        let op = ObjectPropertyExpression::Property(ObjectProperty::new("urn:t:op"));
+        let i1 = Individual::named("urn:t:i1");
+        let i2 = Individual::named("urn:t:i2");
+        let mut owned: Vec<AxiomKind> = Vec::with_capacity(4_010);
+        owned.push(AxiomKind::HasKey(
+            ClassExpression::Class(c.clone()),
+            [op].into(),
+            BTreeSet::new(),
+        ));
+        owned.push(AxiomKind::SubClassOf(
+            ClassExpression::Class(c.clone()),
+            ClassExpression::ObjectUnionOf(
+                [ClassExpression::Class(a), ClassExpression::Class(b)].into(),
+            ),
+        ));
+        owned.push(AxiomKind::ClassAssertion(
+            ClassExpression::Class(c.clone()),
+            i1.clone(),
+        ));
+        owned.push(AxiomKind::ClassAssertion(ClassExpression::Class(c), i2));
+        for k in 0..4_000usize {
+            let sub = DataProperty::new(format!("urn:t:d_{k}"));
+            let sup = DataProperty::new(format!("urn:t:d_{}", k + 1));
+            owned.push(AxiomKind::SubDataPropertyOf(sub, sup));
+        }
+        // Include one unrelated data assertion so `data == Some(true)` is active.
+        owned.push(AxiomKind::DataPropertyAssertion(
+            DataProperty::new("urn:t:d_0"),
+            i1,
+            Literal::simple("x"),
+        ));
+        let refs: Vec<&AxiomKind> = owned.iter().collect();
+
+        // Building `sub_edges` for 4,000 SubDataPropertyOf axioms would require > 250 KiB;
+        // skipping it keeps peak planner scratch well below 64 KiB.
+        let mut peak = 0usize;
+        let planned = plan_budgeted_for_data(
+            &refs,
+            Some(256 * 1024),
+            None,
+            0,
+            &mut || Ok::<(), ()>(()),
+            &mut |bytes| {
+                peak = peak.max(bytes);
+                bytes <= 64 * 1024
+            },
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(planned, Plan::Ready(_)),
+            "object-only HasKey must skip building the reverse data-property graph (peak={peak})"
+        );
+    }
+
+    #[test]
+    fn data_key_duplicate_fanout_deduplicated_and_bounded() {
+        // 1. A subproperty reaching 512 distinct key columns with 10,000 duplicate
+        //    `DataHasValue` occurrences has 5,120,000 raw `(value, col)` pairs (>
+        //    KEY_VALUE_DIST_WORK_CAP = 2,097,152), but per-SCC deduplication collapses
+        //    it to 1 staged value fanned out once across 512 columns.
+        let n_cols = 512usize;
+        let sub = DataProperty::new("urn:t:sub");
+        let key_props_owned: Vec<DataProperty> = (0..n_cols)
+            .map(|i| DataProperty::new(format!("urn:t:k_{i}")))
+            .collect();
+        let a = Class::new("urn:t:A");
+        let mut owned: Vec<AxiomKind> = Vec::with_capacity(n_cols + 10_000);
+        for k in &key_props_owned {
+            owned.push(AxiomKind::SubDataPropertyOf(sub.clone(), k.clone()));
+        }
+        let dup_lit = Literal::simple("dup");
+        for _ in 0..10_000usize {
+            owned.push(AxiomKind::SubClassOf(
+                ClassExpression::Class(a.clone()),
+                ClassExpression::DataHasValue(sub.clone(), dup_lit.clone()),
+            ));
+        }
+        let refs: Vec<&AxiomKind> = owned.iter().collect();
+        let key_set: BTreeSet<&DataProperty> = key_props_owned.iter().collect();
+
+        let mut admit = |_: usize| true;
+        let mut poll_ok = || Ok::<(), ()>(());
+        let mut poller = Poller::<(), _, true> {
+            steps: 0,
+            poll: &mut poll_ok,
+        };
+        let mut budget = PlanBudget {
+            live_base: 0,
+            held: 0,
+            admit: &mut admit,
+        };
+        let sub_edges = build_key_sub_edges(&refs, &mut budget, &mut poller)
+            .unwrap()
+            .expect("sub_edges");
+        let targets = build_key_targets(&key_set, &sub_edges, &mut budget, &mut poller)
+            .unwrap()
+            .expect("targets");
+        let cols = build_key_columns(&targets, &key_set, &refs, None, &mut budget, &mut poller)
+            .unwrap()
+            .expect("deduplicated duplicate fanout must succeed under KEY_VALUE_DIST_WORK_CAP");
+        assert_eq!(cols.cols.len(), n_cols);
+        for k in &key_props_owned {
+            assert_eq!(cols.get(k).len(), 1);
+            assert!(cols.get(k).values().next().unwrap().unrestricted);
+        }
+
+        // 2. Same 512 key columns with 5,000 distinct values (`512 * 5,000 = 2,560,000 >
+        //    KEY_VALUE_DIST_WORK_CAP`) must cleanly decline at the work cap.
+        let mut distinct_owned: Vec<AxiomKind> = Vec::with_capacity(n_cols + 5_000);
+        for k in &key_props_owned {
+            distinct_owned.push(AxiomKind::SubDataPropertyOf(sub.clone(), k.clone()));
+        }
+        for i in 0..5_000usize {
+            distinct_owned.push(AxiomKind::SubClassOf(
+                ClassExpression::Class(a.clone()),
+                ClassExpression::DataHasValue(sub.clone(), Literal::simple(format!("v_{i}"))),
+            ));
+        }
+        let distinct_refs: Vec<&AxiomKind> = distinct_owned.iter().collect();
+        let capped = build_key_columns(
+            &targets,
+            &key_set,
+            &distinct_refs,
+            None,
+            &mut budget,
+            &mut poller,
+        )
+        .unwrap();
+        assert!(
+            capped.is_none(),
+            "distinct fanout exceeding KEY_VALUE_DIST_WORK_CAP must decline cleanly"
+        );
     }
 }

@@ -65,6 +65,11 @@ const MAX_GROUND_CLAUSES: usize = 8_192;
 /// Kept distinct from `dl_reduce::PREFIX` (`urn:sparkles:internal:`) so Stage 4b
 /// grounded ontologies remain eligible for `dl_reduce`, projection, and locality.
 const AUX_LINK_BASE: &str = "urn:sparkles:swrl-aux-link:";
+/// Base IRI for the fresh named-individual guard property used to encode DL-safe
+/// path-shaped SWRL rules as property chains (`G ∘ p_1 ∘ G ∘ … ∘ G ∘ p_k ∘ G ⊑ head`).
+/// Kept distinct from `dl_reduce::PREFIX` so encoded ontologies remain eligible for
+/// `dl_reduce`, projection, and locality.
+const NAMED_GUARD_BASE: &str = "urn:sparkles:swrl-named-guard:";
 
 struct Scratch<'a> {
     meter: &'a Meter<'a>,
@@ -1762,13 +1767,1064 @@ fn rule_has_ind_var(rule: &DlSafeRule) -> bool {
 
 /// Attempts to strengthen every rule into sound pure-OWL `SubClassOf` axioms.
 ///
+/// Finds a simple path in `edges` from `start` to `goal` via BFS, returning its directed
+/// property steps together with the live reservation holding the returned `Vec` and its
+/// property IRI heap bytes so ownership transfers cleanly into chain emission. Drops any
+/// step using `owl:bottomObjectProperty`.
+fn find_body_path<'a, 'm>(
+    edges: &BTreeMap<&'a str, Vec<(ObjectPropertyExpression, &'a str)>>,
+    start: &'a str,
+    goal: &'a str,
+    s: &Scratch<'m>,
+) -> Result<Option<(Vec<ObjectPropertyExpression>, Held<'m>)>, Error> {
+    if start == goal {
+        return Ok(None);
+    }
+    let mut scratch_held = Held::new(s.meter);
+    let mut queue: Vec<&'a str> = Vec::new();
+    let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+    let mut parent: BTreeMap<&'a str, (&'a str, ObjectPropertyExpression)> = BTreeMap::new();
+    scratch_held.grow(dl_reduce::btree_set_bytes::<&str>(1), s.limits)?;
+    visited.insert(start);
+    scratch_held.push(&mut queue, start, s.limits)?;
+    let mut head = 0usize;
+    let mut found = false;
+    while head < queue.len() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let cur = queue[head];
+        head += 1;
+        if let Some(nbrs) = edges.get(cur) {
+            for (prop, next) in nbrs {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if prop.named().as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY {
+                    continue;
+                }
+                if visited.contains(next) {
+                    continue;
+                }
+                let vlen = visited.len();
+                scratch_held.grow(
+                    dl_reduce::btree_set_bytes::<&str>(vlen + 1)
+                        .saturating_sub(dl_reduce::btree_set_bytes::<&str>(vlen)),
+                    s.limits,
+                )?;
+                visited.insert(next);
+                let plen = parent.len();
+                scratch_held.grow(
+                    dl_reduce::btree_map_bytes::<&str, (&str, ObjectPropertyExpression)>(plen + 1)
+                        .saturating_sub(dl_reduce::btree_map_bytes::<
+                            &str,
+                            (&str, ObjectPropertyExpression),
+                        >(plen))
+                        .saturating_add(prop.named().as_str().len()),
+                    s.limits,
+                )?;
+                parent.insert(next, (cur, prop.clone()));
+                if *next == goal {
+                    found = true;
+                    break;
+                }
+                scratch_held.push(&mut queue, next, s.limits)?;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let mut path_held = Held::new(s.meter);
+    let mut path: Vec<ObjectPropertyExpression> = Vec::new();
+    let mut cur = goal;
+    while cur != start {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let Some((prev, prop)) = parent.remove(cur) else {
+            return Ok(None);
+        };
+        path_held.grow(prop.named().as_str().len(), s.limits)?;
+        path_held.push(&mut path, prop, s.limits)?;
+        cur = prev;
+    }
+    path.reverse();
+    drop((queue, visited, parent, scratch_held));
+    Ok(Some((path, path_held)))
+}
+
+/// Normalizes a chain `chain ⊑ head_p` so the superproperty is a named object property,
+/// reversing and inverting the chain in place (without cloning step IRIs) when `head_p`
+/// is an inverse property. Admits the cloned head IRI and any temporary buffer through
+/// `held` before allocation. Returns `Ok(None)` if any property in the chain or head is
+/// `owl:bottomObjectProperty`.
+fn normalize_chain_for_head(
+    chain: Vec<ObjectPropertyExpression>,
+    head_p: &ObjectPropertyExpression,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<Option<(Vec<ObjectPropertyExpression>, ObjectPropertyExpression)>, Error> {
+    if chain.is_empty()
+        || head_p.named().as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY
+        || chain
+            .iter()
+            .any(|p| p.named().as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY)
+    {
+        return Ok(None);
+    }
+    match head_p {
+        ObjectPropertyExpression::Property(p) => {
+            held.grow(p.as_str().len(), s.limits)?;
+            Ok(Some((chain, ObjectPropertyExpression::Property(p.clone()))))
+        }
+        ObjectPropertyExpression::InverseOf(p) => {
+            held.grow(
+                p.as_str().len().saturating_add(
+                    chain
+                        .len()
+                        .saturating_mul(size_of::<ObjectPropertyExpression>()),
+                ),
+                s.limits,
+            )?;
+            let rev = chain
+                .into_iter()
+                .rev()
+                .map(|e| match e {
+                    ObjectPropertyExpression::Property(inner) => {
+                        ObjectPropertyExpression::InverseOf(inner)
+                    }
+                    ObjectPropertyExpression::InverseOf(inner) => {
+                        ObjectPropertyExpression::Property(inner)
+                    }
+                })
+                .collect();
+            Ok(Some((rev, ObjectPropertyExpression::Property(p.clone()))))
+        }
+    }
+}
+
+/// Builds `SubObjectPropertyOf(chain, sup)` (or `G ∘ p_1 ∘ G ∘ … ∘ G ∘ p_k ∘ G ⊑ sup`
+/// when `guard_prop` is `Some(G)`), admitting all allocations before cloning.
+fn emit_chain_axiom(
+    chain: Vec<ObjectPropertyExpression>,
+    sup: ObjectPropertyExpression,
+    guard_prop: Option<&ObjectProperty>,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<Option<K>, Error> {
+    let before = held.bytes;
+    let ax = if let Some(gp) = guard_prop {
+        let len = chain.len().saturating_mul(2).saturating_add(1);
+        let vec_bytes = len.saturating_mul(size_of::<ObjectPropertyExpression>());
+        let g_str_bytes = (chain.len().saturating_add(2)).saturating_mul(gp.as_str().len());
+        held.grow(vec_bytes.saturating_add(g_str_bytes), s.limits)?;
+        let g = ObjectPropertyExpression::Property(gp.clone());
+        let mut guarded = Vec::with_capacity(len);
+        guarded.push(g.clone());
+        for step in chain {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            guarded.push(step);
+            guarded.push(g.clone());
+        }
+        K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(guarded), sup)
+    } else if chain.len() == 1 {
+        let step = chain.into_iter().next().expect("len == 1");
+        K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(step), sup)
+    } else {
+        K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(chain), sup)
+    };
+    let target = before.saturating_add(dl_reduce::axiom_retained_heap_bytes(&ax));
+    if target > held.bytes {
+        held.grow(target - held.bytes, s.limits)?;
+    } else {
+        held.trim_to(target);
+    }
+    Ok(Some(ax))
+}
+
+/// Appends `ObjectPropertyAssertion(guard_prop, i, i)` for every original named individual `i`,
+/// admitting each assertion's heap bytes before cloning the property and individual IRIs.
+fn emit_guard_loops(
+    individuals: &[NamedIndividual],
+    guard_prop: &ObjectProperty,
+    out: &mut Vec<K>,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    for ind in individuals {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let est = guard_prop
+            .as_str()
+            .len()
+            .saturating_add(ind.as_str().len().saturating_mul(2));
+        held.grow(est, s.limits)?;
+        let ax = K::ObjectPropertyAssertion(
+            ObjectPropertyExpression::Property(guard_prop.clone()),
+            Individual::Named(ind.clone()),
+            Individual::Named(ind.clone()),
+        );
+        let actual = dl_reduce::axiom_retained_heap_bytes(&ax);
+        if actual > est {
+            held.grow(actual - est, s.limits)?;
+        } else if actual < est {
+            held.trim_to(held.bytes - (est - actual));
+        }
+        held.push(out, ax, s.limits)?;
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+struct CePol {
+    pos: bool,
+    neg: bool,
+}
+
+impl CePol {
+    const POS: Self = Self {
+        pos: true,
+        neg: false,
+    };
+    const NEG: Self = Self {
+        pos: false,
+        neg: true,
+    };
+    const BOTH: Self = Self {
+        pos: true,
+        neg: true,
+    };
+
+    fn flip(self) -> Self {
+        Self {
+            pos: self.neg,
+            neg: self.pos,
+        }
+    }
+}
+
+/// Whether `ce` reduces to `TOP` under Horn's negative normalization (`horn.rs::neg`).
+/// Matches `owl:Thing`, `ObjectMinCardinality(0, ..)`, `DataMinCardinality(0, ..)`,
+/// `ObjectUnionOf` containing any top-equivalent operand, `ObjectIntersectionOf` whose
+/// operands are all top-equivalent, and `ObjectComplementOf` of any bottom-equivalent
+/// expression.
+fn is_horn_top_filler(ce: &C) -> bool {
+    fn top_rec(ce: &C, depth: usize) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        let d = depth + 1;
+        match ce {
+            C::Class(c) => c.as_str() == crate::vocab::OWL_THING,
+            C::ObjectMinCardinality(0, ..) | C::DataMinCardinality(0, ..) => true,
+            C::ObjectUnionOf(cs) => cs.iter().any(|c| top_rec(c, d)),
+            C::ObjectIntersectionOf(cs) => cs.iter().all(|c| top_rec(c, d)),
+            C::ObjectComplementOf(inner) => bottom_rec(inner, d),
+            _ => false,
+        }
+    }
+    fn bottom_rec(ce: &C, depth: usize) -> bool {
+        if depth > 256 {
+            return true;
+        }
+        let d = depth + 1;
+        match ce {
+            C::Class(c) => c.as_str() == crate::vocab::OWL_NOTHING,
+            C::ObjectUnionOf(cs) => cs.iter().all(|c| bottom_rec(c, d)),
+            C::ObjectIntersectionOf(cs) => cs.iter().any(|c| bottom_rec(c, d)),
+            C::ObjectComplementOf(inner) => top_rec(inner, d),
+            C::ObjectSomeValuesFrom(_, f) => bottom_rec(f, d),
+            C::ObjectMinCardinality(n, _, Some(f)) => *n >= 1 && bottom_rec(f, d),
+            _ => false,
+        }
+    }
+    top_rec(ce, 0)
+}
+
+/// Whether `rhs` stays strictly on the right-hand side during Horn normalization so a
+/// bare `∃r.⊤ ⊑ rhs` or `ObjectPropertyDomain(r, rhs)` is rewritten by `horn.rs:4417`'s
+/// domain-to-range rule rather than conjoined with negated RHS parts on the LHS.
+fn is_bare_domain_rhs(rhs: &C) -> bool {
+    match rhs {
+        C::Class(_)
+        | C::ObjectSomeValuesFrom(..)
+        | C::ObjectAllValuesFrom(..)
+        | C::ObjectHasValue(..)
+        | C::ObjectHasSelf(..)
+        | C::ObjectMinCardinality(..)
+        | C::DataSomeValuesFrom(..)
+        | C::DataAllValuesFrom(..)
+        | C::DataHasValue(..)
+        | C::DataMinCardinality(..) => true,
+        C::ObjectIntersectionOf(cs) => cs.iter().all(is_bare_domain_rhs),
+        C::ObjectComplementOf(_)
+        | C::ObjectUnionOf(_)
+        | C::ObjectOneOf(_)
+        | C::ObjectMaxCardinality(..)
+        | C::ObjectExactCardinality(..)
+        | C::DataMaxCardinality(..)
+        | C::DataExactCardinality(..) => false,
+    }
+}
+
+/// Validates that emitting `extra_axioms` alongside `owl_rows` respects every OWL 2 DL
+/// global restriction and Horn soundness precondition required to trust path-rule
+/// compilation/certification:
+///
+/// 1. **SROIQ regularity**: the combined role hierarchy (including inverses, equivalences,
+///    transitivity, and all unguarded/guarded property chains) must admit a strict partial
+///    order on `(role, inv(role))` equivalence classes. This rejects e.g. guarded recursive
+///    chains `G ∘ r ∘ G ∘ q ∘ G ⊑ r` where `r` appears in the interior.
+/// 2. **Simple-role restrictions**: no role that is non-simple in the combined hierarchy
+///    may appear in `ObjectHasSelf`, `ObjectMin/Max/ExactCardinality`,
+///    `FunctionalObjectProperty`, `InverseFunctionalObjectProperty`,
+///    `IrreflexiveObjectProperty`, `AsymmetricObjectProperty`, or `DisjointObjectProperties`.
+/// 3. **Nested negative `∃r.⊤` / `≥1 r.⊤` soundness**: Horn normalization skips negative
+///    `∃r.⊤` in `horn.rs:4215` and `index.rs:6165` excludes them from chain-selection seeds,
+///    rewriting only bare domain inclusions. If any non-simple role reachable from a
+///    generated chain head (via inverses, super-roles, or further chains) is read by a
+///    non-bare negative `ObjectSomeValuesFrom(r, ⊤)` or `ObjectMinCardinality(1, r, ⊤)`,
+///    path certification must decline and fall through to Stage 4b grounding.
+fn path_axioms_sound_for_owl2_dl<'a>(
+    owl_rows: &[&'a K],
+    extra_axioms: &'a [K],
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    let has_emitted_role = extra_axioms
+        .iter()
+        .any(|ax| matches!(ax, K::SubObjectPropertyOf(..)));
+    if !has_emitted_role {
+        return Ok(true);
+    }
+
+    let mut held = Held::new(s.meter);
+    let mut name_to_id: BTreeMap<&'a str, u32> = BTreeMap::new();
+    let mut next_prop_id = 0u32;
+
+    let intern_prop = |name: &'a str,
+                       name_to_id: &mut BTreeMap<&'a str, u32>,
+                       next_prop_id: &mut u32,
+                       held: &mut Held<'_>|
+     -> Result<u32, Error> {
+        if let Some(&id) = name_to_id.get(name) {
+            return Ok(id);
+        }
+        let len = name_to_id.len();
+        let bytes = dl_reduce::btree_map_bytes::<&str, u32>(len + 1)
+            .saturating_sub(dl_reduce::btree_map_bytes::<&str, u32>(len));
+        held.grow(bytes, s.limits)?;
+        let id = *next_prop_id;
+        *next_prop_id += 1;
+        name_to_id.insert(name, id);
+        Ok(id)
+    };
+
+    let intern_ope = |ope: &'a ObjectPropertyExpression,
+                      name_to_id: &mut BTreeMap<&'a str, u32>,
+                      next_prop_id: &mut u32,
+                      held: &mut Held<'_>|
+     -> Result<u32, Error> {
+        let base = intern_prop(ope.named().as_str(), name_to_id, next_prop_id, held)?;
+        Ok(match ope {
+            ObjectPropertyExpression::Property(_) => base * 2,
+            ObjectPropertyExpression::InverseOf(_) => base * 2 + 1,
+        })
+    };
+
+    let mut raw_subs: Vec<(u32, u32)> = Vec::new();
+    let mut raw_chains: Vec<(Vec<u32>, u32)> = Vec::new();
+    let mut emitted_heads: Vec<u32> = Vec::new();
+
+    for (from_extra, ax) in owl_rows
+        .iter()
+        .copied()
+        .map(|k| (false, k))
+        .chain(extra_axioms.iter().map(|k| (true, k)))
+    {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        match ax {
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(sub), sup) => {
+                let a = intern_ope(sub, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                let b = intern_ope(sup, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                held.push(&mut raw_subs, (a, b), s.limits)?;
+                held.push(&mut raw_subs, (a ^ 1, b ^ 1), s.limits)?;
+                if from_extra {
+                    held.push(&mut emitted_heads, b, s.limits)?;
+                    held.push(&mut emitted_heads, b ^ 1, s.limits)?;
+                }
+            }
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ops), sup) => {
+                if ops.is_empty() {
+                    return Ok(false);
+                }
+                let b = intern_ope(sup, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                if ops.len() == 1 {
+                    let a = intern_ope(&ops[0], &mut name_to_id, &mut next_prop_id, &mut held)?;
+                    held.push(&mut raw_subs, (a, b), s.limits)?;
+                    held.push(&mut raw_subs, (a ^ 1, b ^ 1), s.limits)?;
+                } else {
+                    let mut fwd = Vec::new();
+                    for op in ops {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        let r = intern_ope(op, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                        held.push(&mut fwd, r, s.limits)?;
+                    }
+                    let mut rev = Vec::new();
+                    for &r in fwd.iter().rev() {
+                        held.push(&mut rev, r ^ 1, s.limits)?;
+                    }
+                    held.push(&mut raw_chains, (fwd, b), s.limits)?;
+                    held.push(&mut raw_chains, (rev, b ^ 1), s.limits)?;
+                }
+                if from_extra {
+                    held.push(&mut emitted_heads, b, s.limits)?;
+                    held.push(&mut emitted_heads, b ^ 1, s.limits)?;
+                }
+            }
+            K::EquivalentObjectProperties(ps) if ps.len() >= 2 => {
+                let mut iter = ps.iter();
+                let first = intern_ope(
+                    iter.next().expect("len >= 2"),
+                    &mut name_to_id,
+                    &mut next_prop_id,
+                    &mut held,
+                )?;
+                let mut prev = first;
+                for p in iter {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    let cur = intern_ope(p, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                    held.push(&mut raw_subs, (prev, cur), s.limits)?;
+                    held.push(&mut raw_subs, (prev ^ 1, cur ^ 1), s.limits)?;
+                    prev = cur;
+                }
+                held.push(&mut raw_subs, (prev, first), s.limits)?;
+                held.push(&mut raw_subs, (prev ^ 1, first ^ 1), s.limits)?;
+            }
+            K::InverseObjectProperties(a, b) => {
+                let ra = intern_ope(a, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                let rb = intern_ope(b, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                held.push(&mut raw_subs, (ra, rb ^ 1), s.limits)?;
+                held.push(&mut raw_subs, (rb ^ 1, ra), s.limits)?;
+                held.push(&mut raw_subs, (ra ^ 1, rb), s.limits)?;
+                held.push(&mut raw_subs, (rb, ra ^ 1), s.limits)?;
+            }
+            K::SymmetricObjectProperty(p) => {
+                let r = intern_ope(p, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                held.push(&mut raw_subs, (r, r ^ 1), s.limits)?;
+                held.push(&mut raw_subs, (r ^ 1, r), s.limits)?;
+            }
+            K::TransitiveObjectProperty(p) => {
+                let r = intern_ope(p, &mut name_to_id, &mut next_prop_id, &mut held)?;
+                let mut fwd = Vec::new();
+                held.push(&mut fwd, r, s.limits)?;
+                held.push(&mut fwd, r, s.limits)?;
+                let mut rev = Vec::new();
+                held.push(&mut rev, r ^ 1, s.limits)?;
+                held.push(&mut rev, r ^ 1, s.limits)?;
+                held.push(&mut raw_chains, (fwd, r), s.limits)?;
+                held.push(&mut raw_chains, (rev, r ^ 1), s.limits)?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(&top_id) = name_to_id.get(crate::vocab::OWL_TOP_OBJECT_PROPERTY) {
+        let t = top_id * 2;
+        held.push(&mut raw_subs, (t, t ^ 1), s.limits)?;
+        held.push(&mut raw_subs, (t ^ 1, t), s.limits)?;
+    }
+
+    let n_roles = (next_prop_id as usize).saturating_mul(2);
+    if n_roles == 0 {
+        return Ok(true);
+    }
+
+    // Build adjacency list and transitive closure `sup[r]`.
+    held.grow(n_roles.saturating_mul(size_of::<Vec<u32>>()), s.limits)?;
+    let mut direct: Vec<Vec<u32>> = vec![Vec::new(); n_roles];
+    for &(a, b) in &raw_subs {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        held.push(&mut direct[a as usize], b, s.limits)?;
+    }
+    drop(raw_subs);
+
+    held.grow(
+        n_roles.saturating_mul(size_of::<Vec<u32>>() + size_of::<u32>() * 2),
+        s.limits,
+    )?;
+    let mut sup: Vec<Vec<u32>> = vec![Vec::new(); n_roles];
+    let mut seen_mark: Vec<u32> = vec![u32::MAX; n_roles];
+    let mut dfs: Vec<u32> = Vec::with_capacity(n_roles);
+    for r in 0..n_roles as u32 {
+        seen_mark[r as usize] = r;
+        dfs.clear();
+        dfs.push(r);
+        while let Some(u) = dfs.pop() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            held.push(&mut sup[r as usize], u, s.limits)?;
+            for &v in &direct[u as usize] {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if seen_mark[v as usize] != r {
+                    seen_mark[v as usize] = r;
+                    dfs.push(v);
+                }
+            }
+        }
+        sup[r as usize].sort_unstable();
+    }
+    drop((direct, seen_mark, dfs));
+
+    let sub = |a: u32, b: u32| -> bool { a == b || sup[a as usize].binary_search(&b).is_ok() };
+
+    // Mark every role that is non-simple in the combined hierarchy.
+    held.grow(n_roles, s.limits)?;
+    let mut non_simple = vec![false; n_roles];
+    for (_, t) in &raw_chains {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        for &sup_r in &sup[*t as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            non_simple[sup_r as usize] = true;
+            non_simple[(sup_r ^ 1) as usize] = true;
+        }
+    }
+
+    // Check SROIQ regularity over `(role, inv(role))` equivalence classes.
+    held.grow(n_roles.saturating_mul(size_of::<u32>()), s.limits)?;
+    let mut cls = vec![0u32; n_roles];
+    for r in 0..n_roles as u32 {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let mut canon = r.min(r ^ 1);
+        for &x in &sup[r as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            if sub(x, r) {
+                canon = canon.min(x);
+                break;
+            }
+        }
+        for &x in &sup[(r ^ 1) as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            if sub(x, r ^ 1) {
+                canon = canon.min(x);
+                break;
+            }
+        }
+        cls[r as usize] = canon;
+    }
+
+    held.grow(n_roles.saturating_mul(size_of::<Vec<u32>>()), s.limits)?;
+    let mut deps: Vec<Vec<u32>> = vec![Vec::new(); n_roles];
+    for r in 0..n_roles as u32 {
+        let cr = cls[r as usize];
+        for &sup_r in &sup[r as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let cs = cls[sup_r as usize];
+            if cr != cs {
+                let row = &mut deps[cs as usize];
+                if !row.contains(&cr) {
+                    held.push(row, cr, s.limits)?;
+                }
+            }
+        }
+    }
+    for (ops, t) in &raw_chains {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let len = ops.len();
+        let rt = cls[*t as usize];
+        // OWL 2 DL regularity requires syntactic equality (`step == head`) for endpoint
+        // recursion: `s ∘ q ⊑ r` with `s ≡ r` and `s != r` is irregular because `r ⊑ s`
+        // prevents ordering `s < r`.
+        let first = ops[0] == *t;
+        let last = ops[len - 1] == *t;
+        let mid = match (first, last) {
+            (true, true) if len == 2 => continue,
+            (true, true) => return Ok(false),
+            (true, false) => &ops[1..],
+            (false, true) => &ops[..len - 1],
+            (false, false) => &ops[..],
+        };
+        for &op in mid {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let rop = cls[op as usize];
+            if rop == rt {
+                return Ok(false);
+            }
+            let row = &mut deps[rt as usize];
+            if !row.contains(&rop) {
+                held.push(row, rop, s.limits)?;
+            }
+        }
+    }
+
+    // Iterative 3-color cycle detection on `deps`.
+    held.grow(
+        n_roles.saturating_add(n_roles.saturating_mul(size_of::<(u32, usize)>())),
+        s.limits,
+    )?;
+    let mut color = vec![0u8; n_roles];
+    let mut cycle_stack: Vec<(u32, usize)> = Vec::with_capacity(n_roles);
+    for start in 0..n_roles as u32 {
+        if cls[start as usize] != start || color[start as usize] != 0 {
+            continue;
+        }
+        color[start as usize] = 1;
+        cycle_stack.clear();
+        cycle_stack.push((start, 0));
+        while let Some((u, idx)) = cycle_stack.last_mut() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let u = *u;
+            if *idx < deps[u as usize].len() {
+                let v = deps[u as usize][*idx];
+                *idx += 1;
+                match color[v as usize] {
+                    1 => return Ok(false),
+                    0 => {
+                        color[v as usize] = 1;
+                        cycle_stack.push((v, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u as usize] = 2;
+                cycle_stack.pop();
+            }
+        }
+    }
+    drop((deps, color, cycle_stack, cls));
+
+    // Compute `chain_affected`: every non-simple role reachable from any emitted chain head
+    // via inverses, super-roles, or further chains in the combined ontology.
+    held.grow(
+        n_roles.saturating_add(n_roles.saturating_mul(size_of::<u32>())),
+        s.limits,
+    )?;
+    let mut affected = vec![false; n_roles];
+    let mut queue: Vec<u32> = Vec::with_capacity(n_roles);
+    for &h in &emitted_heads {
+        if !affected[h as usize] {
+            affected[h as usize] = true;
+            queue.push(h);
+        }
+    }
+    // Reverse index from chain body operand -> chain head for O(E) propagation across chains.
+    held.grow(n_roles.saturating_mul(size_of::<Vec<u32>>()), s.limits)?;
+    let mut chain_consumers: Vec<Vec<u32>> = vec![Vec::new(); n_roles];
+    for (ops, t) in &raw_chains {
+        for &op in ops {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            held.push(&mut chain_consumers[op as usize], *t, s.limits)?;
+        }
+    }
+    while let Some(r) = queue.pop() {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        for &sup_r in &sup[r as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            if !affected[sup_r as usize] {
+                affected[sup_r as usize] = true;
+                queue.push(sup_r);
+            }
+            if !affected[(sup_r ^ 1) as usize] {
+                affected[(sup_r ^ 1) as usize] = true;
+                queue.push(sup_r ^ 1);
+            }
+        }
+        for &head_r in &chain_consumers[r as usize] {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            if !affected[head_r as usize] {
+                affected[head_r as usize] = true;
+                queue.push(head_r);
+            }
+            if !affected[(head_r ^ 1) as usize] {
+                affected[(head_r ^ 1) as usize] = true;
+                queue.push(head_r ^ 1);
+            }
+        }
+    }
+    for r in 0..n_roles {
+        affected[r] &= non_simple[r];
+    }
+    drop((queue, chain_consumers, raw_chains, sup, emitted_heads));
+
+    let role_id = |ope: &ObjectPropertyExpression| -> Option<u32> {
+        let base = *name_to_id.get(ope.named().as_str())?;
+        Some(match ope {
+            ObjectPropertyExpression::Property(_) => base * 2,
+            ObjectPropertyExpression::InverseOf(_) => base * 2 + 1,
+        })
+    };
+    let is_non_simple = |ope: &ObjectPropertyExpression| -> bool {
+        role_id(ope).is_some_and(|r| non_simple[r as usize])
+    };
+    let is_chain_affected = |ope: &ObjectPropertyExpression| -> bool {
+        role_id(ope).is_some_and(|r| affected[r as usize])
+    };
+
+    // Scan every axiom and class expression (iteratively) for simple-role violations
+    // and non-bare negative `∃r.⊤` / `≥1 r.⊤` on `chain_affected` roles.
+    let mut ce_stack: Vec<(&C, CePol, bool)> = Vec::new();
+    for ax in owl_rows.iter().copied().chain(extra_axioms.iter()) {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        match ax {
+            K::FunctionalObjectProperty(p)
+            | K::InverseFunctionalObjectProperty(p)
+            | K::IrreflexiveObjectProperty(p)
+            | K::AsymmetricObjectProperty(p) => {
+                if is_non_simple(p) {
+                    return Ok(false);
+                }
+            }
+            K::DisjointObjectProperties(ps) => {
+                if ps.iter().any(is_non_simple) {
+                    return Ok(false);
+                }
+            }
+            K::SubClassOf(sub_ce, sup_ce) => {
+                held.push(
+                    &mut ce_stack,
+                    (sub_ce, CePol::NEG, is_bare_domain_rhs(sup_ce)),
+                    s.limits,
+                )?;
+                held.push(&mut ce_stack, (sup_ce, CePol::POS, false), s.limits)?;
+            }
+            K::ObjectPropertyDomain(p, sup_ce) => {
+                if !is_bare_domain_rhs(sup_ce) && is_chain_affected(p) {
+                    return Ok(false);
+                }
+                held.push(&mut ce_stack, (sup_ce, CePol::POS, false), s.limits)?;
+            }
+            K::ObjectPropertyRange(_, sup_ce)
+            | K::DataPropertyDomain(_, sup_ce)
+            | K::ClassAssertion(sup_ce, _) => {
+                held.push(&mut ce_stack, (sup_ce, CePol::POS, false), s.limits)?;
+            }
+            K::EquivalentClasses(cs) => {
+                let non_bare_count = cs.iter().filter(|c| !is_bare_domain_rhs(c)).count();
+                for c in cs {
+                    let others_bare = if is_bare_domain_rhs(c) {
+                        non_bare_count == 0
+                    } else {
+                        non_bare_count == 1
+                    };
+                    held.push(&mut ce_stack, (c, CePol::BOTH, others_bare), s.limits)?;
+                }
+            }
+            K::DisjointClasses(cs) => {
+                for c in cs {
+                    held.push(&mut ce_stack, (c, CePol::NEG, false), s.limits)?;
+                }
+            }
+            K::DisjointUnion(_, cs) => {
+                for c in cs {
+                    held.push(&mut ce_stack, (c, CePol::BOTH, false), s.limits)?;
+                }
+            }
+            K::HasKey(c, _, _) => {
+                held.push(&mut ce_stack, (c, CePol::NEG, false), s.limits)?;
+            }
+            _ => {}
+        }
+
+        while let Some((ce, pol, bare)) = ce_stack.pop() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            match ce {
+                C::ObjectHasSelf(p) => {
+                    if is_non_simple(p) {
+                        return Ok(false);
+                    }
+                }
+                C::ObjectSomeValuesFrom(p, f) => {
+                    if pol.neg && !bare && is_horn_top_filler(f) && is_chain_affected(p) {
+                        return Ok(false);
+                    }
+                    held.push(&mut ce_stack, (f, pol, false), s.limits)?;
+                }
+                C::ObjectMinCardinality(n, p, opt_f) => {
+                    if is_non_simple(p) {
+                        return Ok(false);
+                    }
+                    if *n == 1
+                        && pol.neg
+                        && !bare
+                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
+                        && is_chain_affected(p)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(f) = opt_f {
+                        held.push(&mut ce_stack, (f, pol, false), s.limits)?;
+                    }
+                }
+                C::ObjectMaxCardinality(n, p, opt_f) => {
+                    if is_non_simple(p) {
+                        return Ok(false);
+                    }
+                    if *n == 0
+                        && pol.pos
+                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
+                        && is_chain_affected(p)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(f) = opt_f {
+                        held.push(&mut ce_stack, (f, pol.flip(), false), s.limits)?;
+                    }
+                }
+                C::ObjectExactCardinality(n, p, opt_f) => {
+                    if is_non_simple(p) {
+                        return Ok(false);
+                    }
+                    if *n == 1
+                        && pol.neg
+                        && !bare
+                        && opt_f.as_deref().is_none_or(is_horn_top_filler)
+                        && is_chain_affected(p)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(f) = opt_f {
+                        held.push(&mut ce_stack, (f, CePol::BOTH, false), s.limits)?;
+                    }
+                }
+                C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                    for child in cs {
+                        held.push(&mut ce_stack, (child, pol, false), s.limits)?;
+                    }
+                }
+                C::ObjectComplementOf(inner) => {
+                    held.push(&mut ce_stack, (inner, pol.flip(), false), s.limits)?;
+                }
+                C::ObjectAllValuesFrom(_, f) => {
+                    held.push(&mut ce_stack, (f, pol, false), s.limits)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Encodes a set of strictly path-shaped DL-safe SWRL rules into an exact, conservative
+/// OWL 2 DL property-chain representation using a fresh named-guard property `guard_prop`:
+/// every original named individual gets a `guard_prop` self-loop, and each rule
+/// `p_1(v_0, v_1) ∧ … ∧ p_k(v_{k-1}, v_k) → head(v_0, v_k)` becomes
+/// `guard_prop ∘ p_1 ∘ guard_prop ∘ … ∘ guard_prop ∘ p_k ∘ guard_prop ⊑ head`.
+///
+/// Returns `Ok(None)` if any rule is not strictly path-shaped (e.g., has extra body
+/// conjuncts, branches, cycles, data/built-in atoms, or non-endpoint heads).
+fn encode_exact_path_rules<'m>(
+    rules: &[&DlSafeRule],
+    individuals: &[NamedIndividual],
+    guard_prop: &ObjectProperty,
+    s: &Scratch<'m>,
+) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
+    if rules.is_empty() || individuals.is_empty() {
+        return Ok(None);
+    }
+    let mut held = Held::new(s.meter);
+    let mut out = Vec::new();
+    for rule in rules {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if rule.body.is_empty() || rule.head.is_empty() {
+            return Ok(None);
+        }
+        let mut adj_held = Held::new(s.meter);
+        let mut adj: BTreeMap<&str, Vec<(ObjectPropertyExpression, &str)>> = BTreeMap::new();
+        for atom in &rule.body {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(u), SwrlIArg::Variable(v)) =
+                atom
+            else {
+                return Ok(None);
+            };
+            if u == v || p.named().as_str() == crate::vocab::OWL_BOTTOM_OBJECT_PROPERTY {
+                return Ok(None);
+            }
+            adj_held.grow(p.named().as_str().len().saturating_mul(2), s.limits)?;
+            rollup_push(
+                &mut adj,
+                u.as_str(),
+                (p.clone(), v.as_str()),
+                &mut adj_held,
+                s,
+            )?;
+            rollup_push(
+                &mut adj,
+                v.as_str(),
+                (p.inverse(), u.as_str()),
+                &mut adj_held,
+                s,
+            )?;
+        }
+        let edge_count = rule.body.len();
+        // A graph with `edge_count` edges is a single simple path iff it has `edge_count + 1`
+        // vertices, every vertex has degree 1 or 2, exactly two vertices have degree 1, and a
+        // walk from one endpoint visits all `edge_count + 1` vertices.
+        if adj.len() != edge_count + 1 {
+            return Ok(None);
+        }
+        let mut endpoints: [&str; 2] = ["", ""];
+        let mut ep_count = 0usize;
+        for (&var, nbrs) in &adj {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            match nbrs.len() {
+                1 => {
+                    if ep_count >= 2 {
+                        return Ok(None);
+                    }
+                    endpoints[ep_count] = var;
+                    ep_count += 1;
+                }
+                2 => {}
+                _ => return Ok(None),
+            }
+        }
+        if ep_count != 2 {
+            return Ok(None);
+        }
+        let ep0 = endpoints[0];
+        let ep1 = endpoints[1];
+        let mut forward: Vec<ObjectPropertyExpression> = Vec::new();
+        let mut prev: Option<&str> = None;
+        let mut cur = ep0;
+        let mut visited_count = 1usize;
+        for _ in 0..edge_count {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let Some(nbrs) = adj.get(cur) else {
+                return Ok(None);
+            };
+            let next_edge = nbrs.iter().find(|(_, nxt)| Some(*nxt) != prev);
+            let Some((prop, nxt)) = next_edge else {
+                return Ok(None);
+            };
+            adj_held.grow(prop.named().as_str().len(), s.limits)?;
+            adj_held.push(&mut forward, prop.clone(), s.limits)?;
+            prev = Some(cur);
+            cur = *nxt;
+            visited_count += 1;
+        }
+        if visited_count != edge_count + 1 || cur != ep1 {
+            return Ok(None);
+        }
+
+        for head_atom in &rule.head {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let SwrlAtom::ObjectPropertyAtom(head_p, SwrlIArg::Variable(a), SwrlIArg::Variable(b)) =
+                head_atom
+            else {
+                return Ok(None);
+            };
+            let before = held.bytes;
+            let chain_bytes = forward
+                .iter()
+                .map(|p| {
+                    size_of::<ObjectPropertyExpression>().saturating_add(p.named().as_str().len())
+                })
+                .sum::<usize>();
+            held.grow(chain_bytes, s.limits)?;
+            let raw_chain = if a.as_str() == ep0 && b.as_str() == ep1 {
+                forward.clone()
+            } else if a.as_str() == ep1 && b.as_str() == ep0 {
+                forward.iter().rev().map(|e| e.inverse()).collect()
+            } else {
+                return Ok(None);
+            };
+            let Some((chain, sup)) = normalize_chain_for_head(raw_chain, head_p, &mut held, s)?
+            else {
+                return Ok(None);
+            };
+            let Some(ax) = emit_chain_axiom(chain, sup, Some(guard_prop), &mut held, s)? else {
+                return Ok(None);
+            };
+            let kept = before.saturating_add(dl_reduce::axiom_retained_heap_bytes(&ax));
+            if kept > held.bytes {
+                held.grow(kept - held.bytes, s.limits)?;
+            } else {
+                held.trim_to(kept);
+            }
+            held.push(&mut out, ax, s.limits)?;
+        }
+        drop((forward, adj, adj_held));
+    }
+    if !emit_guard_loops(individuals, guard_prop, &mut out, &mut held, s)? {
+        return Ok(None);
+    }
+    Ok(Some((out, held)))
+}
+
 /// Every model of the returned axioms satisfies every input rule (dropping cyclic edges,
 /// built-ins, or inequality atoms strictly strengthens the implication). When `guard` is
-/// `Some(inds)`, the root of each inclusion is intersected with `ObjectOneOf(inds)` so
+/// `Some(inds)`, the root of each unary inclusion is intersected with `ObjectOneOf(inds)`
+/// and any path-shaped binary head is guarded with `guard_prop` self-loops on `inds` so
 /// unnamed existential witnesses do not fire the upper bound.
 fn rollup_rules<'m>(
     rules: &[&DlSafeRule],
     guard: Option<&[NamedIndividual]>,
+    s: &Scratch<'m>,
+) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
+    rollup_rules_with_guard(rules, guard, None, s)
+}
+
+fn rollup_rules_with_guard<'m>(
+    rules: &[&DlSafeRule],
+    guard: Option<&[NamedIndividual]>,
+    guard_prop: Option<&ObjectProperty>,
     s: &Scratch<'m>,
 ) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
     let mut guard_held = Held::new(s.meter);
@@ -1783,6 +2839,7 @@ fn rollup_rules<'m>(
         guard.map(|inds| C::ObjectOneOf(inds.iter().cloned().map(Individual::Named).collect()));
     let mut held = Held::new(s.meter);
     let mut out = Vec::new();
+    let mut used_guard_prop = false;
     for rule in rules {
         if rule.head.is_empty() {
             return Ok(None);
@@ -1909,7 +2966,39 @@ fn rollup_rules<'m>(
                         C::ObjectComplementOf(Box::new(C::ObjectOneOf(set))),
                     )
                 }
-                // Ground head or 2-variable property head cannot be rolled up into a single unary SubClassOf.
+                SwrlAtom::ObjectPropertyAtom(
+                    head_p,
+                    SwrlIArg::Variable(x),
+                    SwrlIArg::Variable(z),
+                ) if x != z => {
+                    let Some((raw_chain, path_held)) =
+                        find_body_path(&edges, x.as_str(), z.as_str(), s)?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some((chain, sup)) =
+                        normalize_chain_for_head(raw_chain, head_p, &mut held, s)?
+                    else {
+                        return Ok(None);
+                    };
+                    let active_guard = if guard.is_some() { guard_prop } else { None };
+                    let Some(ax) = emit_chain_axiom(chain, sup, active_guard, &mut held, s)? else {
+                        return Ok(None);
+                    };
+                    drop(path_held);
+                    if active_guard.is_some() {
+                        used_guard_prop = true;
+                    }
+                    let kept = before.saturating_add(dl_reduce::axiom_retained_heap_bytes(&ax));
+                    if kept > held.bytes {
+                        held.grow(kept - held.bytes, s.limits)?;
+                    } else {
+                        held.trim_to(kept);
+                    }
+                    held.push(&mut out, ax, s.limits)?;
+                    continue;
+                }
+                // Ground head or non-path 2-variable head cannot be rolled up into a single SubClassOf or property chain.
                 _ => return Ok(None),
             };
 
@@ -1936,6 +3025,12 @@ fn rollup_rules<'m>(
             held.trim_to(kept);
             held.push(&mut out, ax, s.limits)?;
         }
+    }
+    if used_guard_prop
+        && let (Some(inds), Some(gp)) = (guard, guard_prop)
+        && !emit_guard_loops(inds, gp, &mut out, &mut held, s)?
+    {
+        return Ok(None);
     }
     Ok(Some((out, held)))
 }
@@ -4280,16 +5375,51 @@ fn fold_unary_data_vars<'a>(rule: &'a DlSafeRule) -> Option<Vec<FoldedBodyAtom<'
     Some(out)
 }
 
-fn fresh_aux_property(rows: &[&K]) -> ObjectProperty {
-    let mut used = FxHashSet::default();
-    let mut record = |iri: &str| {
-        if iri.starts_with(AUX_LINK_BASE) {
-            used.insert(iri.to_owned());
+fn fresh_aux_property(rows: &[&K], s: &Scratch<'_>) -> Result<Option<ObjectProperty>, Error> {
+    fresh_property_with_base(rows, AUX_LINK_BASE, s)
+}
+
+fn fresh_guard_property(rows: &[&K], s: &Scratch<'_>) -> Result<Option<ObjectProperty>, Error> {
+    fresh_property_with_base(rows, NAMED_GUARD_BASE, s)
+}
+
+fn fresh_property_with_base<'a>(
+    rows: &[&'a K],
+    base: &str,
+    s: &Scratch<'_>,
+) -> Result<Option<ObjectProperty>, Error> {
+    enum FreshStop {
+        WorkDeclined,
+        Err(Error),
+    }
+
+    let mut held = Held::new(s.meter);
+    let mut used: BTreeSet<&'a str> = BTreeSet::new();
+    let mut record = |iri: &'a str| -> Result<(), FreshStop> {
+        match s.spend(1) {
+            Ok(true) => {}
+            Ok(false) => return Err(FreshStop::WorkDeclined),
+            Err(e) => return Err(FreshStop::Err(e)),
         }
+        if iri.starts_with(base) && !used.contains(iri) {
+            let len = used.len();
+            let delta = dl_reduce::btree_set_bytes::<&str>(len + 1)
+                .saturating_sub(dl_reduce::btree_set_bytes::<&str>(len));
+            if let Err(e) = held.grow(delta, s.limits) {
+                return Err(FreshStop::Err(e));
+            }
+            used.insert(iri);
+        }
+        Ok(())
     };
-    for &ax in rows {
-        let _ = visit_axiom_entities(ax, &mut |e| {
-            match e {
+    let scan = (|| -> Result<(), FreshStop> {
+        for &ax in rows {
+            match s.spend(1) {
+                Ok(true) => {}
+                Ok(false) => return Err(FreshStop::WorkDeclined),
+                Err(e) => return Err(FreshStop::Err(e)),
+            }
+            visit_axiom_entities(ax, &mut |e| match e {
                 EntityRef::Class(c) => record(c.as_str()),
                 EntityRef::Datatype(d) => record(d),
                 EntityRef::ObjectProperty(p) => record(p.as_str()),
@@ -4298,75 +5428,83 @@ fn fresh_aux_property(rows: &[&K]) -> ObjectProperty {
                 EntityRef::NamedIndividual(n) => record(n.as_str()),
                 EntityRef::AnonymousIndividual
                 | EntityRef::OtherLeaf
-                | EntityRef::SelfRestriction => {}
-            }
-            Ok::<(), std::convert::Infallible>(())
-        });
-        match ax {
-            K::AnnotationAssertion(_, subj, val) => {
-                if let AnnotationSubject::Iri(i) = subj {
-                    record(i.as_str());
+                | EntityRef::SelfRestriction => Ok(()),
+            })?;
+            match ax {
+                K::AnnotationAssertion(_, subj, val) => {
+                    if let AnnotationSubject::Iri(i) = subj {
+                        record(i.as_str())?;
+                    }
+                    match val {
+                        AnnotationValue::Iri(i) => record(i.as_str())?,
+                        AnnotationValue::Literal(l) => record(l.datatype())?,
+                        AnnotationValue::Anonymous(_) => {}
+                    }
                 }
-                match val {
-                    AnnotationValue::Iri(i) => record(i.as_str()),
-                    AnnotationValue::Literal(l) => record(l.datatype()),
-                    AnnotationValue::Anonymous(_) => {}
+                K::AnnotationPropertyDomain(_, i) | K::AnnotationPropertyRange(_, i) => {
+                    record(i.as_str())?;
                 }
-            }
-            K::AnnotationPropertyDomain(_, i) | K::AnnotationPropertyRange(_, i) => {
-                record(i.as_str());
-            }
-            K::DlSafeRule(r) => {
-                for atom in r.body.iter().chain(r.head.iter()) {
-                    match atom {
-                        SwrlAtom::BuiltInAtom(bi, args) => {
-                            record(bi.as_str());
-                            for a in args {
-                                match a {
-                                    SwrlDArg::Variable(v) => record(v.as_str()),
-                                    SwrlDArg::Literal(l) => record(l.datatype()),
+                K::DlSafeRule(r) => {
+                    for atom in r.body.iter().chain(r.head.iter()) {
+                        match atom {
+                            SwrlAtom::BuiltInAtom(bi, args) => {
+                                record(bi.as_str())?;
+                                for a in args {
+                                    match a {
+                                        SwrlDArg::Variable(v) => record(v.as_str())?,
+                                        SwrlDArg::Literal(l) => record(l.datatype())?,
+                                    }
                                 }
                             }
-                        }
-                        SwrlAtom::ClassAtom(_, a) => {
-                            if let SwrlIArg::Variable(v) = a {
-                                record(v.as_str());
+                            SwrlAtom::ClassAtom(_, a) => {
+                                if let SwrlIArg::Variable(v) = a {
+                                    record(v.as_str())?;
+                                }
                             }
-                        }
-                        SwrlAtom::DataRangeAtom(_, a) => match a {
-                            SwrlDArg::Variable(v) => record(v.as_str()),
-                            SwrlDArg::Literal(l) => record(l.datatype()),
-                        },
-                        SwrlAtom::ObjectPropertyAtom(_, a, b)
-                        | SwrlAtom::SameIndividualAtom(a, b)
-                        | SwrlAtom::DifferentIndividualsAtom(a, b) => {
-                            if let SwrlIArg::Variable(v) = a {
-                                record(v.as_str());
+                            SwrlAtom::DataRangeAtom(_, a) => match a {
+                                SwrlDArg::Variable(v) => record(v.as_str())?,
+                                SwrlDArg::Literal(l) => record(l.datatype())?,
+                            },
+                            SwrlAtom::ObjectPropertyAtom(_, a, b)
+                            | SwrlAtom::SameIndividualAtom(a, b)
+                            | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                                if let SwrlIArg::Variable(v) = a {
+                                    record(v.as_str())?;
+                                }
+                                if let SwrlIArg::Variable(v) = b {
+                                    record(v.as_str())?;
+                                }
                             }
-                            if let SwrlIArg::Variable(v) = b {
-                                record(v.as_str());
-                            }
-                        }
-                        SwrlAtom::DataPropertyAtom(_, a, b) => {
-                            if let SwrlIArg::Variable(v) = a {
-                                record(v.as_str());
-                            }
-                            match b {
-                                SwrlDArg::Variable(v) => record(v.as_str()),
-                                SwrlDArg::Literal(l) => record(l.datatype()),
+                            SwrlAtom::DataPropertyAtom(_, a, b) => {
+                                if let SwrlIArg::Variable(v) = a {
+                                    record(v.as_str())?;
+                                }
+                                match b {
+                                    SwrlDArg::Variable(v) => record(v.as_str())?,
+                                    SwrlDArg::Literal(l) => record(l.datatype())?,
+                                }
                             }
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(())
+    })();
+    match scan {
+        Ok(()) => {}
+        Err(FreshStop::WorkDeclined) => return Ok(None),
+        Err(FreshStop::Err(e)) => return Err(e),
     }
     let mut k = 0usize;
     loop {
-        let cand = format!("{AUX_LINK_BASE}{k}");
-        if !used.contains(&cand) {
-            return ObjectProperty::new(cand);
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let cand = format!("{base}{k}");
+        if !used.contains(cand.as_str()) {
+            return Ok(Some(ObjectProperty::new(cand)));
         }
         k += 1;
     }
@@ -5655,12 +6793,29 @@ pub(super) fn classify(
         return finish(sat, low, false, low_tax, low_stats, low_with);
     }
 
+    fn optional_stage<T>(res: Result<Option<T>, Error>) -> Result<Option<T>, Error> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(Error::Memory { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn optional_bool(res: Result<bool, Error>) -> Result<bool, Error> {
+        match res {
+            Ok(v) => Ok(v),
+            Err(Error::Memory { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     // Stage 2: Fast unguarded rolled-up upper bound sandwich when L_0 and all rules are complete.
     if low_complete
         && unsupported_rules.is_empty()
         && with_taxonomy
         && let Some(ref lt) = low_tax
-        && let Some((upper_axioms, upper_held)) = rollup_rules(&supported_rules, None, &s)?
+        && let Some((upper_axioms, upper_held)) =
+            optional_stage(rollup_rules(&supported_rules, None, &s))?
+        && optional_bool(path_axioms_sound_for_owl2_dl(&owl_rows, &upper_axioms, &s))?
         && let Some(((up, true, Some(up_tax), _, _), true)) = run(&upper_axioms, false)?
         && same_taxonomy(lt, &up_tax, &s)? == Some(true)
         && let Some(low_types) = named_types(&low.sat, lt, &individuals, &s)?
@@ -5762,18 +6917,83 @@ pub(super) fn classify(
         return Ok(None);
     }
 
-    // Stage 4a: Re-check nominal-guarded rolled-up upper bound against the fixpoint L_k.
+    // Stage 4a-exact: When every rule is strictly path-shaped, encode DL-safe path rules
+    // directly with a collision-free fresh named-guard property `G` (`G(i, i)` on every
+    // original named individual and `G ∘ p_1 ∘ G ∘ … ∘ G ∘ p_k ∘ G ⊑ head`). Because this
+    // encoding is an exact conservative extension of OWL 2 DL + DL-safe rules (whenever
+    // the combined ontology satisfies OWL 2 DL global restrictions and Horn preconditions),
+    // a complete run certifies consistency, taxonomy, and named types directly. A memory
+    // refusal while building this optional encoding falls through to Stage 4a / Stage 4b.
+    let guard_prop = if !individuals.is_empty() {
+        match fresh_guard_property(rows, &s) {
+            Ok(opt) => opt,
+            Err(Error::Memory { .. }) => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    if let Some(ref gp) = guard_prop
+        && let Some((guarded, guarded_held)) = optional_stage(encode_exact_path_rules(
+            &supported_rules,
+            &individuals,
+            gp,
+            &s,
+        ))?
+    {
+        if optional_bool(path_axioms_sound_for_owl2_dl(&owl_rows, &guarded, &s))?
+            && let Some(((exact_live, exact_consistent, exact_tax, exact_stats, exact_with), true)) =
+                optional_stage(run(&guarded, false))?
+        {
+            drop((
+                guarded,
+                guarded_held,
+                low,
+                low_tax,
+                derived,
+                derived_set,
+                derived_held,
+            ));
+            return finish(
+                sat,
+                exact_live,
+                exact_consistent,
+                exact_tax,
+                exact_stats,
+                exact_with,
+            );
+        }
+        drop((guarded, guarded_held));
+    }
+
+    // Stage 4a: Re-check nominal/named-guarded rolled-up upper bound against the fixpoint L_k.
     if with_taxonomy
         && let Some(ref lt) = low_tax
         && !individuals.is_empty()
-        && let Some((mut upper_axioms, mut upper_held)) =
-            rollup_rules(&supported_rules, Some(&individuals), &s)?
+        && let Some((mut upper_axioms, mut upper_held)) = optional_stage(rollup_rules_with_guard(
+            &supported_rules,
+            Some(&individuals),
+            guard_prop.as_ref(),
+            &s,
+        ))?
     {
+        let mut derived_ok = true;
         for ax in &derived {
-            upper_held.grow(dl_reduce::axiom_retained_heap_bytes(ax), s.limits)?;
-            upper_held.push(&mut upper_axioms, ax.clone(), s.limits)?;
+            match upper_held
+                .grow(dl_reduce::axiom_retained_heap_bytes(ax), s.limits)
+                .and_then(|()| upper_held.push(&mut upper_axioms, ax.clone(), s.limits))
+            {
+                Ok(()) => {}
+                Err(Error::Memory { .. }) => {
+                    derived_ok = false;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        if let Some(((up, true, Some(up_tax), _, _), true)) = run(&upper_axioms, false)?
+        if derived_ok
+            && optional_bool(path_axioms_sound_for_owl2_dl(&owl_rows, &upper_axioms, &s))?
+            && let Some(((up, true, Some(up_tax), _, _), true)) = run(&upper_axioms, false)?
             && same_taxonomy(lt, &up_tax, &s)? == Some(true)
             && let Some(low_types) = named_types(&low.sat, lt, &individuals, &s)?
             && let Some(up_types) = named_types(&up.sat, &up_tax, &individuals, &s)?
@@ -5807,7 +7027,9 @@ pub(super) fn classify(
     };
     drop(cur_refs);
     drop(cur_refs_held);
-    let aux = fresh_aux_property(rows);
+    let Some(aux) = fresh_aux_property(rows, &s)? else {
+        return Ok(None);
+    };
     let Some((mut grounded, mut grounded_held)) =
         ground_rules_exact(&supported_rules, &facts, &aux, &s)?
     else {
@@ -6871,7 +8093,14 @@ mod tests {
             "{AUX_LINK_BASE}2"
         ))));
         let rows: Vec<&K> = vec![&ax0, &ax1, &ax2];
-        let aux = fresh_aux_property(&rows);
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        let aux = fresh_aux_property(&rows, &s).unwrap().unwrap();
         assert_eq!(aux.as_str(), format!("{AUX_LINK_BASE}3"));
     }
 
@@ -7008,6 +8237,618 @@ mod tests {
             ex3.iter()
                 .any(|e| matches!(e.axiom, crate::model::AxiomKind::DlSafeRule(_))),
             "excluded should contain declined NaN rule: {ex3:?}"
+        );
+    }
+
+    #[test]
+    fn swrl_path_rule_anonymous_middle_witness_does_not_fire() {
+        // R1(x, y) ^ R2(y, z) -> R3(x, z) is DL-safe: an anonymous middle witness y
+        // from `a : ∃R1.(∃R2.{c})` must NOT trigger R3(a, c) or classify `a` as :Hit.
+        let body = r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:r1))
+            Declaration(ObjectProperty(:r2))
+            Declaration(ObjectProperty(:r3))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:c))
+            ClassAssertion(
+                ObjectSomeValuesFrom(:r1 ObjectSomeValuesFrom(:r2 ObjectOneOf(:c)))
+                :a
+            )
+            SubClassOf(ObjectSomeValuesFrom(:r3 ObjectOneOf(:c)) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r1 Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:r2 Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r3 Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            !ind_types(&sat, "a").contains(&ex("Hit")),
+            "anonymous middle witness must NOT fire DL-safe path rule"
+        );
+    }
+
+    #[test]
+    fn swrl_path_rule_individual_aliases_fire() {
+        // SameIndividual(:y1 :y2) bridges r1(:a, :y1) and r2(:y2, :c) for the DL-safe rule.
+        let body = r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:r1))
+            Declaration(ObjectProperty(:r2))
+            Declaration(ObjectProperty(:r3))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:y1))
+            Declaration(NamedIndividual(:y2))
+            Declaration(NamedIndividual(:c))
+            ObjectPropertyAssertion(:r1 :a :y1)
+            SameIndividual(:y1 :y2)
+            ObjectPropertyAssertion(:r2 :y2 :c)
+            SubClassOf(ObjectSomeValuesFrom(:r3 ObjectOneOf(:c)) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r1 Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:r2 Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r3 Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "SameIndividual alias must fire DL-safe path rule"
+        );
+    }
+
+    #[test]
+    fn swrl_path_rule_disjunctive_required_named_consequence() {
+        // Forward chaining cannot commit to r1(a, b) or r1(a, c) individually, yet in
+        // every model one of those named edges holds and joins with r2(b, d)/r2(c, d)
+        // to force r3(a, d) and therefore Hit(a).
+        let body = r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:r1))
+            Declaration(ObjectProperty(:r2))
+            Declaration(ObjectProperty(:r3))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            Declaration(NamedIndividual(:d))
+            ClassAssertion(
+                ObjectUnionOf(
+                    ObjectHasValue(:r1 :b)
+                    ObjectHasValue(:r1 :c)
+                )
+                :a
+            )
+            ObjectPropertyAssertion(:r2 :b :d)
+            ObjectPropertyAssertion(:r2 :c :d)
+            SubClassOf(ObjectHasValue(:r3 :d) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r1 Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:r2 Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r3 Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "disjunctive named witness must fire DL-safe path rule"
+        );
+    }
+
+    #[test]
+    fn swrl_path_rule_fresh_guard_name_collision_avoids_used_iris() {
+        use super::{NAMED_GUARD_BASE, fresh_guard_property};
+
+        assert!(
+            !NAMED_GUARD_BASE.starts_with(dl_reduce::PREFIX),
+            "NAMED_GUARD_BASE must not share dl_reduce::PREFIX"
+        );
+        let g0 = format!("{NAMED_GUARD_BASE}0");
+        let g1 = format!("{NAMED_GUARD_BASE}1");
+        let ax0 = K::Declaration(Entity::ObjectProperty(crate::model::ObjectProperty::new(
+            g0.clone(),
+        )));
+        let ax1 = K::Declaration(Entity::Class(Class::new(g1.clone())));
+        let rows = vec![&ax0, &ax1];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        let picked = fresh_guard_property(&rows, &s).unwrap().unwrap();
+        assert_eq!(picked.as_str(), format!("{NAMED_GUARD_BASE}2"));
+
+        // End-to-end: ontology already uses NAMED_GUARD_BASE + "0" in an unrelated
+        // disjoint-property constraint with :r3, and must still classify cleanly.
+        let body = format!(
+            r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:r1))
+            Declaration(ObjectProperty(:r2))
+            Declaration(ObjectProperty(:r3))
+            Declaration(ObjectProperty(<{g0}>))
+            DisjointObjectProperties(<{g0}> :r1)
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            ClassAssertion(
+                ObjectUnionOf(
+                    ObjectHasValue(:r1 :b)
+                    ObjectHasValue(:r1 :b)
+                )
+                :a
+            )
+            ObjectPropertyAssertion(:r2 :b :c)
+            SubClassOf(ObjectHasValue(:r3 :c) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r1 Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:r2 Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r3 Variable(:x) Variable(:z)))
+            )
+        "#
+        );
+        let (c, sat) = run_ofn(&body, Limits::default());
+        assert!(
+            c.complete,
+            "collision guard must allow complete classification"
+        );
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(ind_types(&sat, "a").contains(&ex("Hit")));
+    }
+
+    #[test]
+    fn swrl_path_rule_upper_bound_certifies_union_equivalences() {
+        // Mirrors ore_ont_15063: a path-shaped SWRL rule alongside Target ⊓ (DataHasValue ⊔ DataHasValue)
+        // union equivalences where the unrestricted chain agrees with the complete OWL lower bound.
+        let body = r#"
+            Declaration(Class(:Target))
+            Declaration(Class(:GroupA))
+            Declaration(Class(:SubA))
+            Declaration(ObjectProperty(:r13078))
+            Declaration(ObjectProperty(:r77439))
+            Declaration(ObjectProperty(:r0000))
+            Declaration(DataProperty(:p))
+            Declaration(NamedIndividual(:i1))
+            Declaration(NamedIndividual(:i2))
+            ObjectPropertyDomain(:r13078 :Target)
+            ObjectPropertyRange(:r77439 :Target)
+            ObjectPropertyDomain(:r0000 :Target)
+            ObjectPropertyRange(:r0000 :Target)
+            EquivalentClasses(
+                :GroupA
+                ObjectIntersectionOf(
+                    :Target
+                    ObjectUnionOf(
+                        DataHasValue(:p "25"^^xsd:integer)
+                        DataHasValue(:p "19"^^xsd:integer)
+                    )
+                )
+            )
+            EquivalentClasses(
+                :SubA
+                ObjectIntersectionOf(
+                    :Target
+                    DataHasValue(:p "25"^^xsd:integer)
+                )
+            )
+            ClassAssertion(:Target :i1)
+            DataPropertyAssertion(:p :i1 "25"^^xsd:integer)
+            ObjectPropertyAssertion(:r77439 :i2 :i1)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r77439 Variable(:y) Variable(:z))
+                    ObjectPropertyAtom(:r13078 Variable(:x) Variable(:y))
+                )
+                Head(ObjectPropertyAtom(:r0000 Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete certification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            c.taxonomy.is_subclass(&cls("SubA"), &cls("GroupA")),
+            "SubA must be classified under GroupA"
+        );
+        assert!(ind_types(&sat, "i1").contains(&ex("GroupA")));
+        assert!(ind_types(&sat, "i1").contains(&ex("SubA")));
+    }
+
+    #[test]
+    fn swrl_p1_nested_negative_existential_thing_entails_hit() {
+        // P1-1: Horn skips negative `∃r.⊤` (horn.rs:4215) and index.rs:6165 excludes it
+        // from chain-selection seeds while only bare `∃r.⊤ ⊑ C` is rewritten to a range.
+        // Path certification must decline when a generated chain head is read by a nested
+        // negative `∃r.⊤` (here `A ⊓ ∃r.⊤ ⊑ Hit`) and fall through to derive `Hit(a)`.
+        let body = r#"
+            Declaration(Class(:A))
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:p))
+            Declaration(ObjectProperty(:q))
+            Declaration(ObjectProperty(:r))
+            Declaration(ObjectProperty(:u))
+            FunctionalObjectProperty(:u)
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            ObjectPropertyAssertion(:p :a :b)
+            ObjectPropertyAssertion(:q :b :c)
+            ClassAssertion(:A :a)
+            SubClassOf(
+                ObjectIntersectionOf(:A ObjectSomeValuesFrom(:r owl:Thing))
+                :Hit
+            )
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:p Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:q Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "nested negative ∃r.⊤ must entail Hit(a) instead of being falsely certified absent"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_simple_role_has_self_declines_path_cert_and_entails_hit() {
+        // P1-2a: Emitting `p ∘ q ⊑ r` makes `:r` non-simple, which violates OWL 2 DL's
+        // simple-role restriction on `ObjectHasSelf(:r) ⊑ Hit`. Path certification must
+        // decline and let forward chaining / grounding derive `r(a, a)` -> `Hit(a)`.
+        let body = r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:p))
+            Declaration(ObjectProperty(:q))
+            Declaration(ObjectProperty(:r))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            ObjectPropertyAssertion(:p :a :b)
+            ObjectPropertyAssertion(:q :b :a)
+            SubClassOf(ObjectHasSelf(:r) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:p Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:q Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "ObjectHasSelf(:r) with p(a,b), q(b,a) and p∘q→r must entail Hit(a)"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_irregular_guarded_chain_declines_and_grounds_cleanly() {
+        // P1-2b: `r ∘ q ⊑ r` is left-recursive, but guarding it as `G ∘ r ∘ G ∘ q ∘ G ⊑ r`
+        // places `r` in the interior and violates SROIQ regularity. The validator must
+        // reject the guarded chain cleanly so Stage 4b grounding handles the disjunctive rule.
+        let body = r#"
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:r))
+            Declaration(ObjectProperty(:q))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            Declaration(NamedIndividual(:d))
+            ClassAssertion(
+                ObjectUnionOf(
+                    ObjectHasValue(:r :b)
+                    ObjectHasValue(:r :c)
+                )
+                :a
+            )
+            ObjectPropertyAssertion(:q :b :d)
+            ObjectPropertyAssertion(:q :c :d)
+            SubClassOf(ObjectHasValue(:r :d) :Hit)
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:q Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r Variable(:x) Variable(:z)))
+            )
+        "#;
+        // Direct check that `G ∘ r ∘ G ∘ q ∘ G ⊑ r` is rejected by `path_axioms_sound_for_owl2_dl`.
+        use super::NAMED_GUARD_BASE;
+        use crate::model::{ObjectPropertyExpression, SubObjectPropertyExpression};
+        let r = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("r")));
+        let q = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("q")));
+        let g = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(format!(
+            "{NAMED_GUARD_BASE}0"
+        )));
+        let guarded_chain = vec![K::SubObjectPropertyOf(
+            SubObjectPropertyExpression::Chain(vec![g.clone(), r.clone(), g.clone(), q, g]),
+            r,
+        )];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        assert!(
+            !super::path_axioms_sound_for_owl2_dl(&[], &guarded_chain, &s).unwrap(),
+            "guarded chain G ∘ r ∘ G ∘ q ∘ G ⊑ r must be rejected as irregular"
+        );
+
+        // End-to-end: falls through cleanly to Stage 4b grounding and entails Hit(a).
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification via grounding");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "disjunctive r(x,y) ∧ q(y,z) → r(x,z) must entail Hit(a) via Stage 4b grounding"
+        );
+    }
+
+    #[test]
+    fn swrl_p2_stage4a_exact_memory_refusal_falls_through_to_grounding() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // P2-3: A memory refusal while constructing the optional Stage 4a-exact encoding
+        // (here triggered by `emit_guard_loops` cloning 2 MiB of pad individual IRIs twice
+        // = 4 MiB while Stage 1's `low` is still live) must fall through to Stage 4b
+        // grounding (which drops `low` and prunes the pad individuals) instead of aborting.
+        let mut pad_decls = String::new();
+        for idx in 0..4usize {
+            let pad_iri = format!("http://ex.org/pad_{idx}_{}", "z".repeat(512 * 1024));
+            pad_decls.push_str(&format!(
+                "Declaration(NamedIndividual(<{pad_iri}>))\nClassAssertion(:Noise <{pad_iri}>)\n"
+            ));
+        }
+        let base_body = format!(
+            r#"
+            Declaration(Class(:Hit))
+            Declaration(Class(:Active))
+            Declaration(Class(:Noise))
+            DisjointClasses(:Active :Noise)
+            Declaration(ObjectProperty(:r1))
+            Declaration(ObjectProperty(:r2))
+            Declaration(ObjectProperty(:r3))
+            ObjectPropertyDomain(:r1 :Active)
+            ObjectPropertyRange(:r1 :Active)
+            ObjectPropertyDomain(:r2 :Active)
+            ObjectPropertyRange(:r2 :Active)
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            Declaration(NamedIndividual(:d))
+            {pad_decls}
+            ClassAssertion(
+                ObjectUnionOf(
+                    ObjectHasValue(:r1 :b)
+                    ObjectHasValue(:r1 :c)
+                )
+                :a
+            )
+            ObjectPropertyAssertion(:r2 :b :d)
+            ObjectPropertyAssertion(:r2 :c :d)
+            SubClassOf(ObjectHasValue(:r3 :d) :Hit)
+        "#
+        );
+        let body = format!(
+            r#"
+            {base_body}
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:r1 Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:r2 Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r3 Variable(:x) Variable(:z)))
+            )
+        "#
+        );
+        // Self-calibrate: measure single-saturation peak without the rule, then set a
+        // cap 2.5 MiB above it — plenty for Stage 1 and Stage 4b (which drops `low` before
+        // running), but strictly below Stage 4a-exact's `low + 4 MiB guard loops` peak.
+        let (base_c, _) = run_ofn(&base_body, Limits::default());
+        let cap = base_c
+            .stats
+            .peak_memory
+            .saturating_mul(2)
+            .saturating_add(2 * 1024 * 1024);
+        let granted = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
+        let g_cb = granted.clone();
+        let r_cb = refused.clone();
+        let limits = Limits {
+            charge: Some(Arc::new(move |bytes| {
+                let cur = g_cb.load(Ordering::Relaxed);
+                if cur.saturating_add(bytes) > cap {
+                    r_cb.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                g_cb.store(cur + bytes, Ordering::Relaxed);
+                true
+            })),
+            ..Limits::default()
+        };
+        let (c, sat) = run_ofn(&body, limits);
+        assert!(
+            refused.load(Ordering::Relaxed) >= 1,
+            "test must actually exercise a memory refusal during Stage 4a-exact"
+        );
+        assert!(
+            c.complete,
+            "Stage 4a-exact memory refusal must fall through to Stage 4b grounding cleanly"
+        );
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "Stage 4b fallback must still entail Hit(a)"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_tautological_top_union_filler_declines_path_cert_and_entails_hit() {
+        // P1-1: `A ⊓ ∃r.(⊤ ⊔ B) ⊑ Hit` with `p(x,y) ∧ q(y,z) → r(x,z)`.
+        // Horn reduces `⊤ ⊔ B` to `TOP`, so `∃r.(⊤ ⊔ B)` in a negative conjunction is
+        // skipped by Horn. `path_axioms_sound_for_owl2_dl` must recognize tautological
+        // `TOP` fillers via `is_horn_top_filler` and decline path certification so
+        // forward chaining / grounding entails `Hit(a)`.
+        let body = r#"
+            Declaration(Class(:A))
+            Declaration(Class(:B))
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:p))
+            Declaration(ObjectProperty(:q))
+            Declaration(ObjectProperty(:r))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            ClassAssertion(:A :a)
+            ObjectPropertyAssertion(:p :a :b)
+            ObjectPropertyAssertion(:q :b :c)
+            SubClassOf(
+                ObjectIntersectionOf(
+                    :A
+                    ObjectSomeValuesFrom(:r ObjectUnionOf(owl:Thing :B))
+                )
+                :Hit
+            )
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:p Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:q Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "nested negative ∃r.(⊤ ⊔ B) must entail Hit(a) instead of being falsely certified absent"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_tautological_data_min_zero_filler_declines_path_cert_and_entails_hit() {
+        // P1-1: `A ⊓ ∃r.(≥ 0 d.xsd:int) ⊑ Hit` with `p(x,y) ∧ q(y,z) → r(x,z)`.
+        // `dt_node` folds `DataMinCardinality(0, :d, xsd:int)` to `TOP`, so
+        // `is_horn_top_filler` must recognize it and decline path certification.
+        let body = r#"
+            Declaration(Class(:A))
+            Declaration(Class(:Hit))
+            Declaration(ObjectProperty(:p))
+            Declaration(ObjectProperty(:q))
+            Declaration(ObjectProperty(:r))
+            Declaration(DataProperty(:d))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            ClassAssertion(:A :a)
+            ObjectPropertyAssertion(:p :a :b)
+            ObjectPropertyAssertion(:q :b :c)
+            SubClassOf(
+                ObjectIntersectionOf(
+                    :A
+                    ObjectSomeValuesFrom(:r DataMinCardinality(0 :d xsd:int))
+                )
+                :Hit
+            )
+            DLSafeRule(
+                Body(
+                    ObjectPropertyAtom(:p Variable(:x) Variable(:y))
+                    ObjectPropertyAtom(:q Variable(:y) Variable(:z))
+                )
+                Head(ObjectPropertyAtom(:r Variable(:x) Variable(:z)))
+            )
+        "#;
+        let (c, sat) = run_ofn(body, Limits::default());
+        assert!(c.complete, "expected complete classification");
+        assert_eq!(c.consistency, Consistency::Consistent);
+        assert!(
+            ind_types(&sat, "a").contains(&ex("Hit")),
+            "nested negative ∃r.(≥ 0 d.xsd:int) must entail Hit(a) instead of being falsely certified absent"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_equiv_endpoint_chain_rejected_as_irregular() {
+        // P1-2a: `EquivalentObjectProperties(:r :s)` + `s ∘ q ⊑ r` is irregular in OWL 2 DL
+        // because recursive chain endpoints require syntactic equality (`s == r`), not mere
+        // equivalence (`s ≡ r`).
+        use crate::model::{ObjectPropertyExpression, SubObjectPropertyExpression};
+        let r = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("r")));
+        let s_prop = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("s")));
+        let q = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("q")));
+        let owl_equiv = K::EquivalentObjectProperties([r.clone(), s_prop.clone()].into());
+        let extra_chain = vec![K::SubObjectPropertyOf(
+            SubObjectPropertyExpression::Chain(vec![s_prop, q]),
+            r,
+        )];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let scratch = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        assert!(
+            !super::path_axioms_sound_for_owl2_dl(&[&owl_equiv], &extra_chain, &scratch).unwrap(),
+            "EquivalentObjectProperties(:r :s) + s ∘ q ⊑ r must be rejected as irregular"
+        );
+    }
+
+    #[test]
+    fn swrl_p1_min_card_zero_filler_has_self_rejected() {
+        // P1-2b: `ObjectMinCardinality(0, :u, ObjectHasSelf(:r))` nests a simple-role
+        // restriction (`ObjectHasSelf(:r)`) inside a min-0 cardinality filler. The validator
+        // must recurse into min-0 fillers and reject when `p ∘ q ⊑ r` makes `:r` non-simple.
+        use crate::model::{
+            Class, ClassExpression as C, ObjectPropertyExpression, SubObjectPropertyExpression,
+        };
+        let p = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("p")));
+        let q = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("q")));
+        let r = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("r")));
+        let u = ObjectPropertyExpression::Property(crate::model::ObjectProperty::new(ex("u")));
+        let owl_min0 = K::SubClassOf(
+            C::Class(Class::new(ex("A"))),
+            C::ObjectMinCardinality(0, u, Some(Box::new(C::ObjectHasSelf(r.clone())))),
+        );
+        let extra_chain = vec![K::SubObjectPropertyOf(
+            SubObjectPropertyExpression::Chain(vec![p, q]),
+            r,
+        )];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let scratch = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        assert!(
+            !super::path_axioms_sound_for_owl2_dl(&[&owl_min0], &extra_chain, &scratch).unwrap(),
+            "ObjectHasSelf(:r) nested inside ObjectMinCardinality(0, :u, ...) must be rejected"
         );
     }
 }
