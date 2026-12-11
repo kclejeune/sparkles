@@ -392,3 +392,96 @@ SubClassOf(:Z :A)
         fresh(&without(&[unrelated]))
     );
 }
+
+#[test]
+fn horn_range_covered_accepting_transition_preserves_uncovered_continuation() {
+    // `a ∘ b ⊑ r` and `r ∘ c ⊑ r`, with `Range(r, D)` and `Range(b, D)`:
+    // transition `mid —b→ end` enters accepting state `end` with a COVERED label `b`,
+    // yet `end —c→ end` has an UNCOVERED label `c`, so `mid —b→ end` must keep its
+    // continuation state `end`. Meanwhile `p1 ∘ p2 ⊑ s ⊑ r_top` with `Range(r_top, D)` and
+    // `Range(p2, D)` has no uncovered continuation and its prefix state is pruned.
+    let body =
+        "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(
+SubObjectPropertyOf(ObjectPropertyChain(:a :b) :r)
+SubObjectPropertyOf(ObjectPropertyChain(:r :c) :r)
+SubObjectPropertyOf(:r :r_top)
+SubObjectPropertyOf(ObjectPropertyChain(:p1 :p2) :r_top)
+ObjectPropertyRange(:r :D)
+ObjectPropertyRange(:r_top :D)
+ObjectPropertyRange(:b :D)
+ObjectPropertyRange(:p2 :D)
+SubClassOf(:KeepHorn ObjectAllValuesFrom(:a :KeepTag))
+SubClassOf(:X ObjectSomeValuesFrom(:a ObjectSomeValuesFrom(:b ObjectSomeValuesFrom(:c :Y))))
+EquivalentClasses(:HasYD ObjectSomeValuesFrom(:a ObjectSomeValuesFrom(:b ObjectSomeValuesFrom(:c ObjectIntersectionOf(:Y :D)))))
+SubClassOf(:P ObjectSomeValuesFrom(:p1 ObjectSomeValuesFrom(:p2 :Q)))
+EquivalentClasses(:HasQD ObjectSomeValuesFrom(:p1 ObjectSomeValuesFrom(:p2 ObjectIntersectionOf(:Q :D))))
+)";
+    let axioms = ofn_read::parse(body).unwrap().axioms;
+    let classes: BTreeSet<String> = ["X", "Y", "D", "HasYD", "P", "Q", "HasQD"]
+        .iter()
+        .map(|c| format!("http://ex.org/{c}"))
+        .chain([THING.to_string(), NOTHING.to_string()])
+        .collect();
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut kc = Classifier::of(&axioms);
+        let (cov, n_cov) = answer(&mut kc, &limits, &classes, RangeUniversals::Covered);
+        let mut kk = Classifier::of(&axioms);
+        let (keep, _) = answer(&mut kk, &limits, &classes, RangeUniversals::Keep);
+        let mut kd = Classifier::of(&axioms);
+        let (drop_res, _) = answer(&mut kd, &limits, &classes, RangeUniversals::Drop);
+        assert_eq!(
+            cov, keep,
+            "covered automaton must match eager keep on {threads} threads"
+        );
+        assert_eq!(
+            n_cov, 0,
+            "neither r nor r_top is fully covered because c is uncovered"
+        );
+        assert!(
+            cov.contains(&("http://ex.org/X".into(), "http://ex.org/HasYD".into())),
+            "continuation past covered accepting transition `b` must derive D on `c`-target"
+        );
+        assert!(
+            cov.contains(&("http://ex.org/P".into(), "http://ex.org/HasQD".into())),
+            "covered branch `p1 ∘ p2` still derives D via p2's own range"
+        );
+        assert!(
+            !drop_res.contains(&("http://ex.org/X".into(), "http://ex.org/HasYD".into())),
+            "dropping range universals must lose X ⊑ HasYD"
+        );
+    }
+
+    // Verify incremental addition and removal of covering `Range(:c :D)` matches fresh runs.
+    let cover_c =
+        ofn_read::parse("Prefix(:=<http://ex.org/>)\nOntology(ObjectPropertyRange(:c :D))")
+            .unwrap()
+            .axioms;
+    let mut with_c = axioms.clone();
+    with_c.extend(cover_c.iter().cloned());
+    let limits = Limits {
+        threads: 4,
+        ..Limits::default()
+    };
+    let mut inc = Classifier::of(&axioms);
+    let _ = answer(&mut inc, &limits, &classes, RangeUniversals::Covered);
+    inc.add(&cover_c);
+    let (got_add, n_add) = answer(&mut inc, &limits, &classes, RangeUniversals::Covered);
+    let mut fresh_add = Classifier::of(&with_c);
+    let (want_add, want_n_add) =
+        answer(&mut fresh_add, &limits, &classes, RangeUniversals::Covered);
+    assert_eq!(got_add, want_add);
+    assert_eq!(n_add, want_n_add);
+    assert!(n_add >= 2, "covering c covers both r and r_top");
+
+    inc.remove(&cover_c);
+    let (got_rm, n_rm) = answer(&mut inc, &limits, &classes, RangeUniversals::Covered);
+    let mut fresh_rm = Classifier::of(&axioms);
+    let (want_rm, want_n_rm) = answer(&mut fresh_rm, &limits, &classes, RangeUniversals::Covered);
+    assert_eq!(got_rm, want_rm);
+    assert_eq!(n_rm, want_n_rm);
+    assert_eq!(n_rm, 0);
+}

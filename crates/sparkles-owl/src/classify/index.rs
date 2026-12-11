@@ -479,6 +479,8 @@ pub enum Scope {
     /// private atomic class marker `M` for a negative (body) existential `e = ∃r.F`
     /// (`∃r.F ⊑ M`), keyed by `e`
     BodyExist(Ex),
+    /// the shared prefix states of a per-label uncovered range automaton for role `r`
+    RangeAuto(Role),
 }
 
 /// The estimated bytes of a scope's entry, its classes aside.

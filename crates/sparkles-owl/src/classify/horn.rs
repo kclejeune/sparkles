@@ -5567,36 +5567,11 @@ pub fn normalize(
     aux_held = aux_held.saturating_add(filler_scratch);
     post.set_fixed(rb.retained_bytes().saturating_add(aux_held));
 
-    let mut labels: FxHashMap<Role, Option<Vec<Role>>> = FxHashMap::default();
-    for (i, (r, c)) in ranges.into_iter().enumerate() {
-        if i % 64 == 63 && stop() {
-            return Err(Halt::Stopped);
-        }
-        let skip = match mode {
-            RangeUniversals::Covered if c != TOP => {
-                let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
-                let mut meter = DetachedAutoMeter {
-                    budget: &mut post,
-                    it,
-                    aux_held: &mut aux_held,
-                };
-                ends_in_range_admit(&mut rb, &mut labels, told, &tops, r, &mut meter, stop)?
-            }
-            RangeUniversals::Covered => false,
-            #[cfg(test)]
-            RangeUniversals::Keep => false,
-            #[cfg(test)]
-            RangeUniversals::Drop => true,
-        };
-        if skip {
-            h.ranges_covered += 1;
-            continue;
-        }
-        if let Some(slot) = keep_auto.get_mut(r as usize)
-            && !tops.contains(&r)
-        {
-            *slot = true;
-        }
+    let push_sub = |ax: &mut Axioms,
+                    post: &mut DetachedBudget,
+                    it: &Interner,
+                    pair: (Ex, Ex)|
+     -> Result<(), Halt> {
         let old_subs_cap = ax.subs.capacity();
         if ax.subs.len() == old_subs_cap {
             let next_cap = old_subs_cap.saturating_mul(2).max(4);
@@ -5605,8 +5580,7 @@ pub fn normalize(
                 .saturating_mul(std::mem::size_of::<(Ex, Ex)>());
             post.check(it, grow)?;
         }
-        let e = it.node(Node::Forall(r, c));
-        ax.subs.push((TOP, e));
+        ax.subs.push(pair);
         let cap_delta = ax
             .subs
             .capacity()
@@ -5614,6 +5588,260 @@ pub fn normalize(
             .saturating_mul(std::mem::size_of::<(Ex, Ex)>());
         if cap_delta > 0 {
             post.add_accum(cap_delta);
+        }
+        Ok(())
+    };
+    let longest_sup = rb.sup.iter().map(Vec::len).max().unwrap_or(0);
+    let sub_cost = log_steps(longest_sup);
+    let mut labels: FxHashMap<Role, Option<Vec<Role>>> = FxHashMap::default();
+    let mut group_start = 0usize;
+    while group_start < ranges.len() {
+        if group_start.is_multiple_of(64) && stop() {
+            return Err(Halt::Stopped);
+        }
+        let r = ranges[group_start].0;
+        let mut group_end = group_start + 1;
+        while group_end < ranges.len() && ranges[group_end].0 == r {
+            group_end += 1;
+        }
+        let group = &ranges[group_start..group_end];
+        group_start = group_end;
+
+        let mut eager: Vec<Ex> = Vec::new();
+        let mut uncovered: Vec<Ex> = Vec::new();
+        match mode {
+            #[cfg(test)]
+            RangeUniversals::Drop => {
+                h.ranges_covered += group.len();
+                continue;
+            }
+            #[cfg(test)]
+            RangeUniversals::Keep => {
+                eager.extend(group.iter().map(|&(_, c)| c));
+            }
+            RangeUniversals::Covered => {
+                for (i, &(_, c)) in group.iter().enumerate() {
+                    if i % 64 == 63 && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    if c == TOP || tops.contains(&r) {
+                        eager.push(c);
+                        continue;
+                    }
+                    let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
+                    let mut meter = DetachedAutoMeter {
+                        budget: &mut post,
+                        it,
+                        aux_held: &mut aux_held,
+                    };
+                    let skip = ends_in_range_admit(
+                        &mut rb,
+                        &mut labels,
+                        told,
+                        &tops,
+                        r,
+                        &mut meter,
+                        stop,
+                    )?;
+                    if skip {
+                        h.ranges_covered += 1;
+                    } else if labels.get(&r).and_then(|o| o.as_ref()).is_none() {
+                        // Empty-word or missing automaton: preserve eager translation.
+                        eager.push(c);
+                    } else {
+                        uncovered.push(c);
+                    }
+                }
+            }
+        }
+        for c in eager {
+            if let Some(slot) = keep_auto.get_mut(r as usize)
+                && !tops.contains(&r)
+            {
+                *slot = true;
+            }
+            let e = it.node(Node::Forall(r, c));
+            push_sub(ax, &mut post, it, (TOP, e))?;
+        }
+        if !uncovered.is_empty() {
+            let nfa = rb
+                .autos
+                .get(&r)
+                .expect("range automaton ensured by ends_in_range_admit");
+            let est_scratch = (nfa.states as usize)
+                .saturating_mul(32)
+                .saturating_add(nfa.trans.len().saturating_mul(24));
+            post.check(it, est_scratch)?;
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            let mut a = nfa.eps_free();
+            if a.finals.get(a.start as usize).copied().unwrap_or(false)
+                || a.trans.iter().any(|&(_, l, _)| tops.contains(&l))
+            {
+                // Preserve eager translation for empty-word and universal-role cases.
+                for c in uncovered {
+                    if let Some(slot) = keep_auto.get_mut(r as usize)
+                        && !tops.contains(&r)
+                    {
+                        *slot = true;
+                    }
+                    let e = it.node(Node::Forall(r, c));
+                    push_sub(ax, &mut post, it, (TOP, e))?;
+                }
+                continue;
+            }
+            if reduction() > 0 {
+                a.reduce(reduction() > 1, &|x, y| rb.sub(x, y), sub_cost);
+            }
+            let n = a.states as usize;
+            let mut work = 0usize;
+            let mut tick = || -> Result<(), Halt> {
+                work += 1;
+                if work.is_multiple_of(POLL_WORK) && stop() {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            };
+            // Separate required outputs `(u, l, c)` per uncovered filler on transitions into
+            // accepting states whose last-link certificate fails on `l`.
+            let mut label_uncovered: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
+            let mut outputs: Vec<(u32, Role, Ex)> = Vec::new();
+            for &(u, l, v) in &a.trans {
+                tick()?;
+                if !a.finals[v as usize] {
+                    continue;
+                }
+                let cs: &[Ex] = match label_uncovered.entry(l) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_slice(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let is_top = tops.contains(&l);
+                        let mut needed = Vec::new();
+                        for &c in &uncovered {
+                            tick()?;
+                            let covered = if is_top {
+                                false
+                            } else {
+                                let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
+                                let mut found = false;
+                                for &l2 in told {
+                                    tick()?;
+                                    if rb.sub(l, l2) {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                found
+                            };
+                            if !covered {
+                                needed.push(c);
+                            }
+                        }
+                        e.insert(needed).as_slice()
+                    }
+                };
+                for &c in cs {
+                    outputs.push((u, l, c));
+                }
+            }
+            outputs.sort_unstable();
+            outputs.dedup();
+            if outputs.is_empty() {
+                continue;
+            }
+            // Reverse reachability: states that can reach at least one required output,
+            // preserving continuations even across covered accepting transitions.
+            let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for &(u, _, v) in &a.trans {
+                tick()?;
+                rev[v as usize].push(u);
+            }
+            let mut can_reach_output = vec![false; n];
+            let mut stack: Vec<u32> = Vec::new();
+            for &(u, _, _) in &outputs {
+                if !std::mem::replace(&mut can_reach_output[u as usize], true) {
+                    stack.push(u);
+                }
+            }
+            while let Some(q) = stack.pop() {
+                tick()?;
+                for &p in &rev[q as usize] {
+                    tick()?;
+                    if !std::mem::replace(&mut can_reach_output[p as usize], true) {
+                        stack.push(p);
+                    }
+                }
+            }
+            drop(rev);
+            // Forward reachability from start along transitions whose target can reach an
+            // uncovered output: prunes dead prefix states while keeping every productive
+            // continuation.
+            let mut fwd: Vec<Vec<(Role, u32)>> = vec![Vec::new(); n];
+            for &(u, l, v) in &a.trans {
+                tick()?;
+                if can_reach_output[v as usize] {
+                    fwd[u as usize].push((l, v));
+                }
+            }
+            let mut forward_reachable = vec![false; n];
+            if can_reach_output[a.start as usize] {
+                forward_reachable[a.start as usize] = true;
+                stack.push(a.start);
+                while let Some(u) = stack.pop() {
+                    tick()?;
+                    for &(_, v) in &fwd[u as usize] {
+                        tick()?;
+                        if !std::mem::replace(&mut forward_reachable[v as usize], true) {
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+            let mut kept_cont: Vec<(u32, Role, u32)> = Vec::new();
+            for (u, edges) in fwd.iter().enumerate() {
+                if !forward_reachable[u] {
+                    continue;
+                }
+                for &(l, v) in edges {
+                    tick()?;
+                    kept_cont.push((u as u32, l, v));
+                }
+            }
+            drop(fwd);
+            kept_cont.sort_unstable();
+            kept_cont.dedup();
+            let start_entered = kept_cont.iter().any(|&(_, _, v)| v == a.start);
+            let mut state_ex = vec![TOP; n];
+            it.begin_scope(Scope::RangeAuto(r));
+            for (s, slot) in state_ex.iter_mut().enumerate() {
+                if forward_reachable[s] && (s as u32 != a.start || start_entered) {
+                    *slot = it.fresh_class();
+                }
+            }
+            it.end_scope();
+            if forward_reachable[a.start as usize] && start_entered {
+                push_sub(ax, &mut post, it, (TOP, state_ex[a.start as usize]))?;
+            }
+            for &(u, l, v) in &kept_cont {
+                tick()?;
+                let fa = it.made_universal(l, state_ex[v as usize]);
+                let src = state_ex[u as usize];
+                if src != fa {
+                    push_sub(ax, &mut post, it, (src, fa))?;
+                }
+            }
+            for &(u, l, c) in &outputs {
+                tick()?;
+                if !forward_reachable[u as usize] {
+                    continue;
+                }
+                let fa = it.made_universal(l, c);
+                let src = state_ex[u as usize];
+                if src != fa {
+                    push_sub(ax, &mut post, it, (src, fa))?;
+                }
+            }
         }
     }
     sync_post_accum(&mut post, ax, &h);
