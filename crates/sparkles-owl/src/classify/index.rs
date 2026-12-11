@@ -1000,6 +1000,78 @@ impl Interner {
         self.new_node_growth()
     }
 
+    /// Peak additional storage for [`Interner::begin_scope`] on `scope`.
+    pub(super) fn begin_scope_growth(&self, scope: Scope) -> Option<usize> {
+        use super::dl_clause::next_hash_table_bytes;
+        if self.scopes.contains_key(&scope) {
+            return Some(0);
+        }
+        let sc_map = if self.scopes.len() == self.scopes.capacity() {
+            next_hash_table_bytes(
+                self.scopes.capacity(),
+                std::mem::size_of::<(Scope, (Vec<u32>, u32))>(),
+            )?
+        } else {
+            0
+        };
+        SCOPE_BYTES.checked_add(sc_map)
+    }
+
+    /// Peak additional storage for [`Interner::made_universal`] on `(r, x)`.
+    pub(super) fn made_universal_growth(&self, r: Role, x: Ex) -> Option<usize> {
+        use super::dl_clause::next_hash_table_bytes;
+        let node = Node::Forall(r, x);
+        if self.map.contains_key(&node) {
+            return Some(0);
+        }
+        let univ_map = if self.made_universals.len() == self.made_universals.capacity() {
+            next_hash_table_bytes(self.made_universals.capacity(), std::mem::size_of::<Ex>())?
+        } else {
+            0
+        };
+        self.new_node_growth()?.checked_add(univ_map)
+    }
+
+    /// Peak additional storage for [`Interner::conj`] on `(a, b)` when `!self.chunk`.
+    pub(super) fn conj_growth(&self, a: Ex, b: Ex) -> Option<usize> {
+        if a == b {
+            return Some(0);
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        self.node_growth_checked(&Node::Conj(lo, hi))
+    }
+
+    /// Peak additional storage for [`Interner::class`] on `c`.
+    pub(super) fn class_growth(&self, c: &Class) -> Option<usize> {
+        fn by_id_growth<T>(v: &Vec<T>, id: usize) -> Option<usize> {
+            let need = id.checked_add(1)?;
+            if need <= v.capacity() {
+                return Some(0);
+            }
+            let size = std::mem::size_of::<T>();
+            let least = super::dl_clause::next_vec_cap(v.capacity(), size)?;
+            need.max(least).checked_mul(size)
+        }
+        match c.as_str() {
+            vocab::OWL_THING | vocab::OWL_NOTHING => return Some(0),
+            _ => {}
+        }
+        let (id, names) = match self.classes.get(c) {
+            Some(id) => {
+                let id = id as usize;
+                if self.class_nodes.get(id).is_some_and(|&e| e != NO_EX) {
+                    return Some(0);
+                }
+                (id, 0)
+            }
+            None => (self.classes.len(), self.classes.push_growth(c)?),
+        };
+        names
+            .checked_add(by_id_growth(&self.met, id)?)?
+            .checked_add(by_id_growth(&self.class_nodes, id)?)?
+            .checked_add(self.new_node_growth()?)
+    }
+
     /// Peak additional storage for [`Interner::scope_axiom`] and [`Interner::begin_scope`]
     /// on `k` (0 when `k` already owns a scope entry in this interner).
     pub(super) fn scope_axiom_growth(&self, k: &AxiomKind) -> Option<usize> {
@@ -4184,53 +4256,106 @@ pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
 
 /// A binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` axiom split into its EL
 /// member assertions `ClassAssertion(C, aᵢ)` and its residual disjunctive direction
-/// `SubClassOf(C ObjectOneOf(a₁ … aₖ))`, retaining provenance to the original source axiom.
+/// `SubClassOf(C ObjectOneOf(a₁ … aₖ))`, retaining borrowed references into the original
+/// source axiom without cloning.
 pub(super) struct NamedOneOfSplit<'a> {
     pub class: &'a Class,
+    pub class_ce: &'a ClassExpression,
     pub members: &'a std::collections::BTreeSet<Individual>,
+    pub members_ce: &'a ClassExpression,
     pub source: &'a AxiomKind,
 }
 
-impl NamedOneOfSplit<'_> {
-    /// Residual disjunctive direction `SubClassOf(C ObjectOneOf(a₁ … aₖ))` for Tier D and
-    /// exclusion reporting.
-    pub(super) fn residual(&self) -> AxiomKind {
-        AxiomKind::SubClassOf(
-            ClassExpression::Class(self.class.clone()),
-            ClassExpression::ObjectOneOf(self.members.clone()),
-        )
-    }
-}
+/// Polling interval while scanning or emitting members of a wide `ObjectOneOf` split.
+const SPLIT_ONE_OF_POLL_STEP: usize = 64;
 
 /// Matches a binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` (in either operand order)
 /// where `C` is an ordinary named class (not `owl:Thing` or `owl:Nothing`) and the
-/// enumeration holds at least two distinct named individuals.
-pub(super) fn split_named_one_of(ax: &AxiomKind) -> Option<NamedOneOfSplit<'_>> {
+/// enumeration holds at least two distinct named individuals, polling `poll` while
+/// scanning `members`.
+pub(super) fn split_named_one_of_polled<'a, E>(
+    ax: &'a AxiomKind,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<NamedOneOfSplit<'a>>, E> {
     let AxiomKind::EquivalentClasses(cs) = ax else {
-        return None;
+        return Ok(None);
     };
     if cs.len() != 2 {
-        return None;
+        return Ok(None);
     }
     let mut iter = cs.iter();
-    let (a, b) = (iter.next()?, iter.next()?);
-    let (class, members) = match (a, b) {
-        (ClassExpression::Class(c), ClassExpression::ObjectOneOf(inds))
-        | (ClassExpression::ObjectOneOf(inds), ClassExpression::Class(c)) => (c, inds),
-        _ => return None,
+    let (Some(a), Some(b)) = (iter.next(), iter.next()) else {
+        return Ok(None);
+    };
+    let (class, class_ce, members, members_ce) = match (a, b) {
+        (ClassExpression::Class(c), ClassExpression::ObjectOneOf(inds)) => (c, a, inds, b),
+        (ClassExpression::ObjectOneOf(inds), ClassExpression::Class(c)) => (c, b, inds, a),
+        _ => return Ok(None),
     };
     if class.as_str() == vocab::OWL_THING
         || class.as_str() == vocab::OWL_NOTHING
         || members.len() < 2
-        || !members.iter().all(|i| matches!(i, Individual::Named(_)))
     {
-        return None;
+        return Ok(None);
     }
-    Some(NamedOneOfSplit {
+    for (i, ind) in members.iter().enumerate() {
+        if i.is_multiple_of(SPLIT_ONE_OF_POLL_STEP) {
+            poll()?;
+        }
+        if !matches!(ind, Individual::Named(_)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(NamedOneOfSplit {
         class,
+        class_ce,
         members,
+        members_ce,
         source: ax,
-    })
+    }))
+}
+
+/// Unpolled form of [`split_named_one_of_polled`], for contexts without a cancellation hook.
+pub(super) fn split_named_one_of(ax: &AxiomKind) -> Option<NamedOneOfSplit<'_>> {
+    match split_named_one_of_polled(ax, &mut || Ok::<(), std::convert::Infallible>(())) {
+        Ok(split) => split,
+        Err(never) => match never {},
+    }
+}
+
+/// Emits the EL member assertions `aᵢ ⊑ C` of a matched [`NamedOneOfSplit`] into `it`
+/// and `out`, pre-admitting each interner and vector growth through `admit` and polling
+/// `poll` along wide enumerations.
+pub(super) fn normalize_named_one_of_split<E>(
+    split: &NamedOneOfSplit<'_>,
+    it: &mut Interner,
+    out: &mut Axioms,
+    admit: &mut impl FnMut(&Interner, &Axioms, usize) -> Result<(), E>,
+    overflow: impl Fn() -> E,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    poll()?;
+    let class_grow = it.class_growth(split.class).ok_or_else(&overflow)?;
+    admit(it, out, class_grow)?;
+    let class_ex = it.class(split.class);
+    for (i, ind) in split.members.iter().enumerate() {
+        if i.is_multiple_of(SPLIT_ONE_OF_POLL_STEP) {
+            poll()?;
+        }
+        let ind_grow = it.individual_growth(ind).ok_or_else(&overflow)?;
+        let vec_ind_grow =
+            super::dl_clause::vec_grow_bound(&out.individuals).ok_or_else(&overflow)?;
+        let vec_sub_grow = super::dl_clause::vec_grow_bound(&out.subs).ok_or_else(&overflow)?;
+        let extra = ind_grow
+            .checked_add(vec_ind_grow)
+            .and_then(|n| n.checked_add(vec_sub_grow))
+            .ok_or_else(&overflow)?;
+        admit(it, out, extra)?;
+        let n = it.individual(ind);
+        out.individuals.push(n);
+        out.subs.push((n, class_ex));
+    }
+    Ok(())
 }
 
 /// [`normalize`], with an error for an axiom left out. Every branch interns all its
@@ -6362,7 +6487,7 @@ impl Index {
         // (`∃r.F ⊑ M`), so inverse/direct body recognition concludes `M` without creating
         // spurious witnesses.
         let mut body_exist = if let Some(h) = &ax.horn {
-            Some(BodyExistRewriter::new(ax, h, it, &tick)?)
+            Some(BodyExistRewriter::new(ax, h, it, limit, &tick)?)
         } else {
             None
         };
@@ -6452,14 +6577,24 @@ impl Index {
                 told.push((lhs, c));
             }
         }
-        let body_exist_markers = if let Some(rw) = body_exist {
-            if !rw.imply.is_empty() {
-                reserve_told(&mut told, rw.imply.len(), &mut storage)?;
-                told.extend_from_slice(&rw.imply);
+        let (body_exist_markers, body_exist_guard) = if let Some(rw) = body_exist {
+            let FinishedBodyExist {
+                imply,
+                markers,
+                guard: mut rw_guard,
+            } = rw.finish(it);
+            if !imply.is_empty() {
+                reserve_told(&mut told, imply.len(), &mut storage)?;
+                told.extend_from_slice(&imply);
             }
-            rw.markers
+            let imply_bytes = imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+            drop(imply);
+            if let Some(g) = rw_guard.as_mut() {
+                g.shrink(imply_bytes.min(g.bytes()));
+            }
+            (markers, rw_guard)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if let Some(d) = &ax.dl {
             if let Some(t) = &d.theory {
@@ -6658,6 +6793,7 @@ impl Index {
                 ix.horn = Some(Box::new(hi));
             }
         }
+        drop(body_exist_guard);
         tick(it.nodes.len() + b.succ.len() + data_succ.len() + b.pos_seen.0.len())?;
         if let Some(g) = &mut storage {
             g.grow(it.nodes.len() * size_of::<Head>())
@@ -8831,8 +8967,22 @@ fn horn_index(
         drop(unc_guard);
         res?
     };
-    body_exist.sort_unstable_by_key(|&(m, _)| m);
-    body_exist.shrink_to_fit();
+    let marker_tick = index_tick(assembly, stop);
+    super::dl_rules::sort_polled(&mut body_exist, &mut |w| marker_tick(w))?;
+    marker_tick(body_exist.len())?;
+    if body_exist.capacity() > body_exist.len() {
+        let shrink_bytes = body_exist
+            .len()
+            .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>());
+        let mut shrink_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
+        let admitted = shrink_guard
+            .as_mut()
+            .is_none_or(|g| g.grow(shrink_bytes).is_ok());
+        if admitted {
+            body_exist.shrink_to_fit();
+        }
+        drop(shrink_guard);
+    }
     Ok(super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
@@ -9311,63 +9461,168 @@ impl Seen {
 /// to private atomic class markers `M` (`∃r.F ⊑ M`), so that inverse and direct body
 /// recognition concludes `M` without triggering positive witness creation while keeping
 /// any positive occurrence of `∃r.F` intact.
-struct BodyExistRewriter {
+struct BodyExistRewriter<'a> {
     pinned: FxHashSet<Ex>,
     memo: FxHashMap<Ex, Ex>,
     markers: Vec<(Ex, (Role, Ex, Ex))>,
     imply: Vec<(Ex, Ex)>,
+    stack: Vec<(Ex, bool)>,
+    scratch: IndexScratch<'a>,
+    initial_it_bytes: usize,
 }
 
-impl BodyExistRewriter {
+impl<'a> BodyExistRewriter<'a> {
     fn new(
-        ax: &Axioms,
+        ax: &'a Axioms,
         h: &super::horn::HornAx,
         it: &Interner,
+        limit: Option<usize>,
         tick: &impl Fn(usize) -> Result<(), Halt>,
     ) -> Result<Self, Halt> {
+        let initial_it_bytes = it.bytes();
+        let mut scratch = IndexScratch::new(ax, it, limit);
         let mut pinned: FxHashSet<Ex> = FxHashSet::default();
-        let mut stack: Vec<Ex> = Vec::new();
+        let mut seed_stack: Vec<Ex> = Vec::new();
+        let seed_live = |pinned: &FxHashSet<Ex>, stack: &Vec<Ex>| -> usize {
+            super::dl_clause::hash_table_bytes(pinned.capacity(), size_of::<Ex>())
+                .saturating_add(stack.capacity().saturating_mul(size_of::<Ex>()))
+        };
+        let push_seed = |stack: &mut Vec<Ex>,
+                         pinned: &FxHashSet<Ex>,
+                         scratch: &mut IndexScratch<'a>,
+                         e: Ex|
+         -> Result<(), Halt> {
+            let grow = super::dl_clause::vec_grow_bound(stack).ok_or(Halt::Memory(usize::MAX))?;
+            if grow > 0 {
+                scratch.grow(grow, it)?;
+            }
+            stack.push(e);
+            if grow > 0 {
+                scratch.sync_to(seed_live(pinned, stack), it)?;
+            }
+            Ok(())
+        };
         for k in &ax.keys {
-            stack.push(k.class);
+            tick(1)?;
+            push_seed(&mut seed_stack, &pinned, &mut scratch, k.class)?;
         }
         for &e in &h.premises {
-            stack.push(e);
+            tick(1)?;
+            push_seed(&mut seed_stack, &pinned, &mut scratch, e)?;
         }
         if let Some(d) = &ax.dl {
             if let Some(t) = &d.theory {
                 for e in t.premises() {
-                    stack.push(e);
+                    tick(1)?;
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, e)?;
                 }
             }
             for (body, _) in &d.clauses {
-                stack.extend_from_slice(body);
+                tick(1)?;
+                for &e in body {
+                    tick(1)?;
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, e)?;
+                }
             }
             for (guard, _, _, _, _) in &d.lazy {
+                tick(1)?;
                 if let Some(g) = *guard {
-                    stack.push(g);
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, g)?;
                 }
             }
         }
-        while let Some(e) = stack.pop() {
+        while let Some(e) = seed_stack.pop() {
             tick(1)?;
-            if !pinned.insert(e) {
+            if pinned.contains(&e) {
                 continue;
+            }
+            let set_grow = if pinned.len() >= pinned.capacity() {
+                super::dl_clause::next_hash_table_bytes(pinned.capacity(), size_of::<Ex>())
+                    .ok_or(Halt::Memory(usize::MAX))?
+            } else {
+                0
+            };
+            if set_grow > 0 {
+                scratch.grow(set_grow, it)?;
+            }
+            pinned.insert(e);
+            if set_grow > 0 {
+                scratch.sync_to(seed_live(&pinned, &seed_stack), it)?;
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
-                    stack.push(a);
-                    stack.push(b);
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, a)?;
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, b)?;
                 }
-                Node::Exist(_, f) => stack.push(f),
+                Node::Exist(_, f) => {
+                    push_seed(&mut seed_stack, &pinned, &mut scratch, f)?;
+                }
                 _ => {}
             }
         }
+        drop(seed_stack);
+        let pinned_bytes = super::dl_clause::hash_table_bytes(pinned.capacity(), size_of::<Ex>());
+        scratch.sync_to(pinned_bytes, it)?;
         Ok(Self {
             pinned,
             memo: FxHashMap::default(),
             markers: Vec::new(),
             imply: Vec::new(),
+            stack: Vec::new(),
+            scratch,
+            initial_it_bytes,
         })
+    }
+
+    fn live_bytes(&self, it: &Interner) -> usize {
+        super::dl_clause::hash_table_bytes(self.pinned.capacity(), size_of::<Ex>())
+            .saturating_add(super::dl_clause::hash_table_bytes(
+                self.memo.capacity(),
+                size_of::<(Ex, Ex)>(),
+            ))
+            .saturating_add(
+                self.markers
+                    .capacity()
+                    .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>()),
+            )
+            .saturating_add(self.imply.capacity().saturating_mul(size_of::<(Ex, Ex)>()))
+            .saturating_add(
+                self.stack
+                    .capacity()
+                    .saturating_mul(size_of::<(Ex, bool)>()),
+            )
+            .saturating_add(it.bytes().saturating_sub(self.initial_it_bytes))
+    }
+
+    fn push_stack(&mut self, item: (Ex, bool), it: &Interner) -> Result<(), Halt> {
+        let grow = super::dl_clause::vec_grow_bound(&self.stack).ok_or(Halt::Memory(usize::MAX))?;
+        if grow > 0 {
+            self.scratch.grow(grow, it)?;
+        }
+        self.stack.push(item);
+        if grow > 0 {
+            let live = self.live_bytes(it);
+            self.scratch.sync_to(live, it)?;
+        }
+        Ok(())
+    }
+
+    fn insert_memo(&mut self, k: Ex, v: Ex, it: &Interner) -> Result<(), Halt> {
+        let grow = if !self.memo.contains_key(&k) && self.memo.len() >= self.memo.capacity() {
+            super::dl_clause::next_hash_table_bytes(self.memo.capacity(), size_of::<(Ex, Ex)>())
+                .ok_or(Halt::Memory(usize::MAX))?
+        } else {
+            0
+        };
+        if grow > 0 {
+            self.scratch.grow(grow, it)?;
+        }
+        self.memo.insert(k, v);
+        if grow > 0 {
+            let live = self.live_bytes(it);
+            self.scratch.sync_to(live, it)?;
+        }
+        Ok(())
     }
 
     fn rewrite(
@@ -9380,51 +9635,87 @@ impl BodyExistRewriter {
         if let Some(&mapped) = self.memo.get(&root) {
             return Ok(mapped);
         }
-        let mut stack: Vec<(Ex, bool)> = vec![(root, false)];
-        while let Some((e, expanded)) = stack.pop() {
+        self.stack.clear();
+        self.push_stack((root, false), it)?;
+        while let Some((e, expanded)) = self.stack.pop() {
             tick(1)?;
             if self.memo.contains_key(&e) {
                 continue;
             }
             if self.pinned.contains(&e) {
-                self.memo.insert(e, e);
+                self.insert_memo(e, e, it)?;
                 continue;
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b_node) => {
                     if !expanded {
-                        stack.push((e, true));
-                        stack.push((b_node, false));
-                        stack.push((a, false));
+                        self.push_stack((e, true), it)?;
+                        self.push_stack((b_node, false), it)?;
+                        self.push_stack((a, false), it)?;
                     } else {
                         let a2 = self.memo[&a];
                         let b2 = self.memo[&b_node];
                         let out = if a2 == a && b2 == b_node {
                             e
                         } else {
-                            it.conj(a2, b2)
+                            let conj_grow =
+                                it.conj_growth(a2, b2).ok_or(Halt::Memory(usize::MAX))?;
+                            if conj_grow > 0 {
+                                self.scratch.grow(conj_grow, it)?;
+                            }
+                            let c = it.conj(a2, b2);
+                            if conj_grow > 0 {
+                                let live = self.live_bytes(it);
+                                self.scratch.sync_to(live, it)?;
+                            }
+                            c
                         };
-                        self.memo.insert(e, out);
+                        self.insert_memo(e, out, it)?;
                     }
                 }
                 Node::Exist(r, f) if f != TOP => {
                     if !expanded {
-                        stack.push((e, true));
-                        stack.push((f, false));
+                        self.push_stack((e, true), it)?;
+                        self.push_stack((f, false), it)?;
                     } else {
                         let f2 = self.memo[&f];
-                        it.begin_scope(Scope::BodyExist(e));
+                        let scope = Scope::BodyExist(e);
+                        let scope_grow = it
+                            .begin_scope_growth(scope)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        let fresh_grow = it
+                            .new_node_growth()
+                            .and_then(|n| n.checked_add(5 * size_of::<u32>()))
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        let markers_grow = super::dl_clause::vec_grow_bound(&self.markers)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        let imply_grow = super::dl_clause::vec_grow_bound(&self.imply)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        let exist_grow = super::dl_clause::vec_grow_bound(&b.exist)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        let total_grow = scope_grow
+                            .checked_add(fresh_grow)
+                            .and_then(|n| n.checked_add(markers_grow))
+                            .and_then(|n| n.checked_add(imply_grow))
+                            .and_then(|n| n.checked_add(exist_grow))
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        if total_grow > 0 {
+                            self.scratch.grow(total_grow, it)?;
+                        }
+                        it.begin_scope(scope);
                         let m = it.fresh_class();
                         it.end_scope();
                         self.markers.push((m, (r, f2, e)));
                         self.imply.push((e, m));
                         b.exist.push((f2, (r, m)));
+                        let live = self.live_bytes(it);
+                        self.scratch.sync_to(live, it)?;
                         b.negative(f2, it);
-                        self.memo.insert(e, m);
+                        self.insert_memo(e, m, it)?;
                     }
                 }
                 _ => {
-                    self.memo.insert(e, e);
+                    self.insert_memo(e, e, it)?;
                 }
             }
         }
@@ -9435,6 +9726,37 @@ impl BodyExistRewriter {
     fn get(&self, e: Ex) -> Ex {
         self.memo.get(&e).copied().unwrap_or(e)
     }
+
+    /// Releases all temporary rewriting scratch (`pinned`, `memo`, `stack`) while keeping
+    /// the surviving `imply`, `markers`, and interner growth charged on the returned guard.
+    fn finish(mut self, it: &Interner) -> FinishedBodyExist {
+        let markers_bytes = self
+            .markers
+            .capacity()
+            .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>());
+        let imply_bytes = self.imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+        let it_delta = it.bytes().saturating_sub(self.initial_it_bytes);
+        let retained = markers_bytes
+            .saturating_add(imply_bytes)
+            .saturating_add(it_delta);
+        drop(self.pinned);
+        drop(self.memo);
+        drop(self.stack);
+        if self.scratch.live > retained {
+            self.scratch.release(self.scratch.live - retained);
+        }
+        FinishedBodyExist {
+            imply: self.imply,
+            markers: self.markers,
+            guard: self.scratch.into_guard(),
+        }
+    }
+}
+
+struct FinishedBodyExist {
+    imply: Vec<(Ex, Ex)>,
+    markers: Vec<(Ex, (Role, Ex, Ex))>,
+    guard: Option<super::numeric::ScratchGuard>,
 }
 
 /// The occurrences an index build collects before it groups them by expression.

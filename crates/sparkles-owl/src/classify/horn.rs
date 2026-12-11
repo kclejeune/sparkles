@@ -1959,6 +1959,177 @@ impl Nfa {
             left,
         }
     }
+
+    /// Like [`Self::eps_free`], pre-admitting all CSR, ε-closure, and output buffers
+    /// through `admit` before allocating/growing and polling `stop` throughout closure,
+    /// transition collection, and sorting.
+    pub(super) fn eps_free_admit(
+        &self,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<EpsFree, Halt> {
+        use std::mem::size_of;
+        let n = self.states as usize;
+        let m = self.trans.len();
+        let mut work = 0usize;
+        let mut tick_n = |steps: usize| -> Result<(), Halt> {
+            work = work.saturating_add(steps);
+            if work >= POLL_WORK {
+                work %= POLL_WORK;
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+            }
+            Ok(())
+        };
+        if stop() {
+            return Err(Halt::Stopped);
+        }
+        let mut eps_m = 0usize;
+        let mut lbl_m = 0usize;
+        for &(_, l, _) in &self.trans {
+            tick_n(1)?;
+            if l.is_none() {
+                eps_m += 1;
+            } else {
+                lbl_m += 1;
+            }
+        }
+        // Pre-admit every fixed-size CSR, closure, BFS, and output state buffer upfront:
+        // eps_off + lbl_off: 2 * (n + 1) * 4
+        // eps_pos + lbl_pos + seen + c_stack + c_out + order: 6 * n * 4
+        // id: n * size_of::<Option<u32>>()
+        // finals + entered + left: 3 * n
+        // eps_edges: eps_m * 4, lbl_edges: lbl_m * size_of::<(Role, u32)>()
+        let base_bytes = (n + 1)
+            .checked_mul(2 * size_of::<u32>())
+            .and_then(|b| {
+                b.checked_add(n.checked_mul(6 * size_of::<u32>() + size_of::<Option<u32>>() + 3)?)
+            })
+            .and_then(|b| b.checked_add(eps_m.checked_mul(size_of::<u32>())?))
+            .and_then(|b| b.checked_add(lbl_m.checked_mul(size_of::<(Role, u32)>())?))
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(base_bytes)?;
+
+        let mut eps_off = vec![0u32; n + 1];
+        let mut lbl_off = vec![0u32; n + 1];
+        for &(p, l, _) in &self.trans {
+            tick_n(1)?;
+            if l.is_none() {
+                eps_off[p as usize + 1] += 1;
+            } else {
+                lbl_off[p as usize + 1] += 1;
+            }
+        }
+        for i in 0..n {
+            tick_n(1)?;
+            eps_off[i + 1] += eps_off[i];
+            lbl_off[i + 1] += lbl_off[i];
+        }
+        let mut eps_edges = vec![0u32; eps_m];
+        let mut lbl_edges = vec![(0 as Role, 0u32); lbl_m];
+        let mut eps_pos = eps_off[..n].to_vec();
+        let mut lbl_pos = lbl_off[..n].to_vec();
+        for &(p, l, q) in &self.trans {
+            tick_n(1)?;
+            let pi = p as usize;
+            match l {
+                None => {
+                    eps_edges[eps_pos[pi] as usize] = q;
+                    eps_pos[pi] += 1;
+                }
+                Some(l) => {
+                    lbl_edges[lbl_pos[pi] as usize] = (l, q);
+                    lbl_pos[pi] += 1;
+                }
+            }
+        }
+        drop((eps_pos, lbl_pos));
+
+        let mut seen: Vec<u32> = vec![u32::MAX; n];
+        let mut c_stack: Vec<u32> = Vec::with_capacity(n);
+        let mut c_out: Vec<u32> = Vec::with_capacity(n);
+        let mut id: Vec<Option<u32>> = vec![None; n];
+        let mut order: Vec<u32> = Vec::with_capacity(n);
+        order.push(self.start);
+        id[self.start as usize] = Some(0);
+        let mut finals: Vec<bool> = Vec::with_capacity(n);
+        let mut trans: Vec<(u32, Role, u32)> = Vec::new();
+        let mut trans_bytes = 0usize;
+        let mut at = 0usize;
+        while at < order.len() {
+            tick_n(1)?;
+            let p = order[at];
+            c_stack.clear();
+            c_out.clear();
+            c_stack.push(p);
+            let mut is_final = false;
+            while let Some(x) = c_stack.pop() {
+                tick_n(1)?;
+                if std::mem::replace(&mut seen[x as usize], p) == p {
+                    continue;
+                }
+                if x == self.end {
+                    is_final = true;
+                }
+                c_out.push(x);
+                let a = eps_off[x as usize] as usize;
+                let b = eps_off[x as usize + 1] as usize;
+                for &next in &eps_edges[a..b] {
+                    tick_n(1)?;
+                    if seen[next as usize] != p {
+                        c_stack.push(next);
+                    }
+                }
+            }
+            finals.push(is_final);
+            for &x in &c_out {
+                let a = lbl_off[x as usize] as usize;
+                let b = lbl_off[x as usize + 1] as usize;
+                for &(l, q) in &lbl_edges[a..b] {
+                    tick_n(1)?;
+                    let q_id = *id[q as usize].get_or_insert_with(|| {
+                        order.push(q);
+                        order.len() as u32 - 1
+                    });
+                    admit_vec_push(
+                        &mut trans,
+                        (at as u32, l, q_id),
+                        &mut trans_bytes,
+                        &mut |extra| admit(base_bytes.saturating_add(extra)),
+                    )?;
+                }
+            }
+            at += 1;
+        }
+        drop((
+            eps_off, lbl_off, eps_edges, lbl_edges, seen, c_stack, c_out, id,
+        ));
+        super::dl_rules::sort_polled(&mut trans, &mut tick_n)?;
+        let _ = m;
+        trans.dedup();
+        tick_n(trans.len())?;
+        let states = order.len();
+        drop(order);
+        let mut entered = vec![false; states];
+        let mut left = vec![false; states];
+        for &(p, _, q) in &trans {
+            tick_n(1)?;
+            left[p as usize] = true;
+            entered[q as usize] = true;
+        }
+        if stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(EpsFree {
+            states: states as u32,
+            start: 0,
+            finals,
+            trans,
+            entered,
+            left,
+        })
+    }
 }
 
 /// Which universals on `owl:Thing` a run makes for the ranges of the roles that chains
@@ -2498,6 +2669,229 @@ impl EpsFree {
         self.start = 0;
         self.states = order.len() as u32;
         self.mark();
+    }
+
+    /// Estimated retained heap bytes of this ε-free automaton.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.finals
+            .capacity()
+            .saturating_add(self.entered.capacity())
+            .saturating_add(self.left.capacity())
+            .saturating_add(self.trans.capacity().saturating_mul(std::mem::size_of::<(
+                u32,
+                Role,
+                u32,
+            )>()))
+    }
+
+    /// Like [`Self::reduce`], pre-admitting temporary scratch buffers through `admit`
+    /// before allocation and polling `stop` throughout refinement, transition filtering,
+    /// and sorting.
+    pub(super) fn reduce_admit(
+        &mut self,
+        covered: bool,
+        sub: &dyn Fn(Role, Role) -> bool,
+        sub_cost: usize,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Halt> {
+        let mut work = REDUCE_WORK;
+        let mut poll_work = 0usize;
+        let mut tick_n = |steps: usize| -> Result<(), Halt> {
+            poll_work = poll_work.saturating_add(steps);
+            if poll_work >= POLL_WORK {
+                poll_work %= POLL_WORK;
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+            }
+            Ok(())
+        };
+        loop {
+            let merged = self.merge_alike_admit(&mut work, admit, &mut tick_n)?;
+            let dropped = if covered {
+                self.drop_covered_admit(sub, sub_cost.max(1), &mut work, admit, &mut tick_n)?
+            } else {
+                false
+            };
+            if !merged && !dropped {
+                return Ok(());
+            }
+        }
+    }
+
+    fn merge_alike_admit(
+        &mut self,
+        work: &mut usize,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        tick_n: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<bool, Halt> {
+        use std::mem::size_of;
+        let n = self.states as usize;
+        let m = self.trans.len();
+        if !Self::charge(work, n.saturating_add(m)) {
+            return Ok(false);
+        }
+        // Pre-admit CSR `out`, partition arrays, signature hash table, and replacement `trans`.
+        let out_bytes = (n + 1)
+            .checked_mul(size_of::<u32>())
+            .and_then(|b| b.checked_add(n.checked_mul(size_of::<u32>())?))
+            .and_then(|b| b.checked_add(m.checked_mul(size_of::<(Role, u32)>())?))
+            .ok_or(Halt::Memory(usize::MAX))?;
+        let ids_bytes = super::dl_clause::hash_table_grow_bound(
+            0,
+            0,
+            n,
+            size_of::<((u32, Vec<(Role, u32)>), u32)>(),
+        )
+        .ok_or(Halt::Memory(usize::MAX))?;
+        let round_bytes = n
+            .checked_mul(2 * size_of::<u32>() + size_of::<bool>())
+            .and_then(|s| out_bytes.checked_add(s))
+            .and_then(|b| b.checked_add(ids_bytes))
+            .and_then(|b| b.checked_add(m.checked_mul(size_of::<(Role, u32)>())?))
+            .and_then(|b| b.checked_add(m.checked_mul(size_of::<(u32, Role, u32)>())?))
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(round_bytes)?;
+
+        let mut out_off = vec![0u32; n + 1];
+        for &(p, _, _) in &self.trans {
+            tick_n(1)?;
+            out_off[p as usize + 1] += 1;
+        }
+        for i in 0..n {
+            tick_n(1)?;
+            out_off[i + 1] += out_off[i];
+        }
+        let mut out_edges = vec![(0 as Role, 0u32); m];
+        let mut out_pos = out_off[..n].to_vec();
+        for &(p, l, q) in &self.trans {
+            tick_n(1)?;
+            let pi = p as usize;
+            out_edges[out_pos[pi] as usize] = (l, q);
+            out_pos[pi] += 1;
+        }
+        drop(out_pos);
+
+        let mut round = n;
+        for s in 0..n {
+            let deg = (out_off[s + 1] - out_off[s]) as usize;
+            round = round.saturating_add(deg.saturating_mul(log_steps(deg)));
+        }
+        if !Self::charge(work, m.saturating_mul(log_steps(m))) {
+            return Ok(false);
+        }
+        let mut block: Vec<u32> = self.finals.iter().map(|&f| f as u32).collect();
+        let mut blocks = 0usize;
+        loop {
+            if !Self::charge(work, round) {
+                return Ok(false);
+            }
+            let mut ids: FxHashMap<(u32, Vec<(Role, u32)>), u32> =
+                FxHashMap::with_capacity_and_hasher(n, Default::default());
+            let mut next = Vec::with_capacity(n);
+            for s in 0..n {
+                tick_n(1)?;
+                let a = out_off[s] as usize;
+                let b = out_off[s + 1] as usize;
+                let mut sig: Vec<(Role, u32)> = Vec::with_capacity(b - a);
+                for &(l, q) in &out_edges[a..b] {
+                    tick_n(1)?;
+                    sig.push((l, block[q as usize]));
+                }
+                super::dl_rules::sort_polled(&mut sig, tick_n)?;
+                sig.dedup();
+                let k = ids.len() as u32;
+                next.push(*ids.entry((block[s], sig)).or_insert(k));
+            }
+            let stable = ids.len() == blocks;
+            blocks = ids.len();
+            block = next;
+            if stable {
+                break;
+            }
+        }
+        drop((out_off, out_edges));
+        if blocks == n {
+            return Ok(false);
+        }
+        let mut finals = vec![false; blocks];
+        for s in 0..n {
+            tick_n(1)?;
+            finals[block[s] as usize] = self.finals[s];
+        }
+        let mut trans: Vec<(u32, Role, u32)> = Vec::with_capacity(m);
+        for &(p, l, q) in &self.trans {
+            tick_n(1)?;
+            trans.push((block[p as usize], l, block[q as usize]));
+        }
+        super::dl_rules::sort_polled(&mut trans, tick_n)?;
+        trans.dedup();
+        tick_n(trans.len())?;
+        self.start = block[self.start as usize];
+        self.states = blocks as u32;
+        self.finals = finals;
+        self.trans = trans;
+        self.mark();
+        Ok(true)
+    }
+
+    fn drop_covered_admit(
+        &mut self,
+        sub: &dyn Fn(Role, Role) -> bool,
+        sub_cost: usize,
+        work: &mut usize,
+        admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
+        tick_n: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<bool, Halt> {
+        use std::mem::size_of;
+        let m = self.trans.len();
+        if !Self::charge(work, m.saturating_mul(log_steps(m)).saturating_mul(2)) {
+            return Ok(false);
+        }
+        let scratch_bytes = m
+            .checked_mul(size_of::<(u32, u32, Role)>() + size_of::<(u32, Role, u32)>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(scratch_bytes)?;
+        let mut by: Vec<(u32, u32, Role)> = Vec::with_capacity(m);
+        for &(p, l, q) in &self.trans {
+            tick_n(1)?;
+            by.push((p, q, l));
+        }
+        super::dl_rules::sort_polled(&mut by, tick_n)?;
+        let mut pairs = 0usize;
+        for g in by.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            tick_n(1)?;
+            pairs = pairs.saturating_add(g.len().saturating_mul(g.len()));
+        }
+        if !Self::charge(work, pairs.saturating_mul(sub_cost).saturating_mul(2)) {
+            return Ok(false);
+        }
+        let mut kept: Vec<(u32, Role, u32)> = Vec::with_capacity(m);
+        for g in by.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for &(p, q, l) in g {
+                tick_n(1)?;
+                let mut covered = false;
+                for &(_, _, l2) in g {
+                    tick_n(1)?;
+                    if l2 != l && sub(l, l2) && !(sub(l2, l) && l < l2) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if !covered {
+                    kept.push((p, l, q));
+                }
+            }
+        }
+        drop(by);
+        if kept.len() == m {
+            return Ok(false);
+        }
+        super::dl_rules::sort_polled(&mut kept, tick_n)?;
+        self.trans = kept;
+        self.mark();
+        Ok(true)
     }
 
     /// Marks the states that a transition enters and those that one leaves.
@@ -4708,6 +5102,27 @@ impl Norm<'_, '_> {
                 vec![],
             ),
             K::EquivalentClasses(cs) => {
+                let mut halted = false;
+                let split = super::index::split_named_one_of_polled(ax, &mut || {
+                    if (self.stop)() {
+                        halted = true;
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                match split {
+                    Err(why) => {
+                        if halted {
+                            self.halt = Some(Halt::Stopped);
+                        }
+                        return Err(why);
+                    }
+                    Ok(Some(_)) => {
+                        return Err("an enumeration of several individuals in a positive position");
+                    }
+                    Ok(None) => {}
+                }
                 let cs: Vec<&ClassExpression> = cs.iter().collect();
                 for w in 0..cs.len() {
                     let next = cs[(w + 1) % cs.len()];
@@ -5607,8 +6022,14 @@ pub fn normalize(
         let group = &ranges[group_start..group_end];
         group_start = group_end;
 
+        let group_bytes = group
+            .len()
+            .checked_mul(std::mem::size_of::<Ex>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        post.check(it, group_bytes)?;
         let mut eager: Vec<Ex> = Vec::new();
         let mut uncovered: Vec<Ex> = Vec::new();
+        let mut group_scratch = 0usize;
         match mode {
             #[cfg(test)]
             RangeUniversals::Drop => {
@@ -5617,7 +6038,14 @@ pub fn normalize(
             }
             #[cfg(test)]
             RangeUniversals::Keep => {
-                eager.extend(group.iter().map(|&(_, c)| c));
+                for (i, &(_, c)) in group.iter().enumerate() {
+                    if i.is_multiple_of(64) && stop() {
+                        return Err(Halt::Stopped);
+                    }
+                    admit_vec_push(&mut eager, c, &mut group_scratch, &mut |extra| {
+                        post.check(it, extra)
+                    })?;
+                }
             }
             RangeUniversals::Covered => {
                 for (i, &(_, c)) in group.iter().enumerate() {
@@ -5625,7 +6053,9 @@ pub fn normalize(
                         return Err(Halt::Stopped);
                     }
                     if c == TOP || tops.contains(&r) {
-                        eager.push(c);
+                        admit_vec_push(&mut eager, c, &mut group_scratch, &mut |extra| {
+                            post.check(it, extra)
+                        })?;
                         continue;
                     }
                     let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
@@ -5647,201 +6077,66 @@ pub fn normalize(
                         h.ranges_covered += 1;
                     } else if labels.get(&r).and_then(|o| o.as_ref()).is_none() {
                         // Empty-word or missing automaton: preserve eager translation.
-                        eager.push(c);
+                        admit_vec_push(&mut eager, c, &mut group_scratch, &mut |extra| {
+                            post.check(it, extra)
+                        })?;
                     } else {
-                        uncovered.push(c);
+                        admit_vec_push(&mut uncovered, c, &mut group_scratch, &mut |extra| {
+                            post.check(it, extra)
+                        })?;
                     }
                 }
             }
         }
-        for c in eager {
-            if let Some(slot) = keep_auto.get_mut(r as usize)
-                && !tops.contains(&r)
-            {
-                *slot = true;
+        let base_fixed = rb.retained_bytes().saturating_add(aux_held);
+        post.set_fixed(base_fixed.saturating_add(group_scratch));
+        let eager_res: Result<(), Halt> = (|| {
+            for (i, c) in eager.into_iter().enumerate() {
+                if i.is_multiple_of(64) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                if let Some(slot) = keep_auto.get_mut(r as usize)
+                    && !tops.contains(&r)
+                {
+                    *slot = true;
+                }
+                let node_grow = it
+                    .node_growth_checked(&Node::Forall(r, c))
+                    .ok_or(Halt::Memory(usize::MAX))?;
+                post.check(it, node_grow)?;
+                let e = it.node(Node::Forall(r, c));
+                push_sub(ax, &mut post, it, (TOP, e))?;
             }
-            let e = it.node(Node::Forall(r, c));
-            push_sub(ax, &mut post, it, (TOP, e))?;
+            Ok(())
+        })();
+        if let Err(err) = eager_res {
+            post.set_fixed(base_fixed);
+            return Err(err);
         }
         if !uncovered.is_empty() {
-            let nfa = rb
-                .autos
-                .get(&r)
-                .expect("range automaton ensured by ends_in_range_admit");
-            let est_scratch = (nfa.states as usize)
-                .saturating_mul(32)
-                .saturating_add(nfa.trans.len().saturating_mul(24));
-            post.check(it, est_scratch)?;
-            if stop() {
-                return Err(Halt::Stopped);
-            }
-            let mut a = nfa.eps_free();
-            if a.finals.get(a.start as usize).copied().unwrap_or(false)
-                || a.trans.iter().any(|&(_, l, _)| tops.contains(&l))
-            {
-                // Preserve eager translation for empty-word and universal-role cases.
-                for c in uncovered {
-                    if let Some(slot) = keep_auto.get_mut(r as usize)
-                        && !tops.contains(&r)
-                    {
-                        *slot = true;
-                    }
-                    let e = it.node(Node::Forall(r, c));
-                    push_sub(ax, &mut post, it, (TOP, e))?;
-                }
-                continue;
-            }
-            if reduction() > 0 {
-                a.reduce(reduction() > 1, &|x, y| rb.sub(x, y), sub_cost);
-            }
-            let n = a.states as usize;
-            let mut work = 0usize;
-            let mut tick = || -> Result<(), Halt> {
-                work += 1;
-                if work.is_multiple_of(POLL_WORK) && stop() {
-                    Err(Halt::Stopped)
-                } else {
-                    Ok(())
-                }
-            };
-            // Separate required outputs `(u, l, c)` per uncovered filler on transitions into
-            // accepting states whose last-link certificate fails on `l`.
-            let mut label_uncovered: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
-            let mut outputs: Vec<(u32, Role, Ex)> = Vec::new();
-            for &(u, l, v) in &a.trans {
-                tick()?;
-                if !a.finals[v as usize] {
-                    continue;
-                }
-                let cs: &[Ex] = match label_uncovered.entry(l) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut().as_slice(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        let is_top = tops.contains(&l);
-                        let mut needed = Vec::new();
-                        for &c in &uncovered {
-                            tick()?;
-                            let covered = if is_top {
-                                false
-                            } else {
-                                let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
-                                let mut found = false;
-                                for &l2 in told {
-                                    tick()?;
-                                    if rb.sub(l, l2) {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                found
-                            };
-                            if !covered {
-                                needed.push(c);
-                            }
-                        }
-                        e.insert(needed).as_slice()
-                    }
-                };
-                for &c in cs {
-                    outputs.push((u, l, c));
-                }
-            }
-            outputs.sort_unstable();
-            outputs.dedup();
-            if outputs.is_empty() {
-                continue;
-            }
-            // Reverse reachability: states that can reach at least one required output,
-            // preserving continuations even across covered accepting transitions.
-            let mut rev: Vec<Vec<u32>> = vec![Vec::new(); n];
-            for &(u, _, v) in &a.trans {
-                tick()?;
-                rev[v as usize].push(u);
-            }
-            let mut can_reach_output = vec![false; n];
-            let mut stack: Vec<u32> = Vec::new();
-            for &(u, _, _) in &outputs {
-                if !std::mem::replace(&mut can_reach_output[u as usize], true) {
-                    stack.push(u);
-                }
-            }
-            while let Some(q) = stack.pop() {
-                tick()?;
-                for &p in &rev[q as usize] {
-                    tick()?;
-                    if !std::mem::replace(&mut can_reach_output[p as usize], true) {
-                        stack.push(p);
-                    }
-                }
-            }
-            drop(rev);
-            // Forward reachability from start along transitions whose target can reach an
-            // uncovered output: prunes dead prefix states while keeping every productive
-            // continuation.
-            let mut fwd: Vec<Vec<(Role, u32)>> = vec![Vec::new(); n];
-            for &(u, l, v) in &a.trans {
-                tick()?;
-                if can_reach_output[v as usize] {
-                    fwd[u as usize].push((l, v));
-                }
-            }
-            let mut forward_reachable = vec![false; n];
-            if can_reach_output[a.start as usize] {
-                forward_reachable[a.start as usize] = true;
-                stack.push(a.start);
-                while let Some(u) = stack.pop() {
-                    tick()?;
-                    for &(_, v) in &fwd[u as usize] {
-                        tick()?;
-                        if !std::mem::replace(&mut forward_reachable[v as usize], true) {
-                            stack.push(v);
-                        }
-                    }
-                }
-            }
-            let mut kept_cont: Vec<(u32, Role, u32)> = Vec::new();
-            for (u, edges) in fwd.iter().enumerate() {
-                if !forward_reachable[u] {
-                    continue;
-                }
-                for &(l, v) in edges {
-                    tick()?;
-                    kept_cont.push((u as u32, l, v));
-                }
-            }
-            drop(fwd);
-            kept_cont.sort_unstable();
-            kept_cont.dedup();
-            let start_entered = kept_cont.iter().any(|&(_, _, v)| v == a.start);
-            let mut state_ex = vec![TOP; n];
-            it.begin_scope(Scope::RangeAuto(r));
-            for (s, slot) in state_ex.iter_mut().enumerate() {
-                if forward_reachable[s] && (s as u32 != a.start || start_entered) {
-                    *slot = it.fresh_class();
-                }
-            }
-            it.end_scope();
-            if forward_reachable[a.start as usize] && start_entered {
-                push_sub(ax, &mut post, it, (TOP, state_ex[a.start as usize]))?;
-            }
-            for &(u, l, v) in &kept_cont {
-                tick()?;
-                let fa = it.made_universal(l, state_ex[v as usize]);
-                let src = state_ex[u as usize];
-                if src != fa {
-                    push_sub(ax, &mut post, it, (src, fa))?;
-                }
-            }
-            for &(u, l, c) in &outputs {
-                tick()?;
-                if !forward_reachable[u as usize] {
-                    continue;
-                }
-                let fa = it.made_universal(l, c);
-                let src = state_ex[u as usize];
-                if src != fa {
-                    push_sub(ax, &mut post, it, (src, fa))?;
-                }
-            }
+            let unc_bytes = uncovered
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Ex>());
+            post.set_fixed(base_fixed.saturating_add(unc_bytes));
+            let res = emit_uncovered_range_auto(
+                r,
+                &uncovered,
+                &rb,
+                &by_filler,
+                &tops,
+                sub_cost,
+                &mut keep_auto,
+                ax,
+                it,
+                &mut post,
+                base_fixed.saturating_add(unc_bytes),
+                &push_sub,
+                stop,
+            );
+            post.set_fixed(base_fixed);
+            res?;
+        } else {
+            post.set_fixed(base_fixed);
         }
     }
     sync_post_accum(&mut post, ax, &h);
@@ -5858,6 +6153,414 @@ pub fn normalize(
         post.check(it, 0)?;
     }
     Ok(taken)
+}
+
+/// Emits the pruned per-label uncovered range automaton for role `r` and fillers `uncovered`,
+/// pre-admitting ε-closure, reduction, `label_uncovered`, `outputs`, reachability/pruning
+/// scratch, and interner/rule emission against `post` before allocation, and polling `stop`
+/// across every loop and sort. The caller resets `post.set_fixed` on exit or error.
+#[allow(clippy::too_many_arguments)]
+fn emit_uncovered_range_auto(
+    r: Role,
+    uncovered: &[Ex],
+    rb: &RoleBox,
+    by_filler: &FxHashMap<Ex, Vec<Role>>,
+    tops: &[Role],
+    sub_cost: usize,
+    keep_auto: &mut [bool],
+    ax: &mut Axioms,
+    it: &mut Interner,
+    post: &mut DetachedBudget,
+    base_fixed: usize,
+    push_sub: &impl Fn(&mut Axioms, &mut DetachedBudget, &Interner, (Ex, Ex)) -> Result<(), Halt>,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Halt> {
+    use std::mem::size_of;
+    let mut temp_held = 0usize;
+    let sync = |post: &mut DetachedBudget, temp_held: usize| {
+        post.set_fixed(base_fixed.saturating_add(temp_held));
+    };
+    let mut work = 0usize;
+    let mut tick_n = |steps: usize| -> Result<(), Halt> {
+        work = work.saturating_add(steps);
+        if work >= POLL_WORK {
+            work %= POLL_WORK;
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+        }
+        Ok(())
+    };
+    let nfa = rb
+        .autos
+        .get(&r)
+        .expect("range automaton ensured by ends_in_range_admit");
+    let mut a = nfa.eps_free_admit(&mut |extra| post.check(it, extra), stop)?;
+    let mut a_bytes = a.retained_bytes();
+    temp_held = temp_held.saturating_add(a_bytes);
+    sync(post, temp_held);
+
+    let mut has_top_label = false;
+    for &(_, l, _) in &a.trans {
+        tick_n(1)?;
+        if tops.contains(&l) {
+            has_top_label = true;
+            break;
+        }
+    }
+    if a.finals.get(a.start as usize).copied().unwrap_or(false) || has_top_label {
+        // Preserve eager translation for empty-word and universal-role cases.
+        drop(a);
+        temp_held = temp_held.saturating_sub(a_bytes);
+        sync(post, temp_held);
+        for &c in uncovered {
+            tick_n(1)?;
+            if let Some(slot) = keep_auto.get_mut(r as usize)
+                && !tops.contains(&r)
+            {
+                *slot = true;
+            }
+            let node_grow = it
+                .node_growth_checked(&Node::Forall(r, c))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            post.check(it, node_grow)?;
+            let e = it.node(Node::Forall(r, c));
+            push_sub(ax, post, it, (TOP, e))?;
+        }
+        return Ok(());
+    }
+    if reduction() > 0 {
+        a.reduce_admit(
+            reduction() > 1,
+            &|x, y| rb.sub(x, y),
+            sub_cost,
+            &mut |extra| post.check(it, extra),
+            stop,
+        )?;
+        let new_a_bytes = a.retained_bytes();
+        temp_held = temp_held
+            .saturating_sub(a_bytes)
+            .saturating_add(new_a_bytes);
+        a_bytes = new_a_bytes;
+        sync(post, temp_held);
+    }
+
+    let n = a.states as usize;
+    let m = a.trans.len();
+    // Separate required outputs `(u, l, c)` per uncovered filler on transitions into
+    // accepting states whose last-link certificate fails on `l`.
+    let mut label_uncovered: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
+    let mut lu_bytes = 0usize;
+    let mut outputs: Vec<(u32, Role, Ex)> = Vec::new();
+    let mut outputs_bytes = 0usize;
+    for &(u, l, v) in &a.trans {
+        tick_n(1)?;
+        if !a.finals[v as usize] {
+            continue;
+        }
+        if !label_uncovered.contains_key(&l) {
+            let is_top = tops.contains(&l);
+            let mut needed: Vec<Ex> = Vec::new();
+            let mut needed_bytes = 0usize;
+            for &c in uncovered {
+                tick_n(1)?;
+                let covered = if is_top {
+                    false
+                } else {
+                    let told = by_filler.get(&c).map_or(&[][..], |v| v.as_slice());
+                    let mut found = false;
+                    for &l2 in told {
+                        tick_n(1)?;
+                        if rb.sub(l, l2) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                };
+                if !covered {
+                    admit_vec_push(&mut needed, c, &mut needed_bytes, &mut |extra| {
+                        post.check(it, extra)
+                    })?;
+                }
+            }
+            let old_map_cap = label_uncovered.capacity();
+            let map_grow = if label_uncovered.len() >= old_map_cap {
+                super::dl_clause::next_hash_table_bytes(old_map_cap, size_of::<(Role, Vec<Ex>)>())
+                    .ok_or(Halt::Memory(usize::MAX))?
+            } else {
+                0
+            };
+            if map_grow > 0 || needed_bytes > 0 {
+                post.check(it, needed_bytes.saturating_add(map_grow))?;
+            }
+            label_uncovered.insert(l, needed);
+            let actual_map_delta = label_uncovered
+                .capacity()
+                .saturating_sub(old_map_cap)
+                .saturating_mul(size_of::<(Role, Vec<Ex>)>() + 1);
+            let added = needed_bytes.saturating_add(actual_map_delta);
+            lu_bytes = lu_bytes.saturating_add(added);
+            temp_held = temp_held.saturating_add(added);
+            sync(post, temp_held);
+        }
+        let cs = label_uncovered.get(&l).expect("inserted above").as_slice();
+        for &c in cs {
+            tick_n(1)?;
+            let prev_out = outputs_bytes;
+            admit_vec_push(&mut outputs, (u, l, c), &mut outputs_bytes, &mut |extra| {
+                // `temp_held` already holds `prev_out`, so admitting `extra` covers the
+                // full `old_cap + new_cap` overlap peak during reallocation.
+                post.check(it, extra)
+            })?;
+            if outputs_bytes > prev_out {
+                temp_held = temp_held.saturating_add(outputs_bytes - prev_out);
+                sync(post, temp_held);
+            }
+        }
+    }
+    drop(label_uncovered);
+    temp_held = temp_held.saturating_sub(lu_bytes);
+    sync(post, temp_held);
+
+    super::dl_rules::sort_polled(&mut outputs, &mut tick_n)?;
+    outputs.dedup();
+    tick_n(outputs.len())?;
+    if outputs.is_empty() {
+        return Ok(());
+    }
+
+    // Reverse reachability using CSR buffers: states that can reach at least one required
+    // output, preserving continuations even across covered accepting transitions.
+    let rev_csr_bytes = (n + 1)
+        .checked_mul(size_of::<u32>())
+        .and_then(|b| b.checked_add(n.checked_mul(size_of::<u32>())?))
+        .and_then(|b| b.checked_add(m.checked_mul(size_of::<u32>())?))
+        .ok_or(Halt::Memory(usize::MAX))?;
+    let reach_stack_bytes = n
+        .checked_mul(size_of::<bool>() + size_of::<u32>())
+        .ok_or(Halt::Memory(usize::MAX))?;
+    let rev_total = rev_csr_bytes
+        .checked_add(reach_stack_bytes)
+        .ok_or(Halt::Memory(usize::MAX))?;
+    post.check(it, rev_total)?;
+    temp_held = temp_held.saturating_add(rev_total);
+    sync(post, temp_held);
+
+    let mut rev_off = vec![0u32; n + 1];
+    for &(_, _, v) in &a.trans {
+        tick_n(1)?;
+        rev_off[v as usize + 1] += 1;
+    }
+    for i in 0..n {
+        tick_n(1)?;
+        rev_off[i + 1] += rev_off[i];
+    }
+    let mut rev_edges = vec![0u32; m];
+    let mut rev_pos = rev_off[..n].to_vec();
+    for &(u, _, v) in &a.trans {
+        tick_n(1)?;
+        let vi = v as usize;
+        rev_edges[rev_pos[vi] as usize] = u;
+        rev_pos[vi] += 1;
+    }
+    drop(rev_pos);
+    let mut can_reach_output = vec![false; n];
+    let mut stack: Vec<u32> = Vec::with_capacity(n);
+    for &(u, _, _) in &outputs {
+        tick_n(1)?;
+        if !std::mem::replace(&mut can_reach_output[u as usize], true) {
+            stack.push(u);
+        }
+    }
+    while let Some(q) = stack.pop() {
+        tick_n(1)?;
+        let start = rev_off[q as usize] as usize;
+        let end = rev_off[q as usize + 1] as usize;
+        for &p in &rev_edges[start..end] {
+            tick_n(1)?;
+            if !std::mem::replace(&mut can_reach_output[p as usize], true) {
+                stack.push(p);
+            }
+        }
+    }
+    drop((rev_off, rev_edges));
+    temp_held = temp_held.saturating_sub(rev_csr_bytes);
+    sync(post, temp_held);
+
+    // Forward reachability from start along transitions whose target can reach an uncovered
+    // output: prunes dead prefix states while keeping every productive continuation.
+    let mut fwd_m = 0usize;
+    for &(_, _, v) in &a.trans {
+        tick_n(1)?;
+        if can_reach_output[v as usize] {
+            fwd_m += 1;
+        }
+    }
+    let fwd_csr_bytes = (n + 1)
+        .checked_mul(size_of::<u32>())
+        .and_then(|b| b.checked_add(n.checked_mul(size_of::<u32>())?))
+        .and_then(|b| b.checked_add(fwd_m.checked_mul(size_of::<(Role, u32)>())?))
+        .ok_or(Halt::Memory(usize::MAX))?;
+    let fwd_reach_bytes = n;
+    let fwd_total = fwd_csr_bytes
+        .checked_add(fwd_reach_bytes)
+        .ok_or(Halt::Memory(usize::MAX))?;
+    post.check(it, fwd_total)?;
+    temp_held = temp_held.saturating_add(fwd_total);
+    sync(post, temp_held);
+
+    let mut fwd_off = vec![0u32; n + 1];
+    for &(u, _, v) in &a.trans {
+        tick_n(1)?;
+        if can_reach_output[v as usize] {
+            fwd_off[u as usize + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        tick_n(1)?;
+        fwd_off[i + 1] += fwd_off[i];
+    }
+    let mut fwd_edges = vec![(0 as Role, 0u32); fwd_m];
+    let mut fwd_pos = fwd_off[..n].to_vec();
+    for &(u, l, v) in &a.trans {
+        tick_n(1)?;
+        if can_reach_output[v as usize] {
+            let ui = u as usize;
+            fwd_edges[fwd_pos[ui] as usize] = (l, v);
+            fwd_pos[ui] += 1;
+        }
+    }
+    drop(fwd_pos);
+    let mut forward_reachable = vec![false; n];
+    if can_reach_output[a.start as usize] {
+        forward_reachable[a.start as usize] = true;
+        stack.push(a.start);
+        while let Some(u) = stack.pop() {
+            tick_n(1)?;
+            let start = fwd_off[u as usize] as usize;
+            let end = fwd_off[u as usize + 1] as usize;
+            for &(_, v) in &fwd_edges[start..end] {
+                tick_n(1)?;
+                if !std::mem::replace(&mut forward_reachable[v as usize], true) {
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    let a_start = a.start;
+    drop((can_reach_output, stack, a));
+    temp_held = temp_held
+        .saturating_sub(reach_stack_bytes)
+        .saturating_sub(a_bytes);
+    sync(post, temp_held);
+
+    let mut kept_m = 0usize;
+    for u in 0..n {
+        tick_n(1)?;
+        if forward_reachable[u] {
+            kept_m += (fwd_off[u + 1] - fwd_off[u]) as usize;
+        }
+    }
+    let kept_bytes = kept_m
+        .checked_mul(size_of::<(u32, Role, u32)>())
+        .ok_or(Halt::Memory(usize::MAX))?;
+    post.check(it, kept_bytes)?;
+    temp_held = temp_held.saturating_add(kept_bytes);
+    sync(post, temp_held);
+
+    let mut kept_cont: Vec<(u32, Role, u32)> = Vec::with_capacity(kept_m);
+    for u in 0..n {
+        tick_n(1)?;
+        if !forward_reachable[u] {
+            continue;
+        }
+        let start = fwd_off[u] as usize;
+        let end = fwd_off[u + 1] as usize;
+        for &(l, v) in &fwd_edges[start..end] {
+            tick_n(1)?;
+            kept_cont.push((u as u32, l, v));
+        }
+    }
+    drop((fwd_off, fwd_edges));
+    temp_held = temp_held.saturating_sub(fwd_csr_bytes);
+    sync(post, temp_held);
+
+    super::dl_rules::sort_polled(&mut kept_cont, &mut tick_n)?;
+    kept_cont.dedup();
+    tick_n(kept_cont.len())?;
+
+    let mut start_entered = false;
+    for &(_, _, v) in &kept_cont {
+        tick_n(1)?;
+        if v == a_start {
+            start_entered = true;
+            break;
+        }
+    }
+    let state_ex_bytes = n
+        .checked_mul(size_of::<Ex>())
+        .ok_or(Halt::Memory(usize::MAX))?;
+    post.check(it, state_ex_bytes)?;
+    temp_held = temp_held.saturating_add(state_ex_bytes);
+    sync(post, temp_held);
+    let mut state_ex = vec![TOP; n];
+
+    let scope_grow = it
+        .begin_scope_growth(Scope::RangeAuto(r))
+        .ok_or(Halt::Memory(usize::MAX))?;
+    post.check(it, scope_grow)?;
+    it.begin_scope(Scope::RangeAuto(r));
+    let fresh_res: Result<(), Halt> = (|| {
+        for (s, slot) in state_ex.iter_mut().enumerate() {
+            tick_n(1)?;
+            if forward_reachable[s] && (s as u32 != a_start || start_entered) {
+                let fresh_grow = it.fresh_class_growth().ok_or(Halt::Memory(usize::MAX))?;
+                post.check(it, fresh_grow)?;
+                *slot = it.fresh_class();
+            }
+        }
+        Ok(())
+    })();
+    it.end_scope();
+    fresh_res?;
+
+    if forward_reachable[a_start as usize] && start_entered {
+        push_sub(ax, post, it, (TOP, state_ex[a_start as usize]))?;
+    }
+    for &(u, l, v) in &kept_cont {
+        tick_n(1)?;
+        let target = state_ex[v as usize];
+        let univ_grow = it
+            .made_universal_growth(l, target)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        post.check(it, univ_grow)?;
+        let fa = it.made_universal(l, target);
+        let src = state_ex[u as usize];
+        if src != fa {
+            push_sub(ax, post, it, (src, fa))?;
+        }
+    }
+    drop(kept_cont);
+    temp_held = temp_held.saturating_sub(kept_bytes);
+    sync(post, temp_held);
+
+    for &(u, l, c) in &outputs {
+        tick_n(1)?;
+        if !forward_reachable[u as usize] {
+            continue;
+        }
+        let univ_grow = it
+            .made_universal_growth(l, c)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        post.check(it, univ_grow)?;
+        let fa = it.made_universal(l, c);
+        let src = state_ex[u as usize];
+        if src != fa {
+            push_sub(ax, post, it, (src, fa))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

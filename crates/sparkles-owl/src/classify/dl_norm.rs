@@ -1295,6 +1295,9 @@ struct Norm<'a, 'b> {
     /// the functional properties and their enumerated ranges, in the pass over the
     /// class axioms of a rooted run that counts (item 1705)
     values: Option<&'a ValueRanges>,
+    /// whether binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` member assertions were
+    /// already emitted on the EL path so Tier D normalizes only the residual `C ⊑ ObjectOneOf`
+    split_named_one_of: bool,
     /// whether the global role schema `⊤ ⊑ ∀r.¬A ⊔ H` is normalized as `∃r.A ⊑ H`
     /// ([`Norm::role_guard`])
     role_schema: bool,
@@ -4074,6 +4077,12 @@ impl Norm<'_, '_> {
         match ax {
             K::SubClassOf(c, d) => self.sub(&[c], &[d]),
             K::EquivalentClasses(cs) => {
+                if self.split_named_one_of
+                    && let Some(split) =
+                        super::index::split_named_one_of_polled(ax, &mut || self.poll())?
+                {
+                    return self.sub(&[split.class_ce], &[split.members_ce]);
+                }
                 let mut refs: Vec<&ClassExpression> = self.alloc_vec(cs.len())?;
                 refs.extend(cs.iter());
                 let cs_bytes = vec_bytes(&refs);
@@ -4363,6 +4372,7 @@ impl Default for Allowed {
 /// pass the limit, and then `ax` is as it was, the interner aside. The answer's flags say
 /// which axioms were taken. A run that does not allow counting leaves the axioms that need
 /// it out, as the normalization did before it counted.
+#[cfg(test)]
 pub fn normalize(
     axioms: &[&AxiomKind],
     it: &mut Interner,
@@ -4371,7 +4381,7 @@ pub fn normalize(
     stop: &dyn Fn() -> bool,
     allowed: Allowed,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
-    normalize_within(
+    normalize_core(
         axioms,
         it,
         ax,
@@ -4381,10 +4391,37 @@ pub fn normalize(
         ORDER_RELATIONS,
         true,
         false,
+        false,
+    )
+}
+
+/// Like [`normalize`], when binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` member
+/// assertions have already been emitted by the EL normalization so Tier D normalizes only
+/// the residual `C ⊑ ObjectOneOf(a₁ … aₖ)` direction directly from the borrowed axiom.
+pub fn normalize_split(
+    axioms: &[&AxiomKind],
+    it: &mut Interner,
+    ax: &mut Axioms,
+    limit: Option<usize>,
+    stop: &dyn Fn() -> bool,
+    allowed: Allowed,
+) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
+    normalize_core(
+        axioms,
+        it,
+        ax,
+        limit,
+        stop,
+        allowed,
+        ORDER_RELATIONS,
+        true,
+        false,
+        true,
     )
 }
 
 /// [`normalize`] with the most relations that [`number_order`] adds.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn normalize_within(
     axioms: &[&AxiomKind],
@@ -4396,6 +4433,34 @@ fn normalize_within(
     relations: usize,
     diagonals_allowed: bool,
     per_holder: bool,
+) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
+    normalize_core(
+        axioms,
+        it,
+        ax,
+        limit,
+        stop,
+        allowed,
+        relations,
+        diagonals_allowed,
+        per_holder,
+        false,
+    )
+}
+
+/// Core normalization shared by [`normalize`], [`normalize_split`], and [`normalize_within`].
+#[allow(clippy::too_many_arguments)]
+fn normalize_core(
+    axioms: &[&AxiomKind],
+    it: &mut Interner,
+    ax: &mut Axioms,
+    limit: Option<usize>,
+    stop: &dyn Fn() -> bool,
+    allowed: Allowed,
+    relations: usize,
+    diagonals_allowed: bool,
+    per_holder: bool,
+    split_named_one_of: bool,
 ) -> Result<Option<(Vec<bool>, DlAx)>, Halt> {
     if stop() {
         return Err(Halt::Stopped);
@@ -4522,6 +4587,7 @@ fn normalize_within(
             data: allowed.data,
             card_atoms: card_atoms.as_mut(),
             values: None,
+            split_named_one_of,
             role_schema: allowed.absorb & super::dl_absorb::ROLE != 0,
             budget: Some(&mut budget),
             scratch_bytes: 0,
@@ -4642,6 +4708,7 @@ fn normalize_within(
                 data: allowed.data,
                 card_atoms: card_atoms.as_mut(),
                 values: Some(&values),
+                split_named_one_of,
                 role_schema: allowed.absorb & super::dl_absorb::ROLE != 0,
                 budget: Some(&mut budget),
                 scratch_bytes: 0,
@@ -4812,9 +4879,18 @@ fn normalize_within(
                 nodes_len: it.len(),
                 core_bytes: it.core_bytes(),
             });
-            if let Some(per) =
-                normalize_within(axioms, it, ax, limit, stop, allowed, relations, true, true)?
-            {
+            if let Some(per) = normalize_core(
+                axioms,
+                it,
+                ax,
+                limit,
+                stop,
+                allowed,
+                relations,
+                true,
+                true,
+                split_named_one_of,
+            )? {
                 return Ok(Some(per));
             }
         }
@@ -4825,8 +4901,17 @@ fn normalize_within(
         {
             return Ok(None);
         }
-        return normalize_within(
-            axioms, it, ax, limit, stop, allowed, relations, false, false,
+        return normalize_core(
+            axioms,
+            it,
+            ax,
+            limit,
+            stop,
+            allowed,
+            relations,
+            false,
+            false,
+            split_named_one_of,
         );
     }
     let roles = it.roles.len() as Role;
@@ -7783,6 +7868,7 @@ mod tests {
                 data: false,
                 card_atoms: None,
                 values: Some(values),
+                split_named_one_of: false,
                 role_schema: false,
                 budget: Some(&mut budget),
                 scratch_bytes: 0,
@@ -10359,6 +10445,7 @@ mod tests {
             data: false,
             card_atoms: None,
             values: None,
+            split_named_one_of: false,
             role_schema: false,
             budget: Some(&mut budget_u),
             scratch_bytes: 0,
@@ -10401,6 +10488,7 @@ mod tests {
             data: false,
             card_atoms: None,
             values: None,
+            split_named_one_of: false,
             role_schema: false,
             budget: Some(&mut budget_ur),
             scratch_bytes: 0,
@@ -10442,6 +10530,7 @@ mod tests {
             data: false,
             card_atoms: None,
             values: None,
+            split_named_one_of: false,
             role_schema: false,
             budget: Some(&mut budget_o),
             scratch_bytes: 0,
@@ -10500,6 +10589,7 @@ mod tests {
             data: false,
             card_atoms: None,
             values: None,
+            split_named_one_of: false,
             role_schema: false,
             budget: Some(&mut budget_p),
             scratch_bytes: 0,

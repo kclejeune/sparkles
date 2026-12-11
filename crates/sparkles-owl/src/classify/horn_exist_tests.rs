@@ -673,3 +673,151 @@ SubClassOf(ObjectSomeValuesFrom(:r :SpecialA) :HasSpecialA)");
         pairs(&want_rm.taxonomy, &cls)
     );
 }
+
+#[test]
+fn horn_body_exist_rewriter_admits_budget_polls_cancel_and_releases_scratch() {
+    use super::horn;
+    use super::index::{self, Axioms, Halt, Interner};
+    use super::numeric::Budget;
+    use std::cell::Cell;
+
+    // Many distinct negative body existentials `∃r.F_i ⊑ H_i` plus pinned Horn premises
+    // force `BodyExistRewriter` to grow its `pinned` set, `memo` map, `markers`/`imply`
+    // vectors, and `Interner` fresh marker nodes, and then sort the marker table.
+    let n = 1_500usize;
+    let mut body = String::from("InverseObjectProperties(:r :ri)\n");
+    for i in 0..n {
+        body.push_str(&format!(
+            "SubClassOf(ObjectSomeValuesFrom(:r :F{i}) :H{i})\n\
+             SubClassOf(:K{i} ObjectAllValuesFrom(:ri :G{i}))\n"
+        ));
+    }
+    let axioms = doc(&body);
+    let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+    let prepare = |budget: Option<std::sync::Arc<Budget>>| -> (Interner, Axioms) {
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut outside = Vec::new();
+        for &k in &kinds {
+            if matches!(
+                k,
+                AxiomKind::InverseObjectProperties(..)
+                    | AxiomKind::SubClassOf(_, ClassExpression::ObjectAllValuesFrom(..))
+            ) {
+                outside.push(k);
+                index::intern_signature(k, &mut it);
+            } else {
+                let _ = index::normalize(k, &mut it, &mut ax);
+            }
+        }
+        let taken =
+            horn::normalize(&outside, &mut it, &mut ax, None, &|| false).expect("horn normalize");
+        assert!(taken.iter().all(|&t| t));
+        if let Some(b) = budget {
+            let base = it.bytes() + ax.bytes();
+            let _ = b.baseline(base);
+            it.ranges.begin(b);
+        }
+        (it, ax)
+    };
+
+    // 1. Uncapped index build succeeds, populates `body_exist`, charges peak growth, and
+    // releases all temporary scratch on exit.
+    let uncap = Budget::new(&Limits::default(), 0, None);
+    let (mut it, mut ax) = prepare(Some(uncap.clone()));
+    let base_before = it.bytes() + ax.bytes();
+    let ix = Index::build_for_run(&mut ax, &mut it, None, &|| false, false, None)
+        .expect("uncapped Horn index build must succeed");
+    let markers_len = ix.horn.as_ref().expect("horn index").body_exist.len();
+    assert_eq!(markers_len, n);
+    it.ranges.end();
+    assert_eq!(
+        uncap.retained_storage().1,
+        0,
+        "all temporary BodyExistRewriter scratch must be released after success"
+    );
+    let marker_table_bytes =
+        n * std::mem::size_of::<(index::Ex, (index::Role, index::Ex, index::Ex))>();
+    assert!(
+        uncap.peak() >= base_before + marker_table_bytes,
+        "peak {} must exceed base {base_before} + marker table {marker_table_bytes}",
+        uncap.peak()
+    );
+
+    // 2. Tight cap above base + roles/told setup but below BodyExistRewriter's allocations
+    // must fail cleanly with Halt::Memory and release all temporary scratch.
+    let tight_cap = base_before + marker_table_bytes / 2;
+    let tight_limits = Limits {
+        max_memory: Some(tight_cap),
+        ..Limits::default()
+    };
+    let tight = Budget::new(&tight_limits, 0, None);
+    let (mut it_t, mut ax_t) = prepare(Some(tight.clone()));
+    let err = Index::build_for_run(
+        &mut ax_t,
+        &mut it_t,
+        Some(tight_cap),
+        &|| false,
+        false,
+        None,
+    );
+    assert!(
+        matches!(err, Err(Halt::Memory(_))),
+        "expected Halt::Memory under tight budget {tight_cap}, got {:?}",
+        err.err()
+    );
+    it_t.ranges.end();
+    assert_eq!(
+        tight.retained_storage().1,
+        0,
+        "all temporary BodyExistRewriter scratch must be released after memory refusal"
+    );
+
+    // 3. Mid-run cancellation during BodyExistRewriter seeding / rewriting / sorting must
+    // return Halt::Stopped and release all temporary scratch. Build enough body
+    // existentials directly to cross `POLL_WORK` (65_536) inside `BodyExistRewriter`.
+    let n_cancel = 14_000usize;
+    let cancel_budget = Budget::new(&Limits::default(), 0, None);
+    let mut it_c = Interner::new();
+    let mut ax_c = Axioms::default();
+    let r_role = it_c.role(index::RoleName::Object(ObjectProperty::new(ex("rc"))));
+    let mut premises = Vec::with_capacity(n_cancel);
+    for i in 0..n_cancel {
+        let f = it_c.class(&Class::new(ex(&format!("Fc{i}"))));
+        let h = it_c.class(&Class::new(ex(&format!("Hc{i}"))));
+        let ex_node = it_c.node(index::Node::Exist(r_role, f));
+        ax_c.subs.push((ex_node, h));
+        let p = it_c.class(&Class::new(ex(&format!("Pc{i}"))));
+        premises.push(p);
+    }
+    ax_c.horn = Some(Box::new(horn::HornAx {
+        premises,
+        ..Default::default()
+    }));
+    let base_c = it_c.bytes() + ax_c.bytes();
+    let _ = cancel_budget.baseline(base_c);
+    it_c.ranges.begin(cancel_budget.clone());
+    let polls = Cell::new(0usize);
+    let stop_after = || {
+        let c = polls.get() + 1;
+        polls.set(c);
+        c >= 1
+    };
+    let err_c = Index::build_for_run(&mut ax_c, &mut it_c, None, &stop_after, false, None);
+    assert!(
+        matches!(err_c, Err(Halt::Stopped)),
+        "expected Halt::Stopped on cancellation, got {:?}",
+        err_c.err()
+    );
+    assert!(
+        polls.get() >= 1,
+        "stop callback must be polled during BodyExistRewriter and finalization"
+    );
+    it_c.ranges.end();
+    assert_eq!(
+        cancel_budget.retained_storage().1,
+        0,
+        "all temporary BodyExistRewriter scratch must be released after cancellation"
+    );
+}

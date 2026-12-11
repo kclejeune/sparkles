@@ -13615,35 +13615,10 @@ impl Saturation {
             let selected = projection
                 .as_ref()
                 .map_or(candidates.as_slice(), |(keys, _)| keys.as_slice());
-            let split_residuals: Vec<Option<AxiomKind>> = if selected
-                .iter()
-                .any(|k| index::split_named_one_of(k).is_some())
-            {
-                selected
-                    .iter()
-                    .map(|k| index::split_named_one_of(k).map(|s| s.residual()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let effective_selected_buf: Vec<&AxiomKind> = if split_residuals.is_empty() {
-                Vec::new()
-            } else {
-                selected
-                    .iter()
-                    .zip(&split_residuals)
-                    .map(|(k, res)| res.as_ref().unwrap_or(*k))
-                    .collect()
-            };
-            let dl_input = if effective_selected_buf.is_empty() {
-                selected
-            } else {
-                effective_selected_buf.as_slice()
-            };
             let stopped = std::cell::OnceCell::new();
             let absorb = self.dl_absorb_mode(limits);
-            let normalized = dl_norm::normalize(
-                dl_input,
+            let normalized = dl_norm::normalize_split(
+                selected,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
@@ -13821,33 +13796,8 @@ impl Saturation {
             self.horn_tried = true;
             // a Tier D normalization that took nothing may have interned into the interner
             self.begin_pairs(&ax, chain_ranges_bytes, limits)?;
-            let horn_split_residuals: Vec<Option<AxiomKind>> = if candidates
-                .iter()
-                .any(|k| index::split_named_one_of(k).is_some())
-            {
-                candidates
-                    .iter()
-                    .map(|k| index::split_named_one_of(k).map(|s| s.residual()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let horn_effective_buf: Vec<&AxiomKind> = if horn_split_residuals.is_empty() {
-                Vec::new()
-            } else {
-                candidates
-                    .iter()
-                    .zip(&horn_split_residuals)
-                    .map(|(k, res)| res.as_ref().unwrap_or(*k))
-                    .collect()
-            };
-            let horn_input = if horn_effective_buf.is_empty() {
-                candidates.as_slice()
-            } else {
-                horn_effective_buf.as_slice()
-            };
             let normalized = horn::normalize(
-                horn_input,
+                &candidates,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
@@ -14250,11 +14200,8 @@ impl Saturation {
         chain_ranged.extend(chain_origins.into_iter().flatten());
         let mut excluded = Vec::with_capacity(entries);
         for (i, (rule, message)) in outside {
-            let axiom = index::split_named_one_of(axioms[*i])
-                .map(|s| s.residual())
-                .unwrap_or_else(|| axioms[*i].clone());
             excluded.push(Excluded {
-                axiom,
+                axiom: axioms[*i].clone(),
                 gap: Gap::Outside {
                     rule: rule.clone(),
                     message: message.clone(),
@@ -15861,7 +15808,17 @@ impl Saturation {
                 // the tables' scratch is admitted beside the index before it is made
                 let scratch = horn::defer_scratch(n, &ix.roles);
                 let stopped = std::cell::RefCell::new(None);
-                let admitted_scratch = limits.max_memory.is_none_or(|m| {
+                let defer_cap = if horn && !disj {
+                    match (limits.max_memory, limits.horn_memory) {
+                        (Some(m), Some(h)) => Some(m.min(h)),
+                        (Some(m), None) => Some(m),
+                        (None, Some(h)) => Some(h),
+                        (None, None) => None,
+                    }
+                } else {
+                    limits.max_memory
+                };
+                let admitted_scratch = defer_cap.is_none_or(|m| {
                     self.index_bytes(&ix)
                         .saturating_add(held_bytes)
                         .saturating_add(scratch)
@@ -15885,7 +15842,7 @@ impl Saturation {
                 if self.horn_defer && ix.horn.as_ref().is_some_and(|h| h.defer.is_none()) {
                     self.defer_found_none = true;
                     return Err(Error::Memory {
-                        limit: limits.max_memory.unwrap_or(usize::MAX),
+                        limit: defer_cap.unwrap_or(usize::MAX),
                         used: 0,
                     });
                 }
@@ -17827,13 +17784,23 @@ impl Saturation {
                 counted: pending,
             });
         }
+        let horn_phase_limits = (horn && !disj && limits.horn_memory.is_some()).then(|| Limits {
+            max_memory: match (limits.max_memory, limits.horn_memory) {
+                (Some(m), Some(h)) => Some(m.min(h)),
+                (Some(m), None) => Some(m),
+                (None, Some(h)) => Some(h),
+                (None, None) => None,
+            },
+            ..limits.clone()
+        });
+        let phase_limits = horn_phase_limits.as_ref().unwrap_or(limits);
         let world_base = |stored, queued| {
-            if charge_fn.is_none() && limits.max_memory.is_none() {
+            if charge_fn.is_none() && phase_limits.max_memory.is_none() {
                 return Ok(stored);
             }
             saturate::live_memory(stored, queued, dynamic.as_ref(), dl_run.as_ref()).ok_or(
                 Error::Memory {
-                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                     used: usize::MAX,
                 },
             )
@@ -17871,11 +17838,11 @@ impl Saturation {
                     let candidate_mem = need.and_then(|n| totals.memory.checked_add(n));
                     let admitted = match (need, candidate_mem) {
                         (Some(n), Some(used))
-                            if limits.max_memory.is_none_or(|m| used <= m)
+                            if phase_limits.max_memory.is_none_or(|m| used <= m)
                                 && (charge_fn.is_none()
                                     || cover_memory(
                                         used,
-                                        limits.max_memory,
+                                        phase_limits.max_memory,
                                         charge_fn,
                                         &mut totals.paid,
                                     )) =>
@@ -18872,7 +18839,7 @@ impl Saturation {
                             || kept_worlds_in_totals > 0
                             || kept_el_aux_in_totals > 0);
                     let key_budget =
-                        match WorldBudget::start(limits, charge_fn, key_base, &mut totals) {
+                        match WorldBudget::start(phase_limits, charge_fn, key_base, &mut totals) {
                             Ok(b) => b,
                             Err(e) if can_shed_key && matches!(e, Error::Memory { .. }) => {
                                 #[cfg(test)]
@@ -18928,13 +18895,13 @@ impl Saturation {
                                             let merged_ok = if new_key_merges.is_empty() {
                                                 let next_mem =
                                                     totals.memory.saturating_add(deps_bytes);
-                                                if limits
+                                                if phase_limits
                                                     .max_memory
                                                     .is_none_or(|cap| next_mem <= cap)
                                                     && (charge_fn.is_none()
                                                         || cover_memory(
                                                             next_mem,
-                                                            limits.max_memory,
+                                                            phase_limits.max_memory,
                                                             charge_fn,
                                                             &mut totals.paid,
                                                         ))
@@ -18967,13 +18934,13 @@ impl Saturation {
                                                     .memory
                                                     .saturating_add(deps_bytes)
                                                     .saturating_add(realloc_buf);
-                                                if limits
+                                                if phase_limits
                                                     .max_memory
                                                     .is_none_or(|cap| peak_next <= cap)
                                                     && (charge_fn.is_none()
                                                         || cover_memory(
                                                             peak_next,
-                                                            limits.max_memory,
+                                                            phase_limits.max_memory,
                                                             charge_fn,
                                                             &mut totals.paid,
                                                         ))
@@ -19015,7 +18982,7 @@ impl Saturation {
                             key_budget.finish(&mut totals);
                             let err = key_budget.stopped().err().unwrap_or_else(|| match h {
                                 index::Halt::Memory(used) => Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used,
                                 },
                                 index::Halt::Stopped => {
@@ -19349,11 +19316,11 @@ impl Saturation {
                             if tick3(0) && clean_count > 0 {
                                 let admitted =
                                     totals.memory.checked_add(clean_keys_bound).filter(|&used| {
-                                        limits.max_memory.is_none_or(|m| used <= m)
+                                        phase_limits.max_memory.is_none_or(|m| used <= m)
                                             && (charge_fn.is_none()
                                                 || cover_memory(
                                                     used,
-                                                    limits.max_memory,
+                                                    phase_limits.max_memory,
                                                     charge_fn,
                                                     &mut totals.paid,
                                                 ))
@@ -19617,7 +19584,7 @@ impl Saturation {
                     let wb_start = world_base(totals.memory, pending).and_then(|b| {
                         #[cfg(test)]
                         el_test_hooks::record_phase3_world_base(b, universal_in_totals);
-                        WorldBudget::start(limits, charge_fn, b, &mut totals)
+                        WorldBudget::start(phase_limits, charge_fn, b, &mut totals)
                     });
                     let budget = match wb_start {
                         Ok(b) => Some(b),
@@ -19784,21 +19751,23 @@ impl Saturation {
                         let mut join_admitted = true;
                         let mut worlds_table_delta = 0usize;
                         if new_rows_count > 0 {
-                            let try_admit_join =
-                                |mem: usize, held: usize, paid: &mut usize| -> Option<usize> {
-                                    let grow = worlds_grow_peak?;
-                                    let base_now = world_base(mem, pending).ok()?;
-                                    let used = base_now.checked_add(held)?.checked_add(grow)?;
-                                    if limits.max_memory.is_some_and(|m| used > m) {
-                                        return None;
-                                    }
-                                    if charge_fn.is_some()
-                                        && !cover_memory(used, limits.max_memory, charge_fn, paid)
-                                    {
-                                        return None;
-                                    }
-                                    Some(used)
-                                };
+                            let try_admit_join = |mem: usize,
+                                                  held: usize,
+                                                  paid: &mut usize|
+                             -> Option<usize> {
+                                let grow = worlds_grow_peak?;
+                                let base_now = world_base(mem, pending).ok()?;
+                                let used = base_now.checked_add(held)?.checked_add(grow)?;
+                                if phase_limits.max_memory.is_some_and(|m| used > m) {
+                                    return None;
+                                }
+                                if charge_fn.is_some()
+                                    && !cover_memory(used, phase_limits.max_memory, charge_fn, paid)
+                                {
+                                    return None;
+                                }
+                                Some(used)
+                            };
                             let held_now = budget.held.load(Ordering::Relaxed).max(0) as usize;
                             let mut join_used =
                                 try_admit_join(totals.memory, held_now, &mut totals.paid);
@@ -19871,7 +19840,7 @@ impl Saturation {
                                 el_test_hooks::record_worlds_join_refused(attempted);
                                 drop(chunks);
                                 world_err.get_or_insert(Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used: attempted,
                                 });
                                 chunks = Vec::new();
@@ -19908,11 +19877,11 @@ impl Saturation {
                                     )
                                     .saturating_add(outer_bytes);
                                 let mut outer_vec = Vec::new();
-                                if limits.max_memory.is_none_or(|m| used_now <= m)
+                                if phase_limits.max_memory.is_none_or(|m| used_now <= m)
                                     && (charge_fn.is_none()
                                         || cover_memory(
                                             used_now,
-                                            limits.max_memory,
+                                            phase_limits.max_memory,
                                             charge_fn,
                                             &mut totals.paid,
                                         ))
@@ -19945,7 +19914,7 @@ impl Saturation {
                                     let Some(next_bytes) = world_bytes.checked_add(subs_bytes)
                                     else {
                                         world_err.get_or_insert(Error::Memory {
-                                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                                            limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                             used: usize::MAX,
                                         });
                                         break;
@@ -20230,21 +20199,23 @@ impl Saturation {
                         let worlds_grow_peak = self.worlds.grow_bound(new_rows_count);
                         let mut worlds_table_delta = 0usize;
                         if new_rows_count > 0 {
-                            let try_admit_join =
-                                |mem: usize, held: usize, paid: &mut usize| -> Option<usize> {
-                                    let grow = worlds_grow_peak?;
-                                    let base_now = world_base(mem, pending).ok()?;
-                                    let used = base_now.checked_add(held)?.checked_add(grow)?;
-                                    if limits.max_memory.is_some_and(|m| used > m) {
-                                        return None;
-                                    }
-                                    if charge_fn.is_some()
-                                        && !cover_memory(used, limits.max_memory, charge_fn, paid)
-                                    {
-                                        return None;
-                                    }
-                                    Some(used)
-                                };
+                            let try_admit_join = |mem: usize,
+                                                  held: usize,
+                                                  paid: &mut usize|
+                             -> Option<usize> {
+                                let grow = worlds_grow_peak?;
+                                let base_now = world_base(mem, pending).ok()?;
+                                let used = base_now.checked_add(held)?.checked_add(grow)?;
+                                if phase_limits.max_memory.is_some_and(|m| used > m) {
+                                    return None;
+                                }
+                                if charge_fn.is_some()
+                                    && !cover_memory(used, phase_limits.max_memory, charge_fn, paid)
+                                {
+                                    return None;
+                                }
+                                Some(used)
+                            };
                             let held_now = budget.held.load(Ordering::Relaxed).max(0) as usize;
                             let mut join_used =
                                 try_admit_join(totals.memory, held_now, &mut totals.paid);
@@ -24658,29 +24629,71 @@ fn normalize_axioms<'k>(
     gauge: Option<&Gauge>,
 ) -> Result<(), Error> {
     let mut told = 0usize;
-    let mut tell = |it: &Interner, out: &Normalized| -> Result<(), Error> {
+    fn tell_gauge(
+        gauge: Option<&Gauge>,
+        told: &mut usize,
+        it: &Interner,
+        ax: &Axioms,
+        extra: usize,
+        overflow: impl Fn() -> Error,
+    ) -> Result<(), Error> {
         if let Some(g) = gauge {
             // the chunk's interner, and room for what its merge adds
-            let now = it.bytes() + it.merge_bytes() + out.ax.rough_bytes();
-            let grown = now.saturating_sub(told);
-            told = told.max(now);
-            g.tell(grown)?;
+            let now = it
+                .bytes()
+                .checked_add(it.merge_bytes())
+                .and_then(|n| n.checked_add(ax.rough_bytes()))
+                .and_then(|n| n.checked_add(extra))
+                .ok_or_else(overflow)?;
+            let grown = now.saturating_sub(*told);
+            if grown > 0 {
+                *told = (*told).max(now);
+                g.tell(grown)?;
+            }
         }
         Ok(())
+    }
+    let overflow = || Error::Memory {
+        limit: limits.max_memory.unwrap_or(usize::MAX),
+        used: usize::MAX,
     };
     for (i, &k) in axioms.iter().enumerate() {
         if (at + i).is_multiple_of(POLL_AXIOMS) {
             poll(limits)?;
         }
         if i > 0 && i.is_multiple_of(GAUGE_AXIOMS) {
-            tell(it, out)?;
+            tell_gauge(gauge, &mut told, it, &out.ax, 0, overflow)?;
         }
         if !logical(k) {
             continue;
         }
         if is_outside[at + i] {
-            if index::split_named_one_of(k).is_some() {
-                let _ = index::normalize(k, it, &mut out.ax);
+            if let Some(split) = index::split_named_one_of_polled(k, &mut || poll(limits))? {
+                let mut admit_member =
+                    |it: &Interner, ax: &Axioms, extra: usize| -> Result<(), Error> {
+                        if gauge.is_some() {
+                            tell_gauge(gauge, &mut told, it, ax, extra, overflow)?;
+                        } else if let Some(b) = &it.ranges.budget {
+                            let live = it
+                                .bytes()
+                                .checked_add(ax.rough_bytes())
+                                .ok_or_else(overflow)?;
+                            b.refresh_base(live)?;
+                            if extra > 0 {
+                                b.charge_scratch(extra)?;
+                                b.release_scratch(extra);
+                            }
+                        }
+                        Ok(())
+                    };
+                index::normalize_named_one_of_split(
+                    &split,
+                    it,
+                    &mut out.ax,
+                    &mut admit_member,
+                    overflow,
+                    &mut || poll(limits),
+                )?;
                 it.ranges.check()?;
                 it.check_dt_stop(limits)?;
             } else {
@@ -24709,7 +24722,7 @@ fn normalize_axioms<'k>(
         it.ranges.check()?;
         it.check_dt_stop(limits)?;
     }
-    tell(it, out)
+    tell_gauge(gauge, &mut told, it, &out.ax, 0, overflow)
 }
 
 /// Normalizes the axioms of an edit that a kept OWL 2 EL run patches (roadmap item
@@ -43258,6 +43271,7 @@ Ontology(
         .unwrap()
         .axioms;
         let c_cls = Class::new("http://ex.org/iao#C");
+        let other_cls = Class::new("http://ex.org/iao#Other");
         let a1 = NamedIndividual::new("http://ex.org/iao#a1");
         let a2 = NamedIndividual::new("http://ex.org/iao#a2");
         let a3 = NamedIndividual::new("http://ex.org/iao#a3");
@@ -43288,8 +43302,11 @@ Ontology(
         }
 
         // 2. EL-only / Horn fallback still gives all listed members :C via EL split path,
-        // excludes only the residual SubClassOf(:C ObjectOneOf(:a1 :a2 :a3)), and keeps
-        // unrelated classes complete via bottom-locality coverage.
+        // preserves the original `EquivalentClasses(:C ObjectOneOf(..))` source axiom in
+        // `excluded` (so coverage and `dl_reduce::Reduction::outside_el` recognize it in
+        // the source ontology without miscounting it as taken), and soundly keeps
+        // consistency unknown under BOT/TOP locality because excluding `C ⊑ {a1, a2, a3}`
+        // alongside `C(a_i)` can hide an inconsistency.
         let mut k_el = Classifier::of(&base_axioms);
         let out_el = k_el
             .classify(&Limits {
@@ -43301,17 +43318,41 @@ Ontology(
         assert_eq!(out_el.stats.outside_el.global, 0);
         assert_eq!(out_el.stats.outside_el.taken, 0);
         assert_eq!(k_el.excluded().len(), 1);
-        assert!(
-            matches!(
-                &k_el.excluded()[0].axiom,
-                AxiomKind::SubClassOf(
-                    ClassExpression::Class(c),
-                    ClassExpression::ObjectOneOf(inds)
-                ) if c == &c_cls && inds.len() == 3
-            ),
-            "excluded residual must be SubClassOf(:C ObjectOneOf(..)), got {:?}",
-            k_el.excluded()
+        let orig_eq = base_axioms
+            .iter()
+            .find(|a| matches!(a.kind, AxiomKind::EquivalentClasses(_)))
+            .expect("source EquivalentClasses axiom");
+        assert_eq!(
+            &k_el.excluded()[0].axiom,
+            &orig_eq.kind,
+            "excluded entry must preserve the original EquivalentClasses source axiom identity"
         );
+        // Reduced-run statistics (`dl_reduce::Reduction::outside_el`) must match the
+        // excluded source axiom and report `taken == 0` rather than miscounting it as taken.
+        let base_kinds: Vec<&AxiomKind> = base_axioms.iter().map(|a| &a.kind).collect();
+        let mut stats_peak = 0usize;
+        let mut stats_paid = 0usize;
+        let stats_limits = Limits::default();
+        let mut stats_scratch = PostRunScratch {
+            base: 0,
+            peak: &mut stats_peak,
+            paid: &mut stats_paid,
+            limits: &stats_limits,
+            charge: None,
+            check_stop: false,
+            scratch: 0,
+        };
+        let reduced_stats =
+            dl_reduce::Reduction::outside_el(&base_kinds, &k_el.excluded(), &mut stats_scratch)
+                .unwrap();
+        assert_eq!(reduced_stats.disjunctive, 1);
+        assert_eq!(reduced_stats.global, 0);
+        assert_eq!(
+            reduced_stats.taken, 0,
+            "dl_reduce::Reduction::outside_el must not miscount excluded EquivalentClasses(C ObjectOneOf) as taken"
+        );
+        assert_eq!(out_el.consistency, Consistency::Unknown);
+        assert!(out_el.incomplete.contains(&other_cls));
         let real_el = k_el.realization().expect("el realization");
         for ind in [&a1, &a2, &a3] {
             let types = real_el
@@ -43326,6 +43367,62 @@ Ontology(
                 ind.as_str()
             );
         }
+
+        // 2b. Standalone bottom-local `SubClassOf(:C ObjectOneOf(:a1 :a2 :a3))` (without
+        // `ClassAssertion(:C :a_i)`) keeps unrelated `:Other` complete in EL-only mode.
+        let sub_only_axioms = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/iao#>)
+Ontology(
+  Declaration(Class(:C))
+  Declaration(Class(:Other))
+  Declaration(Class(:SubOther))
+  SubClassOf(:SubOther :Other)
+  SubClassOf(:C ObjectOneOf(:a1 :a2 :a3))
+)",
+        )
+        .unwrap()
+        .axioms;
+        let mut k_sub_el = Classifier::of(&sub_only_axioms);
+        let out_sub_el = k_sub_el
+            .classify(&Limits {
+                el_only: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(out_sub_el.consistency, Consistency::Consistent);
+        assert!(
+            !out_sub_el.incomplete.contains(&other_cls),
+            "unrelated :Other must be complete when standalone SubClassOf(:C ObjectOneOf) is excluded"
+        );
+        assert!(out_sub_el.incomplete.contains(&c_cls));
+
+        // 2c. Soundness check: `C ≡ {a1, a2}` + `C ⊑ ∃r.C` + `Transitive(r)` +
+        // `Irreflexive(r)` is inconsistent, whereas EL-only leaves `C ≡ {a1, a2}` out
+        // and cannot soundly mark `:Other` complete.
+        let killer_axioms = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/iao#>)
+Ontology(
+  Declaration(Class(:C))
+  Declaration(Class(:Other))
+  Declaration(Class(:SubOther))
+  SubClassOf(:SubOther :Other)
+  EquivalentClasses(:C ObjectOneOf(:a1 :a2))
+  SubClassOf(:C ObjectSomeValuesFrom(:r :C))
+  TransitiveObjectProperty(:r)
+  IrreflexiveObjectProperty(:r)
+)",
+        )
+        .unwrap()
+        .axioms;
+        let mut k_killer_el = Classifier::of(&killer_axioms);
+        let out_killer_el = k_killer_el
+            .classify(&Limits {
+                el_only: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(out_killer_el.consistency, Consistency::Unknown);
+        assert!(out_killer_el.incomplete.contains(&other_cls));
 
         // 3. Adding C(b) + DifferentIndividuals(b, a_i) yields inconsistency.
         let extra_inconsistent = crate::ofn_read::parse(
@@ -43388,6 +43485,90 @@ Ontology(
         let mut kg = Classifier::of(&global_axioms);
         let out_g = kg.classify(&Limits::default()).unwrap();
         assert_eq!(out_g.stats.outside_el.global, 1);
+    }
+
+    #[test]
+    fn iao_split_named_one_of_wide_enum_admits_budget_and_polls_cancel() {
+        // Wide `EquivalentClasses(:C ObjectOneOf(:a0 ... :a1999))` enumeration tests
+        // pre-admission and cooperative cancellation while scanning and emitting member
+        // rows without unbudgeted candidate staging vectors.
+        let n_members = 2_000usize;
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/iao_wide#>)\n\
+Ontology(\n\
+  Declaration(Class(:C))\n\
+  EquivalentClasses(:C ObjectOneOf(",
+        );
+        for i in 0..n_members {
+            ofn.push_str(&format!(" :a{i}"));
+        }
+        ofn.push_str("))\n)\n");
+        let axioms = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // 1. Uncapped EL-only run succeeds and assigns :C to every member.
+        let mut sat_ok = Saturation::new();
+        let out_ok = sat_ok
+            .classify(
+                &kinds,
+                None,
+                &Limits {
+                    el_only: true,
+                    threads: 1,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        assert!(out_ok.stats.peak_memory > n_members * 12);
+
+        // 2. Tight memory cap below the wide member emission growth stops with Error::Memory
+        // before allocating all member rows (both serial and multi-threaded paths).
+        let tight_cap = (out_ok.stats.peak_memory / 6).max(16 * 1024);
+        for threads in [1, 2] {
+            let mut sat_tight = Saturation::new();
+            let err = sat_tight.classify(
+                &kinds,
+                None,
+                &Limits {
+                    el_only: true,
+                    threads,
+                    max_memory: Some(tight_cap),
+                    ..Limits::default()
+                },
+            );
+            assert!(
+                matches!(err, Err(Error::Memory { .. })),
+                "expected Error::Memory on wide ObjectOneOf under cap={tight_cap} (threads={threads}), got {:?}",
+                err.err()
+            );
+        }
+
+        // 3. Cancellation polled mid-way through scanning/emitting the wide enumeration
+        // returns Error::Cancelled promptly.
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_cb = polls.clone();
+        let mut sat_cancel = Saturation::new();
+        let err_cancel = sat_cancel.classify(
+            &kinds,
+            None,
+            &Limits {
+                el_only: true,
+                threads: 1,
+                cancelled: Some(std::sync::Arc::new(move || {
+                    polls_cb.fetch_add(1, Ordering::Relaxed) >= 8
+                })),
+                ..Limits::default()
+            },
+        );
+        assert!(
+            matches!(err_cancel, Err(Error::Cancelled)),
+            "expected Error::Cancelled during wide ObjectOneOf split, got {:?}",
+            err_cancel.err()
+        );
+        assert!(
+            polls.load(Ordering::Relaxed) >= 8,
+            "cancellation must be polled while scanning/emitting wide ObjectOneOf members"
+        );
     }
 
     #[test]
@@ -43571,6 +43752,144 @@ Ontology(
             dl_cap,
             HORN_MEMORY_FLOOR.max(dl_allowance_base.saturating_mul(HORN_MEMORY_FACTOR)),
             "Tier D allowance must remain independent of Limits::horn_memory"
+        );
+    }
+
+    #[test]
+    fn horn_memory_enforced_in_phase2_key_merges_phase3_worlds_and_defer_preflight() {
+        // Horn ontology with individuals, `HasKey`, and transitive universals so that:
+        // - Phase 1 builds the Horn saturation contexts,
+        // - Phase 2 runs `world::key_merges` (guarded by `WorldBudget`),
+        // - Phase 3 runs world construction for classes reaching individuals (guarded by
+        //   `WorldBudget`), and
+        // - `horn::defer_states` preflight runs when deferred-state retry triggers.
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/hmem_p23#>)\n\
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+Ontology(\n\
+  TransitiveObjectProperty(:p)\n\
+  InverseObjectProperties(:p :pi)\n\
+  HasKey(:Item (:k) ())\n\
+  SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Item) :HasAnyItem)\n",
+        );
+        for i in 0..80 {
+            ofn.push_str(&format!(
+                "  ClassAssertion(:Item :a{i})\n\
+                 ClassAssertion(:Item :b{i})\n\
+                 ObjectPropertyAssertion(:k :a{i} :v{i})\n\
+                 ObjectPropertyAssertion(:k :b{i} :v{i})\n\
+                 SubClassOf(:W{i} ObjectSomeValuesFrom(:p ObjectOneOf(:a{i})))\n\
+                 SubClassOf(:W{i} ObjectAllValuesFrom(:p :R{i}))\n\
+                 SubClassOf(:R{i} ObjectAllValuesFrom(:pi :S{i}))\n"
+            ));
+        }
+        ofn.push_str(")\n");
+        let axioms = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // 1. Baseline uncapped run exercises Phase 2 key merges + Phase 3 worlds cleanly.
+        let base_limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut sat_full = Saturation::new();
+        let out_full = sat_full.classify(&kinds, None, &base_limits).unwrap();
+        assert_eq!(out_full.stats.tier, Tier::Horn);
+        assert!(!out_full.stats.horn_over_budget);
+        assert!(
+            out_full.stats.worlds_run > 0,
+            "fixture must exercise Phase 3 worlds (got worlds_run=0)"
+        );
+        let full_peak = out_full.stats.peak_memory;
+
+        // Capture Phase 2 key-merge base/peak and Phase 3 world base via `el_test_hooks`.
+        let mut sat_probe = Saturation::new();
+        let (_, probe_counts) =
+            el_test_hooks::with_counts(|| sat_probe.classify(&kinds, None, &base_limits).unwrap());
+        let p2_base = probe_counts.phase2_key_base;
+        let p2_peak = probe_counts.phase2_key_peak;
+        let p3_base = probe_counts.phase3_world_base;
+        assert!(p2_peak > 0, "fixture must exercise Phase 2 key merging");
+        assert!(
+            p3_base > 0,
+            "fixture must exercise Phase 3 world construction"
+        );
+
+        // 2a. Setting `horn_memory` between Phase 2 key base and Phase 2 key peak (with
+        // `max_memory: None`) must be enforced by Phase 2 `WorldBudget`.
+        let p2_tight_cap = p2_base.saturating_add(p2_peak.saturating_sub(p2_base) / 2);
+        if p2_tight_cap < p2_peak {
+            let mut sat_p2 = Saturation::new();
+            let (out_p2, p2_counts) = el_test_hooks::with_counts(|| {
+                sat_p2
+                    .classify(
+                        &kinds,
+                        None,
+                        &Limits {
+                            max_memory: None,
+                            horn_memory: Some(p2_tight_cap),
+                            ..base_limits.clone()
+                        },
+                    )
+                    .unwrap()
+            });
+            assert!(
+                out_p2.stats.horn_over_budget || out_p2.stats.horn_deferred,
+                "Phase 2 WorldBudget must enforce Limits::horn_memory={p2_tight_cap} even when max_memory is None (refusals={})",
+                p2_counts.phase2_key_refusals
+            );
+        }
+
+        // 2b. Setting `horn_memory` strictly below `full_peak` (at Phase 3 world base + 16,
+        // with `max_memory: None`) must be enforced during Phase 3 `WorldBudget` and trigger
+        // Horn fallback rather than silently ignoring `horn_memory` because `limits.max_memory`
+        // is `None`.
+        let p3_tight_cap = p3_base.saturating_add(16);
+        assert!(
+            p3_tight_cap < full_peak,
+            "tight Phase 3 cap {p3_tight_cap} must lie below full_peak {full_peak}"
+        );
+        let mut sat_p3 = Saturation::new();
+        let out_p3 = sat_p3
+            .classify(
+                &kinds,
+                None,
+                &Limits {
+                    max_memory: None,
+                    horn_memory: Some(p3_tight_cap),
+                    ..base_limits.clone()
+                },
+            )
+            .unwrap();
+        assert!(
+            out_p3.stats.horn_over_budget || out_p3.stats.horn_deferred,
+            "Phase 3 WorldBudget must enforce Limits::horn_memory={p3_tight_cap} even when max_memory is None"
+        );
+
+        // 3. Deferred-state preflight check (`horn::defer_states`) must also respect
+        // `Limits::horn_memory` when `max_memory: None`: when `index_bytes + defer_scratch`
+        // exceeds `horn_memory`, preflight declines deferring and falls back to EL instead
+        // of allocating deferred-state tables unguarded.
+        let mut sat_defer = Saturation::new();
+        let out_defer = horn::with_defer_states(horn::DeferStates::Always, || {
+            sat_defer.classify(
+                &kinds,
+                None,
+                &Limits {
+                    max_memory: None,
+                    horn_memory: Some(1),
+                    ..base_limits.clone()
+                },
+            )
+        })
+        .unwrap();
+        assert!(
+            out_defer.stats.horn_over_budget,
+            "deferred-state preflight must respect Limits::horn_memory=1 and fall back to EL"
+        );
+        assert!(
+            !out_defer.stats.horn_deferred,
+            "declined deferred-state preflight must not report horn_deferred"
         );
     }
 }

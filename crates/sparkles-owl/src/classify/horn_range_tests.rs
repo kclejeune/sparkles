@@ -485,3 +485,141 @@ EquivalentClasses(:HasQD ObjectSomeValuesFrom(:p1 ObjectSomeValuesFrom(:p2 Objec
     assert_eq!(n_rm, want_n_rm);
     assert_eq!(n_rm, 0);
 }
+
+#[test]
+fn horn_range_uncovered_auto_admits_budget_polls_cancel_and_releases_scratch() {
+    use super::horn;
+    use super::index::{self, Axioms, Halt, Interner};
+    use super::numeric::Budget;
+    use std::cell::Cell;
+
+    // Many chains `p_i ∘ q_i ⊑ r` × many `Range(r, C_j)` axioms (with `q_i` uncovered)
+    // create a large `outputs` product `(u, q_i, C_j)` and `label_uncovered` cache inside
+    // range normalization.
+    let n_chains = 64usize;
+    let n_ranges = 96usize;
+    let mut ofn = String::from(
+        "Prefix(:=<http://ex.org/rng_budget#>)\n\
+Ontology(\n\
+  InverseObjectProperties(:r :ri)\n",
+    );
+    for i in 0..n_chains {
+        ofn.push_str(&format!(
+            "  SubObjectPropertyOf(ObjectPropertyChain(:p{i} :q{i}) :r)\n"
+        ));
+    }
+    for j in 0..n_ranges {
+        ofn.push_str(&format!("  ObjectPropertyRange(:r :C{j})\n"));
+    }
+    ofn.push_str(")\n");
+    let doc = ofn_read::parse(&ofn).unwrap();
+    let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+
+    let prepare = |budget: Option<std::sync::Arc<Budget>>| -> (Interner, Axioms, Vec<&AxiomKind>) {
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut outside = Vec::new();
+        for &k in &kinds {
+            if matches!(
+                k,
+                AxiomKind::InverseObjectProperties(..)
+                    | AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _)
+            ) {
+                outside.push(k);
+                index::intern_signature(k, &mut it);
+            } else {
+                let _ = index::normalize(k, &mut it, &mut ax);
+            }
+        }
+        if let Some(b) = budget {
+            let base = it.bytes() + ax.bytes();
+            let _ = b.baseline(base);
+            b.begin_pairs(base);
+            it.ranges.begin(b);
+        }
+        (it, ax, outside)
+    };
+
+    // 1. Bounded generous run succeeds, charges the uncovered range-automaton peak, and
+    // leaves zero residual pair scratch held when finished.
+    let generous_limits = Limits {
+        max_memory: Some(64 * 1024 * 1024),
+        ..Limits::default()
+    };
+    let uncap = Budget::new(&generous_limits, 0, None);
+    let (mut it, mut ax, outside) = prepare(Some(uncap.clone()));
+    let base_before = it.bytes() + ax.bytes();
+    let taken = horn::normalize(
+        &outside,
+        &mut it,
+        &mut ax,
+        generous_limits.max_memory,
+        &|| false,
+    )
+    .expect("generous-budget range normalization must succeed");
+    assert!(taken.iter().all(|&t| t));
+    uncap.end_pairs();
+    it.ranges.end();
+    assert_eq!(
+        uncap.retained_storage().1,
+        0,
+        "all temporary range-automaton scratch must be released after success"
+    );
+    let expected_outputs =
+        n_chains * n_ranges * std::mem::size_of::<(u32, index::Role, index::Ex)>();
+    assert!(
+        uncap.peak() >= base_before + expected_outputs,
+        "peak {} must cover base {base_before} + outputs ({expected_outputs})",
+        uncap.peak()
+    );
+
+    // 2. Tight cap above base + NFA setup but below `base + outputs` must refuse BEFORE
+    // allocating the full `outputs` product and release all temporary scratch on error.
+    let tight_cap = base_before + expected_outputs / 2;
+    let tight_limits = Limits {
+        max_memory: Some(tight_cap),
+        ..Limits::default()
+    };
+    let tight = Budget::new(&tight_limits, 0, None);
+    let (mut it_t, mut ax_t, outside_t) = prepare(Some(tight.clone()));
+    let err = horn::normalize(&outside_t, &mut it_t, &mut ax_t, Some(tight_cap), &|| false);
+    assert!(
+        matches!(err, Err(Halt::Memory(_))),
+        "expected Halt::Memory under tight budget {tight_cap}, got {err:?}"
+    );
+    tight.end_pairs();
+    it_t.ranges.end();
+    assert_eq!(
+        tight.retained_storage().1,
+        0,
+        "all temporary range-automaton scratch must be released after memory refusal"
+    );
+
+    // 3. Mid-run cancellation during output assembly / sorting must stop promptly with
+    // Halt::Stopped and release all temporary scratch.
+    let cancel_budget = Budget::new(&Limits::default(), 0, None);
+    let (mut it_c, mut ax_c, outside_c) = prepare(Some(cancel_budget.clone()));
+    let polls = Cell::new(0usize);
+    let stop_after = || {
+        let n = polls.get() + 1;
+        polls.set(n);
+        n >= 3
+    };
+    let err_c = horn::normalize(&outside_c, &mut it_c, &mut ax_c, None, &stop_after);
+    assert_eq!(
+        err_c,
+        Err(Halt::Stopped),
+        "cancellation during uncovered range normalization must return Halt::Stopped"
+    );
+    assert!(
+        polls.get() >= 3,
+        "stop callback must be polled during range normalization"
+    );
+    cancel_budget.end_pairs();
+    it_c.ranges.end();
+    assert_eq!(
+        cancel_budget.retained_storage().1,
+        0,
+        "all temporary range-automaton scratch must be released after cancellation"
+    );
+}
