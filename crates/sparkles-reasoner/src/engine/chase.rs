@@ -565,26 +565,13 @@ fn collect_frontiers(
     Ok((frontiers, held))
 }
 
-#[inline]
-fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
-    cmp_term_id_depth(terms, a, b, 0)
-}
-
-fn cmp_u64_slice_canonical(terms: &Terms, a: &[u8], b: &[u8], depth: usize) -> CmpOrdering {
-    let (wa, _) = a.as_chunks::<8>();
-    let (wb, _) = b.as_chunks::<8>();
-    for (xa, xb) in wa.iter().zip(wb.iter()) {
-        let ord = cmp_term_id_depth(
-            terms,
-            u64::from_le_bytes(*xa),
-            u64::from_le_bytes(*xb),
-            depth + 1,
-        );
-        if ord != CmpOrdering::Equal {
-            return ord;
-        }
-    }
-    wa.len().cmp(&wb.len()).then_with(|| a.cmp(b))
+enum CmpTask<'t> {
+    Term(u64, u64),
+    Slice {
+        a: &'t [u8],
+        b: &'t [u8],
+        pos: usize,
+    },
 }
 
 fn local_rank(t: Option<&LocalTerm>) -> u8 {
@@ -598,7 +585,23 @@ fn local_rank(t: Option<&LocalTerm>) -> u8 {
     }
 }
 
-fn cmp_keyed_bnode(terms: &Terms, ka: &[u8], kb: &[u8], depth: usize) -> CmpOrdering {
+/// Canonical, thread-count-independent comparator over term IDs using an explicit
+/// iterative stack (no arbitrary recursion depth cutoff). Terms form an append-only DAG,
+/// so every nested local reference has a strictly smaller local payload and termination is
+/// guaranteed.
+fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
+    if a == b {
+        return CmpOrdering::Equal;
+    }
+    let la = Id(a).tag() == Tag::Local;
+    let lb = Id(b).tag() == Tag::Local;
+    match (la, lb) {
+        (false, false) => return a.cmp(&b),
+        (false, true) => return CmpOrdering::Less,
+        (true, false) => return CmpOrdering::Greater,
+        (true, true) => {}
+    }
+
     let kind_of = |k: &[u8]| -> u8 {
         if k.starts_with(SKOLEM_BNODE) {
             0
@@ -608,84 +611,133 @@ fn cmp_keyed_bnode(terms: &Terms, ka: &[u8], kb: &[u8], depth: usize) -> CmpOrde
             2
         }
     };
-    let (ta, tb) = (kind_of(ka), kind_of(kb));
-    if ta != tb {
-        return ta.cmp(&tb);
-    }
-    match ta {
-        0 => cmp_u64_slice_canonical(
-            terms,
-            &ka[SKOLEM_BNODE.len()..],
-            &kb[SKOLEM_BNODE.len()..],
-            depth,
-        ),
-        1 => {
-            let ra = &ka[CHASE_NULL.len()..];
-            let rb = &kb[CHASE_NULL.len()..];
-            if ra.len() >= 16 && rb.len() >= 16 {
-                let rule_a = u64::from_le_bytes(ra[0..8].try_into().unwrap());
-                let rule_b = u64::from_le_bytes(rb[0..8].try_into().unwrap());
-                let ex_a = u64::from_le_bytes(ra[8..16].try_into().unwrap());
-                let ex_b = u64::from_le_bytes(rb[8..16].try_into().unwrap());
-                (rule_a, ex_a)
-                    .cmp(&(rule_b, ex_b))
-                    .then_with(|| cmp_u64_slice_canonical(terms, &ra[16..], &rb[16..], depth))
-            } else {
-                ka.cmp(kb)
+
+    let mut stack: SmallVec<[CmpTask<'_>; 32]> = SmallVec::new();
+    stack.push(CmpTask::Term(a, b));
+
+    while let Some(task) = stack.pop() {
+        match task {
+            CmpTask::Term(x, y) => {
+                if x == y {
+                    continue;
+                }
+                let lx = Id(x).tag() == Tag::Local;
+                let ly = Id(y).tag() == Tag::Local;
+                match (lx, ly) {
+                    (false, false) => return x.cmp(&y),
+                    (false, true) => return CmpOrdering::Less,
+                    (true, false) => return CmpOrdering::Greater,
+                    (true, true) => {}
+                }
+                let tx = terms.local_ref(x);
+                let ty = terms.local_ref(y);
+                let rank_ord = local_rank(tx).cmp(&local_rank(ty));
+                if rank_ord != CmpOrdering::Equal {
+                    return rank_ord;
+                }
+                match (tx, ty) {
+                    (Some(LocalTerm::Key(kx)), Some(LocalTerm::Key(ky)))
+                    | (Some(LocalTerm::RuleBNode(kx)), Some(LocalTerm::RuleBNode(ky))) => {
+                        let ord = kx.cmp(ky);
+                        if ord != CmpOrdering::Equal {
+                            return ord;
+                        }
+                    }
+                    (Some(LocalTerm::KeyedBNode(kx)), Some(LocalTerm::KeyedBNode(ky))) => {
+                        let (kind_x, kind_y) = (kind_of(kx), kind_of(ky));
+                        if kind_x != kind_y {
+                            return kind_x.cmp(&kind_y);
+                        }
+                        match kind_x {
+                            0 => stack.push(CmpTask::Slice {
+                                a: &kx[SKOLEM_BNODE.len()..],
+                                b: &ky[SKOLEM_BNODE.len()..],
+                                pos: 0,
+                            }),
+                            1 => {
+                                let rx = &kx[CHASE_NULL.len()..];
+                                let ry = &ky[CHASE_NULL.len()..];
+                                if rx.len() >= 16 && ry.len() >= 16 {
+                                    let rule_x = u64::from_le_bytes(rx[0..8].try_into().unwrap());
+                                    let rule_y = u64::from_le_bytes(ry[0..8].try_into().unwrap());
+                                    let ex_x = u64::from_le_bytes(rx[8..16].try_into().unwrap());
+                                    let ex_y = u64::from_le_bytes(ry[8..16].try_into().unwrap());
+                                    let hdr_ord = (rule_x, ex_x).cmp(&(rule_y, ex_y));
+                                    if hdr_ord != CmpOrdering::Equal {
+                                        return hdr_ord;
+                                    }
+                                    stack.push(CmpTask::Slice {
+                                        a: &rx[16..],
+                                        b: &ry[16..],
+                                        pos: 0,
+                                    });
+                                } else {
+                                    let ord = kx.cmp(ky);
+                                    if ord != CmpOrdering::Equal {
+                                        return ord;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let ord = kx.cmp(ky);
+                                if ord != CmpOrdering::Equal {
+                                    return ord;
+                                }
+                            }
+                        }
+                    }
+                    (Some(LocalTerm::Tail(kx)), Some(LocalTerm::Tail(ky))) => {
+                        if let (Some(rx), Some(ry)) = (kx.strip_prefix(TAIL), ky.strip_prefix(TAIL))
+                            && rx.len() >= 8
+                            && ry.len() >= 8
+                        {
+                            stack.push(CmpTask::Slice {
+                                a: rx,
+                                b: ry,
+                                pos: 0,
+                            });
+                        } else {
+                            let ord = kx.cmp(ky);
+                            if ord != CmpOrdering::Equal {
+                                return ord;
+                            }
+                        }
+                    }
+                    _ => return x.cmp(&y),
+                }
+            }
+            CmpTask::Slice {
+                a: sa,
+                b: sb,
+                mut pos,
+            } => {
+                let (wa, ta) = sa.as_chunks::<8>();
+                let (wb, tb) = sb.as_chunks::<8>();
+                let min_len = wa.len().min(wb.len());
+                let mut pushed = false;
+                while pos < min_len {
+                    let xa = u64::from_le_bytes(wa[pos]);
+                    let xb = u64::from_le_bytes(wb[pos]);
+                    pos += 1;
+                    if xa != xb {
+                        if pos < wa.len() || pos < wb.len() || !ta.is_empty() || !tb.is_empty() {
+                            stack.push(CmpTask::Slice { a: sa, b: sb, pos });
+                        }
+                        stack.push(CmpTask::Term(xa, xb));
+                        pushed = true;
+                        break;
+                    }
+                }
+                if !pushed {
+                    let ord = wa.len().cmp(&wb.len()).then_with(|| ta.cmp(tb));
+                    if ord != CmpOrdering::Equal {
+                        return ord;
+                    }
+                }
             }
         }
-        _ => ka.cmp(kb),
     }
-}
-
-fn cmp_tail_key(terms: &Terms, ka: &[u8], kb: &[u8], depth: usize) -> CmpOrdering {
-    let (Some(ra), Some(rb)) = (ka.strip_prefix(TAIL), kb.strip_prefix(TAIL)) else {
-        return ka.cmp(kb);
-    };
-    if ra.len() >= 8 && rb.len() >= 8 {
-        let rel_a = u64::from_le_bytes(ra[0..8].try_into().unwrap());
-        let rel_b = u64::from_le_bytes(rb[0..8].try_into().unwrap());
-        rel_a
-            .cmp(&rel_b)
-            .then_with(|| cmp_u64_slice_canonical(terms, &ra[8..], &rb[8..], depth))
-    } else {
-        ka.cmp(kb)
-    }
-}
-
-fn cmp_term_id_depth(terms: &Terms, a: u64, b: u64, depth: usize) -> CmpOrdering {
-    if a == b {
-        return CmpOrdering::Equal;
-    }
-    if depth >= 32 {
-        return a.cmp(&b);
-    }
-    let la = Id(a).tag() == Tag::Local;
-    let lb = Id(b).tag() == Tag::Local;
-    match (la, lb) {
-        (false, false) => a.cmp(&b),
-        (false, true) => CmpOrdering::Less,
-        (true, false) => CmpOrdering::Greater,
-        (true, true) => {
-            let ta = terms.local_ref(a);
-            let tb = terms.local_ref(b);
-            let rank_ord = local_rank(ta).cmp(&local_rank(tb));
-            if rank_ord != CmpOrdering::Equal {
-                return rank_ord;
-            }
-            match (ta, tb) {
-                (Some(LocalTerm::Key(ka)), Some(LocalTerm::Key(kb)))
-                | (Some(LocalTerm::RuleBNode(ka)), Some(LocalTerm::RuleBNode(kb))) => ka.cmp(kb),
-                (Some(LocalTerm::KeyedBNode(ka)), Some(LocalTerm::KeyedBNode(kb))) => {
-                    cmp_keyed_bnode(terms, ka, kb, depth)
-                }
-                (Some(LocalTerm::Tail(ka)), Some(LocalTerm::Tail(kb))) => {
-                    cmp_tail_key(terms, ka, kb, depth)
-                }
-                _ => a.cmp(&b),
-            }
-        }
-    }
+    CmpOrdering::Equal
 }
 
 #[inline]
@@ -732,19 +784,32 @@ fn filter_unsatisfied_frontiers(
             .par_iter()
             .zip(satisfied.par_iter_mut())
             .for_each(|(f, slot)| {
-                if abort.load(Ordering::Relaxed) || limits.stopped() {
-                    abort.store(true, Ordering::Relaxed);
+                if abort.load(Ordering::Acquire) {
+                    return;
+                }
+                if limits.stopped() {
+                    {
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(limits.stop_error());
+                        }
+                    }
+                    abort.store(true, Ordering::Release);
                     return;
                 }
                 let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
                 match probe.has_witness(f) {
-                    Ok(yes) => *slot = u8::from(yes),
+                    Ok(ProbeOutcome::Satisfied) => *slot = 1,
+                    Ok(ProbeOutcome::Unsatisfied) => *slot = 0,
+                    Ok(ProbeOutcome::PeerAborted) => {}
                     Err(e) => {
-                        abort.store(true, Ordering::Relaxed);
-                        let mut guard = first_err.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(e);
+                        {
+                            let mut guard = first_err.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
                         }
+                        abort.store(true, Ordering::Release);
                     }
                 }
             });
@@ -760,13 +825,16 @@ fn filter_unsatisfied_frontiers(
                 return Err(limits.stop_error());
             }
             let mut probe = WitnessProbe::new(g, terms, cr, &abort, limits);
-            let yes = probe
+            match probe
                 .has_witness(f)
                 .map_err(|e| match BudgetFailure::from_anyhow(&e) {
                     Some(m) => memory(m),
                     None => e,
-                })?;
-            *slot = u8::from(yes);
+                })? {
+                ProbeOutcome::Satisfied => *slot = 1,
+                ProbeOutcome::Unsatisfied => *slot = 0,
+                ProbeOutcome::PeerAborted => return Err(limits.stop_error()),
+            }
         }
     }
 
@@ -854,16 +922,19 @@ struct ProbeFrame<'g> {
 }
 
 impl ProbeFrame<'_> {
-    fn new(idx: usize, iter: FrameIter<'_>) -> ProbeFrame<'_> {
-        let cursor_extra_bytes = match &iter {
-            FrameIter::Rel1 { cursor, .. }
-            | FrameIter::Rel2 { cursor, .. }
-            | FrameIter::RelNTailBound { cursor, .. }
-            | FrameIter::RelNScan { cursor, .. } => cursor.spilled_bytes(),
-            FrameIter::Triple { derived, .. } => {
-                derived.as_ref().map_or(0, CandsCursor::spilled_bytes)
+    fn new(idx: usize, cursor_extra_bytes: usize, iter: FrameIter<'_>) -> ProbeFrame<'_> {
+        debug_assert_eq!(
+            cursor_extra_bytes,
+            match &iter {
+                FrameIter::Rel1 { cursor, .. }
+                | FrameIter::Rel2 { cursor, .. }
+                | FrameIter::RelNTailBound { cursor, .. }
+                | FrameIter::RelNScan { cursor, .. } => cursor.spilled_bytes(),
+                FrameIter::Triple { derived, .. } => {
+                    derived.as_ref().map_or(0, CandsCursor::spilled_bytes)
+                }
             }
-        };
+        );
         ProbeFrame {
             idx,
             newly: SmallVec::new(),
@@ -874,6 +945,25 @@ impl ProbeFrame<'_> {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    Satisfied,
+    Unsatisfied,
+    /// A peer worker already published an error and aborted the parallel witness batch.
+    PeerAborted,
+}
+
+#[derive(Debug)]
+struct PeerAbortError;
+
+impl std::fmt::Display for PeerAbortError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("witness probe aborted by peer worker")
+    }
+}
+
+impl std::error::Error for PeerAbortError {}
 
 enum EnterOutcome {
     Matched,
@@ -893,10 +983,8 @@ fn push_probe_frame<'g>(
     frame: ProbeFrame<'g>,
 ) -> Result<(), BudgetFailure> {
     let extra = frame.cursor_extra_bytes;
-    if extra > 0 {
-        held.try_grow(extra)?;
-    }
     if let Err(e) = reserve_vec_charged(stack, held, 1) {
+        drop(frame);
         if extra > 0 {
             held.shrink(extra.min(held.bytes()));
         }
@@ -906,20 +994,52 @@ fn push_probe_frame<'g>(
     Ok(())
 }
 
-fn sync_newly_charge(frame: &mut ProbeFrame<'_>, held: &mut Held) -> Result<(), BudgetFailure> {
-    let live = if frame.newly.spilled() {
-        frame.newly.capacity().saturating_mul(size_of::<usize>())
-    } else {
-        0
-    };
-    if live > frame.newly_extra_bytes {
-        held.try_grow(live - frame.newly_extra_bytes)?;
-        frame.newly_extra_bytes = live;
-    } else if live < frame.newly_extra_bytes {
-        held.shrink((frame.newly_extra_bytes - live).min(held.bytes()));
-        frame.newly_extra_bytes = live;
+#[inline(always)]
+fn push_newly_charged(
+    newly: &mut SmallVec<[usize; 4]>,
+    newly_extra_bytes: &mut usize,
+    held: &mut Held,
+    x: usize,
+) -> Result<(), BudgetFailure> {
+    if newly.len() == newly.capacity() {
+        let old_bytes = *newly_extra_bytes;
+        let next = newly.capacity().saturating_mul(2).max(8);
+        let next_bytes = next
+            .checked_mul(size_of::<usize>())
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        held.try_grow(next_bytes)?;
+        newly.reserve_exact(next - newly.len());
+        if old_bytes > 0 {
+            held.shrink(old_bytes.min(held.bytes()));
+        }
+        let actual = newly.capacity().saturating_mul(size_of::<usize>());
+        *newly_extra_bytes = next_bytes;
+        if actual > next_bytes {
+            held.grow(actual - next_bytes)?;
+            *newly_extra_bytes = actual;
+        }
     }
+    newly.push(x);
     Ok(())
+}
+
+#[inline(always)]
+fn clear_newly(
+    newly: &mut SmallVec<[usize; 4]>,
+    newly_extra_bytes: &mut usize,
+    b: &mut [u64],
+    held: &mut Held,
+) {
+    for &v in newly.iter() {
+        b[v] = 0;
+    }
+    if *newly_extra_bytes > 0 {
+        *newly = SmallVec::new();
+        held.shrink((*newly_extra_bytes).min(held.bytes()));
+        *newly_extra_bytes = 0;
+    } else {
+        newly.clear();
+    }
 }
 
 /// Read-only conjunctive witness probe for one frontier tuple in restricted chase mode.
@@ -933,6 +1053,7 @@ struct WitnessProbe<'a> {
     has_dead: bool,
     ticks: u32,
     stopped: bool,
+    peer_aborted: bool,
     err: Option<anyhow::Error>,
 }
 
@@ -962,6 +1083,7 @@ impl<'a> WitnessProbe<'a> {
             has_dead: g.dead_rows() > 0,
             ticks: 0,
             stopped: false,
+            peer_aborted: false,
             err: None,
         }
     }
@@ -972,9 +1094,16 @@ impl<'a> WitnessProbe<'a> {
             return true;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0xFF == 0 && (self.abort.load(Ordering::Relaxed) || self.limits.stopped()) {
-            self.stopped = true;
-            return true;
+        if self.ticks & 0xFF == 0 {
+            if self.limits.stopped() {
+                self.stopped = true;
+                return true;
+            }
+            if self.abort.load(Ordering::Acquire) {
+                self.stopped = true;
+                self.peer_aborted = true;
+                return true;
+            }
         }
         false
     }
@@ -992,23 +1121,30 @@ impl<'a> WitnessProbe<'a> {
     }
 
     #[inline(always)]
-    fn unify_slot(s: Slot, v: u64, b: &mut [u64], newly: &mut SmallVec<[usize; 4]>) -> bool {
+    fn unify_slot(
+        s: Slot,
+        v: u64,
+        b: &mut [u64],
+        newly: &mut SmallVec<[usize; 4]>,
+        newly_extra_bytes: &mut usize,
+        held: &mut Held,
+    ) -> Result<bool, BudgetFailure> {
         match s {
-            Slot::Const(c) => c == v,
-            Slot::Any => true,
+            Slot::Const(c) => Ok(c == v),
+            Slot::Any => Ok(true),
             Slot::Var(x) => {
                 if b[x] == 0 {
+                    push_newly_charged(newly, newly_extra_bytes, held, x)?;
                     b[x] = v;
-                    newly.push(x);
-                    true
+                    Ok(true)
                 } else {
-                    b[x] == v
+                    Ok(b[x] == v)
                 }
             }
         }
     }
 
-    fn has_witness(&mut self, frontier: &[u64]) -> anyhow::Result<bool> {
+    fn has_witness(&mut self, frontier: &[u64]) -> anyhow::Result<ProbeOutcome> {
         let b_bytes = if self.cr.body.nvars > 16 {
             self.cr.body.nvars.saturating_mul(size_of::<u64>())
         } else {
@@ -1021,20 +1157,28 @@ impl<'a> WitnessProbe<'a> {
         }
         for comp in &self.cr.witness_components {
             if self.poll_stop() {
-                return Err(self.limits.stop_error());
+                return if self.peer_aborted {
+                    Ok(ProbeOutcome::PeerAborted)
+                } else {
+                    Err(self.limits.stop_error())
+                };
             }
             let ok = self.satisfies_component(&comp.atoms, &mut b);
             if let Some(e) = self.err.take() {
                 return Err(e);
             }
             if self.stopped {
-                return Err(self.limits.stop_error());
+                return if self.peer_aborted {
+                    Ok(ProbeOutcome::PeerAborted)
+                } else {
+                    Err(self.limits.stop_error())
+                };
             }
             if !ok {
-                return Ok(false);
+                return Ok(ProbeOutcome::Unsatisfied);
             }
         }
-        Ok(true)
+        Ok(ProbeOutcome::Satisfied)
     }
 
     /// Iteratively check whether `atoms` can be simultaneously satisfied using an explicit,
@@ -1064,19 +1208,16 @@ impl<'a> WitnessProbe<'a> {
             let Some(top) = stack.last_mut() else {
                 break false;
             };
-            for &v in &top.newly {
-                b[v] = 0;
-            }
-            top.newly.clear();
+            clear_newly(
+                &mut top.newly,
+                &mut top.newly_extra_bytes,
+                b,
+                &mut stack_held,
+            );
 
             let head = &self.cr.heads[atoms[top.idx]];
             match self.advance_frame(top, head, b, &mut stack_held) {
                 AdvanceOutcome::Bound => {
-                    if let Err(e) = sync_newly_charge(top, &mut stack_held) {
-                        self.err.get_or_insert(e.into());
-                        self.stopped = true;
-                        break false;
-                    }
                     next_idx = Some(top.idx + 1);
                 }
                 AdvanceOutcome::Exhausted => {
@@ -1122,6 +1263,26 @@ impl<'a> WitnessProbe<'a> {
         }
     }
 
+    fn cands_cursor_charged(
+        &mut self,
+        s: Option<u64>,
+        p: Option<u64>,
+        o: Option<u64>,
+        stack_held: &mut Held,
+    ) -> Option<(CandsCursor<'a>, usize)> {
+        match self
+            .g
+            .try_cands_charged(s, p, o, 0, self.g.len(), stack_held)
+        {
+            Ok((cands, extra)) => Some((cands.into_cursor(), extra)),
+            Err(e) => {
+                self.err.get_or_insert(e.into());
+                self.stopped = true;
+                None
+            }
+        }
+    }
+
     fn enter_atom(
         &mut self,
         head_idx: usize,
@@ -1147,15 +1308,17 @@ impl<'a> WitnessProbe<'a> {
                         EnterOutcome::Failed
                     }
                 } else {
-                    let cursor = self
-                        .g
-                        .cands(None, Some(*key), Some(NIL), 0, self.g.len())
-                        .into_cursor();
+                    let Some((cursor, cursor_extra)) =
+                        self.cands_cursor_charged(None, Some(*key), Some(NIL), stack_held)
+                    else {
+                        return EnterOutcome::Failed;
+                    };
                     self.push_frame(
                         stack,
                         stack_held,
                         ProbeFrame::new(
                             idx,
+                            cursor_extra,
                             FrameIter::Rel1 {
                                 key: *key,
                                 a0: *a0,
@@ -1174,15 +1337,17 @@ impl<'a> WitnessProbe<'a> {
                         EnterOutcome::Failed
                     }
                 } else {
-                    let cursor = self
-                        .g
-                        .cands(s, Some(*key), o, 0, self.g.len())
-                        .into_cursor();
+                    let Some((cursor, cursor_extra)) =
+                        self.cands_cursor_charged(s, Some(*key), o, stack_held)
+                    else {
+                        return EnterOutcome::Failed;
+                    };
                     self.push_frame(
                         stack,
                         stack_held,
                         ProbeFrame::new(
                             idx,
+                            cursor_extra,
                             FrameIter::Rel2 {
                                 key: *key,
                                 a0: *a0,
@@ -1211,8 +1376,14 @@ impl<'a> WitnessProbe<'a> {
                     };
                     let cols: SmallVec<[u64; 8]> =
                         tail.iter().map(|&s| Self::opt(s, b).unwrap()).collect();
-                    let Some(h) = self.terms.find_tail(*key, &cols) else {
-                        return EnterOutcome::Failed;
+                    let h = match self.terms.try_find_tail(*key, &cols) {
+                        Ok(Some(h)) => h,
+                        Ok(None) => return EnterOutcome::Failed,
+                        Err(e) => {
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return EnterOutcome::Failed;
+                        }
                     };
                     if let Some(sv) = Self::opt(*a0, b) {
                         if self.g.position(&[sv, *key, h]).is_some() {
@@ -1221,15 +1392,17 @@ impl<'a> WitnessProbe<'a> {
                             EnterOutcome::Failed
                         }
                     } else {
-                        let cursor = self
-                            .g
-                            .cands(None, Some(*key), Some(h), 0, self.g.len())
-                            .into_cursor();
+                        let Some((cursor, cursor_extra)) =
+                            self.cands_cursor_charged(None, Some(*key), Some(h), stack_held)
+                        else {
+                            return EnterOutcome::Failed;
+                        };
                         self.push_frame(
                             stack,
                             stack_held,
                             ProbeFrame::new(
                                 idx,
+                                cursor_extra,
                                 FrameIter::RelNTailBound {
                                     key: *key,
                                     h,
@@ -1241,15 +1414,17 @@ impl<'a> WitnessProbe<'a> {
                     }
                 } else {
                     let s = Self::opt(*a0, b);
-                    let cursor = self
-                        .g
-                        .cands(s, Some(*key), None, 0, self.g.len())
-                        .into_cursor();
+                    let Some((cursor, cursor_extra)) =
+                        self.cands_cursor_charged(s, Some(*key), None, stack_held)
+                    else {
+                        return EnterOutcome::Failed;
+                    };
                     self.push_frame(
                         stack,
                         stack_held,
                         ProbeFrame::new(
                             idx,
+                            cursor_extra,
                             FrameIter::RelNScan {
                                 key: *key,
                                 a0: *a0,
@@ -1272,12 +1447,16 @@ impl<'a> WitnessProbe<'a> {
                         }
                     }
                 }
-                let derived = Some(self.g.cands(s, p, o, 0, self.g.len()).into_cursor());
+                let Some((cursor, cursor_extra)) = self.cands_cursor_charged(s, p, o, stack_held)
+                else {
+                    return EnterOutcome::Failed;
+                };
                 self.push_frame(
                     stack,
                     stack_held,
                     ProbeFrame::new(
                         idx,
+                        cursor_extra,
                         FrameIter::Triple {
                             sa: *sa,
                             pa: *pa,
@@ -1285,7 +1464,7 @@ impl<'a> WitnessProbe<'a> {
                             s,
                             p,
                             o,
-                            derived,
+                            derived: Some(cursor),
                             base: None,
                         },
                     ),
@@ -1299,19 +1478,47 @@ impl<'a> WitnessProbe<'a> {
                     HeadAction::ListMapAsSubject => vals[0],
                     HeadAction::ListMapAsObject => vals[2],
                 };
+                let abort = self.abort;
+                let limits = self.limits;
+                let mut meter = |rows: u64| -> anyhow::Result<()> {
+                    #[cfg(test)]
+                    if let Some(hook) = WITNESS_BASE_METER_HOOK.lock().unwrap().as_mut() {
+                        hook(rows);
+                    }
+                    let _ = rows;
+                    if limits.stopped() {
+                        return Err(limits.stop_error());
+                    }
+                    if abort.load(Ordering::Acquire) {
+                        return Err(PeerAbortError.into());
+                    }
+                    Ok(())
+                };
                 let mut memo = std::mem::take(&mut self.memo);
-                let members = self.g.list(
+                let list_res = self.g.list_metered(
                     &mut memo,
                     list_head,
                     self.terms.rdf_first,
                     self.terms.rdf_rest,
                     self.terms.rdf_nil,
                     self.g.len(),
+                    &mut meter,
                 );
                 memo.scans += self.memo.scans;
                 self.memo = memo;
-                let Some(members) = members else {
-                    return EnterOutcome::Matched;
+                let members = match list_res {
+                    Ok(Some(members)) => members,
+                    Ok(None) => return EnterOutcome::Matched,
+                    Err(e) => {
+                        if e.is::<PeerAbortError>() {
+                            self.peer_aborted = true;
+                            self.stopped = true;
+                        } else {
+                            self.err.get_or_insert(e);
+                            self.stopped = true;
+                        }
+                        return EnterOutcome::Failed;
+                    }
                 };
                 for m in members {
                     if self.poll_stop() {
@@ -1343,6 +1550,18 @@ impl<'a> WitnessProbe<'a> {
         b: &mut [u64],
         stack_held: &mut Held,
     ) -> AdvanceOutcome {
+        let unify = |s: Slot,
+                     v: u64,
+                     b: &mut [u64],
+                     newly: &mut SmallVec<[usize; 4]>,
+                     newly_extra_bytes: &mut usize,
+                     held: &mut Held|
+         -> Result<bool, BudgetFailure> {
+            Self::unify_slot(s, v, b, newly, newly_extra_bytes, held)
+        };
+        let newly = &mut frame.newly;
+        let newly_extra_bytes = &mut frame.newly_extra_bytes;
+        let base_extra_bytes = &mut frame.base_extra_bytes;
         match &mut frame.iter {
             FrameIter::Rel1 { key, a0, cursor } => {
                 while let Some(row) = cursor.next() {
@@ -1356,13 +1575,16 @@ impl<'a> WitnessProbe<'a> {
                     if t[1] != *key || t[2] != NIL {
                         continue;
                     }
-                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly) {
-                        return AdvanceOutcome::Bound;
+                    match unify(*a0, t[0], b, newly, newly_extra_bytes, stack_held) {
+                        Ok(true) => return AdvanceOutcome::Bound,
+                        Ok(false) => clear_newly(newly, newly_extra_bytes, b, stack_held),
+                        Err(e) => {
+                            clear_newly(newly, newly_extra_bytes, b, stack_held);
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return AdvanceOutcome::Stopped;
+                        }
                     }
-                    for &v in &frame.newly {
-                        b[v] = 0;
-                    }
-                    frame.newly.clear();
                 }
                 AdvanceOutcome::Exhausted
             }
@@ -1383,15 +1605,20 @@ impl<'a> WitnessProbe<'a> {
                     if t[1] != *key {
                         continue;
                     }
-                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly)
-                        && Self::unify_slot(*a1, t[2], b, &mut frame.newly)
-                    {
-                        return AdvanceOutcome::Bound;
+                    let matched = match unify(*a0, t[0], b, newly, newly_extra_bytes, stack_held) {
+                        Ok(true) => unify(*a1, t[2], b, newly, newly_extra_bytes, stack_held),
+                        other => other,
+                    };
+                    match matched {
+                        Ok(true) => return AdvanceOutcome::Bound,
+                        Ok(false) => clear_newly(newly, newly_extra_bytes, b, stack_held),
+                        Err(e) => {
+                            clear_newly(newly, newly_extra_bytes, b, stack_held);
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return AdvanceOutcome::Stopped;
+                        }
                     }
-                    for &v in &frame.newly {
-                        b[v] = 0;
-                    }
-                    frame.newly.clear();
                 }
                 AdvanceOutcome::Exhausted
             }
@@ -1407,13 +1634,16 @@ impl<'a> WitnessProbe<'a> {
                     if t[1] != *key || t[2] != *h {
                         continue;
                     }
-                    if Self::unify_slot(*a0, t[0], b, &mut frame.newly) {
-                        return AdvanceOutcome::Bound;
+                    match unify(*a0, t[0], b, newly, newly_extra_bytes, stack_held) {
+                        Ok(true) => return AdvanceOutcome::Bound,
+                        Ok(false) => clear_newly(newly, newly_extra_bytes, b, stack_held),
+                        Err(e) => {
+                            clear_newly(newly, newly_extra_bytes, b, stack_held);
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return AdvanceOutcome::Stopped;
+                        }
                     }
-                    for &v in &frame.newly {
-                        b[v] = 0;
-                    }
-                    frame.newly.clear();
                 }
                 AdvanceOutcome::Exhausted
             }
@@ -1438,14 +1668,31 @@ impl<'a> WitnessProbe<'a> {
                     if k2 != *key {
                         continue;
                     }
-                    let mut ok = Self::unify_slot(*a0, t[0], b, &mut frame.newly);
+                    let mut ok = match unify(*a0, t[0], b, newly, newly_extra_bytes, stack_held) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            clear_newly(newly, newly_extra_bytes, b, stack_held);
+                            self.err.get_or_insert(e.into());
+                            self.stopped = true;
+                            return AdvanceOutcome::Stopped;
+                        }
+                    };
                     if ok {
                         let mut count = 0usize;
                         for (slot, val) in tail.iter().zip(cols) {
                             count += 1;
-                            if !Self::unify_slot(*slot, val, b, &mut frame.newly) {
-                                ok = false;
-                                break;
+                            match unify(*slot, val, b, newly, newly_extra_bytes, stack_held) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    ok = false;
+                                    break;
+                                }
+                                Err(e) => {
+                                    clear_newly(newly, newly_extra_bytes, b, stack_held);
+                                    self.err.get_or_insert(e.into());
+                                    self.stopped = true;
+                                    return AdvanceOutcome::Stopped;
+                                }
                             }
                         }
                         if count != tail.len() {
@@ -1455,10 +1702,7 @@ impl<'a> WitnessProbe<'a> {
                     if ok {
                         return AdvanceOutcome::Bound;
                     }
-                    for &v in &frame.newly {
-                        b[v] = 0;
-                    }
-                    frame.newly.clear();
+                    clear_newly(newly, newly_extra_bytes, b, stack_held);
                 }
                 AdvanceOutcome::Exhausted
             }
@@ -1484,16 +1728,34 @@ impl<'a> WitnessProbe<'a> {
                         if p.is_none() && self.g.is_hidden(t[1]) {
                             continue;
                         }
-                        if Self::unify_slot(*sa, t[0], b, &mut frame.newly)
-                            && Self::unify_slot(*pa, t[1], b, &mut frame.newly)
-                            && Self::unify_slot(*oa, t[2], b, &mut frame.newly)
-                        {
-                            return AdvanceOutcome::Bound;
+                        let matched =
+                            match unify(*sa, t[0], b, newly, newly_extra_bytes, stack_held) {
+                                Ok(true) => {
+                                    match unify(*pa, t[1], b, newly, newly_extra_bytes, stack_held)
+                                    {
+                                        Ok(true) => unify(
+                                            *oa,
+                                            t[2],
+                                            b,
+                                            newly,
+                                            newly_extra_bytes,
+                                            stack_held,
+                                        ),
+                                        other => other,
+                                    }
+                                }
+                                other => other,
+                            };
+                        match matched {
+                            Ok(true) => return AdvanceOutcome::Bound,
+                            Ok(false) => clear_newly(newly, newly_extra_bytes, b, stack_held),
+                            Err(e) => {
+                                clear_newly(newly, newly_extra_bytes, b, stack_held);
+                                self.err.get_or_insert(e.into());
+                                self.stopped = true;
+                                return AdvanceOutcome::Stopped;
+                            }
                         }
-                        for &v in &frame.newly {
-                            b[v] = 0;
-                        }
-                        frame.newly.clear();
                     }
                     *derived = None;
                 }
@@ -1508,7 +1770,7 @@ impl<'a> WitnessProbe<'a> {
                         self.stopped = true;
                         return AdvanceOutcome::Stopped;
                     }
-                    frame.base_extra_bytes = state_bytes;
+                    *base_extra_bytes = state_bytes;
                     *base = Some(Box::new(BaseScanState {
                         cursor: base_tier.cursor(*s, *p, *o),
                         buf: [[0u64; 3]; BASE_BATCH],
@@ -1525,16 +1787,34 @@ impl<'a> WitnessProbe<'a> {
                         }
                         let t = state.buf[state.pos as usize];
                         state.pos += 1;
-                        if Self::unify_slot(*sa, t[0], b, &mut frame.newly)
-                            && Self::unify_slot(*pa, t[1], b, &mut frame.newly)
-                            && Self::unify_slot(*oa, t[2], b, &mut frame.newly)
-                        {
-                            return AdvanceOutcome::Bound;
+                        let matched =
+                            match unify(*sa, t[0], b, newly, newly_extra_bytes, stack_held) {
+                                Ok(true) => {
+                                    match unify(*pa, t[1], b, newly, newly_extra_bytes, stack_held)
+                                    {
+                                        Ok(true) => unify(
+                                            *oa,
+                                            t[2],
+                                            b,
+                                            newly,
+                                            newly_extra_bytes,
+                                            stack_held,
+                                        ),
+                                        other => other,
+                                    }
+                                }
+                                other => other,
+                            };
+                        match matched {
+                            Ok(true) => return AdvanceOutcome::Bound,
+                            Ok(false) => clear_newly(newly, newly_extra_bytes, b, stack_held),
+                            Err(e) => {
+                                clear_newly(newly, newly_extra_bytes, b, stack_held);
+                                self.err.get_or_insert(e.into());
+                                self.stopped = true;
+                                return AdvanceOutcome::Stopped;
+                            }
                         }
-                        for &v in &frame.newly {
-                            b[v] = 0;
-                        }
-                        frame.newly.clear();
                     }
 
                     let abort = self.abort;
@@ -1545,8 +1825,11 @@ impl<'a> WitnessProbe<'a> {
                             hook(rows);
                         }
                         let _ = rows;
-                        if abort.load(Ordering::Relaxed) || limits.stopped() {
+                        if limits.stopped() {
                             return Err(limits.stop_error());
+                        }
+                        if abort.load(Ordering::Acquire) {
+                            return Err(PeerAbortError.into());
                         }
                         Ok(())
                     };
@@ -1567,7 +1850,8 @@ impl<'a> WitnessProbe<'a> {
                             state.pos = 0;
                         }
                         Err(e) => {
-                            if self.abort.load(Ordering::Relaxed) || self.limits.stopped() {
+                            if e.is::<PeerAbortError>() {
+                                self.peer_aborted = true;
                                 self.stopped = true;
                             } else {
                                 self.err.get_or_insert(e);
@@ -1743,7 +2027,13 @@ fn emit_and_merge(
         // unless the rule has a list-mapping head action whose RDF list may have gained new
         // members in a later round (in which case we reuse the same deterministic nulls and
         // re-evaluate the list action).
-        if semi_oblivious && !has_list_head && terms.find_chase_null(cr.rule_id, 0, f).is_some() {
+        if semi_oblivious
+            && !has_list_head
+            && terms
+                .try_find_chase_null(cr.rule_id, 0, f)
+                .map_err(memory)?
+                .is_some()
+        {
             continue;
         }
         for (&v, &x) in cr.frontier.iter().zip(f.iter()) {
@@ -1840,14 +2130,31 @@ fn emit_and_merge(
                         HeadAction::ListMapAsSubject => vals[0],
                         HeadAction::ListMapAsObject => vals[2],
                     };
-                    if let Some(members) = g.list(
+                    let mut emit_meter = |_rows: u64| -> anyhow::Result<()> {
+                        if limits.stopped() {
+                            return Err(limits.stop_error());
+                        }
+                        Ok(())
+                    };
+                    let list_res = g.list_metered(
                         &mut list_memo,
                         list_head,
                         terms.rdf_first,
                         terms.rdf_rest,
                         terms.rdf_nil,
                         g.len(),
-                    ) {
+                        &mut emit_meter,
+                    );
+                    let members = match list_res {
+                        Ok(members) => members,
+                        Err(e) => {
+                            if let Some(base) = g.base() {
+                                base.add_scans(list_memo.scans);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Some(members) = members {
                         for m in members {
                             let t = match action {
                                 HeadAction::ListMapAsSubject => [m, vals[1], vals[2]],
@@ -1933,6 +2240,28 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
+    static WITNESS_METER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct MeterHookGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl MeterHookGuard {
+        fn install(hook: BaseMeterHook) -> Self {
+            let lock = WITNESS_METER_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set_witness_base_meter_hook(Some(hook));
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for MeterHookGuard {
+        fn drop(&mut self) {
+            set_witness_base_meter_hook(None);
+        }
+    }
+
     /// P1-6 regression: base-tier witness probe scans over excluded graphs must poll
     /// cancellation through the raw-row metering hook even when zero visible candidates
     /// are yielded.
@@ -1982,12 +2311,12 @@ mod tests {
         let seen_rows = Arc::new(AtomicU64::new(0));
         let cancel_hook = cancel.clone();
         let seen_hook = seen_rows.clone();
-        set_witness_base_meter_hook(Some(Box::new(move |n| {
+        let _hook = MeterHookGuard::install(Box::new(move |n| {
             let total = seen_hook.fetch_add(n, Ordering::Relaxed) + n;
             if total >= 1_024 {
                 cancel_hook.store(true, Ordering::Relaxed);
             }
-        })));
+        }));
 
         let limits = Limits {
             max_iterations: 100,
@@ -2013,7 +2342,7 @@ mod tests {
             0,
             Some((terms.rdf_first, terms.rdf_rest)),
         );
-        set_witness_base_meter_hook(None);
+        drop(_hook);
 
         let err = res.expect_err("excluded-graph base scan must abort mid-scan on cancellation");
         assert!(
@@ -2025,5 +2354,459 @@ mod tests {
             (1_024..EXCLUDED_ROWS).contains(&seen),
             "expected cancellation strictly inside excluded-graph raw scan (1024 <= seen < {EXCLUDED_ROWS}), got seen={seen}"
         );
+    }
+
+    /// P1-2 regression: list-head witness scans (`g.list_metered`) over excluded-graph
+    /// `rdf:first` rows must observe cancellation mid-scan rather than scanning with `NoMeter`.
+    #[test]
+    fn witness_probe_list_head_scan_honors_cancellation_over_excluded_graph_rows() {
+        const EXCLUDED_ROWS: u64 = 3_500;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let intern = |txn: &mut sparkles_core::store::WriteTxn<'_>, iri: &str| {
+            txn.intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+                .unwrap()
+        };
+        let included_a = intern(&mut txn, "http://ex.org/g_inc_a");
+        let included_b = intern(&mut txn, "http://ex.org/g_inc_b");
+        let excluded = intern(&mut txn, "http://ex.org/g_excluded");
+        let rdf_first = intern(&mut txn, "http://www.w3.org/1999/02/22-rdf-syntax-ns#first");
+        let has_list = intern(&mut txn, "http://ex.org/hasList");
+        let tag = intern(&mut txn, "http://ex.org/tag");
+        let s0 = intern(&mut txn, "http://ex.org/s0");
+        let list0 = intern(&mut txn, "http://ex.org/list0");
+        let dummy = intern(&mut txn, "http://ex.org/dummy");
+
+        // Two included graphs force multi-graph `Perm::Pso` lookup for `(list0, rdf:first, *)`,
+        // which sweeps excluded-graph rows before graph filtering.
+        txn.insert([s0, has_list, list0, included_a]).unwrap();
+        txn.insert([dummy, tag, dummy, included_b]).unwrap();
+        for i in 0..EXCLUDED_ROWS {
+            let member = intern(&mut txn, &format!("http://ex.org/excl_m/{i}"));
+            txn.insert([list0, rdf_first, member, excluded]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let budget = Budget::new(Some(16 << 20));
+        let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+        let base = Arc::new(Base::new(snap, &[included_a, included_b]).unwrap());
+        let mut g = Graph::with_base_in(base, &budget).unwrap();
+
+        let parsed = parse_rules(
+            "@prefix ex: <http://ex.org/> .
+             [r_list: (?x ex:hasList ?l) -> (?x ex:witness !w) listMapAsObject(?x, ex:item, ?l)]",
+        )
+        .unwrap();
+        let mut warnings = WorkingWarnings::new(&budget);
+        let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let lowered = info.program.lower(&budget).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen_rows = Arc::new(AtomicU64::new(0));
+        let cancel_hook = cancel.clone();
+        let seen_hook = seen_rows.clone();
+        let _hook = MeterHookGuard::install(Box::new(move |n| {
+            let total = seen_hook.fetch_add(n, Ordering::Relaxed) + n;
+            if total >= 1_024 {
+                cancel_hook.store(true, Ordering::Relaxed);
+            }
+        }));
+
+        let limits = Limits {
+            max_iterations: 100,
+            max_inferred: 100_000,
+            cancel: Some(cancel),
+            deadline: None,
+            progress: None,
+            budget: budget.clone(),
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
+            chase_mode: ChaseMode::Restricted,
+        };
+        let base_len = g.len();
+        let res = run_chase_stratum(
+            &mut g,
+            &lowered.strata[0],
+            &lowered.chase[0],
+            &terms,
+            &limits,
+            base_len,
+            0,
+            Some((terms.rdf_first, terms.rdf_rest)),
+        );
+        drop(_hook);
+
+        let err =
+            res.expect_err("list-head excluded-graph scan must abort mid-scan on cancellation");
+        assert!(
+            format!("{err:#}").contains("cancelled"),
+            "expected cancellation error, got {err:#}"
+        );
+        let seen = seen_rows.load(Ordering::Relaxed);
+        assert!(
+            (1_024..EXCLUDED_ROWS).contains(&seen),
+            "expected cancellation strictly inside list-head excluded-graph scan (1024 <= seen < {EXCLUDED_ROWS}), got seen={seen}"
+        );
+    }
+
+    /// P1-1 regression: wide n-ary witness unification must pre-admit `frame.newly` spill
+    /// bytes BEFORE pushing the 5th bound variable (even when unification subsequently
+    /// mismatches on a later column), pre-admit candidate cursor spills before allocation,
+    /// and avoid unmetered heap allocations in `Terms::try_find_tail`.
+    #[test]
+    fn wide_nary_witness_unification_pre_admits_newly_cursor_and_tail_lookup() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let intern = |txn: &mut sparkles_core::store::WriteTxn<'_>, iri: &str| {
+            txn.intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+                .unwrap()
+        };
+        let def = intern(&mut txn, "http://ex.org/g");
+        let rdf_type = intern(&mut txn, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let seed_cls = intern(&mut txn, "http://ex.org/Seed");
+        let s0 = intern(&mut txn, "http://ex.org/s0");
+        let u1 = intern(&mut txn, "http://ex.org/u1");
+        let u2 = intern(&mut txn, "http://ex.org/u2");
+        let u3 = intern(&mut txn, "http://ex.org/u3");
+        let u4 = intern(&mut txn, "http://ex.org/u4");
+        let u5 = intern(&mut txn, "http://ex.org/u5");
+        let other = intern(&mut txn, "http://ex.org/other");
+        let want = intern(&mut txn, "http://ex.org/want");
+        let link = intern(&mut txn, "http://ex.org/link");
+        txn.insert([s0, rdf_type, seed_cls, def]).unwrap();
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let setup_budget = Budget::new(Some(16 << 20));
+        let terms = Terms::new_in(snap.clone(), &setup_budget).unwrap();
+        let parsed = parse_rules(
+            "@prefix ex: <http://ex.org/> .
+             .decl wide(x, a, b, c, d, e, tag)
+             wide(?x, ?a, ?b, ?c, ?d, ?e, ex:want) :- (?x rdf:type ex:Seed).",
+        )
+        .unwrap();
+        let mut warnings = WorkingWarnings::new(&setup_budget);
+        let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let lowered = info.program.lower(&setup_budget).unwrap();
+        let cr = &lowered.chase[0][0];
+        let ChaseHead::RelN { key: rel_key, .. } = cr.heads[0] else {
+            panic!("expected RelN chase head");
+        };
+
+        // Insert a candidate row that binds all 5 existential vars (?a..?e) and then
+        // MISMATCHES on the 7th column (`ex:other != ex:want`).
+        let mut g = Graph::try_with_capacity(0, &setup_budget).unwrap();
+        let tail_h = terms
+            .try_tail(rel_key, &[u1.0, u2.0, u3.0, u4.0, u5.0, other.0])
+            .unwrap();
+        let held_row = Held::try_new_exact(&setup_budget, TRIPLE).unwrap();
+        g.merge(vec![vec![[s0.0, rel_key, tail_h]]], held_row)
+            .unwrap();
+        assert_ne!(other.0, want.0);
+
+        // 1. Tight probe budget: enough for the 8-slot `stack: Vec<ProbeFrame>` allocation,
+        //    but strictly less than the 64-byte (`8 * size_of::<usize>()`) spill required
+        //    when pushing the 5th newly bound variable into `frame.newly`.
+        const INITIAL_SPILL_CAP: usize = 8;
+        let stack_initial_bytes = INITIAL_SPILL_CAP * size_of::<ProbeFrame<'_>>();
+        let spill_bytes = INITIAL_SPILL_CAP * size_of::<usize>();
+        let tight_budget = Budget::new(Some(stack_initial_bytes + spill_bytes - 8));
+        let abort = AtomicBool::new(false);
+        let tight_limits = Limits {
+            max_iterations: 10,
+            max_inferred: 100,
+            cancel: None,
+            deadline: None,
+            progress: None,
+            budget: tight_budget.clone(),
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
+            chase_mode: ChaseMode::Restricted,
+        };
+        let mut probe = WitnessProbe::new(&g, &terms, cr, &abort, &tight_limits);
+        let err = probe
+            .has_witness(&[s0.0])
+            .expect_err("5th variable spill must fail pre-admission BEFORE mismatching slot 6");
+        drop(probe);
+        assert!(
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected BudgetFailure on 5th-var spill, got {err:#}"
+        );
+        assert_eq!(tight_budget.used(), 0, "all probe charges must be released");
+
+        // 2. With room for the 5th-var spill, the probe mismatches on slot 6 (`ex:other != ex:want`)
+        //    and releases the spill charge cleanly on rollback/pop.
+        let ample_probe_budget = Budget::new(Some(stack_initial_bytes + spill_bytes + 64));
+        let ample_limits = Limits {
+            budget: ample_probe_budget.clone(),
+            ..tight_limits
+        };
+        let mut probe = WitnessProbe::new(&g, &terms, cr, &abort, &ample_limits);
+        let outcome = probe.has_witness(&[s0.0]).unwrap();
+        assert_eq!(outcome, ProbeOutcome::Unsatisfied);
+        assert_eq!(
+            ample_probe_budget.used(),
+            0,
+            "spilled frame.newly bytes must be released on backtrack/pop"
+        );
+
+        // 3. Candidate cursor spill pre-admission: create >= 5 runs on one predicate with
+        //    compaction floor protecting them so `try_cands_charged` must spill `Cands.parts`.
+        let mut g_runs = Graph::try_with_capacity(0, &setup_budget).unwrap();
+        for i in 0..6u64 {
+            g_runs.set_compaction_floor(0);
+            let h = Held::try_new_exact(&setup_budget, TRIPLE).unwrap();
+            g_runs
+                .merge(vec![vec![[s0.0, link.0, u1.0 + i]]], h)
+                .unwrap();
+        }
+        let cursor_tight = Budget::new(Some(16));
+        let mut cursor_held = Held::new(&cursor_tight);
+        let err = g_runs
+            .try_cands_charged(
+                Some(s0.0),
+                Some(link.0),
+                None,
+                0,
+                g_runs.len(),
+                &mut cursor_held,
+            )
+            .err()
+            .expect("6-run Cands spill must fail pre-admission under 16-byte budget");
+        let err_any: anyhow::Error = err.into();
+        assert!(BudgetFailure::from_anyhow(&err_any).is_some());
+        assert_eq!(cursor_held.bytes(), 0);
+        drop(cursor_held);
+        assert_eq!(cursor_tight.used(), 0);
+
+        // 4. `Terms::try_find_tail`: short tails (<= 15 cols) allocate zero heap bytes;
+        //    wide tails (> 15 cols) pre-admit before allocating.
+        let short_cols = [u1.0; 8];
+        let zero_headroom = Budget::new(Some(terms.heap_bytes()));
+        terms.set_budget(&zero_headroom).unwrap();
+        assert_eq!(terms.try_find_tail(rel_key, &short_cols).unwrap(), None);
+        let wide_cols = [u1.0; 20];
+        let err = terms
+            .try_find_tail(rel_key, &wide_cols)
+            .expect_err("wide tail lookup (>128B key) must fail pre-admission with zero headroom");
+        let err_any: anyhow::Error = err.into();
+        assert!(BudgetFailure::from_anyhow(&err_any).is_some());
+        terms.set_budget(&setup_budget).unwrap();
+    }
+
+    /// P1-3 regression: `cmp_term_id` must compare nested `makeSkolem` chains beyond depth
+    /// 32 without falling back to raw worker-arrival local IDs.
+    #[test]
+    fn cmp_term_id_orders_deep_35_stage_makeskolem_chains_deterministically() {
+        const STAGES: usize = 35;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let a0 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/a",
+            )))
+            .unwrap();
+        let b0 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/b",
+            )))
+            .unwrap();
+        let tag = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/shared",
+            )))
+            .unwrap();
+        txn.commit().unwrap();
+        let (lo_root, hi_root) = if a0.0 < b0.0 {
+            (a0.0, b0.0)
+        } else {
+            (b0.0, a0.0)
+        };
+
+        let budget = Budget::new(Some(16 << 20));
+        let terms = Terms::new_in(store.snapshot(), &budget).unwrap();
+
+        // Unary 35-stage chain: allocate `hi_root`'s chain FIRST so `id(lo_chain) > id(hi_chain)`!
+        let mut hi_unary = hi_root;
+        for _ in 0..STAGES {
+            hi_unary = terms.try_skolem(&[hi_unary]).unwrap();
+        }
+        let mut lo_unary = lo_root;
+        for _ in 0..STAGES {
+            lo_unary = terms.try_skolem(&[lo_unary]).unwrap();
+        }
+        assert!(
+            lo_unary > hi_unary,
+            "local IDs must be reversed relative to root order"
+        );
+        assert_eq!(cmp_term_id(&terms, lo_unary, hi_unary), CmpOrdering::Less);
+        assert_eq!(
+            cmp_term_id(&terms, hi_unary, lo_unary),
+            CmpOrdering::Greater
+        );
+
+        // Multi-arg (binary) 35-stage chain exercising stack push/pop beyond 32 frames.
+        let mut hi_bin = hi_root;
+        for _ in 0..STAGES {
+            hi_bin = terms.try_skolem(&[hi_bin, tag.0]).unwrap();
+        }
+        let mut lo_bin = lo_root;
+        for _ in 0..STAGES {
+            lo_bin = terms.try_skolem(&[lo_bin, tag.0]).unwrap();
+        }
+        assert!(lo_bin > hi_bin);
+        assert_eq!(cmp_term_id(&terms, lo_bin, hi_bin), CmpOrdering::Less);
+        assert_eq!(cmp_term_id(&terms, hi_bin, lo_bin), CmpOrdering::Greater);
+    }
+
+    /// P1-4 regression: on the parallel witness path, a budget or read failure must be
+    /// published to `first_err` before setting `abort = true`, and peer workers observing
+    /// `abort` must bail cleanly without fabricating a deadline error when `deadline: None`.
+    #[test]
+    fn parallel_witness_failure_never_masked_as_deadline_without_deadline() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let intern = |txn: &mut sparkles_core::store::WriteTxn<'_>, iri: &str| {
+            txn.intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+                .unwrap()
+        };
+        let def = intern(&mut txn, "http://ex.org/g");
+        let rdf_type = intern(&mut txn, "http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let seed_cls = intern(&mut txn, "http://ex.org/Seed");
+        let link = intern(&mut txn, "http://ex.org/link");
+        let mut seeds = Vec::with_capacity(128);
+        for i in 0..128 {
+            let s = intern(&mut txn, &format!("http://ex.org/s{i}"));
+            txn.insert([s, rdf_type, seed_cls, def]).unwrap();
+            seeds.push(s.0);
+        }
+        // Populate 1,200 base `ex:link` rows for `seeds[0]` so a base-tier scan crosses
+        // `METER_BATCH` (1,024) raw rows too.
+        for i in 0..1_200 {
+            let o = intern(&mut txn, &format!("http://ex.org/bo{i}"));
+            txn.insert([Id(seeds[0]), link, o, def]).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let snap = store.snapshot();
+        let setup_budget = Budget::new(Some(64 << 20));
+        let terms = Terms::new_in(snap.clone(), &setup_budget).unwrap();
+        let base = Arc::new(Base::new(snap, &[def]).unwrap());
+        let mut g = Graph::with_base_in(base, &setup_budget).unwrap();
+        // Give every seed 300 derived `ex:link` rows (none matching `ex:tag ex:want`) so
+        // every frontier's witness probe crosses the 256-tick `poll_stop` threshold while
+        // scanning candidates.
+        let mut derived_rows = Vec::with_capacity(seeds.len() * 300);
+        for &s in &seeds {
+            for j in 0..300u64 {
+                derived_rows.push([s, link.0, 100_000 + j]);
+            }
+        }
+        let d_held = Held::try_new_exact(&setup_budget, derived_rows.len() * TRIPLE).unwrap();
+        g.merge(vec![derived_rows], d_held).unwrap();
+
+        let parsed = parse_rules(
+            "@prefix ex: <http://ex.org/> .
+             (?x ex:link ?w), (?w ex:tag ex:want) :- (?x rdf:type ex:Seed).",
+        )
+        .unwrap();
+        let mut warnings = WorkingWarnings::new(&setup_budget);
+        let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let lowered = info.program.lower(&setup_budget).unwrap();
+        let cr = &lowered.chase[0][0];
+
+        // 1. Direct unit check: a probe whose `abort` flag is already set with `deadline: None`
+        //    and `cancel: None` must return `Ok(ProbeOutcome::PeerAborted)`, never a bogus
+        //    deadline error (both on derived-row `poll_stop` and on base-tier `BatchMeter`).
+        let pre_aborted = AtomicBool::new(true);
+        let ample_limits = Limits {
+            max_iterations: 10,
+            max_inferred: 1000,
+            cancel: None,
+            deadline: None,
+            progress: None,
+            budget: setup_budget.clone(),
+            closures: true,
+            magic: None,
+            sampled_planning: false,
+            relations: crate::engine::RelationRows::Bounded,
+            chase_mode: ChaseMode::Restricted,
+        };
+        let mut probe = WitnessProbe::new(&g, &terms, cr, &pre_aborted, &ample_limits);
+        assert_eq!(
+            probe.has_witness(&[seeds[0]]).unwrap(),
+            ProbeOutcome::PeerAborted
+        );
+
+        // Also exercise the base-tier metered path with `pre_aborted = true` (zero derived
+        // rows on `g_base_only`, 1,200 base rows on `seeds[0]`).
+        let g_base_only = Graph::with_base_in(
+            Arc::new(Base::new(store.snapshot(), &[def]).unwrap()),
+            &setup_budget,
+        )
+        .unwrap();
+        let mut base_probe =
+            WitnessProbe::new(&g_base_only, &terms, cr, &pre_aborted, &ample_limits);
+        assert_eq!(
+            base_probe.has_witness(&[seeds[0]]).unwrap(),
+            ProbeOutcome::PeerAborted
+        );
+
+        // 2. Parallel witness path (`>= 64` frontiers on 4 threads) with tight budget that
+        //    allows `flags_held` (128 bytes) + 1-2 worker frames, then trips `BudgetFailure`
+        //    concurrently while peer workers are scanning: must NEVER report a deadline error.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let per_worker_stack = 8 * size_of::<ProbeFrame<'_>>();
+        for round in 0..16 {
+            let frontiers: Vec<FrontierTuple> =
+                seeds.iter().map(|&s| smallvec::smallvec![s]).collect();
+            let limit = frontiers.len() + per_worker_stack + (round % 3) * 128;
+            let tight_budget = Budget::new(Some(limit));
+            let limits = Limits {
+                max_iterations: 10,
+                max_inferred: 1000,
+                cancel: None,
+                deadline: None,
+                progress: None,
+                budget: tight_budget.clone(),
+                closures: true,
+                magic: None,
+                sampled_planning: false,
+                relations: crate::engine::RelationRows::Bounded,
+                chase_mode: ChaseMode::Restricted,
+            };
+            let mut frontiers_held = Held::new(&tight_budget);
+            let res = pool.install(|| {
+                filter_unsatisfied_frontiers(
+                    &g,
+                    cr,
+                    &terms,
+                    &limits,
+                    frontiers,
+                    &mut frontiers_held,
+                    0,
+                )
+            });
+            let err = res.expect_err("tight parallel witness budget must fail with BudgetFailure");
+            let msg = format!("{err:#}");
+            assert!(
+                !msg.contains("deadline"),
+                "round {round}: parallel budget failure was masked as deadline error: {msg}"
+            );
+            assert!(
+                BudgetFailure::from_anyhow(&err).is_some() || msg.contains("memory"),
+                "round {round}: expected BudgetFailure, got {msg}"
+            );
+        }
     }
 }

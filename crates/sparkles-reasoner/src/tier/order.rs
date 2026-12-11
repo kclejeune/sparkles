@@ -18,7 +18,7 @@
 
 use super::Cands;
 use super::run::Run;
-use crate::budget::{BudgetFailure, Meter};
+use crate::budget::{BudgetFailure, Held, Meter};
 use std::ops::Range;
 
 /// The most runs an order keeps below the compaction floor after a compaction and the
@@ -229,6 +229,32 @@ impl Order {
                 out.push_ids(&r.ids()[g], !r.within(lo, hi));
             }
         }
+    }
+
+    /// Like [`probe`](Self::probe), pre-admitting any spill of `out` into `held` before
+    /// allocating.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn try_probe_charged<'a>(
+        &'a self,
+        k: u64,
+        lo: u32,
+        hi: u32,
+        key1: &impl Fn(u32) -> u64,
+        out: &mut Cands<'a>,
+        held: &mut Held,
+        charged: &mut usize,
+    ) -> Result<(), BudgetFailure> {
+        for r in &self.runs {
+            if !r.overlaps(lo, hi) {
+                continue;
+            }
+            let g = r.range(k, key1);
+            if !g.is_empty() {
+                out.try_push_ids_charged(&r.ids()[g], !r.within(lo, hi), held, charged)?;
+            }
+        }
+        Ok(())
     }
 
     /// The runs whose ids are all below `floor`: a prefix, since the intervals ascend.

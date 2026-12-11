@@ -1959,6 +1959,35 @@ impl Graph {
         self.tier.cands(s, p, o, lo, hi)
     }
 
+    /// Like [`cands`](Self::cands), pre-admitting any candidate-list heap spill into `held`
+    /// before allocating and returning `(cands, spilled_bytes)`.
+    pub fn try_cands_charged(
+        &self,
+        s: Option<u64>,
+        p: Option<u64>,
+        o: Option<u64>,
+        lo: u32,
+        hi: u32,
+        held: &mut Held,
+    ) -> Result<(Cands<'_>, usize), BudgetFailure> {
+        debug_assert!(self.pending.is_none(), "a probe over an unindexed tail");
+        let lo = lo.max(self.offset());
+        if lo >= hi {
+            return Ok((Cands::empty(), 0));
+        }
+        if let (Some(s), Some(p), Some(o)) = (s, p, o) {
+            let t = [s, p, o];
+            return Ok((
+                match self.index[shard3(&t)].find(hash3(&t), |&r| self.tier.eq(r, &t)) {
+                    Some(i) if *i >= lo && *i < hi => Cands::ids(std::slice::from_ref(i)),
+                    _ => Cands::empty(),
+                },
+                0,
+            ));
+        }
+        self.tier.try_cands_charged(s, p, o, lo, hi, held)
+    }
+
     /// Whether the range `[lo, hi)` includes the base tier.
     #[inline]
     pub fn reads_base(&self, lo: u32, hi: u32) -> bool {
@@ -2344,6 +2373,44 @@ impl Graph {
         self.list_filtered(memo, head, first, rest, nil, hi, false)
     }
 
+    /// Like [`list`](Self::list), metering every raw base-tier store row inspected
+    /// (including excluded-graph rows) via `meter` and propagating cancellation or read
+    /// errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn list_metered(
+        &self,
+        memo: &mut Memo,
+        head: u64,
+        first: u64,
+        rest: u64,
+        nil: u64,
+        hi: u32,
+        meter: &mut dyn FnMut(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
+        const MAX_LEN: usize = 1 << 20;
+        let mut out = Vec::new();
+        let mut cur = head;
+        let mut seen = rustc_hash::FxHashSet::default();
+        while cur != nil {
+            if !seen.insert(cur) || out.len() > MAX_LEN {
+                return Ok(None);
+            }
+            if (out.len() & 0xFF) == 0xFF {
+                meter(0)?;
+            }
+            let Some(first_val) = self.first_object_metered(memo, cur, first, hi, false, meter)?
+            else {
+                return Ok(None);
+            };
+            out.push(first_val);
+            let Some(next) = self.first_object_metered(memo, cur, rest, hi, false, meter)? else {
+                return Ok(None);
+            };
+            cur = next;
+        }
+        Ok(Some(out))
+    }
+
     /// Members of an RDF list reading only explicit (`base` and flagged) `rdf:first` and
     /// `rdf:rest` triples, ignoring unflagged derived rows (such as removed list triples
     /// temporarily held as deletion candidates).
@@ -2423,6 +2490,43 @@ impl Graph {
             }
         }
         best.map(|(_, o)| o)
+    }
+
+    /// Like [`first_object`](Self::first_object), routing base-tier lookups through
+    /// `Base::for_each_with_metered` so excluded-graph rows observe cancellation.
+    fn first_object_metered(
+        &self,
+        memo: &mut Memo,
+        s: u64,
+        p: u64,
+        hi: u32,
+        explicit_only: bool,
+        meter: &mut dyn FnMut(u64) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<u64>> {
+        if let Some(b) = &self.base
+            && self.reads_base(0, hi)
+        {
+            let mut found = None;
+            b.for_each_with_metered(memo, Some(s), Some(p), None, meter, |t| {
+                found = Some(t[2]);
+                false
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        let mut best: Option<(u32, u64)> = None;
+        for i in self.cands(Some(s), Some(p), None, 0, hi).iter() {
+            #[cfg(test)]
+            self.list_probe.record_first_object_cand();
+            if self.alive(i) && (!explicit_only || self.flagged(i)) {
+                let t = self.triple(i);
+                if t[0] == s && t[1] == p && best.is_none_or(|(bi, _)| i < bi) {
+                    best = Some((i, t[2]));
+                }
+            }
+        }
+        Ok(best.map(|(_, o)| o))
     }
 }
 

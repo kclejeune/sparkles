@@ -1900,6 +1900,76 @@ fn existential_makeskolem_blank_node_frontier_determinism_across_1_4_16_threads(
     }
 }
 
+/// P1-3 regression: 35-stage nested `makeSkolem` chains exceed any depth-32 cutoff and
+/// must still sort deterministically across 1, 4, and 16 threads without falling back to
+/// worker-arrival local IDs.
+#[test]
+fn existential_deep_35_stage_makeskolem_frontier_determinism_across_1_4_16_threads() {
+    const STAGES: usize = 35;
+    const ITEMS: usize = 96;
+
+    let mut ttl = String::new();
+    for i in 0..ITEMS {
+        ttl.push_str(&format!("ex:item{i:03} a ex:Item .\n"));
+    }
+    let mut text = String::from("@prefix ex: <http://ex.org/> .\n");
+    text.push_str("[s0: (?x rdf:type ex:Item), makeSkolem(?k, ?x) -> (?x ex:sk0 ?k)]\n");
+    for stage in 1..STAGES {
+        let prev = stage - 1;
+        text.push_str(&format!(
+            "[s{stage}: (?x ex:sk{prev} ?p), makeSkolem(?k, ?p) -> (?x ex:sk{stage} ?k)]\n"
+        ));
+    }
+    let last = STAGES - 1;
+    text.push_str(&format!(
+        "[chase: (?x ex:sk{last} ?k) -> (?k ex:has !w)]\n\
+         [proj: (?x ex:sk{last} ?k), (?k ex:has ?w) -> (?x ex:assigned ?w)]\n"
+    ));
+
+    let p = rules(&text);
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let mut baseline: Option<Vec<(String, String, String)>> = None;
+        for threads in [1usize, 4, 16] {
+            let s = store(&ttl);
+            let (triples, rep) = infer(
+                s.snapshot(),
+                &p,
+                &ReasonOptions {
+                    threads: Some(threads),
+                    chase_mode: mode,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                rep.warnings.is_empty(),
+                "{mode:?} t={threads}: {:?}",
+                rep.warnings
+            );
+            let mut assigned: Vec<(String, String, String)> = triples
+                .iter()
+                .filter(|t| t.predicate == iri("assigned"))
+                .map(|t| {
+                    (
+                        t.subject.to_string(),
+                        t.predicate.to_string(),
+                        t.object.to_string(),
+                    )
+                })
+                .collect();
+            assigned.sort();
+            assert_eq!(assigned.len(), ITEMS);
+            match &baseline {
+                None => baseline = Some(assigned),
+                Some(want) => assert_eq!(
+                    &assigned, want,
+                    "35-stage makeSkolem frontier order drifted for {mode:?} at threads={threads}"
+                ),
+            }
+        }
+    }
+}
+
 /// P1-8 regression: `@include <owl> .` combined with a range-restricted triple-only `:-`
 /// Datalog clause succeeds end-to-end on the OWL-RL path and derives both OWL and Datalog
 /// triples.

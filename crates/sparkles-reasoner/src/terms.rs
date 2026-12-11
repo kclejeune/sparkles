@@ -137,16 +137,40 @@ fn tail_len(cols: usize) -> Option<usize> {
     cols.checked_add(1)?.checked_mul(8)?.checked_add(TAIL.len())
 }
 
+/// Write a tail's key (`TAIL`, `rel`, and `cols`) into `dst`, whose length must equal
+/// `tail_len(cols.len())`.
+fn write_tail_key(dst: &mut [u8], rel: u64, cols: &[u64]) {
+    dst[..TAIL.len()].copy_from_slice(TAIL);
+    let mut off = TAIL.len();
+    dst[off..off + 8].copy_from_slice(&rel.to_le_bytes());
+    off += 8;
+    for c in cols {
+        dst[off..off + 8].copy_from_slice(&c.to_le_bytes());
+        off += 8;
+    }
+}
+
+/// Write a chase-null key (`CHASE_NULL`, `rule_id`, `exist_idx`, and `frontier`) into `dst`.
+fn write_chase_null_key(dst: &mut [u8], rule_id: usize, exist_idx: usize, frontier: &[u64]) {
+    dst[..CHASE_NULL.len()].copy_from_slice(CHASE_NULL);
+    let mut off = CHASE_NULL.len();
+    dst[off..off + 8].copy_from_slice(&(rule_id as u64).to_le_bytes());
+    off += 8;
+    dst[off..off + 8].copy_from_slice(&(exist_idx as u64).to_le_bytes());
+    off += 8;
+    for &a in frontier {
+        dst[off..off + 8].copy_from_slice(&a.to_le_bytes());
+        off += 8;
+    }
+}
+
 /// The key of a tail: [`TAIL`], the relation's key and the columns.
 fn tail_key(rel: u64, cols: &[u64]) -> Option<Vec<u8>> {
     let n = tail_len(cols.len())?;
     let mut key = Vec::new();
     key.try_reserve_exact(n).ok()?;
-    key.extend_from_slice(TAIL);
-    key.extend_from_slice(&rel.to_le_bytes());
-    for c in cols {
-        key.extend_from_slice(&c.to_le_bytes());
-    }
+    key.resize(n, 0);
+    write_tail_key(&mut key, rel, cols);
     Some(key)
 }
 
@@ -909,22 +933,36 @@ impl Terms {
         )
     }
 
-    /// Look up a previously allocated chase null keyed by `(rule_id, exist_idx, frontier)`
-    /// without allocating.
-    pub fn find_chase_null(
+    /// Look up a previously allocated chase null keyed by `(rule_id, exist_idx, frontier)`,
+    /// using stack storage for short frontiers and pre-admitting temporary key storage for
+    /// wide frontiers.
+    pub fn try_find_chase_null(
         &self,
         rule_id: usize,
         exist_idx: usize,
         frontier: &[u64],
-    ) -> Option<u64> {
-        let mut key = smallvec::SmallVec::<[u8; 64]>::new();
-        key.extend_from_slice(CHASE_NULL);
-        key.extend_from_slice(&(rule_id as u64).to_le_bytes());
-        key.extend_from_slice(&(exist_idx as u64).to_le_bytes());
-        for &a in frontier {
-            key.extend_from_slice(&a.to_le_bytes());
+    ) -> Result<Option<u64>, BudgetFailure> {
+        let Some(n) = frontier
+            .len()
+            .checked_add(2)
+            .and_then(|c| c.checked_mul(8))
+            .and_then(|c| c.checked_add(CHASE_NULL.len()))
+        else {
+            return Ok(None);
+        };
+        let mut stack = [0u8; 128];
+        if n <= stack.len() {
+            write_chase_null_key(&mut stack[..n], rule_id, exist_idx, frontier);
+            return Ok(self.locals.read().unwrap().map.get(&stack[..n]).copied());
         }
-        self.locals.read().unwrap().map.get(key.as_slice()).copied()
+        let _temporary = Held::try_new_exact(&self.budget(), n)?;
+        let mut key = Vec::new();
+        if key.try_reserve_exact(n).is_err() {
+            return Ok(None);
+        }
+        key.resize(n, 0);
+        write_chase_null_key(&mut key, rule_id, exist_idx, frontier);
+        Ok(self.locals.read().unwrap().map.get(key.as_slice()).copied())
     }
 
     /// A deterministic blank node for existential chase slot `(rule_id, exist_idx)` over
@@ -999,10 +1037,35 @@ impl Terms {
         self.locals.read().unwrap().has_bnode
     }
 
-    /// The handle of the tail `cols` of relation `rel` if it is interned.
+    /// The handle of the tail `cols` of relation `rel` if it is interned, using a stack
+    /// buffer for short tails to avoid heap allocation.
     pub fn find_tail(&self, rel: u64, cols: &[u64]) -> Option<u64> {
+        let n = tail_len(cols.len())?;
+        let mut stack = [0u8; 128];
+        if n <= stack.len() {
+            write_tail_key(&mut stack[..n], rel, cols);
+            return self.locals.read().unwrap().map.get(&stack[..n]).copied();
+        }
         let key = tail_key(rel, cols)?;
-        self.locals.read().unwrap().map.get(&key).copied()
+        self.locals.read().unwrap().map.get(key.as_slice()).copied()
+    }
+
+    /// Like [`find_tail`](Self::find_tail), pre-admitting any temporary heap key buffer
+    /// for wide tails (>15 tail columns) before allocating.
+    pub fn try_find_tail(&self, rel: u64, cols: &[u64]) -> Result<Option<u64>, BudgetFailure> {
+        let Some(n) = tail_len(cols.len()) else {
+            return Ok(None);
+        };
+        let mut stack = [0u8; 128];
+        if n <= stack.len() {
+            write_tail_key(&mut stack[..n], rel, cols);
+            return Ok(self.locals.read().unwrap().map.get(&stack[..n]).copied());
+        }
+        let _temporary = Held::try_new_exact(&self.budget(), n)?;
+        let Some(key) = tail_key(rel, cols) else {
+            return Ok(None);
+        };
+        Ok(self.locals.read().unwrap().map.get(key.as_slice()).copied())
     }
 
     /// The relation key and the columns of the tail with handle `h`, or `None` when `h`

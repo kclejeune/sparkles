@@ -121,6 +121,41 @@ impl<'a> Cands<'a> {
         }
     }
 
+    /// Add a piece, pre-admitting any `SmallVec` heap spill into `held` before allocating
+    /// and updating `charged` to the live spilled byte count.
+    #[inline]
+    pub(super) fn try_push_ids_charged(
+        &mut self,
+        ids: &'a [u32],
+        filtered: bool,
+        held: &mut Held,
+        charged: &mut usize,
+    ) -> Result<(), BudgetFailure> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.parts.len() == self.parts.capacity() {
+            let old_bytes = *charged;
+            let next = self.parts.capacity().saturating_mul(2).max(8);
+            let next_bytes = next
+                .checked_mul(size_of::<Part<'a>>())
+                .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+            held.try_grow(next_bytes)?;
+            self.parts.reserve_exact(next - self.parts.len());
+            if old_bytes > 0 {
+                held.shrink(old_bytes.min(held.bytes()));
+            }
+            let actual = self.parts.capacity().saturating_mul(size_of::<Part<'a>>());
+            *charged = next_bytes;
+            if actual > next_bytes {
+                held.grow(actual - next_bytes)?;
+                *charged = actual;
+            }
+        }
+        self.parts.push(Part::Ids(ids, filtered));
+        Ok(())
+    }
+
     /// The ids visited at most.
     #[inline]
     pub fn len(&self) -> usize {
@@ -851,6 +886,73 @@ impl Tier {
             (None, None, None) | (Some(_), Some(_), Some(_)) => return Cands::range(lo, hi),
         }
         c
+    }
+
+    /// Like [`cands`](Self::cands), pre-admitting any candidate-list heap spill into `held`
+    /// before allocating and returning `(cands, spilled_bytes)`.
+    pub fn try_cands_charged(
+        &self,
+        s: Option<u64>,
+        p: Option<u64>,
+        o: Option<u64>,
+        lo: u32,
+        hi: u32,
+        held: &mut Held,
+    ) -> Result<(Cands<'_>, usize), BudgetFailure> {
+        let lo = lo.max(self.offset);
+        if lo >= hi {
+            return Ok((Cands::empty(), 0));
+        }
+        let off = self.offset;
+        let rows = &self.rows;
+        let key_s = move |id: u32| rows[(id - off) as usize].s;
+        let key_o = move |id: u32| rows[(id - off) as usize].o;
+        let mut c = Cands::with_bounds(lo, hi);
+        let mut charged = 0usize;
+        let res = match (s, p, o) {
+            (Some(s), Some(p), None) => match self.rel(p) {
+                Some(r) => r
+                    .subj
+                    .try_probe_charged(s, lo, hi, &key_s, &mut c, held, &mut charged),
+                None => Ok(()),
+            },
+            (None, Some(p), Some(o)) => match self.rel(p) {
+                Some(r) => r
+                    .obj
+                    .try_probe_charged(o, lo, hi, &key_o, &mut c, held, &mut charged),
+                None => Ok(()),
+            },
+            (None, Some(p), None) => {
+                if let Some(r) = self.rel(p) {
+                    c.push_ids(r.ids_in(lo, hi), false);
+                }
+                Ok(())
+            }
+            (Some(s), None, o) => match (&self.by_s, o, &self.by_o) {
+                (Some(m), _, _) => {
+                    m.try_probe_charged(s, lo, hi, &key_s, &mut c, held, &mut charged)
+                }
+                (None, Some(o), Some(m)) => {
+                    m.try_probe_charged(o, lo, hi, &key_o, &mut c, held, &mut charged)
+                }
+                _ => return Ok((Cands::range(lo, hi), 0)),
+            },
+            (None, None, Some(o)) => match &self.by_o {
+                Some(m) => m.try_probe_charged(o, lo, hi, &key_o, &mut c, held, &mut charged),
+                None => return Ok((Cands::range(lo, hi), 0)),
+            },
+            (None, None, None) | (Some(_), Some(_), Some(_)) => {
+                return Ok((Cands::range(lo, hi), 0));
+            }
+        };
+        if let Err(e) = res {
+            drop(c);
+            if charged > 0 {
+                held.shrink(charged.min(held.bytes()));
+            }
+            return Err(e);
+        }
+        Ok((c, charged))
     }
 
     /// The heap of the rows, the relations with their orders, the orders over the whole
