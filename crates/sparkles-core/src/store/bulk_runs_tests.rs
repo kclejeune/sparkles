@@ -74,6 +74,7 @@ fn build_runs(
         merge_io_buf_bytes: 4096,
         max_disk_bytes: None,
         temp_dir: Some(temp_dir.to_path_buf()),
+        ..Default::default()
     });
     spooler.push_slice(quads).unwrap();
     spooler.finish().unwrap()
@@ -830,6 +831,7 @@ fn replace_graph_runs_wal_replay_error_rolls_back_atomically() {
             merge_io_buf_bytes: 4096,
             max_disk_bytes: None,
             temp_dir: Some(spill_parent.clone()),
+            ..Default::default()
         });
         for i in 0..total as i64 {
             spooler
@@ -1060,6 +1062,7 @@ fn replace_graph_runs_truncated_multi_block_run_fails_and_preserves_snapshot() {
             merge_io_buf_bytes: 4096,
             max_disk_bytes: None,
             temp_dir: Some(spill_parent.clone()),
+            ..Default::default()
         });
         for i in 0..total as i64 {
             spooler
@@ -1090,6 +1093,7 @@ fn replace_graph_runs_truncated_multi_block_run_fails_and_preserves_snapshot() {
             merge_io_buf_bytes: 4096,
             max_disk_bytes: None,
             temp_dir: Some(spill_parent.clone()),
+            ..Default::default()
         });
         for i in 0..total as i64 {
             spooler

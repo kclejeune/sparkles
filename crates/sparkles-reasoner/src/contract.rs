@@ -1897,8 +1897,8 @@ pub(crate) fn read_inferred_triples_budgeted(
 
 /// Independently read the staged [`INFERRED_GRAPH`] triples directly from `txn`,
 /// combining `txn.view()` (base + transactional delta) with any buffered bulk inserts in
-/// `txn.staged_bulk_quads()`, and returning the [`Held`] guard so the set stays charged
-/// for its full lifetime.
+/// `txn.staged_bulk_quads()` and any staged sorted runs in `txn.staged_bulk_runs()`, and
+/// returning the [`Held`] guard so the set stays charged for its full lifetime.
 pub(crate) fn read_staged_inferred_triples_budgeted(
     txn: &WriteTxn<'_>,
     budget: Option<&Arc<Budget>>,
@@ -1936,6 +1936,34 @@ pub(crate) fn read_staged_inferred_triples_budgeted(
             out.insert(t);
         }
     }
+    for (run_graph, runs) in txn.staged_bulk_runs() {
+        if *run_graph != g {
+            continue;
+        }
+        // Admit the spilled replay working set transiently under `budget` while streaming
+        // directly from the staged runs without re-materializing a full quad `Vec`.
+        let mut replay_held = budget.map(Held::new);
+        if runs.is_spilled() {
+            charge_opt(&mut replay_held, runs.replay_working_set_bytes())?;
+        }
+        for item in runs.iter()? {
+            let q_ids = item?;
+            if q_ids[3] != g {
+                continue;
+            }
+            let (t, t_held) =
+                decode_snapshot_triple_admitted(&view, [q_ids[0], q_ids[1], q_ids[2]], budget)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("staged bulk run inferred quad could not be decoded")
+                    })?;
+            if !out.contains(&t) {
+                room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
+                merge_held_opt(&mut held, t_held)?;
+                out.insert(t);
+            }
+        }
+        drop(replay_held);
+    }
     Ok((out, held))
 }
 
@@ -1946,6 +1974,18 @@ pub(crate) fn read_staged_inferred_triples_budgeted(
 pub(crate) fn validate_emitted_zset_in_txn(
     snap: &Snapshot,
     bulk_quads: &[[Id; 4]],
+    zset: &[TripleZSetEntry],
+    expected: &[(Triple, i64)],
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<Option<String>> {
+    validate_emitted_zset_in_txn_with_runs(snap, bulk_quads, &[], &[], zset, expected, budget)
+}
+
+fn validate_emitted_zset_in_txn_with_runs(
+    snap: &Snapshot,
+    bulk_quads: &[[Id; 4]],
+    bulk_runs: &[(Id, sparkles_core::builder::SortedQuadRuns)],
+    bulk_drop_graphs: &[Id],
     zset: &[TripleZSetEntry],
     expected: &[(Triple, i64)],
     budget: Option<&Arc<Budget>>,
@@ -1970,6 +2010,7 @@ pub(crate) fn validate_emitted_zset_in_txn(
         expected_map.insert(t, (*w, false));
     }
     let inferred_g = snap.lookup_iri(INFERRED_GRAPH);
+    let dropped_inferred = inferred_g.is_some_and(|g| bulk_drop_graphs.contains(&g));
     let mut bulk_inferred: HashSet<[Id; 4]> = HashSet::new();
     if let Some(g) = inferred_g {
         for &q in bulk_quads {
@@ -1981,6 +2022,45 @@ pub(crate) fn validate_emitted_zset_in_txn(
                     size_of::<[Id; 4]>(),
                 )?;
                 bulk_inferred.insert(q);
+            }
+        }
+        if !bulk_runs.is_empty() && !zset.is_empty() {
+            // Filter staged runs directly against the bounded `zset` probe set instead
+            // of materializing the full run contents into memory.
+            let mut zset_probes: HashSet<[Id; 4]> = HashSet::new();
+            for &(ids, _) in zset {
+                let q = [ids[0], ids[1], ids[2], g];
+                if !zset_probes.contains(&q) {
+                    room_for_key_opt(
+                        &mut scratch,
+                        zset_probes.capacity(),
+                        zset_probes.len(),
+                        size_of::<[Id; 4]>(),
+                    )?;
+                    zset_probes.insert(q);
+                }
+            }
+            for (run_graph, runs) in bulk_runs {
+                if *run_graph != g {
+                    continue;
+                }
+                let mut replay_held = budget.map(Held::new);
+                if runs.is_spilled() {
+                    charge_opt(&mut replay_held, runs.replay_working_set_bytes())?;
+                }
+                for item in runs.iter()? {
+                    let q = item?;
+                    if zset_probes.contains(&q) && !bulk_inferred.contains(&q) {
+                        room_for_key_opt(
+                            &mut scratch,
+                            bulk_inferred.capacity(),
+                            bulk_inferred.len(),
+                            size_of::<[Id; 4]>(),
+                        )?;
+                        bulk_inferred.insert(q);
+                    }
+                }
+                drop(replay_held);
             }
         }
     }
@@ -2042,7 +2122,7 @@ pub(crate) fn validate_emitted_zset_in_txn(
         let present = match inferred_g {
             Some(g) => {
                 let q = [ids[0], ids[1], ids[2], g];
-                bulk_inferred.contains(&q) || snap.contains(&q)?
+                bulk_inferred.contains(&q) || (!dropped_inferred && snap.contains(&q)?)
             }
             None => false,
         };
@@ -2748,9 +2828,11 @@ fn verify_staged_txn_parity_inner(
             && let Some(orig) = orig_id_change
         {
             let view = txn.view();
-            zset_err = validate_emitted_zset_in_txn(
+            zset_err = validate_emitted_zset_in_txn_with_runs(
                 &view,
                 txn.staged_bulk_quads(),
+                txn.staged_bulk_runs(),
+                txn.staged_bulk_drop_graphs(),
                 orig,
                 changes,
                 Some(&ref_budget),

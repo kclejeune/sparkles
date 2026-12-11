@@ -9,7 +9,7 @@
 //! Dropping either the spooler or the finished [`SortedQuadRuns`] removes all temporary
 //! run files.
 
-use super::runs::{self, Cursor, ENCODE_GROUP, PAR_SORT_MIN, RUN_BLOCK, RunWriter};
+use super::runs::{self, Cursor, PAR_SORT_MIN, RUN_BLOCK, RunWriter};
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{Key, Perm};
@@ -27,10 +27,60 @@ const UNKNOWN_LEN: u64 = u64::MAX;
 
 /// Default maximum encoded quads buffered in memory per run (~64 MiB for `[u64; 4]`).
 pub const DEFAULT_MAX_RUN_QUADS: usize = 2_000_000;
+/// Default maximum keys per compressed run block (`32,768` keys = 1 MiB decoded).
+pub const DEFAULT_MAX_BLOCK_ROWS: usize = RUN_BLOCK;
 /// Default maximum runs merged simultaneously in one k-way merge pass.
 pub const DEFAULT_MAX_MERGE_FAN_IN: usize = 32;
 /// Default per-run buffered I/O size during k-way merge and run compaction.
 pub const DEFAULT_MERGE_IO_BUF_BYTES: usize = 64 * 1024;
+
+/// Worst-case heap working-set bytes required for spilling and k-way compacting runs
+/// with blocks of up to `max_block_rows` keys, fan-in `max_merge_fan_in`, and
+/// `merge_io_buf_bytes` buffered I/O per stream (excluding the spooler's in-memory sort
+/// buffer).
+///
+/// Covers all `max_merge_fan_in` open read cursors (buffered I/O, decoded key block,
+/// compressed column buffer, decompressed varint scratch, and k-way merge heap) plus one
+/// [`RunWriter`] (buffered I/O, pending key block, and block-encoder scratch). Since
+/// single-run spill writes hold only one `BufWriter` plus block-encoder scratch and
+/// finalized replay holds at most `max_merge_fan_in` cursors, this value strictly bounds
+/// all three phases.
+pub fn compaction_working_set_bytes(
+    max_block_rows: usize,
+    max_merge_fan_in: usize,
+    merge_io_buf_bytes: usize,
+) -> usize {
+    let r = max_block_rows.clamp(1, RUN_BLOCK);
+    let k = max_merge_fan_in.max(2);
+    let io = merge_io_buf_bytes.max(4096);
+    let per_cursor = runs::cursor_working_set_bytes(r, io)
+        .saturating_add(size_of::<Cursor>())
+        .saturating_add(size_of::<Reverse<(Key, usize)>>());
+    k.saturating_mul(per_cursor)
+        .saturating_add(runs::run_writer_working_set_bytes(r, io))
+}
+
+/// Worst-case heap working-set bytes required to replay `run_count` spilled runs with
+/// blocks of up to `max_block_rows` keys and `merge_io_buf_bytes` buffered I/O per run.
+pub fn replay_working_set_bytes(
+    max_block_rows: usize,
+    run_count: usize,
+    merge_io_buf_bytes: usize,
+) -> usize {
+    if run_count == 0 {
+        return 0;
+    }
+    let r = max_block_rows.clamp(1, RUN_BLOCK);
+    let io = merge_io_buf_bytes.max(4096);
+    let per_cursor = runs::cursor_working_set_bytes(r, io)
+        .saturating_add(size_of::<Cursor>())
+        .saturating_add(if run_count > 1 {
+            size_of::<Reverse<(Key, usize)>>()
+        } else {
+            0
+        });
+    run_count.saturating_mul(per_cursor)
+}
 
 /// Configuration for [`SortedQuadSpooler`].
 #[derive(Clone, Debug)]
@@ -38,6 +88,10 @@ pub struct QuadRunOptions {
     /// Maximum encoded quads held in memory before sorting, deduplicating, and spilling a
     /// sorted run to disk. Clamped to at least `1`.
     pub max_run_quads: usize,
+    /// Maximum keys encoded per compressed block in spilled and compacted run files,
+    /// bounding per-cursor decoded-key buffers and codec scratch. Clamped to
+    /// `1..=DEFAULT_MAX_BLOCK_ROWS`.
+    pub max_block_rows: usize,
     /// Maximum sorted runs merged in a single k-way merge pass, bounding open file
     /// descriptors and decode buffers. Clamped to at least `2`.
     pub max_merge_fan_in: usize,
@@ -55,11 +109,30 @@ impl Default for QuadRunOptions {
     fn default() -> Self {
         Self {
             max_run_quads: DEFAULT_MAX_RUN_QUADS,
+            max_block_rows: DEFAULT_MAX_BLOCK_ROWS,
             max_merge_fan_in: DEFAULT_MAX_MERGE_FAN_IN,
             merge_io_buf_bytes: DEFAULT_MERGE_IO_BUF_BYTES,
             max_disk_bytes: None,
             temp_dir: None,
         }
+    }
+}
+
+impl QuadRunOptions {
+    /// Worst-case heap working-set bytes required across spilling, k-way compaction, and
+    /// run replay for these options (excluding the spooler's in-memory sort buffer).
+    pub fn codec_working_set_bytes(&self) -> usize {
+        compaction_working_set_bytes(
+            self.max_block_rows,
+            self.max_merge_fan_in,
+            self.merge_io_buf_bytes,
+        )
+    }
+
+    /// Worst-case heap working-set bytes required to replay `run_count` spilled runs
+    /// produced with these options.
+    pub fn replay_working_set_bytes_for(&self, run_count: usize) -> usize {
+        replay_working_set_bytes(self.max_block_rows, run_count, self.merge_io_buf_bytes)
     }
 }
 
@@ -108,6 +181,7 @@ fn sort_and_dedup(keys: &mut Vec<Key>) {
 pub struct SortedQuadSpooler {
     opts: QuadRunOptions,
     max_run_quads: usize,
+    max_block_rows: usize,
     max_merge_fan_in: usize,
     merge_io_buf_bytes: usize,
     buf: Vec<Key>,
@@ -142,11 +216,13 @@ impl SortedQuadSpooler {
     /// Create a spooler with the given memory, fan-in, and temporary-disk bounds.
     pub fn new(opts: QuadRunOptions) -> Self {
         let max_run_quads = opts.max_run_quads.max(1);
+        let max_block_rows = opts.max_block_rows.clamp(1, RUN_BLOCK);
         let max_merge_fan_in = opts.max_merge_fan_in.max(2);
         let merge_io_buf_bytes = opts.merge_io_buf_bytes.max(4096);
         Self {
             opts,
             max_run_quads,
+            max_block_rows,
             max_merge_fan_in,
             merge_io_buf_bytes,
             buf: Vec::new(),
@@ -207,6 +283,75 @@ impl SortedQuadSpooler {
     /// reject all further pushes and finalization.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Update the maximum in-memory run size threshold (`max_run_quads >= 1`) without
+    /// altering already-spilled runs.
+    pub fn set_max_run_quads(&mut self, max_run_quads: usize) -> Result<()> {
+        self.check_not_poisoned()?;
+        let clamped = max_run_quads.max(1);
+        self.max_run_quads = clamped;
+        self.opts.max_run_quads = clamped;
+        Ok(())
+    }
+
+    /// Update run-size and spill/merge parameters before the first run has been spilled to
+    /// disk. Returns an error if a run has already been spilled and any codec/merge
+    /// parameter differs from the active configuration.
+    pub fn set_spill_params(
+        &mut self,
+        max_run_quads: usize,
+        max_block_rows: usize,
+        max_merge_fan_in: usize,
+        merge_io_buf_bytes: usize,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let max_run_quads = max_run_quads.max(1);
+        let max_block_rows = max_block_rows.clamp(1, RUN_BLOCK);
+        let max_merge_fan_in = max_merge_fan_in.max(2);
+        let merge_io_buf_bytes = merge_io_buf_bytes.max(4096);
+        if !self.runs.is_empty()
+            && (self.max_block_rows != max_block_rows
+                || self.max_merge_fan_in != max_merge_fan_in
+                || self.merge_io_buf_bytes != merge_io_buf_bytes)
+        {
+            return Err(Error::invalid(
+                "cannot change sorted quad spooler codec parameters after spilling",
+            ));
+        }
+        self.max_run_quads = max_run_quads;
+        self.max_block_rows = max_block_rows;
+        self.max_merge_fan_in = max_merge_fan_in;
+        self.merge_io_buf_bytes = merge_io_buf_bytes;
+        self.opts.max_run_quads = max_run_quads;
+        self.opts.max_block_rows = max_block_rows;
+        self.opts.max_merge_fan_in = max_merge_fan_in;
+        self.opts.merge_io_buf_bytes = merge_io_buf_bytes;
+        Ok(())
+    }
+
+    /// Sort and deduplicate currently buffered quads in place without spilling to disk,
+    /// returning the remaining buffered count.
+    pub fn compact_buf_in_place(&mut self) -> Result<usize> {
+        self.check_not_poisoned()?;
+        sort_and_dedup(&mut self.buf);
+        Ok(self.buf.len())
+    }
+
+    /// Sort, deduplicate, and flush the current in-memory buffer to a spilled run on disk
+    /// (if non-empty), poisoning the spooler on failure.
+    pub fn spill_buf_checked(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
+        self.check_not_poisoned()?;
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        sort_and_dedup(&mut self.buf);
+        if let Err(e) = self.spill_sorted_buf(&check) {
+            self.poisoned = true;
+            self.buf.clear();
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn check_not_poisoned(&self) -> Result<()> {
@@ -404,6 +549,7 @@ impl SortedQuadSpooler {
             storage: Storage::Disk {
                 runs: self.runs,
                 io_buf_bytes: self.merge_io_buf_bytes,
+                block_rows: self.max_block_rows,
                 _dir: dir,
             },
             exact_len: AtomicU64::new(exact),
@@ -459,12 +605,13 @@ impl SortedQuadSpooler {
             .opts
             .max_disk_bytes
             .map(|limit| (self.disk_bytes, limit));
-        let group = if self.buf.len() >= RUN_BLOCK * 2 {
-            ENCODE_GROUP.min(8)
-        } else {
-            1
-        };
-        let bytes = match runs::write_run_bounded(&path, &self.buf, group, disk_budget) {
+        let bytes = match runs::write_run_bounded(
+            &path,
+            &self.buf,
+            self.merge_io_buf_bytes,
+            self.max_block_rows,
+            disk_budget,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
@@ -532,14 +679,20 @@ impl SortedQuadSpooler {
         let res = (|| -> Result<(u64, u64)> {
             let mut cursors = Vec::with_capacity(batch.len());
             for r in batch {
-                cursors.push(Cursor::inline_with_expected_len(
+                cursors.push(Cursor::inline_with_bounds(
                     &r.path,
                     self.merge_io_buf_bytes,
+                    self.max_block_rows,
                     Some(r.len),
                 )?);
             }
             let mut merge = DedupMerge::new(cursors)?;
-            let mut writer = RunWriter::create(&out_path, self.merge_io_buf_bytes, disk_budget)?;
+            let mut writer = RunWriter::create(
+                &out_path,
+                self.merge_io_buf_bytes,
+                self.max_block_rows,
+                disk_budget,
+            )?;
             let mut since_check = 0usize;
             while let Some(k) = merge.next_key()? {
                 since_check += 1;
@@ -575,6 +728,7 @@ enum Storage {
     Disk {
         runs: Vec<RunFile>,
         io_buf_bytes: usize,
+        block_rows: usize,
         // Dropped last so all run metadata is gone before the directory is removed.
         _dir: tempfile::TempDir,
     },
@@ -663,6 +817,32 @@ impl SortedQuadRuns {
         }
     }
 
+    /// Maximum keys encoded per compressed block in spilled run files (`0` when held in
+    /// memory).
+    pub fn max_block_rows(&self) -> usize {
+        match &self.storage {
+            Storage::Memory(_) => 0,
+            Storage::Disk { block_rows, .. } => *block_rows,
+        }
+    }
+
+    /// Worst-case heap working-set bytes required to retain and replay this run set.
+    ///
+    /// For in-memory runs this is the retained key buffer capacity; for spilled runs this
+    /// covers every open cursor's buffered I/O, decoded key block, compressed column
+    /// buffer, decompressed varint scratch, and k-way merge heap.
+    pub fn replay_working_set_bytes(&self) -> usize {
+        match &self.storage {
+            Storage::Memory(keys) => keys.capacity().saturating_mul(size_of::<Key>()),
+            Storage::Disk {
+                runs,
+                io_buf_bytes,
+                block_rows,
+                ..
+            } => replay_working_set_bytes(*block_rows, runs.len(), *io_buf_bytes),
+        }
+    }
+
     /// Temporary disk bytes currently occupied by the finalized run files.
     pub fn disk_bytes(&self) -> u64 {
         self.disk_bytes
@@ -723,13 +903,17 @@ impl SortedQuadRuns {
                 inner: KeyIterInner::Memory(keys.iter()),
             }),
             Storage::Disk {
-                runs, io_buf_bytes, ..
+                runs,
+                io_buf_bytes,
+                block_rows,
+                ..
             } => {
                 let mut cursors = Vec::with_capacity(runs.len());
                 for r in runs {
-                    cursors.push(Cursor::inline_with_expected_len(
+                    cursors.push(Cursor::inline_with_bounds(
                         &r.path,
                         *io_buf_bytes,
+                        *block_rows,
                         Some(r.len),
                     )?);
                 }
@@ -967,6 +1151,7 @@ mod tests {
                 merge_io_buf_bytes: 4096,
                 max_disk_bytes: None,
                 temp_dir: Some(parent.path().to_path_buf()),
+                ..Default::default()
             });
             spooler.extend_quads(raw.iter().copied()).unwrap();
             assert!(spooler.spilled_runs() > 0);

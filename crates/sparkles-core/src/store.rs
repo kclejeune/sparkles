@@ -44,8 +44,9 @@ pub use control_store::{ControlOwner, ControlStamp, ControlWrite};
 mod compaction_tests;
 pub(crate) mod configuration_history;
 pub use crate::builder::{
-    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
-    SortedKeyIter, SortedQuadIter, SortedQuadRuns, SortedQuadSpooler,
+    DEFAULT_MAX_BLOCK_ROWS, DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS,
+    DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions, SortedKeyIter, SortedQuadIter, SortedQuadRuns,
+    SortedQuadSpooler, compaction_working_set_bytes, replay_working_set_bytes,
 };
 pub use bound_read_source::{BoundReadSource, PreparedTxnView, ScopedQueryResult};
 mod evidence_view;
@@ -12849,6 +12850,12 @@ impl WriteTxn<'_> {
     /// [`replace_graph_runs`](Self::replace_graph_runs).
     pub fn has_staged_bulk_runs(&self) -> bool {
         !self.bulk_runs.is_empty()
+    }
+
+    /// Read-only view of bounded sorted-run sets staged for streaming generation rebuild via
+    /// [`replace_graph_runs`](Self::replace_graph_runs).
+    pub fn staged_bulk_runs(&self) -> &[(Id, SortedQuadRuns)] {
+        &self.bulk_runs
     }
 
     /// Replace every quad in `graph` with the deduplicated [`Perm::Gspo`]-ordered quads of

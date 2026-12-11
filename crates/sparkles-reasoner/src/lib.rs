@@ -79,8 +79,9 @@ use incremental::Fallback;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::builder::{
-    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
-    SortedQuadRuns, SortedQuadSpooler,
+    DEFAULT_MAX_BLOCK_ROWS, DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS,
+    DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions, SortedQuadRuns, SortedQuadSpooler,
+    compaction_working_set_bytes,
 };
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
@@ -3198,7 +3199,7 @@ fn materialize_admitted(
             }
             let w = match prepared {
                 Some(p) => apply_changes_of(&mut txn, &snap, &d.terms, p)?,
-                None => write_full(&mut txn, &snap, &d, opts, None, capture_parity)?,
+                None => write_full(&mut txn, &snap, &d, opts, None)?,
             };
             laps.lap("write");
             Ok((d, groups, state, method, changes, warnings, w))
@@ -3415,64 +3416,76 @@ fn materialize_admitted(
         opts,
     )?;
     laps.lap("derive");
+    // Validate witness options before staging or interning any terms into `txn`.
+    let wanted_witness_cap = wanted_witnesses(opts)?;
     progress(opts, 0.8, "writing inferred graph");
-    let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
-    warnings.extend_borrowed(&inspected)?;
-    let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
-    let mut generalized_held = Held::new(&d.budget);
-    let precommit_parity = controls
-        .parity
-        .as_ref()
-        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
-    let w = write_full(
-        &mut txn,
-        &snap,
-        &d,
-        opts,
-        Some((&mut generalized, &mut generalized_held)),
-        precommit_parity,
-    )?;
-    laps.lap("write");
-    if w.generalized > 0 {
-        warnings.push_fmt(format_args!(
-            "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
-            w.generalized
-        ))?;
-    }
-    let (rules, iterations, budget) = (d.rules, d.iterations, d.budget.clone());
-    let (mut base_scans, threads) = (d.base_scans, d.threads);
-    let (closure, witnesses) = match wanted_witnesses(opts)? {
-        Some(max) => {
-            progress(opts, 0.9, "recording witnesses");
-            let mut c = d.into_closure(Some(opts.max_inferred), opts.cancel.as_ref())?;
-            let w =
-                exec.install(|| build_witnesses(&mut c, profile, extras, max, &budget, opts))?;
-            // the witness pass reads the input graphs too
-            if let Some(b) = c.graph.base() {
-                base_scans = base_scans.max(b.scans());
+    let done = {
+        let staged = (|| -> anyhow::Result<Done> {
+            let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
+            warnings.extend_borrowed(&inspected)?;
+            let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
+            let mut generalized_held = Held::new(&d.budget);
+            let w = write_full(
+                &mut txn,
+                &snap,
+                &d,
+                opts,
+                Some((&mut generalized, &mut generalized_held)),
+            )?;
+            laps.lap("write");
+            if w.generalized > 0 {
+                warnings.push_fmt(format_args!(
+                    "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
+                    w.generalized
+                ))?;
             }
-            (ClosureState::Ready(c), Some(w))
+            let (rules, iterations, budget) = (d.rules, d.iterations, d.budget.clone());
+            let (mut base_scans, threads) = (d.base_scans, d.threads);
+            let (closure, witnesses) = match wanted_witness_cap {
+                Some(max) => {
+                    progress(opts, 0.9, "recording witnesses");
+                    let mut c = d.into_closure(Some(opts.max_inferred), opts.cancel.as_ref())?;
+                    let w = exec
+                        .install(|| build_witnesses(&mut c, profile, extras, max, &budget, opts))?;
+                    // the witness pass reads the input graphs too
+                    if let Some(b) = c.graph.base() {
+                        base_scans = base_scans.max(b.scans());
+                    }
+                    (ClosureState::Ready(c), Some(w))
+                }
+                None => (ClosureState::Derived(d), None),
+            };
+            Ok(Done {
+                rule_groups: Vec::new(),
+                rules,
+                iterations,
+                budget,
+                base_scans,
+                threads,
+                closure: Some(closure),
+                witnesses,
+                generalized,
+                generalized_held: Some(generalized_held),
+                generalized_saved: None,
+                written: w,
+                warnings,
+                final_warnings: None,
+                method: Method::Full,
+                fallback: fallback_reason.as_ref().map(ToString::to_string),
+                changes: None,
+            })
+        })();
+        match staged {
+            Ok(done) => done,
+            Err(e) => {
+                if let Err(r) = txn.discard_terms() {
+                    tracing::error!(
+                        "a failed full materialization could not remove its terms: {r}"
+                    );
+                }
+                return Err(e);
+            }
         }
-        None => (ClosureState::Derived(d), None),
-    };
-    let done = Done {
-        rule_groups: Vec::new(),
-        rules,
-        iterations,
-        budget,
-        base_scans,
-        threads,
-        closure: Some(closure),
-        witnesses,
-        generalized,
-        generalized_held: Some(generalized_held),
-        generalized_saved: None,
-        written: w,
-        warnings,
-        final_warnings: None,
-        method: Method::Full,
-        fallback: fallback_reason.as_ref().map(ToString::to_string),
-        changes: None,
     };
     let finished = finish(
         exec,
@@ -4096,6 +4109,11 @@ pub(crate) struct Written {
 pub(crate) struct TestWriteFullSpoolStats {
     pub(crate) spilled: bool,
     pub(crate) run_count: usize,
+    pub(crate) max_block_rows: usize,
+    pub(crate) codec_working_set_bytes: usize,
+    pub(crate) replay_working_set_bytes: usize,
+    pub(crate) staging_held_bytes: usize,
+    pub(crate) staged_bulk_runs: bool,
     pub(crate) disk_bytes: u64,
     pub(crate) peak_disk_bytes: u64,
     pub(crate) temp_dir_path: Option<std::path::PathBuf>,
@@ -4625,33 +4643,251 @@ fn store_ids(
     Ok(ids)
 }
 
-/// Compute bounded [`QuadRunOptions`] for [`write_full`] from the remaining budget.
-fn write_full_run_options(budget: &Budget, exact_upper: Option<u128>) -> QuadRunOptions {
+/// Compute bounded [`QuadRunOptions`] for [`write_full`] from the remaining budget,
+/// accounting for the full spill, compaction, and replay codec working set.
+///
+/// Returns `(options, is_fixed)` where `is_fixed` is `true` only when a test override
+/// explicitly pinned the spooler options.
+fn write_full_run_options(budget: &Budget, exact_upper: Option<u128>) -> (QuadRunOptions, bool) {
     #[cfg(test)]
     if let Some(overridden) = TEST_WRITE_FULL_RUN_OPTIONS.with(|slot| slot.borrow().clone()) {
-        return overridden;
+        return (overridden, true);
     }
     const QUAD_BYTES: usize = size_of::<[Id; 4]>();
+
+    // Parent-only budget (`memory_parent` set, `max_memory` unset): `budget.available()`
+    // is effectively `usize::MAX`, so we cannot size against a local ceiling ahead of
+    // time. Keep small graphs purely in memory and dynamically flush/cap/step down codec
+    // parameters if the parent refuses buffer growth or spill admission.
+    if budget.local_limit().is_none() && budget.has_parent() {
+        let mut max_run_quads = DEFAULT_MAX_RUN_QUADS;
+        if let Some(upper) = exact_upper
+            && let Ok(u) = usize::try_from(upper)
+        {
+            max_run_quads = max_run_quads.min(u.saturating_add(1)).max(1);
+        }
+        return (
+            QuadRunOptions {
+                max_run_quads,
+                max_block_rows: DEFAULT_MAX_BLOCK_ROWS,
+                max_merge_fan_in: DEFAULT_MAX_MERGE_FAN_IN,
+                merge_io_buf_bytes: DEFAULT_MERGE_IO_BUF_BYTES,
+                max_disk_bytes: None,
+                temp_dir: None,
+            },
+            false,
+        );
+    }
+
     let avail = budget.available();
-    let max_merge_fan_in = (avail / (2 * 1024 * 1024)).clamp(2, DEFAULT_MAX_MERGE_FAN_IN);
-    let merge_io_buf_bytes =
-        (avail / (max_merge_fan_in * 8)).clamp(4096, DEFAULT_MERGE_IO_BUF_BYTES);
-    let max_run_bytes = (avail / 4).min(DEFAULT_MAX_RUN_QUADS.saturating_mul(QUAD_BYTES));
-    let mut max_run_quads = (max_run_bytes / QUAD_BYTES).max(1);
-    // Avoid over-allocating the initial 1024-quad spool buffer (32 KiB) on small
-    // graphs whose upper bound is already known, while keeping +1 headroom so the
-    // spooler stays purely in memory when all quads fit.
+
+    // If the entire output fits purely in memory without spilling (including transient
+    // doubling during `Vec::reserve_exact`), avoid sizing down to spill needlessly.
     if let Some(upper) = exact_upper
         && let Ok(u) = usize::try_from(upper)
     {
-        max_run_quads = max_run_quads.min(u.saturating_add(1));
+        let in_mem_cap = u.saturating_add(1);
+        let peak_in_mem = if in_mem_cap <= 1024 {
+            in_mem_cap.saturating_mul(QUAD_BYTES)
+        } else {
+            let prev = (in_mem_cap - 1)
+                .checked_next_power_of_two()
+                .map_or(in_mem_cap, |p| p / 2)
+                .max(1024);
+            prev.saturating_add(in_mem_cap).saturating_mul(QUAD_BYTES)
+        };
+        if in_mem_cap <= DEFAULT_MAX_RUN_QUADS && peak_in_mem <= avail {
+            return (
+                QuadRunOptions {
+                    max_run_quads: in_mem_cap.max(1),
+                    max_block_rows: DEFAULT_MAX_BLOCK_ROWS,
+                    max_merge_fan_in: DEFAULT_MAX_MERGE_FAN_IN,
+                    merge_io_buf_bytes: DEFAULT_MERGE_IO_BUF_BYTES,
+                    max_disk_bytes: None,
+                    temp_dir: None,
+                },
+                false,
+            );
+        }
     }
-    QuadRunOptions {
-        max_run_quads,
-        max_merge_fan_in,
-        merge_io_buf_bytes,
-        max_disk_bytes: None,
-        temp_dir: None,
+
+    // Reserve at most half of `avail` for the full compaction/spill/replay codec working
+    // set so the remaining budget covers the in-memory sort buffer alongside it.
+    let codec_target = avail / 2;
+    let mut max_merge_fan_in = 2usize;
+    let mut merge_io_buf_bytes = DEFAULT_MERGE_IO_BUF_BYTES;
+    let mut max_block_rows = DEFAULT_MAX_BLOCK_ROWS;
+
+    if compaction_working_set_bytes(DEFAULT_MAX_BLOCK_ROWS, 2, DEFAULT_MERGE_IO_BUF_BYTES)
+        <= codec_target
+    {
+        let mut fan = 2usize;
+        while fan < DEFAULT_MAX_MERGE_FAN_IN {
+            let next = fan + 1;
+            if compaction_working_set_bytes(
+                DEFAULT_MAX_BLOCK_ROWS,
+                next,
+                DEFAULT_MERGE_IO_BUF_BYTES,
+            ) <= codec_target
+            {
+                fan = next;
+            } else {
+                break;
+            }
+        }
+        max_merge_fan_in = fan;
+    } else {
+        // Shrink I/O buffer size and block row bound so the full codec working set fits
+        // inside `codec_target` (or falls back to the minimum legal configuration, which
+        // `try_grow` will cleanly refuse if `avail` cannot cover even the minimum).
+        merge_io_buf_bytes = (avail / 64).clamp(4096, DEFAULT_MERGE_IO_BUF_BYTES);
+        let fit_block_rows = |io_buf: usize| -> usize {
+            if compaction_working_set_bytes(1, 2, io_buf) > codec_target {
+                return 1;
+            }
+            let mut lo = 1usize;
+            let mut hi = DEFAULT_MAX_BLOCK_ROWS;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if compaction_working_set_bytes(mid, 2, io_buf) <= codec_target {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+        max_block_rows = fit_block_rows(merge_io_buf_bytes);
+        if compaction_working_set_bytes(max_block_rows, 2, merge_io_buf_bytes) > codec_target
+            && merge_io_buf_bytes > 4096
+        {
+            merge_io_buf_bytes = 4096;
+            max_block_rows = fit_block_rows(merge_io_buf_bytes);
+        }
+    }
+
+    let codec_ws =
+        compaction_working_set_bytes(max_block_rows, max_merge_fan_in, merge_io_buf_bytes);
+    let buf_budget = avail.saturating_sub(codec_ws);
+    // Keep both `buf + codec_ws <= avail` and the `Vec` doubling peak `<= avail`.
+    let max_buf_bytes = buf_budget
+        .min(avail / 2)
+        .min(DEFAULT_MAX_RUN_QUADS.saturating_mul(QUAD_BYTES));
+    let mut max_run_quads = (max_buf_bytes / QUAD_BYTES).max(1);
+    // Round down to a power of two above 1024 so buffer doubling finishes before the
+    // final quad that triggers the first spill, avoiding transient overlap between
+    // `old_buf_bytes` and `codec_ws`.
+    if max_run_quads > 1024 && !max_run_quads.is_power_of_two() {
+        max_run_quads = (max_run_quads.next_power_of_two() / 2).max(1024);
+    }
+    if let Some(upper) = exact_upper
+        && let Ok(u) = usize::try_from(upper)
+        && u.saturating_add(1) < max_run_quads
+    {
+        max_run_quads = u.saturating_add(1).max(1);
+    }
+    (
+        QuadRunOptions {
+            max_run_quads,
+            max_block_rows,
+            max_merge_fan_in,
+            merge_io_buf_bytes,
+            max_disk_bytes: None,
+            temp_dir: None,
+        },
+        false,
+    )
+}
+
+/// Admit the full spill/compaction/replay codec working set into `held` BEFORE the first
+/// spill allocates any writer or decoder buffers.
+///
+/// When options are not pinned by a test override (such as under a parent-only memory
+/// budget whose ceiling is discovered on refusal), progressively step down fan-in, I/O
+/// buffer size, and block row bound before failing.
+fn admit_spill_codec_working_set(
+    held: &mut Held,
+    spooler: &mut SortedQuadSpooler,
+    run_opts: &mut QuadRunOptions,
+    max_run_quads: usize,
+    run_opts_fixed: bool,
+) -> Result<usize, budget::BudgetFailure> {
+    let initial_ws = run_opts.codec_working_set_bytes();
+    match held.try_grow(initial_ws) {
+        Ok(()) => {
+            spooler
+                .set_spill_params(
+                    max_run_quads,
+                    run_opts.max_block_rows,
+                    run_opts.max_merge_fan_in,
+                    run_opts.merge_io_buf_bytes,
+                )
+                .expect("spooler codec params only change before first spill");
+            Ok(initial_ws)
+        }
+        Err(first_err) if run_opts_fixed => Err(first_err),
+        Err(first_err) => {
+            let mut last_err = first_err;
+            // First try lowering fan-in while retaining block size and I/O buffers.
+            for &fan_in in &[16usize, 8, 4, 2] {
+                if fan_in >= run_opts.max_merge_fan_in {
+                    continue;
+                }
+                let ws = compaction_working_set_bytes(
+                    run_opts.max_block_rows,
+                    fan_in,
+                    run_opts.merge_io_buf_bytes,
+                );
+                match held.try_grow(ws) {
+                    Ok(()) => {
+                        run_opts.max_merge_fan_in = fan_in;
+                        spooler
+                            .set_spill_params(
+                                max_run_quads,
+                                run_opts.max_block_rows,
+                                run_opts.max_merge_fan_in,
+                                run_opts.merge_io_buf_bytes,
+                            )
+                            .expect("spooler codec params only change before first spill");
+                        return Ok(ws);
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            // Next try fan-in = 2 with smaller I/O buffers and block row bounds.
+            let io_candidates = [run_opts.merge_io_buf_bytes.max(4096), 16 * 1024, 4096];
+            for (idx, &io) in io_candidates.iter().enumerate() {
+                if idx > 0 && io >= io_candidates[idx - 1] {
+                    continue;
+                }
+                let mut block_rows = run_opts.max_block_rows.clamp(1, DEFAULT_MAX_BLOCK_ROWS);
+                loop {
+                    let ws = compaction_working_set_bytes(block_rows, 2, io);
+                    match held.try_grow(ws) {
+                        Ok(()) => {
+                            run_opts.max_merge_fan_in = 2;
+                            run_opts.merge_io_buf_bytes = io;
+                            run_opts.max_block_rows = block_rows;
+                            spooler
+                                .set_spill_params(
+                                    max_run_quads,
+                                    run_opts.max_block_rows,
+                                    run_opts.max_merge_fan_in,
+                                    run_opts.merge_io_buf_bytes,
+                                )
+                                .expect("spooler codec params only change before first spill");
+                            return Ok(ws);
+                        }
+                        Err(e) => last_err = e,
+                    }
+                    if block_rows == 1 {
+                        break;
+                    }
+                    block_rows = (block_rows / 2).max(1);
+                }
+            }
+            Err(last_err)
+        }
     }
 }
 
@@ -4672,9 +4908,8 @@ fn write_full(
     d: &Derivation,
     opts: &ReasonOptions,
     generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
-    precommit_parity: bool,
 ) -> anyhow::Result<Written> {
-    let res = write_full_inner(txn, snap, d, opts, generalized_out, precommit_parity);
+    let res = write_full_inner(txn, snap, d, opts, generalized_out);
     if res.is_err()
         && let Err(r) = txn.discard_terms()
     {
@@ -4689,7 +4924,6 @@ fn write_full_inner(
     d: &Derivation,
     opts: &ReasonOptions,
     mut generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
-    precommit_parity: bool,
 ) -> anyhow::Result<Written> {
     const QUAD_BYTES: usize = size_of::<[Id; 4]>();
     let mut w = Written::default();
@@ -4731,20 +4965,14 @@ fn write_full_inner(
         Some(d.graph.derived_len() as u128)
     };
 
-    let run_opts = write_full_run_options(&d.budget, exact_upper);
-    let max_run_quads = run_opts.max_run_quads.max(1);
-    let max_merge_fan_in = run_opts.max_merge_fan_in.max(2);
-    let merge_io_buf_bytes = run_opts.merge_io_buf_bytes.max(4096);
-    // Bounded I/O buffer overhead for spilling and k-way merging (`max_merge_fan_in`
-    // readers plus one run writer), charged once before the first spill.
-    let spill_io_bytes = max_merge_fan_in
-        .saturating_add(1)
-        .saturating_mul(merge_io_buf_bytes);
+    let (mut run_opts, run_opts_fixed) = write_full_run_options(&d.budget, exact_upper);
+    let mut max_run_quads = run_opts.max_run_quads.max(1);
 
-    let mut spooler = SortedQuadSpooler::new(run_opts);
+    let mut spooler = SortedQuadSpooler::new(run_opts.clone());
     let mut held = Held::new(&d.budget);
     let mut buf_cap = 0usize;
     let mut spill_charged = false;
+    let mut admitted_codec_ws = 0usize;
     let mut target_graph = old_graph;
     let mut streamed = 0usize;
 
@@ -4787,12 +5015,12 @@ fn write_full_inner(
             }
             return Ok(true);
         }
-        let cur_len = spooler.buffered_quads();
+        let mut cur_len = spooler.buffered_quads();
         let mut old_buf_bytes = 0usize;
         if cur_len >= buf_cap {
             let next_cap = buf_cap.saturating_mul(2).max(1024).min(max_run_quads);
             if next_cap > buf_cap {
-                old_buf_bytes = buf_cap
+                let try_old = buf_cap
                     .checked_mul(QUAD_BYTES)
                     .ok_or_else(|| d.budget.overflow())?;
                 let new_bytes = next_cap
@@ -4800,14 +5028,93 @@ fn write_full_inner(
                     .ok_or_else(|| d.budget.overflow())?;
                 // Pre-admit old + new buffer bytes transiently so reallocation peak is
                 // charged before `SortedQuadSpooler::push_checked` grows its buffer.
-                held.try_grow(new_bytes)
-                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-                buf_cap = next_cap;
+                match held.try_grow(new_bytes) {
+                    Ok(()) => {
+                        old_buf_bytes = try_old;
+                        buf_cap = next_cap;
+                    }
+                    Err(grow_err) => {
+                        if !run_opts_fixed && cur_len > 0 {
+                            // Growth was refused (e.g. parent-only budget ceiling) while
+                            // the spooler already holds buffered quads. Deduplicate in
+                            // place first; if still more than half full, cap
+                            // `max_run_quads` to the admitted chunk size, admit the full
+                            // codec working set, and flush the current run to disk.
+                            cur_len = spooler.compact_buf_in_place().map_err(map_write_error)?;
+                            if cur_len > buf_cap / 2 || buf_cap <= 2 {
+                                max_run_quads = buf_cap.max(1);
+                                if !spill_charged {
+                                    admitted_codec_ws = admit_spill_codec_working_set(
+                                        &mut held,
+                                        &mut spooler,
+                                        &mut run_opts,
+                                        max_run_quads,
+                                        run_opts_fixed,
+                                    )
+                                    .map_err(|e| {
+                                        e.with_context(" (writing the inferred graph)".into())
+                                    })?;
+                                    spill_charged = true;
+                                } else {
+                                    spooler
+                                        .set_max_run_quads(max_run_quads)
+                                        .map_err(map_write_error)?;
+                                }
+                                spooler
+                                    .spill_buf_checked(check_core_cancel)
+                                    .map_err(map_write_error)?;
+                                cur_len = spooler.buffered_quads();
+                            }
+                        } else if !run_opts_fixed && buf_cap == 0 && next_cap > 1 {
+                            // Step down the initial buffer chunk under a very tight
+                            // parent-only grant before giving up.
+                            let mut cap = next_cap / 2;
+                            let mut admitted = None;
+                            let mut last_err = grow_err;
+                            while cap >= 1 {
+                                let bytes = cap
+                                    .checked_mul(QUAD_BYTES)
+                                    .ok_or_else(|| d.budget.overflow())?;
+                                match held.try_grow(bytes) {
+                                    Ok(()) => {
+                                        admitted = Some(cap);
+                                        break;
+                                    }
+                                    Err(e) => last_err = e,
+                                }
+                                if cap == 1 {
+                                    break;
+                                }
+                                cap /= 2;
+                            }
+                            let Some(admitted_cap) = admitted else {
+                                return Err(last_err
+                                    .with_context(" (writing the inferred graph)".into())
+                                    .into());
+                            };
+                            max_run_quads = admitted_cap;
+                            spooler
+                                .set_max_run_quads(max_run_quads)
+                                .map_err(map_write_error)?;
+                            buf_cap = admitted_cap;
+                        } else {
+                            return Err(grow_err
+                                .with_context(" (writing the inferred graph)".into())
+                                .into());
+                        }
+                    }
+                }
             }
         }
         if !spill_charged && cur_len.saturating_add(1) >= max_run_quads {
-            held.try_grow(spill_io_bytes)
-                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+            admitted_codec_ws = admit_spill_codec_working_set(
+                &mut held,
+                &mut spooler,
+                &mut run_opts,
+                max_run_quads,
+                run_opts_fixed,
+            )
+            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
             spill_charged = true;
         }
         let g = match target_graph {
@@ -4844,78 +5151,34 @@ fn write_full_inner(
         .finish_checked(check_core_cancel)
         .map_err(map_write_error)?;
 
-    // Reconcile `held` with the finalized `SortedQuadRuns` footprint: spilled runs have
-    // already released the sort buffer and need only bounded k-way merge I/O buffers;
-    // in-memory runs retain `buf_cap * QUAD_BYTES`.
-    let retained_bytes = if runs.is_spilled() {
-        runs.run_count()
-            .saturating_add(1)
-            .saturating_mul(merge_io_buf_bytes)
-    } else {
-        buf_cap.saturating_mul(QUAD_BYTES)
-    };
+    // Reconcile `held` with the finalized `SortedQuadRuns` replay working set: spilled
+    // runs have released the sort buffer and retain every open cursor's full decode,
+    // codec scratch, and I/O working set; in-memory runs retain their key buffer.
+    let retained_bytes = runs.replay_working_set_bytes();
     let cur_held = held.bytes();
     if cur_held > retained_bytes {
         held.shrink(cur_held - retained_bytes);
+    } else if retained_bytes > cur_held {
+        held.try_grow(retained_bytes - cur_held)
+            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
     }
 
     #[cfg(test)]
     let mut stats = TestWriteFullSpoolStats {
         spilled: runs.is_spilled(),
         run_count: runs.run_count(),
+        max_block_rows: runs.max_block_rows(),
+        codec_working_set_bytes: admitted_codec_ws,
+        replay_working_set_bytes: retained_bytes,
+        staging_held_bytes: 0,
+        staged_bulk_runs: false,
         disk_bytes: runs.disk_bytes(),
         peak_disk_bytes: runs.peak_disk_bytes(),
         temp_dir_path: runs.temp_dir_path().map(std::path::Path::to_path_buf),
         replace_path: None,
     };
-
-    // Pre-commit parity verification (`ParityMode::CompareAgainstBoundedFull`) inspects
-    // `txn.view()` + `txn.staged_bulk_quads()` before commit; when active and a non-empty
-    // replacement would stage `bulk_runs`, materialize the bounded runs into
-    // `replace_graph_bulk` so pre-commit parity observes every staged quad.
-    if precommit_parity && !runs.is_empty() {
-        let diff = snap
-            .diff_graph_runs_checked(g, &runs, check_core_cancel)
-            .map_err(map_write_error)?;
-        let diff_count =
-            usize::try_from(diff.added.saturating_add(diff.removed)).unwrap_or(usize::MAX);
-        if diff_count > 0 && txn.will_bulk_replace(diff_count, 0) {
-            let new_len = usize::try_from(diff.new_count)
-                .map_err(|_| anyhow::anyhow!("inferred quad staging count overflow"))?;
-            let vec_bytes = new_len
-                .checked_mul(QUAD_BYTES)
-                .ok_or_else(|| d.budget.overflow())?;
-            let mut vec_held = Held::try_new(&d.budget, vec_bytes)
-                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-            let mut quads = Vec::with_capacity(new_len);
-            let mut since_check = 0usize;
-            for item in runs.iter().map_err(map_write_error)? {
-                since_check += 1;
-                if since_check >= 16_384 {
-                    since_check = 0;
-                    check_core_cancel().map_err(map_write_error)?;
-                }
-                quads.push(item.map_err(map_write_error)?);
-            }
-            drop(runs);
-            drop(held);
-            txn.replace_graph_bulk(g, quads).map_err(map_write_error)?;
-            w.added = diff.added;
-            w.removed = diff.removed;
-            w.inferred = diff.new_count;
-            if txn.staged_bulk_drop_graphs().contains(&g) {
-                w.staging_held = Some(vec_held);
-            } else {
-                vec_held.shrink(vec_held.bytes());
-            }
-            #[cfg(test)]
-            {
-                stats.replace_path = Some(GraphReplacePath::BulkRebuild);
-                TEST_WRITE_FULL_SPOOL_STATS.with(|slot| *slot.borrow_mut() = Some(stats));
-            }
-            return Ok(w);
-        }
-    }
+    #[cfg(not(test))]
+    let _ = admitted_codec_ws;
 
     let outcome = txn.replace_graph_runs(g, runs).map_err(map_write_error)?;
     tracing::trace!(
@@ -4929,15 +5192,21 @@ fn write_full_inner(
     w.added = outcome.added;
     w.removed = outcome.removed;
     w.inferred = outcome.new_count;
+    let staged_runs = outcome.path == GraphReplacePath::BulkRebuild && txn.has_staged_bulk_runs();
+    if staged_runs {
+        #[cfg(test)]
+        {
+            stats.staging_held_bytes = held.bytes();
+            stats.staged_bulk_runs = true;
+        }
+        w.staging_held = Some(held);
+    } else {
+        drop(held);
+    }
     #[cfg(test)]
     {
         stats.replace_path = Some(outcome.path);
         TEST_WRITE_FULL_SPOOL_STATS.with(|slot| *slot.borrow_mut() = Some(stats));
-    }
-    if outcome.path == GraphReplacePath::BulkRebuild && txn.has_staged_bulk_runs() {
-        w.staging_held = Some(held);
-    } else {
-        drop(held);
     }
     Ok(w)
 }

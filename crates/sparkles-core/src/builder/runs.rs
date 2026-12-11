@@ -31,25 +31,38 @@ const READ_AHEAD: usize = 2;
 /// Bytes of a block header: rows and four column lengths.
 const HEADER: usize = 20;
 
+/// Write keys as a sorted run file, enforcing an optional `(already_used, limit)` spill
+/// disk byte cap before writing each encoded block.
+///
+/// Uses a bounded `BufWriter` of `io_buf_bytes` (clamped to at least 4 KiB) and encodes
+/// one block of at most `block_rows` (clamped to `1..=RUN_BLOCK`) keys at a time without
+/// parallel block buffering so peak heap usage stays strictly within
+/// `io_buf_bytes.max(4096) + encode_block_scratch_bytes(block_rows)`.
+pub(super) fn write_run_bounded(
+    path: &Path,
+    keys: &[Key],
+    io_buf_bytes: usize,
+    block_rows: usize,
+    disk_budget: Option<(u64, u64)>,
+) -> Result<u64> {
+    let mut w = BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?);
+    let block_rows = block_rows.clamp(1, RUN_BLOCK);
+    let mut n = 0u64;
+    let mut raw = Vec::new();
+    let mut cols: [Vec<u8>; 4] = Default::default();
+    for chunk in keys.chunks(block_rows) {
+        n = write_encoded_block(&mut w, chunk, n, disk_budget, &mut raw, &mut cols)?;
+    }
+    w.flush()?;
+    Ok(n)
+}
+
 /// Write keys as a sorted run file. Returns its size.
 ///
 /// Up to `group` blocks are encoded in parallel and held until they are written. A sorted
 /// run takes [`ENCODE_GROUP`], because it is written while nothing else runs.
 pub(super) fn write_run(path: &Path, keys: &[Key], group: usize) -> Result<u64> {
-    write_run_bounded(path, keys, group, None)
-}
-
-/// Write keys as a sorted run file, enforcing an optional `(already_used, limit)` spill
-/// disk byte cap before writing each encoded block.
-pub(super) fn write_run_bounded(
-    path: &Path,
-    keys: &[Key],
-    group: usize,
-    disk_budget: Option<(u64, u64)>,
-) -> Result<u64> {
-    write_blocks(path, keys.len(), group, disk_budget, |r| {
-        encode_block(&keys[r])
-    })
+    write_blocks(path, keys.len(), group, None, |r| encode_block(&keys[r]))
 }
 
 /// Write a run file of `len` keys whose blocks `fill` produces: it puts the keys of a
@@ -112,10 +125,14 @@ fn write_blocks(
     Ok(n)
 }
 
-/// Streams sorted keys into a run file one [`RUN_BLOCK`] at a time with bounded memory.
+/// Streams sorted keys into a run file one block (at most `block_rows <= RUN_BLOCK` keys)
+/// at a time with strictly bounded memory.
 pub(super) struct RunWriter {
     w: BufWriter<File>,
     block: Vec<Key>,
+    block_rows: usize,
+    raw: Vec<u8>,
+    cols: [Vec<u8>; 4],
     bytes: u64,
     keys: u64,
     disk_budget: Option<(u64, u64)>,
@@ -125,11 +142,15 @@ impl RunWriter {
     pub(super) fn create(
         path: &Path,
         io_buf_bytes: usize,
+        block_rows: usize,
         disk_budget: Option<(u64, u64)>,
     ) -> Result<Self> {
         Ok(Self {
             w: BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?),
             block: Vec::new(),
+            block_rows: block_rows.clamp(1, RUN_BLOCK),
+            raw: Vec::new(),
+            cols: Default::default(),
             bytes: 0,
             keys: 0,
             disk_budget,
@@ -138,17 +159,18 @@ impl RunWriter {
 
     #[inline]
     pub(super) fn push(&mut self, key: Key) -> Result<()> {
-        if self.block.len() == self.block.capacity() && self.block.capacity() < RUN_BLOCK {
+        if self.block.len() == self.block.capacity() && self.block.capacity() < self.block_rows {
+            let min_cap = 1024usize.min(self.block_rows);
             let next = self
                 .block
                 .capacity()
                 .saturating_mul(2)
-                .clamp(1024, RUN_BLOCK);
+                .clamp(min_cap, self.block_rows);
             self.block.reserve_exact(next - self.block.len());
         }
         self.block.push(key);
         self.keys += 1;
-        if self.block.len() >= RUN_BLOCK {
+        if self.block.len() >= self.block_rows {
             self.flush_block()?;
         }
         Ok(())
@@ -158,20 +180,14 @@ impl RunWriter {
         if self.block.is_empty() {
             return Ok(());
         }
-        let encoded = encode_block(&self.block)?;
-        let next = self.bytes.saturating_add(encoded.len() as u64);
-        if let Some((base_used, limit)) = self.disk_budget {
-            let requested = base_used.saturating_add(next);
-            if requested > limit {
-                return Err(Error::BudgetExceeded(Budget {
-                    kind: BudgetKind::Spill,
-                    limit,
-                    requested,
-                }));
-            }
-        }
-        self.w.write_all(&encoded)?;
-        self.bytes = next;
+        self.bytes = write_encoded_block(
+            &mut self.w,
+            &self.block,
+            self.bytes,
+            self.disk_budget,
+            &mut self.raw,
+            &mut self.cols,
+        )?;
         self.block.clear();
         Ok(())
     }
@@ -182,6 +198,92 @@ impl RunWriter {
         self.w.flush()?;
         Ok((self.bytes, self.keys))
     }
+}
+
+/// Encode `rows` into reusable `cols` buffers and write the header and columns directly
+/// to `w` after checking `disk_budget`, avoiding an extra assembled `Vec<u8>` copy.
+fn write_encoded_block(
+    w: &mut BufWriter<File>,
+    rows: &[Key],
+    already_written: u64,
+    disk_budget: Option<(u64, u64)>,
+    raw: &mut Vec<u8>,
+    cols: &mut [Vec<u8>; 4],
+) -> Result<u64> {
+    for (c, out) in cols.iter_mut().enumerate() {
+        raw.clear();
+        encode_deltas(rows.iter().map(|k| k[c]), raw);
+        let comp = codec::compress(raw)?;
+        out.clear();
+        let need = 4 + comp.len();
+        if out.capacity() < need {
+            out.reserve_exact(need);
+        }
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&comp);
+    }
+    let block_bytes = HEADER + cols.iter().map(Vec::len).sum::<usize>();
+    let next = already_written.saturating_add(block_bytes as u64);
+    if let Some((base_used, limit)) = disk_budget {
+        let requested = base_used.saturating_add(next);
+        if requested > limit {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Spill,
+                limit,
+                requested,
+            }));
+        }
+    }
+    let mut head = [0u8; HEADER];
+    head[0..4].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+    for (i, col) in cols.iter().enumerate() {
+        head[4 + 4 * i..8 + 4 * i].copy_from_slice(&(col.len() as u32).to_le_bytes());
+    }
+    w.write_all(&head)?;
+    for col in cols.iter() {
+        w.write_all(col)?;
+    }
+    Ok(next)
+}
+
+/// Worst-case heap scratch bytes held simultaneously while encoding one run block of up to
+/// `block_rows` keys via [`write_encoded_block`].
+pub(super) fn encode_block_scratch_bytes(block_rows: usize) -> usize {
+    let r = block_rows.clamp(1, RUN_BLOCK);
+    let max_raw = r.saturating_mul(10);
+    // `encode_deltas` pushes varint bytes sequentially, so `raw`'s Vec capacity can double
+    // up to the next power of two above `max_raw`.
+    let max_raw_cap = max_raw.checked_next_power_of_two().unwrap_or(max_raw);
+    let max_comp = codec::max_compressed_size(max_raw);
+    let max_col = 4usize.saturating_add(max_comp);
+    // Simultaneously live during column 3: `raw`, all four `cols` (allocated with
+    // `reserve_exact`), and the `comp` Vec returned by `codec::compress`.
+    max_raw_cap
+        .saturating_add(max_col.saturating_mul(4))
+        .saturating_add(max_comp)
+}
+
+/// Worst-case heap bytes held by one inline [`Cursor`] reading blocks of up to
+/// `block_rows` keys with `io_buf_bytes` buffered I/O.
+pub(super) fn cursor_working_set_bytes(block_rows: usize, io_buf_bytes: usize) -> usize {
+    let r = block_rows.clamp(1, RUN_BLOCK);
+    let io = io_buf_bytes.max(4096);
+    let decoded_keys = r.saturating_mul(size_of::<Key>());
+    let max_raw = r.saturating_mul(10);
+    let max_col = 4usize.saturating_add(codec::max_compressed_size(max_raw));
+    io.saturating_add(decoded_keys)
+        .saturating_add(max_col)
+        .saturating_add(max_raw)
+}
+
+/// Worst-case heap bytes held by one [`RunWriter`] buffering and encoding blocks of up to
+/// `block_rows` keys with `io_buf_bytes` buffered I/O.
+pub(super) fn run_writer_working_set_bytes(block_rows: usize, io_buf_bytes: usize) -> usize {
+    let r = block_rows.clamp(1, RUN_BLOCK);
+    let io = io_buf_bytes.max(4096);
+    let block_keys = r.saturating_mul(size_of::<Key>());
+    io.saturating_add(block_keys)
+        .saturating_add(encode_block_scratch_bytes(r))
 }
 
 /// One block of a run file. Its buffer is allocated at its final size, because a group of
@@ -218,6 +320,10 @@ fn decode_column(bytes: &[u8], c: usize, keys: &mut [Key], raw: &mut Vec<u8>) ->
     if len > keys.len().saturating_mul(10) {
         return Err(bad());
     }
+    raw.clear();
+    if raw.capacity() < len {
+        raw.reserve_exact(len);
+    }
     codec::decompress(comp, len, raw, "run")?;
     let rows = keys.len();
     // the column's values sit 4 apart in the flattened keys, from position c
@@ -231,6 +337,8 @@ pub(super) struct RunReader {
     buf: Vec<u8>,
     /// a decompressed column
     raw: Vec<u8>,
+    /// maximum allowed rows per block (bounded to `1..=RUN_BLOCK`)
+    max_block_rows: usize,
     /// optional exact total row count expected across the entire run file
     expected_len: Option<u64>,
     /// total rows decoded so far
@@ -239,22 +347,20 @@ pub(super) struct RunReader {
 
 impl RunReader {
     pub(super) fn open(path: &Path) -> Result<RunReader> {
-        Self::open_with_capacity(path, 1 << 20)
+        Self::open_with_bounds(path, 1 << 20, RUN_BLOCK, None)
     }
 
-    pub(super) fn open_with_capacity(path: &Path, io_buf_bytes: usize) -> Result<RunReader> {
-        Self::open_with_expected_len(path, io_buf_bytes, None)
-    }
-
-    pub(super) fn open_with_expected_len(
+    pub(super) fn open_with_bounds(
         path: &Path,
         io_buf_bytes: usize,
+        max_block_rows: usize,
         expected_len: Option<u64>,
     ) -> Result<RunReader> {
         Ok(RunReader {
             r: BufReader::with_capacity(io_buf_bytes.max(4096), File::open(path)?),
             buf: Vec::new(),
             raw: Vec::new(),
+            max_block_rows: max_block_rows.clamp(1, RUN_BLOCK),
             expected_len,
             decoded: 0,
         })
@@ -283,7 +389,7 @@ impl RunReader {
         self.r.read_exact(&mut head)?;
         let u32_at = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as usize;
         let rows = u32_at(0);
-        if rows == 0 || rows > RUN_BLOCK {
+        if rows == 0 || rows > self.max_block_rows {
             return Err(Error::Corrupt(format!("run block of {rows} rows")));
         }
         let next_decoded = self.decoded.saturating_add(rows as u64);
@@ -299,6 +405,9 @@ impl RunReader {
         let max_col_bytes =
             4usize.saturating_add(codec::max_compressed_size(rows.saturating_mul(10)));
         keys.clear();
+        if keys.capacity() < rows {
+            keys.reserve_exact(rows);
+        }
         keys.resize(rows, [0u64; 4]);
         for c in 0..4 {
             let col_len = u32_at(4 + 4 * c);
@@ -308,6 +417,10 @@ impl RunReader {
                     format!("corrupt run block column {c} length {col_len} (max {max_col_bytes})"),
                 )
                 .into());
+            }
+            self.buf.clear();
+            if self.buf.capacity() < col_len {
+                self.buf.reserve_exact(col_len);
             }
             self.buf.resize(col_len, 0);
             self.r.read_exact(&mut self.buf)?;
@@ -345,20 +458,23 @@ pub(super) struct Cursor {
 impl Cursor {
     /// A run decoded in the thread that reads it.
     pub(super) fn inline(path: &Path) -> Result<Cursor> {
-        Self::inline_with_expected_len(path, 1 << 20, None)
+        Self::inline_with_bounds(path, 1 << 20, RUN_BLOCK, None)
     }
 
-    /// A run decoded in the thread that reads it, using a bounded I/O read buffer and
-    /// verifying exact decoded row count when `expected_len` is provided.
-    pub(super) fn inline_with_expected_len(
+    /// A run decoded in the thread that reads it, using a bounded I/O read buffer, a
+    /// maximum block row bound, and exact decoded row count verification when
+    /// `expected_len` is provided.
+    pub(super) fn inline_with_bounds(
         path: &Path,
         io_buf_bytes: usize,
+        max_block_rows: usize,
         expected_len: Option<u64>,
     ) -> Result<Cursor> {
         Ok(Cursor {
-            src: Source::Inline(RunReader::open_with_expected_len(
+            src: Source::Inline(RunReader::open_with_bounds(
                 path,
                 io_buf_bytes,
+                max_block_rows,
                 expected_len,
             )?),
             block: Vec::new(),
@@ -755,7 +871,8 @@ mod tests {
         assert!(full_bytes > block1_len);
 
         // Exact expected length succeeds.
-        let mut cursor = Cursor::inline_with_expected_len(&path, 4096, Some(total as u64)).unwrap();
+        let mut cursor =
+            Cursor::inline_with_bounds(&path, 4096, RUN_BLOCK, Some(total as u64)).unwrap();
         let mut seen = 0u64;
         while cursor.next().unwrap().is_some() {
             seen += 1;
@@ -764,7 +881,7 @@ mod tests {
 
         // Extra rows beyond expected_len fail with InvalidData.
         let mut cursor =
-            Cursor::inline_with_expected_len(&path, 4096, Some(RUN_BLOCK as u64)).unwrap();
+            Cursor::inline_with_bounds(&path, 4096, RUN_BLOCK, Some(RUN_BLOCK as u64)).unwrap();
         let mut err = None;
         loop {
             match cursor.next() {
@@ -786,7 +903,8 @@ mod tests {
         f.set_len(block1_len).unwrap();
         drop(f);
 
-        let mut cursor = Cursor::inline_with_expected_len(&path, 4096, Some(total as u64)).unwrap();
+        let mut cursor =
+            Cursor::inline_with_bounds(&path, 4096, RUN_BLOCK, Some(total as u64)).unwrap();
         let mut seen = 0u64;
         let mut err = None;
         loop {

@@ -1094,6 +1094,7 @@ fn write_full_spilled_runs_parity_explicit_and_sym_trans_components_repeated_emp
         merge_io_buf_bytes: 4096,
         max_disk_bytes: None,
         temp_dir: Some(spill_dir.path().to_path_buf()),
+        ..Default::default()
     });
 
     let store = Store::in_memory(StoreOptions {
@@ -1334,6 +1335,7 @@ fn write_full_spilled_local_bnode_collision_deduplicates_across_runs() {
         merge_io_buf_bytes: 4096,
         max_disk_bytes: None,
         temp_dir: Some(spill_dir.path().to_path_buf()),
+        ..Default::default()
     });
 
     let store = Store::in_memory(StoreOptions {
@@ -1403,6 +1405,7 @@ fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
             merge_io_buf_bytes: 4096,
             max_disk_bytes: None,
             temp_dir: Some(spill_dir.path().to_path_buf()),
+            ..Default::default()
         });
         let store = Store::in_memory(StoreOptions {
             bulk_threshold: 1,
@@ -1449,6 +1452,7 @@ fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
             merge_io_buf_bytes: 4096,
             max_disk_bytes: Some(1),
             temp_dir: Some(spill_dir.path().to_path_buf()),
+            ..Default::default()
         });
         let store = Store::in_memory(StoreOptions {
             bulk_threshold: 1,
@@ -1529,6 +1533,7 @@ fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
                 merge_io_buf_bytes: 4096,
                 max_disk_bytes: Some(1),
                 temp_dir: Some(spill_dir.path().to_path_buf()),
+                ..Default::default()
             });
             let _err = materialize(&store, &Profile::OwlRl, &opts)
                 .expect_err("disk spill refusal on non-empty replacement must fail");
@@ -1570,6 +1575,7 @@ fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
                 merge_io_buf_bytes: 1024 * 1024, // 3 MiB spill charge > 2 MiB parent cap
                 max_disk_bytes: None,
                 temp_dir: Some(spill_dir.path().to_path_buf()),
+                ..Default::default()
             });
             let cap_opts = ReasonOptions {
                 threads: Some(1),
@@ -1593,5 +1599,577 @@ fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
         let removed = clear(&store).unwrap();
         assert_eq!(removed as usize, baseline.len());
         assert_eq!(inferred_count_raw(&store), 0);
+    }
+}
+
+#[test]
+fn write_full_full_codec_working_set_admitted_and_refused_when_unfit() {
+    let spill_dir = tempfile::tempdir().unwrap();
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:p a owl:SymmetricProperty, owl:TransitiveProperty .\n",
+    );
+    for i in 0..19 {
+        ttl.push_str(&format!("ex:n{i} ex:p ex:n{} .\n", i + 1));
+    }
+
+    // 1. Pinned 32k-row block codec working set (~6.5 MiB) is refused cleanly under a
+    //    2 MiB `max_memory` cap even though `(fan_in + 1) * merge_io_buf_bytes` is only
+    //    12 KiB.
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 4,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let run_opts = QuadRunOptions {
+            max_run_quads: 4,
+            max_block_rows: DEFAULT_MAX_BLOCK_ROWS,
+            max_merge_fan_in: 2,
+            merge_io_buf_bytes: 4096,
+            max_disk_bytes: None,
+            temp_dir: Some(spill_dir.path().to_path_buf()),
+        };
+        let full_ws = run_opts.codec_working_set_bytes();
+        assert!(
+            full_ws > 4 * 1024 * 1024,
+            "full 32k-row codec working set ({full_ws}) must exceed 4 MiB"
+        );
+        let _guard = SpoolOptionsGuard::set(run_opts);
+        let opts = ReasonOptions {
+            max_memory: Some(2 * 1024 * 1024),
+            threads: Some(1),
+            ..Default::default()
+        };
+        let err = materialize(&store, &Profile::OwlRl, &opts)
+            .expect_err("2 MiB cap cannot cover 32k-row codec working set");
+        assert!(
+            err.downcast_ref::<budget::MemoryExceeded>().is_some(),
+            "expected MemoryExceeded, got {err:#}"
+        );
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(
+            store.snapshot().lookup_iri(INFERRED_GRAPH).is_none(),
+            "refused codec admission must not leak INFERRED_GRAPH"
+        );
+        assert_eq!(dir_entries(spill_dir.path()), 0);
+    }
+
+    // 2. When `max_memory` covers the full codec working set, `write_full` admits both
+    //    the compaction working set and the exact full replay working set in
+    //    `staging_held` (well above the I/O-only `(run_count + 1) * merge_io_buf_bytes`).
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 4,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let run_opts = QuadRunOptions {
+            max_run_quads: 8,
+            max_block_rows: 1024,
+            max_merge_fan_in: 2,
+            merge_io_buf_bytes: 4096,
+            max_disk_bytes: None,
+            temp_dir: Some(spill_dir.path().to_path_buf()),
+        };
+        let expected_codec_ws = run_opts.codec_working_set_bytes();
+        assert!(expected_codec_ws > 3 * 4096 * 10);
+        let _guard = SpoolOptionsGuard::set(run_opts.clone());
+        let cap = 4 * 1024 * 1024;
+        let opts = ReasonOptions {
+            max_memory: Some(cap),
+            threads: Some(1),
+            ..Default::default()
+        };
+        let report = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+        let stats = test_take_write_full_spool_stats().expect("spool stats recorded");
+        assert!(stats.spilled);
+        assert_eq!(stats.replace_path, Some(GraphReplacePath::BulkRebuild));
+        assert!(stats.staged_bulk_runs);
+        assert_eq!(stats.max_block_rows, 1024);
+        assert_eq!(stats.codec_working_set_bytes, expected_codec_ws);
+        let expected_replay_ws = run_opts.replay_working_set_bytes_for(stats.run_count);
+        assert_eq!(stats.replay_working_set_bytes, expected_replay_ws);
+        assert_eq!(stats.staging_held_bytes, expected_replay_ws);
+        assert!(
+            stats.staging_held_bytes > (stats.run_count + 1) * 4096,
+            "staging_held ({}) must include decoded-key buffers and codec scratch, not only I/O buffers",
+            stats.staging_held_bytes
+        );
+        assert!(
+            report.peak_bytes as usize >= expected_codec_ws,
+            "peak_bytes ({}) must account for full codec working set ({expected_codec_ws})",
+            report.peak_bytes
+        );
+        assert!(report.peak_bytes as usize <= cap);
+        assert_eq!(dir_entries(spill_dir.path()), 0);
+    }
+
+    // 3. Without a test override, when remaining `max_memory` headroom at `write_full`
+    //    entry cannot cover either an in-memory buffer or the minimum spill codec
+    //    working set (~12.5 KiB), `write_full` refuses cleanly before spilling.
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 4,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let exec = pool::Exec::admit(Some(1), None, None).unwrap();
+        let opts = ReasonOptions {
+            max_memory: Some(4 * 1024 * 1024),
+            threads: Some(1),
+            ..Default::default()
+        };
+        let mut txn = store.write();
+        let snap = txn.base().clone();
+        let d = derive(
+            &exec,
+            snap.clone(),
+            &Profile::OwlRl,
+            &Extras::default(),
+            &[Id::DEFAULT_GRAPH],
+            &opts,
+        )
+        .unwrap();
+        let min_codec_ws = sparkles_core::builder::compaction_working_set_bytes(1, 2, 4096);
+        // Pin all remaining budget except 8 KiB (< min_codec_ws and < 785 * 32 bytes).
+        let leave = 8 * 1024;
+        assert!(leave < min_codec_ws);
+        let _pin = Held::try_new(&d.budget, d.budget.available().saturating_sub(leave)).unwrap();
+        let err = write_full(&mut txn, &snap, &d, &opts, None)
+            .err()
+            .expect("remaining max_memory below minimum codec working set must refuse");
+        assert!(
+            err.downcast_ref::<budget::MemoryExceeded>().is_some(),
+            "expected MemoryExceeded, got {err:#}"
+        );
+        drop(_pin);
+        drop(txn);
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(store.snapshot().lookup_iri(INFERRED_GRAPH).is_none());
+    }
+}
+
+#[test]
+fn write_full_parent_only_budget_spills_and_succeeds() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 256,
+        ..Default::default()
+    });
+    // 400-node symmetric+transitive clique: >= 159,601 derived triples (> 5.12 MiB raw
+    // `[Id; 4]` quads). Under a 4 MiB parent-only grant (`max_memory: None`), an
+    // unspilled buffer would exceed the parent cap; `write_full` must flush to disk,
+    // cap `max_run_quads` and codec parameters to fit the parent allowance, and commit.
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:connected a owl:SymmetricProperty, owl:TransitiveProperty ;\n\
+             rdfs:domain ex:Node ;\n\
+             rdfs:range ex:Node .\n\
+         ex:Node rdfs:subClassOf ex:Entity .\n",
+    );
+    for i in 0..399 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    let cap_bytes: u64 = 4 * 1024 * 1024;
+    let live = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0));
+    let live_res = live.clone();
+    let peak_res = peak.clone();
+    let live_rel = live.clone();
+    let domain = sparkles_budget::MemoryDomain::new();
+    let parent = domain.parent(
+        move |bytes| {
+            let mut cur = live_res.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > cap_bytes {
+                    return Err(sparkles_budget::ParentRefused::Limit {
+                        limit: cap_bytes,
+                        requested: next,
+                        scope: sparkles_budget::Scope::Work,
+                    });
+                }
+                match live_res.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        peak_res.fetch_max(next, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(now) => cur = now,
+                }
+            }
+        },
+        move |bytes| {
+            live_rel.fetch_sub(bytes, Ordering::AcqRel);
+        },
+    );
+
+    let closed = infer_compressed(
+        store.snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions {
+            threads: Some(1),
+            max_inferred: usize::MAX,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected_count = closed.exact_derived_count().unwrap();
+    assert!(expected_count >= 159_601);
+
+    // Clear any stale test stats and run with `max_memory: None` and bounded `memory_parent`.
+    let _ = test_take_write_full_spool_stats();
+    let opts = ReasonOptions {
+        max_memory: None,
+        memory_parent: Some(parent),
+        max_inferred: usize::MAX,
+        threads: Some(1),
+        ..Default::default()
+    };
+    let report = materialize(&store, &Profile::OwlRl, &opts)
+        .expect("parent-only 4 MiB grant must spill and succeed");
+    let stats = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats.spilled, "parent-only 4 MiB grant must spill runs");
+    assert_eq!(stats.replace_path, Some(GraphReplacePath::BulkRebuild));
+    assert!(stats.staged_bulk_runs);
+    assert_eq!(report.inferred as u128, expected_count);
+    assert_eq!(report.inferred_added as u128, expected_count);
+    assert_eq!(report.inferred_removed, 0);
+    assert_eq!(inferred_count_raw(&store) as u128, expected_count);
+    assert!(
+        peak.load(Ordering::Acquire) <= cap_bytes,
+        "parent peak {} exceeded cap {cap_bytes}",
+        peak.load(Ordering::Acquire)
+    );
+    assert_eq!(
+        live.load(Ordering::Acquire),
+        0,
+        "parent credit must be fully released"
+    );
+    if let Some(temp_dir) = stats.temp_dir_path {
+        assert!(!temp_dir.exists(), "temp run dir must be removed on commit");
+    }
+}
+
+#[test]
+fn write_full_precommit_parity_reads_staged_runs_directly_under_tight_budget() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 4,
+        ..Default::default()
+    });
+    // 200-node symmetric+transitive clique: 200^2 - 199 = 39,801 `ex:connected` triples
+    // plus explicit RDFS/OWL inferences (> 1.27 MiB as a raw `Vec<[Id; 4]>`).
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n",
+    );
+    for i in 0..199 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    let probe = infer_compressed(
+        store.snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions {
+            threads: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected_count = probe.exact_derived_count().unwrap();
+    let raw_vec_bytes = (expected_count as usize) * size_of::<[Id; 4]>();
+    let derive_peak = probe.report.peak_bytes as usize;
+    assert!(raw_vec_bytes > 1024 * 1024);
+
+    // Cap the entire run at `max(derive_peak + 192 KiB, 1 MiB)`, which is strictly
+    // smaller than `raw_vec_bytes` (> 1.27 MiB). Re-materializing `Vec<[Id; 4]>` during
+    // `CompareAgainstBoundedFull` cannot possibly fit; `write_full` must stage
+    // `SortedQuadRuns` directly and pre-commit parity must traverse `staged_bulk_runs()`.
+    let tight_limit = (derive_peak + 192 * 1024).max(1024 * 1024);
+    assert!(
+        tight_limit < raw_vec_bytes,
+        "tight_limit ({tight_limit}) must be strictly smaller than full raw Vec ({raw_vec_bytes})"
+    );
+
+    let opts = ReasonOptions {
+        max_memory: Some(tight_limit),
+        max_inferred: usize::MAX,
+        threads: Some(1),
+        ..Default::default()
+    };
+    let controls = contract::ContractControls {
+        mode: contract::MaintenanceMode::PinnedFullRecompute,
+        parity: Some(contract::ParityConfig {
+            mode: contract::ParityMode::CompareAgainstBoundedFull,
+            fail_on_mismatch: true,
+            verify_zset: false,
+            limits: contract::ParityLimits {
+                max_memory_bytes: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+            hook: None,
+        }),
+        ..Default::default()
+    };
+    let _ = test_take_write_full_spool_stats();
+    let outcome = materialize_contract(
+        &store,
+        &Profile::OwlRl,
+        &Extras::default(),
+        Incremental::default(),
+        &opts,
+        &controls,
+    )
+    .expect("CompareAgainstBoundedFull must succeed via staged runs under tight budget");
+    let stats = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats.spilled, "tight budget must spill runs to disk");
+    assert_eq!(stats.replace_path, Some(GraphReplacePath::BulkRebuild));
+    assert!(
+        stats.staged_bulk_runs,
+        "CompareAgainstBoundedFull must stage SortedQuadRuns directly without bulk Vec re-materialization"
+    );
+    assert!(
+        outcome.report.peak_bytes as usize <= tight_limit,
+        "peak_bytes {} exceeded tight limit {tight_limit}",
+        outcome.report.peak_bytes
+    );
+    let parity = outcome.parity.expect("pre-commit parity report expected");
+    assert!(parity.passed, "pre-commit parity failed: {parity:?}");
+    assert_eq!(outcome.report.inferred as u128, expected_count);
+    assert_eq!(inferred_count_raw(&store) as u128, expected_count);
+
+    // Also verify `contract::verify_staged_txn_parity` directly on an uncommitted txn
+    // whose only staged bulk state is `staged_bulk_runs()`.
+    let store2 = Store::in_memory(StoreOptions {
+        bulk_threshold: 4,
+        ..Default::default()
+    });
+    store2
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .\n\
+              @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+              ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n\
+              ex:a ex:connected ex:b . ex:b ex:connected ex:c . ex:c ex:connected ex:d ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let spill_dir = tempfile::tempdir().unwrap();
+    let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+        max_run_quads: 4,
+        max_block_rows: 4,
+        max_merge_fan_in: 2,
+        merge_io_buf_bytes: 4096,
+        max_disk_bytes: None,
+        temp_dir: Some(spill_dir.path().to_path_buf()),
+    });
+    let mut txn = store2.write();
+    let snap = txn.base().clone();
+    let exec = pool::Exec::admit(Some(1), None, None).unwrap();
+    let d = derive(
+        &exec,
+        snap.clone(),
+        &Profile::OwlRl,
+        &Extras::default(),
+        &[Id::DEFAULT_GRAPH],
+        &ReasonOptions {
+            threads: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let w = write_full(
+        &mut txn,
+        &snap,
+        &d,
+        &ReasonOptions {
+            threads: Some(1),
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(txn.has_staged_bulk_runs());
+    assert!(txn.staged_bulk_quads().is_empty());
+    let direct_parity = contract::verify_staged_txn_parity(
+        &store2,
+        &txn,
+        &Profile::OwlRl,
+        &Extras::default(),
+        &Inputs::default(),
+        w.inferred,
+        Method::Full,
+        None,
+        &contract::ParityConfig {
+            mode: contract::ParityMode::CompareAgainstBoundedFull,
+            fail_on_mismatch: true,
+            verify_zset: false,
+            limits: contract::ParityLimits::default(),
+            hook: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        direct_parity.passed,
+        "direct staged-runs parity failed: {direct_parity:?}"
+    );
+    txn.discard_terms().unwrap();
+    drop(txn);
+}
+
+#[test]
+fn write_full_witness_validation_and_post_staging_rollback_no_term_leak() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:lit> \"hello\" .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    // Rules that mint fresh IRIs, blank nodes (both literal `_:b0` and `makeSkolem`), and
+    // a generalized triple (triggering the post-`write_full` warning push).
+    let rules = Profile::Rules(
+        "[mint: (?s <urn:p> ?o), makeSkolem(?sk, ?s) -> \
+            (?s <urn:mintedPred> <urn:mintedObj>), \
+            (_:b0 <urn:bnodePred> ?o), \
+            (?sk <urn:skolemPred> ?o)]
+         [gen: (?s <urn:lit> ?l) -> (?l <urn:genPred> ?s)]"
+            .into(),
+    );
+
+    let probe_next_bnode = |s: &Store| -> Id {
+        let mut txn = s.write();
+        let id = txn.new_bnode();
+        txn.discard_terms().unwrap();
+        id
+    };
+    let bnode_baseline = probe_next_bnode(&store);
+
+    // 1. `witnesses: Some(0)` fails cleanly before staging with zero leaked IRIs or bnodes.
+    {
+        let opts = ReasonOptions {
+            threads: Some(1),
+            witnesses: Some(0),
+            ..Default::default()
+        };
+        let err =
+            materialize(&store, &rules, &opts).expect_err("witnesses: Some(0) must be rejected");
+        assert!(
+            err.to_string().contains("maxWitnesses"),
+            "unexpected error for witnesses=0: {err:#}"
+        );
+        let snap = store.snapshot();
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(snap.lookup_iri(INFERRED_GRAPH).is_none());
+        assert!(snap.lookup_iri("urn:mintedPred").is_none());
+        assert!(snap.lookup_iri("urn:mintedObj").is_none());
+        assert!(snap.lookup_iri("urn:bnodePred").is_none());
+        assert!(snap.lookup_iri("urn:skolemPred").is_none());
+        assert_eq!(
+            probe_next_bnode(&store),
+            bnode_baseline,
+            "witnesses=0 must not advance or leak blank-node IDs"
+        );
+    }
+
+    // 2. Failure AFTER `write_full` has interned fresh IRIs and blank nodes (e.g.
+    //    cancellation fired right as `"recording witnesses"` starts, between `write_full`
+    //    and `finish`) rolls back every interned term and blank-node ID via
+    //    `txn.discard_terms()`.
+    {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_witness = cancel.clone();
+        let saw_witness_stage = Arc::new(AtomicBool::new(false));
+        let saw_witness_cb = saw_witness_stage.clone();
+        let opts = ReasonOptions {
+            threads: Some(1),
+            witnesses: Some(1),
+            cancel: Some(cancel),
+            progress: Some(Arc::new(move |_f, msg| {
+                if msg == "recording witnesses" {
+                    saw_witness_cb.store(true, Ordering::Relaxed);
+                    cancel_on_witness.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..Default::default()
+        };
+        let err = materialize(&store, &rules, &opts)
+            .expect_err("cancellation during post-write_full witness build must fail");
+        assert!(
+            saw_witness_stage.load(Ordering::Relaxed),
+            "test must reach witness stage after write_full staged terms"
+        );
+        assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+        let snap = store.snapshot();
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(
+            snap.lookup_iri(INFERRED_GRAPH).is_none(),
+            "post-write_full failure must discard INFERRED_GRAPH"
+        );
+        assert!(
+            snap.lookup_iri("urn:mintedPred").is_none(),
+            "post-write_full failure must discard minted predicate IRI"
+        );
+        assert!(
+            snap.lookup_iri("urn:mintedObj").is_none(),
+            "post-write_full failure must discard minted object IRI"
+        );
+        assert!(
+            snap.lookup_iri("urn:bnodePred").is_none(),
+            "post-write_full failure must discard bnode predicate IRI"
+        );
+        assert!(
+            snap.lookup_iri("urn:skolemPred").is_none(),
+            "post-write_full failure must discard skolem predicate IRI"
+        );
+        assert_eq!(
+            probe_next_bnode(&store),
+            bnode_baseline,
+            "post-write_full failure must roll back allocated blank-node IDs"
+        );
     }
 }

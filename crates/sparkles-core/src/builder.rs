@@ -31,8 +31,9 @@ mod runs;
 mod vocabmerge;
 
 pub use quad_runs::{
-    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
-    SortedKeyIter, SortedQuadIter, SortedQuadRuns, SortedQuadSpooler,
+    DEFAULT_MAX_BLOCK_ROWS, DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS,
+    DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions, SortedKeyIter, SortedQuadIter, SortedQuadRuns,
+    SortedQuadSpooler, compaction_working_set_bytes, replay_working_set_bytes,
 };
 
 use crate::error::{Error, Result};

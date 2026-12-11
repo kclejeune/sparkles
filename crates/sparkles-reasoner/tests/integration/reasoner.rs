@@ -1014,17 +1014,19 @@ fn bounded_write_full_sym_trans_clique_fits_tight_memory_budget_and_persists() {
 
     let removed = clear(&reopened).unwrap();
     assert_eq!(removed as u128, expected_count);
+    let post_clear = reopened.snapshot();
+    let post_inf_count = post_clear.lookup_iri(INFERRED_GRAPH).map_or(0, |g| {
+        post_clear
+            .count(sparkles_core::index::Perm::Gspo, &[g.0])
+            .unwrap()
+    });
+    assert_eq!(post_inf_count, 0);
+    let post_other_g = post_clear
+        .lookup_iri(other_graph)
+        .expect("isolated named graph must remain present after clear");
     assert_eq!(
-        reopened
-            .snapshot()
-            .count(sparkles_core::index::Perm::Gspo, &[inf_g.0])
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        reopened
-            .snapshot()
-            .count(sparkles_core::index::Perm::Gspo, &[other_g.0])
+        post_clear
+            .count(sparkles_core::index::Perm::Gspo, &[post_other_g.0])
             .unwrap(),
         1
     );

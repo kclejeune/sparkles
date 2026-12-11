@@ -297,6 +297,12 @@ impl Budget {
     pub fn parent(&self) -> Option<ParentHandle> {
         self.parent.as_ref().map(|p| p.parent.clone())
     }
+    pub fn has_parent(&self) -> bool {
+        self.parent.is_some()
+    }
+    pub fn local_limit(&self) -> Option<usize> {
+        (self.limit != usize::MAX).then_some(self.limit)
+    }
     /// Back a query's checked preparation by this run's live allowance. Its ledger
     /// has no independent grant, so the preparation belongs to the unpooled domain.
     pub fn query_parent(self: &Arc<Self>) -> ParentHandle {
