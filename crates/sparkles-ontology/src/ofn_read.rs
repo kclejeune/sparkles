@@ -14,11 +14,17 @@
 //! [`crate::validate::axiom`], so that what the reader returns can be written to triples.
 //! Errors name the line and column of the token they are about.
 
-use crate::MAX_NESTING;
 use crate::model::*;
 use crate::vocab;
 use std::collections::BTreeSet;
 use std::fmt;
+
+/// Maximum expression nesting depth accepted by the functional-style syntax reader.
+/// Real-world ontologies (e.g., ORE 2015, up to ~208 levels) can nest expressions past
+/// 128 levels, so the expression parsers run iteratively on an explicit heap stack up to
+/// this stack-verified bound (covering parse, `Ord` comparison, and `Drop` on a 2 MiB
+/// stack) and return a `ParseError` beyond it.
+const MAX_OFN_NESTING: usize = 512;
 
 /// A syntax error, with the 1-based line and column (in characters) where it was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -746,11 +752,21 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn check_depth(&self, depth: usize) -> Result<(), ParseError> {
+        if depth > MAX_OFN_NESTING {
+            return Err(self.error(format!(
+                "expressions nest more than {MAX_OFN_NESTING} levels deep"
+            )));
+        }
+        Ok(())
+    }
+
     fn nesting(&mut self) -> Result<(), ParseError> {
         self.depth += 1;
-        if self.depth > MAX_NESTING {
+        if self.depth > crate::MAX_NESTING {
             return Err(self.error(format!(
-                "expressions nest more than {MAX_NESTING} levels deep"
+                "annotations nest more than {} levels deep",
+                crate::MAX_NESTING
             )));
         }
         Ok(())
@@ -948,156 +964,335 @@ impl<'a> Reader<'a> {
     // ---- data ranges and class expressions
 
     fn data_range(&mut self) -> Result<DataRange, ParseError> {
-        if self.at_iri()? {
-            return Ok(DataRange::Datatype(Datatype(self.iri()?)));
+        enum DrFrame {
+            Intersection(BTreeSet<DataRange>),
+            Union(BTreeSet<DataRange>),
+            Complement,
         }
-        self.nesting()?;
-        let k = self.keyword()?;
-        let r = match k {
-            "DataIntersectionOf" | "DataUnionOf" => {
-                let mut rs = BTreeSet::new();
-                while !self.at_close()? {
-                    rs.insert(self.data_range()?);
+
+        let mut frames: Vec<DrFrame> = Vec::new();
+        loop {
+            let mut dr = if self.at_iri()? {
+                DataRange::Datatype(Datatype(self.iri()?))
+            } else {
+                self.check_depth(self.depth + frames.len() + 1)?;
+                let k = self.keyword()?;
+                match k {
+                    "DataIntersectionOf" | "DataUnionOf" => {
+                        if self.at_close()? {
+                            self.close()?;
+                            if k == "DataIntersectionOf" {
+                                DataRange::IntersectionOf(BTreeSet::new())
+                            } else {
+                                DataRange::UnionOf(BTreeSet::new())
+                            }
+                        } else {
+                            frames.push(if k == "DataIntersectionOf" {
+                                DrFrame::Intersection(BTreeSet::new())
+                            } else {
+                                DrFrame::Union(BTreeSet::new())
+                            });
+                            continue;
+                        }
+                    }
+                    "DataComplementOf" => {
+                        frames.push(DrFrame::Complement);
+                        continue;
+                    }
+                    "DataOneOf" => {
+                        let mut ls = BTreeSet::new();
+                        while !self.at_close()? {
+                            ls.insert(self.literal()?);
+                        }
+                        self.close()?;
+                        DataRange::OneOf(ls)
+                    }
+                    "DatatypeRestriction" => {
+                        let d = Datatype(self.iri()?);
+                        let mut fs = BTreeSet::new();
+                        while !self.at_close()? {
+                            let facet = self.iri()?;
+                            let value = self.literal()?;
+                            fs.insert(FacetRestriction { facet, value });
+                        }
+                        self.close()?;
+                        DataRange::DatatypeRestriction(d, fs)
+                    }
+                    k => return Err(self.error(format!("'{k}' is not a data range"))),
                 }
-                if k == "DataIntersectionOf" {
-                    DataRange::IntersectionOf(rs)
-                } else {
-                    DataRange::UnionOf(rs)
+            };
+
+            loop {
+                let Some(frame) = frames.pop() else {
+                    return Ok(dr);
+                };
+                match frame {
+                    DrFrame::Intersection(mut rs) => {
+                        rs.insert(dr);
+                        if !self.at_close()? {
+                            frames.push(DrFrame::Intersection(rs));
+                            break;
+                        }
+                        self.close()?;
+                        dr = DataRange::IntersectionOf(rs);
+                    }
+                    DrFrame::Union(mut rs) => {
+                        rs.insert(dr);
+                        if !self.at_close()? {
+                            frames.push(DrFrame::Union(rs));
+                            break;
+                        }
+                        self.close()?;
+                        dr = DataRange::UnionOf(rs);
+                    }
+                    DrFrame::Complement => {
+                        self.close()?;
+                        dr = DataRange::ComplementOf(Box::new(dr));
+                    }
                 }
             }
-            "DataComplementOf" => DataRange::ComplementOf(Box::new(self.data_range()?)),
-            "DataOneOf" => {
-                let mut ls = BTreeSet::new();
-                while !self.at_close()? {
-                    ls.insert(self.literal()?);
-                }
-                DataRange::OneOf(ls)
-            }
-            "DatatypeRestriction" => {
-                let d = Datatype(self.iri()?);
-                let mut fs = BTreeSet::new();
-                while !self.at_close()? {
-                    let facet = self.iri()?;
-                    let value = self.literal()?;
-                    fs.insert(FacetRestriction { facet, value });
-                }
-                DataRange::DatatypeRestriction(d, fs)
-            }
-            k => return Err(self.error(format!("'{k}' is not a data range"))),
-        };
-        self.close()?;
-        self.depth -= 1;
-        Ok(r)
+        }
     }
 
     fn class_expression(&mut self) -> Result<ClassExpression, ParseError> {
         use ClassExpression as C;
-        if self.at_iri()? {
-            return Ok(C::Class(Class(self.iri()?)));
+
+        enum CeFrame {
+            Intersection {
+                items: BTreeSet<ClassExpression>,
+                operands: usize,
+            },
+            Union {
+                items: BTreeSet<ClassExpression>,
+                operands: usize,
+            },
+            Complement,
+            SomeValuesFrom(ObjectPropertyExpression),
+            AllValuesFrom(ObjectPropertyExpression),
+            MinCardinality(u32, ObjectPropertyExpression),
+            MaxCardinality(u32, ObjectPropertyExpression),
+            ExactCardinality(u32, ObjectPropertyExpression),
         }
-        self.nesting()?;
-        let k = self.keyword()?;
-        let boxed = |c: ClassExpression| Box::new(c);
-        let c = match k {
-            "ObjectIntersectionOf" | "ObjectUnionOf" => {
-                let mut cs = BTreeSet::new();
-                let mut operands = 0;
-                while !self.at_close()? {
-                    cs.insert(self.class_expression()?);
-                    operands += 1;
-                }
-                if operands < 2 {
-                    return Err(
-                        self.error(format!("{k} needs at least 2 operands, not {operands}"))
-                    );
-                }
-                if cs.len() == 1 {
-                    cs.pop_first().expect("one distinct operand")
-                } else if k == "ObjectIntersectionOf" {
-                    C::ObjectIntersectionOf(cs)
-                } else {
-                    C::ObjectUnionOf(cs)
-                }
-            }
-            "ObjectComplementOf" => C::ObjectComplementOf(boxed(self.class_expression()?)),
-            "ObjectOneOf" => C::ObjectOneOf(self.individuals()?),
-            "ObjectSomeValuesFrom" => {
-                let p = self.ope()?;
-                C::ObjectSomeValuesFrom(p, boxed(self.class_expression()?))
-            }
-            "ObjectAllValuesFrom" => {
-                let p = self.ope()?;
-                C::ObjectAllValuesFrom(p, boxed(self.class_expression()?))
-            }
-            "ObjectHasValue" => {
-                let p = self.ope()?;
-                C::ObjectHasValue(p, self.individual()?)
-            }
-            "ObjectHasSelf" => C::ObjectHasSelf(self.ope()?),
-            "ObjectMinCardinality" | "ObjectMaxCardinality" | "ObjectExactCardinality" => {
-                let n = self.cardinality()?;
-                let p = self.ope()?;
-                let f = if self.at_close()? {
-                    None
-                } else {
-                    Some(boxed(self.class_expression()?))
-                };
+
+        let mut frames: Vec<CeFrame> = Vec::new();
+        loop {
+            let mut expr = if self.at_iri()? {
+                C::Class(Class(self.iri()?))
+            } else {
+                self.check_depth(self.depth + frames.len() + 1)?;
+                let k = self.keyword()?;
                 match k {
-                    "ObjectMinCardinality" => C::ObjectMinCardinality(n, p, f),
-                    "ObjectMaxCardinality" => C::ObjectMaxCardinality(n, p, f),
-                    _ => C::ObjectExactCardinality(n, p, f),
-                }
-            }
-            "DataSomeValuesFrom" | "DataAllValuesFrom" => {
-                // DataPropertyExpression { DataPropertyExpression } DataRange: every
-                // operand before the last is a data property
-                let mut ps = Vec::new();
-                let mut last = None;
-                while !self.at_close()? {
-                    if let Some(prev) = last.take() {
-                        match prev {
-                            DataRange::Datatype(d) => ps.push(DataProperty(d.0)),
-                            _ => {
-                                return Err(self.error(format!(
-                                    "{k} takes data properties before its data range"
-                                )));
+                    "ObjectIntersectionOf" | "ObjectUnionOf" => {
+                        if self.at_close()? {
+                            return Err(self.error(format!("{k} needs at least 2 operands, not 0")));
+                        }
+                        frames.push(if k == "ObjectIntersectionOf" {
+                            CeFrame::Intersection {
+                                items: BTreeSet::new(),
+                                operands: 0,
                             }
+                        } else {
+                            CeFrame::Union {
+                                items: BTreeSet::new(),
+                                operands: 0,
+                            }
+                        });
+                        continue;
+                    }
+                    "ObjectComplementOf" => {
+                        frames.push(CeFrame::Complement);
+                        continue;
+                    }
+                    "ObjectOneOf" => {
+                        let is = self.individuals()?;
+                        self.close()?;
+                        C::ObjectOneOf(is)
+                    }
+                    "ObjectSomeValuesFrom" => {
+                        let p = self.ope()?;
+                        frames.push(CeFrame::SomeValuesFrom(p));
+                        continue;
+                    }
+                    "ObjectAllValuesFrom" => {
+                        let p = self.ope()?;
+                        frames.push(CeFrame::AllValuesFrom(p));
+                        continue;
+                    }
+                    "ObjectHasValue" => {
+                        let p = self.ope()?;
+                        let i = self.individual()?;
+                        self.close()?;
+                        C::ObjectHasValue(p, i)
+                    }
+                    "ObjectHasSelf" => {
+                        let p = self.ope()?;
+                        self.close()?;
+                        C::ObjectHasSelf(p)
+                    }
+                    "ObjectMinCardinality" | "ObjectMaxCardinality" | "ObjectExactCardinality" => {
+                        let n = self.cardinality()?;
+                        let p = self.ope()?;
+                        if self.at_close()? {
+                            self.close()?;
+                            match k {
+                                "ObjectMinCardinality" => C::ObjectMinCardinality(n, p, None),
+                                "ObjectMaxCardinality" => C::ObjectMaxCardinality(n, p, None),
+                                _ => C::ObjectExactCardinality(n, p, None),
+                            }
+                        } else {
+                            frames.push(match k {
+                                "ObjectMinCardinality" => CeFrame::MinCardinality(n, p),
+                                "ObjectMaxCardinality" => CeFrame::MaxCardinality(n, p),
+                                _ => CeFrame::ExactCardinality(n, p),
+                            });
+                            continue;
                         }
                     }
-                    last = Some(self.data_range()?);
+                    "DataSomeValuesFrom" | "DataAllValuesFrom" => {
+                        // DataPropertyExpression { DataPropertyExpression } DataRange: every
+                        // operand before the last is a data property
+                        let saved_depth = self.depth;
+                        self.depth = saved_depth + frames.len() + 1;
+                        let mut ps = Vec::new();
+                        let mut last = None;
+                        while !self.at_close()? {
+                            if let Some(prev) = last.take() {
+                                match prev {
+                                    DataRange::Datatype(d) => ps.push(DataProperty(d.0)),
+                                    _ => {
+                                        self.depth = saved_depth;
+                                        return Err(self.error(format!(
+                                            "{k} takes data properties before its data range"
+                                        )));
+                                    }
+                                }
+                            }
+                            match self.data_range() {
+                                Ok(r) => last = Some(r),
+                                Err(e) => {
+                                    self.depth = saved_depth;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        self.depth = saved_depth;
+                        let Some(r) = last.filter(|_| !ps.is_empty()) else {
+                            return Err(
+                                self.error(format!("{k} takes a data property and a data range"))
+                            );
+                        };
+                        self.close()?;
+                        if k == "DataSomeValuesFrom" {
+                            C::DataSomeValuesFrom(ps, r)
+                        } else {
+                            C::DataAllValuesFrom(ps, r)
+                        }
+                    }
+                    "DataHasValue" => {
+                        let p = self.data_property()?;
+                        let l = self.literal()?;
+                        self.close()?;
+                        C::DataHasValue(p, l)
+                    }
+                    "DataMinCardinality" | "DataMaxCardinality" | "DataExactCardinality" => {
+                        let n = self.cardinality()?;
+                        let p = self.data_property()?;
+                        let r = if self.at_close()? {
+                            None
+                        } else {
+                            let saved_depth = self.depth;
+                            self.depth = saved_depth + frames.len() + 1;
+                            let res = self.data_range();
+                            self.depth = saved_depth;
+                            Some(res?)
+                        };
+                        self.close()?;
+                        match k {
+                            "DataMinCardinality" => C::DataMinCardinality(n, p, r),
+                            "DataMaxCardinality" => C::DataMaxCardinality(n, p, r),
+                            _ => C::DataExactCardinality(n, p, r),
+                        }
+                    }
+                    k => return Err(self.error(format!("'{k}' is not a class expression"))),
                 }
-                let Some(r) = last.filter(|_| !ps.is_empty()) else {
-                    return Err(self.error(format!("{k} takes a data property and a data range")));
+            };
+
+            loop {
+                let Some(frame) = frames.pop() else {
+                    return Ok(expr);
                 };
-                if k == "DataSomeValuesFrom" {
-                    C::DataSomeValuesFrom(ps, r)
-                } else {
-                    C::DataAllValuesFrom(ps, r)
+                match frame {
+                    CeFrame::Intersection {
+                        mut items,
+                        mut operands,
+                    } => {
+                        items.insert(expr);
+                        operands += 1;
+                        if !self.at_close()? {
+                            frames.push(CeFrame::Intersection { items, operands });
+                            break;
+                        }
+                        if operands < 2 {
+                            return Err(self.error(format!(
+                                "ObjectIntersectionOf needs at least 2 operands, not {operands}"
+                            )));
+                        }
+                        self.close()?;
+                        expr = if items.len() == 1 {
+                            items.pop_first().expect("one distinct operand")
+                        } else {
+                            C::ObjectIntersectionOf(items)
+                        };
+                    }
+                    CeFrame::Union {
+                        mut items,
+                        mut operands,
+                    } => {
+                        items.insert(expr);
+                        operands += 1;
+                        if !self.at_close()? {
+                            frames.push(CeFrame::Union { items, operands });
+                            break;
+                        }
+                        if operands < 2 {
+                            return Err(self.error(format!(
+                                "ObjectUnionOf needs at least 2 operands, not {operands}"
+                            )));
+                        }
+                        self.close()?;
+                        expr = if items.len() == 1 {
+                            items.pop_first().expect("one distinct operand")
+                        } else {
+                            C::ObjectUnionOf(items)
+                        };
+                    }
+                    CeFrame::Complement => {
+                        self.close()?;
+                        expr = C::ObjectComplementOf(Box::new(expr));
+                    }
+                    CeFrame::SomeValuesFrom(p) => {
+                        self.close()?;
+                        expr = C::ObjectSomeValuesFrom(p, Box::new(expr));
+                    }
+                    CeFrame::AllValuesFrom(p) => {
+                        self.close()?;
+                        expr = C::ObjectAllValuesFrom(p, Box::new(expr));
+                    }
+                    CeFrame::MinCardinality(n, p) => {
+                        self.close()?;
+                        expr = C::ObjectMinCardinality(n, p, Some(Box::new(expr)));
+                    }
+                    CeFrame::MaxCardinality(n, p) => {
+                        self.close()?;
+                        expr = C::ObjectMaxCardinality(n, p, Some(Box::new(expr)));
+                    }
+                    CeFrame::ExactCardinality(n, p) => {
+                        self.close()?;
+                        expr = C::ObjectExactCardinality(n, p, Some(Box::new(expr)));
+                    }
                 }
             }
-            "DataHasValue" => {
-                let p = self.data_property()?;
-                C::DataHasValue(p, self.literal()?)
-            }
-            "DataMinCardinality" | "DataMaxCardinality" | "DataExactCardinality" => {
-                let n = self.cardinality()?;
-                let p = self.data_property()?;
-                let r = if self.at_close()? {
-                    None
-                } else {
-                    Some(self.data_range()?)
-                };
-                match k {
-                    "DataMinCardinality" => C::DataMinCardinality(n, p, r),
-                    "DataMaxCardinality" => C::DataMaxCardinality(n, p, r),
-                    _ => C::DataExactCardinality(n, p, r),
-                }
-            }
-            k => return Err(self.error(format!("'{k}' is not a class expression"))),
-        };
-        self.close()?;
-        self.depth -= 1;
-        Ok(c)
+        }
     }
 
     fn class_expressions(&mut self) -> Result<BTreeSet<ClassExpression>, ParseError> {
@@ -1723,5 +1918,122 @@ DLSafeRule(Annotation(rdfs:label "r1") Body(ClassAtom(:A Variable(:x)) DataRange
                 assert_eq!(parse_parallel(b, threads).unwrap_err(), want, "{want}");
             }
         }
+    }
+
+    #[test]
+    fn parses_deeply_nested_intersection_and_some_values_from_without_panicking() {
+        // 256 alternating levels of ObjectIntersectionOf and ObjectSomeValuesFrom
+        let mut expr = String::new();
+        for i in 0..256 {
+            if i % 2 == 0 {
+                expr.push_str(&format!("ObjectIntersectionOf(:A{i} "));
+            } else {
+                expr.push_str(&format!("ObjectSomeValuesFrom(:p{i} "));
+            }
+        }
+        expr.push_str(":Leaf");
+        expr.push_str(&")".repeat(256));
+        let doc_text = format!("Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(:Root {expr}))\n");
+
+        let doc = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(&doc_text))
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("256-level nested expression should parse without error");
+        assert_eq!(doc.axioms.len(), 1);
+        let AxiomKind::SubClassOf(_, ref rhs) = doc.axioms[0].kind else {
+            panic!("expected SubClassOf");
+        };
+        // Walk the parsed AST to verify all 256 levels were constructed.
+        let mut cur = rhs;
+        for i in 0..256 {
+            if i % 2 == 0 {
+                let ClassExpression::ObjectIntersectionOf(items) = cur else {
+                    panic!("expected ObjectIntersectionOf at level {i}");
+                };
+                assert_eq!(items.len(), 2);
+                cur = items
+                    .iter()
+                    .find(|c| !matches!(c, ClassExpression::Class(_)))
+                    .expect("nested operand");
+            } else {
+                let ClassExpression::ObjectSomeValuesFrom(_, filler) = cur else {
+                    panic!("expected ObjectSomeValuesFrom at level {i}");
+                };
+                cur = filler;
+            }
+        }
+        assert_eq!(
+            cur,
+            &ClassExpression::Class(Class::new("http://ex.org/Leaf"))
+        );
+
+        // Full-lifecycle check at MAX_OFN_NESTING on a 2 MiB stack: parse, Ord comparison
+        // of two deep structurally-similar expressions, and Drop all inside the worker thread.
+        let make_deep = |leaf: &str| {
+            let mut s = String::from("Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(:Root ");
+            for i in 0..MAX_OFN_NESTING {
+                if i % 2 == 0 {
+                    s.push_str(&format!("ObjectIntersectionOf(:A{i} "));
+                } else {
+                    s.push_str(&format!("ObjectSomeValuesFrom(:p{i} "));
+                }
+            }
+            s.push_str(leaf);
+            s.push_str(&")".repeat(MAX_OFN_NESTING));
+            s.push_str("))\n");
+            s
+        };
+        let deep_a = make_deep(":LeafA");
+        let deep_b = make_deep(":LeafB");
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let doc_a = parse(&deep_a).expect("MAX_OFN_NESTING expression A should parse");
+                let doc_b = parse(&deep_b).expect("MAX_OFN_NESTING expression B should parse");
+                assert_eq!(
+                    doc_a.axioms[0].cmp(&doc_b.axioms[0]),
+                    std::cmp::Ordering::Less
+                );
+                drop(doc_a);
+                drop(doc_b);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // Truly pathological depth still returns a clean ParseError instead of overflowing.
+        let mut too_deep = String::from("Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(:Root ");
+        for _ in 0..(MAX_OFN_NESTING + 10) {
+            too_deep.push_str("ObjectSomeValuesFrom(:p ");
+        }
+        too_deep.push_str(":Leaf");
+        too_deep.push_str(&")".repeat(MAX_OFN_NESTING + 10));
+        too_deep.push_str("))\n");
+        let err = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || parse(&too_deep).unwrap_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(err.message.contains("nest"), "{err}");
+    }
+
+    #[test]
+    fn rejects_annotations_nested_past_max_nesting() {
+        let depth = crate::MAX_NESTING + 1;
+        let mut s = String::from("Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(");
+        for _ in 0..depth {
+            s.push_str("Annotation(");
+        }
+        s.push_str(":ap \"v\"");
+        for _ in 1..depth {
+            s.push_str(") :ap \"v\"");
+        }
+        s.push_str(") :A :B))\n");
+        let err = parse(&s).unwrap_err();
+        assert!(err.message.contains("nest"), "{err}");
     }
 }

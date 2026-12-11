@@ -22,26 +22,29 @@ fn data_range_checked(
     r: &DataRange,
     poll: &impl Fn() -> Result<(), ModelError>,
 ) -> Result<(), ModelError> {
-    poll()?;
-    match r {
-        DataRange::Datatype(_) => Ok(()),
-        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
-            need(
-                rs.len(),
-                2,
-                if matches!(r, DataRange::IntersectionOf(_)) {
-                    "DataIntersectionOf"
-                } else {
-                    "DataUnionOf"
-                },
-            )?;
-            rs.iter()
-                .try_for_each(|item| data_range_checked(item, poll))
+    let mut stack = vec![r];
+    while let Some(cur) = stack.pop() {
+        poll()?;
+        match cur {
+            DataRange::Datatype(_) => {}
+            DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+                need(
+                    rs.len(),
+                    2,
+                    if matches!(cur, DataRange::IntersectionOf(_)) {
+                        "DataIntersectionOf"
+                    } else {
+                        "DataUnionOf"
+                    },
+                )?;
+                stack.extend(rs.iter().rev());
+            }
+            DataRange::ComplementOf(inner) => stack.push(inner),
+            DataRange::OneOf(ls) => need(ls.len(), 1, "DataOneOf")?,
+            DataRange::DatatypeRestriction(_, fs) => need(fs.len(), 1, "DatatypeRestriction")?,
         }
-        DataRange::ComplementOf(r) => data_range_checked(r, poll),
-        DataRange::OneOf(ls) => need(ls.len(), 1, "DataOneOf"),
-        DataRange::DatatypeRestriction(_, fs) => need(fs.len(), 1, "DatatypeRestriction"),
     }
+    Ok(())
 }
 
 pub fn class_expression(c: &ClassExpression) -> Result<(), ModelError> {
@@ -52,34 +55,41 @@ fn class_expression_checked(
     c: &ClassExpression,
     poll: &impl Fn() -> Result<(), ModelError>,
 ) -> Result<(), ModelError> {
-    poll()?;
     use ClassExpression as C;
-    match c {
-        C::Class(_) | C::ObjectHasValue(..) | C::ObjectHasSelf(_) | C::DataHasValue(..) => Ok(()),
-        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-            need(cs.len(), 2, c.type_name())?;
-            cs.iter()
-                .try_for_each(|item| class_expression_checked(item, poll))
+    let mut stack = vec![c];
+    while let Some(cur) = stack.pop() {
+        poll()?;
+        match cur {
+            C::Class(_) | C::ObjectHasValue(..) | C::ObjectHasSelf(_) | C::DataHasValue(..) => {}
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                need(cs.len(), 2, cur.type_name())?;
+                stack.extend(cs.iter().rev());
+            }
+            C::ObjectComplementOf(inner)
+            | C::ObjectSomeValuesFrom(_, inner)
+            | C::ObjectAllValuesFrom(_, inner) => stack.push(inner),
+            C::ObjectOneOf(is) => need(is.len(), 1, "ObjectOneOf")?,
+            C::ObjectMinCardinality(_, _, f)
+            | C::ObjectMaxCardinality(_, _, f)
+            | C::ObjectExactCardinality(_, _, f) => {
+                if let Some(item) = f.as_deref() {
+                    stack.push(item);
+                }
+            }
+            C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => {
+                need(ps.len(), 1, cur.type_name())?;
+                data_range_checked(r, poll)?;
+            }
+            C::DataMinCardinality(_, _, r)
+            | C::DataMaxCardinality(_, _, r)
+            | C::DataExactCardinality(_, _, r) => {
+                if let Some(item) = r.as_ref() {
+                    data_range_checked(item, poll)?;
+                }
+            }
         }
-        C::ObjectComplementOf(c) | C::ObjectSomeValuesFrom(_, c) | C::ObjectAllValuesFrom(_, c) => {
-            class_expression_checked(c, poll)
-        }
-        C::ObjectOneOf(is) => need(is.len(), 1, "ObjectOneOf"),
-        C::ObjectMinCardinality(_, _, f)
-        | C::ObjectMaxCardinality(_, _, f)
-        | C::ObjectExactCardinality(_, _, f) => f
-            .as_deref()
-            .map_or(Ok(()), |item| class_expression_checked(item, poll)),
-        C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => {
-            need(ps.len(), 1, c.type_name())?;
-            data_range_checked(r, poll)
-        }
-        C::DataMinCardinality(_, _, r)
-        | C::DataMaxCardinality(_, _, r)
-        | C::DataExactCardinality(_, _, r) => r
-            .as_ref()
-            .map_or(Ok(()), |item| data_range_checked(item, poll)),
     }
+    Ok(())
 }
 
 /// Check that an axiom can be written.
@@ -152,5 +162,31 @@ pub fn axiom_checked(
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn data_range_reports_first_sibling_error_in_sorted_order() {
+        let union = DataRange::UnionOf(BTreeSet::new());
+        let one_of = DataRange::OneOf(BTreeSet::new());
+        let mut operands = BTreeSet::new();
+        operands.insert(one_of.clone());
+        operands.insert(union.clone());
+        let first_in_order = operands.iter().next().unwrap();
+        let expected_name = match first_in_order {
+            DataRange::UnionOf(_) => "DataUnionOf",
+            DataRange::OneOf(_) => "DataOneOf",
+            _ => unreachable!(),
+        };
+        let err = data_range(&DataRange::IntersectionOf(operands)).unwrap_err();
+        assert!(
+            err.0.contains(expected_name),
+            "expected first sorted sibling error ({expected_name}), got: {err}"
+        );
     }
 }

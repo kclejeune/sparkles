@@ -20,6 +20,7 @@ struct Features {
     qualified: bool,
     data: bool,
     keys: bool,
+    rules: bool,
 }
 
 impl Features {
@@ -189,6 +190,22 @@ impl Features {
                     self.property(p);
                 }
                 self.data |= !ds.is_empty();
+            }
+            K::DlSafeRule(rule) => {
+                self.rules = true;
+                for atom in rule.body.iter().chain(&rule.head) {
+                    match atom {
+                        sparkles_owl::SwrlAtom::ClassAtom(c, _) => self.expression(c),
+                        sparkles_owl::SwrlAtom::ObjectPropertyAtom(p, _, _) => self.property(p),
+                        sparkles_owl::SwrlAtom::DataRangeAtom(..)
+                        | sparkles_owl::SwrlAtom::DataPropertyAtom(..)
+                        | sparkles_owl::SwrlAtom::BuiltInAtom(..) => self.data = true,
+                        sparkles_owl::SwrlAtom::SameIndividualAtom(..)
+                        | sparkles_owl::SwrlAtom::DifferentIndividualsAtom(..) => {
+                            self.nominal = true;
+                        }
+                    }
+                }
             }
             K::SameIndividual(_) | K::DifferentIndividuals(_) => self.nominal = true,
             K::ClassAssertion(c, _) => self.expression(c),
@@ -368,6 +385,9 @@ fn body_with_limit(
     if features.keys {
         reasons.push("Keys are outside the supported DL notation.");
     }
+    if features.rules {
+        reasons.push("SWRL rules are outside the supported DL notation.");
+    }
     if o.inferences
         .as_ref()
         .is_some_and(|i| i.stale != Some(false))
@@ -410,7 +430,7 @@ fn body_with_limit(
     j["entityCount"] = serde_json::json!(signature.len());
     j["expressivity"] = serde_json::json!({
         "notation": if reasons.is_empty() { Some(&bound) } else { None },
-        "observedBound": if features.keys { None } else { Some(&bound) },
+        "observedBound": if features.keys || features.rules { None } else { Some(&bound) },
         "meaning": "conservative-containing-logic",
         "reasons": reasons,
     });
@@ -611,5 +631,31 @@ mod tests {
                 .iter()
                 .any(|r| r.as_str().unwrap().contains("Keys"))
         );
+    }
+
+    #[test]
+    fn dl_safe_rules_mark_rules_and_track_atom_features() {
+        let rule = sparkles_owl::ofn_read::parse_axiom(
+            "DLSafeRule(\
+                Body(\
+                    ClassAtom(ObjectAllValuesFrom(<http://e/p> <http://e/A>) Variable(<http://e/x>)) \
+                    ObjectPropertyAtom(ObjectInverseOf(<http://e/q>) Variable(<http://e/x>) Variable(<http://e/y>)) \
+                    DataPropertyAtom(<http://e/d> Variable(<http://e/x>) Variable(<http://e/v>)) \
+                    DifferentIndividualsAtom(Variable(<http://e/x>) Variable(<http://e/y>))\
+                ) \
+                Head(\
+                    ClassAtom(<http://e/B> Variable(<http://e/y>))\
+                )\
+            )",
+            &[],
+        )
+        .unwrap();
+        let mut f = Features::default();
+        f.axiom(&rule);
+        assert!(f.rules);
+        assert!(f.alc);
+        assert!(f.inverse);
+        assert!(f.data);
+        assert!(f.nominal);
     }
 }
