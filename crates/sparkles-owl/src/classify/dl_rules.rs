@@ -828,14 +828,11 @@ impl DlIx {
                 }
             }
         }
-        // `d.rdis` is built in `Index::build` via [`DlIx::build_rdis`] so its buffers are
-        // pre-admitted and polled against the caller's memory and cancellation bounds.
+        // `d.rdis` and `d.virt_univ_safe` are built in `Index::build` via [`DlIx::build_rdis`]
+        // and [`DlIx::build_virt_univ_safe`] so their buffers are pre-admitted and polled
+        // against the caller's memory and cancellation bounds.
         if d.counting {
             d.carry = d.carried(ix, &roles);
-            if d.root.is_none() {
-                d.virt_univ_safe = d.compute_virt_univ_safe(ix);
-                d.virt_univ_safe_any = d.virt_univ_safe.iter().any(|&safe| safe);
-            }
         }
         d
     }
@@ -1671,97 +1668,256 @@ impl DlIx {
         }
     }
 
-    /// Computes the per-role safety mask for cautious unrooted virtual universal-over-Skolem
-    /// premises when `self.counting == true`. Any ordinary role participating in `atmosts`,
-    /// `lazy`, `quals`, `self_of`, `self_quals`, or `ne_of` witnesses — together with its
-    /// entire connected component under subroles, superroles, and inverses — is marked unsafe
-    /// so every counted, qualified, or equality-participating role and Skolem function stays
-    /// strictly on the eager path.
-    fn compute_virt_univ_safe(&self, ix: &Index) -> Vec<bool> {
+    /// Populates `self.virt_univ_safe` and `self.virt_univ_safe_any` for cautious unrooted
+    /// virtual universal-over-Skolem premises when `self.counting == true`, under cooperative
+    /// stop polling (`tick`) and scoped memory admission (`admit`). Any ordinary role
+    /// participating in `atmosts`, `lazy`, `quals`, `self_of`, `self_quals`, or `ne_of`
+    /// witnesses — together with its entire connected component under subroles, superroles,
+    /// and inverses — is marked unsafe in linear `O(V + E)` time via a pre-admitted
+    /// connected-component traversal, releasing all temporary buffers on both success and
+    /// error. Returns the retained capacity bytes of `self.virt_univ_safe`.
+    pub(super) fn build_virt_univ_safe(
+        &mut self,
+        ix: &Index,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+    ) -> Result<usize, super::index::Halt> {
+        use super::index::Halt;
+        use std::mem::size_of;
+
         let n = ix.roles.sup.len();
-        let mut unsafe_role = vec![false; n];
-        let mark = |r: Role, unsafe_role: &mut [bool]| {
-            if (r as usize) < n {
-                unsafe_role[r as usize] = true;
-            }
-            if let Some(inv) = ix.roles.inv(r)
-                && (inv as usize) < n
-            {
-                unsafe_role[inv as usize] = true;
-            }
-        };
-        let mark_maybe_qual = |q: Role, unsafe_role: &mut [bool]| {
-            let base = if q < self.base {
-                Some(q)
-            } else {
-                self.quals
-                    .get(((q - self.base) / 2) as usize)
-                    .map(|&(r, _)| r)
-            };
-            if let Some(r) = base {
-                mark(r, unsafe_role);
-            }
-        };
-        for &(_, _, q) in &self.atmosts {
-            mark_maybe_qual(q, &mut unsafe_role);
+        if !self.counting || self.root.is_some() || n == 0 {
+            self.virt_univ_safe.clear();
+            self.virt_univ_safe_any = false;
+            return Ok(0);
         }
-        for &(_, _, q, _) in &self.lazy {
-            mark_maybe_qual(q, &mut unsafe_role);
-        }
-        for &(r, _) in &self.quals {
-            mark(r, &mut unsafe_role);
-        }
-        for &q in self.self_of.keys() {
-            mark_maybe_qual(q, &mut unsafe_role);
-        }
-        for &(r, _, _) in &self.self_quals {
-            mark(r, &mut unsafe_role);
-        }
-        for es in self.ne_of.values() {
-            for &e in es {
-                if let Some(r) = role_of(ix, e) {
-                    mark(r, &mut unsafe_role);
-                }
-            }
-        }
-        loop {
-            let mut changed = false;
-            for s in 0..n {
-                let sups = ix.roles.sup.get(s).map_or(&[][..], Vec::as_slice);
-                if unsafe_role[s] {
-                    if let Some(inv) = ix.roles.inv(s as Role)
-                        && (inv as usize) < n
-                        && !unsafe_role[inv as usize]
-                    {
-                        unsafe_role[inv as usize] = true;
-                        changed = true;
+        let _ = Role::try_from(n - 1).map_err(|_| Halt::Memory(usize::MAX))?;
+
+        let safe_bytes = n
+            .checked_mul(size_of::<bool>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        let stack_bytes = n
+            .checked_mul(size_of::<Role>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        let seed_bytes = safe_bytes
+            .checked_add(stack_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(seed_bytes, true)?;
+
+        let mut safe = vec![true; n];
+        let mut stack: Vec<Role> = Vec::with_capacity(n);
+        let mut csr_bytes = 0usize;
+
+        let res: Result<bool, Halt> = (|| {
+            let mut unsafe_count = 0usize;
+            let mark =
+                |r: Role, safe: &mut [bool], stack: &mut Vec<Role>, unsafe_count: &mut usize| {
+                    let ri = r as usize;
+                    if ri < n && safe[ri] {
+                        safe[ri] = false;
+                        *unsafe_count += 1;
+                        stack.push(r);
                     }
-                    for &t in sups {
-                        if (t as usize) < n && !unsafe_role[t as usize] {
-                            unsafe_role[t as usize] = true;
-                            changed = true;
+                    if let Some(inv) = ix.roles.inv(r) {
+                        let ii = inv as usize;
+                        if ii < n && safe[ii] {
+                            safe[ii] = false;
+                            *unsafe_count += 1;
+                            stack.push(inv);
                         }
                     }
-                } else if ix
-                    .roles
-                    .inv(s as Role)
-                    .is_some_and(|inv| (inv as usize) < n && unsafe_role[inv as usize])
-                    || sups
-                        .iter()
-                        .any(|&t| (t as usize) < n && unsafe_role[t as usize])
-                {
-                    unsafe_role[s] = true;
-                    changed = true;
+                };
+            let mark_maybe_qual =
+                |q: Role, safe: &mut [bool], stack: &mut Vec<Role>, unsafe_count: &mut usize| {
+                    let base = if q < self.base {
+                        Some(q)
+                    } else {
+                        self.quals
+                            .get(((q - self.base) / 2) as usize)
+                            .map(|&(r, _)| r)
+                    };
+                    if let Some(r) = base {
+                        mark(r, safe, stack, unsafe_count);
+                    }
+                };
+
+            for &(_, _, q) in &self.atmosts {
+                tick(1)?;
+                mark_maybe_qual(q, &mut safe, &mut stack, &mut unsafe_count);
+            }
+            for &(_, _, q, _) in &self.lazy {
+                tick(1)?;
+                mark_maybe_qual(q, &mut safe, &mut stack, &mut unsafe_count);
+            }
+            for &(r, _) in &self.quals {
+                tick(1)?;
+                mark(r, &mut safe, &mut stack, &mut unsafe_count);
+            }
+            for &q in self.self_of.keys() {
+                tick(1)?;
+                mark_maybe_qual(q, &mut safe, &mut stack, &mut unsafe_count);
+            }
+            for &(r, _, _) in &self.self_quals {
+                tick(1)?;
+                mark(r, &mut safe, &mut stack, &mut unsafe_count);
+            }
+            for es in self.ne_of.values() {
+                tick(1)?;
+                for &e in es {
+                    tick(1)?;
+                    if let Some(r) = role_of(ix, e) {
+                        mark(r, &mut safe, &mut stack, &mut unsafe_count);
+                    }
                 }
             }
-            if !changed {
-                break;
+
+            if stack.is_empty() {
+                return Ok(true);
+            }
+
+            // Count reverse adjacency edges (subrole edges `t -> s` for `t in sup[s]`, plus any
+            // asymmetric inverse edge) with zero allocation so CSR buffers are pre-admitted.
+            let mut rev_edges = 0usize;
+            for (s, sups) in ix.roles.sup.iter().enumerate() {
+                tick(1)?;
+                for &t in sups {
+                    tick(1)?;
+                    let ti = t as usize;
+                    if ti < n && ti != s {
+                        rev_edges = rev_edges.checked_add(1).ok_or(Halt::Memory(usize::MAX))?;
+                    }
+                }
+                if let Some(inv) = ix.roles.inv(s as Role) {
+                    let ii = inv as usize;
+                    if ii < n && ii != s && ix.roles.inv(inv) != Some(s as Role) {
+                        rev_edges = rev_edges.checked_add(1).ok_or(Halt::Memory(usize::MAX))?;
+                    }
+                }
+            }
+            let _ = u32::try_from(rev_edges).map_err(|_| Halt::Memory(usize::MAX))?;
+
+            let offs_bytes = n
+                .checked_add(1)
+                .and_then(|len| len.checked_mul(size_of::<u32>()))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let cursor_bytes = n
+                .checked_mul(size_of::<u32>())
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let edges_bytes = rev_edges
+                .checked_mul(size_of::<Role>())
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let needed_csr = offs_bytes
+                .checked_add(cursor_bytes)
+                .and_then(|b| b.checked_add(edges_bytes))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            admit(needed_csr, true)?;
+            csr_bytes = needed_csr;
+
+            let mut sub_offs = vec![0u32; n + 1];
+            for (s, sups) in ix.roles.sup.iter().enumerate() {
+                tick(1)?;
+                for &t in sups {
+                    tick(1)?;
+                    let ti = t as usize;
+                    if ti < n && ti != s {
+                        sub_offs[ti + 1] += 1;
+                    }
+                }
+                if let Some(inv) = ix.roles.inv(s as Role) {
+                    let ii = inv as usize;
+                    if ii < n && ii != s && ix.roles.inv(inv) != Some(s as Role) {
+                        sub_offs[ii + 1] += 1;
+                    }
+                }
+            }
+            for i in 0..n {
+                tick(1)?;
+                sub_offs[i + 1] += sub_offs[i];
+            }
+            let mut sub_cursor = Vec::with_capacity(n);
+            sub_cursor.extend_from_slice(&sub_offs[..n]);
+            let mut sub_edges = vec![0 as Role; rev_edges];
+            for (s, sups) in ix.roles.sup.iter().enumerate() {
+                tick(1)?;
+                let sr = s as Role;
+                for &t in sups {
+                    tick(1)?;
+                    let ti = t as usize;
+                    if ti < n && ti != s {
+                        let pos = sub_cursor[ti] as usize;
+                        sub_edges[pos] = sr;
+                        sub_cursor[ti] = (pos + 1) as u32;
+                    }
+                }
+                if let Some(inv) = ix.roles.inv(s as Role) {
+                    let ii = inv as usize;
+                    if ii < n && ii != s && ix.roles.inv(inv) != Some(s as Role) {
+                        let pos = sub_cursor[ii] as usize;
+                        sub_edges[pos] = sr;
+                        sub_cursor[ii] = (pos + 1) as u32;
+                    }
+                }
+            }
+            drop(sub_cursor);
+
+            while let Some(u) = stack.pop() {
+                tick(1)?;
+                let ui = u as usize;
+                if let Some(inv) = ix.roles.inv(u) {
+                    let ii = inv as usize;
+                    if ii < n && safe[ii] {
+                        safe[ii] = false;
+                        unsafe_count += 1;
+                        stack.push(inv);
+                    }
+                }
+                if let Some(sups) = ix.roles.sup.get(ui) {
+                    for &t in sups {
+                        tick(1)?;
+                        let ti = t as usize;
+                        if ti < n && safe[ti] {
+                            safe[ti] = false;
+                            unsafe_count += 1;
+                            stack.push(t);
+                        }
+                    }
+                }
+                let start = sub_offs[ui] as usize;
+                let end = sub_offs[ui + 1] as usize;
+                for &sub_r in &sub_edges[start..end] {
+                    tick(1)?;
+                    let si = sub_r as usize;
+                    if si < n && safe[si] {
+                        safe[si] = false;
+                        unsafe_count += 1;
+                        stack.push(sub_r);
+                    }
+                }
+            }
+            drop(sub_edges);
+            drop(sub_offs);
+            Ok(unsafe_count < n)
+        })();
+
+        drop(stack);
+        let temp_bytes = stack_bytes.saturating_add(csr_bytes);
+        if temp_bytes > 0 {
+            let _ = admit(temp_bytes, false);
+        }
+        match res {
+            Ok(any_safe) => {
+                self.virt_univ_safe = safe;
+                self.virt_univ_safe_any = any_safe;
+                Ok(safe_bytes)
+            }
+            Err(e) => {
+                drop(safe);
+                if safe_bytes > 0 {
+                    let _ = admit(safe_bytes, false);
+                }
+                Err(e)
             }
         }
-        for b in &mut unsafe_role {
-            *b = !*b;
-        }
-        unsafe_role
     }
 
     /// With counting, whether a role literal below t can hold over a successor term, so
@@ -5878,16 +6034,26 @@ fn virt_on_edge<S: Sink>(
 }
 
 /// Indexes every `X(a)` body atom of returned `PredC` clause `cid` from `v` as an
-/// outstanding demand in `VirtUniv`.
+/// outstanding demand in `VirtUniv`. Bills every scanned body literal to the work and
+/// cancellation meter and marks `st` interrupted before returning `false` on stop or
+/// admission refusal.
 fn virt_record_demand<S: Sink>(st: &mut State, v: Ex, cid: u32, out: &mut S) -> bool {
+    let meter = Meter::new(Bill::Work);
     let body_len = out.dl().table.get(cid).body().len();
     for bi in 0..body_len {
+        if !meter.read_mut(1, out) {
+            let _ = finish_virt_meter(meter, out);
+            mark_interrupted(st);
+            return false;
+        }
         let l = out.dl().table.get(cid).body()[bi];
         if l.kind() != X {
             continue;
         }
         let a = l.atom();
         let Some(vu) = virt_admit(st, out) else {
+            let _ = finish_virt_meter(meter, out);
+            mark_interrupted(st);
             return false;
         };
         let is_new = !vu.demands.contains_key(&(v, a));
@@ -5904,10 +6070,12 @@ fn virt_record_demand<S: Sink>(st: &mut State, v: Ex, cid: u32, out: &mut S) -> 
             }
         }) else {
             out.speculative_overflow();
+            let _ = finish_virt_meter(meter, out);
             mark_interrupted(st);
             return false;
         };
         if bound > 0 && !out.admit_dl(bound) {
+            let _ = finish_virt_meter(meter, out);
             mark_interrupted(st);
             return false;
         }
@@ -5919,6 +6087,10 @@ fn virt_record_demand<S: Sink>(st: &mut State, v: Ex, cid: u32, out: &mut S) -> 
         if bound > 0 {
             out.commit_dl(bound, delta);
         }
+    }
+    if !finish_virt_meter(meter, out) {
+        mark_interrupted(st);
+        return false;
     }
     true
 }
@@ -17455,6 +17627,7 @@ pub fn pred_c<S: Sink>(ix: &Index, me: Ex, st: &mut State, v: Ex, cid: u32, out:
         out.commit_dl(bound, delta);
     }
     if !root && virt_univ_enabled(dx, out) && !virt_record_demand(st, v, cid, out) {
+        mark_interrupted(st);
         return true;
     }
     let mut found_guard = Guard::new(out);

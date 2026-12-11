@@ -6756,8 +6756,9 @@ impl Index {
             let needs_top = dx.root.is_some();
             let needs_rdis = !d.rdis.is_empty();
             let needs_card = dx.counting && !d.card.is_empty();
+            let needs_virt_univ_safe = dx.counting && dx.root.is_none() && !ix.roles.sup.is_empty();
             let needs_guards = dx.wants_guards(&mut tick)?;
-            if needs_top || needs_rdis || needs_card || needs_guards {
+            if needs_top || needs_rdis || needs_card || needs_virt_univ_safe || needs_guards {
                 if stop() {
                     return Err(Halt::Stopped);
                 }
@@ -6769,7 +6770,8 @@ impl Index {
                 // refusal here is no refusal of the index: the caller's own admission
                 // decides that, as it does for a run without a directory, and the run
                 // keeps the plain postings.
-                let directory_only = !needs_top && !needs_rdis && !needs_card;
+                let directory_only =
+                    !needs_top && !needs_rdis && !needs_card && !needs_virt_univ_safe;
                 let mut directory_refused = false;
                 #[cfg(test)]
                 let mut index_charged = 0usize;
@@ -6843,6 +6845,12 @@ impl Index {
                         .checked_add(card_bytes)
                         .ok_or(Halt::Memory(usize::MAX))?;
                 }
+                if needs_virt_univ_safe {
+                    let safe_bytes = dx.build_virt_univ_safe(&ix, &mut tick, &mut admit)?;
+                    retained = retained
+                        .checked_add(safe_bytes)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                }
                 if needs_guards && !directory_refused {
                     // A refused admission allocates nothing, and the run keeps the plain
                     // postings, which give the same answer. A stop still ends the build.
@@ -6851,7 +6859,11 @@ impl Index {
                             #[cfg(test)]
                             super::admission_test::hit(
                                 super::admission_test::Point::GuardDirectory {
-                                    charged: index_charged,
+                                    charged: if charge.is_some() || limit.is_some() {
+                                        index_charged.saturating_add(retained)
+                                    } else {
+                                        0
+                                    },
                                     directory: guard_bytes,
                                     index: ix.bytes().saturating_add(
                                         dx.bytes_poll(&mut |_| {

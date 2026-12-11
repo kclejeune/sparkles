@@ -2599,3 +2599,475 @@ fn counting_virt_univ_safe_tracked_in_incremental_tables_and_memory_accounting()
     assert_eq!(dx_empty_safe.logical_bytes() - empty_logical, 64);
     assert!(with_safe >= logical_with_safe);
 }
+
+/// Regression test for P1-1:
+/// - `DlIx::new` leaves `virt_univ_safe` unbuilt (no unbudgeted quadratic loop).
+/// - `DlIx::build_virt_univ_safe` (called from `Index::build`) computes connected-component
+///   safety in linear `O(V + E)` time on a 1,025-role zigzag hierarchy (`a_i ⊑ b_i`,
+///   `a_i ⊑ b_{i+1}` for `i = 0..512`, plus an isolated safe role), pre-admits all retained
+///   and temporary traversal buffers, refuses before allocation under a tight budget, polls
+///   cancellation cooperatively, and guarantees release of temporary (and on error retained)
+///   buffers on every exit path.
+#[test]
+fn build_virt_univ_safe_linear_zigzag_preadmit_and_cancellation() {
+    use super::super::index::Halt;
+    use std::cell::Cell;
+
+    const PAIRS: usize = 512; // 512 `a_i` + 513 `b_i` = 1,025 zigzag roles
+    let make_zigzag = || {
+        let mut it = Interner::new();
+        let mut b_roles = Vec::with_capacity(PAIRS + 1);
+        for i in 0..=PAIRS {
+            b_roles.push(it.role(RoleName::Object(ObjectProperty::new(format!(
+                "urn:test:zigzag:b{i}"
+            )))));
+        }
+        let mut a_roles = Vec::with_capacity(PAIRS);
+        for i in 0..PAIRS {
+            a_roles.push(it.role(RoleName::Object(ObjectProperty::new(format!(
+                "urn:test:zigzag:a{i}"
+            )))));
+        }
+        let r_free = it.role(RoleName::Object(ObjectProperty::new(
+            "urn:test:zigzag:free",
+        )));
+        let c = it.class(&cls("C"));
+        let card_holder = it.class(&cls("CardAtFarEnd"));
+
+        let mut ax = Axioms::default();
+        for i in 0..PAIRS {
+            ax.role_subs.push((a_roles[i], b_roles[i]));
+            ax.role_subs.push((a_roles[i], b_roles[i + 1]));
+        }
+        ax.subs.push((card_holder, TOP));
+        // Seed unsafety at the far end of the 1,025-role zigzag chain (worst case for a
+        // naive convergence loop).
+        let dl_ax = DlAx {
+            counting: true,
+            atmost: vec![(card_holder, 1, b_roles[PAIRS], c)],
+            ..DlAx::default()
+        };
+        ax.dl = Some(Box::new(dl_ax));
+        (it, ax, a_roles, b_roles, r_free, card_holder, c)
+    };
+
+    let (mut it_build, ax, a_roles, b_roles, r_free, card_holder, c) = make_zigzag();
+    let dl_ax = DlAx {
+        counting: true,
+        atmost: vec![(card_holder, 1, b_roles[PAIRS], c)],
+        ..DlAx::default()
+    };
+
+    let ix = Index::build(&ax, &mut it_build, None, &|| false).expect("zigzag index builds");
+    let dx_built = dix(&ix);
+    assert!(dx_built.counting);
+    assert!(dx_built.root.is_none());
+    assert_eq!(ix.roles.sup.len(), 2 * PAIRS + 2); // 1,025 zigzag + 1 isolated
+    for (i, &r) in b_roles.iter().enumerate() {
+        assert!(
+            !dx_built.virt_univ_role_safe(r),
+            "zigzag role b_{i} must be marked unsafe"
+        );
+    }
+    for (i, &r) in a_roles.iter().enumerate() {
+        assert!(
+            !dx_built.virt_univ_role_safe(r),
+            "zigzag role a_{i} must be marked unsafe"
+        );
+    }
+    assert!(
+        dx_built.virt_univ_role_safe(r_free),
+        "isolated role r_free must remain safe"
+    );
+    assert!(dx_built.has_virt_univ_safe_role());
+
+    // `DlIx::new` must NOT run the safety closure eagerly.
+    let fresh_dx = DlIx::new(&dl_ax, &[], &ix, it_build.nodes.len());
+    assert!(fresh_dx.virt_univ_safe.is_empty());
+    assert!(!fresh_dx.has_virt_univ_safe_role());
+
+    // Direct `build_virt_univ_safe`: verify linear tick count and exact temporary buffer release.
+    let v_count = ix.roles.sup.len();
+    let e_count: usize = ix.roles.sup.iter().map(Vec::len).sum();
+    let mut dx_lin = DlIx::new(&dl_ax, &[], &ix, it_build.nodes.len());
+    let mut full_ticks = 0usize;
+    let mut live_bytes = 0usize;
+    let mut peak_bytes = 0usize;
+    let retained = dx_lin
+        .build_virt_univ_safe(
+            &ix,
+            &mut |n| {
+                full_ticks += n;
+                Ok(())
+            },
+            &mut |bytes, grow| {
+                if grow {
+                    live_bytes = live_bytes.checked_add(bytes).unwrap();
+                    peak_bytes = peak_bytes.max(live_bytes);
+                } else {
+                    assert!(
+                        live_bytes >= bytes,
+                        "release {bytes} exceeded live {live_bytes}"
+                    );
+                    live_bytes -= bytes;
+                }
+                Ok(())
+            },
+        )
+        .expect("linear build_virt_univ_safe succeeds");
+    assert_eq!(retained, v_count);
+    assert_eq!(
+        live_bytes, retained,
+        "all temporary traversal buffers must be released on exit"
+    );
+    assert!(
+        peak_bytes > retained,
+        "temporary stack/CSR traversal buffers must be pre-admitted (peak={peak_bytes}, retained={retained})"
+    );
+    assert!(
+        full_ticks <= 20 * (v_count + e_count),
+        "zigzag traversal must scale linearly in O(V+E): ticks={full_ticks}, V={v_count}, E={e_count}"
+    );
+    assert_eq!(dx_lin.virt_univ_safe, dx_built.virt_univ_safe);
+    assert_eq!(dx_lin.virt_univ_safe_any, dx_built.virt_univ_safe_any);
+
+    // Pre-admission refusal #1: refuse initial `safe + stack` grant before any allocation.
+    let mut dx_ref0 = DlIx::new(&dl_ax, &[], &ix, it_build.nodes.len());
+    let mut live0 = 0usize;
+    let err0 = dx_ref0.build_virt_univ_safe(&ix, &mut |_| Ok(()), &mut |bytes, grow| {
+        if grow {
+            return Err(Halt::Memory(bytes));
+        }
+        live0 = live0.saturating_sub(bytes);
+        Ok(())
+    });
+    assert!(matches!(err0, Err(Halt::Memory(_))));
+    assert_eq!(live0, 0);
+    assert!(dx_ref0.virt_univ_safe.is_empty());
+    assert!(!dx_ref0.has_virt_univ_safe_role());
+
+    // Pre-admission refusal #2: admit `safe + stack`, then refuse CSR buffers and verify
+    // `safe + stack` are cleanly released on error.
+    let seed_cap = v_count * std::mem::size_of::<bool>() + v_count * std::mem::size_of::<Role>();
+    let mut dx_ref1 = DlIx::new(&dl_ax, &[], &ix, it_build.nodes.len());
+    let mut live1 = 0usize;
+    let err1 = dx_ref1.build_virt_univ_safe(&ix, &mut |_| Ok(()), &mut |bytes, grow| {
+        if grow {
+            let next = live1.saturating_add(bytes);
+            if next > seed_cap {
+                return Err(Halt::Memory(next));
+            }
+            live1 = next;
+        } else {
+            assert!(live1 >= bytes, "over-release {bytes} > {live1}");
+            live1 -= bytes;
+        }
+        Ok(())
+    });
+    assert!(
+        matches!(err1, Err(Halt::Memory(_))),
+        "CSR allocation must refuse when budget only fits seed buffers"
+    );
+    assert_eq!(
+        live1, 0,
+        "already-admitted buffers must be released on CSR refusal"
+    );
+    assert!(dx_ref1.virt_univ_safe.is_empty());
+    assert!(!dx_ref1.has_virt_univ_safe_role());
+
+    // Cooperative cancellation polling: stop both early (before CSR) and mid-traversal
+    // (after CSR is admitted), verifying `Halt::Stopped` and zero leaked admitted bytes.
+    for cutoff in [1usize, full_ticks / 4, full_ticks / 2, full_ticks - 1] {
+        let mut dx_cancel = DlIx::new(&dl_ax, &[], &ix, it_build.nodes.len());
+        let mut seen_ticks = 0usize;
+        let mut live_c = 0usize;
+        let err_c = dx_cancel.build_virt_univ_safe(
+            &ix,
+            &mut |n| {
+                seen_ticks += n;
+                if seen_ticks >= cutoff {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |bytes, grow| {
+                if grow {
+                    live_c += bytes;
+                } else {
+                    assert!(live_c >= bytes, "over-release {bytes} > {live_c}");
+                    live_c -= bytes;
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(err_c, Err(Halt::Stopped)),
+            "cutoff={cutoff} must stop cooperatively"
+        );
+        assert_eq!(
+            live_c, 0,
+            "cutoff={cutoff} must release all temporary and retained buffers on stop"
+        );
+        assert!(dx_cancel.virt_univ_safe.is_empty());
+        assert!(!dx_cancel.has_virt_univ_safe_role());
+    }
+
+    // End-to-end `Index::build` pre-admission refusal and cancellation on the zigzag hierarchy.
+    let (mut it_mem, ax_mem, ..) = make_zigzag();
+    let tight_err = Index::build(&ax_mem, &mut it_mem, Some(1024), &|| false);
+    assert!(
+        matches!(tight_err, Err(Halt::Memory(_))),
+        "tight memory limit must refuse Index::build on 1,025-role zigzag hierarchy"
+    );
+
+    let polls = Cell::new(0usize);
+    let (mut it_stop, ax_stop, ..) = make_zigzag();
+    let stop_err = Index::build(&ax_stop, &mut it_stop, None, &|| {
+        let n = polls.get() + 1;
+        polls.set(n);
+        n >= 32
+    });
+    assert!(
+        matches!(stop_err, Err(Halt::Stopped)),
+        "stop predicate must cancel Index::build during zigzag build"
+    );
+}
+
+/// Regression test for P1-2: exercises a wide-body `PredC` during `virt_record_demand`
+/// (with zero reaching edges so `pred` is never entered) under both a tight work cap and
+/// cooperative cancellation, across both `X`-literal bodies and non-`X` (`RY`) bodies,
+/// asserting clean stop propagation through `pred_c` with `st.interrupted` and
+/// `store.interrupted` set.
+#[test]
+fn virt_record_demand_meters_wide_body_pred_c_work_cap_and_cancellation() {
+    use std::cell::Cell;
+
+    const W: usize = METER_CHECK * 3;
+    let mut it = Interner::new();
+    let r_prop = ObjectProperty::new("urn:test:vrd:r");
+    let r = it.role(RoleName::Object(r_prop.clone()));
+    let _r_inv = it.role(RoleName::Inverse(r_prop));
+    let r_card_prop = ObjectProperty::new("urn:test:vrd:r_card");
+    let r_card = it.role(RoleName::Object(r_card_prop.clone()));
+    let _r_card_inv = it.role(RoleName::Inverse(r_card_prop));
+
+    let me = it.class(&cls("P"));
+    let c = it.class(&cls("C"));
+    let card_holder = it.class(&cls("CardHolder"));
+    let target = it.fresh_class();
+    let mut atoms = Vec::with_capacity(W);
+    let mut ry_roles = Vec::with_capacity(W);
+    for k in 0..W {
+        atoms.push(it.class(&cls(&format!("VrdA{k}"))));
+        ry_roles.push(it.role(RoleName::Object(ObjectProperty::new(format!(
+            "urn:test:vrd:ry{k}"
+        )))));
+    }
+
+    let mut ax = Axioms::default();
+    ax.subs.push((me, TOP));
+    ax.subs.push((card_holder, TOP));
+    ax.dl = Some(Box::new(DlAx {
+        counting: true,
+        atmost: vec![(card_holder, 1, r_card, c)],
+        ..DlAx::default()
+    }));
+    let ix = Index::build(&ax, &mut it, None, &|| false).expect("index builds");
+    assert!(dix(&ix).virt_univ_role_safe(r));
+    assert!(!dix(&ix).virt_univ_role_safe(r_card));
+
+    let run = DlRun::new(false, Default::default());
+    let wide_x_body: Vec<Lit> = atoms.iter().map(|&a| Lit::x(a)).collect();
+    let wide_x_cid = run.table.push(Clause::new(wide_x_body, Vec::new()));
+    assert_eq!(run.table.get(wide_x_cid).body().len(), W);
+    let wide_ry_body: Vec<Lit> = ry_roles.iter().map(|&rk| Lit::ry(rk)).collect();
+    let wide_ry_cid = run.table.push(Clause::new(wide_ry_body, Vec::new()));
+    assert_eq!(run.table.get(wide_ry_cid).body().len(), W);
+
+    // 1. Unbounded control: wide `X` body records all W demands and bills >= W / WORK_READS.
+    let mut st_ok = State {
+        init: true,
+        ..State::default()
+    };
+    let mut out_ok = VirtSink::new(&run);
+    assert!(pred_c(&ix, me, &mut st_ok, target, wide_x_cid, &mut out_ok));
+    assert!(!out_ok.stopped());
+    assert!(!st_ok.interrupted);
+    assert!(!dl(&st_ok).unwrap().store.interrupted);
+    assert_eq!(
+        dl(&st_ok).unwrap().virt.as_deref().unwrap().demands.len(),
+        W,
+        "unbounded virt_record_demand must record every X body atom"
+    );
+    assert!(
+        out_ok.work >= W / WORK_READS,
+        "virt_record_demand must bill body literal reads (work={})",
+        out_ok.work
+    );
+
+    // 2. Tight work cap on wide `X` body: stops mid-loop during `virt_record_demand`,
+    // propagates through `pred_c`, and sets `st.interrupted` and `store.interrupted`.
+    let mut st_cap = State {
+        init: true,
+        ..State::default()
+    };
+    let mut out_cap = VirtSink::new(&run).with_work_limit(4);
+    assert!(pred_c(
+        &ix,
+        me,
+        &mut st_cap,
+        target,
+        wide_x_cid,
+        &mut out_cap
+    ));
+    assert!(
+        out_cap.stopped(),
+        "tight work cap must stop wide-body virt_record_demand"
+    );
+    assert!(
+        out_cap.work > 4,
+        "virt_record_demand must bill work before stopping (work={})",
+        out_cap.work
+    );
+    assert!(st_cap.interrupted);
+    assert!(dl(&st_cap).unwrap().store.interrupted);
+    let recorded_cap = dl(&st_cap).unwrap().virt.as_deref().unwrap().demands.len();
+    assert!(
+        recorded_cap > 0 && recorded_cap < W,
+        "work cap must stop virt_record_demand mid-loop (recorded={recorded_cap}, W={W})"
+    );
+
+    // 3. Tight work cap on wide non-`X` (`RY`) body: never calls `virt_admit`, yet still
+    // meters every literal read and stops cleanly with interrupted flags set.
+    let mut st_ry = State {
+        init: true,
+        ..State::default()
+    };
+    let mut out_ry = VirtSink::new(&run).with_work_limit(4);
+    assert!(pred_c(
+        &ix,
+        me,
+        &mut st_ry,
+        target,
+        wide_ry_cid,
+        &mut out_ry
+    ));
+    assert!(out_ry.stopped());
+    assert!(out_ry.work > 4);
+    assert!(st_ry.interrupted);
+    assert!(dl(&st_ry).unwrap().store.interrupted);
+
+    // 4. Pure cooperative cancellation (no work limit): a sink whose `go_on()` flips false
+    // mid-scan stops `virt_record_demand` cleanly and marks `st.interrupted` and
+    // `store.interrupted`.
+    struct CancelSink<'a> {
+        inner: VirtSink<'a>,
+        go_on_calls: Cell<usize>,
+        cancel_at: usize,
+    }
+    impl Sink for CancelSink<'_> {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.inner.send(to, c);
+        }
+        fn me(&mut self, c: Concl) {
+            self.inner.me(c);
+        }
+        fn busy(&self) -> bool {
+            self.inner.busy()
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            self.inner.core(ix, e, out);
+        }
+        fn dl(&self) -> &DlRun {
+            self.inner.dl()
+        }
+        fn reserve_data(&mut self, bytes: usize) -> bool {
+            self.inner.reserve_data(bytes)
+        }
+        fn release_data(&mut self, bytes: usize) {
+            self.inner.release_data(bytes);
+        }
+        fn admit_dl(&mut self, bytes: usize) -> bool {
+            if self.stopped() {
+                return false;
+            }
+            self.inner.admit_dl(bytes)
+        }
+        fn commit_dl(&mut self, reserved: usize, actual: usize) {
+            self.inner.commit_dl(reserved, actual);
+        }
+        fn worked(&mut self, n: usize) {
+            self.inner.worked(n);
+        }
+        fn stopped(&self) -> bool {
+            self.go_on_calls.get() >= self.cancel_at || self.inner.stopped()
+        }
+        fn go_on(&self) -> bool {
+            let n = self.go_on_calls.get() + 1;
+            self.go_on_calls.set(n);
+            n < self.cancel_at && self.inner.go_on()
+        }
+    }
+
+    let mut st_cancel = State {
+        init: true,
+        ..State::default()
+    };
+    let mut out_cancel = CancelSink {
+        inner: VirtSink::new(&run),
+        go_on_calls: Cell::new(0),
+        cancel_at: 2,
+    };
+    assert!(pred_c(
+        &ix,
+        me,
+        &mut st_cancel,
+        target,
+        wide_ry_cid,
+        &mut out_cancel
+    ));
+    assert!(out_cancel.stopped());
+    assert_eq!(out_cancel.go_on_calls.get(), 2);
+    assert!(st_cancel.interrupted);
+    assert!(dl(&st_cancel).unwrap().store.interrupted);
+    assert!(
+        out_cancel.inner.work < W / WORK_READS,
+        "cancellation must stop wide RY body scan before scanning all {W} literals (work={})",
+        out_cancel.inner.work
+    );
+
+    // 5. Pure cooperative cancellation on wide `X` body stops mid-loop before indexing all W.
+    let mut st_cancel_x = State {
+        init: true,
+        ..State::default()
+    };
+    let mut out_cancel_x = CancelSink {
+        inner: VirtSink::new(&run),
+        go_on_calls: Cell::new(0),
+        cancel_at: 2,
+    };
+    assert!(pred_c(
+        &ix,
+        me,
+        &mut st_cancel_x,
+        target,
+        wide_x_cid,
+        &mut out_cancel_x
+    ));
+    assert!(out_cancel_x.stopped());
+    assert_eq!(out_cancel_x.go_on_calls.get(), 2);
+    assert!(st_cancel_x.interrupted);
+    assert!(dl(&st_cancel_x).unwrap().store.interrupted);
+    let recorded_cancel_x = dl(&st_cancel_x)
+        .unwrap()
+        .virt
+        .as_deref()
+        .unwrap()
+        .demands
+        .len();
+    assert!(
+        recorded_cancel_x > 0 && recorded_cancel_x < W,
+        "cancellation must stop wide X body scan mid-loop (recorded={recorded_cancel_x}, W={W})"
+    );
+}
