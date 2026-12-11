@@ -5638,13 +5638,29 @@ impl Search<'_, '_, '_> {
                 if self.st.nodes[src as usize].pruned {
                     return Ok(());
                 }
-                let clone_bytes = plan
+                let mut clone_bytes = plan
                     .anchor_slots
                     .len()
-                    .saturating_mul(size_of::<AnchorSlot>())
-                    .saturating_add(plan.anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
+                    .saturating_mul(size_of::<AnchorSlot>());
+                for (si, slot) in plan.anchor_slots.iter().enumerate() {
+                    if si > 0 && si.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
+                    clone_bytes = clone_bytes.saturating_add(slot.heap_bytes());
+                }
                 self.mem.take(clone_bytes, self.s)?;
-                let slots = plan.anchor_slots.clone();
+                let mut slots = Vec::with_capacity(plan.anchor_slots.len());
+                for (si, slot) in plan.anchor_slots.iter().enumerate() {
+                    if si > 0
+                        && si.is_multiple_of(32)
+                        && let Err(stop) = self.poll_counted_step()
+                    {
+                        drop(slots);
+                        self.mem.give(clone_bytes);
+                        return Err(stop);
+                    }
+                    slots.push(slot.clone());
+                }
                 self.install_count_plan(
                     src,
                     comp,
@@ -8134,27 +8150,29 @@ impl Search<'_, '_, '_> {
         // Resolve all interface predicates lazily on every required anchor `a ∈ req_anchors`.
         // Pre-admit `anchor_slots` (outer buffer + boxed slices) BEFORE allocating so both
         // direct installation and branched `PendingCountPlan` paths stay continuously budgeted.
-        let anchor_slots_credit = req_anchors
-            .len()
-            .saturating_mul(size_of::<AnchorSlot>())
-            .saturating_add(
-                req_anchors
-                    .iter()
-                    .map(|(_, req_roles, _)| {
-                        req_roles
-                            .len()
-                            .saturating_mul(2)
-                            .saturating_mul(size_of::<u32>())
-                            .saturating_add(preds.len().saturating_mul(size_of::<(u32, bool)>()))
-                    })
-                    .sum::<usize>(),
+        let mut anchor_slots_credit = req_anchors.len().saturating_mul(size_of::<AnchorSlot>());
+        let pred_slot_bytes = preds.len().saturating_mul(size_of::<(u32, bool)>());
+        for (ai, (_, req_roles, _)) in req_anchors.iter().enumerate() {
+            if ai > 0 && ai.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
+            anchor_slots_credit = anchor_slots_credit.saturating_add(
+                req_roles
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_mul(size_of::<u32>())
+                    .saturating_add(pred_slot_bytes),
             );
+        }
         self.mem.take(anchor_slots_credit, self.s)?;
         *temp_credit = temp_credit.saturating_add(anchor_slots_credit);
 
         let mut anchor_choices: Vec<AnchorChoice> = Vec::with_capacity(req_anchors.len());
         let mut anchor_slots: Vec<AnchorSlot> = Vec::with_capacity(req_anchors.len());
-        for (rep, req_roles, edge_dep) in &req_anchors {
+        for (ai, (rep, req_roles, edge_dep)) in req_anchors.iter().enumerate() {
+            if ai > 0 && ai.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
             let mut rbits = WordSet::new(nroles);
             for &r in req_roles {
                 if let Ok(lr) = comp_roles.binary_search(&r) {
