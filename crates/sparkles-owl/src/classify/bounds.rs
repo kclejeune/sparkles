@@ -1047,24 +1047,42 @@ impl<'m> SeenUppers<'m> {
     /// Returns `Ok(true)` if `axioms` (already sorted and deduplicated) has not been seen
     /// before and records it (up to the memoization cap). Returns `Ok(false)` on duplicate.
     fn insert_if_new(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<bool, Error> {
-        let mut h = FxHasher::default();
-        axioms.len().hash(&mut h);
-        for (idx, ax) in axioms.iter().enumerate() {
-            if idx.is_multiple_of(32) {
-                poll(s.limits)?;
+        struct SeenPoll<'a>(&'a Limits);
+        impl ScratchBudget for SeenPoll<'_> {
+            const POLL_EVERY: usize = 32;
+            fn poll(&self) -> Result<(), Error> {
+                poll(self.0)
             }
-            ax.hash(&mut h);
+            fn grow(&mut self, _: usize) -> Result<(), Error> {
+                unreachable!("SeenUppers structural hashing/equality allocates no scratch")
+            }
+            fn release(&mut self, _: usize) {
+                unreachable!("SeenUppers structural hashing/equality allocates no scratch")
+            }
+            fn overflow(&self) -> Error {
+                unreachable!("SeenUppers structural hashing/equality allocates no scratch")
+            }
+        }
+
+        let budget = SeenPoll(s.limits);
+        let mut h = FxHasher::default();
+        let mut steps = 0usize;
+        poll(s.limits)?;
+        axioms.len().hash(&mut h);
+        for ax in axioms {
+            polled::PolledKey::hash_polled(ax, &mut h, &mut steps, &budget)?;
         }
         let key = h.finish();
         if let Some(list) = self.buckets.get(&key) {
             for prev in list {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
                 if prev.len() == axioms.len() {
                     let mut equal = true;
-                    for (idx, (a, b)) in prev.iter().zip(axioms.iter()).enumerate() {
-                        if idx.is_multiple_of(32) {
-                            poll(s.limits)?;
-                        }
-                        if a != b {
+                    for (a, b) in prev.iter().zip(axioms.iter()) {
+                        if !polled::PolledKey::eq_polled(a, b, &mut steps, &budget)? {
                             equal = false;
                             break;
                         }
@@ -1076,11 +1094,19 @@ impl<'m> SeenUppers<'m> {
             }
         }
         let mut heap_bytes = 0usize;
-        for (idx, ax) in axioms.iter().enumerate() {
-            if idx.is_multiple_of(32) {
+        let mut tick_bytes = |n: usize| -> Result<(), Error> {
+            let prev = steps;
+            steps = steps.saturating_add(n);
+            if prev / 32 != steps / 32 {
                 poll(s.limits)?;
             }
-            heap_bytes = heap_bytes.saturating_add(dl_reduce::axiom_retained_heap_bytes(ax));
+            Ok(())
+        };
+        for ax in axioms {
+            heap_bytes = heap_bytes.saturating_add(dl_reduce::axiom_retained_heap_bytes_poll(
+                ax,
+                &mut tick_bytes,
+            )?);
         }
         let add_bytes = axioms
             .len()
@@ -1110,25 +1136,58 @@ impl Drop for SeenUppers<'_> {
 /// Checks whether a data range is syntactically well-formed (no ill-typed literals, no
 /// invalid facet restrictions, and bounded size) so an interpretation can always extend to
 /// a singly-defined unused datatype with this definition.
-fn range_well_formed(r: &DataRange, left: &mut usize) -> bool {
+fn range_well_formed(
+    r: &DataRange,
+    left: &mut usize,
+    steps: &mut usize,
+    limits: &Limits,
+) -> Result<bool, Error> {
+    *steps = steps.saturating_add(1);
+    if (*steps).is_multiple_of(32) {
+        poll(limits)?;
+    }
     let Some(next) = left.checked_sub(1) else {
-        return false;
+        return Ok(false);
     };
     *left = next;
     match r {
-        DataRange::Datatype(_) => true,
+        DataRange::Datatype(_) => Ok(true),
         DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
-            rs.iter().all(|r| range_well_formed(r, left))
+            for r in rs {
+                if !range_well_formed(r, left, steps, limits)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        DataRange::ComplementOf(r) => range_well_formed(r, left),
-        DataRange::OneOf(ls) => ls
-            .iter()
-            .all(|l| crate::datatypes::lexical(l.datatype(), l.value()) != Some(false)),
-        DataRange::DatatypeRestriction(dt, fs) => fs.iter().all(|f| {
-            crate::datatypes::lexical(f.value.datatype(), f.value.value()) != Some(false)
-                && crate::datatypes::facet_problem(dt.as_str(), f.facet.as_str(), &f.value)
-                    .is_none()
-        }),
+        DataRange::ComplementOf(r) => range_well_formed(r, left, steps, limits),
+        DataRange::OneOf(ls) => {
+            for l in ls {
+                *steps = steps.saturating_add(1);
+                if (*steps).is_multiple_of(32) {
+                    poll(limits)?;
+                }
+                if crate::datatypes::lexical(l.datatype(), l.value()) == Some(false) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        DataRange::DatatypeRestriction(dt, fs) => {
+            for f in fs {
+                *steps = steps.saturating_add(1);
+                if (*steps).is_multiple_of(32) {
+                    poll(limits)?;
+                }
+                if crate::datatypes::lexical(f.value.datatype(), f.value.value()) == Some(false)
+                    || crate::datatypes::facet_problem(dt.as_str(), f.facet.as_str(), &f.value)
+                        .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -1151,19 +1210,21 @@ fn visit_dr_datatypes_polled<'a>(
         }
         DataRange::ComplementOf(r) => visit_dr_datatypes_polled(r, steps, limits, f)?,
         DataRange::OneOf(ls) => {
-            for (idx, l) in ls.iter().enumerate() {
-                if idx.is_multiple_of(32) {
+            for l in ls {
+                if (*steps).is_multiple_of(32) {
                     poll(limits)?;
                 }
+                *steps = steps.saturating_add(1);
                 f(l.datatype())?;
             }
         }
         DataRange::DatatypeRestriction(d, fs) => {
             f(d.as_str())?;
-            for (idx, fr) in fs.iter().enumerate() {
-                if idx.is_multiple_of(32) {
+            for fr in fs {
+                if (*steps).is_multiple_of(32) {
                     poll(limits)?;
                 }
+                *steps = steps.saturating_add(1);
                 f(fr.value.datatype())?;
             }
         }
@@ -1200,6 +1261,7 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
             }
             Ok(())
         };
+        let mut entity_steps = 0usize;
         for (i, &ax) in rows.iter().enumerate() {
             if i.is_multiple_of(32) {
                 poll(s.limits)?;
@@ -1208,6 +1270,10 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
                 continue;
             }
             visit_axiom_entities(ax, &mut |e| {
+                entity_steps = entity_steps.saturating_add(1);
+                if entity_steps.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
                 if let EntityRef::Datatype(d) = e {
                     mark_used(d)?;
                 }
@@ -1220,6 +1286,7 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
         let mut well_formed: Vec<bool> = Vec::new();
         s.reserve(&mut well_formed, defs.len())?;
         well_formed.resize(defs.len(), false);
+        let mut wf_steps = 0usize;
         for (idx, &(_, dt, range)) in defs.iter().enumerate() {
             if idx.is_multiple_of(32) {
                 poll(s.limits)?;
@@ -1228,7 +1295,7 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
             well_formed[idx] = !crate::vocab::is_builtin_datatype(dt)
                 && def_counts.get(dt).copied().unwrap_or(0) == 1
                 && !used_elsewhere.contains(dt)
-                && range_well_formed(range, &mut left);
+                && range_well_formed(range, &mut left, &mut wf_steps, s.limits)?;
         }
         // Fixpoint: a definition whose RHS references another defined datatype keeps that
         // datatype live until the referencing definition is itself eliminated.

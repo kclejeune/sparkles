@@ -3881,3 +3881,227 @@ fn seen_uppers_and_unused_datatypes_poll_every_32_steps() {
     );
     assert_eq!(dt_meter.live(), 0);
 }
+
+#[test]
+fn seen_uppers_and_unused_datatypes_poll_inside_single_large_axiom() {
+    use std::fmt::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Build ONE single large axiom with 200 disjuncts.
+    let mut big_body = String::from("SubClassOf(:BigHead ObjectUnionOf(");
+    for i in 0..200 {
+        write!(big_body, ":U{i} ").unwrap();
+    }
+    big_body.push_str("))");
+    let big_axioms = ontology(&big_body);
+    assert_eq!(big_axioms.len(), 1);
+    let big_kinds: Vec<K> = big_axioms.iter().map(|a| a.kind.clone()).collect();
+
+    // 1. SeenUppers::insert_if_new must poll multiple times while hashing a single large axiom.
+    let hash_polls = Arc::new(AtomicUsize::new(0));
+    let hp_cl = Arc::clone(&hash_polls);
+    let count_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            hp_cl.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let count_s = Scratch {
+        meter: &meter,
+        limits: &count_limits,
+        work: Cell::new(0),
+    };
+    let mut seen = SeenUppers::new(&meter);
+    assert!(seen.insert_if_new(&big_kinds, &count_s).unwrap());
+    let first_insert_polls = hash_polls.load(Ordering::Relaxed);
+    assert!(
+        first_insert_polls >= 10,
+        "expected intra-axiom polling while hashing & sizing 1 large axiom, got {first_insert_polls}"
+    );
+
+    // Cancel mid-hashing of the single large axiom (trigger = 2).
+    let hash_cancel_polls = Arc::new(AtomicUsize::new(0));
+    let hcp_cl = Arc::clone(&hash_cancel_polls);
+    let hash_cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            hcp_cl.fetch_add(1, Ordering::Relaxed) >= 2
+        })),
+        ..Limits::default()
+    };
+    let m_hash = Meter::new(None);
+    let s_hash = Scratch {
+        meter: &m_hash,
+        limits: &hash_cancel_limits,
+        work: Cell::new(0),
+    };
+    let mut seen_fresh = SeenUppers::new(&m_hash);
+    let hash_res = seen_fresh.insert_if_new(&big_kinds, &s_hash);
+    assert!(
+        matches!(hash_res, Err(Error::Cancelled)),
+        "expected cancellation inside single-axiom hashing, got {hash_res:?}"
+    );
+    drop(seen_fresh);
+    assert_eq!(m_hash.live(), 0);
+
+    // 2. Duplicate insert of the single large axiom must also poll multiple times inside
+    // structural equality comparison (not just during hashing).
+    let dup_polls = Arc::new(AtomicUsize::new(0));
+    let dp_cl = Arc::clone(&dup_polls);
+    let dup_count_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            dp_cl.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let dup_count_s = Scratch {
+        meter: &meter,
+        limits: &dup_count_limits,
+        work: Cell::new(0),
+    };
+    assert!(!seen.insert_if_new(&big_kinds, &dup_count_s).unwrap());
+    let dup_total = dup_polls.load(Ordering::Relaxed);
+    // Measure hashing-only polls by running on a slightly different single axiom of the same size.
+    let mut diff_body = String::from("SubClassOf(:BigHeadOther ObjectUnionOf(");
+    for i in 0..200 {
+        write!(diff_body, ":U{i} ").unwrap();
+    }
+    diff_body.push_str("))");
+    let diff_kinds: Vec<K> = ontology(&diff_body).into_iter().map(|a| a.kind).collect();
+    // On duplicate hit, `insert_if_new` runs hash + eq (no heap-bytes pass), so `dup_total`
+    // is strictly greater than hashing alone (at least +5 polls inside `eq_polled`).
+    let hash_only_polls = Arc::new(AtomicUsize::new(0));
+    let ho_cl = Arc::clone(&hash_only_polls);
+    let ho_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            ho_cl.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let mut probe_seen = SeenUppers::new(&meter);
+    let ho_s = Scratch {
+        meter: &meter,
+        limits: &ho_limits,
+        work: Cell::new(0),
+    };
+    let _ = probe_seen.insert_if_new(&diff_kinds, &ho_s).unwrap();
+    // For a 200-disjunct union, hashing + equality takes roughly 2x hashing polls (~25+);
+    // canceling right after hashing completes (~halfway through dup_total) cancels inside eq.
+    assert!(
+        dup_total >= 15,
+        "expected >= 15 polls across hash+eq of 1 large axiom, got {dup_total}"
+    );
+    let eq_trigger = dup_total.saturating_sub(3);
+    let eq_cancel_polls = Arc::new(AtomicUsize::new(0));
+    let ecp_cl = Arc::clone(&eq_cancel_polls);
+    let eq_cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            ecp_cl.fetch_add(1, Ordering::Relaxed) >= eq_trigger
+        })),
+        ..Limits::default()
+    };
+    let eq_cancel_s = Scratch {
+        meter: &meter,
+        limits: &eq_cancel_limits,
+        work: Cell::new(0),
+    };
+    let eq_res = seen.insert_if_new(&big_kinds, &eq_cancel_s);
+    assert!(
+        matches!(eq_res, Err(Error::Cancelled)),
+        "expected cancellation inside single-axiom equality comparison, got {eq_res:?}"
+    );
+    drop(probe_seen);
+    drop(seen);
+    assert_eq!(meter.live(), 0);
+
+    // 3. unused_datatype_definitions must poll every 32 entities inside a single large axiom.
+    let mut dt_single_body =
+        String::from("DatatypeDefinition(:dt0 <http://www.w3.org/2001/XMLSchema#integer>) ");
+    dt_single_body.push_str(&big_body);
+    let dt_single_axioms = ontology(&dt_single_body);
+    assert_eq!(dt_single_axioms.len(), 2);
+    let dt_single_rows: Vec<&K> = dt_single_axioms.iter().map(|a| &a.kind).collect();
+
+    let dt_count = Arc::new(AtomicUsize::new(0));
+    let dtc_cl = Arc::clone(&dt_count);
+    let dt_count_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            dtc_cl.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let dt_m = Meter::new(None);
+    let dt_cs = Scratch {
+        meter: &dt_m,
+        limits: &dt_count_limits,
+        work: Cell::new(0),
+    };
+    let elim = unused_datatype_definitions(&dt_single_rows, &dt_cs).unwrap();
+    assert_eq!(elim.len(), 1);
+    dt_m.free(crate::classify::hash_table_size(
+        elim.len(),
+        size_of::<usize>(),
+    ));
+    assert_eq!(dt_m.live(), 0);
+    let dt_polls = dt_count.load(Ordering::Relaxed);
+    assert!(
+        dt_polls >= 8,
+        "expected intra-axiom entity polling inside unused_datatype_definitions, got {dt_polls}"
+    );
+
+    let dt_cancel = Arc::new(AtomicUsize::new(0));
+    let dtcan_cl = Arc::clone(&dt_cancel);
+    let dt_cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            dtcan_cl.fetch_add(1, Ordering::Relaxed) >= 4
+        })),
+        ..Limits::default()
+    };
+    let dt_can_s = Scratch {
+        meter: &dt_m,
+        limits: &dt_cancel_limits,
+        work: Cell::new(0),
+    };
+    let dt_can_res = unused_datatype_definitions(&dt_single_rows, &dt_can_s);
+    assert!(
+        matches!(dt_can_res, Err(Error::Cancelled)),
+        "expected cancellation inside single large axiom traversal in unused_datatype_definitions, got {dt_can_res:?}"
+    );
+    assert_eq!(dt_m.live(), 0);
+
+    // 4. Single DatatypeDefinition with a large DataOneOf must also poll inside range_well_formed.
+    let mut oneof_dt_body = String::from("DatatypeDefinition(:dt0 DataOneOf(");
+    for i in 0..200 {
+        write!(
+            oneof_dt_body,
+            "\"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer> "
+        )
+        .unwrap();
+    }
+    oneof_dt_body.push_str("))");
+    let oneof_dt_axioms = ontology(&oneof_dt_body);
+    assert_eq!(oneof_dt_axioms.len(), 1);
+    let oneof_dt_rows: Vec<&K> = oneof_dt_axioms.iter().map(|a| &a.kind).collect();
+    let oneof_cancel = Arc::new(AtomicUsize::new(0));
+    let oc_cl = Arc::clone(&oneof_cancel);
+    let oneof_limits = Limits {
+        cancelled: Some(Arc::new(move || oc_cl.fetch_add(1, Ordering::Relaxed) >= 4)),
+        ..Limits::default()
+    };
+    let oneof_s = Scratch {
+        meter: &dt_m,
+        limits: &oneof_limits,
+        work: Cell::new(0),
+    };
+    let oneof_res = unused_datatype_definitions(&oneof_dt_rows, &oneof_s);
+    assert!(
+        matches!(oneof_res, Err(Error::Cancelled)),
+        "expected cancellation inside range_well_formed for large DataOneOf, got {oneof_res:?}"
+    );
+    assert_eq!(dt_m.live(), 0);
+}

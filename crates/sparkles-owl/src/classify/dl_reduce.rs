@@ -928,12 +928,12 @@ pub(super) fn dr_retained_bytes_poll<E>(
     })
 }
 
-pub(super) fn ce_retained_bytes(c: &ClassExpression) -> usize {
+pub(crate) fn ce_retained_bytes(c: &ClassExpression) -> usize {
     ce_retained_bytes_poll(c, &mut |_| Ok::<(), std::convert::Infallible>(()))
         .unwrap_or_else(|e| match e {})
 }
 
-fn ce_retained_bytes_poll<E>(
+pub(crate) fn ce_retained_bytes_poll<E>(
     c: &ClassExpression,
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<usize, E> {

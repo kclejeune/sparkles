@@ -2130,3 +2130,223 @@ fn nominal_lower_bound_is_not_retired_by_blocked_predecessor() {
     ";
     assert_eq!(consistent(body), Some(false));
 }
+
+#[test]
+fn prune_pure_polarity_precharges_large_object_one_of_before_cloning() {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut body = String::from(
+        "Declaration(Class(:PinnedSrc))
+         SubClassOf(:PinnedSrc :BigDef)
+         EquivalentClasses(:BigDef ObjectOneOf(",
+    );
+    for i in 0..2048 {
+        write!(body, ":ind{i} ").unwrap();
+    }
+    body.push_str("))");
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    let decls = ontology("Declaration(Class(:PinnedSrc))");
+    let decl_rows: Vec<&K> = decls.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(&decl_rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let src_n = low.node_of(&class("PinnedSrc")).unwrap() as u32;
+    let bq = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &[],
+        unsat_nodes: &[src_n],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+
+    // Unconstrained run verifies `:BigDef ≡ ObjectOneOf(...)` rewrites to a single
+    // owned `SubClassOf(:BigDef, ObjectOneOf(...))` whose heap bytes dominate the cap.
+    let open_meter = Meter::new(None);
+    let open_s = Scratch {
+        meter: &open_meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let (_, owned_subs, kept) = prune_pure_polarity(&rows, &bq, &low, &open_s)
+        .unwrap()
+        .expect("expected BigDef equivalence to rewrite into owned SubClassOf");
+    assert_eq!(owned_subs.len(), 1);
+    let oneof_bytes = match &owned_subs[0] {
+        K::SubClassOf(C::Class(c), rhs @ C::ObjectOneOf(inds)) => {
+            assert_eq!(c, &class("BigDef"));
+            assert_eq!(inds.len(), 2048);
+            dl_reduce::ce_retained_bytes(rhs)
+        }
+        other => panic!("expected rewritten SubClassOf(:BigDef, ObjectOneOf), got {other:?}"),
+    };
+    assert!(
+        oneof_bytes > 32 * 1024,
+        "expected large ObjectOneOf heap size, got {oneof_bytes}"
+    );
+    let full_peak = open_meter.peak();
+    open_meter.free(kept);
+    assert_eq!(open_meter.live(), 0);
+
+    // Under a cap large enough for reference-only scratch but below `oneof_bytes`,
+    // `prune_pure_polarity` must refuse at the pre-charge step BEFORE cloning `ObjectOneOf`
+    // and leak zero scratch bytes.
+    let mid_cap = oneof_bytes / 2;
+    for cap in [mid_cap, full_peak.saturating_sub(1)] {
+        let first_rejected = AtomicUsize::new(0);
+        let max_admitted = AtomicUsize::new(0);
+        let admit = |bytes: usize| {
+            if bytes <= cap {
+                max_admitted.fetch_max(bytes, Ordering::Relaxed);
+                true
+            } else {
+                let _ =
+                    first_rejected.compare_exchange(0, bytes, Ordering::Relaxed, Ordering::Relaxed);
+                false
+            }
+        };
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let res = prune_pure_polarity(&rows, &bq, &low, &s);
+        assert!(
+            matches!(res, Err(Error::Memory { .. })),
+            "expected memory refusal at cap {cap}, got {res:?}"
+        );
+        assert_eq!(
+            meter.live(),
+            0,
+            "prune_pure_polarity leaked scratch bytes at cap {cap}"
+        );
+        assert!(max_admitted.load(Ordering::Relaxed) <= cap);
+        assert!(
+            first_rejected.load(Ordering::Relaxed) >= oneof_bytes,
+            "expected refusal on pre-charge >= {oneof_bytes}, saw {}",
+            first_rejected.load(Ordering::Relaxed)
+        );
+    }
+}
+
+#[test]
+fn can_subset_block_polls_every_32_nfa_transitions() {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut body = String::from(
+        "Declaration(Class(:A))
+         Declaration(Class(:F))
+         Declaration(ObjectProperty(:other))
+         SubClassOf(:A ObjectAllValuesFrom(:r :F)) ",
+    );
+    for i in 0..72 {
+        write!(
+            body,
+            "SubObjectPropertyOf(ObjectPropertyChain(:p{i} :q) :r) "
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    let setup_meter = Meter::new(None);
+    let setup_s = Scratch {
+        meter: &setup_meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &setup_s)
+        .unwrap()
+        .expect("role-chain KB must be in fragment");
+    let r_id = 2 * kb.properties[&ObjectProperty::new("urn:t:r")];
+    let other_id = 2 * kb.properties[&ObjectProperty::new("urn:t:other")];
+    let start = kb.nfa_start[r_id as usize];
+    assert_ne!(start, u32::MAX, "role :r must have a chain NFA");
+    assert!(
+        kb.nfa_trans[start as usize].len() >= 72,
+        "expected >= 72 transitions on NFA start state, got {}",
+        kb.nfa_trans[start as usize].len()
+    );
+    let atom_a = kb
+        .intern(Con::Atom(kb.atom_of[&class("A")]), &setup_s)
+        .unwrap();
+    let atom_f = kb
+        .intern(Con::Atom(kb.atom_of[&class("F")]), &setup_s)
+        .unwrap();
+    let all_nfa = kb.intern(Con::AllNfa(start, atom_f), &setup_s).unwrap();
+
+    // Helper that runs `can_subset_block(t, x)` where `L(x) = {A} ⊆ L(t) = {A, AllNfa(start, F)}`
+    // and `x` is attached to root via `:other` (matching none of the 72 NFA transitions).
+    let run_check = |kb: &mut Kb, limits: &Limits| -> Result<bool, Stop> {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits,
+            work: Cell::new(0),
+        };
+        let mut work = WORK;
+        let out = {
+            let mut search = Search::new(kb, &s, &mut work);
+            let root = search.alloc_node(u32::MAX, false, 0)?;
+            let t = search.alloc_node(root, false, 0)?;
+            let x = search.alloc_node(root, false, 0)?;
+            search.change(t, ENTRY)?.up.push((other_id, 0));
+            search.change(x, ENTRY)?.up.push((other_id, 0));
+            search.add(t, atom_a, 0)?;
+            search.add(t, all_nfa, 0)?;
+            search.add(x, atom_a, 0)?;
+            search.can_subset_block(t, x)
+        };
+        assert_eq!(meter.live(), 0);
+        out
+    };
+
+    // Unconstrained check must succeed and poll at least 3 times (once at `ti == 0`,
+    // plus at transitions 32 and 64 inside `nfa_trans[start]`).
+    let count = Arc::new(AtomicUsize::new(0));
+    let c_cl = Arc::clone(&count);
+    let count_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            c_cl.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let ok = match run_check(&mut kb, &count_limits) {
+        Ok(v) => v,
+        Err(_) => panic!("unconstrained can_subset_block must succeed"),
+    };
+    assert!(ok, "t must subset-block x when no NFA transition matches");
+    let total_polls = count.load(Ordering::Relaxed);
+    assert!(
+        total_polls >= 3,
+        "expected >= 3 polls across 72+ NFA transitions in can_subset_block, got {total_polls}"
+    );
+
+    // Cancelling after the first poll (which fires at `ti == 0`) must abort inside the
+    // 32-step NFA transition loop with `Stop::Fail(Error::Cancelled)`.
+    let cancel_polls = Arc::new(AtomicUsize::new(0));
+    let cp_cl = Arc::clone(&cancel_polls);
+    let cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || cp_cl.fetch_add(1, Ordering::Relaxed) >= 1)),
+        ..Limits::default()
+    };
+    let res = run_check(&mut kb, &cancel_limits);
+    assert!(
+        matches!(res, Err(Stop::Fail(Error::Cancelled))),
+        "expected Stop::Fail(Error::Cancelled) inside NFA transition scan"
+    );
+
+    kb.mem.free(&setup_s);
+    assert_eq!(setup_meter.live(), 0);
+}

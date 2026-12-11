@@ -7590,6 +7590,7 @@ impl Search<'_, '_, '_> {
         // Two-pointer scan verifying `L(x) ⊆ L(t)` and checking all concepts of `L(t)`.
         let mut xi = 0usize;
         let mut ti = 0usize;
+        let mut inner_steps = 0usize;
         while ti < tl_len {
             if ti.is_multiple_of(32) {
                 self.tick()?;
@@ -7638,7 +7639,14 @@ impl Search<'_, '_, '_> {
                         if self.edge_dep(x, inv(s)).is_some() && !self.has(parent, f) {
                             return Ok(false);
                         }
-                        for &r_sub in self.kb.trans_sub[s as usize].iter() {
+                        let n_sub = self.kb.trans_sub[s as usize].len();
+                        for sub_i in 0..n_sub {
+                            inner_steps = inner_steps.saturating_add(1);
+                            if inner_steps.is_multiple_of(32) {
+                                self.tick()?;
+                                poll(self.s.limits)?;
+                            }
+                            let r_sub = self.kb.trans_sub[s as usize][sub_i];
                             if self.edge_dep(x, inv(r_sub)).is_some()
                                 && !self
                                     .kb
@@ -7652,7 +7660,14 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 Con::AllNfa(q, f) if !in_x => {
-                    for &(s, q2) in self.kb.nfa_trans[q as usize].iter() {
+                    let n_trans = self.kb.nfa_trans[q as usize].len();
+                    for tr_i in 0..n_trans {
+                        inner_steps = inner_steps.saturating_add(1);
+                        if inner_steps.is_multiple_of(32) {
+                            self.tick()?;
+                            poll(self.s.limits)?;
+                        }
+                        let (s, q2) = self.kb.nfa_trans[q as usize][tr_i];
                         if self.edge_dep(x, inv(s)).is_some()
                             && !self
                                 .kb
@@ -11941,19 +11956,35 @@ fn prune_pure_polarity<'a>(
         s.reserve(&mut kept_refs, active.len() + decls.len())?;
         let mut owned_subs: Vec<K> = Vec::new();
         let mut owned_heap = 0usize;
-        for item in active {
+        let mut clone_steps = 0usize;
+        for (idx, item) in active.into_iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             match item {
                 Item::Orig(ax) | Item::Def(_, _, ax) => kept_refs.push(ax),
                 Item::Sub(l, r) => {
-                    let k = K::SubClassOf(l.clone(), r.clone());
-                    let b = dl_reduce::axiom_retained_heap_bytes(&k);
+                    let mut tick = |n: usize| -> Result<(), Error> {
+                        let prev = clone_steps;
+                        clone_steps = clone_steps.saturating_add(n);
+                        if prev / 32 != clone_steps / 32 {
+                            poll(s.limits)?;
+                        }
+                        Ok(())
+                    };
+                    let b = dl_reduce::ce_retained_bytes_poll(l, &mut tick)?
+                        .saturating_add(dl_reduce::ce_retained_bytes_poll(r, &mut tick)?);
                     s.grow(b)?;
+                    s.reserve(&mut owned_subs, 1)?;
                     owned_heap = owned_heap.saturating_add(b);
-                    s.push(&mut owned_subs, k)?;
+                    owned_subs.push(K::SubClassOf(l.clone(), r.clone()));
                 }
             }
         }
-        for ax in decls {
+        for (idx, ax) in decls.into_iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             let keep_decl = match ax {
                 K::Declaration(Entity::Class(c)) => {
                     let iri = c.as_str();
