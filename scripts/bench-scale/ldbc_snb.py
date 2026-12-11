@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import io
 import json
 import re
@@ -283,6 +284,38 @@ DEFAULT_PARAMS: dict[str, str] = {
 }
 
 
+def _is_csv_member(name: str) -> bool:
+    return name.endswith(".csv") or name.endswith(".csv.gz")
+
+
+def _table_name_for_member(name: str) -> str:
+    parts = name.split("/")
+    if len(parts) >= 2:
+        return parts[-2]
+    base = name[:-7] if name.endswith(".csv.gz") else name[:-4]
+    return Path(base).name
+
+
+def _normalize_csv_headers(fieldnames: list[str] | None) -> list[str] | None:
+    if fieldnames is None:
+        return None
+    return [f.strip().lstrip("\ufeff").lower() for f in fieldnames]
+
+
+def _iter_ldbc_csv_rows(fobj: object, *, compressed: bool):
+    raw_stream = gzip.GzipFile(fileobj=fobj, mode="rb") if compressed else fobj  # type: ignore[arg-type]
+    text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")  # type: ignore[arg-type]
+    try:
+        reader = csv.DictReader(text_stream, delimiter="|")
+        if reader.fieldnames is not None:
+            reader.fieldnames = _normalize_csv_headers(reader.fieldnames)
+        yield from reader
+    finally:
+        text_stream.detach()
+        if compressed:
+            raw_stream.close()  # type: ignore[union-attr]
+
+
 def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path, max_rows: int, dry_run: bool) -> Path:
     if out_nt_zst.exists() and params_out.exists() and not dry_run:
         common.log(f"reusing converted LDBC SNB RDF {out_nt_zst.name}")
@@ -311,16 +344,14 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
     try:
         with tarfile.open(fileobj=dec.stdout, mode="r|*") as tf:
             for member in tf:
-                if not member.isfile() or not member.name.endswith(".csv"):
+                if not member.isfile() or not _is_csv_member(member.name):
                     continue
-                parts = member.name.split("/")
-                table = parts[-2] if len(parts) >= 2 else Path(member.name).stem
+                table = _table_name_for_member(member.name)
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     continue
-                reader = csv.DictReader(io.TextIOWrapper(fobj, encoding="utf-8", errors="replace"), delimiter="|")
                 row_n = 0
-                for row in reader:
+                for row in _iter_ldbc_csv_rows(fobj, compressed=member.name.endswith(".csv.gz")):
                     row_n += 1
                     if max_rows > 0 and row_n > max_rows:
                         break
@@ -331,29 +362,29 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                         if row_n == 1:
                             sample_meta["personId"] = pid
                             sample_meta["person1Id"] = pid
-                            if row.get("firstName"):
-                                sample_meta["firstName"] = row["firstName"]
+                            if row.get("firstname"):
+                                sample_meta["firstName"] = row["firstname"]
                         elif row_n == 2 and not seen_knows_pair:
                             sample_meta["person2Id"] = pid
                         s = _uri(SN, f"pers{pid}")
                         emit(s, _uri(RDF, "type"), _uri(SNVOC, "Person"))
                         for col, pred, dt in (
-                            ("firstName", "firstName", None),
-                            ("lastName", "lastName", None),
+                            ("firstname", "firstName", None),
+                            ("lastname", "lastName", None),
                             ("gender", "gender", None),
                             ("birthday", "birthday", XSD + "date"),
-                            ("creationDate", "creationDate", XSD + "dateTime"),
-                            ("locationIP", "locationIP", None),
-                            ("browserUsed", "browserUsed", None),
+                            ("creationdate", "creationDate", XSD + "dateTime"),
+                            ("locationip", "locationIP", None),
+                            ("browserused", "browserUsed", None),
                         ):
                             if row.get(col):
                                 emit(s, _uri(SNVOC, pred), _nt_lit(row[col], dt))
-                        if row.get("LocationCityId"):
-                            emit(s, _uri(SNVOC, "isLocatedIn"), _uri(SN, f"place{row['LocationCityId']}"))
-                        for lang in (row.get("language") or "").split(";"):
+                        if row.get("locationcityid"):
+                            emit(s, _uri(SNVOC, "isLocatedIn"), _uri(SN, f"place{row['locationcityid']}"))
+                        for lang in (row.get("language") or row.get("languages") or "").split(";"):
                             if lang:
                                 emit(s, _uri(SNVOC, "speaks"), _nt_lit(lang))
-                        for em in (row.get("email") or "").split(";"):
+                        for em in (row.get("email") or row.get("emails") or "").split(";"):
                             if em:
                                 emit(s, _uri(SNVOC, "email"), _nt_lit(em))
                     elif table in ("Post", "Comment"):
@@ -364,20 +395,20 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             sample_meta["messageId"] = mid
                         s = _uri(SN, f"msg{mid}")
                         emit(s, _uri(RDF, "type"), _uri(SNVOC, table))
-                        if row.get("creationDate"):
-                            emit(s, _uri(SNVOC, "creationDate"), _nt_lit(row["creationDate"], XSD + "dateTime"))
+                        if row.get("creationdate"):
+                            emit(s, _uri(SNVOC, "creationDate"), _nt_lit(row["creationdate"], XSD + "dateTime"))
                         if row.get("length"):
                             emit(s, _uri(SNVOC, "length"), _nt_lit(row["length"], XSD + "integer"))
                         if row.get("content"):
                             emit(s, _uri(SNVOC, "content"), _nt_lit(row["content"]))
-                        if row.get("CreatorPersonId"):
-                            emit(s, _uri(SNVOC, "hasCreator"), _uri(SN, f"pers{row['CreatorPersonId']}"))
-                        if row.get("LocationCountryId"):
-                            emit(s, _uri(SNVOC, "isLocatedIn"), _uri(SN, f"place{row['LocationCountryId']}"))
-                        if table == "Post" and row.get("ContainerForumId"):
-                            emit(_uri(SN, f"forum{row['ContainerForumId']}"), _uri(SNVOC, "containerOf"), s)
+                        if row.get("creatorpersonid"):
+                            emit(s, _uri(SNVOC, "hasCreator"), _uri(SN, f"pers{row['creatorpersonid']}"))
+                        if row.get("locationcountryid"):
+                            emit(s, _uri(SNVOC, "isLocatedIn"), _uri(SN, f"place{row['locationcountryid']}"))
+                        if table == "Post" and row.get("containerforumid"):
+                            emit(_uri(SN, f"forum{row['containerforumid']}"), _uri(SNVOC, "containerOf"), s)
                         if table == "Comment":
-                            parent = row.get("ParentPostId") or row.get("ParentCommentId")
+                            parent = row.get("parentpostid") or row.get("parentcommentid")
                             if parent:
                                 emit(s, _uri(SNVOC, "replyOf"), _uri(SN, f"msg{parent}"))
                     elif table == "Forum":
@@ -388,10 +419,10 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                         emit(s, _uri(RDF, "type"), _uri(SNVOC, "Forum"))
                         if row.get("title"):
                             emit(s, _uri(SNVOC, "title"), _nt_lit(row["title"]))
-                        if row.get("creationDate"):
-                            emit(s, _uri(SNVOC, "creationDate"), _nt_lit(row["creationDate"], XSD + "dateTime"))
-                        if row.get("ModeratorPersonId"):
-                            emit(s, _uri(SNVOC, "hasModerator"), _uri(SN, f"pers{row['ModeratorPersonId']}"))
+                        if row.get("creationdate"):
+                            emit(s, _uri(SNVOC, "creationDate"), _nt_lit(row["creationdate"], XSD + "dateTime"))
+                        if row.get("moderatorpersonid"):
+                            emit(s, _uri(SNVOC, "hasModerator"), _uri(SN, f"pers{row['moderatorpersonid']}"))
                     elif table == "Place":
                         plid = row.get("id", "")
                         if not plid:
@@ -411,8 +442,8 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                                         sample_meta["countryYName"] = cname
                         if row.get("name"):
                             emit(s, _uri(FOAF, "name"), _nt_lit(row["name"]))
-                        if row.get("PartOfPlaceId"):
-                            emit(s, _uri(SNVOC, "isPartOf"), _uri(SN, f"place{row['PartOfPlaceId']}"))
+                        if row.get("partofplaceid"):
+                            emit(s, _uri(SNVOC, "isPartOf"), _uri(SN, f"place{row['partofplaceid']}"))
                     elif table == "Tag":
                         tid = row.get("id", "")
                         if not tid:
@@ -424,8 +455,8 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             if row_n == 1:
                                 sample_meta["tag"] = row["name"]
                                 sample_meta["tagName"] = row["name"]
-                        if row.get("TypeTagClassId"):
-                            emit(s, _uri(RDF, "type"), _uri(SN, f"tagclass{row['TypeTagClassId']}"))
+                        if row.get("typetagclassid"):
+                            emit(s, _uri(RDF, "type"), _uri(SN, f"tagclass{row['typetagclassid']}"))
                     elif table == "TagClass":
                         tcid = row.get("id", "")
                         if not tcid:
@@ -437,10 +468,10 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             if row_n == 1:
                                 sample_meta["tagClass"] = row["name"]
                                 sample_meta["tagClassName"] = row["name"]
-                        if row.get("SubclassOfTagClassId"):
-                            emit(s, _uri(SNVOC, "isSubclassOf"), _uri(SN, f"tagclass{row['SubclassOfTagClassId']}"))
+                        if row.get("subclassoftagclassid"):
+                            emit(s, _uri(SNVOC, "isSubclassOf"), _uri(SN, f"tagclass{row['subclassoftagclassid']}"))
                     elif table == "Person_knows_Person":
-                        p1, p2 = row.get("Person1Id", ""), row.get("Person2Id", "")
+                        p1, p2 = row.get("person1id", ""), row.get("person2id", "")
                         if p1 and p2:
                             if not seen_knows_pair:
                                 sample_meta["person1Id"] = p1
@@ -450,17 +481,17 @@ def convert_ldbc_tar_zst_to_nt(tar_zst: Path, out_nt_zst: Path, params_out: Path
                             emit(u1, _uri(SNVOC, "directKnows"), u2)
                             emit(u2, _uri(SNVOC, "directKnows"), u1)
                     elif table == "Person_hasInterest_Tag":
-                        p1, t1 = row.get("PersonId", ""), row.get("TagId", "")
+                        p1, t1 = row.get("personid", ""), row.get("tagid", "")
                         if p1 and t1:
                             emit(_uri(SN, f"pers{p1}"), _uri(SNVOC, "hasInterest"), _uri(SN, f"tag{t1}"))
                     elif table in ("Post_hasTag_Tag", "Comment_hasTag_Tag"):
-                        m1 = row.get("PostId") or row.get("CommentId") or ""
-                        t1 = row.get("TagId", "")
+                        m1 = row.get("postid") or row.get("commentid") or ""
+                        t1 = row.get("tagid", "")
                         if m1 and t1:
                             emit(_uri(SN, f"msg{m1}"), _uri(SNVOC, "hasTag"), _uri(SN, f"tag{t1}"))
                     elif table in ("Person_likes_Post", "Person_likes_Comment"):
-                        p1 = row.get("PersonId", "")
-                        m1 = row.get("PostId") or row.get("CommentId") or ""
+                        p1 = row.get("personid", "")
+                        m1 = row.get("postid") or row.get("commentid") or ""
                         if p1 and m1:
                             like_node = f"_:like_{p1}_{m1}"
                             emit(_uri(SN, f"pers{p1}"), _uri(SNVOC, "likes"), like_node)
@@ -711,10 +742,12 @@ def main(argv: list[str] | None = None) -> int:
             license_notes=["LDBC SNB datasets & implementations: Apache-2.0 (LDBC / Graph Data Council)"],
         )
         common.run_benchmark_suite(spec, args, workdir)
-        if args.action == "all":
-            common.verify_workdir(workdir, dry_run=args.dry_run)
-        if args.clean_after:
-            common.clean_workdir(workdir, scope="all", purge_results=False, dry_run=args.dry_run)
+        common.finalize_workdir(
+            workdir,
+            verify=(args.action == "all"),
+            clean_after=args.clean_after,
+            dry_run=args.dry_run,
+        )
     return 0
 
 

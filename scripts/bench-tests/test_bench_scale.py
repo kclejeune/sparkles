@@ -610,6 +610,129 @@ class BenchScaleTests(unittest.TestCase):
             self.assertFalse((res / "record.json").exists())
             self.assertTrue((res / "record.prev.json").exists())
 
+    def test_ldbc_csv_gz_and_lowercase_headers(self):
+        import gzip
+        import io
+
+        self.assertTrue(ldbc_snb._is_csv_member("Person/part-00000.csv"))
+        self.assertTrue(ldbc_snb._is_csv_member("Person/part-00000.csv.gz"))
+        self.assertFalse(ldbc_snb._is_csv_member("Person/part-00000.parquet"))
+        self.assertEqual(ldbc_snb._table_name_for_member("dynamic/Person/part-00000.csv.gz"), "Person")
+        self.assertEqual(ldbc_snb._table_name_for_member("Person.csv.gz"), "Person")
+        self.assertEqual(
+            ldbc_snb._normalize_csv_headers(["\ufeffid", "firstName", "LocationCityId", " Person1Id "]),
+            ["id", "firstname", "locationcityid", "person1id"],
+        )
+
+        csv_body = "\ufeffid|firstname|lastname|locationcityid\n42|Ada|Lovelace|7\n".encode("utf-8")
+        gz_buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gf:
+            gf.write(csv_body)
+        gz_buf.seek(0)
+        rows = list(ldbc_snb._iter_ldbc_csv_rows(gz_buf, compressed=True))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "42")
+        self.assertEqual(rows[0]["firstname"], "Ada")
+        self.assertEqual(rows[0]["locationcityid"], "7")
+
+        plain_rows = list(ldbc_snb._iter_ldbc_csv_rows(io.BytesIO(csv_body), compressed=False))
+        self.assertEqual(plain_rows, rows)
+
+    def test_uniprot_sniff_rdf_syntax_and_union_default_graph_merge(self):
+        import lzma
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ttl_xz = root / "taxonomy-hierarchy.rdf.xz"
+            with lzma.open(ttl_xz, "wb") as fh:
+                fh.write(b"# UniProt hierarchy\nPREFIX : <http://purl.uniprot.org/core/>\n<urn:a> a :Taxon .\n")
+            self.assertEqual(uniprot.sniff_rdf_syntax(ttl_xz), "ttl")
+
+            at_prefix_xz = root / "keywords-hierarchy.rdf.xz"
+            with lzma.open(at_prefix_xz, "wb") as fh:
+                fh.write(b"@prefix up: <http://purl.uniprot.org/core/> .\n")
+            self.assertEqual(uniprot.sniff_rdf_syntax(at_prefix_xz), "ttl")
+
+            xml_xz = root / "taxonomy.rdf.xz"
+            with lzma.open(xml_xz, "wb") as fh:
+                fh.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>\n')
+            self.assertIsNone(uniprot.sniff_rdf_syntax(xml_xz))
+
+        self.assertEqual(
+            common._merge_sparkles_args(["--union-default-graph"], ""),
+            "--union-default-graph",
+        )
+        self.assertEqual(
+            common._merge_sparkles_args(["--union-default-graph"], "--union-default-graph --threads 4"),
+            "--union-default-graph --threads 4",
+        )
+
+    def test_ensure_engine_server_alive_restarts_crashed_server(self):
+        alive_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        alive_srv = common.EngineServer(engine="sparkles", port=29991, endpoint_url="", ready_url="", proc=alive_proc)
+        try:
+            self.assertTrue(alive_srv.is_alive())
+            restarted = False
+
+            def _should_not_restart():
+                nonlocal restarted
+                restarted = True
+                return alive_srv
+
+            got = common.ensure_engine_server_alive(alive_srv, check_ready=False, restart_fn=_should_not_restart)
+            self.assertIs(got, alive_srv)
+            self.assertFalse(restarted)
+        finally:
+            alive_srv.stop()
+
+        dead_proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(137)"], start_new_session=True)
+        dead_proc.wait(timeout=10)
+        dead_srv = common.EngineServer(engine="sparkles", port=29992, endpoint_url="", ready_url="", proc=dead_proc)
+        self.assertFalse(dead_srv.is_alive())
+        replacement = common.EngineServer(engine="sparkles", port=29993, endpoint_url="http://127.0.0.1:29993", ready_url="", external=True)
+        got2 = common.ensure_engine_server_alive(dead_srv, check_ready=False, restart_fn=lambda: replacement)
+        self.assertIs(got2, replacement)
+
+    def test_finalize_workdir_cleans_on_verify_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            (wd / "download").mkdir()
+            (wd / "data").mkdir()
+            (wd / "sparkles.db").mkdir()
+            res = wd / "results"
+            res.mkdir()
+            (wd / "data" / "big.nt").write_text("<urn:s> <urn:p> <urn:o> .\n")
+            rec_path = res / "record.json"
+            rec_path.write_text(json.dumps({
+                "record": 3,
+                "suite": "smoke",
+                "scale": "1",
+                "manifest": {},
+                "settings": {},
+                "results": [
+                    {"query": "q1", "mode": "warm", "engine": "sparkles", "status": "ok", "answer": {"rows": 1, "hash": "aaa", "agrees": None}},
+                    {"query": "q1", "mode": "warm", "engine": "qlever", "status": "ok", "answer": {"rows": 1, "hash": "bbb", "agrees": None}},
+                ],
+            }))
+            archived = common.write_immutable_catalog_entry(res, rec_path)
+
+            real_run = common.subprocess.run
+
+            def _fake_run(cmd, *a, **kw):
+                if isinstance(cmd, list) and any("bench-record.py" in str(c) for c in cmd):
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                return real_run(cmd, *a, **kw)
+
+            with mock.patch.object(common.subprocess, "run", side_effect=_fake_run):
+                with self.assertRaises(SystemExit) as cm:
+                    common.finalize_workdir(wd, verify=True, clean_after=True, dry_run=False)
+            self.assertEqual(cm.exception.code, 1)
+            self.assertFalse((wd / "download").exists())
+            self.assertFalse((wd / "data").exists())
+            self.assertFalse((wd / "sparkles.db").exists())
+            self.assertTrue(rec_path.exists())
+            self.assertTrue(archived.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

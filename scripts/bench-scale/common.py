@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
 SUPPORTED_ENGINES = ("sparkles", "qlever", "jena", "oxigraph", "virtuoso")
@@ -672,6 +672,22 @@ class EngineServer:
     proc: subprocess.Popen[Any] | None = None
     external: bool = False
 
+    def is_alive(self) -> bool:
+        if self.external:
+            return True
+        return self.proc is not None and self.proc.poll() is None
+
+    def is_ready(self, timeout_s: float = 5.0) -> bool:
+        if self.external:
+            return True
+        if not self.is_alive():
+            return False
+        try:
+            with urllib.request.urlopen(self.ready_url, timeout=timeout_s) as resp:
+                return 200 <= resp.status < 300
+        except Exception:  # noqa: BLE001
+            return False
+
     def rss_mib(self) -> int | None:
         if self.external or self.proc is None or self.proc.poll() is not None:
             return None
@@ -761,6 +777,32 @@ def client_prefix(client_cpu: str) -> list[str]:
     return ["taskset", "-c", client_cpu]
 
 
+def ensure_engine_server_alive(
+    srv: EngineServer,
+    *,
+    check_ready: bool = False,
+    restart_fn: Callable[[], EngineServer],
+) -> EngineServer:
+    """Restart a crashed or unresponsive server cleanly between queries."""
+    if srv.external:
+        return srv
+    alive = srv.is_ready() if check_ready else srv.is_alive()
+    if alive:
+        return srv
+    rc = srv.proc.poll() if srv.proc is not None else None
+    log(f"{srv.engine}: server crashed or became unresponsive (exit={rc}); stopping and restarting before next query")
+    srv.stop()
+    return restart_fn()
+
+
+def _merge_sparkles_args(suite_args: list[str], user_args: str) -> str:
+    merged = list(shlex.split(user_args)) if user_args else []
+    for flag in suite_args:
+        if flag not in merged:
+            merged.append(flag)
+    return shlex.join(merged)
+
+
 def start_engine_server(
     engine: str,
     dataset_name: str,
@@ -775,6 +817,7 @@ def start_engine_server(
     server_mem_max: str,
     sparkles_args: str,
     virtuoso_endpoint: str = "",
+    append_log: bool = False,
 ) -> EngineServer:
     if engine == "virtuoso":
         if not virtuoso_endpoint:
@@ -873,7 +916,11 @@ def start_engine_server(
         die(f"unsupported engine {engine}")
         raise AssertionError
 
-    with log_path.open("w") as lf:
+    log_mode = "a" if append_log else "w"
+    with log_path.open(log_mode) as lf:
+        if append_log:
+            lf.write(f"\n--- {engine} server restart ({datetime.datetime.now(datetime.timezone.utc).isoformat()}) ---\n")
+            lf.flush()
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd) if cwd else None,
@@ -915,6 +962,7 @@ class SuiteRunSpec:
     no_check: set[str] = field(default_factory=set)
     sparkles_geo_index: bool = False
     sparkles_lenient: bool = True
+    sparkles_serve_args: list[str] = field(default_factory=list)
     qlever_settings: dict[str, Any] = field(default_factory=lambda: {"num-triples-per-batch": 5_000_000})
     license_notes: list[str] = field(default_factory=list)
 
@@ -1252,21 +1300,27 @@ def _execute_staged_benchmark(
     env_ans = os.environ.copy()
     env_ans["MAX_TIME"] = str(args.timeout)
 
+    merged_sparkles_args = _merge_sparkles_args(spec.sparkles_serve_args, args.sparkles_args)
+
     for idx, engine in enumerate(engines):
         label = ENGINE_DISPLAY[engine]
         port = pick_port(args.port_base + idx * 10)
+
+        def _start_srv(srv_port: int, *, append_log: bool = False) -> EngineServer:
+            return start_engine_server(
+                engine, spec.dataset_name, workdir, logs_dir, tools,
+                port=srv_port, timeout_s=args.timeout, query_mem_gb=args.query_mem_gb,
+                jena_heap=args.jena_heap, server_mem_max=args.server_mem_max,
+                sparkles_args=merged_sparkles_args, virtuoso_endpoint=args.virtuoso_endpoint,
+                append_log=append_log,
+            )
 
         # Optional cold run (evict + restart per query)
         if args.cold and not args.answers_only and engine != "virtuoso":
             store_dir = workdir / ENGINE_STORE_DIR[engine]
             for qname, qpath in queries:
                 evict_page_cache(store_dir)
-                srv = start_engine_server(
-                    engine, spec.dataset_name, workdir, logs_dir, tools,
-                    port=port, timeout_s=args.timeout, query_mem_gb=args.query_mem_gb,
-                    jena_heap=args.jena_heap, server_mem_max=args.server_mem_max,
-                    sparkles_args=args.sparkles_args, virtuoso_endpoint=args.virtuoso_endpoint,
-                )
+                srv = _start_srv(port)
                 try:
                     accept = query_accept_header(qpath)
                     proc = subprocess.run(
@@ -1286,14 +1340,15 @@ def _execute_staged_benchmark(
                     srv.stop()
 
         # Answer check (isolated single server)
-        srv = start_engine_server(
-            engine, spec.dataset_name, workdir, logs_dir, tools,
-            port=port, timeout_s=args.timeout, query_mem_gb=args.query_mem_gb,
-            jena_heap=args.jena_heap, server_mem_max=args.server_mem_max,
-            sparkles_args=args.sparkles_args, virtuoso_endpoint=args.virtuoso_endpoint,
-        )
+        srv = _start_srv(port)
         try:
+            last_failed = False
             for qname, qpath in queries:
+                srv = ensure_engine_server_alive(
+                    srv,
+                    check_ready=last_failed,
+                    restart_fn=lambda: _start_srv(pick_port(port), append_log=True),
+                )
                 ans_cmd = [
                     *c_prefix, sys.executable, str(ROOT / "scripts" / "bench-answers.py"),
                     srv.endpoint_url, str(qpath), str(answers_path), qname, label,
@@ -1303,15 +1358,22 @@ def _execute_staged_benchmark(
                 if qname in spec.no_check:
                     ans_cmd.append("--no-check")
                 res = subprocess.run(ans_cmd, capture_output=True, text=True, env=env_ans)
-                log(f"answer {engine} {qname}: {res.stdout.strip() or 'error'}")
+                out_line = res.stdout.strip() or "error"
+                log(f"answer {engine} {qname}: {out_line}")
+                last_failed = res.returncode != 0 or out_line.startswith("error")
 
             if not args.answers_only:
-                prepare_cmd = (
-                    f"curl -sf --max-time 30 -o /dev/null {shlex.quote(srv.endpoint_url + '?cmd=clear-cache&access-token=bench')}"
-                    if engine == "qlever"
-                    else "true"
-                )
                 for qname, qpath in queries:
+                    srv = ensure_engine_server_alive(
+                        srv,
+                        check_ready=last_failed,
+                        restart_fn=lambda: _start_srv(pick_port(port), append_log=True),
+                    )
+                    prepare_cmd = (
+                        f"curl -sf --max-time 30 -o /dev/null {shlex.quote(srv.endpoint_url + '?cmd=clear-cache&access-token=bench')}"
+                        if engine == "qlever"
+                        else "true"
+                    )
                     accept = query_accept_header(qpath)
                     qcmd = _curl_query_cmd(srv.endpoint_url, qpath, args.timeout, accept)
                     t0 = time.monotonic()
@@ -1321,6 +1383,7 @@ def _execute_staged_benchmark(
                     if probe.returncode != 0:
                         log(f"{engine}: {qname} failed probe (exit {probe.returncode}); recording without timing")
                         _record_failed_hyperfine(new_json, label, elapsed, probe.returncode)
+                        last_failed = True
                     else:
                         hf_json = run_stage / f"{qname}.{engine}.hf.json"
                         hf_cmd = [
@@ -1341,8 +1404,10 @@ def _execute_staged_benchmark(
                                 check=True,
                             )
                             hf_json.unlink(missing_ok=True)
+                            last_failed = False
                         else:
                             _record_failed_hyperfine(new_json, label, 0.0, rc or 1, timed=True)
+                            last_failed = True
                     subprocess.run(
                         [sys.executable, str(ROOT / "scripts" / "bench_hyperfine.py"), "merge", str(new_json), str(run_stage / f"{qname}.json")],
                         check=True,
@@ -1501,6 +1566,26 @@ def verify_workdir(workdir: Path, dry_run: bool = False) -> None:
             log(f"FAIL: {e}")
         raise SystemExit(1)
     log("verify: PASS")
+
+
+def finalize_workdir(
+    workdir: Path,
+    *,
+    verify: bool,
+    clean_after: bool,
+    dry_run: bool = False,
+    clean_fn: Callable[[], None] | None = None,
+) -> None:
+    """Run verify_workdir (when requested) and ensure --clean-after cleanup runs even on verify failure."""
+    try:
+        if verify:
+            verify_workdir(workdir, dry_run=dry_run)
+    finally:
+        if clean_after:
+            if clean_fn is not None:
+                clean_fn()
+            else:
+                clean_workdir(workdir, scope="all", purge_results=False, dry_run=dry_run)
 
 
 def assert_no_symlink_in_path(path: Path) -> None:

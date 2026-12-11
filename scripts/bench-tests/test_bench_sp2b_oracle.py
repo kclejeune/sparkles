@@ -368,3 +368,50 @@ class SP2BOracleTests(unittest.TestCase):
             self.assertEqual(row["status"], "error")
             self.assertEqual(row["failure_class"], "invalid-response")
             self.assertIsNone(row["answer"])
+
+    def test_oracle_skips_at_or_above_max_triples_and_bench_sp2b_streams_q2(self):
+        import json
+        import subprocess
+        import sys
+
+        sp2b_sh = (SCRIPT.parents[1] / "bench-sp2b.sh").read_text()
+        self.assertIn("ANSWERS_TSV_QUERIES=${ANSWERS_TSV_QUERIES-q2 q4 q6}", sp2b_sh)
+
+        retained_qdir = pathlib.Path(__file__).resolve().parents[2] / "docs/benchmarks/sp2bench/runs/2026-10-25-error-recovery-wally/raw/data/queries"
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            source = root / "data.nt"
+            source.write_text("<urn:a> <urn:p> <urn:b> .\n" * 5)
+            qdir = root / "queries"
+            qdir.mkdir()
+            (qdir / "q4.rq").write_bytes((retained_qdir / "q4.rq").read_bytes())
+            ora_out = root / "sp2b-oracle.json"
+            val_out = root / "answer-validation.json"
+
+            # Guard via --triples hint (100M default limit)
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT), str(source), str(qdir), str(ora_out),
+                 "--validation-out", str(val_out), "--triples", "100000000"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("skipping source-triple reconstruction", proc.stderr)
+            ora = json.loads(ora_out.read_text())
+            val = json.loads(val_out.read_text())
+            self.assertTrue(ora["skipped"])
+            self.assertEqual(ora["queries"], {})
+            self.assertEqual(val["version"], 1)
+            self.assertTrue(val["skipped"])
+            self.assertEqual(val["queries"], {})
+
+            # Guard via line count when --triples hint is omitted
+            ora_out.unlink()
+            val_out.unlink()
+            proc2 = subprocess.run(
+                [sys.executable, str(SCRIPT), str(source), str(qdir), str(ora_out),
+                 "--validation-out", str(val_out), "--max-triples", "5"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertTrue(json.loads(ora_out.read_text())["skipped"])
+            self.assertTrue(json.loads(val_out.read_text())["skipped"])

@@ -35,13 +35,14 @@ SPARKLES=${SPARKLES:-$ROOT/target/release/sparkles}
 ENGINES=${ENGINES-sparkles jena qlever fluree oxigraph}
 PORT_BASE=${PORT_BASE:-28300}
 MAX_TIME=${MAX_TIME:-600}
-# q4 returns about 1.96 GB of TSV at 10M triples. This benchmark needs a larger
-# response allowance than a production server, and its answer must not become JSON in RAM.
+# q4 returns about 1.96 GB of TSV at 10M triples, and q2 returns ~9.1M rows at 100M triples.
+# This benchmark needs a larger response allowance than a production server, and large answers
+# must stream as TSV instead of materializing JSON in RAM.
 case " ${SPARKLES_ARGS:-} " in
   *" --max-result-mb "* | *" --max-result-mb="*) ;;
   *) SPARKLES_ARGS="--max-result-mb 4096 ${SPARKLES_ARGS:-}" ;;
 esac
-ANSWERS_TSV_QUERIES=${ANSWERS_TSV_QUERIES-q4 q6}
+ANSWERS_TSV_QUERIES=${ANSWERS_TSV_QUERIES-q2 q4 q6}
 export ANSWERS_TSV_QUERIES
 export MAX_TIME
 SUITE=sp2bench
@@ -105,6 +106,7 @@ sp2b_verify() {
   for e in $ENGINES; do engines+=("${NAME[$e]}"); done
   python3 "$ROOT/scripts/bench-sp2b/oracle.py" "$DATAFILE" queries results/sp2b-oracle.json \
     --answers results/answers.json --validation-out results/answer-validation.json \
+    --triples "$TRIPLES" \
     --names ${names[@]+"${names[@]}"} --engines ${engines[@]+"${engines[@]}"}
 }
 SUITE_VERIFY=sp2b_verify

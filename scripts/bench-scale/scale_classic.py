@@ -422,17 +422,23 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.answers_only and rec.is_file():
                     fresh_sha = common.sha256_file(rec)
                     common.write_immutable_catalog_entry(pdir / "results", rec)
-                if args.action == "all":
-                    common.verify_workdir(pdir, dry_run=False)
-                if args.clean_after:
+                def _clean_point() -> None:
                     if args.answers_only:
                         common.log(f"skipping --clean-after for {su}@{sc}: --answers-only run does not archive a timed record")
-                    else:
-                        if fresh_sha is None or not common.has_archived_record(pdir / "results", expected_sha256=fresh_sha):
-                            common.die(
-                                f"refusing --clean-after for {su}@{sc}: this invocation did not produce and archive a fresh record.json in {pdir / 'results' / 'RUNS.json'}"
-                            )
-                        clean_classic_point(pdir, scope="all", purge_results=False, dry_run=False, base_workdir=base_workdir)
+                        return
+                    if fresh_sha is None or not common.has_archived_record(pdir / "results", expected_sha256=fresh_sha):
+                        common.die(
+                            f"refusing --clean-after for {su}@{sc}: this invocation did not produce and archive a fresh record.json in {pdir / 'results' / 'RUNS.json'}"
+                        )
+                    clean_classic_point(pdir, scope="all", purge_results=False, dry_run=False, base_workdir=base_workdir)
+
+                common.finalize_workdir(
+                    pdir,
+                    verify=(args.action == "all"),
+                    clean_after=args.clean_after,
+                    dry_run=False,
+                    clean_fn=_clean_point,
+                )
 
     if not args.dry_run and args.action in ("run", "all"):
         write_scaling_curve_summary(base_workdir, points)

@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 from decimal import Decimal
@@ -43,6 +44,22 @@ QUERY_SHA256 = {
     "q12b": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf",
 }
 POLICY = "sp2bench-source-triple-reconstruction-v1"
+DEFAULT_MAX_TRIPLES = 100_000_000
+
+
+def exceeds_triple_limit(source, max_triples, triples_hint=None):
+    """Return True when the dataset meets or exceeds max_triples (0 disables the guard)."""
+    if max_triples <= 0:
+        return False
+    if triples_hint is not None and triples_hint >= max_triples:
+        return True
+    seen = 0
+    with open(source, "rb") as stream:
+        for chunk in iter(lambda: stream.read(8 << 20), b""):
+            seen += chunk.count(b"\n")
+            if seen >= max_triples:
+                return True
+    return False
 
 
 def digest_file(path):
@@ -305,6 +322,10 @@ def main():
     parser.add_argument("--validation-out", type=pathlib.Path, default=None)
     parser.add_argument("--names", nargs="*", default=None)
     parser.add_argument("--engines", nargs="*", default=None)
+    parser.add_argument("--triples", type=int, default=None,
+                        help="optional dataset triple count hint for the memory guard")
+    parser.add_argument("--max-triples", type=int, default=DEFAULT_MAX_TRIPLES,
+                        help="skip in-memory oracle at or above this many triples (0 = unlimited)")
     args = parser.parse_args()
     selected = [q for q in SUPPORTED_QUERIES
                 if (args.queries / (q + ".rq")).exists()
@@ -312,6 +333,25 @@ def main():
     if not selected:
         if args.validation_out is not None:
             args.validation_out.write_text(json.dumps({"version": 1, "queries": {}}) + "\n")
+        return
+    if exceeds_triple_limit(args.source, args.max_triples, args.triples):
+        reason = (f"dataset meets or exceeds in-memory oracle limit ({args.max_triples:,} triples); "
+                  "skipping source-triple reconstruction to avoid OOM")
+        print(f"sp2b-oracle: {reason}", file=sys.stderr, flush=True)
+        args.out.write_text(json.dumps({
+            "version": 1,
+            "method": "source-triple-reconstruction",
+            "skipped": True,
+            "reason": reason,
+            "queries": {},
+        }, indent=2) + "\n")
+        if args.validation_out is not None:
+            args.validation_out.write_text(json.dumps({
+                "version": 1,
+                "skipped": True,
+                "reason": reason,
+                "queries": {},
+            }, indent=1) + "\n")
         return
     query_hashes = {}
     for query in selected:

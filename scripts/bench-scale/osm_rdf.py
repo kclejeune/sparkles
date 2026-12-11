@@ -506,10 +506,12 @@ def main(argv: list[str] | None = None) -> int:
             license_notes=["OpenStreetMap data: ODbL-1.0; osm2rdf: Apache-2.0"],
         )
         common.run_benchmark_suite(spec, args, workdir)
-        if args.action == "all":
-            common.verify_workdir(workdir, dry_run=args.dry_run)
-        if args.clean_after:
-            common.clean_workdir(workdir, scope="all", purge_results=False, dry_run=args.dry_run)
+        common.finalize_workdir(
+            workdir,
+            verify=(args.action == "all"),
+            clean_after=args.clean_after,
+            dry_run=args.dry_run,
+        )
     return 0
 
 

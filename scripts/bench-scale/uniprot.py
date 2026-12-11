@@ -10,7 +10,9 @@ named-graph / UNION / FILTER / REGEX query suite.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import lzma
 import re
 import shlex
 import shutil
@@ -310,6 +312,36 @@ def select_meta4_files(entries: list[dict[str, str | int | None]], scale: str, t
     return picked
 
 
+_TURTLE_HEADER_RE = re.compile(r"^(?:@prefix\b|@base\b|prefix\s+[A-Za-z0-9_-]*:|base\s+<)", re.I)
+
+
+def sniff_rdf_syntax(src: Path) -> str | None:
+    """Detect Turtle syntax inside misnamed shards such as `*-hierarchy.rdf.xz`."""
+    try:
+        if src.name.endswith(".xz"):
+            with lzma.open(src, "rb") as fh:
+                head = fh.read(4096)
+        elif src.name.endswith(".gz"):
+            with gzip.open(src, "rb") as fh:
+                head = fh.read(4096)
+        else:
+            with src.open("rb") as fh:
+                head = fh.read(4096)
+    except OSError:
+        return None
+    text = head.decode("utf-8", errors="replace").lstrip("\ufeff")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("<?xml", "<rdf:RDF", "<!DOCTYPE", "<!--")):
+            return None
+        if _TURTLE_HEADER_RE.match(line):
+            return "ttl"
+        return None
+    return None
+
+
 def convert_rdfxml_to_nq_zst(src: Path, graph_uri: str, dest: Path, sparkles_bin: str, dry_run: bool) -> Path:
     if dest.exists() and not dry_run:
         return dest
@@ -319,8 +351,12 @@ def convert_rdfxml_to_nq_zst(src: Path, graph_uri: str, dest: Path, sparkles_bin
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(".zst.part")
     zstd = shutil.which("zstd") or "zstd"
-    # Stream RDF/XML -> N-Triples via `sparkles convert`, attach named graph IRI, compress with zstd
-    conv = subprocess.Popen([sparkles_bin, "convert", str(src), "--output", "nt"], stdout=subprocess.PIPE)
+    # Stream RDF/XML or Turtle -> N-Triples via `sparkles convert`, attach named graph IRI, compress with zstd
+    syntax = sniff_rdf_syntax(src)
+    conv_cmd = [sparkles_bin, "convert", str(src), "--output", "nt"]
+    if syntax:
+        conv_cmd += ["--syntax", syntax]
+    conv = subprocess.Popen(conv_cmd, stdout=subprocess.PIPE)
     enc = subprocess.Popen([zstd, "-q", "-T0", "-f", "-o", str(part)], stdin=subprocess.PIPE)
     assert conv.stdout is not None and enc.stdin is not None
     graph_suffix = f" <{graph_uri}> .\n".encode("utf-8")
@@ -449,6 +485,11 @@ def main(argv: list[str] | None = None) -> int:
         if not data_files:
             data_files = sorted(nq_dir.glob("*.nq.zst")) if nq_dir.exists() else [nq_dir / f"uniprot-{scale}.nq.zst"]
         queries = materialize_queries(workdir, args.sib_queries, args.include_federated, dry_run=args.dry_run)
+        # All UniProt shards are loaded into named graphs (http://sparql.uniprot.org/...),
+        # leaving the default graph empty. Official SIB UniProt SPARQL queries evaluate bare
+        # triple patterns under union-default-graph semantics (matching sparql.uniprot.org and
+        # QLever's default behavior), while explicit FROM/GRAPH clauses in CORE_UNIPROT_QUERIES
+        # still scope to their specified named graphs.
         spec = common.SuiteRunSpec(
             suite="uniprot",
             scale=scale,
@@ -458,14 +499,17 @@ def main(argv: list[str] | None = None) -> int:
             data_license="CC-BY-4.0 (UniProt Consortium)",
             data_params=f"scale={scale} trembl_shards={args.trembl_shards}",
             queries=queries,
+            sparkles_serve_args=["--union-default-graph"],
             qlever_settings={"num-triples-per-batch": 10_000_000, "ascii-prefixes-only": True},
             license_notes=["UniProt RDF: CC-BY-4.0; SIB SPARQL examples: CC0-1.0"],
         )
         common.run_benchmark_suite(spec, args, workdir)
-        if args.action == "all":
-            common.verify_workdir(workdir, dry_run=args.dry_run)
-        if args.clean_after:
-            common.clean_workdir(workdir, scope="all", purge_results=False, dry_run=args.dry_run)
+        common.finalize_workdir(
+            workdir,
+            verify=(args.action == "all"),
+            clean_after=args.clean_after,
+            dry_run=args.dry_run,
+        )
     return 0
 
 
