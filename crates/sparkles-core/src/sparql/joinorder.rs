@@ -2526,6 +2526,7 @@ impl Dp {
         let bnd = self.bnd(p.inputs);
         p.ents.retain(|&e| {
             Some(e) == cheapest
+                || self.ents[e as usize].probe.is_some()
                 || self.ents[e as usize].sum.sorted.is_some_and(|v| {
                     self.jvar
                         .iter()
@@ -2875,7 +2876,7 @@ impl Dp {
         keep.resize(ids.len(), true);
         for i in 0..ids.len() {
             let x = &self.ents[ids[i] as usize];
-            if !dead(x.sum.sorted) {
+            if !dead(x.sum.sorted) || x.probe.is_some() {
                 continue;
             }
             keep[i] = !(0..ids.len()).any(|j| {

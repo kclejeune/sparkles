@@ -711,7 +711,9 @@ impl<'a> Layout<'a> {
                 self.scan(&spec.scan)?;
                 self.vector(&spec.windows)?;
                 self.vector(&spec.tests)?;
-                self.expressions(&spec.filter)
+                self.expressions(&spec.filter)?;
+                self.expressions(&spec.pushed_exprs)?;
+                self.add(spec.scan_desc.len())
             }
             Kind::SpatialPf(spec) => {
                 self.slots::<super::geopf::SpatialPfSpec>(1)?;

@@ -162,6 +162,7 @@ fn probe_scan(n: &Node) -> Option<(&Node, &ScanSpec)> {
         match &n.kind {
             Kind::Filter(es) if !es.iter().any(Expr::has_exists) => n = &n.children[0],
             Kind::Scan(spec) | Kind::RangeScan(spec, _) => return Some((n, spec)),
+            Kind::SpatialScan(spec) => return Some((n, &spec.scan)),
             _ => return None,
         }
     }
@@ -174,7 +175,7 @@ thread_local! {
 }
 
 /// The scan under a probe side, with the filters over it.
-fn probe_leaf(n: &Node) -> Option<(&Node, &ScanSpec, Vec<Expr>)> {
+pub(super) fn probe_leaf(n: &Node) -> Option<(&Node, &ScanSpec, Vec<Expr>)> {
     let mut filter = Vec::new();
     let mut n = n;
     loop {
@@ -190,6 +191,12 @@ fn probe_leaf(n: &Node) -> Option<(&Node, &ScanSpec, Vec<Expr>)> {
             Kind::RangeScan(spec, range) => {
                 filter.extend(range.filter.iter().cloned());
                 return Some((n, spec, filter));
+            }
+            // the spatial window only narrows the rows the pushed spatial tests accept
+            Kind::SpatialScan(spec) => {
+                filter.extend(spec.pushed_exprs.iter().cloned());
+                filter.extend(spec.filter.iter().cloned());
+                return Some((n, &spec.scan, filter));
             }
             _ => return None,
         }
@@ -264,6 +271,11 @@ pub(super) fn index_join_bound(
                 filter(layout, &range.filter)?;
                 break Some(spec);
             }
+            Kind::SpatialScan(spec) => {
+                filter(layout, &spec.pushed_exprs)?;
+                filter(layout, &spec.filter)?;
+                break Some(&spec.scan);
+            }
             _ => break None,
         }
     };
@@ -281,10 +293,14 @@ pub(super) fn index_join_bound(
     layout.slots::<VarId>(drive.sorted.len().max(4).saturating_mul(3))?;
     // the spelled key, the rendered filters, their list and the joined description
     layout.slots::<String>(count)?;
+    let desc_len = match &n.kind {
+        Kind::SpatialScan(sp) => sp.scan_desc.len().max(n.desc.len()),
+        _ => n.desc.len(),
+    };
     layout.add(
         text.0
             .saturating_add(name.saturating_mul(2))
-            .saturating_add(n.desc.len())
+            .saturating_add(desc_len)
             .saturating_add(64)
             .saturating_mul(6),
     )?;
@@ -582,8 +598,10 @@ mod first_rows_admission_tests {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ProbeSide {
     pub key: VarId,
-    rows: f64,
+    pub(super) rows: f64,
     per_key: f64,
+    /// per-row residual filter refinement cost (non-zero for `SpatialScan` residual tests)
+    row_filter_cost: f64,
     /// the keys are found by the galloping reader
     gallop: bool,
     /// a star pattern on the key, which a fused star reads with the index joins on the
@@ -598,10 +616,15 @@ pub(super) fn probe_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
     if spec.cols.first() != Some(&(spec.prefix.len(), key)) || spec.graph_col == spec.prefix.len() {
         return None;
     }
+    let (per_key, row_filter_cost) = match &scan.kind {
+        Kind::SpatialScan(sp) => (sp.scan_per_key, sp.refine_cost),
+        _ => (scan.est / scan.d(key), 0.0),
+    };
     Some(ProbeSide {
         key,
         rows: ctx.snap.estimate(spec.perm, &spec.prefix) as f64,
-        per_key: scan.est / scan.d(key),
+        per_key,
+        row_filter_cost,
         gallop: ctx.opt.gallop_index_join,
         star: ctx.opt.fused_star_costs && ctx.opt.star_fusion && star_pattern(spec, key).is_some(),
     })
@@ -649,7 +672,8 @@ impl ProbeSide {
         if !(probe < PROBE_LIMIT * self.rows || forced()) {
             return None;
         }
-        Some(probe + (pat_cost - self.rows).max(0.0) * share)
+        let read = (keys_in * self.per_key).min(self.rows);
+        Some(probe + (pat_cost - self.rows).max(0.0) * share + read * self.row_filter_cost)
     }
 }
 
@@ -733,7 +757,11 @@ fn offer<'p>(drive: &Node, probe: &'p Node, ctx: &Ctx, gated: bool) -> Option<Of
         .copied()
         .collect();
     let cost = join_cost(drive.cost, drive.est, probe_cost, est);
-    let base = scan.desc.split(" | ").next().unwrap_or_default();
+    let scan_desc = match &scan.kind {
+        Kind::SpatialScan(sp) => sp.scan_desc.as_str(),
+        _ => scan.desc.as_str(),
+    };
+    let base = scan_desc.split(" | ").next().unwrap_or_default();
     let desc = if filter.is_empty() {
         format!("on {} | {base}", var_str(ctx, key))
     } else {

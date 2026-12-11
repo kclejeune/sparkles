@@ -44,6 +44,15 @@ pub struct SpatialScanSpec {
     pub tests: Vec<SpatialTest>,
     /// conjuncts evaluated on the operator's rows as an ordinary filter
     pub filter: Vec<Expr>,
+    /// original FILTER conjuncts whose exact tests moved into `tests`, retained so an
+    /// `IndexJoin` probing `scan` can evaluate the exact spatial residual predicate
+    pub pushed_exprs: Vec<Expr>,
+    /// underlying scan's average rows per first-column key before spatial filtering
+    pub scan_per_key: f64,
+    /// per-row exact spatial refinement cost (for costing an `IndexJoin` probe)
+    pub refine_cost: f64,
+    /// description of the underlying plain scan (for `IndexJoin` EXPLAIN output)
+    pub scan_desc: String,
     /// result-cache key of the constant geometries, tests, windows and radius
     pub key: u64,
 }
@@ -1230,12 +1239,16 @@ mod on {
         }
         // conjuncts whose exact test the operator does not run stay in the filter
         let mut tests = Vec::new();
+        let mut pushed_exprs = Vec::new();
         let mut h = Fnv::new();
         h.field(&shape.pred.0.to_le_bytes());
         for (a, e) in atoms.iter().zip(pushed) {
             h.field(e.display(ctx).as_bytes());
             match &a.test {
-                Some(t) => tests.push(t.clone()),
+                Some(t) => {
+                    tests.push(t.clone());
+                    pushed_exprs.push(e);
+                }
                 None => rest.push(e),
             }
         }
@@ -1244,6 +1257,7 @@ mod on {
                 h.field(&x.to_bits().to_le_bytes());
             }
         }
+        let scan_per_key = spec.cols.first().map_or(1.0, |&(_, k)| n.est / n.d(k));
         let est = (window_rows * sel).max(if window_rows > 0.0 { 1.0 } else { 0.0 });
         let desc = format!(
             "{}← {} {} [window ≈ {} of {} rows]",
@@ -1269,6 +1283,10 @@ mod on {
             windows,
             tests,
             filter: Vec::new(),
+            pushed_exprs,
+            scan_per_key,
+            refine_cost: refine,
+            scan_desc: n.desc.clone(),
             key: h.finish(),
         };
         let mut dist = n.dist.clone();
@@ -2256,5 +2274,109 @@ ex:far geo:hasGeometry ex:gf . ex:gf geo:asKML "<Point><coordinates>40,40</coord
         .unwrap();
         assert_eq!(select(&s, "SELECT ?f { ?f a ex:Southern }"), ["p6"]);
         assert_eq!(select(&s, "SELECT ?g { ?g a ex:Polar }"), ["g6"]);
+    }
+
+    #[test]
+    fn selective_tag_beats_broad_bbox_while_narrow_bbox_keeps_spatial_scan() {
+        let s = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+        );
+        // 4000 features spread across [0..20, 0..20]: 3980 common buildings, 10 rare
+        // hospitals, and 10 rare pharmacies.
+        for i in 0..4000 {
+            let x = f64::from(i % 80) * 0.25;
+            let y = f64::from(i / 80) * 0.4;
+            let kind = if i < 10 {
+                "hospital"
+            } else if i < 20 {
+                "pharmacy"
+            } else {
+                "building"
+            };
+            ttl.push_str(&format!(
+                "ex:f{i} ex:kind \"{kind}\" ; geo:hasGeometry ex:g{i} . \
+                 ex:g{i} geo:asWKT \"POINT({x} {y})\"^^geo:wktLiteral .\n"
+            ));
+        }
+        s.load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        s.enable_geo(crate::geo::GeoConfig::default()).unwrap();
+        let snap = s.snapshot();
+
+        // 1. Selective tag ("hospital", 10 rows) + broad bbox (covers ~25% of 4000 rows):
+        // IndexJoin probing `asWKT` with exact `sfIntersects` residual beats SpatialScan.
+        let broad_bbox = "\"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral";
+        let q_broad_selective = format!(
+            "SELECT ?f {{ ?f ex:kind \"hospital\" ; geo:hasGeometry ?g . \
+             ?g geo:asWKT ?w FILTER(geof:sfIntersects(?w, {broad_bbox})) }}"
+        );
+        let fast = run_on(&snap, &q_broad_selective, true);
+        let slow = run_on(&snap, &q_broad_selective, false);
+        assert_eq!(names(&fast), names(&slow));
+        assert!(!names(&fast).is_empty());
+        assert!(
+            filtered_probe(fast.plan()),
+            "expected selective tag to probe asWKT via IndexJoin + sfIntersects: {:#?}",
+            fast.plan()
+        );
+        assert!(
+            find(fast.plan(), "SpatialScan").is_none(),
+            "broad bbox + selective tag should not scan SpatialScan: {:#?}",
+            fast.plan()
+        );
+
+        // 2. Broad tag ("building", 3980 rows) + narrow bbox (~4 rows):
+        // SpatialScan wins over probing 3980 buildings.
+        let narrow_bbox =
+            "\"POLYGON((0.1 0.1, 0.6 0.1, 0.6 0.6, 0.1 0.6, 0.1 0.1))\"^^geo:wktLiteral";
+        let q_narrow_broad = format!(
+            "SELECT ?f {{ ?f ex:kind \"building\" ; geo:hasGeometry ?g . \
+             ?g geo:asWKT ?w FILTER(geof:sfIntersects(?w, {narrow_bbox})) }}"
+        );
+        let (got, fast_narrow) = pushed(&snap, &q_narrow_broad);
+        assert!(!got.is_empty());
+        assert!(find(fast_narrow.plan(), "SpatialScan").is_some());
+
+        // 3. q11-style two-geometry distance query: two selective components with broad
+        // bboxes joined by a two-geometry distance filter keep SpatialJoin attached.
+        let q11 = format!(
+            "SELECT ?a ?b {{ \
+             ?a ex:kind \"hospital\" ; geo:hasGeometry ?ga . ?ga geo:asWKT ?wa . \
+             ?b ex:kind \"pharmacy\" ; geo:hasGeometry ?gb . ?gb geo:asWKT ?wb . \
+             FILTER(geof:sfIntersects(?wa, {broad_bbox})) \
+             FILTER(geof:sfIntersects(?wb, {broad_bbox})) \
+             FILTER(geof:metricDistance(?wa, ?wb) < 500000) }}"
+        );
+        let mut o_off = super::super::ctx::Optimizations::ALL;
+        o_off.spatial_pushdown = false;
+        o_off.spatial_join = false;
+        let q11_fast = query(snap.clone(), &format!("{PREFIXES}{q11}"), &opts(true)).unwrap();
+        let q11_slow = query(
+            snap.clone(),
+            &format!("{PREFIXES}{q11}"),
+            &QueryOptions {
+                optimizations: Some(o_off),
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&q11_fast), names(&q11_slow));
+        assert!(
+            find(q11_fast.plan(), "SpatialJoin").is_some(),
+            "two-geometry distance condition must stay attached to SpatialJoin: {:#?}",
+            q11_fast.plan()
+        );
+        assert!(
+            filtered_probe(q11_fast.plan()),
+            "selective sides of q11 should still probe via IndexJoin: {:#?}",
+            q11_fast.plan()
+        );
     }
 }
