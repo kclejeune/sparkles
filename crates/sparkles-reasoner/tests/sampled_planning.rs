@@ -263,8 +263,9 @@ fn a_key_identifies_the_same_individuals() {
     }
     let s = store(&t);
     let before = bench_sampled_plans();
-    same(&s, &Profile::OwlRl, true, "key");
+    same(&s, &Profile::OwlRl, false, "key joins");
     assert!(bench_sampled_plans() > before);
+    same(&s, &Profile::OwlRl, true, "key operators");
     let f = facts(&s, &Profile::OwlRl, &options(true, true));
     assert!(f.contains(
         "<http://ex.org/x298> <http://www.w3.org/2002/07/owl#sameAs> <http://ex.org/x299>"
@@ -440,9 +441,13 @@ fn delete(s: &Store, ts: &[oxrdf::Triple]) {
     txn.commit().unwrap();
 }
 
-/// A keyed class of `n` members whose last two share a key value, beside small classes.
+/// A keyed class of `n` members whose last two share a key value, beside small classes
+/// and a `someValuesFrom` restriction whose multi-atom join exercises sampled planning.
 fn keyed_class(n: usize) -> String {
-    let mut t = String::from("ex:Person owl:hasKey ( ex:id ) .\n");
+    let mut t = String::from(
+        "ex:Person owl:hasKey ( ex:id ) .\n\
+         ex:HasPerson owl:someValuesFrom ex:Person ; owl:onProperty ex:other0 .\n",
+    );
     for i in 0..n {
         t += &format!("ex:x{i} a ex:Person ; ex:id \"{}\" .\n", i.min(n - 2));
         t += &format!("ex:y{i} a ex:K{} ; ex:other{} ex:x{i} .\n", i % 60, i % 7);
@@ -568,7 +573,10 @@ fn incremental_deletions_keep_the_same_closure() {
 #[test]
 fn several_input_graphs_derive_the_same_facts() {
     let _one = count_lock();
-    let mut t = String::from("GRAPH ex:onto { ex:Person owl:hasKey ( ex:id ) . }\n");
+    let mut t = String::from(
+        "GRAPH ex:onto { ex:Person owl:hasKey ( ex:id ) . \
+         ex:HasPerson owl:someValuesFrom ex:Person ; owl:onProperty ex:other0 . }\n",
+    );
     let mut data2 = String::new();
     let mut other = String::new();
     for i in 0..300 {

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod chase;
+mod equality_merge;
 pub(crate) mod frontend;
 #[cfg(feature = "plan-probe")]
 pub(crate) mod planprobe;
@@ -2423,6 +2424,7 @@ enum WorkItem<'a> {
         spec: Arc<crate::tier::join::BinaryJoinSpec>,
         slice: crate::tier::join::JoinSlice,
     },
+    SpanningEq(equality_merge::EqWork),
 }
 
 impl WorkItem<'_> {
@@ -2431,6 +2433,7 @@ impl WorkItem<'_> {
         match self {
             WorkItem::Eval(item) => item.ri,
             WorkItem::BinaryJoin { ri, .. } => *ri,
+            WorkItem::SpanningEq(eq) => eq.ri,
         }
     }
 }
@@ -3275,11 +3278,28 @@ pub(crate) fn run_from_with_dirty(
         drop(dirty);
         drop(dirty_held);
     }
+    let use_spanning_eq = limits.closures && boundary.is_none() && limits.magic.is_none();
+    let spanning_eq = if use_spanning_eq {
+        equality_merge::SpanningEqualityPlan::detect(
+            rules,
+            terms,
+            same_as_state.is_some(),
+            start.is_some(),
+        )
+        .map_err(|e| memory(e, 0))?
+    } else {
+        None
+    };
     if let Some(c) = &closures {
         tracing::debug!(operators = ?c.describe(rules), "closure operators");
     }
     // rules the ordinary evaluator takes back from an operator, with one full evaluation
     let mut refresh: Vec<usize> = Vec::new();
+    if let (Some(st), Some(sp)) = (start, &spanning_eq)
+        && let Some(ri) = sp.incremental_key_agree_refresh(g, st)
+    {
+        refresh.push(ri);
+    }
     loop {
         terms.analysis_round(iteration);
         // the facts from `ds` on are this iteration's delta: a compaction must not merge
@@ -3317,8 +3337,8 @@ pub(crate) fn run_from_with_dirty(
                 .candidates(g, ds, &limits.budget)
                 .map_err(|e| memory(e, iteration))?
         };
-        let mut tasks = match (&closures, &same_as_state) {
-            (None, None) if refresh.is_empty() => plan_iteration_with(
+        let mut tasks = match (&closures, &same_as_state, &spanning_eq) {
+            (None, None, None) if refresh.is_empty() => plan_iteration_with(
                 g,
                 rules,
                 naive,
@@ -3333,6 +3353,7 @@ pub(crate) fn run_from_with_dirty(
                     !refresh.contains(ri)
                         && !closures.as_ref().is_some_and(|c| c.replaces(*ri))
                         && !same_as_state.as_ref().is_some_and(|(p, _)| p.replaces(*ri))
+                        && !spanning_eq.as_ref().is_some_and(|s| s.replaces(*ri))
                 };
                 let list: Vec<usize> = match &candidates {
                     Some((c, _)) => c.iter().copied().filter(keep).collect(),
@@ -3518,6 +3539,28 @@ pub(crate) fn run_from_with_dirty(
                 })
             }));
         }
+        if let Some(sp) = &spanning_eq {
+            let (eq_items, eq_held) = sp
+                .plan_iteration(gr, terms, naive, ds, de, limits)
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m, iteration),
+                    None => e,
+                })?;
+            split_held.absorb(eq_held);
+            if !eq_items.is_empty() {
+                let add = eq_items.len();
+                if work.len() + add > work.capacity() {
+                    let old = work.capacity();
+                    let next = (old * 2).max(work.len() + add).max(16);
+                    split_held
+                        .try_grow(next * size_of::<WorkItem<'_>>())
+                        .map_err(|e| memory(e, iteration))?;
+                    work.reserve_exact(next - work.len());
+                    split_held.shrink(old * size_of::<WorkItem<'_>>());
+                }
+                work.extend(eq_items.into_iter().map(WorkItem::SpanningEq));
+            }
+        }
         let produced = AtomicUsize::new(0);
         let budget = limits
             .max_inferred
@@ -3561,6 +3604,27 @@ pub(crate) fn run_from_with_dirty(
             }
             let t_item = timed.then(std::time::Instant::now);
             match work_item {
+                WorkItem::SpanningEq(eq_work) => {
+                    let (out, held, err) = eq_work.execute(
+                        gr,
+                        terms,
+                        &rules[ri].name,
+                        &abort,
+                        limits.cancel.as_deref(),
+                        limits.deadline,
+                        max_out,
+                        &limits.budget,
+                    );
+                    let total = produced.fetch_add(out.len(), Ordering::Relaxed) + out.len();
+                    if total > max_out || err.is_some() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(t) = t_item {
+                        item_time[ri]
+                            .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    }
+                    (ri, out, held, err)
+                }
                 WorkItem::BinaryJoin { spec, slice, .. } => {
                     let (out, held, err) = spec.execute_slice(
                         gr,
@@ -3881,7 +3945,7 @@ pub(crate) fn run_from_with_dirty(
         }
         if !same_as_refresh.is_empty() {
             for ri in same_as_refresh {
-                if !refresh.contains(&ri) {
+                if !refresh.contains(&ri) && !spanning_eq.as_ref().is_some_and(|s| s.replaces(ri)) {
                     refresh.push(ri);
                 }
             }

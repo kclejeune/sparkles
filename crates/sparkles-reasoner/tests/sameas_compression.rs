@@ -999,31 +999,53 @@ fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
         }
     }
 
-    // 2. Large dynamically derived equality edge batch (`prp-fp` on 300 values generates
-    //    300 * 299 = 89,700 candidate edges -> > 2.1 MiB in candidate outputs + > 1.4 MiB
-    //    in extracted edges regardless of Rayon thread count). A fixed cap strictly above
-    //    the single-value baseline and well below the minimum live edge-batch memory refuses
+    // 2. Large dynamically derived equality edge batch (`prp-fp` uses O(k) spanning-forest
+    //    merges rather than O(k^2) all-pairs: 300 values stay well below the old 300*299
+    //    blowup, while 35,000 values generate 34,999 spanning edges -> >1.4 MiB in candidate
+    //    outputs + extracted edges regardless of Rayon thread count). A fixed cap strictly
+    //    above the single-value baseline and below the minimum live edge-batch memory refuses
     //    deterministically across 1..=32+ Rayon threads.
     let small_fp = store("ex:fp a owl:FunctionalProperty . ex:hub ex:fp ex:v0 .");
     let small_closed =
         infer_compressed(small_fp.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
 
-    let mut fp_ttl = String::from("ex:fp a owl:FunctionalProperty .\n");
+    let mut fp_small_bucket = String::from("ex:fp a owl:FunctionalProperty .\n");
     for i in 0..300 {
-        fp_ttl += &format!("ex:hub ex:fp ex:v{i} .\n");
+        fp_small_bucket += &format!("ex:hub ex:fp ex:v{i} .\n");
     }
+    let s_small_bucket = store(&fp_small_bucket);
+    let closed_300 = infer_compressed(
+        s_small_bucket.snapshot(),
+        &Profile::OwlRl,
+        &opts_compressed(),
+    )
+    .unwrap();
+    let old_quadratic_bytes =
+        300 * 299 * (std::mem::size_of::<[u64; 3]>() + std::mem::size_of::<[u64; 2]>());
+    assert!(
+        (closed_300.peak_bytes() as usize) < old_quadratic_bytes / 2,
+        "spanning-forest prp-fp on 300 values ({}) should stay well below O(k^2) bytes ({})",
+        closed_300.peak_bytes(),
+        old_quadratic_bytes
+    );
+
+    let n_large = 35_000usize;
+    let mut fp_ttl = String::from("ex:fp a owl:FunctionalProperty .\nex:hub ex:fp ex:v0");
+    for i in 1..n_large {
+        use std::fmt::Write;
+        write!(&mut fp_ttl, " , ex:v{i}").unwrap();
+    }
+    fp_ttl.push_str(" .\n");
     let s2 = store(&fp_ttl);
     let full_fp = infer_compressed(s2.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
     let min_batch_bytes =
-        300 * 299 * (std::mem::size_of::<[u64; 3]>() + std::mem::size_of::<[u64; 2]>());
+        (n_large - 1) * (std::mem::size_of::<[u64; 3]>() + std::mem::size_of::<[u64; 2]>());
     assert!(
         full_fp.peak_bytes() as usize >= min_batch_bytes,
-        "large FP equality batch peak ({}) must charge at least candidate + extracted edges ({})",
+        "large FP equality batch peak ({}) must charge at least spanning candidate + extracted edges ({})",
         full_fp.peak_bytes(),
         min_batch_bytes
     );
-    // Cap at baseline + 1 MiB (or 60% of `min_batch_bytes` if baseline is larger at high
-    // thread counts), staying comfortably above setup and well below the >3.5 MiB edge batch.
     let iter_cap = (small_closed.peak_bytes() as usize + 512 * 1024).min(min_batch_bytes * 2 / 3);
     assert!(
         iter_cap < min_batch_bytes,
