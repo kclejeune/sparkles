@@ -10294,6 +10294,1120 @@ impl CardIx {
     }
 }
 
+// ============================================================================
+// Tableau-Facing Counted-Proxy Region Enumeration & Local ILP API
+// ============================================================================
+
+/// Compact multiword bitset with arbitrary bit width (no 63-bit cap).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct WordSet {
+    words: Box<[u64]>,
+}
+
+impl WordSet {
+    #[inline]
+    pub(crate) fn word_count(nbits: usize) -> usize {
+        nbits.div_ceil(64)
+    }
+
+    pub(crate) fn new(nbits: usize) -> Self {
+        Self {
+            words: vec![0u64; Self::word_count(nbits)].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.words.len().saturating_mul(size_of::<u64>())
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, i: usize) {
+        let w = i / 64;
+        if w < self.words.len() {
+            self.words[w] |= 1u64 << (i % 64);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, i: usize) -> bool {
+        let w = i / 64;
+        w < self.words.len() && ((self.words[w] >> (i % 64)) & 1 != 0)
+    }
+
+    pub(crate) fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let base = wi * 64;
+            WordOnes { word, base }
+        })
+    }
+}
+
+struct WordOnes {
+    word: u64,
+    base: usize,
+}
+
+impl Iterator for WordOnes {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.word == 0 {
+            return None;
+        }
+        let tz = self.word.trailing_zeros() as usize;
+        self.word &= self.word - 1;
+        Some(self.base + tz)
+    }
+}
+
+/// One cardinality row on a source node in a connected forward role component:
+/// `min <= |{ y : r(x, y) and y |= filler }| <= max`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CountRow {
+    /// Local role index in [`CountInterface::roles`].
+    pub(crate) role: usize,
+    /// Optional `(local_pred_idx, positive)` filler; `None` represents `owl:Thing`.
+    pub(crate) filler: Option<(usize, bool)>,
+    /// Inclusive lower bound (`0` if unconstrained below).
+    pub(crate) min: u128,
+    /// Optional inclusive upper bound (`None` if unconstrained above).
+    pub(crate) max: Option<u128>,
+}
+
+/// A universal or range clause triggered on a successor when `role` is present on the edge.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CountRoleClause {
+    /// Local role index in [`CountInterface::roles`].
+    pub(crate) role: usize,
+    /// Disjunction of `(local_pred_idx, positive)` literals; empty forbids `role`.
+    pub(crate) literals: Vec<(usize, bool)>,
+}
+
+/// A distinct named anchor's resolved role mask and predicate valuation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AnchorChoice {
+    /// Representative tableau node ID of this distinct anchor.
+    pub(crate) rep: u32,
+    /// Upward-closed local role indices present on `(source -> rep)`.
+    pub(crate) roles: WordSet,
+    /// Local predicates satisfied on `rep`.
+    pub(crate) positive: WordSet,
+    /// Local predicates falsified on `rep`.
+    pub(crate) negative: WordSet,
+}
+
+/// One observer guard in a [`CountInterface`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CountObserver {
+    pub(crate) role: usize,
+    pub(crate) target: Option<(usize, bool)>,
+    pub(crate) effect: u32,
+}
+
+/// Local counted-successor interface for one source node and connected role component.
+#[derive(Clone, Debug)]
+pub(crate) struct CountInterface {
+    /// Sorted unique forward KB role IDs in this component.
+    pub(crate) roles: Vec<u32>,
+    /// Upward closure within local role indices: `role_sup[i]` includes `i`.
+    pub(crate) role_sup: Vec<Vec<usize>>,
+    /// Symmetric pairwise disjoint local role indices.
+    pub(crate) role_disjoint: Vec<Vec<usize>>,
+    /// Interned semantic KB concept IDs for local predicates `0..preds.len()`.
+    pub(crate) preds: Vec<u32>,
+    /// Active cardinality rows (min/max/exact/existential).
+    pub(crate) rows: Vec<CountRow>,
+    /// Active observer guards.
+    pub(crate) observers: Vec<CountObserver>,
+    /// Universal and range clauses active on this source node.
+    pub(crate) role_clauses: Vec<CountRoleClause>,
+    /// Local predicates forced false on every anonymous column (e.g. positive nominals).
+    pub(crate) forced_false_anon: Vec<usize>,
+    /// Local predicates forced true on every anonymous column.
+    pub(crate) forced_true_anon: Vec<usize>,
+    /// Distinct named anchors with resolved roles and predicate valuations.
+    pub(crate) anchors: Vec<AnchorChoice>,
+}
+
+/// Told subsumption and disjointness facts projected onto local predicate indices `0..npreds`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CountTold {
+    /// `implies[i]`: local predicates `j` implied by `+i` (`+i -> +j`).
+    pub(crate) implies: Vec<Vec<usize>>,
+    /// `implied_by[j]`: local predicates `i` implying `j` (`-j -> -i`).
+    pub(crate) implied_by: Vec<Vec<usize>>,
+    /// `disjoint[i]`: local predicates `j` pairwise disjoint from `i` (`+i -> -j`).
+    pub(crate) disjoint: Vec<Vec<usize>>,
+    /// Wide n-ary disjoint group hits per predicate: `(local_group_id, member_atom_id)`.
+    pub(crate) pred_disj_groups: Vec<Vec<(usize, u32)>>,
+    /// Members of each local wide disjoint group: `(local_pred_idx, member_atom_id)`.
+    pub(crate) disj_group_members: Vec<Vec<(usize, u32)>>,
+    /// `unsat[i]`: true if predicate `i` is told-unsatisfiable (`-i` forced).
+    pub(crate) unsat: Vec<bool>,
+    /// Additional propositional clauses over `(local_pred_idx, positive)` (e.g. `And`/`Or` links).
+    pub(crate) clauses: Vec<Vec<(usize, bool)>>,
+}
+
+/// An upward-closed, disjointness-consistent anonymous region signature.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct RegionKey {
+    pub(crate) roles: WordSet,
+    pub(crate) positive: WordSet,
+    pub(crate) negative: WordSet,
+}
+
+impl RegionKey {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.roles
+            .heap_bytes()
+            .saturating_add(self.positive.heap_bytes())
+            .saturating_add(self.negative.heap_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn matches_row(&self, row: &CountRow) -> bool {
+        if !self.roles.get(row.role) {
+            return false;
+        }
+        match row.filler {
+            None => true,
+            Some((p, true)) => self.positive.get(p),
+            Some((p, false)) => self.negative.get(p),
+        }
+    }
+}
+
+impl AnchorChoice {
+    #[inline]
+    pub(crate) fn matches_row(&self, row: &CountRow) -> bool {
+        if !self.roles.get(row.role) {
+            return false;
+        }
+        match row.filler {
+            None => true,
+            Some((p, true)) => self.positive.get(p),
+            Some((p, false)) => self.negative.get(p),
+        }
+    }
+}
+
+/// Budgets for counted-proxy region enumeration and local ILP solving.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CountBudget {
+    pub(crate) max_role_masks: usize,
+    pub(crate) max_regions: usize,
+    pub(crate) ilp: SolveBudget,
+}
+
+impl Default for CountBudget {
+    fn default() -> Self {
+        Self {
+            max_role_masks: 256,
+            max_regions: 2048,
+            ilp: SolveBudget {
+                max_pivots: 8192,
+                max_bb_nodes: 512,
+                max_regions: 2048,
+                max_roles: 32,
+                max_atoms: 128,
+            },
+        }
+    }
+}
+
+/// Outcome of [`enumerate_regions_pruned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegionEnumStatus {
+    Complete,
+    Budget,
+    Stopped,
+}
+
+/// Assumption on one anonymous region column in [`solve_count_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnAssumption {
+    Zero,
+    Positive,
+}
+
+/// A local counted-successor ILP problem over enumerated anonymous columns and distinct anchors.
+#[derive(Clone, Debug)]
+pub(crate) struct CountProblem {
+    pub(crate) columns: Vec<RegionKey>,
+    pub(crate) rows: Vec<CountRow>,
+    pub(crate) anchor_choices: Vec<AnchorChoice>,
+}
+
+/// Exact integer multiplicity plan for the anonymous columns of a [`CountProblem`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CountPlan {
+    pub(crate) counts: Vec<u128>,
+}
+
+/// Outcome of [`solve_count_plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CountSolveStatus {
+    Witness(CountPlan),
+    ProvedInfeasible,
+    Budget,
+    Stopped,
+}
+
+fn enumerate_regions_tracked<F>(
+    interface: &CountInterface,
+    told: &CountTold,
+    budget: CountBudget,
+    hooks: &mut HookTracker<'_>,
+    mut emit: F,
+) -> RegionEnumStatus
+where
+    F: FnMut(RegionKey, &mut HookTracker<'_>) -> Result<(), RegionEnumStatus>,
+{
+    if hooks.poll(1) {
+        return RegionEnumStatus::Stopped;
+    }
+    let nroles = interface.roles.len();
+    let npreds = interface.preds.len();
+    if nroles == 0 {
+        return RegionEnumStatus::Complete;
+    }
+
+    let entry_mark = hooks.held();
+
+    // Build reverse role-subsumption adjacency (`role_sub[u]` = roles `r` with `r ⊑ u`).
+    let sub_outer = nroles.saturating_mul(size_of::<Vec<usize>>());
+    let sub_edges: usize = interface.role_sup.iter().map(Vec::len).sum();
+    let role_ws_bytes = sub_outer
+        .saturating_add(sub_edges.saturating_mul(size_of::<usize>()))
+        .saturating_add(nroles.saturating_mul(size_of::<i8>() + 2 * size_of::<usize>()))
+        .saturating_add(nroles.saturating_mul(size_of::<(usize, usize, u8)>()));
+    if !hooks.take(role_ws_bytes) {
+        return RegionEnumStatus::Stopped;
+    }
+
+    let mut role_sub: Vec<Vec<usize>> = vec![Vec::new(); nroles];
+    for (r, sups) in interface.role_sup.iter().enumerate() {
+        for &u in sups {
+            if u < nroles && u != r {
+                role_sub[u].push(r);
+            }
+        }
+    }
+
+    // Build predicate clause occurrence index (`told.clauses` followed by `interface.role_clauses`).
+    let n_told_clauses = told.clauses.len();
+    let total_clauses = n_told_clauses.saturating_add(interface.role_clauses.len());
+    let pred_clause_edges: usize = told
+        .clauses
+        .iter()
+        .map(Vec::len)
+        .sum::<usize>()
+        .saturating_add(
+            interface
+                .role_clauses
+                .iter()
+                .map(|c| c.literals.len())
+                .sum::<usize>(),
+        );
+    let pred_ws_bytes = npreds
+        .saturating_mul(
+            size_of::<i8>()
+                + 2 * size_of::<usize>()
+                + size_of::<Vec<usize>>()
+                + size_of::<(usize, usize, u8)>(),
+        )
+        .saturating_add(pred_clause_edges.saturating_mul(size_of::<usize>()))
+        .saturating_add(total_clauses.saturating_mul(size_of::<bool>()));
+    if !hooks.take(pred_ws_bytes) {
+        hooks.release_to(entry_mark);
+        return RegionEnumStatus::Stopped;
+    }
+
+    let mut pred_clauses: Vec<Vec<usize>> = vec![Vec::new(); npreds];
+    for (ci, cl) in told.clauses.iter().enumerate() {
+        for &(p, _) in cl {
+            if p < npreds {
+                pred_clauses[p].push(ci);
+            }
+        }
+    }
+    for (ri, rc) in interface.role_clauses.iter().enumerate() {
+        let ci = n_told_clauses + ri;
+        for &(p, _) in &rc.literals {
+            if p < npreds {
+                pred_clauses[p].push(ci);
+            }
+        }
+    }
+    for list in &mut pred_clauses {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    let clause_lits = |ci: usize| -> &[(usize, bool)] {
+        if ci < n_told_clauses {
+            &told.clauses[ci]
+        } else {
+            &interface.role_clauses[ci - n_told_clauses].literals
+        }
+    };
+
+    // Reusable buffers for role DFS and predicate DFS.
+    let mut rval: Vec<i8> = vec![0; nroles];
+    let mut rtrail: Vec<usize> = Vec::with_capacity(nroles);
+    let mut rqueue: Vec<usize> = Vec::with_capacity(nroles);
+    let mut rstack: Vec<(usize, usize, u8)> = Vec::with_capacity(nroles);
+
+    let mut pval: Vec<i8> = vec![0; npreds];
+    let mut ptrail: Vec<usize> = Vec::with_capacity(npreds);
+    let mut pqueue: Vec<usize> = Vec::with_capacity(npreds);
+    let mut pstack: Vec<(usize, usize, u8)> = Vec::with_capacity(npreds);
+    let mut clause_active: Vec<bool> = vec![false; total_clauses];
+
+    let assign_role = |r: usize,
+                       val: i8,
+                       rval: &mut [i8],
+                       rtrail: &mut Vec<usize>,
+                       rqueue: &mut Vec<usize>|
+     -> bool {
+        if rval[r] == val {
+            return true;
+        }
+        if rval[r] == -val {
+            return false;
+        }
+        rval[r] = val;
+        rtrail.push(r);
+        rqueue.push(r);
+        true
+    };
+
+    let propagate_roles = |rval: &mut [i8],
+                           rtrail: &mut Vec<usize>,
+                           rqueue: &mut Vec<usize>,
+                           hooks: &mut HookTracker<'_>|
+     -> Result<bool, RegionEnumStatus> {
+        let mut head = 0usize;
+        while head < rqueue.len() {
+            if head.is_multiple_of(32) && hooks.poll(1) {
+                rqueue.clear();
+                return Err(RegionEnumStatus::Stopped);
+            }
+            let r = rqueue[head];
+            head += 1;
+            if rval[r] == 1 {
+                for &u in &interface.role_sup[r] {
+                    if u < nroles && !assign_role(u, 1, rval, rtrail, rqueue) {
+                        rqueue.clear();
+                        return Ok(false);
+                    }
+                }
+                for &d in &interface.role_disjoint[r] {
+                    if d < nroles && !assign_role(d, -1, rval, rtrail, rqueue) {
+                        rqueue.clear();
+                        return Ok(false);
+                    }
+                }
+            } else if rval[r] == -1 {
+                for &sub in &role_sub[r] {
+                    if !assign_role(sub, -1, rval, rtrail, rqueue) {
+                        rqueue.clear();
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        rqueue.clear();
+        Ok(true)
+    };
+
+    // Empty role clauses (`∀r.⊥`) forbid role `r` upfront.
+    for rc in &interface.role_clauses {
+        if rc.literals.is_empty()
+            && rc.role < nroles
+            && !assign_role(rc.role, -1, &mut rval, &mut rtrail, &mut rqueue)
+        {
+            hooks.release_to(entry_mark);
+            return RegionEnumStatus::Complete;
+        }
+    }
+    match propagate_roles(&mut rval, &mut rtrail, &mut rqueue, hooks) {
+        Ok(true) => {}
+        Ok(false) => {
+            hooks.release_to(entry_mark);
+            return RegionEnumStatus::Complete;
+        }
+        Err(st) => {
+            hooks.release_to(entry_mark);
+            return st;
+        }
+    }
+
+    let assign_pred = |p: usize,
+                       val: i8,
+                       pval: &mut [i8],
+                       ptrail: &mut Vec<usize>,
+                       pqueue: &mut Vec<usize>|
+     -> bool {
+        if pval[p] == val {
+            return true;
+        }
+        if pval[p] == -val {
+            return false;
+        }
+        pval[p] = val;
+        ptrail.push(p);
+        pqueue.push(p);
+        true
+    };
+
+    let mut role_masks_emitted = 0usize;
+    let mut regions_emitted = 0usize;
+    let role_words_bytes = WordSet::word_count(nroles).saturating_mul(size_of::<u64>());
+    let pred_words_bytes = WordSet::word_count(npreds).saturating_mul(size_of::<u64>());
+    let region_heap_bytes = role_words_bytes.saturating_add(pred_words_bytes.saturating_mul(2));
+
+    // Helper: run predicate DFS for a complete non-empty role mask.
+    let mut run_pred_dfs = |roles_bits: &WordSet,
+                            pval: &mut [i8],
+                            ptrail: &mut Vec<usize>,
+                            pqueue: &mut Vec<usize>,
+                            pstack: &mut Vec<(usize, usize, u8)>,
+                            clause_active: &mut [bool],
+                            hooks: &mut HookTracker<'_>|
+     -> Result<(), RegionEnumStatus> {
+        if hooks.poll(1) {
+            return Err(RegionEnumStatus::Stopped);
+        }
+        if npreds == 0 {
+            if regions_emitted >= budget.max_regions {
+                return Err(RegionEnumStatus::Budget);
+            }
+            regions_emitted += 1;
+            let rk = RegionKey {
+                roles: roles_bits.clone(),
+                positive: WordSet::new(0),
+                negative: WordSet::new(0),
+            };
+            emit(rk, hooks)?;
+            return Ok(());
+        }
+
+        pval.fill(0);
+        ptrail.clear();
+        pqueue.clear();
+        pstack.clear();
+
+        // Mark clauses active for this role mask.
+        for slot in &mut clause_active[..n_told_clauses] {
+            *slot = true;
+        }
+        for (ri, rc) in interface.role_clauses.iter().enumerate() {
+            clause_active[n_told_clauses + ri] = roles_bits.get(rc.role);
+        }
+
+        let propagate_preds = |pval: &mut [i8],
+                               ptrail: &mut Vec<usize>,
+                               pqueue: &mut Vec<usize>,
+                               clause_active: &[bool],
+                               hooks: &mut HookTracker<'_>|
+         -> Result<bool, RegionEnumStatus> {
+            let mut head = 0usize;
+            while head < pqueue.len() {
+                if head.is_multiple_of(16) && hooks.poll(1) {
+                    pqueue.clear();
+                    return Err(RegionEnumStatus::Stopped);
+                }
+                let p = pqueue[head];
+                head += 1;
+                if pval[p] == 1 {
+                    if let Some(imps) = told.implies.get(p) {
+                        for &q in imps {
+                            if q < npreds && !assign_pred(q, 1, pval, ptrail, pqueue) {
+                                pqueue.clear();
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if let Some(disjs) = told.disjoint.get(p) {
+                        for (di, &d) in disjs.iter().enumerate() {
+                            if di > 0 && di.is_multiple_of(64) && hooks.poll(1) {
+                                pqueue.clear();
+                                return Err(RegionEnumStatus::Stopped);
+                            }
+                            if d < npreds && !assign_pred(d, -1, pval, ptrail, pqueue) {
+                                pqueue.clear();
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if let Some(groups) = told.pred_disj_groups.get(p) {
+                        for &(g, mem_p) in groups {
+                            if let Some(members) = told.disj_group_members.get(g) {
+                                for (mi, &(other_p, mem_o)) in members.iter().enumerate() {
+                                    if mi > 0 && mi.is_multiple_of(64) && hooks.poll(1) {
+                                        pqueue.clear();
+                                        return Err(RegionEnumStatus::Stopped);
+                                    }
+                                    if mem_o != mem_p
+                                        && other_p < npreds
+                                        && !assign_pred(other_p, -1, pval, ptrail, pqueue)
+                                    {
+                                        pqueue.clear();
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if pval[p] == -1
+                    && let Some(subs) = told.implied_by.get(p)
+                {
+                    for &s in subs {
+                        if s < npreds && !assign_pred(s, -1, pval, ptrail, pqueue) {
+                            pqueue.clear();
+                            return Ok(false);
+                        }
+                    }
+                }
+                for &ci in &pred_clauses[p] {
+                    if !clause_active[ci] {
+                        continue;
+                    }
+                    let lits = clause_lits(ci);
+                    let mut sat = false;
+                    let mut unassigned_count = 0usize;
+                    let mut last_unassigned: (usize, bool) = (0, false);
+                    for &(lp, want_pos) in lits {
+                        let v = pval[lp];
+                        if (want_pos && v == 1) || (!want_pos && v == -1) {
+                            sat = true;
+                            break;
+                        }
+                        if v == 0 {
+                            unassigned_count += 1;
+                            last_unassigned = (lp, want_pos);
+                            if unassigned_count > 1 {
+                                break;
+                            }
+                        }
+                    }
+                    if sat {
+                        continue;
+                    }
+                    if unassigned_count == 0 {
+                        pqueue.clear();
+                        return Ok(false);
+                    }
+                    if unassigned_count == 1 {
+                        let (up, want_pos) = last_unassigned;
+                        let target_v = if want_pos { 1 } else { -1 };
+                        if !assign_pred(up, target_v, pval, ptrail, pqueue) {
+                            pqueue.clear();
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            pqueue.clear();
+            Ok(true)
+        };
+
+        // Initial forced predicate assignments.
+        for (p, &is_unsat) in told.unsat.iter().enumerate().take(npreds) {
+            if is_unsat && !assign_pred(p, -1, pval, ptrail, pqueue) {
+                return Ok(());
+            }
+        }
+        for &p in &interface.forced_false_anon {
+            if p < npreds && !assign_pred(p, -1, pval, ptrail, pqueue) {
+                return Ok(());
+            }
+        }
+        for &p in &interface.forced_true_anon {
+            if p < npreds && !assign_pred(p, 1, pval, ptrail, pqueue) {
+                return Ok(());
+            }
+        }
+        for (ci, &is_active) in clause_active.iter().enumerate().take(total_clauses) {
+            if !is_active {
+                continue;
+            }
+            let lits = clause_lits(ci);
+            if lits.is_empty() {
+                return Ok(());
+            }
+            if lits.len() == 1 {
+                let (lp, want_pos) = lits[0];
+                if lp < npreds
+                    && !assign_pred(lp, if want_pos { 1 } else { -1 }, pval, ptrail, pqueue)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if !propagate_preds(pval, ptrail, pqueue, clause_active, hooks)? {
+            return Ok(());
+        }
+
+        // Iterative DFS over unassigned predicates: branch +1 then -1.
+        let mut search_from = 0usize;
+        loop {
+            if hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
+            let next_unassigned = (search_from..npreds).find(|&i| pval[i] == 0);
+            if let Some(p) = next_unassigned {
+                let mark = ptrail.len();
+                pstack.push((p, mark, 0));
+                if assign_pred(p, 1, pval, ptrail, pqueue)
+                    && propagate_preds(pval, ptrail, pqueue, clause_active, hooks)?
+                {
+                    search_from = p + 1;
+                    continue;
+                }
+                // Branch +1 conflicted immediately; backtrack loop will try -1.
+            } else {
+                // Leaf: all predicates assigned.
+                if regions_emitted >= budget.max_regions {
+                    return Err(RegionEnumStatus::Budget);
+                }
+                regions_emitted += 1;
+                let mut pos = WordSet::new(npreds);
+                let mut neg = WordSet::new(npreds);
+                for (i, &v) in pval.iter().enumerate() {
+                    if v == 1 {
+                        pos.set(i);
+                    } else {
+                        neg.set(i);
+                    }
+                }
+                let rk = RegionKey {
+                    roles: roles_bits.clone(),
+                    positive: pos,
+                    negative: neg,
+                };
+                emit(rk, hooks)?;
+            }
+
+            // Backtrack to the most recent predicate frame that still has its `-1` branch.
+            let mut resumed = false;
+            while let Some((p, mark, phase)) = pstack.pop() {
+                while ptrail.len() > mark {
+                    let u = ptrail.pop().unwrap();
+                    pval[u] = 0;
+                }
+                if phase == 0 {
+                    pstack.push((p, mark, 1));
+                    if assign_pred(p, -1, pval, ptrail, pqueue)
+                        && propagate_preds(pval, ptrail, pqueue, clause_active, hooks)?
+                    {
+                        search_from = p + 1;
+                        resumed = true;
+                        break;
+                    }
+                }
+            }
+            if !resumed {
+                return Ok(());
+            }
+        }
+    };
+
+    // Iterative role mask DFS: branch +1 then -1.
+    let mut role_from = 0usize;
+    let status = loop {
+        if hooks.poll(1) {
+            break RegionEnumStatus::Stopped;
+        }
+        let next_role = (role_from..nroles).find(|&i| rval[i] == 0);
+        if let Some(r) = next_role {
+            let mark = rtrail.len();
+            rstack.push((r, mark, 0));
+            if assign_role(r, 1, &mut rval, &mut rtrail, &mut rqueue) {
+                match propagate_roles(&mut rval, &mut rtrail, &mut rqueue, hooks) {
+                    Ok(true) => {
+                        role_from = r + 1;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(st) => break st,
+                }
+            }
+        } else {
+            // Complete role mask assignment; emit only non-empty masks.
+            if rval.contains(&1) {
+                if role_masks_emitted >= budget.max_role_masks {
+                    break RegionEnumStatus::Budget;
+                }
+                role_masks_emitted += 1;
+                if !hooks.take(role_words_bytes) {
+                    break RegionEnumStatus::Stopped;
+                }
+                let mut roles_bits = WordSet::new(nroles);
+                for (i, &v) in rval.iter().enumerate() {
+                    if v == 1 {
+                        roles_bits.set(i);
+                    }
+                }
+                let res = run_pred_dfs(
+                    &roles_bits,
+                    &mut pval,
+                    &mut ptrail,
+                    &mut pqueue,
+                    &mut pstack,
+                    &mut clause_active,
+                    hooks,
+                );
+                drop(roles_bits);
+                hooks.release(role_words_bytes);
+                if let Err(st) = res {
+                    break st;
+                }
+            }
+        }
+
+        let mut resumed = false;
+        while let Some((r, mark, phase)) = rstack.pop() {
+            while rtrail.len() > mark {
+                let u = rtrail.pop().unwrap();
+                rval[u] = 0;
+            }
+            if phase == 0 {
+                rstack.push((r, mark, 1));
+                if assign_role(r, -1, &mut rval, &mut rtrail, &mut rqueue) {
+                    match propagate_roles(&mut rval, &mut rtrail, &mut rqueue, hooks) {
+                        Ok(true) => {
+                            role_from = r + 1;
+                            resumed = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(st) => {
+                            let _ = region_heap_bytes;
+                            drop((
+                                role_sub,
+                                pred_clauses,
+                                rval,
+                                rtrail,
+                                rqueue,
+                                rstack,
+                                pval,
+                                ptrail,
+                                pqueue,
+                                pstack,
+                                clause_active,
+                            ));
+                            hooks.release_to(entry_mark);
+                            return st;
+                        }
+                    }
+                }
+            }
+        }
+        if !resumed {
+            break RegionEnumStatus::Complete;
+        }
+    };
+
+    let _ = region_heap_bytes;
+    drop((
+        role_sub,
+        pred_clauses,
+        rval,
+        rtrail,
+        rqueue,
+        rstack,
+        pval,
+        ptrail,
+        pqueue,
+        pstack,
+        clause_active,
+    ));
+    status
+}
+
+/// Enumerates all disjointness-pruned, upward-closed regions for `interface` and `told`,
+/// invoking `emit` for each region. Returns `Complete` only when the full search space was
+/// exhausted without hitting budget or stop.
+#[cfg(test)]
+pub(crate) fn enumerate_regions_pruned<F>(
+    interface: &CountInterface,
+    told: &CountTold,
+    budget: CountBudget,
+    hooks: &mut dyn SolveHooks,
+    mut emit: F,
+) -> RegionEnumStatus
+where
+    F: FnMut(RegionKey) -> bool,
+{
+    let mut tracker = HookTracker::new(hooks);
+    let status = enumerate_regions_tracked(interface, told, budget, &mut tracker, |rk, tr| {
+        let b = rk.heap_bytes();
+        if !tr.take(b) {
+            return Err(RegionEnumStatus::Stopped);
+        }
+        let ok = emit(rk);
+        tr.release(b);
+        if ok {
+            Ok(())
+        } else {
+            Err(RegionEnumStatus::Stopped)
+        }
+    });
+    drop(tracker);
+    status
+}
+
+/// Enumerates all regions into a collected `Vec<RegionKey>`, pre-admitting every vector
+/// growth and region bitset through `hooks`. On [`RegionEnumStatus::Complete`], returns
+/// `(Complete, regions, retained_bytes)` with `retained_bytes` still charged on `hooks` so
+/// the caller owns live buffer credit without any unbooked window.
+pub(crate) fn enumerate_regions_collected(
+    interface: &CountInterface,
+    told: &CountTold,
+    budget: CountBudget,
+    hooks: &mut dyn SolveHooks,
+) -> (RegionEnumStatus, Vec<RegionKey>, usize) {
+    let mut tracker = HookTracker::new(hooks);
+    let mut out: Vec<RegionKey> = Vec::new();
+    let mut retained_elems = 0usize;
+    let status = enumerate_regions_tracked(interface, told, budget, &mut tracker, |rk, tr| {
+        let Some(old_cap_bytes) = admit_vec_push(&out, tr) else {
+            return Err(RegionEnumStatus::Stopped);
+        };
+        let elem_bytes = rk.heap_bytes();
+        if !tr.take(elem_bytes) {
+            // Release newly admitted vec buffer if it grew on this push.
+            return Err(RegionEnumStatus::Stopped);
+        }
+        out.push(rk);
+        if old_cap_bytes > 0 {
+            tr.release(old_cap_bytes);
+        }
+        retained_elems = retained_elems.saturating_add(elem_bytes);
+        Ok(())
+    });
+    if status == RegionEnumStatus::Complete {
+        let retained = out
+            .capacity()
+            .saturating_mul(size_of::<RegionKey>())
+            .saturating_add(retained_elems);
+        tracker.release_to(retained);
+        let held = tracker.into_held();
+        (status, out, held)
+    } else {
+        drop(out);
+        drop(tracker);
+        (status, Vec::new(), 0)
+    }
+}
+
+/// Solves a local counted-successor ILP problem with column assumptions (`Zero` / `Positive`).
+///
+/// Exact row semantics:
+/// `L <= sum_{sigma: r in sigma.roles, sigma |= F} x_sigma + sum_{distinct anchors a: r(x, a), a |= F} 1 <= U`.
+///
+/// Note: `solve_ilp_with_hooks` releases its internal `HookTracker` on drop; callers retaining
+/// `CountPlan::counts` should pre-admit `problem.columns.len() * size_of::<u128>()`.
+pub(crate) fn solve_count_plan(
+    problem: &CountProblem,
+    assumptions: &[(usize, ColumnAssumption)],
+    budget: SolveBudget,
+    hooks: &mut dyn SolveHooks,
+) -> CountSolveStatus {
+    let mut tracker = HookTracker::new(hooks);
+    if tracker.poll(1) {
+        return CountSolveStatus::Stopped;
+    }
+
+    let ncols = problem.columns.len();
+    let status_bytes = ncols.saturating_mul(size_of::<u8>() + size_of::<usize>());
+    if !tracker.take(status_bytes) {
+        return CountSolveStatus::Stopped;
+    }
+    // 0 = free, 1 = Zero, 2 = Positive
+    let mut col_state: Vec<u8> = vec![0; ncols];
+    for &(ci, kind) in assumptions {
+        if ci >= ncols {
+            continue;
+        }
+        let code = match kind {
+            ColumnAssumption::Zero => 1,
+            ColumnAssumption::Positive => 2,
+        };
+        if col_state[ci] != 0 && col_state[ci] != code {
+            return CountSolveStatus::ProvedInfeasible;
+        }
+        col_state[ci] = code;
+    }
+
+    let mut col_to_var: Vec<usize> = vec![usize::MAX; ncols];
+    let mut active_nvars = 0usize;
+    for ci in 0..ncols {
+        if col_state[ci] != 1 {
+            col_to_var[ci] = active_nvars;
+            active_nvars += 1;
+        }
+    }
+
+    let mut constraints: Vec<LinConstraint> = Vec::new();
+    let mut vars_buf: Vec<usize> = Vec::new();
+    if active_nvars > 0 {
+        let vb = active_nvars.saturating_mul(size_of::<usize>());
+        if !tracker.take(vb) {
+            return CountSolveStatus::Stopped;
+        }
+        vars_buf.reserve_exact(active_nvars);
+    }
+
+    let push_unit_con = |cons: &mut Vec<LinConstraint>,
+                         vars: &[usize],
+                         sense: Sense,
+                         rhs: u128,
+                         tr: &mut HookTracker<'_>|
+     -> bool {
+        let terms_bytes = vars.len().saturating_mul(size_of::<(usize, i64)>());
+        let Some(old_cap_bytes) = admit_vec_push(cons, tr) else {
+            return false;
+        };
+        if !tr.take(terms_bytes) {
+            return false;
+        }
+        let mut terms = Vec::with_capacity(vars.len());
+        for &v in vars {
+            terms.push((v, 1i64));
+        }
+        cons.push(LinConstraint { terms, sense, rhs });
+        if old_cap_bytes > 0 {
+            tr.release(old_cap_bytes);
+        }
+        true
+    };
+
+    // Add `x_v >= 1` for every `Positive` column assumption.
+    for ci in 0..ncols {
+        if col_state[ci] == 2 {
+            let v = col_to_var[ci];
+            if !push_unit_con(&mut constraints, &[v], Sense::Ge, 1, &mut tracker) {
+                return CountSolveStatus::Stopped;
+            }
+        }
+    }
+
+    // Build exact linear rows after subtracting distinct matching anchor contributions.
+    for (ri, row) in problem.rows.iter().enumerate() {
+        if ri.is_multiple_of(32) && tracker.poll(1) {
+            return CountSolveStatus::Stopped;
+        }
+        let mut anchor_count = 0u128;
+        for a in &problem.anchor_choices {
+            if a.matches_row(row) {
+                anchor_count = anchor_count.saturating_add(1);
+            }
+        }
+        let rem_max = match row.max {
+            Some(u) => {
+                if anchor_count > u {
+                    return CountSolveStatus::ProvedInfeasible;
+                }
+                Some(u - anchor_count)
+            }
+            None => None,
+        };
+        let rem_min = row.min.saturating_sub(anchor_count);
+        if let Some(rmax) = rem_max
+            && rem_min > rmax
+        {
+            return CountSolveStatus::ProvedInfeasible;
+        }
+
+        vars_buf.clear();
+        for (ci, col) in problem.columns.iter().enumerate() {
+            if ci > 0 && ci.is_multiple_of(64) && tracker.poll(1) {
+                return CountSolveStatus::Stopped;
+            }
+            let v = col_to_var[ci];
+            if v != usize::MAX && col.matches_row(row) {
+                vars_buf.push(v);
+            }
+        }
+
+        if vars_buf.is_empty() {
+            if rem_min > 0 {
+                return CountSolveStatus::ProvedInfeasible;
+            }
+            continue;
+        }
+
+        if Some(rem_min) == rem_max {
+            if !push_unit_con(
+                &mut constraints,
+                &vars_buf,
+                Sense::Eq,
+                rem_min,
+                &mut tracker,
+            ) {
+                return CountSolveStatus::Stopped;
+            }
+        } else {
+            if rem_min > 0
+                && !push_unit_con(
+                    &mut constraints,
+                    &vars_buf,
+                    Sense::Ge,
+                    rem_min,
+                    &mut tracker,
+                )
+            {
+                return CountSolveStatus::Stopped;
+            }
+            if let Some(rmax) = rem_max
+                && !push_unit_con(&mut constraints, &vars_buf, Sense::Le, rmax, &mut tracker)
+            {
+                return CountSolveStatus::Stopped;
+            }
+        }
+    }
+
+    drop(vars_buf);
+    if active_nvars == 0 {
+        let out_bytes = ncols.saturating_mul(size_of::<u128>());
+        if !tracker.take(out_bytes) {
+            return CountSolveStatus::Stopped;
+        }
+        return CountSolveStatus::Witness(CountPlan {
+            counts: vec![0; ncols],
+        });
+    }
+
+    let ilp_res = solve_ilp_tracked(active_nvars, &constraints, budget, &mut tracker);
+    drop(constraints);
+
+    match ilp_res {
+        IlpStatus::Sat(compact) => {
+            let out_bytes = ncols.saturating_mul(size_of::<u128>());
+            if !tracker.take(out_bytes) {
+                return CountSolveStatus::Stopped;
+            }
+            let mut counts = vec![0u128; ncols];
+            for ci in 0..ncols {
+                let v = col_to_var[ci];
+                if v != usize::MAX {
+                    counts[ci] = compact[v];
+                }
+            }
+            CountSolveStatus::Witness(CountPlan { counts })
+        }
+        IlpStatus::Unsat => CountSolveStatus::ProvedInfeasible,
+        IlpStatus::Budget => CountSolveStatus::Budget,
+        IlpStatus::Stopped => CountSolveStatus::Stopped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12353,6 +13467,206 @@ mod tests {
         assert_eq!(
             solve_qcr(&qcr_cons, &[], &built.bg, SolveBudget::default(), &|| false),
             QcrOutcome::Unsat
+        );
+    }
+
+    #[test]
+    fn enumerate_67_disjoint_fillers_yields_exact_68_signatures_and_honors_budget_and_stop() {
+        let n = 67usize;
+        let interface = CountInterface {
+            roles: vec![0],
+            role_sup: vec![vec![0]],
+            role_disjoint: vec![vec![]],
+            preds: (0..n as u32).collect(),
+            rows: vec![],
+            observers: vec![],
+            role_clauses: vec![],
+            forced_false_anon: vec![],
+            forced_true_anon: vec![],
+            anchors: vec![],
+        };
+        let mut pred_disj_groups = vec![Vec::new(); n];
+        let mut group_members = Vec::with_capacity(n);
+        for (i, slot) in pred_disj_groups.iter_mut().enumerate().take(n) {
+            slot.push((0, i as u32));
+            group_members.push((i, i as u32));
+        }
+        let told = CountTold {
+            implies: vec![Vec::new(); n],
+            implied_by: vec![Vec::new(); n],
+            disjoint: vec![Vec::new(); n],
+            pred_disj_groups,
+            disj_group_members: vec![group_members],
+            unsat: vec![false; n],
+            clauses: vec![],
+        };
+
+        let mut hooks = StopHooks(&|| false);
+        let mut regions = Vec::new();
+        let status = enumerate_regions_pruned(
+            &interface,
+            &told,
+            CountBudget::default(),
+            &mut hooks,
+            |rk| {
+                regions.push(rk);
+                true
+            },
+        );
+        assert_eq!(status, RegionEnumStatus::Complete);
+        assert_eq!(regions.len(), 68);
+        // Exactly 67 single-positive regions (including bit 66 > 63!) and 1 all-negative region.
+        let mut pos_counts = vec![0usize; n];
+        let mut all_neg = 0usize;
+        for r in &regions {
+            let ones: Vec<usize> = r.positive.iter_ones().collect();
+            if ones.is_empty() {
+                all_neg += 1;
+            } else {
+                assert_eq!(ones.len(), 1);
+                pos_counts[ones[0]] += 1;
+            }
+            for p in 0..n {
+                assert_ne!(r.positive.get(p), r.negative.get(p));
+            }
+        }
+        assert_eq!(all_neg, 1);
+        assert!(pos_counts.iter().all(|&c| c == 1));
+
+        // Tiny budget returns Budget instead of Complete.
+        let mut tiny_hooks = StopHooks(&|| false);
+        let mut tiny_regions = Vec::new();
+        let tiny_budget = CountBudget {
+            max_regions: 10,
+            ..CountBudget::default()
+        };
+        let tiny_status =
+            enumerate_regions_pruned(&interface, &told, tiny_budget, &mut tiny_hooks, |rk| {
+                tiny_regions.push(rk);
+                true
+            });
+        assert_eq!(tiny_status, RegionEnumStatus::Budget);
+        assert_eq!(tiny_regions.len(), 10);
+
+        // Injected stop returns Stopped and releases all held bytes.
+        struct MemStopHooks {
+            limit: usize,
+            held: usize,
+            polls_left: usize,
+        }
+        impl SolveHooks for MemStopHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                if self.held.saturating_add(bytes) > self.limit {
+                    return false;
+                }
+                self.held += bytes;
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.held = self.held.saturating_sub(bytes);
+            }
+            fn poll_work(&mut self, units: usize) -> bool {
+                let u = units.max(1);
+                if self.polls_left < u {
+                    self.polls_left = 0;
+                    return true;
+                }
+                self.polls_left -= u;
+                false
+            }
+        }
+        let mut work_stop = MemStopHooks {
+            limit: usize::MAX,
+            held: 0,
+            polls_left: 5,
+        };
+        let (st_work, cols_work, ret_work) =
+            enumerate_regions_collected(&interface, &told, CountBudget::default(), &mut work_stop);
+        assert_eq!(st_work, RegionEnumStatus::Stopped);
+        assert!(cols_work.is_empty());
+        assert_eq!(ret_work, 0);
+        assert_eq!(work_stop.held, 0);
+
+        let mut mem_stop = MemStopHooks {
+            limit: 64,
+            held: 0,
+            polls_left: usize::MAX,
+        };
+        let (st_mem, cols_mem, ret_mem) =
+            enumerate_regions_collected(&interface, &told, CountBudget::default(), &mut mem_stop);
+        assert_eq!(st_mem, RegionEnumStatus::Stopped);
+        assert!(cols_mem.is_empty());
+        assert_eq!(ret_mem, 0);
+        assert_eq!(mem_stop.held, 0);
+    }
+
+    #[test]
+    fn solve_count_plan_u32_max_plus_one_and_anchor_subtraction() {
+        let mut r0 = WordSet::new(1);
+        r0.set(0);
+        let mut p0 = WordSet::new(1);
+        p0.set(0);
+        let n0 = WordSet::new(1);
+        let col = RegionKey {
+            roles: r0.clone(),
+            positive: p0.clone(),
+            negative: n0.clone(),
+        };
+        let over_u32 = u128::from(u32::MAX) + 1;
+        let problem = CountProblem {
+            columns: vec![col.clone()],
+            rows: vec![CountRow {
+                role: 0,
+                filler: Some((0, true)),
+                min: over_u32,
+                max: None,
+            }],
+            anchor_choices: vec![],
+        };
+        let mut hooks = StopHooks(&|| false);
+        let res = solve_count_plan(&problem, &[], SolveBudget::default(), &mut hooks);
+        assert_eq!(
+            res,
+            CountSolveStatus::Witness(CountPlan {
+                counts: vec![over_u32]
+            })
+        );
+
+        // Adding `max = u32::MAX` makes it infeasible.
+        let problem_unsat = CountProblem {
+            columns: vec![col.clone()],
+            rows: vec![CountRow {
+                role: 0,
+                filler: Some((0, true)),
+                min: over_u32,
+                max: Some(u128::from(u32::MAX)),
+            }],
+            anchor_choices: vec![],
+        };
+        assert_eq!(
+            solve_count_plan(&problem_unsat, &[], SolveBudget::default(), &mut hooks),
+            CountSolveStatus::ProvedInfeasible
+        );
+
+        // Anchor subtracts 1 from both min and max: `= 2 r.F` with 1 anchor leaves `x_0 = 1`.
+        let problem_anchor = CountProblem {
+            columns: vec![col],
+            rows: vec![CountRow {
+                role: 0,
+                filler: Some((0, true)),
+                min: 2,
+                max: Some(2),
+            }],
+            anchor_choices: vec![AnchorChoice {
+                rep: 7,
+                roles: r0,
+                positive: p0,
+                negative: n0,
+            }],
+        };
+        assert_eq!(
+            solve_count_plan(&problem_anchor, &[], SolveBudget::default(), &mut hooks),
+            CountSolveStatus::Witness(CountPlan { counts: vec![1] })
         );
     }
 }
