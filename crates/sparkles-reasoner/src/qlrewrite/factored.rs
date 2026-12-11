@@ -801,12 +801,20 @@ fn partition_factors(
     // Defensive interface invariant: any variable shared across two components must remain
     // present in every non-auxiliary alternative of each atom mentioning it.
     for (&v, list) in &var_to_atoms {
+        steps += 1;
+        if steps.is_multiple_of(256) {
+            stop()?;
+        }
         if list.len() <= 1 {
             continue;
         }
         let mut drops_v = false;
         for &i in list {
             for &a in &init_closures[i] {
+                steps += 1;
+                if steps.is_multiple_of(256) {
+                    stop()?;
+                }
                 if matches!(a, Atom::R(p, ..) if bgp.tbox.is_aux(p)) {
                     continue;
                 }
@@ -1136,6 +1144,7 @@ fn saturate_coupled_component(
 
     let mut next = 0usize;
     let mut superseded: Vec<bool> = Vec::new();
+    let mut superseded_charged = 0usize;
     let mut expand_buf: Vec<Atom> = Vec::new();
     let mut expand_charged = 0usize;
 
@@ -1146,8 +1155,13 @@ fn saturate_coupled_component(
         let cur_id = next;
         let conj = conjs[cur_id].clone();
         next += 1;
-        if superseded.len() < conjs.len() {
-            superseded.resize(conjs.len(), false);
+        while superseded.len() < conjs.len() {
+            admit_vec_push(
+                &mut superseded,
+                false,
+                &mut work_held,
+                &mut superseded_charged,
+            )?;
         }
 
         let mut steps = 0usize;
@@ -1428,12 +1442,22 @@ fn saturate_coupled_component(
         for i in 0..conj.slots.len() {
             for j in i + 1..conj.slots.len() {
                 poll()?;
+                let mut scratch_held = crate::budget::Held::new(budget);
                 let atoms_i: Vec<Atom> = arena.get(conj.slots[i]).atoms.clone();
                 let atoms_j: Vec<Atom> = arena.get(conj.slots[j]).atoms.clone();
+                scratch_held
+                    .try_grow(
+                        atoms_i
+                            .len()
+                            .saturating_add(atoms_j.len())
+                            .saturating_mul(size_of::<Atom>()),
+                    )
+                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
 
                 // Key: `(sorted_sub, sorted_binds, unified_vars)` -> unified atoms.
                 type ReduceKey = (Vec<(u32, T)>, Vec<(u32, T)>, Vec<u32>);
                 let mut grouped: BTreeMap<ReduceKey, Vec<Atom>> = BTreeMap::new();
+                let mut grouped_vec_charged = 0usize;
 
                 // Two-pointer head intersection over sorted `atoms_i` and `atoms_j`.
                 let (mut pi, mut pj) = (0usize, 0usize);
@@ -1497,10 +1521,30 @@ fn saturate_coupled_component(
                                     canon_binds.sort_unstable();
                                     canon_binds.dedup();
                                     let u_vars = atom_vars(unified);
-                                    grouped
-                                        .entry((canon_sub, canon_binds, u_vars))
-                                        .or_default()
-                                        .push(unified);
+                                    let key = (canon_sub, canon_binds, u_vars);
+                                    if let Some(list) = grouped.get_mut(&key) {
+                                        admit_vec_push(
+                                            list,
+                                            unified,
+                                            &mut scratch_held,
+                                            &mut grouped_vec_charged,
+                                        )?;
+                                    } else {
+                                        let key_bytes = key
+                                            .0
+                                            .len()
+                                            .saturating_add(key.1.len())
+                                            .saturating_mul(size_of::<(u32, T)>())
+                                            .saturating_add(
+                                                key.2.len().saturating_mul(size_of::<u32>()),
+                                            )
+                                            .saturating_add(size_of::<Atom>())
+                                            .saturating_add(64);
+                                        scratch_held.try_grow(key_bytes).map_err(|e| {
+                                            crate::query::memory_error(e, "the OWL 2 QL rewriting")
+                                        })?;
+                                        grouped.insert(key, vec![unified]);
+                                    }
                                 }
                             }
                             pi = ei;
@@ -1513,6 +1557,11 @@ fn saturate_coupled_component(
                     poll()?;
                     u_atoms.sort_unstable();
                     u_atoms.dedup();
+                    let sub_bytes =
+                        sparkles_budget::sizes::table_bytes_for::<(u32, T)>(canon_sub.len().max(4));
+                    scratch_held
+                        .try_grow(sub_bytes)
+                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
                     let sub_map: FxHashMap<u32, T> = canon_sub.into_iter().collect();
                     let u_cs = arena.intern_sorted(u_atoms, held)?;
                     let mut new_slots = Vec::with_capacity(conj.slots.len() - 1);
@@ -1531,6 +1580,8 @@ fn saturate_coupled_component(
                             Some(Some(mapped_id)) => new_slots.push(mapped_id),
                         }
                     }
+                    drop(sub_map);
+                    scratch_held.shrink(sub_bytes);
                     if !sat {
                         continue;
                     }
@@ -1546,6 +1597,9 @@ fn saturate_coupled_component(
                         return Ok(None);
                     }
                 }
+                drop(atoms_i);
+                drop(atoms_j);
+                drop(scratch_held);
             }
         }
     }
@@ -1558,8 +1612,11 @@ fn saturate_coupled_component(
     // Post-saturation cleanup: strip auxiliary roles and unsatisfiable `Top(Literal)`,
     // drop dead/superseded conjunctions, merge overlapping single-slot conjunctions in the
     // same `(binds, bound_vars)` bucket, and run indexed subsumption pruning.
+    let mut cleanup_held = crate::budget::Held::new(budget);
     let mut cleaned: Vec<FConj> = Vec::new();
+    let mut cleaned_charged = 0usize;
     let mut cleaned_seen: FxHashSet<FConj> = FxHashSet::default();
+    let mut cleaned_seen_charged = 0usize;
     for (idx, conj) in conjs.into_iter().enumerate() {
         stop()?;
         if superseded.get(idx).copied().unwrap_or(false) {
@@ -1581,11 +1638,22 @@ fn saturate_coupled_component(
             continue;
         }
         let fc = normalize_fconj(slots, conj.binds);
-        if cleaned_seen.insert(fc.clone()) {
-            cleaned.push(fc);
+        if !cleaned_seen.contains(&fc) {
+            let payload = 2 * fc.heap_bytes();
+            cleanup_held
+                .try_grow(payload)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+            admit_hashset_insert(
+                &mut cleaned_seen,
+                fc.clone(),
+                &mut cleanup_held,
+                &mut cleaned_seen_charged,
+            )?;
+            admit_vec_push(&mut cleaned, fc, &mut cleanup_held, &mut cleaned_charged)?;
         }
     }
     drop(cleaned_seen);
+    drop(superseded);
     drop(work_held);
 
     // Merge single-slot conjunctions sharing identical `(binds, bound_vars)` into one
@@ -1594,26 +1662,45 @@ fn saturate_coupled_component(
     type SingleKey = (Vec<(u32, T)>, Vec<u32>);
     let mut single_buckets: BTreeMap<SingleKey, Vec<Atom>> = BTreeMap::new();
     let mut merged: Vec<FConj> = Vec::new();
+    let mut merged_charged = 0usize;
     let mut bvars_tmp: Vec<u32> = Vec::new();
+    let mut merge_steps = 0usize;
     for fc in cleaned {
+        merge_steps += 1;
+        if merge_steps.is_multiple_of(256) {
+            stop()?;
+        }
         if fc.slots.len() == 1 {
             fill_bound_vars_fconj(&fc, arena, &mut bvars_tmp);
+            let src_atoms = &arena.get(fc.slots[0]).atoms;
+            let add_bytes = src_atoms
+                .len()
+                .saturating_mul(size_of::<Atom>())
+                .saturating_add(64);
+            cleanup_held
+                .try_grow(add_bytes)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
             let entry = single_buckets
                 .entry((fc.binds, bvars_tmp.clone()))
                 .or_default();
-            entry.extend_from_slice(&arena.get(fc.slots[0]).atoms);
+            entry.extend_from_slice(src_atoms);
         } else {
-            merged.push(fc);
+            admit_vec_push(&mut merged, fc, &mut cleanup_held, &mut merged_charged)?;
         }
     }
     for ((binds, _mask), mut atoms) in single_buckets {
+        merge_steps += 1;
+        if merge_steps.is_multiple_of(256) {
+            stop()?;
+        }
         atoms.sort_unstable();
         atoms.dedup();
         let cs_id = arena.intern_sorted(atoms, held)?;
-        merged.push(FConj {
+        let fc = FConj {
             slots: vec![cs_id],
             binds,
-        });
+        };
+        admit_vec_push(&mut merged, fc, &mut cleanup_held, &mut merged_charged)?;
     }
 
     // Indexed subsumption pruning over `(binds, bound_vars)` buckets using Commit 1's trie.
@@ -1625,6 +1712,7 @@ fn saturate_coupled_component(
         budget,
         stop,
     )?;
+    drop(cleanup_held);
 
     Ok(Some(ComponentResult { conjs: pruned }))
 }
@@ -2535,6 +2623,8 @@ pub(super) fn rewrite_bgp_factored(
     //    copies, charging into a candidate `bgp_emitted` guard that transfers to
     //    `rw.emitted_held` ONLY after lowering and cap checks succeed.
     let mut bgp_emitted = crate::budget::Held::new(&rw.budget);
+    let mut groups_meta_held = crate::budget::Held::new(&rw.budget);
+    let mut groups_meta_charged = 0usize;
     let mut comp_groups: Vec<Vec<(Vec<u32>, Vec<RenderedConj>)>> =
         Vec::with_capacity(comp_results.len());
     let mut comp_units: Vec<usize> = Vec::with_capacity(comp_results.len());
@@ -2561,8 +2651,25 @@ pub(super) fn rewrite_bgp_factored(
             comp_unit_sum = comp_unit_sum.saturating_add(rendered.units);
             fill_bound_vars_fconj(conj, &arena, &mut bvars_buf);
             match groups.iter_mut().find(|(s, _)| *s == bvars_buf) {
-                Some((_, g)) => g.push(rendered),
-                None => groups.push((bvars_buf.clone(), vec![rendered])),
+                Some((_, g)) => {
+                    admit_vec_push(g, rendered, &mut groups_meta_held, &mut groups_meta_charged)?;
+                }
+                None => {
+                    let key_bytes = bvars_buf
+                        .len()
+                        .saturating_mul(size_of::<u32>())
+                        .saturating_add(size_of::<RenderedConj>());
+                    groups_meta_held
+                        .try_grow(key_bytes)
+                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+                    groups_meta_charged = groups_meta_charged.saturating_add(key_bytes);
+                    admit_vec_push(
+                        &mut groups,
+                        (bvars_buf.clone(), vec![rendered]),
+                        &mut groups_meta_held,
+                        &mut groups_meta_charged,
+                    )?;
+                }
             }
         }
         comp_units.push(comp_unit_sum);
@@ -2579,6 +2686,7 @@ pub(super) fn rewrite_bgp_factored(
         if running_units > rw.max_union {
             drop(groups);
             drop(comp_groups);
+            drop(groups_meta_held);
             drop(bgp_emitted);
             drop(names);
             drop(names_held);
@@ -2609,6 +2717,7 @@ pub(super) fn rewrite_bgp_factored(
             if total_copies > rw.max_union {
                 drop(groups);
                 drop(comp_groups);
+                drop(groups_meta_held);
                 drop(bgp_emitted);
                 drop(names);
                 drop(names_held);
@@ -2722,6 +2831,7 @@ pub(super) fn rewrite_bgp_factored(
         drop(mask_idx);
         comp_patterns.push(balanced_union(parts).expect("non-empty component"));
     }
+    drop(groups_meta_held);
 
     // 7. Join independent components at the BGP boundary, project to all original BGP
     //    bindings (including query bnodes), apply DISTINCT, then hide bnodes.

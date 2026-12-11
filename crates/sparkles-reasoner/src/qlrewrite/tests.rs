@@ -2870,3 +2870,459 @@ fn indexed_subsumption_and_mask_index_cancel_cleanly_during_probe() {
     drop(budget);
     assert_eq!(pool.granted(), 0);
 }
+
+// ------------------------------------------ factored multi-atom & cap contract tests
+
+fn count_gp_nodes(gp: &GraphPattern) -> usize {
+    use GraphPattern as G;
+    1 + match gp {
+        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => 0,
+        G::Join { left, right }
+        | G::Lateral { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::SemiJoin { left, right }
+        | G::AntiJoin { left, right }
+        | G::LeftJoin { left, right, .. } => count_gp_nodes(left) + count_gp_nodes(right),
+        G::Graph { inner, .. }
+        | G::Service { inner, .. }
+        | G::Filter { inner, .. }
+        | G::Extend { inner, .. }
+        | G::Assign { inner, .. }
+        | G::Unfold { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Project { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. }
+        | G::Group { inner, .. } => count_gp_nodes(inner),
+    }
+}
+
+fn query_gp_nodes(q: &Query) -> usize {
+    match q {
+        Query::Select { pattern, .. }
+        | Query::Ask { pattern, .. }
+        | Query::Construct { pattern, .. } => count_gp_nodes(pattern),
+        Query::Describe { .. } => 0,
+    }
+}
+
+/// Build a shared-root ontology with `k` independent factors (`ex:A0..ex:A{k-1}`), each
+/// having `m` heterogeneous rewrites mixing class scans, forward roles, inverse roles, and
+/// `Rd` datatype existentials (including `xsd:nonNegativeInteger` and `rdf:PlainLiteral`).
+fn heterogeneous_shared_root_ttl(k: usize, m: usize) -> String {
+    let mut ttl = String::from(
+        "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+         @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n",
+    );
+    let extra_dts = [
+        "xsd:nonNegativeInteger",
+        "rdf:PlainLiteral",
+        "xsd:string",
+        "xsd:dateTime",
+        "xsd:decimal",
+        "xsd:boolean",
+    ];
+    for i in 0..k {
+        ttl.push_str(&format!("ex:A{i} a owl:Class .\n"));
+        if m >= 2 {
+            ttl.push_str(&format!(
+                "ex:pf{i} a owl:ObjectProperty ; rdfs:domain ex:A{i} .\n"
+            ));
+        }
+        if m >= 3 {
+            ttl.push_str(&format!(
+                "ex:pr{i} a owl:ObjectProperty ; rdfs:range ex:A{i} .\n"
+            ));
+        }
+        for d_idx in 0..m.saturating_sub(3) {
+            let dt = extra_dts[d_idx % extra_dts.len()];
+            ttl.push_str(&format!(
+                "ex:pd{i}_{d_idx} a owl:DatatypeProperty .\n\
+                 [ a owl:Restriction ; owl:onProperty ex:pd{i}_{d_idx} ; \
+                   owl:someValuesFrom {dt} ] rdfs:subClassOf ex:A{i} .\n"
+            ));
+        }
+    }
+    ttl
+}
+
+#[test]
+fn factored_shared_root_six_by_four_heterogeneous_scales_linearly_and_matches_flat() {
+    // 1. k = 6 independent 4-way heterogeneous factors (4^6 = 4,096 flat combinations)
+    //    sharing root variable `?x`: must rewrite cleanly at DEFAULT_MAX_UNION = 1,024.
+    let mut ttl = heterogeneous_shared_root_ttl(6, 4);
+    ttl.push_str(
+        "ex:win1 a ex:A0 ; ex:pf1 ex:o1 ; ex:pd3_0 \"5.0\"^^xsd:decimal ; \
+         ex:pf4 ex:o4 ; ex:pd5_0 \"7\"^^xsd:int .\n\
+         ex:s2 ex:pr2 ex:win1 .\n\
+         ex:lose_frac a ex:A0 ; ex:pf1 ex:o1 ; ex:pd3_0 \"5.5\"^^xsd:decimal ; \
+         ex:pf4 ex:o4 ; ex:pd5_0 2 .\n\
+         ex:s2 ex:pr2 ex:lose_frac .\n",
+    );
+    let q6 =
+        "SELECT ?x { ?x a ex:A0 . ?x a ex:A1 . ?x a ex:A2 . ?x a ex:A3 . ?x a ex:A4 . ?x a ex:A5 }";
+    let t6 = tbox(&format!("{PREFIXES}{ttl}"));
+    let rw6 = rewrite_query(
+        &parse(&format!("PREFIX ex: <{EX}> {q6}")),
+        &[],
+        &t6,
+        DEFAULT_MAX_UNION,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(rw6.derive.is_empty(), "must not fall back at default cap");
+    assert_eq!(
+        branches(&rw6),
+        vec![24],
+        "6 * 4 additive choices, not 4,096"
+    );
+
+    // End-to-end execution parity against flat PerfectRef (at max_union = 16,384).
+    let s = test_store(&ttl);
+    let factored = run_sparql(&s, q6, &ql_opts(DEFAULT_MAX_UNION));
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+    let flat = run_flat_ql(&s, q6, 16_384, vec![]);
+    assert_eq!(flat.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored), vec![format!("<{EX}win1>")]);
+    assert_eq!(sorted_rows(&factored), sorted_rows(&flat));
+
+    // 2. Linear growth in `k` (k = 2, 4, 6 at m = 4).
+    let mut nodes_by_k = Vec::new();
+    let mut branches_by_k = Vec::new();
+    for k in [2usize, 4, 6] {
+        let atoms: Vec<String> = (0..k).map(|i| format!("?x a ex:A{i}")).collect();
+        let q = format!("PREFIX ex: <{EX}> SELECT ?x {{ {} }}", atoms.join(" . "));
+        let t = tbox(&format!(
+            "{PREFIXES}{}",
+            heterogeneous_shared_root_ttl(k, 4)
+        ));
+        let rw = rewrite_query(&parse(&q), &[], &t, DEFAULT_MAX_UNION, None, &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(rw.derive.is_empty());
+        branches_by_k.push(branches(&rw)[0]);
+        nodes_by_k.push(query_gp_nodes(&rw.query));
+    }
+    assert_eq!(branches_by_k, vec![8, 16, 24], "linear in k");
+    let step1 = nodes_by_k[1] - nodes_by_k[0];
+    let step2 = nodes_by_k[2] - nodes_by_k[1];
+    assert_eq!(
+        step1, step2,
+        "AST node growth must be strictly linear in k: {nodes_by_k:?}"
+    );
+
+    // 3. Linear growth in `m` (m = 2, 4, 8 at k = 4 -> flat is 16 vs 256 vs 4,096).
+    let mut nodes_by_m = Vec::new();
+    let mut branches_by_m = Vec::new();
+    for m in [2usize, 4, 8] {
+        let q = format!(
+            "PREFIX ex: <{EX}> SELECT ?x {{ ?x a ex:A0 . ?x a ex:A1 . ?x a ex:A2 . ?x a ex:A3 }}"
+        );
+        let t = tbox(&format!(
+            "{PREFIXES}{}",
+            heterogeneous_shared_root_ttl(4, m)
+        ));
+        let rw = rewrite_query(&parse(&q), &[], &t, DEFAULT_MAX_UNION, None, &|| Ok(()))
+            .unwrap()
+            .unwrap();
+        assert!(rw.derive.is_empty());
+        branches_by_m.push(branches(&rw)[0]);
+        nodes_by_m.push(query_gp_nodes(&rw.query));
+    }
+    assert_eq!(branches_by_m, vec![8, 16, 32], "linear in m");
+    assert!(
+        nodes_by_m[2] < 6 * nodes_by_m[0],
+        "AST node growth must be linear in m (not m^4): {nodes_by_m:?}"
+    );
+}
+
+#[test]
+fn factored_overlapping_witness_twins_with_wide_independent_factor_match_flat() {
+    let mut ttl = String::new();
+    // Wide independent factor `ex:Wide` with 20 heterogeneous alternatives (class + fwd + inv).
+    ttl.push_str(&deep_class_tree("Wide", 2, 1, 1));
+    ttl.push_str(
+        "ex:wDom a owl:ObjectProperty ; rdfs:domain ex:Wide .\n\
+         ex:wRng a owl:ObjectProperty ; rdfs:range ex:Wide .\n",
+    );
+    // Coupled qualified existential & shared diamond witness on `?c`.
+    ttl.push_str(&deep_prop_tree("p", 2, 1, 0));
+    ttl.push_str(&deep_prop_tree("q", 2, 1, 0));
+    ttl.push_str(
+        "ex:Course a owl:Class . ex:Faculty a owl:Class .\n\
+         ex:Faculty rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p_l1_0 ; \
+             owl:someValuesFrom ex:Course ] .\n\
+         ex:shared a owl:ObjectProperty ; rdfs:subPropertyOf ex:p_l1_1 , ex:q_l1_0 .\n\
+         ex:Twin a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:shared ; \
+             owl:someValuesFrom owl:Thing ] .\n\
+         ex:ann a ex:Faculty , ex:Wide_l3_0_0_0 .\n\
+         ex:bob a ex:Wide_l2_1_0 .\n\
+         ex:carol a ex:Faculty .\n\
+         ex:dave a ex:Faculty ; ex:wDom ex:u1 ; ex:p ex:c1 , ex:c2 .\n\
+         ex:c1 a ex:Course . ex:c2 a ex:Course .\n\
+         ex:twin_pos a ex:Twin ; ex:wDom ex:u2 .\n\
+         ex:twin_neg a ex:Wide_l1_0 .\n\
+         ex:twin_wide a ex:Twin , ex:Wide ; ex:shared ex:o1 , ex:o2 .\n",
+    );
+    let s = test_store(&ttl);
+
+    for q in [
+        "SELECT ?x { ?x ex:p ?c . ?c a ex:Course . ?x a ex:Wide }",
+        "SELECT ?x { ?x ex:p ?y . ?x ex:q ?y . ?x a ex:Wide }",
+        "ASK { ex:ann ex:p ?c . ?c a ex:Course . ex:ann a ex:Wide }",
+        "ASK { ex:bob ex:p ?c . ?c a ex:Course . ex:bob a ex:Wide }",
+        "ASK { ex:carol ex:p ?c . ?c a ex:Course . ex:carol a ex:Wide }",
+        "ASK { ex:twin_pos ex:p ?y . ex:twin_pos ex:q ?y . ex:twin_pos a ex:Wide }",
+        "ASK { ex:twin_neg ex:p ?y . ex:twin_neg ex:q ?y . ex:twin_neg a ex:Wide }",
+    ] {
+        let factored = run_sparql(&s, q, &ql_opts(DEFAULT_MAX_UNION));
+        let flat = run_flat_ql(&s, q, 16_384, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        if q.starts_with("ASK") {
+            assert_eq!(factored.boolean, flat.boolean, "{q}");
+        } else {
+            assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q}");
+        }
+    }
+    // Positive twin `ann` appears once, `dave` appears twice (suppressed unnamed row),
+    // negative twins `bob` and `carol` are absent.
+    let res = sorted_rows(&run_sparql(
+        &s,
+        "SELECT ?x { ?x ex:p ?c . ?c a ex:Course . ?x a ex:Wide }",
+        &ql_opts(DEFAULT_MAX_UNION),
+    ));
+    assert_eq!(
+        res,
+        vec![
+            format!("<{EX}ann>"),
+            format!("<{EX}dave>"),
+            format!("<{EX}dave>"),
+        ]
+    );
+}
+
+#[test]
+fn factored_extended_datatypes_bag_semantics_and_scopes_match_flat() {
+    let ttl = "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+        @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+        ex:Aged a owl:Class . ex:Labeled a owl:Class . ex:StrOnly a owl:Class .\n\
+        ex:age a owl:DatatypeProperty . ex:years a owl:DatatypeProperty ; rdfs:subPropertyOf ex:age .\n\
+        ex:lbl a owl:DatatypeProperty .\n\
+        [ a owl:Restriction ; owl:onProperty ex:age ; owl:someValuesFrom xsd:nonNegativeInteger ] \
+            rdfs:subClassOf ex:Aged .\n\
+        [ a owl:Restriction ; owl:onProperty ex:lbl ; owl:someValuesFrom rdf:PlainLiteral ] \
+            rdfs:subClassOf ex:Labeled .\n\
+        [ a owl:Restriction ; owl:onProperty ex:lbl ; owl:someValuesFrom xsd:string ] \
+            rdfs:subClassOf ex:StrOnly .\n\
+        ex:p a owl:ObjectProperty . ex:p1 a owl:ObjectProperty ; rdfs:subPropertyOf ex:p .\n\
+        ex:p2 a owl:ObjectProperty ; rdfs:subPropertyOf ex:p .\n\
+        ex:refl a owl:ObjectProperty , owl:ReflexiveProperty .\n\
+        ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; \
+            owl:someValuesFrom owl:Thing ] .\n\
+        ex:opt a owl:ObjectProperty .\n\
+        ex:a ex:age \"5.0\"^^xsd:decimal ; ex:lbl \"bonjour\"@fr ; ex:p1 ex:o1 , ex:o2 ; ex:opt ex:k1 .\n\
+        ex:b ex:years \"7\"^^xsd:byte ; ex:lbl \"plain\" ; a ex:W .\n\
+        ex:c ex:age \"5.5\"^^xsd:decimal ; ex:lbl \"hi\"@en ; ex:p2 ex:o3 .\n\
+        ex:d ex:age \"-2.0\"^^xsd:decimal ; ex:lbl 42 .\n";
+    let s = test_store(ttl);
+
+    let queries = [
+        // Extended datatypes: integer-as-decimal + language-tagged strings
+        "SELECT ?x { ?x a ex:Aged . ?x a ex:Labeled }",
+        "SELECT ?x { ?x a ex:Aged . ?x a ex:StrOnly }",
+        // Non-DISTINCT vs DISTINCT bag multiplicity
+        "SELECT ?x { ?x a ex:Aged . ?x ex:p ?v }",
+        "SELECT DISTINCT ?x { ?x a ex:Aged . ?x ex:p ?v }",
+        // COUNT(*) vs COUNT(?v)
+        "SELECT (COUNT(*) AS ?n) { ?x a ex:Aged . ?x ex:p ?v }",
+        "SELECT (COUNT(?v) AS ?n) { ?x a ex:Aged . ?x ex:p ?v }",
+        // OPTIONAL + BOUND
+        "SELECT ?x (BOUND(?k) AS ?has) { ?x a ex:Aged . ?x a ex:Labeled OPTIONAL { ?x ex:opt ?k } }",
+        // FILTER
+        "SELECT ?x { ?x a ex:Aged . ?x ex:p ?v FILTER(?v != ex:o2) }",
+        // Correlated EXISTS and LATERAL with reflexive Assign/LET
+        "SELECT ?x { VALUES ?x { ex:a ex:b } FILTER EXISTS { ?x a ex:Aged . ?x ex:refl ex:b } }",
+        "SELECT ?x { VALUES ?x { ex:a ex:b } LATERAL { ?x a ex:Aged . ?x ex:refl ex:b } }",
+    ];
+    for q in queries {
+        let factored = run_sparql(&s, q, &ql_opts(DEFAULT_MAX_UNION));
+        let flat = run_flat_ql(&s, q, 4_096, vec![]);
+        assert_eq!(factored.reasoning().unwrap().report.tables, 0, "{q}");
+        assert_eq!(sorted_rows(&factored), sorted_rows(&flat), "{q}");
+    }
+
+    // Initial bindings parity
+    let binding = vec![(
+        "x".to_string(),
+        Term::NamedNode(NamedNode::new_unchecked(format!("{EX}a"))),
+    )];
+    let mut opts = ql_opts(DEFAULT_MAX_UNION);
+    opts.initial_bindings = binding.clone();
+    let q_init = "SELECT ?x ?v { ?x a ex:Aged . ?x ex:p ?v }";
+    let factored = run_sparql(&s, q_init, &opts);
+    let flat = run_flat_ql(&s, q_init, 4_096, binding);
+    assert_eq!(sorted_rows(&factored), sorted_rows(&flat));
+    assert_eq!(sorted_rows(&factored).len(), 2);
+
+    // Multi-graph duplicate deduplication at the BGP boundary
+    let mg = sparkles_core::store::Store::in_memory(sparkles_core::store::StoreOptions::default());
+    mg.load(&[sparkles_core::io::Source::from_bytes(
+        format!(
+            "@prefix ex: <{EX}> . @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             ex:A a owl:Class . ex:B a owl:Class . ex:SubA rdfs:subClassOf ex:A .\n\
+             ex:p a owl:ObjectProperty ; rdfs:domain ex:B .\n\
+             ex:x a ex:A , ex:SubA ; ex:p ex:o .\n\
+             GRAPH <{EX}g1> {{ ex:x a ex:SubA ; ex:p ex:o . ex:y a ex:A ; ex:p ex:o2 . }}\n"
+        )
+        .into_bytes(),
+        sparkles_core::io::RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    let inputs = crate::Inputs {
+        data_graphs: vec![
+            crate::GraphRef::Default,
+            crate::GraphRef::Named(format!("{EX}g1")),
+        ],
+        ..crate::Inputs::default()
+    };
+    let r =
+        crate::query::QueryReasoner::new(crate::Profile::OwlQl, &crate::Extras::default(), inputs)
+            .unwrap();
+    let mg_opts = sparkles_core::sparql::QueryOptions {
+        prefixes: vec![("ex".into(), EX.into())],
+        no_cache: true,
+        reasoning: Some(r.provider()),
+        ..Default::default()
+    };
+    let q_mg = "SELECT ?s { ?s a ex:A . ?s a ex:B }";
+    let got_mg = sorted_rows(&run_sparql(&mg, q_mg, &mg_opts));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLE_FACTORING.set(false);
+        }
+    }
+    DISABLE_FACTORING.set(true);
+    let _reset = Reset;
+    let flat_mg = sorted_rows(&run_sparql(&mg, q_mg, &mg_opts));
+    drop(_reset);
+    assert_eq!(got_mg, flat_mg);
+    assert_eq!(got_mg, vec![format!("<{EX}x>"), format!("<{EX}y>")]);
+}
+
+#[test]
+fn factored_residual_cap_overflow_retains_sibling_bgp_and_releases_budget() {
+    // Sibling BGP 1: `{ ?x a ex:Small }` (2 branches <= cap 3) -> MUST stay rewritten.
+    // Sibling BGP 2: `{ ?x a ex:A0 . ?x a ex:A1 }` (8 heterogeneous alternatives > cap 3)
+    //                -> MUST overflow cleanly to `derive` without losing BGP 1 or leaking credit.
+    let mut ttl = heterogeneous_shared_root_ttl(2, 4);
+    ttl.push_str(
+        "ex:Small a owl:Class . ex:SubSmall a owl:Class ; rdfs:subClassOf ex:Small .\n\
+         ex:s1 a ex:SubSmall .\n\
+         ex:s2 a ex:A0 ; ex:pf1 ex:o1 .\n",
+    );
+    let t = tbox(&format!("{PREFIXES}{ttl}"));
+    let q_text = "SELECT ?x { { ?x a ex:Small } UNION { ?x a ex:A0 . ?x a ex:A1 } }";
+    let q = parse(&format!("PREFIX ex: <{EX}> {q_text}"));
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    let guarded =
+        rewrite_query_guarded_with_parent(&q, &[], &t, 3, None, Some(pool.work_parent()), &|| {
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(branches(&guarded.rewritten), vec![2], "sibling BGP 1 kept");
+    assert_eq!(guarded.rewritten.derive.len(), 1, "sibling BGP 2 derived");
+    assert!(pool.granted() > 0);
+    drop(guarded);
+    assert_eq!(pool.granted(), 0);
+
+    // End-to-end execution matches flat oracle.
+    let s = test_store(&ttl);
+    let got = run_sparql(&s, q_text, &ql_opts(3));
+    let flat = run_flat_ql(&s, q_text, 4_096, vec![]);
+    assert_eq!(sorted_rows(&got), sorted_rows(&flat));
+    assert_eq!(
+        sorted_rows(&got),
+        vec![format!("<{EX}s1>"), format!("<{EX}s2>")]
+    );
+
+    // Admission refusal, mid-worklist cancellation, and panic unwind on the factored path
+    // must all release 100% of budget and parent pool credit.
+    let pad = "z".repeat(1024);
+    let mut big_onto = format!("{PREFIXES} ex:R0 a owl:Class . ex:R1 a owl:Class . ");
+    for i in 0..24 {
+        big_onto.push_str(&format!(
+            "ex:p{i}_{pad} a owl:ObjectProperty ; rdfs:domain ex:R0 . \
+             ex:q{i}_{pad} a owl:ObjectProperty ; rdfs:domain ex:R1 . "
+        ));
+    }
+    let big_t = tbox(&big_onto);
+    let big_q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x a ex:R0 . ?x a ex:R1 }}"
+    ));
+
+    // Tight pool refusal
+    let tight = sparkles_core::sparql::pool::QueryPool::new(8 * 1024);
+    let err = rewrite_query_guarded_with_parent(
+        &big_q,
+        &[],
+        &big_t,
+        DEFAULT_MAX_UNION,
+        None,
+        Some(tight.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::ServerMemory,
+                ..
+            })
+        ),
+        "expected ServerMemory refusal, got {err:?}"
+    );
+    assert_eq!(tight.granted(), 0);
+
+    // Mid-rewrite cancellation & unwind
+    struct Interrupted;
+    let cancel_pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    for unwind in [false, true] {
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || {
+            if polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
+                return Ok(());
+            }
+            if unwind {
+                std::panic::panic_any(Interrupted);
+            }
+            Err(sparkles_core::Error::Cancelled)
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rewrite_query_guarded_with_parent(
+                &big_q,
+                &[],
+                &big_t,
+                DEFAULT_MAX_UNION,
+                None,
+                Some(cancel_pool.work_parent()),
+                &stop,
+            )
+        }));
+        match res {
+            Err(p) if unwind => assert!(p.is::<Interrupted>()),
+            Ok(Err(sparkles_core::Error::Cancelled)) if !unwind => {}
+            _ => panic!("expected interruption during factored rewrite"),
+        }
+        assert_eq!(cancel_pool.granted(), 0);
+    }
+}

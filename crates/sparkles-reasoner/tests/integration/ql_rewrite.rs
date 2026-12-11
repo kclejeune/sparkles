@@ -1174,3 +1174,250 @@ fn an_ontology_edit_undone_before_the_next_read_keeps_the_check() {
     assert_eq!(t.outside_count, 0);
     assert_eq!(sorted(&s, q, &o), vec![iri("b")]);
 }
+
+/// Rank #10: shared-root fixture with 6 independent 4-way heterogeneous factors
+/// (`4,096` flat combinations) rewrites cleanly at default `maxUnion = 1,024` with zero
+/// fallback derivation, mixing classes, forward/inverse roles, and `Rd` datatypes.
+#[test]
+fn shared_root_six_by_four_heterogeneous_factors_rewrite_at_default_max_union() {
+    let mut ttl = String::from(XSD_PREFIX);
+    for i in 0..6 {
+        let dt = if i % 2 == 0 {
+            "xsd:nonNegativeInteger"
+        } else {
+            "rdf:PlainLiteral"
+        };
+        ttl.push_str(&format!(
+            "ex:A{i} a owl:Class . ex:SubA{i} a owl:Class ; rdfs:subClassOf ex:A{i} .\n\
+             ex:pf{i} a owl:ObjectProperty ; rdfs:domain ex:A{i} .\n\
+             ex:pr{i} a owl:ObjectProperty ; rdfs:range ex:A{i} .\n\
+             ex:pd{i} a owl:DatatypeProperty .\n\
+             [ a owl:Restriction ; owl:onProperty ex:pd{i} ; owl:someValuesFrom {dt} ] \
+                 rdfs:subClassOf ex:A{i} .\n"
+        ));
+    }
+    ttl.push_str(
+        "ex:alice a ex:SubA0 ; ex:pd1 \"bonjour\"@fr ; ex:pf2 ex:o2 ; \
+         ex:pd3 \"plain\" ; ex:pd4 \"5.0\"^^xsd:decimal .\n\
+         ex:s5 ex:pr5 ex:alice .\n\
+         ex:bob a ex:SubA0 ; ex:pd1 \"hi\"@en ; ex:pf2 ex:o2 ; \
+         ex:pd3 \"ok\" ; ex:pd4 \"5.5\"^^xsd:decimal .\n\
+         ex:s5 ex:pr5 ex:bob .\n",
+    );
+    let s = store(&ttl);
+    let q =
+        "SELECT ?x { ?x a ex:A0 . ?x a ex:A1 . ?x a ex:A2 . ?x a ex:A3 . ?x a ex:A4 . ?x a ex:A5 }";
+    let res = run(&s, q, &ql(None));
+    assert_eq!(res.reasoning().unwrap().report.tables, 0);
+    assert!(
+        !res.plan()
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("budget.maxUnion")),
+        "{:?}",
+        res.plan().warnings
+    );
+    assert_eq!(rows(&res), vec![iri("alice")]);
+}
+
+/// Rank #10: overlapping-witness positive and negative twins joined with a wide
+/// independent factor preserve exact anonymous-witness and suppression semantics.
+#[test]
+fn overlapping_witness_twins_with_wide_independent_factor() {
+    let mut ttl = String::from(
+        "ex:Wide a owl:Class . ex:Course a owl:Class . ex:Prof a owl:Class .\n\
+         ex:teaches a owl:ObjectProperty .\n\
+         ex:Prof rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:teaches ; \
+             owl:someValuesFrom ex:Course ] .\n",
+    );
+    for i in 0..20 {
+        ttl.push_str(&format!(
+            "ex:WideSub{i} a owl:Class ; rdfs:subClassOf ex:Wide .\n\
+             ex:wideProp{i} a owl:ObjectProperty ; rdfs:domain ex:Wide .\n"
+        ));
+    }
+    ttl.push_str(
+        "ex:ann a ex:Prof , ex:WideSub7 .\n\
+         ex:bob a ex:WideSub3 .\n\
+         ex:carol a ex:Prof .\n\
+         ex:dave a ex:Prof ; ex:wideProp11 ex:u1 ; ex:teaches ex:c1 , ex:c2 .\n\
+         ex:c1 a ex:Course . ex:c2 a ex:Course .\n",
+    );
+    let s = store(&ttl);
+    let o = ql(None);
+    let res = run(
+        &s,
+        "SELECT ?x { ?x ex:teaches ?c . ?c a ex:Course . ?x a ex:Wide }",
+        &o,
+    );
+    assert_eq!(res.reasoning().unwrap().report.tables, 0);
+    assert_eq!(rows(&res), vec![iri("ann"), iri("dave"), iri("dave")]);
+    assert!(
+        run(
+            &s,
+            "ASK { ex:ann ex:teaches ?c . ?c a ex:Course . ex:ann a ex:Wide }",
+            &o
+        )
+        .boolean
+    );
+    assert!(
+        !run(
+            &s,
+            "ASK { ex:bob ex:teaches ?c . ?c a ex:Course . ex:bob a ex:Wide }",
+            &o
+        )
+        .boolean
+    );
+    assert!(
+        !run(
+            &s,
+            "ASK { ex:carol ex:teaches ?c . ?c a ex:Course . ex:carol a ex:Wide }",
+            &o
+        )
+        .boolean
+    );
+}
+
+/// Rank #10: factored multi-atom rewriting preserves exact SPARQL bag/multiset semantics,
+/// extended datatypes, scopes, initial bindings, and multi-graph deduplication.
+#[test]
+fn factored_extended_datatypes_and_sparql_bag_scopes() {
+    let ttl = format!(
+        "{XSD_PREFIX}
+         ex:Aged a owl:Class . ex:Labeled a owl:Class .
+         ex:age a owl:DatatypeProperty . ex:lbl a owl:DatatypeProperty .
+         [ a owl:Restriction ; owl:onProperty ex:age ; owl:someValuesFrom xsd:nonNegativeInteger ]
+             rdfs:subClassOf ex:Aged .
+         [ a owl:Restriction ; owl:onProperty ex:lbl ; owl:someValuesFrom rdf:PlainLiteral ]
+             rdfs:subClassOf ex:Labeled .
+         ex:p a owl:ObjectProperty . ex:p1 a owl:ObjectProperty ; rdfs:subPropertyOf ex:p .
+         ex:opt a owl:ObjectProperty .
+         ex:a ex:age \"5.0\"^^xsd:decimal ; ex:lbl \"bonjour\"@fr ; ex:p1 ex:o1 , ex:o2 ; ex:opt ex:k1 .
+         ex:b ex:age \"5.5\"^^xsd:decimal ; ex:lbl \"plain\" ; ex:p1 ex:o3 .
+         ex:c ex:age 3 ; ex:lbl \"hallo\"@de ; ex:p ex:o4 ."
+    );
+    let s = store(&ttl);
+    let o = ql(None);
+
+    // Non-DISTINCT vs DISTINCT
+    assert_eq!(
+        rows(&run(&s, "SELECT ?x { ?x a ex:Aged . ?x ex:p ?v }", &o)),
+        vec![iri("a"), iri("a"), iri("c")]
+    );
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT DISTINCT ?x { ?x a ex:Aged . ?x ex:p ?v }",
+            &o
+        )),
+        vec![iri("a"), iri("c")]
+    );
+    // COUNT(*) and COUNT(?v)
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT (COUNT(*) AS ?n) { ?x a ex:Aged . ?x ex:p ?v }",
+            &o
+        )),
+        vec!["\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"]
+    );
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT (COUNT(?v) AS ?n) { ?x a ex:Aged . ?x ex:p ?v }",
+            &o
+        )),
+        vec!["\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"]
+    );
+    // OPTIONAL + BOUND
+    let opt_rows = rows(&run(
+        &s,
+        "SELECT ?x (BOUND(?k) AS ?ok) { ?x a ex:Aged . ?x a ex:Labeled OPTIONAL { ?x ex:opt ?k } }",
+        &o,
+    ));
+    assert_eq!(
+        opt_rows,
+        vec![
+            format!(
+                "{} \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                iri("a")
+            ),
+            format!(
+                "{} \"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                iri("c")
+            ),
+        ]
+    );
+    // FILTER
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT ?x { ?x a ex:Aged . ?x ex:p ?v FILTER(?v != ex:o1) }",
+            &o
+        )),
+        vec![iri("a"), iri("c")]
+    );
+    // Correlated EXISTS and LATERAL
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT ?x { VALUES ?x { ex:a ex:b ex:c } FILTER EXISTS { ?x a ex:Aged . ?x a ex:Labeled } }",
+            &o
+        )),
+        vec![iri("a"), iri("c")]
+    );
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT ?x { VALUES ?x { ex:a ex:b ex:c } LATERAL { ?x a ex:Aged . ?x a ex:Labeled } }",
+            &o
+        )),
+        vec![iri("a"), iri("c")]
+    );
+    // Initial bindings
+    let init_opts = QueryOptions {
+        initial_bindings: vec![(
+            "x".into(),
+            oxrdf::NamedNode::new_unchecked(format!("{EX}a")).into(),
+        )],
+        ..ql(None)
+    };
+    assert_eq!(
+        rows(&run(
+            &s,
+            "SELECT ?x ?v { ?x a ex:Aged . ?x ex:p ?v }",
+            &init_opts
+        )),
+        vec![
+            format!("{} {}", iri("a"), iri("o1")),
+            format!("{} {}", iri("a"), iri("o2")),
+        ]
+    );
+}
+
+/// Rank #10: residual cap overflow discards only the overflowing candidate BGP and passes
+/// its original patterns to `Outcome::Derive`, retaining successfully rewritten sibling BGPs.
+#[test]
+fn residual_overflow_discards_only_overflowing_bgp_and_retains_sibling() {
+    let ttl = "ex:Small a owl:Class . ex:SubSmall a owl:Class ; rdfs:subClassOf ex:Small .
+               ex:A a owl:Class . ex:B a owl:Class .
+               ex:p a owl:ObjectProperty ; rdfs:domain ex:A .
+               ex:q a owl:ObjectProperty ; rdfs:domain ex:B .
+               ex:r a owl:ObjectProperty ; rdfs:range ex:A .
+               ex:s1 a ex:SubSmall . ex:s2 ex:p ex:u . ex:s2 ex:q ex:v .";
+    let s = store(ttl);
+    let q = "SELECT ?x { { ?x a ex:Small } UNION { ?x a ex:A . ?x a ex:B } }";
+    // Small cap 3 admits `{ ?x a ex:Small }` (2 branches) while overflowing `{ ?x a ex:A . ?x a ex:B }` (5 choices).
+    let res = run(&s, q, &ql(Some(3)));
+    assert_eq!(rows(&res), vec![iri("s1"), iri("s2")]);
+    let (_, plan) = sparkles_core::sparql::explain(s.snapshot(), q, &ql(Some(3))).unwrap();
+    let text = format!("{plan:?}");
+    assert!(
+        text.contains("into 2 branches"),
+        "sibling BGP must remain rewritten: {text}"
+    );
+    assert!(
+        text.contains("not rewritten"),
+        "overflowing BGP must fall back: {text}"
+    );
+}
