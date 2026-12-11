@@ -198,12 +198,13 @@ impl Reserve {
 /// Execution policy for counted-proxy symbolic cardinality mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CountedMode {
-    /// Automatically enable symbolic counted mode when admitted and a bound exceeds `LEAST`.
+    /// Automatically enable symbolic counted mode when at least one counted-eligible role
+    /// component has a counted cardinality restriction (`n > 0`).
     Auto,
     /// Force the legacy explicit `<= 32` tableau path.
     #[cfg(test)]
     ExplicitOnly,
-    /// Force symbolic counted mode whenever the module is admitted to the forward fragment.
+    /// Force symbolic counted mode whenever at least one component is admitted.
     #[cfg(test)]
     CountedOnly,
 }
@@ -244,10 +245,17 @@ struct ToldInfo {
 /// Pre-absorption profile for symbolic counted-proxy mode.
 #[derive(Clone, Debug, Default)]
 struct CountedProfile {
-    /// Whether the module lies in the conservatively admitted forward object fragment.
+    /// Whether at least one role component is admitted to counted-proxy mode under the
+    /// module-level soundness invariants.
     admitted: bool,
-    /// Whether symbolic counted-proxy mode is active for this `Kb`.
+    /// Whether symbolic counted-proxy mode is active for at least one role component in this `Kb`.
     active: bool,
+    /// Whether every forward object property component in the module is counted-eligible.
+    /// When `false` and `active` is `true`, non-counted roles use the standard tableau path.
+    all_counted: bool,
+    /// Per forward object property (`r / 2`) counted eligibility (`true` only when `active` is
+    /// `true` and the property's connected component is counted-eligible).
+    counted_role: Vec<bool>,
     /// Connected components of forward object properties.
     role_components: Vec<RoleComponent>,
     /// Map from forward property index `r / 2` to component index in `role_components`.
@@ -260,6 +268,26 @@ struct CountedProfile {
     told_types: ToldInfo,
     /// Whether the module mentions any individuals or nominals (`ObjectOneOf`/`ObjectHasValue`).
     has_nominals: bool,
+}
+
+impl CountedProfile {
+    /// Whether role ID `r` is a forward role belonging to an active counted-eligible component.
+    #[inline]
+    fn is_counted_role(&self, r: u32) -> bool {
+        self.active
+            && r.is_multiple_of(2)
+            && self
+                .counted_role
+                .get((r / 2) as usize)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    /// Whether any role in this `Kb` uses the standard explicit tableau rules.
+    #[inline]
+    fn has_non_counted_roles(&self) -> bool {
+        !self.active || !self.all_counted
+    }
 }
 
 /// The module as the tableau reads it.
@@ -788,7 +816,8 @@ impl Kb {
                 let (Some(r), Some(f)) = (self.role(p), filler(self, f, left)?) else {
                     return Ok(None);
                 };
-                if (!self.counted.active && *n > LEAST) || (*n >= 2 && !self.simple(r)) {
+                if (!self.counted.is_counted_role(r) && *n > LEAST) || (*n >= 2 && !self.simple(r))
+                {
                     return Ok(None);
                 }
                 self.least(u64::from(*n), r, f, s)?
@@ -797,7 +826,8 @@ impl Kb {
                 let (Some(r), Some(f)) = (self.role(p), filler(self, f, left)?) else {
                     return Ok(None);
                 };
-                if (!self.counted.active && *n >= LEAST) || (*n >= 1 && !self.simple(r)) {
+                if (!self.counted.is_counted_role(r) && *n >= LEAST) || (*n >= 1 && !self.simple(r))
+                {
                     return Ok(None);
                 }
                 self.most(u64::from(*n), r, f, s)?
@@ -806,7 +836,8 @@ impl Kb {
                 let (Some(r), Some(f)) = (self.role(p), filler(self, f, left)?) else {
                     return Ok(None);
                 };
-                if (!self.counted.active && *n >= LEAST) || (*n >= 1 && !self.simple(r)) {
+                if (!self.counted.is_counted_role(r) && *n >= LEAST) || (*n >= 1 && !self.simple(r))
+                {
                     return Ok(None);
                 }
                 let least = self.least(u64::from(*n), r, f, s)?;
@@ -1026,7 +1057,7 @@ impl Kb {
             };
             let mut others = parts;
             others.remove(at);
-            if self.counted.active && r.is_multiple_of(2) {
+            if self.counted.is_counted_role(r) {
                 if f == BOT {
                     let rest = self.or(others, s)?;
                     self.mem
@@ -1920,10 +1951,9 @@ impl Kb {
                     taken
                 }
                 K::ObjectPropertyDomain(p, c) => {
-                    if self.counted.active {
-                        let Some(r) = self.role(p) else {
-                            return Ok(None);
-                        };
+                    if let Some(r) = self.role(p)
+                        && self.counted.is_counted_role(r)
+                    {
                         let mut left = EXPR_NODES;
                         let Some(con) = self.concept(c, &mut left, s)? else {
                             return Ok(None);
@@ -1945,10 +1975,9 @@ impl Kb {
                     }
                 }
                 K::ObjectPropertyRange(p, c) => {
-                    if self.counted.active {
-                        let Some(r) = self.role(p) else {
-                            return Ok(None);
-                        };
+                    if let Some(r) = self.role(p)
+                        && self.counted.is_counted_role(r)
+                    {
                         let mut left = EXPR_NODES;
                         let Some(con) = self.concept(c, &mut left, s)? else {
                             return Ok(None);
@@ -2102,25 +2131,120 @@ impl Kb {
         Ok(Some(()))
     }
 
-    /// Inspects source axioms and the role hierarchy before class-axiom absorption to decide
-    /// symbolic counted-proxy admission and collect connected role components + told facts.
+    /// Inspects source axioms and the role hierarchy before class-axiom absorption to partition
+    /// object properties into connected components, decide per-component counted-proxy admission,
+    /// and collect told facts.
     fn build_counted_profile(
         &mut self,
         module: &[&K],
         mode: CountedMode,
         s: &Scratch<'_>,
     ) -> Result<Option<()>, Error> {
-        let mut admitted = true;
-        let mut has_large_card = false;
-        let mut has_nominals = !self.individuals.is_empty();
+        let nprops = self.properties.len();
+        let temp_bytes = nprops.saturating_mul(
+            2 * size_of::<usize>() + size_of::<u8>() + 3 * size_of::<bool>() + size_of::<u32>(),
+        );
+        self.mem.need(temp_bytes, s)?;
 
-        // Any transitive, chained, or reflexive role excludes symbolic mode.
-        if self.transitive.iter().any(|&t| t)
-            || self.has_chain.iter().any(|&c| c)
-            || self.reflexive.iter().any(|&r| r)
-        {
-            admitted = false;
+        let mut uf_parent: Vec<usize> = Vec::with_capacity(nprops);
+        for p in 0..nprops {
+            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
+            }
+            uf_parent.push(p);
         }
+        let mut uf_rank: Vec<u8> = vec![0; nprops];
+        let mut role_ineligible: Vec<bool> = vec![false; nprops];
+        let mut role_has_card: Vec<bool> = vec![false; nprops];
+
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            let mut root = x;
+            while parent[root] != root {
+                root = parent[root];
+            }
+            while parent[x] != root {
+                let next = parent[x];
+                parent[x] = root;
+                x = next;
+            }
+            root
+        }
+        fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
+            let ra = uf_find(parent, a);
+            let rb = uf_find(parent, b);
+            if ra == rb {
+                return;
+            }
+            if rank[ra] < rank[rb] {
+                parent[ra] = rb;
+            } else if rank[ra] > rank[rb] {
+                parent[rb] = ra;
+            } else {
+                parent[rb] = ra;
+                rank[ra] = rank[ra].saturating_add(1);
+            }
+        }
+
+        // Partition roles connected by hierarchy (`sup`, which already includes
+        // `SubObjectPropertyOf`, `EquivalentObjectProperties`, `InverseObjectProperties`,
+        // `SymmetricObjectProperty`) and `disjoint_roles`, and mark transitive, chained,
+        // reflexive, or inverse-linked roles ineligible.
+        let mut polls = 0usize;
+        for (p, ineligible) in role_ineligible.iter_mut().enumerate() {
+            polls += 1;
+            if polls.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
+            }
+            let fwd = 2 * p;
+            let inv_r = fwd + 1;
+            if self.transitive[fwd]
+                || self.transitive[inv_r]
+                || self.has_chain[fwd]
+                || self.has_chain[inv_r]
+                || self.reflexive[fwd]
+                || self.reflexive[inv_r]
+            {
+                *ineligible = true;
+            }
+            for &u in self.sup[fwd].iter() {
+                polls += 1;
+                if polls.is_multiple_of(32) && !s.spend(32)? {
+                    return Ok(None);
+                }
+                if !u.is_multiple_of(2) {
+                    *ineligible = true;
+                }
+                uf_union(&mut uf_parent, &mut uf_rank, p, (u / 2) as usize);
+            }
+            for &u in self.sup[inv_r].iter() {
+                polls += 1;
+                if polls.is_multiple_of(32) && !s.spend(32)? {
+                    return Ok(None);
+                }
+                uf_union(&mut uf_parent, &mut uf_rank, p, (u / 2) as usize);
+            }
+            for &d in self.disjoint_roles[fwd].iter() {
+                polls += 1;
+                if polls.is_multiple_of(32) && !s.spend(32)? {
+                    return Ok(None);
+                }
+                if !d.is_multiple_of(2) {
+                    *ineligible = true;
+                }
+                uf_union(&mut uf_parent, &mut uf_rank, p, (d / 2) as usize);
+            }
+            for &d in self.disjoint_roles[inv_r].iter() {
+                polls += 1;
+                if polls.is_multiple_of(32) && !s.spend(32)? {
+                    return Ok(None);
+                }
+                uf_union(&mut uf_parent, &mut uf_rank, p, (d / 2) as usize);
+            }
+        }
+
+        let mut has_nominals = !self.individuals.is_empty();
+        let mut has_tbox_nominals = false;
+        let mut module_unknown_role = false;
 
         let is_top_sub = |ax: &K| {
             matches!(
@@ -2134,10 +2258,28 @@ impl Kb {
             )
         };
 
+        let prop_of = |p: &ObjectPropertyExpression| -> Option<usize> {
+            self.properties
+                .get(p.named())
+                .copied()
+                .map(|id| id as usize)
+        };
+        let mark_ineligible = |p: &ObjectPropertyExpression,
+                               role_ineligible: &mut [bool],
+                               module_unknown_role: &mut bool| {
+            if let Some(pid) = prop_of(p) {
+                role_ineligible[pid] = true;
+            } else {
+                *module_unknown_role = true;
+            }
+        };
+
         let scan_expr = |root: &C,
-                         admitted: &mut bool,
-                         has_large_card: &mut bool,
-                         has_nominals: &mut bool|
+                         role_ineligible: &mut [bool],
+                         role_has_card: &mut [bool],
+                         has_nominals: &mut bool,
+                         has_tbox_nominals: &mut bool,
+                         module_unknown_role: &mut bool|
          -> Result<Option<()>, Error> {
             let mut stack: Vec<&C> = vec![root];
             let mut left = EXPR_NODES;
@@ -2165,43 +2307,39 @@ impl Kb {
                     C::ObjectComplementOf(c) => stack.push(c),
                     C::ObjectOneOf(_) => {
                         *has_nominals = true;
+                        *has_tbox_nominals = true;
                     }
                     C::ObjectHasValue(p, _) => {
                         *has_nominals = true;
+                        *has_tbox_nominals = true;
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                            *admitted = false;
+                            mark_ineligible(p, role_ineligible, module_unknown_role);
                         }
                     }
                     C::ObjectSomeValuesFrom(p, f) | C::ObjectAllValuesFrom(p, f) => {
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                            *admitted = false;
+                            mark_ineligible(p, role_ineligible, module_unknown_role);
                         }
                         stack.push(f);
                     }
-                    C::ObjectMinCardinality(n, p, f) => {
+                    C::ObjectMinCardinality(n, p, f)
+                    | C::ObjectMaxCardinality(n, p, f)
+                    | C::ObjectExactCardinality(n, p, f) => {
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                            *admitted = false;
-                        }
-                        if *n > LEAST {
-                            *has_large_card = true;
+                            mark_ineligible(p, role_ineligible, module_unknown_role);
+                        } else if *n > 0 {
+                            if let Some(pid) = prop_of(p) {
+                                role_has_card[pid] = true;
+                            } else {
+                                *module_unknown_role = true;
+                            }
                         }
                         if let Some(f) = f {
                             stack.push(f);
                         }
                     }
-                    C::ObjectMaxCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f) => {
-                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                            *admitted = false;
-                        }
-                        if *n >= LEAST {
-                            *has_large_card = true;
-                        }
-                        if let Some(f) = f {
-                            stack.push(f);
-                        }
-                    }
-                    C::ObjectHasSelf(_) => {
-                        *admitted = false;
+                    C::ObjectHasSelf(p) => {
+                        mark_ineligible(p, role_ineligible, module_unknown_role);
                     }
                 }
             }
@@ -2216,59 +2354,122 @@ impl Kb {
                 continue;
             }
             match ax {
-                K::InverseObjectProperties(..)
-                | K::SymmetricObjectProperty(..)
-                | K::InverseFunctionalObjectProperty(..)
-                | K::TransitiveObjectProperty(..)
-                | K::ReflexiveObjectProperty(..) => {
-                    admitted = false;
+                K::InverseObjectProperties(a, b) => {
+                    mark_ineligible(a, &mut role_ineligible, &mut module_unknown_role);
+                    mark_ineligible(b, &mut role_ineligible, &mut module_unknown_role);
+                    if let (Some(pa), Some(pb)) = (prop_of(a), prop_of(b)) {
+                        uf_union(&mut uf_parent, &mut uf_rank, pa, pb);
+                    }
+                }
+                K::SymmetricObjectProperty(p)
+                | K::InverseFunctionalObjectProperty(p)
+                | K::TransitiveObjectProperty(p)
+                | K::ReflexiveObjectProperty(p) => {
+                    mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
                 }
                 K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ch), sup) => {
-                    if ch.len() >= 2
-                        || matches!(sup, ObjectPropertyExpression::InverseOf(_))
-                        || ch
-                            .iter()
-                            .any(|p| matches!(p, ObjectPropertyExpression::InverseOf(_)))
-                    {
-                        admitted = false;
+                    let sup_pid = prop_of(sup);
+                    let mut has_inv = matches!(sup, ObjectPropertyExpression::InverseOf(_));
+                    for (ci, w) in ch.iter().enumerate() {
+                        if ci > 0 && ci.is_multiple_of(32) && !s.spend(32)? {
+                            return Ok(None);
+                        }
+                        if matches!(w, ObjectPropertyExpression::InverseOf(_)) {
+                            has_inv = true;
+                        }
+                        if let (Some(sp), Some(wp)) = (sup_pid, prop_of(w)) {
+                            uf_union(&mut uf_parent, &mut uf_rank, sp, wp);
+                        }
+                    }
+                    if ch.len() >= 2 || has_inv {
+                        mark_ineligible(sup, &mut role_ineligible, &mut module_unknown_role);
+                        for (ci, w) in ch.iter().enumerate() {
+                            if ci > 0 && ci.is_multiple_of(32) && !s.spend(32)? {
+                                return Ok(None);
+                            }
+                            mark_ineligible(w, &mut role_ineligible, &mut module_unknown_role);
+                        }
                     }
                 }
                 K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(sub), sup) => {
+                    if let (Some(pa), Some(pb)) = (prop_of(sub), prop_of(sup)) {
+                        uf_union(&mut uf_parent, &mut uf_rank, pa, pb);
+                    }
                     if matches!(sub, ObjectPropertyExpression::InverseOf(_))
                         || matches!(sup, ObjectPropertyExpression::InverseOf(_))
                     {
-                        admitted = false;
+                        mark_ineligible(sub, &mut role_ineligible, &mut module_unknown_role);
+                        mark_ineligible(sup, &mut role_ineligible, &mut module_unknown_role);
                     }
                 }
                 K::EquivalentObjectProperties(ps) => {
-                    if ps
-                        .iter()
-                        .any(|p| matches!(p, ObjectPropertyExpression::InverseOf(_)))
-                    {
-                        admitted = false;
+                    let mut first_pid: Option<usize> = None;
+                    let mut has_inv = false;
+                    for (pi, p) in ps.iter().enumerate() {
+                        if pi > 0 && pi.is_multiple_of(32) && !s.spend(32)? {
+                            return Ok(None);
+                        }
+                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
+                            has_inv = true;
+                        }
+                        if let Some(pid) = prop_of(p) {
+                            if let Some(fp) = first_pid {
+                                uf_union(&mut uf_parent, &mut uf_rank, fp, pid);
+                            } else {
+                                first_pid = Some(pid);
+                            }
+                        }
+                    }
+                    if has_inv {
+                        for p in ps {
+                            mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
+                        }
                     }
                 }
                 K::DisjointObjectProperties(ps) => {
-                    if ps
-                        .iter()
-                        .any(|p| matches!(p, ObjectPropertyExpression::InverseOf(_)))
-                    {
-                        admitted = false;
+                    let mut first_pid: Option<usize> = None;
+                    let mut has_inv = false;
+                    for (pi, p) in ps.iter().enumerate() {
+                        if pi > 0 && pi.is_multiple_of(32) && !s.spend(32)? {
+                            return Ok(None);
+                        }
+                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
+                            has_inv = true;
+                        }
+                        if let Some(pid) = prop_of(p) {
+                            if let Some(fp) = first_pid {
+                                uf_union(&mut uf_parent, &mut uf_rank, fp, pid);
+                            } else {
+                                first_pid = Some(pid);
+                            }
+                        }
+                    }
+                    if has_inv {
+                        for p in ps.iter() {
+                            mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
+                        }
                     }
                 }
                 K::FunctionalObjectProperty(p)
                 | K::IrreflexiveObjectProperty(p)
                 | K::AsymmetricObjectProperty(p) => {
                     if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                        admitted = false;
+                        mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
                     }
                 }
                 K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
                     if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                        admitted = false;
+                        mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
                     }
-                    if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                        .is_none()
+                    if scan_expr(
+                        c,
+                        &mut role_ineligible,
+                        &mut role_has_card,
+                        &mut has_nominals,
+                        &mut has_tbox_nominals,
+                        &mut module_unknown_role,
+                    )?
+                    .is_none()
                     {
                         return Ok(None);
                     }
@@ -2276,22 +2477,43 @@ impl Kb {
                 K::ObjectPropertyAssertion(p, ..) | K::NegativeObjectPropertyAssertion(p, ..) => {
                     has_nominals = true;
                     if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                        admitted = false;
+                        mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
                     }
                 }
                 K::SubClassOf(l, r) => {
-                    if scan_expr(l, &mut admitted, &mut has_large_card, &mut has_nominals)?
+                    if scan_expr(
+                        l,
+                        &mut role_ineligible,
+                        &mut role_has_card,
+                        &mut has_nominals,
+                        &mut has_tbox_nominals,
+                        &mut module_unknown_role,
+                    )?
+                    .is_none()
+                        || scan_expr(
+                            r,
+                            &mut role_ineligible,
+                            &mut role_has_card,
+                            &mut has_nominals,
+                            &mut has_tbox_nominals,
+                            &mut module_unknown_role,
+                        )?
                         .is_none()
-                        || scan_expr(r, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                            .is_none()
                     {
                         return Ok(None);
                     }
                 }
                 K::EquivalentClasses(cs) => {
                     for c in cs {
-                        if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                            .is_none()
+                        if scan_expr(
+                            c,
+                            &mut role_ineligible,
+                            &mut role_has_card,
+                            &mut has_nominals,
+                            &mut has_tbox_nominals,
+                            &mut module_unknown_role,
+                        )?
+                        .is_none()
                         {
                             return Ok(None);
                         }
@@ -2299,8 +2521,15 @@ impl Kb {
                 }
                 K::DisjointClasses(cs) => {
                     for c in cs.as_slice() {
-                        if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                            .is_none()
+                        if scan_expr(
+                            c,
+                            &mut role_ineligible,
+                            &mut role_has_card,
+                            &mut has_nominals,
+                            &mut has_tbox_nominals,
+                            &mut module_unknown_role,
+                        )?
+                        .is_none()
                         {
                             return Ok(None);
                         }
@@ -2308,24 +2537,45 @@ impl Kb {
                 }
                 K::DisjointUnion(_, cs) => {
                     for c in cs {
-                        if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                            .is_none()
+                        if scan_expr(
+                            c,
+                            &mut role_ineligible,
+                            &mut role_has_card,
+                            &mut has_nominals,
+                            &mut has_tbox_nominals,
+                            &mut module_unknown_role,
+                        )?
+                        .is_none()
                         {
                             return Ok(None);
                         }
                     }
                 }
                 K::DataPropertyDomain(_, c) => {
-                    if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                        .is_none()
+                    if scan_expr(
+                        c,
+                        &mut role_ineligible,
+                        &mut role_has_card,
+                        &mut has_nominals,
+                        &mut has_tbox_nominals,
+                        &mut module_unknown_role,
+                    )?
+                    .is_none()
                     {
                         return Ok(None);
                     }
                 }
                 K::ClassAssertion(c, _) => {
                     has_nominals = true;
-                    if scan_expr(c, &mut admitted, &mut has_large_card, &mut has_nominals)?
-                        .is_none()
+                    if scan_expr(
+                        c,
+                        &mut role_ineligible,
+                        &mut role_has_card,
+                        &mut has_nominals,
+                        &mut has_tbox_nominals,
+                        &mut module_unknown_role,
+                    )?
+                    .is_none()
                     {
                         return Ok(None);
                     }
@@ -2337,8 +2587,62 @@ impl Kb {
             }
         }
 
+        // Assign deterministic component IDs and compute per-component counted eligibility.
+        let mut root_to_comp: Vec<u32> = vec![u32::MAX; nprops];
+        let mut comp_sizes: Vec<usize> = Vec::with_capacity(nprops);
+        let mut comp_eligible: Vec<bool> = Vec::with_capacity(nprops);
+        for (p, &ineligible) in role_ineligible.iter().enumerate() {
+            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
+            }
+            let root = uf_find(&mut uf_parent, p);
+            let cid = if root_to_comp[root] == u32::MAX {
+                let id = comp_sizes.len() as u32;
+                root_to_comp[root] = id;
+                comp_sizes.push(0);
+                comp_eligible.push(true);
+                id
+            } else {
+                root_to_comp[root]
+            };
+            comp_sizes[cid as usize] += 1;
+            if ineligible {
+                comp_eligible[cid as usize] = false;
+            }
+        }
+
+        let all_eligible = !module_unknown_role && comp_eligible.iter().all(|&e| e);
+        let any_eligible = !module_unknown_role && comp_eligible.iter().any(|&e| e);
+        // Pure forward-only modules admit nominals via anchor slots. Mixed modules (which also
+        // contain transitive/inverse/chained/reflexive/symmetric/IFP/Self components) require no
+        // TBox nominals (`ObjectOneOf` / `ObjectHasValue`) so every counted proxy subtree unravels
+        // independently without sharing nominal targets across copies.
+        let admitted = if all_eligible {
+            true
+        } else if has_tbox_nominals {
+            false
+        } else {
+            any_eligible
+        };
+
+        let mut has_eligible_card = false;
+        if admitted {
+            for (p, &has_card) in role_has_card.iter().enumerate() {
+                if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+                    return Ok(None);
+                }
+                if has_card {
+                    let cid = root_to_comp[uf_find(&mut uf_parent, p)] as usize;
+                    if comp_eligible[cid] {
+                        has_eligible_card = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         let active = match mode {
-            CountedMode::Auto => admitted && has_large_card,
+            CountedMode::Auto => admitted && has_eligible_card,
             #[cfg(test)]
             CountedMode::ExplicitOnly => false,
             #[cfg(test)]
@@ -2346,74 +2650,73 @@ impl Kb {
         };
         self.counted.admitted = admitted;
         self.counted.active = active;
+        self.counted.all_counted = active && all_eligible;
         self.counted.has_nominals = has_nominals;
 
         if !active {
+            drop((
+                uf_parent,
+                uf_rank,
+                role_ineligible,
+                role_has_card,
+                root_to_comp,
+                comp_sizes,
+                comp_eligible,
+            ));
+            self.mem.release(temp_bytes, s);
             return Ok(Some(()));
         }
 
-        // Build connected forward role components (via `sup` and `disjoint_roles`).
-        let nprops = self.properties.len();
-        self.mem.need(
-            nprops.saturating_mul(2 * size_of::<Vec<usize>>() + size_of::<u32>()),
-            s,
-        )?;
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nprops];
-        for p in 0..nprops {
-            let r = (2 * p) as u32;
-            for &u in self.sup[r as usize].iter() {
-                if u.is_multiple_of(2) {
-                    let q = (u / 2) as usize;
-                    if q != p {
-                        adj[p].push(q);
-                        adj[q].push(p);
-                    }
-                }
+        // Pre-admit retained component tables and per-role eligibility flags before allocating.
+        let ncomps = comp_sizes.len();
+        let retained_bytes = nprops
+            .saturating_mul(2 * size_of::<u32>() + size_of::<bool>())
+            .saturating_add(
+                ncomps.saturating_mul(size_of::<RoleComponent>() + size_of::<Vec<u32>>()),
+            );
+        self.mem.need(retained_bytes, s)?;
+
+        let mut comp_of: Vec<u32> = vec![0; nprops];
+        let mut counted_role: Vec<bool> = vec![false; nprops];
+        let mut member_vecs: Vec<Vec<u32>> = Vec::with_capacity(ncomps);
+        for (cid, &sz) in comp_sizes.iter().enumerate() {
+            if cid > 0 && cid.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
             }
-            for &d in self.disjoint_roles[r as usize].iter() {
-                if d.is_multiple_of(2) {
-                    let q = (d / 2) as usize;
-                    if q != p {
-                        adj[p].push(q);
-                        adj[q].push(p);
-                    }
-                }
-            }
+            member_vecs.push(Vec::with_capacity(sz));
         }
-        let mut comp_of = vec![u32::MAX; nprops];
-        let mut comps: Vec<RoleComponent> = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
-        for start in 0..nprops {
-            if comp_of[start] != u32::MAX {
-                continue;
+        for p in 0..nprops {
+            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
             }
-            let cid = comps.len() as u32;
-            comp_of[start] = cid;
-            stack.push(start);
-            let mut members: Vec<u32> = Vec::new();
-            while let Some(u) = stack.pop() {
-                if !s.spend(1 + adj[u].len())? {
-                    return Ok(None);
-                }
-                members.push((2 * u) as u32);
-                for &v in &adj[u] {
-                    if comp_of[v] == u32::MAX {
-                        comp_of[v] = cid;
-                        stack.push(v);
-                    }
-                }
+            let cid = root_to_comp[uf_find(&mut uf_parent, p)];
+            comp_of[p] = cid;
+            counted_role[p] = comp_eligible[cid as usize];
+            member_vecs[cid as usize].push((2 * p) as u32);
+        }
+        let mut comps: Vec<RoleComponent> = Vec::with_capacity(ncomps);
+        for (cid, members) in member_vecs.into_iter().enumerate() {
+            if cid > 0 && cid.is_multiple_of(32) && !s.spend(32)? {
+                return Ok(None);
             }
-            members.sort_unstable();
-            self.mem.need(
-                size_of::<RoleComponent>() + members.len() * size_of::<u32>(),
-                s,
-            )?;
             comps.push(RoleComponent {
                 roles: members.into_boxed_slice(),
             });
         }
         self.counted.role_components = comps;
         self.counted.role_comp_of = comp_of;
+        self.counted.counted_role = counted_role;
+
+        drop((
+            uf_parent,
+            uf_rank,
+            role_ineligible,
+            role_has_card,
+            root_to_comp,
+            comp_sizes,
+            comp_eligible,
+        ));
+        self.mem.release(temp_bytes, s);
 
         // Collect source-level told subclass and pairwise disjoint facts before absorption.
         let record_sub = |kb: &mut Self, lhs: &C, rhs: &C| -> Result<(), Error> {
@@ -4533,7 +4836,7 @@ impl Search<'_, '_, '_> {
                     for at in 0..n_lk {
                         let (u, r_inv, _) = self.st.nodes[x as usize].links[at];
                         let r = inv(r_inv);
-                        if r.is_multiple_of(2) && !self.st.nodes[u as usize].pruned {
+                        if self.kb.counted.is_counted_role(r) && !self.st.nodes[u as usize].pruned {
                             let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                             self.push_count_dirty(u, comp)?;
                         }
@@ -4541,13 +4844,14 @@ impl Search<'_, '_, '_> {
                     let n_sr = self.st.nodes[x as usize].self_roles.len();
                     for at in 0..n_sr {
                         let r = self.st.nodes[x as usize].self_roles[at].0;
-                        if r.is_multiple_of(2) {
+                        if self.kb.counted.is_counted_role(r) {
                             let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                             self.push_count_dirty(x, comp)?;
                         }
                     }
                 }
-            } else {
+            }
+            if self.kb.counted.has_non_counted_roles() {
                 self.push_dirty(x)?;
                 let parent = self.st.nodes[x as usize].parent;
                 if parent != u32::MAX {
@@ -4598,12 +4902,14 @@ impl Search<'_, '_, '_> {
         for &t in &new {
             let not_self = self.kb.intern(Con::NotSelfRole(t), self.s)?;
             if let Some(other) = self.dep_of(x, not_self) {
-                return Err(Stop::Clash(self.union(dep, other)?));
+                let d = self.union(dep, other)?;
+                return self.clash_on(x, d);
             }
             for at in 0..self.kb.disjoint_roles[t as usize].len() {
                 let u = self.kb.disjoint_roles[t as usize][at];
                 if let Some(other) = self.self_dep(x, u) {
-                    return Err(Stop::Clash(self.union(dep, other)?));
+                    let d = self.union(dep, other)?;
+                    return self.clash_on(x, d);
                 }
             }
             for at in 0..self.kb.range[t as usize].len() {
@@ -4646,16 +4952,19 @@ impl Search<'_, '_, '_> {
                 _ => {}
             }
         }
-        if !self.kb.counted.active {
-            self.push_dirty(x)?;
-        }
+        let mut non_counted = false;
         for &t in &new {
             self.fire_some_guards_for_edge(x, x, t, dep)?;
-            if self.kb.counted.active && t.is_multiple_of(2) {
+            if self.kb.counted.is_counted_role(t) {
                 self.fire_global_observers_for_edge(x, x, t, dep)?;
                 let comp = self.kb.counted.role_comp_of[(t / 2) as usize];
                 self.push_count_dirty(x, comp)?;
+            } else {
+                non_counted = true;
             }
+        }
+        if non_counted {
+            self.push_dirty(x)?;
         }
         Ok(())
     }
@@ -4883,7 +5192,7 @@ impl Search<'_, '_, '_> {
                         .some_guards
                         .insert(pos, (r, target, rest, dep));
                 }
-                if self.kb.counted.active && r.is_multiple_of(2) {
+                if self.kb.counted.is_counted_role(r) {
                     let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                     if self.st.nodes[x as usize]
                         .count_plans
@@ -4920,7 +5229,7 @@ impl Search<'_, '_, '_> {
                             self.add(y, next, d)?;
                         }
                     }
-                    if self.kb.counted.active && r.is_multiple_of(2) {
+                    if self.kb.counted.is_counted_role(r) {
                         let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                         if self.st.nodes[x as usize]
                             .count_plans
@@ -4958,14 +5267,14 @@ impl Search<'_, '_, '_> {
                     let dz = self.dep_of(z, q).unwrap_or(0);
                     let d = self.union(dep, dz)?;
                     self.add_edge(x, z, r, d)?;
-                    if self.kb.counted.active && r.is_multiple_of(2) {
+                    if self.kb.counted.is_counted_role(r) {
                         let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                         self.push_count_dirty(x, comp)?;
                     }
                 }
             }
             Con::Least(_, r, _) => {
-                if self.kb.counted.active && r.is_multiple_of(2) {
+                if self.kb.counted.is_counted_role(r) {
                     let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                     self.push_count_dirty(x, comp)?;
                 } else {
@@ -4973,7 +5282,7 @@ impl Search<'_, '_, '_> {
                 }
             }
             Con::Most(_, r, _) => {
-                if self.kb.counted.active && r.is_multiple_of(2) {
+                if self.kb.counted.is_counted_role(r) {
                     let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
                     self.push_count_dirty(x, comp)?;
                 } else {
@@ -5161,12 +5470,14 @@ impl Search<'_, '_, '_> {
             if self.kb.asymmetric[t as usize]
                 && let Some(other) = self.edge_dep(y, inv(t))
             {
-                return Err(Stop::Clash(self.union(dep, other)?));
+                let d = self.union(dep, other)?;
+                return self.clash_on(y, d);
             }
             for at in 0..self.kb.disjoint_roles[t as usize].len() {
                 let u = self.kb.disjoint_roles[t as usize][at];
                 if let Some(other) = self.edge_dep(y, u) {
-                    return Err(Stop::Clash(self.union(dep, other)?));
+                    let d = self.union(dep, other)?;
+                    return self.clash_on(y, d);
                 }
             }
             for at in 0..self.kb.range[t as usize].len() {
@@ -5180,8 +5491,10 @@ impl Search<'_, '_, '_> {
         }
         self.propagate_edge_universals(parent, y, &new, false, dep)?;
         self.propagate_edge_universals(y, parent, &new, true, dep)?;
-        self.push_dirty(parent)?;
-        self.push_dirty(y)?;
+        if self.kb.counted.has_non_counted_roles() {
+            self.push_dirty(parent)?;
+            self.push_dirty(y)?;
+        }
         Ok(())
     }
 
@@ -5216,12 +5529,14 @@ impl Search<'_, '_, '_> {
             if self.kb.asymmetric[t as usize]
                 && let Some(other) = self.link_dep(x, y, inv(t))
             {
-                return Err(Stop::Clash(self.union(dep, other)?));
+                let d = self.union(dep, other)?;
+                return self.clash_on(x, d);
             }
             for at in 0..self.kb.disjoint_roles[t as usize].len() {
                 let u = self.kb.disjoint_roles[t as usize][at];
                 if let Some(other) = self.link_dep(x, y, u) {
-                    return Err(Stop::Clash(self.union(dep, other)?));
+                    let d = self.union(dep, other)?;
+                    return self.clash_on(x, d);
                 }
             }
             for at in 0..self.kb.range[t as usize].len() {
@@ -5235,15 +5550,17 @@ impl Search<'_, '_, '_> {
         }
         self.propagate_edge_universals(x, y, &new, false, dep)?;
         self.propagate_edge_universals(y, x, &new, true, dep)?;
-        if self.kb.counted.active {
-            for &t in &new {
-                if t.is_multiple_of(2) {
-                    self.fire_global_observers_for_edge(x, y, t, dep)?;
-                    let comp = self.kb.counted.role_comp_of[(t / 2) as usize];
-                    self.push_count_dirty(x, comp)?;
-                }
+        let mut non_counted = false;
+        for &t in &new {
+            if self.kb.counted.is_counted_role(t) {
+                self.fire_global_observers_for_edge(x, y, t, dep)?;
+                let comp = self.kb.counted.role_comp_of[(t / 2) as usize];
+                self.push_count_dirty(x, comp)?;
+            } else {
+                non_counted = true;
             }
-        } else {
+        }
+        if non_counted {
             self.push_dirty(x)?;
             self.push_dirty(y)?;
         }
@@ -5354,7 +5671,7 @@ impl Search<'_, '_, '_> {
 
     fn set_distinct(&mut self, a: u32, b: u32, dep: u32) -> Result<(), Stop> {
         if a == b {
-            return Err(Stop::Clash(dep));
+            return self.clash_on(a, dep);
         }
         if self.st.nodes[a as usize].distinct.iter().any(|e| e.0 == b) {
             return Ok(());
@@ -5370,7 +5687,9 @@ impl Search<'_, '_, '_> {
         }
         let mut to_push: Vec<u32> = Vec::new();
         for &(c, _) in &self.st.nodes[u as usize].label {
-            if matches!(self.kb.cons[c as usize], Con::Least(..)) {
+            if let Con::Least(_, r, _) = self.kb.cons[c as usize]
+                && !self.kb.counted.is_counted_role(r)
+            {
                 to_push.push(c);
             }
         }
@@ -5389,7 +5708,11 @@ impl Search<'_, '_, '_> {
             return Ok(());
         }
         if let Some(d) = self.differ(y, z)? {
-            return Err(Stop::Clash(self.union(dep, d)?));
+            let mut d = self.union(dep, d)?;
+            if self.kb.counted.active {
+                d = self.proxy_chain_dep(y, d)?;
+            }
+            return self.clash_on(z, d);
         }
         // Choose canonical (victim, survivor): nominals absorb blockables; lower
         // (nom_level, id) nominals absorb higher ones; tree parents absorb children.
@@ -5458,7 +5781,12 @@ impl Search<'_, '_, '_> {
             let u = self.rep(u);
             let d = self.union(d, dep)?;
             if u == z {
-                return Err(Stop::Clash(d));
+                let d = if self.kb.counted.active {
+                    self.proxy_chain_dep(y, d)?
+                } else {
+                    d
+                };
+                return self.clash_on(z, d);
             }
             if !self.st.nodes[u as usize].pruned {
                 self.set_distinct(u, z, d)?;
@@ -5498,7 +5826,8 @@ impl Search<'_, '_, '_> {
             let u = self.rep(u);
             if self.kb.counted.active {
                 self.requeue_node_counted(u)?;
-            } else {
+            }
+            if self.kb.counted.has_non_counted_roles() {
                 self.requeue_node_leasts(u)?;
                 if !self.st.nodes[u as usize].pruned {
                     self.push_dirty(u)?;
@@ -5507,7 +5836,8 @@ impl Search<'_, '_, '_> {
         }
         if self.kb.counted.active {
             self.requeue_node_counted(z)?;
-        } else {
+        }
+        if self.kb.counted.has_non_counted_roles() {
             self.push_dirty(z)?;
         }
         Ok(())
@@ -5520,7 +5850,7 @@ impl Search<'_, '_, '_> {
         let mut comps: Vec<u32> = Vec::new();
         for &(c, _) in &self.st.nodes[u as usize].label {
             match self.kb.cons[c as usize] {
-                Con::Least(_, r, _) | Con::Most(_, r, _) if r.is_multiple_of(2) => {
+                Con::Least(_, r, _) | Con::Most(_, r, _) if self.kb.counted.is_counted_role(r) => {
                     comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
                 }
                 _ => {}
@@ -5530,7 +5860,7 @@ impl Search<'_, '_, '_> {
             comps.push(p.comp);
         }
         for &(_, r, _) in &self.st.nodes[u as usize].links {
-            if r.is_multiple_of(2) {
+            if self.kb.counted.is_counted_role(r) {
                 comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
             }
         }
@@ -6214,6 +6544,9 @@ impl Search<'_, '_, '_> {
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
+            if self.kb.counted.is_counted_role(r) {
+                continue;
+            }
             self.tick()?;
             // Per HKS 2006, prioritize the `NN`-rule over `≤`-merging at the same nominal.
             if is_nom
@@ -6252,7 +6585,7 @@ impl Search<'_, '_, '_> {
             }
             if !more {
                 match only {
-                    None => return Err(Stop::Clash(base)),
+                    None => return self.clash_on(x, base).map(|()| false),
                     Some(alt) => {
                         self.push_dirty(x)?;
                         self.apply(alt, base)?;
@@ -6273,11 +6606,19 @@ impl Search<'_, '_, '_> {
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
+            if self.kb.counted.is_counted_role(r) {
+                continue;
+            }
             self.tick()?;
             if q != TOP {
                 let not = self.kb.not(q, self.s)?;
                 if let Some((y, e)) = self.find_choose_neighbour(x, r, q, not)? {
                     let base = self.union(d0, e)?;
+                    let base = if self.kb.counted.active {
+                        self.proxy_chain_dep(x, base)?
+                    } else {
+                        base
+                    };
                     self.push_dirty(x)?;
                     self.choose(vec![Alt::Add(y, not), Alt::Add(y, q)], base)?;
                     return Ok(true);
@@ -6313,6 +6654,11 @@ impl Search<'_, '_, '_> {
                 let lo = existing.len().max(1) as u32;
                 let hi = n.min(u64::from(u32::MAX)) as u32;
                 let alts: Vec<Alt> = (lo..=hi).map(|m| Alt::NnRule(x, r, q, m)).collect();
+                let base = if self.kb.counted.active {
+                    self.proxy_chain_dep(x, base)?
+                } else {
+                    base
+                };
                 self.push_dirty(x)?;
                 self.choose(alts, base)?;
                 return Ok(true);
@@ -6328,6 +6674,9 @@ impl Search<'_, '_, '_> {
             let Con::Most(n, r, q) = self.kb.cons[c as usize] else {
                 continue;
             };
+            if self.kb.counted.is_counted_role(r) {
+                continue;
+            }
             self.tick()?;
             let Some((counted, mut base)) = self.collect_most_witnesses(x, r, q, n, d0)? else {
                 continue;
@@ -6353,6 +6702,14 @@ impl Search<'_, '_, '_> {
                     }
                     alts.push(self.merge_alt(x, parent, a, b));
                 }
+            }
+            let base = if self.kb.counted.active {
+                self.proxy_chain_dep(x, base)?
+            } else {
+                base
+            };
+            if alts.is_empty() {
+                return self.clash_on(x, base).map(|()| false);
             }
             self.push_dirty(x)?;
             self.choose(alts, base)?;
@@ -6623,7 +6980,7 @@ impl Search<'_, '_, '_> {
         r: u32,
         edge_dep: u32,
     ) -> Result<(), Stop> {
-        if !r.is_multiple_of(2) {
+        if !self.kb.counted.is_counted_role(r) {
             return Ok(());
         }
         let p = (r / 2) as usize;
@@ -6657,7 +7014,7 @@ impl Search<'_, '_, '_> {
             return Ok(());
         }
         let fire_on = |search: &mut Self, from: u32, r: u32, edge_dep: u32| -> Result<(), Stop> {
-            if !r.is_multiple_of(2) {
+            if !search.kb.counted.is_counted_role(r) {
                 return Ok(());
             }
             let p = (r / 2) as usize;
@@ -8691,11 +9048,13 @@ impl Search<'_, '_, '_> {
                 BlockState::Unblocked => {}
             }
 
-            // Collect all forward components touched by `x`'s label, plans, links, or self_roles.
+            // Collect all counted-eligible forward components touched by `x`'s label, plans, links, or self_roles.
             let mut comps: Vec<u32> = Vec::new();
             for &(c, _) in &self.st.nodes[x as usize].label {
                 match self.kb.cons[c as usize] {
-                    Con::Least(_, r, _) | Con::Most(_, r, _) if r.is_multiple_of(2) => {
+                    Con::Least(_, r, _) | Con::Most(_, r, _)
+                        if self.kb.counted.is_counted_role(r) =>
+                    {
                         comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
                     }
                     _ => {}
@@ -8705,12 +9064,12 @@ impl Search<'_, '_, '_> {
                 comps.push(p.comp);
             }
             for &(_, r, _) in &self.st.nodes[x as usize].links {
-                if r.is_multiple_of(2) {
+                if self.kb.counted.is_counted_role(r) {
                     comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
                 }
             }
             for &(r, _) in &self.st.nodes[x as usize].self_roles {
-                if r.is_multiple_of(2) {
+                if self.kb.counted.is_counted_role(r) {
                     comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
                 }
             }
@@ -8816,7 +9175,7 @@ impl Search<'_, '_, '_> {
             }
         }
         // Run deterministic at-most merges (e.g. functional properties) before branching on `Or`s
-        if !self.kb.counted.active {
+        if self.kb.counted.has_non_counted_roles() {
             while let Some(x) = self.st.dirty_det.pop() {
                 if !self.st.nodes[x as usize].pruned && self.most_det(x)? {
                     return Ok(false);
@@ -8862,9 +9221,15 @@ impl Search<'_, '_, '_> {
                             continue;
                         }
                         self.tombstone_least(i)?;
-                        let y = self.node(x)?;
-                        self.add(y, q, 0)?;
-                        self.link(y, r, 0)?;
+                        let dep = if self.kb.counted.active {
+                            self.proxy_chain_dep(x, 0)?
+                        } else {
+                            0
+                        };
+                        let y = self.alloc_node(x, false, 0)?;
+                        self.apply_global_with_dep(y, dep)?;
+                        self.add(y, q, dep)?;
+                        self.link(y, r, dep)?;
                         return Ok(false);
                     }
                     i += 1;
@@ -8952,58 +9317,7 @@ impl Search<'_, '_, '_> {
             self.choose(alts, dep)?;
             return Ok(false);
         }
-        if self.kb.counted.active {
-            // Shallowest-first / nominal-first counted-proxy solving, skipping blocked nodes.
-            if !self.st.count.dirty.is_empty() {
-                let mut block_map: Option<Vec<BlockState>> = None;
-                loop {
-                    let mut best_idx: Option<usize> = None;
-                    let mut best_key: (bool, u32, u32) = (true, u32::MAX, u32::MAX);
-                    let mut i = 0usize;
-                    while i < self.st.count.dirty.len() {
-                        let (raw_x, comp) = self.st.count.dirty[i];
-                        let x = self.rep(raw_x);
-                        if self.st.nodes[x as usize].pruned {
-                            self.take_count_dirty(i)?;
-                            continue;
-                        }
-                        let is_nom = self.st.nodes[x as usize].is_nominal;
-                        let can_be_blocked =
-                            !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
-                        if can_be_blocked {
-                            if block_map.is_none() {
-                                block_map = Some(self.blocking_map()?);
-                            }
-                            if let Some(bm) = &block_map
-                                && !matches!(bm[x as usize], BlockState::Unblocked)
-                            {
-                                self.st.count.used_blocking = true;
-                                i += 1;
-                                continue;
-                            }
-                        }
-                        let key = (!is_nom, x, comp);
-                        if key < best_key {
-                            best_key = key;
-                            best_idx = Some(i);
-                        }
-                        i += 1;
-                    }
-                    let Some(idx) = best_idx else {
-                        break;
-                    };
-                    let (raw_x, comp) = self.take_count_dirty(idx)?;
-                    if self.solve_counted(raw_x, comp)? {
-                        return Ok(false);
-                    }
-                }
-            }
-            if !self.verify_count_plan()? {
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-        if !self.st.dirty.is_empty() {
+        if self.kb.counted.has_non_counted_roles() && !self.st.dirty.is_empty() {
             let dirty_len = self.st.dirty.len();
             self.mem
                 .room(dirty_len.saturating_mul(size_of::<u32>()), self.s)?;
@@ -9032,90 +9346,146 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
-        // FIFO shallowest-first `≥`-rule: scan from `leasts_head` so nominal nodes and
-        // earlier tree depths expand first, maximizing pairwise anywhere blocking.
-        let mut blocked: Option<Vec<bool>> = None;
-        let mut i = self.st.leasts_head;
-        while i < self.st.leasts.len() {
-            let (x, c) = self.st.leasts[i];
-            if x == u32::MAX {
-                i += 1;
-                continue;
-            }
-            let Con::Least(n, r, q) = self.kb.cons[c as usize] else {
-                self.tombstone_least(i)?;
-                i += 1;
-                continue;
-            };
-            self.tick()?;
-            if self.st.nodes[x as usize].pruned {
-                self.tombstone_least(i)?;
-                i += 1;
-                continue;
-            }
-            let is_nom = self.st.nodes[x as usize].is_nominal;
-            if is_nom && !self.st.nodes[x as usize].links.is_empty() && blocked.is_none() {
-                blocked = Some(self.blocking()?);
-            }
-            let (sat, perm) = self.satisfied_status(x, n, r, q, blocked.as_deref())?;
-            if sat {
-                if perm {
-                    self.tombstone_least(i)?;
-                }
-                i += 1;
-                continue;
-            }
-            let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
-            if can_be_blocked {
-                if blocked.is_none() {
-                    blocked = Some(self.blocking()?);
-                }
-                if blocked.as_ref().is_some_and(|table| table[x as usize]) {
-                    self.st.count.used_blocking = true;
-                    i += 1;
-                    continue;
-                }
-            }
-            self.tombstone_least(i)?;
-            let Some(dep) = self.dep_of(x, c) else {
-                i += 1;
-                continue;
-            };
-            let mut made = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                let y = self.node(x)?;
-                self.add(y, q, dep)?;
-                self.link(y, r, dep)?;
-                made.push(y);
-            }
-            for (a_idx, &a) in made.iter().enumerate() {
-                for &b in &made[a_idx + 1..] {
-                    self.set_distinct(a, b, dep)?;
-                }
-            }
-            return Ok(false);
-        }
-        // Recheck nominal `choose`/`NN` obligations after blocking settles in case a
-        // previously blocked blockable predecessor became unblocked.
-        if !self.st.nom_node.is_empty() {
-            let mut nom_cands: Vec<u32> = Vec::new();
-            for (idx, node) in self.st.nodes.iter().enumerate() {
-                if !node.pruned && node.is_nominal && !node.links.is_empty() {
-                    if nom_cands.len() == nom_cands.capacity() {
-                        let next_cap = nom_cands.capacity().max(4).saturating_mul(2);
-                        self.mem
-                            .room(next_cap.saturating_mul(size_of::<u32>()), self.s)?;
-                        nom_cands.reserve_exact(next_cap - nom_cands.len());
+        if self.kb.counted.active && !self.st.count.dirty.is_empty() {
+            // Shallowest-first / nominal-first counted-proxy solving, skipping blocked nodes.
+            let mut block_map: Option<Vec<BlockState>> = None;
+            loop {
+                let mut best_idx: Option<usize> = None;
+                let mut best_key: (bool, u32, u32) = (true, u32::MAX, u32::MAX);
+                let mut i = 0usize;
+                while i < self.st.count.dirty.len() {
+                    let (raw_x, comp) = self.st.count.dirty[i];
+                    let x = self.rep(raw_x);
+                    if self.st.nodes[x as usize].pruned {
+                        self.take_count_dirty(i)?;
+                        continue;
                     }
-                    nom_cands.push(idx as u32);
+                    let is_nom = self.st.nodes[x as usize].is_nominal;
+                    let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
+                    if can_be_blocked {
+                        if block_map.is_none() {
+                            block_map = Some(self.blocking_map()?);
+                        }
+                        if let Some(bm) = &block_map
+                            && !matches!(bm[x as usize], BlockState::Unblocked)
+                        {
+                            self.st.count.used_blocking = true;
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    let key = (!is_nom, x, comp);
+                    if key < best_key {
+                        best_key = key;
+                        best_idx = Some(i);
+                    }
+                    i += 1;
                 }
-            }
-            nom_cands.sort_unstable_by_key(|&x| (self.st.nodes[x as usize].nom_level, x));
-            for x in nom_cands {
-                if self.most_choose_or_nn(x, &mut blocked)? {
+                let Some(idx) = best_idx else {
+                    break;
+                };
+                let (raw_x, comp) = self.take_count_dirty(idx)?;
+                if self.solve_counted(raw_x, comp)? {
                     return Ok(false);
                 }
             }
+        }
+        if self.kb.counted.has_non_counted_roles() {
+            // FIFO shallowest-first `≥`-rule for non-counted roles: scan from `leasts_head` so
+            // nominal nodes and earlier tree depths expand first, maximizing pairwise anywhere
+            // blocking.
+            let mut blocked: Option<Vec<bool>> = None;
+            let mut i = self.st.leasts_head;
+            while i < self.st.leasts.len() {
+                let (x, c) = self.st.leasts[i];
+                if x == u32::MAX {
+                    i += 1;
+                    continue;
+                }
+                let Con::Least(n, r, q) = self.kb.cons[c as usize] else {
+                    self.tombstone_least(i)?;
+                    i += 1;
+                    continue;
+                };
+                self.tick()?;
+                if self.st.nodes[x as usize].pruned {
+                    self.tombstone_least(i)?;
+                    i += 1;
+                    continue;
+                }
+                let is_nom = self.st.nodes[x as usize].is_nominal;
+                if is_nom && !self.st.nodes[x as usize].links.is_empty() && blocked.is_none() {
+                    blocked = Some(self.blocking()?);
+                }
+                let (sat, perm) = self.satisfied_status(x, n, r, q, blocked.as_deref())?;
+                if sat {
+                    if perm {
+                        self.tombstone_least(i)?;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
+                if can_be_blocked {
+                    if blocked.is_none() {
+                        blocked = Some(self.blocking()?);
+                    }
+                    if blocked.as_ref().is_some_and(|table| table[x as usize]) {
+                        self.st.count.used_blocking = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+                self.tombstone_least(i)?;
+                let Some(dep) = self.dep_of(x, c) else {
+                    i += 1;
+                    continue;
+                };
+                let dep = if self.kb.counted.active {
+                    self.proxy_chain_dep(x, dep)?
+                } else {
+                    dep
+                };
+                let mut made = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let y = self.alloc_node(x, false, 0)?;
+                    self.apply_global_with_dep(y, dep)?;
+                    self.add(y, q, dep)?;
+                    self.link(y, r, dep)?;
+                    made.push(y);
+                }
+                for (a_idx, &a) in made.iter().enumerate() {
+                    for &b in &made[a_idx + 1..] {
+                        self.set_distinct(a, b, dep)?;
+                    }
+                }
+                return Ok(false);
+            }
+            // Recheck nominal `choose`/`NN` obligations after blocking settles in case a
+            // previously blocked blockable predecessor became unblocked.
+            if !self.st.nom_node.is_empty() {
+                let mut nom_cands: Vec<u32> = Vec::new();
+                for (idx, node) in self.st.nodes.iter().enumerate() {
+                    if !node.pruned && node.is_nominal && !node.links.is_empty() {
+                        if nom_cands.len() == nom_cands.capacity() {
+                            let next_cap = nom_cands.capacity().max(4).saturating_mul(2);
+                            self.mem
+                                .room(next_cap.saturating_mul(size_of::<u32>()), self.s)?;
+                            nom_cands.reserve_exact(next_cap - nom_cands.len());
+                        }
+                        nom_cands.push(idx as u32);
+                    }
+                }
+                nom_cands.sort_unstable_by_key(|&x| (self.st.nodes[x as usize].nom_level, x));
+                for x in nom_cands {
+                    if self.most_choose_or_nn(x, &mut blocked)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        if self.kb.counted.active && !self.verify_count_plan()? {
+            return Ok(false);
         }
         Ok(true)
     }

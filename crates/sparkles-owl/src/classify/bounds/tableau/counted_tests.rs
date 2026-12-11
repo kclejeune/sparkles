@@ -1665,3 +1665,387 @@ fn same_row_contradiction_honors_complete_and_proved_infeasible_gate() {
         assert_eq!(s.meter.mark(), mark);
     });
 }
+
+// ============================================================================
+// Wave DL-15687b: Per-Component `CountedProfile` Admission & Soundness Tests
+// ============================================================================
+
+#[test]
+fn per_component_counted_with_disjoint_transitive_and_inverse_roles() {
+    let body = "
+        TransitiveObjectProperty(:t)
+        InverseObjectProperties(:u :v)
+        SubClassOf(:Clash ObjectIntersectionOf(
+            ObjectMinCardinality(1000 :r :A)
+            ObjectMaxCardinality(999 :r :A)))
+        SubClassOf(:Exact ObjectIntersectionOf(
+            ObjectMinCardinality(1000 :r :A)
+            ObjectMaxCardinality(1000 :r :A)))
+        SubClassOf(:TransChain ObjectIntersectionOf(
+            ObjectSomeValuesFrom(:t ObjectSomeValuesFrom(:t :Leaf))
+            ObjectAllValuesFrom(:t :InAll)))
+        SubClassOf(:TransClash ObjectIntersectionOf(
+            ObjectSomeValuesFrom(:t ObjectSomeValuesFrom(:t :Leaf))
+            ObjectAllValuesFrom(:t ObjectComplementOf(:Leaf))))
+        SubClassOf(:InvSrc ObjectSomeValuesFrom(:u :InvMid))
+        SubClassOf(:InvMid ObjectAllValuesFrom(:v :BackProp))
+        SubClassOf(:BothSat ObjectIntersectionOf(:Exact :TransChain :InvSrc))
+    ";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read(&rows, s)
+            .unwrap()
+            .expect("disjoint transitive + inverse components must still admit counted role :r");
+        assert!(kb.counted.admitted);
+        assert!(kb.counted.active);
+        assert!(!kb.counted.all_counted);
+
+        let r_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:r",
+            )))
+            .unwrap();
+        let t_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:t",
+            )))
+            .unwrap();
+        let u_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:u",
+            )))
+            .unwrap();
+        let v_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:v",
+            )))
+            .unwrap();
+        assert!(
+            kb.counted.is_counted_role(r_id),
+            ":r must be counted-eligible"
+        );
+        assert!(
+            !kb.counted.is_counted_role(inv(r_id)),
+            ":r^- is never a counted forward role"
+        );
+        assert!(
+            !kb.counted.is_counted_role(t_id),
+            "transitive :t must be non-counted"
+        );
+        assert!(
+            !kb.counted.is_counted_role(u_id),
+            "inverse-paired :u must be non-counted"
+        );
+        assert!(
+            !kb.counted.is_counted_role(v_id),
+            "inverse-paired :v must be non-counted"
+        );
+
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+
+    assert_eq!(sat_mode(body, "Clash", CountedMode::Auto), Some(false));
+    assert_eq!(sat_mode(body, "Exact", CountedMode::Auto), Some(true));
+    assert_eq!(sat_mode(body, "TransClash", CountedMode::Auto), Some(false));
+    assert_eq!(sat_mode(body, "BothSat", CountedMode::Auto), Some(true));
+    assert_eq!(
+        entails_mode(body, "BothSat", "BackProp", CountedMode::Auto),
+        Some(true),
+        "inverse entailment on disjoint non-counted component must hold alongside counted plan"
+    );
+    assert_eq!(
+        entails_mode(body, "TransChain", "BackProp", CountedMode::Auto),
+        Some(false)
+    );
+}
+
+#[test]
+fn per_component_proxy_backpropagation_and_transitivity_unsat_and_observers() {
+    // Proxy node `p` (multiplicity >= 100 on counted role `:r`) carries an existential on a
+    // disjoint inverse role `:t` (`A ⊑ ∃t.B`, `B ⊑ ∀t^-.C`, `A ⊓ C ⊑ ⊥`) -> UNSAT on `p`.
+    let inv_backprop_unsat = "
+        InverseObjectProperties(:t :t_inv)
+        SubClassOf(:Src ObjectMinCardinality(100 :r :A))
+        SubClassOf(:A ObjectSomeValuesFrom(:t :B))
+        SubClassOf(:B ObjectAllValuesFrom(ObjectInverseOf(:t) :C))
+        DisjointClasses(:A :C)
+    ";
+    assert_eq!(
+        sat_mode(inv_backprop_unsat, "Src", CountedMode::Auto),
+        Some(false),
+        "inverse back-propagation from non-counted t-child onto counted proxy p must detect UNSAT"
+    );
+
+    // Same pattern via named inverse `:t_inv` + transitive `:tr` inside proxy subtree.
+    let trans_and_named_inv = "
+        TransitiveObjectProperty(:tr)
+        InverseObjectProperties(:t :t_inv)
+        SubClassOf(:SrcInvUnsat ObjectMinCardinality(100 :r :A1))
+        SubClassOf(:A1 ObjectSomeValuesFrom(:t :B1))
+        SubClassOf(:B1 ObjectAllValuesFrom(:t_inv :C1))
+        DisjointClasses(:A1 :C1)
+
+        SubClassOf(:SrcTransUnsat ObjectMinCardinality(100 :r :A2))
+        SubClassOf(:A2 ObjectIntersectionOf(
+            ObjectSomeValuesFrom(:tr ObjectSomeValuesFrom(:tr :Deep))
+            ObjectAllValuesFrom(:tr ObjectComplementOf(:Deep))))
+
+        SubClassOf(:SrcObsSat ObjectIntersectionOf(
+            ObjectMinCardinality(100 :r :A3)
+            ObjectMaxCardinality(100 :r :A3)))
+        SubClassOf(:A3 ObjectSomeValuesFrom(:t :B3))
+        SubClassOf(:B3 ObjectAllValuesFrom(:t_inv :DerivedOnProxy))
+        SubClassOf(ObjectSomeValuesFrom(:r :DerivedOnProxy) :ParentEntailed)
+    ";
+    assert_eq!(
+        sat_mode(trans_and_named_inv, "SrcInvUnsat", CountedMode::Auto),
+        Some(false)
+    );
+    assert_eq!(
+        sat_mode(trans_and_named_inv, "SrcTransUnsat", CountedMode::Auto),
+        Some(false)
+    );
+    assert_eq!(
+        sat_mode(trans_and_named_inv, "SrcObsSat", CountedMode::Auto),
+        Some(true)
+    );
+    assert_eq!(
+        entails_mode(
+            trans_and_named_inv,
+            "SrcObsSat",
+            "ParentEntailed",
+            CountedMode::Auto
+        ),
+        Some(true),
+        "concept back-propagated onto proxy p via non-counted inverse must fire source observer"
+    );
+
+    // Proxy node `p` (multiplicity 100) under a disjunction where branch 1's proxy clashes via
+    // non-counted inverse back-propagation while branch 2 is SAT: verifies backjumping never
+    // skips the proxy choice.
+    let proxy_branch_rollback = "
+        InverseObjectProperties(:t :t_inv)
+        SubClassOf(:Choice ObjectUnionOf(
+            ObjectMinCardinality(100 :r :Bad)
+            ObjectMinCardinality(100 :r :Good)))
+        SubClassOf(:Bad ObjectSomeValuesFrom(:t :Trigger))
+        SubClassOf(:Trigger ObjectAllValuesFrom(:t_inv :Kill))
+        DisjointClasses(:Bad :Kill)
+    ";
+    assert_eq!(
+        sat_mode(proxy_branch_rollback, "Choice", CountedMode::Auto),
+        Some(true)
+    );
+
+    // Parity between ExplicitOnly and Auto on mixed-component small cardinalities.
+    let small_mixed = "
+        TransitiveObjectProperty(:tr)
+        InverseObjectProperties(:t :t_inv)
+        InverseFunctionalObjectProperty(:ifp)
+        SubClassOf(:A ObjectIntersectionOf(
+            ObjectMinCardinality(2 :r :P)
+            ObjectMaxCardinality(2 :r :P)))
+        SubClassOf(:P ObjectSomeValuesFrom(:t :Q))
+        SubClassOf(:Q ObjectAllValuesFrom(:t_inv :Back))
+        SubClassOf(ObjectSomeValuesFrom(:r :Back) :Reached)
+        SubClassOf(:BadA ObjectIntersectionOf(:A ObjectComplementOf(:Reached)))
+        SubClassOf(:TransBad ObjectIntersectionOf(
+            ObjectMinCardinality(2 :r :TNode)
+            ObjectAllValuesFrom(:r ObjectAllValuesFrom(:tr ObjectComplementOf(:Leaf)))))
+        SubClassOf(:TNode ObjectSomeValuesFrom(:tr ObjectSomeValuesFrom(:tr :Leaf)))
+    ";
+    for cls in ["A", "BadA", "TransBad"] {
+        let exp = sat_mode(small_mixed, cls, CountedMode::ExplicitOnly);
+        let auto = sat_mode(small_mixed, cls, CountedMode::Auto);
+        assert_eq!(
+            exp, auto,
+            "ExplicitOnly vs Auto mismatch on mixed class {cls}"
+        );
+    }
+    assert_eq!(
+        sat_mode(small_mixed, "BadA", CountedMode::Auto),
+        Some(false)
+    );
+    assert_eq!(
+        sat_mode(small_mixed, "TransBad", CountedMode::Auto),
+        Some(false)
+    );
+}
+
+#[test]
+fn per_component_negative_soundness_connected_non_counted_and_nominals() {
+    // 1. `:r` connected to transitive `:t` via `SubObjectPropertyOf`: `:r` is non-counted,
+    //    so `n > 32` on `:r` must decline cleanly (`None`).
+    let sub_trans = "
+        TransitiveObjectProperty(:t)
+        SubObjectPropertyOf(:r :t)
+        SubClassOf(:A ObjectMinCardinality(40 :r :B))
+    ";
+    assert_eq!(sat_mode(sub_trans, "A", CountedMode::Auto), None);
+
+    // 2. `:r` connected to inverse-paired `:u` via `SubObjectPropertyOf` (`:u ⊑ :r` or `:r ⊑ :u`):
+    let sub_inv = "
+        InverseObjectProperties(:u :v)
+        SubObjectPropertyOf(:r :u)
+        SubClassOf(:A ObjectMinCardinality(40 :r :B))
+    ";
+    assert_eq!(sat_mode(sub_inv, "A", CountedMode::Auto), None);
+
+    // 3. `:r` connected to transitive or inverse role via `DisjointObjectProperties`:
+    let disj_inv = "
+        InverseObjectProperties(:u :v)
+        DisjointObjectProperties(:r :u)
+        SubClassOf(:A ObjectMinCardinality(40 :r :B))
+    ";
+    assert_eq!(sat_mode(disj_inv, "A", CountedMode::Auto), None);
+
+    // 4. `:r` participates in a property chain -> component is non-counted -> `n > 32` declines.
+    let chain_conn = "
+        SubObjectPropertyOf(ObjectPropertyChain(:r :w) :z)
+        SubClassOf(:A ObjectMinCardinality(40 :r :B))
+    ";
+    assert_eq!(sat_mode(chain_conn, "A", CountedMode::Auto), None);
+
+    // 5. `:r` has a counted-eligible sibling `:ok` (activating `counted.active == true`),
+    //    yet `:bad` is in an inverse component with `n > 32` -> `Kb::read` MUST STILL decline!
+    let mixed_large_on_non_counted = "
+        InverseObjectProperties(:bad :bad_inv)
+        SubClassOf(:Good ObjectMinCardinality(100 :ok :A))
+        SubClassOf(:Bad ObjectMinCardinality(40 :bad :B))
+    ";
+    assert_eq!(
+        sat_mode(mixed_large_on_non_counted, "Good", CountedMode::Auto),
+        None,
+        "n > LEAST on a non-counted role must decline even when another component is counted"
+    );
+
+    // 6. `:r` connected to an `ObjectHasSelf` role via `SubObjectPropertyOf` -> non-counted.
+    let self_conn = "
+        SubObjectPropertyOf(:r :s)
+        SubClassOf(:H ObjectHasSelf(:s))
+        SubClassOf(:A ObjectMinCardinality(40 :r :B))
+    ";
+    assert_eq!(sat_mode(self_conn, "A", CountedMode::Auto), None);
+
+    // 7. Mixed module with TBox nominal (`ObjectOneOf` / `ObjectHasValue`) + disjoint
+    //    non-counted role MUST disable mixed-component admission so `m >= 2` proxies cannot
+    //    share a nominal target under non-counted inverse/IFP rules.
+    let nominal_mixed = "
+        InverseObjectProperties(:s :s_inv)
+        SubClassOf(:F ObjectSomeValuesFrom(:s ObjectOneOf(:a)))
+        SubClassOf(:A ObjectMinCardinality(40 :r :F))
+    ";
+    assert_eq!(sat_mode(nominal_mixed, "A", CountedMode::Auto), None);
+
+    // Verify component eligibility flags explicitly for a connected non-counted role under
+    // `n <= 32` (so `Kb::read` succeeds in explicit mode when no eligible role activates it).
+    let connected_small = "
+        InverseObjectProperties(:u :v)
+        DisjointObjectProperties(:r :u)
+        SubClassOf(:A ObjectMinCardinality(2 :r :B))
+    ";
+    let axioms = ontology(connected_small);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        assert!(!kb.counted.admitted);
+        assert!(!kb.counted.active);
+        let r_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:r",
+            )))
+            .unwrap();
+        assert!(!kb.counted.is_counted_role(r_id));
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+}
+
+#[test]
+fn per_component_partitioning_budget_refusal_has_zero_scratch_leak() {
+    // Build a module with many roles (both counted-eligible and transitive/inverse chains) so
+    // `build_counted_profile`'s union-find and component tables allocate significantly more
+    // than a tight cap.
+    let mut body = String::new();
+    for i in 0..256 {
+        writeln!(body, "Declaration(ObjectProperty(:p{i}))").unwrap();
+    }
+    for i in 0..120 {
+        writeln!(body, "SubObjectPropertyOf(:p{i} :p{})", i + 1).unwrap();
+    }
+    writeln!(body, "TransitiveObjectProperty(:p0)").unwrap();
+    writeln!(body, "InverseObjectProperties(:p150 :p151)").unwrap();
+    writeln!(body, "SubClassOf(:A ObjectMinCardinality(1000 :p200 :F))").unwrap();
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    // Sweep tight memory caps from 0 up to 512 KiB; every refusal must leave `meter.live() == 0`.
+    let mut saw_refusal = false;
+    let mut saw_success = false;
+    for cap in [
+        0usize,
+        1024,
+        4096,
+        16 * 1024,
+        65536,
+        131072,
+        262144,
+        512 * 1024,
+        1 << 22,
+    ] {
+        let limits = Limits::default();
+        let admit = |n: usize| n <= cap;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        match Kb::read(&rows, &s) {
+            Ok(Some(mut kb)) => {
+                saw_success = true;
+                assert!(kb.counted.active);
+                let p0 = kb
+                    .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                        "urn:t:p0",
+                    )))
+                    .unwrap();
+                let p120 = kb
+                    .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                        "urn:t:p120",
+                    )))
+                    .unwrap();
+                let p200 = kb
+                    .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                        "urn:t:p200",
+                    )))
+                    .unwrap();
+                assert!(!kb.counted.is_counted_role(p0));
+                assert!(!kb.counted.is_counted_role(p120));
+                assert!(kb.counted.is_counted_role(p200));
+                kb.mem.free(&s);
+            }
+            Ok(None) | Err(_) => {
+                saw_refusal = true;
+            }
+        }
+        assert_eq!(
+            meter.live(),
+            0,
+            "meter leaked {} bytes under cap={cap}",
+            meter.live()
+        );
+    }
+    assert!(
+        saw_refusal,
+        "expected at least one budget refusal under tight caps"
+    );
+    assert!(
+        saw_success,
+        "expected Kb::read to succeed once cap is generous"
+    );
+}
