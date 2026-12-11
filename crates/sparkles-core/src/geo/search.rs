@@ -271,6 +271,15 @@ pub fn nearest(
     nearest_with(ctx, preds, q, graph, false, st, sink)
 }
 
+/// Whether a lower bound `lb` (in metres) proves all unseen candidates exceed `max_metres`.
+#[inline]
+pub(crate) fn exceeds_max_metres(lb: f64, max_metres: Option<(f64, bool)>) -> bool {
+    match max_metres {
+        Some((lim, incl)) => lb > lim || (!incl && lb >= lim),
+        None => false,
+    }
+}
+
 /// [`nearest`]; with `dedup`, one row per triple across graphs.
 pub fn nearest_with(
     ctx: &Ctx,
@@ -281,13 +290,29 @@ pub fn nearest_with(
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
 ) -> Result<()> {
+    nearest_with_max(ctx, preds, q, graph, dedup, None, st, sink)
+}
+
+/// [`nearest_with`] pruned at a conservative upper distance bound `max_metres`
+/// `(metres, inclusive)`: stops once every remaining candidate's lower bound exceeds it.
+#[allow(clippy::too_many_arguments)]
+pub fn nearest_with_max(
+    ctx: &Ctx,
+    preds: &[Id],
+    q: &Geom,
+    graph: &GraphFilter,
+    dedup: bool,
+    max_metres: Option<(f64, bool)>,
+    st: &mut SearchStats,
+    sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
+) -> Result<()> {
     // a query that cannot be placed on the globe is near nothing
     let Some(lb) = Bound::of(q) else {
         return Ok(());
     };
     let snap = &ctx.snap;
     let Some((view, base)) = indexed(snap, preds) else {
-        return nearest_fallback(ctx, preds, &lb, graph, dedup, st, sink);
+        return nearest_fallback(ctx, preds, &lb, graph, dedup, max_metres, st, sink);
     };
     let mut f = Filter::new(snap, preds, graph, dedup);
     let trees = [
@@ -297,13 +322,18 @@ pub fn nearest_with(
     let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
     for (t, src) in trees.iter().zip([Src::Base, Src::Overlay]) {
         if let Some(t) = t {
-            heap.push(Entry::node(&lb, t, t.root(), src));
+            let e = Entry::node(&lb, t, t.root(), src);
+            if !exceeds_max_metres(e.lb, max_metres) {
+                heap.push(e);
+            }
         }
     }
     for r in view.tail.iter() {
         let mut e = Entry::row(&lb, &r.row, r.entry.clone());
-        e.from_tail = true;
-        heap.push(e);
+        if !exceeds_max_metres(e.lb, max_metres) {
+            e.from_tail = true;
+            heap.push(e);
+        }
     }
     // skipped rows that may still match, by the bound of their own envelope (the whole
     // world, a bound of 0, when it has no place on the globe)
@@ -313,7 +343,10 @@ pub fn nearest_with(
             && let Some(en) = re.entry(r.o)?
         {
             st.rechecked += 1;
-            heap.push(Entry::row(&lb, r, en));
+            let e = Entry::row(&lb, r, en);
+            if !exceeds_max_metres(e.lb, max_metres) {
+                heap.push(e);
+            }
         }
     }
     for r in view.overlay.skipped.iter().chain(view.skipped.iter()) {
@@ -322,14 +355,19 @@ pub fn nearest_with(
         {
             st.rechecked += 1;
             let mut e = Entry::row(&lb, r, en);
-            e.from_tail = true;
-            heap.push(e);
+            if !exceeds_max_metres(e.lb, max_metres) {
+                e.from_tail = true;
+                heap.push(e);
+            }
         }
     }
     let mut out: Vec<Hit> = Vec::new();
     let mut size = 16;
     let mut pops = 0usize;
     while let Some(e) = heap.pop() {
+        if exceeds_max_metres(e.lb, max_metres) {
+            break;
+        }
         pops += 1;
         if pops.is_multiple_of(CHUNK) {
             ctx.check()?;
@@ -349,7 +387,10 @@ pub fn nearest_with(
                         if t.is_item(c) {
                             items.push(c);
                         } else {
-                            heap.push(Entry::node(&lb, t, c, src));
+                            let child = Entry::node(&lb, t, c, src);
+                            if !exceeds_max_metres(child.lb, max_metres) {
+                                heap.push(child);
+                            }
                         }
                     }
                     items
@@ -362,13 +403,19 @@ pub fn nearest_with(
                             if f.base_valid(r)
                                 && let Some(en) = base.column.base_entry(r.o)
                             {
-                                heap.push(Entry::row(&lb, r, en.clone()));
+                                let child = Entry::row(&lb, r, en.clone());
+                                if !exceeds_max_metres(child.lb, max_metres) {
+                                    heap.push(child);
+                                }
                             }
                         }
                         Src::Overlay => {
                             let r = &view.overlay.rows[i];
                             if f.delta_row_unseen(&r.row) {
-                                heap.push(Entry::row(&lb, &r.row, r.entry.clone()));
+                                let child = Entry::row(&lb, &r.row, r.entry.clone());
+                                if !exceeds_max_metres(child.lb, max_metres) {
+                                    heap.push(child);
+                                }
                             }
                         }
                     }
@@ -1048,19 +1095,24 @@ impl Points {
 }
 
 /// [`nearest`] by scanning the predicates: every row, sorted by its bound.
+#[allow(clippy::too_many_arguments)]
 fn nearest_fallback(
     ctx: &Ctx,
     preds: &[Id],
     lb: &Bound,
     graph: &GraphFilter,
     dedup: bool,
+    max_metres: Option<(f64, bool)>,
     st: &mut SearchStats,
     sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
 ) -> Result<()> {
     let mut all: Vec<(f64, Hit)> = Vec::new();
     let mut scan = SearchStats::default();
     scan_fallback(ctx, preds, None, graph, dedup, &mut scan, &mut |hits| {
-        all.extend(hits.iter().map(|h| (lb.of_box(h.entry.bbox()), h.clone())));
+        all.extend(hits.iter().filter_map(|h| {
+            let b = lb.of_box(h.entry.bbox());
+            (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
+        }));
         Ok(())
     })?;
     st.fallback = true;
@@ -2233,6 +2285,7 @@ pub(crate) struct NearestIter {
     preds: Vec<Id>,
     graph: GraphFilter,
     dedup: bool,
+    max_metres: Option<(f64, bool)>,
     pub(crate) st: SearchStats,
     mode: NearestMode,
 }
@@ -2262,6 +2315,7 @@ impl NearestIter {
         q: &Geom,
         graph: GraphFilter,
         dedup: bool,
+        max_metres: Option<(f64, bool)>,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<Self> {
         let snap = ctx.snap.clone();
@@ -2272,6 +2326,7 @@ impl NearestIter {
                 preds,
                 graph,
                 dedup,
+                max_metres,
                 st,
                 mode: NearestMode::Empty,
             });
@@ -2285,6 +2340,9 @@ impl NearestIter {
                              re_bytes: u64,
                              admit: &mut dyn FnMut(u64) -> Result<()>|
              -> Result<()> {
+                if exceeds_max_metres(e.lb, max_metres) {
+                    return Ok(());
+                }
                 if heap.len() == heap.capacity() {
                     let bytes =
                         next_cap(heap.len(), heap.capacity(), 1) as u64 * size_of::<Entry>() as u64;
@@ -2393,15 +2451,22 @@ impl NearestIter {
                     (admit_cell.borrow_mut())(all_cap_bytes.get().saturating_add(scratch))
                 },
                 &mut |hits| {
-                    let needed = all.len().saturating_add(hits.len());
+                    let kept = hits
+                        .iter()
+                        .filter(|h| !exceeds_max_metres(lb.of_box(h.entry.bbox()), max_metres))
+                        .count();
+                    let needed = all.len().saturating_add(kept);
                     if needed > all.capacity() {
-                        let next = next_cap(all.len(), all.capacity(), hits.len());
+                        let next = next_cap(all.len(), all.capacity(), kept);
                         let next_bytes = next as u64 * size_of::<(f64, Hit)>() as u64;
                         (admit_cell.borrow_mut())(
                             next_bytes.saturating_add(scan_scratch_bytes.get()),
                         )?;
                     }
-                    all.extend(hits.iter().map(|h| (lb.of_box(h.entry.bbox()), h.clone())));
+                    all.extend(hits.iter().filter_map(|h| {
+                        let b = lb.of_box(h.entry.bbox());
+                        (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
+                    }));
                     all_cap_bytes.set(all.capacity() as u64 * size_of::<(f64, Hit)>() as u64);
                     (admit_cell.borrow_mut())(
                         all_cap_bytes.get().saturating_add(scan_scratch_bytes.get()),
@@ -2425,6 +2490,7 @@ impl NearestIter {
             preds,
             graph,
             dedup,
+            max_metres,
             st,
             mode,
         };
@@ -2445,6 +2511,7 @@ impl NearestIter {
             preds: Vec::new(),
             graph: GraphFilter::All,
             dedup: false,
+            max_metres: None,
             st: SearchStats::default(),
             mode: NearestMode::Fallback {
                 all: hits
@@ -2502,16 +2569,27 @@ impl NearestIter {
         match &mut self.mode {
             NearestMode::Empty => Ok(None),
             NearestMode::Fallback { all, at, size } => {
-                if *at >= all.len() {
+                if *at >= all.len() || exceeds_max_metres(all[*at].0, self.max_metres) {
+                    *at = all.len();
                     return Ok(None);
                 }
                 ctx.check()?;
-                let end = (*at + *size).min(all.len());
+                let limit = (*at + *size).min(all.len());
+                let mut end = *at;
+                while end < limit && !exceeds_max_metres(all[end].0, self.max_metres) {
+                    end += 1;
+                }
                 out.extend(all[*at..end].iter().map(|(_, h)| h.clone()));
                 *at = end;
                 *size = (*size * 2).min(CHUNK);
                 self.st.candidates += out.len() as u64;
-                let bound = all.get(*at).map_or(f64::INFINITY, |(b, _)| *b);
+                let bound = match all.get(*at) {
+                    Some((b, _)) if !exceeds_max_metres(*b, self.max_metres) => *b,
+                    _ => {
+                        *at = all.len();
+                        f64::INFINITY
+                    }
+                };
                 Ok(Some(bound))
             }
             NearestMode::Indexed {
@@ -2560,8 +2638,13 @@ impl NearestIter {
                             )
                             .saturating_add(quads_cap as u64 * (size_of::<Row>() + 1) as u64)
                     };
+                let max_metres = self.max_metres;
                 let mut pops = 0usize;
                 while let Some(e) = heap.pop() {
+                    if exceeds_max_metres(e.lb, max_metres) {
+                        heap.clear();
+                        break;
+                    }
                     pops += 1;
                     if pops.is_multiple_of(CHUNK) {
                         ctx.check()?;
@@ -2579,6 +2662,10 @@ impl NearestIter {
                                 .chain((!is_item).then(|| t.children(n)).into_iter().flatten());
                             for c in children {
                                 if !t.is_item(c) {
+                                    let child = Entry::node(lb, t, c, src);
+                                    if exceeds_max_metres(child.lb, max_metres) {
+                                        continue;
+                                    }
                                     if heap.len() == heap.capacity() {
                                         admit(nearest_bytes(
                                             next_cap(heap.len(), heap.capacity(), 1),
@@ -2586,7 +2673,7 @@ impl NearestIter {
                                             quads.capacity(),
                                         ))?;
                                     }
-                                    heap.push(Entry::node(lb, t, c, src));
+                                    heap.push(child);
                                     continue;
                                 }
                                 let i = t.item(c);
@@ -2596,6 +2683,10 @@ impl NearestIter {
                                         if base_valid(r)
                                             && let Some(en) = base.column.base_entry(r.o)
                                         {
+                                            let child = Entry::row(lb, r, en.clone());
+                                            if exceeds_max_metres(child.lb, max_metres) {
+                                                continue;
+                                            }
                                             if heap.len() == heap.capacity() {
                                                 admit(nearest_bytes(
                                                     next_cap(heap.len(), heap.capacity(), 1),
@@ -2603,7 +2694,7 @@ impl NearestIter {
                                                     quads.capacity(),
                                                 ))?;
                                             }
-                                            heap.push(Entry::row(lb, r, en.clone()));
+                                            heap.push(child);
                                         }
                                     }
                                     Src::Overlay => {
@@ -2618,6 +2709,10 @@ impl NearestIter {
                                             ))?;
                                         }
                                         if delta_valid(&r.row, quads) {
+                                            let child = Entry::row(lb, &r.row, r.entry.clone());
+                                            if exceeds_max_metres(child.lb, max_metres) {
+                                                continue;
+                                            }
                                             if heap.len() == heap.capacity() {
                                                 admit(nearest_bytes(
                                                     next_cap(heap.len(), heap.capacity(), 1),
@@ -2625,7 +2720,7 @@ impl NearestIter {
                                                     quads.capacity(),
                                                 ))?;
                                             }
-                                            heap.push(Entry::row(lb, &r.row, r.entry.clone()));
+                                            heap.push(child);
                                         }
                                     }
                                 }
@@ -2785,6 +2880,7 @@ mod tests {
             preds: Vec::new(),
             graph: GraphFilter::All,
             dedup: false,
+            max_metres: None,
             st: SearchStats::default(),
             mode: NearestMode::Fallback {
                 all: vec![(0.0, hit)],

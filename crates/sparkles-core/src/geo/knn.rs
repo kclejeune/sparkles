@@ -242,12 +242,13 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
             }
         };
         let graph = shape.graph_filter(&spec.scan);
-        search::nearest_with(
+        search::nearest_with_max(
             ctx,
             &[spec.pred],
             &spec.q,
             &graph,
             spec.scan.dedup,
+            spec.max_metres,
             &mut st,
             &mut |hits, bound| {
                 pending.extend(
@@ -255,12 +256,16 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
                         .filter(|h| subj.is_none_or(|s| s == h.s) && !taken.contains(&h.o))
                         .map(|h| [h.s, h.o, h.g]),
                 );
-                if pending.len() < batch && bound.is_finite() {
+                let beyond_max = search::exceeds_max_metres(bound, spec.max_metres);
+                if pending.len() < batch && bound.is_finite() && !beyond_max {
                     return Ok(true);
                 }
                 let keys = run.run(&pending)?;
                 pending.clear();
                 take(keys, &mut best);
+                if beyond_max {
+                    return Ok(false);
+                }
                 // no row after this one is nearer than `bound`
                 let proven = best.len() >= need
                     && best
@@ -1928,6 +1933,7 @@ fn fallback_knn_keeps_geometry_credit_during_measurement() {
         key: 0,
         order: Expr::Var(0),
         w_first: false,
+        max_metres: None,
     };
     let observations = std::cell::Cell::new(0);
     let (rows, skipped) = rows_without_distance(&ctx, &spec, None, |g| {

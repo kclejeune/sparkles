@@ -1026,3 +1026,422 @@ fn a_reopened_index_with_basic_geo_points_agrees() {
     joins_agree(&snap);
     knn_agrees(&snap, 5);
 }
+
+#[test]
+fn knn_max_radius_stops_early_with_fewer_qualifying_rows_than_k() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+    );
+    // 10 nearby restaurants within 2 km of (0, 0) + 15 nearby non-restaurants.
+    for i in 0..10 {
+        let lon = 0.001 * f64::from(i + 1); // ~111 m .. 1113 m
+        ttl.push_str(&format!(
+            "ex:near_r{i} ex:amenity \"restaurant\" ; ex:name \"R{i:02}\" ; \
+             geo:hasGeometry ex:gnr{i} . \
+             ex:gnr{i} geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    for i in 0..15 {
+        let lon = -0.001 * f64::from(i + 1);
+        ttl.push_str(&format!(
+            "ex:near_s{i} ex:amenity \"shop\" ; geo:hasGeometry ex:gns{i} . \
+             ex:gns{i} geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    // 2500 far restaurants (50..300 km away) so the global restaurant scan is much
+    // more expensive than a 2 km radius-bounded KNN search.
+    for i in 0..2500 {
+        let lon = 1.0 + f64::from(i % 100) * 0.05;
+        let lat = 1.0 + f64::from(i / 100) * 0.05;
+        ttl.push_str(&format!(
+            "ex:far_r{i} ex:amenity \"restaurant\" ; ex:name \"Far{i}\" ; \
+             geo:hasGeometry ex:gfr{i} . \
+             ex:gfr{i} geo:asWKT \"POINT({lon} {lat})\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    // LIMIT 100 asks for far more than the 10 qualifying restaurants within 2000m;
+    // SpatialKnn must stop at the 2000m bound without walking the 2500 far geometries.
+    let q = "SELECT ?place ?name ?dist WHERE { \
+             ?place ex:amenity \"restaurant\" ; geo:hasGeometry ?geom . \
+             ?geom geo:asWKT ?wkt . \
+             OPTIONAL { ?place ex:name ?name } \
+             BIND(geof:distance(?wkt, \"POINT(0 0)\"^^geo:wktLiteral, uom:metre) AS ?dist) \
+             FILTER(?dist <= 2000) \
+             } ORDER BY ?dist ?name LIMIT 100";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert_eq!(rows(&fast), rows(&slow));
+    assert_eq!(fast.table().len(), 10);
+    let knn = find(fast.plan(), "SpatialKnn").expect("radius-bounded SpatialKnn");
+    assert!(
+        knn.description.contains("<= 2000m"),
+        "expected max radius in description: {}",
+        knn.description
+    );
+    let c = knn.counters.as_ref().unwrap();
+    let candidates = c["candidates"].as_u64().unwrap();
+    let batches = c["batches"].as_u64().unwrap();
+    assert!(
+        candidates <= 64,
+        "expected early stop at 2000m, got {candidates} candidates: {c:?}"
+    );
+    assert!(
+        batches <= 2,
+        "expected bounded batches at 2000m, got {batches}: {c:?}"
+    );
+    // Also verify streaming cursor mode stops early with identical answers.
+    let sparkles_core::sparql::QueryExecution::Select(mut cursor) =
+        sparkles_core::sparql::query_cursor(
+            snap.clone(),
+            &format!("{P}{q}"),
+            &opts(true),
+            &sparkles_core::sparql::CursorOptions::default(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Select cursor");
+    };
+    let mut cursor_count = 0usize;
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        cursor_count += batch.len();
+    }
+    assert_eq!(cursor_count, 10);
+    fn find_cursor<'a>(
+        p: &'a sparkles_core::sparql::CursorPlan,
+        op: &str,
+    ) -> Option<&'a sparkles_core::sparql::PlanInfo> {
+        if p.operator.operator == op {
+            return Some(&p.operator);
+        }
+        p.children.iter().find_map(|c| find_cursor(c, op))
+    }
+    let cknn = find_cursor(cursor.plan(), "SpatialKnn").expect("cursor SpatialKnn");
+    assert!(
+        cknn.counters.as_ref().unwrap()["candidates"]
+            .as_u64()
+            .unwrap()
+            <= 64
+    );
+}
+
+#[test]
+fn knn_cost_guard_keeps_selective_partner_plan_when_cheaper() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n",
+    );
+    // 3000 geometries, only 8 rare restaurants globally, spread across the whole map.
+    for i in 0..3000 {
+        let lon = f64::from(i % 60) * 0.1;
+        let lat = f64::from(i / 60) * 0.1;
+        ttl.push_str(&format!(
+            "ex:p{i} geo:hasGeometry ex:g{i} . \
+             ex:g{i} geo:asWKT \"POINT({lon} {lat})\"^^geo:wktLiteral .\n"
+        ));
+        if i % 400 == 0 {
+            ttl.push_str(&format!(
+                "ex:p{i} ex:amenity \"rare_bistro\" ; ex:name \"Bistro{i}\" .\n"
+            ));
+        }
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    // Unbounded (or broad-radius) KNN for LIMIT 100 over only 8 rare bistros out of
+    // 3000 geometries is much dearer than starting from `rare_bistro`.
+    for q in [
+        "SELECT ?place ?name ?dist WHERE { \
+         ?place ex:amenity \"rare_bistro\" ; geo:hasGeometry ?geom . \
+         ?geom geo:asWKT ?wkt . \
+         OPTIONAL { ?place ex:name ?name } \
+         BIND(geof:distance(?wkt, \"POINT(0 0)\"^^geo:wktLiteral, uom:metre) AS ?dist) \
+         FILTER(BOUND(?dist)) \
+         } ORDER BY ?dist ?name LIMIT 100",
+        "SELECT ?place ?name ?dist WHERE { \
+         ?place ex:amenity \"rare_bistro\" ; geo:hasGeometry ?geom . \
+         ?geom geo:asWKT ?wkt . \
+         OPTIONAL { ?place ex:name ?name } \
+         BIND(geof:distance(?wkt, \"POINT(0 0)\"^^geo:wktLiteral, uom:metre) AS ?dist) \
+         FILTER(?dist <= 1000000) \
+         } ORDER BY ?dist ?name LIMIT 100",
+    ] {
+        let fast = run(&snap, q, &opts(true));
+        let slow = run(&snap, q, &opts(false));
+        assert_eq!(rows(&fast), rows(&slow), "{q}");
+        assert!(
+            find(fast.plan(), "SpatialKnn").is_none(),
+            "selective partner plan should beat SpatialKnn: {:#?}",
+            fast.plan()
+        );
+        assert!(
+            warned(&fast, "geo-not-knn"),
+            "expected geo-not-knn cost warning: {:?}",
+            fast.plan().warnings
+        );
+    }
+}
+
+#[test]
+fn knn_max_radius_preserves_exact_ties_units_and_bounds() {
+    let s = Store::in_memory(StoreOptions::default());
+    // Compute exact WGS 84 geodesic distance from POINT(0 0) to POINT(0.01 0) and place
+    // multiple symmetric tied features at that exact distance, plus closer and farther ones.
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:c0 ex:name \"A0\" ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:t1 ex:name \"B2\" ; geo:asWKT \"POINT(0.01 0)\"^^geo:wktLiteral .\n\
+         ex:t2 ex:name \"B1\" ; geo:asWKT \"POINT(-0.01 0)\"^^geo:wktLiteral .\n\
+         ex:t3 ex:name \"B3\" ; geo:asWKT \"POINT(0.01 0)\"^^geo:wktLiteral .\n\
+         ex:f1 ex:name \"C1\" ; geo:asWKT \"POINT(0.02 0)\"^^geo:wktLiteral .\n",
+    );
+    for i in 0..400 {
+        let lon = 2.0 + f64::from(i) * 0.05;
+        ttl.push_str(&format!(
+            "ex:far{i} ex:name \"Z{i}\" ; geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    // Measure exact distance of ex:t1 in metres and kilometres via SPARQL itself.
+    let exact_m: f64 = match &run(
+        &snap,
+        "SELECT ?d { ex:t1 geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) }",
+        &opts(false),
+    )
+    .rows()
+    .unwrap()
+    .iter()
+    .next()
+    .unwrap()
+    .values()[0]
+    {
+        Some(Term::Literal(l)) => l.value().parse().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let exact_km = exact_m / 1000.0;
+
+    // Exact <= includes all 3 ties at exact_m (ordered by ?name); strict < excludes all 3.
+    let ordered_rows = |r: &QueryResult| -> Vec<String> {
+        r.rows()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                row.values()
+                    .iter()
+                    .cloned()
+                    .map(term)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    };
+    for (q, expected_len) in [
+        (
+            format!(
+                "SELECT ?g ?n ?d {{ ?g geo:asWKT ?w ; ex:name ?n \
+                 BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+                 FILTER(?d <= {exact_m:.17e}) }} ORDER BY ?d ?n LIMIT 20"
+            ),
+            4,
+        ),
+        (
+            format!(
+                "SELECT ?g ?n ?d {{ ?g geo:asWKT ?w ; ex:name ?n \
+                 BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+                 FILTER(?d < {exact_m:.17e}) }} ORDER BY ?d ?n LIMIT 20"
+            ),
+            1,
+        ),
+        (
+            format!(
+                "SELECT ?g ?n ?d {{ ?g geo:asWKT ?w ; ex:name ?n \
+                 BIND(geof:distance(?w, \"POINT(0 0)\"^^geo:wktLiteral, uom:kilometre) AS ?d) \
+                 FILTER(?d <= {exact_km:.17e}) }} ORDER BY ?d ?n LIMIT 20"
+            ),
+            4,
+        ),
+        (
+            format!(
+                "SELECT ?g ?n ?d {{ ?g geo:asWKT ?w ; ex:name ?n \
+                 BIND(geof:distance(?w, \"POINT(0 0)\"^^geo:wktLiteral, uom:kilometre) AS ?d) \
+                 FILTER({exact_km:.17e} > ?d) }} ORDER BY ?d ?n LIMIT 20"
+            ),
+            1,
+        ),
+        // Direct FILTER on distance expression without BIND, and exact k-th tie broken by ?n.
+        (
+            format!(
+                "SELECT ?g ?n {{ ?g geo:asWKT ?w ; ex:name ?n \
+                 FILTER(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) <= {exact_m:.17e}) }} \
+                 ORDER BY geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) ?n LIMIT 3"
+            ),
+            3,
+        ),
+        // Impossible negative and < 0 bounds return 0 rows and prune immediately.
+        (
+            "SELECT ?g ?d { ?g geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             FILTER(?d < 0) } ORDER BY ?d LIMIT 10"
+                .to_string(),
+            0,
+        ),
+        (
+            "SELECT ?g ?d { ?g geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             FILTER(?d <= -5) } ORDER BY ?d LIMIT 10"
+                .to_string(),
+            0,
+        ),
+    ] {
+        let fast = run(&snap, &q, &opts(true));
+        let slow = run(&snap, &q, &opts(false));
+        assert_eq!(ordered_rows(&fast), ordered_rows(&slow), "{q}");
+        assert_eq!(fast.table().len(), expected_len, "{q}");
+        // Direct `FILTER(geof:metricDistance(...) <= r)` without BIND may push into
+        // `SpatialScan` before `spatial_knn` runs; either bounded spatial operator
+        // must examine <= 64 candidates.
+        let spatial = find(fast.plan(), "SpatialKnn")
+            .or_else(|| find(fast.plan(), "SpatialScan"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected SpatialKnn or SpatialScan for {q}: {:#?}",
+                    fast.plan()
+                )
+            });
+        assert!(
+            spatial.counters.as_ref().unwrap()["candidates"]
+                .as_u64()
+                .unwrap()
+                <= 64,
+            "{q}: {:?}",
+            spatial.counters
+        );
+    }
+}
+
+#[test]
+fn knn_max_radius_antimeridian_polar_projected_and_edge_scopes() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         # Antimeridian pair (~2.2 km apart across +/-180)\n\
+         ex:anti_w geo:asWKT \"POINT(-179.99 0)\"^^geo:wktLiteral .\n\
+         ex:anti_e geo:asWKT \"POINT(179.99 0)\"^^geo:wktLiteral .\n\
+         # Polar pair (~2.2 km apart across North Pole)\n\
+         ex:pole_a geo:asWKT \"POINT(0 89.99)\"^^geo:wktLiteral .\n\
+         ex:pole_b geo:asWKT \"POINT(180 89.99)\"^^geo:wktLiteral .\n\
+         # Projected UTM 31N (central meridian scale 0.9996 < 1.0) & Web Mercator\n\
+         ex:utm1 geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/32631> POINT(500000 0)\"^^geo:wktLiteral .\n\
+         ex:utm2 geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/32631> POINT(501500 0)\"^^geo:wktLiteral .\n\
+         ex:merc geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/3857> POINT(0 0)\"^^geo:wktLiteral .\n\
+         # Malformed, empty, unknown CRS\n\
+         ex:bad geo:asWKT \"POINT(1)\"^^geo:wktLiteral .\n\
+         ex:empty geo:asWKT \"\"^^geo:wktLiteral .\n\
+         ex:mars geo:asWKT \"<http://example.org/crs/mars> POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:G1 { ex:in_g1 geo:asWKT \"POINT(0.005 0)\"^^geo:wktLiteral . }\n",
+    );
+    for i in 0..300 {
+        ttl.push_str(&format!(
+            "ex:mid{i} geo:asWKT \"POINT({} {})\"^^geo:wktLiteral .\n",
+            10.0 + f64::from(i % 30) * 0.5,
+            10.0 + f64::from(i / 30) * 0.5
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    // Antimeridian, polar, projected (both w_first=true and w_first=false), named graph,
+    // OPTIONAL rebinding ?d (ambiguous scope), UNION, UNDEF, nested BIND, unsupported
+    // angle unit, and non-finite bound must all match spatial_knn=false exactly.
+    let queries = [
+        // Antimeridian
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:metricDistance(\"POINT(179.99 0)\"^^geo:wktLiteral, ?w) AS ?d) \
+         FILTER(?d <= 5000) } ORDER BY ?d ?g LIMIT 20",
+        // Polar
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:metricDistance(\"POINT(0 89.99)\"^^geo:wktLiteral, ?w) AS ?d) \
+         FILTER(?d <= 5000) } ORDER BY ?d ?g LIMIT 20",
+        // Projected input with w_first = true (must not unsafely prune projected CRS!)
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:metricDistance(?w, \"POINT(3 0)\"^^geo:wktLiteral) AS ?d) \
+         FILTER(?d <= 1500.5) } ORDER BY ?d ?g LIMIT 20",
+        // Projected input with w_first = false (geographic frame -> safe)
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:metricDistance(\"POINT(3 0)\"^^geo:wktLiteral, ?w) AS ?d) \
+         FILTER(?d <= 2000) } ORDER BY ?d ?g LIMIT 20",
+        // Named graph scope
+        "SELECT ?g ?d { GRAPH ex:G1 { ?g geo:asWKT ?w } \
+         BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+         FILTER(?d <= 2000) } ORDER BY ?d ?g LIMIT 10",
+        // OPTIONAL binding ?d above BIND (ambiguous scope on error rows)
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+         OPTIONAL { VALUES (?g ?d) { (ex:bad 10) } } \
+         FILTER(?d <= 2000) } ORDER BY ?d ?g LIMIT 20",
+        // UNION and UNDEF
+        "SELECT ?g ?tag ?d { ?g geo:asWKT ?w . \
+         { BIND(\"a\" AS ?tag) } UNION { VALUES ?tag { UNDEF } } \
+         BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) \
+         FILTER(?d <= 5000) } ORDER BY ?d ?g ?tag LIMIT 20",
+        // Nested BIND scope (subquery binds ?d differently)
+        "SELECT ?g ?d { { SELECT ?g ?w (?inner AS ?d) { ?g geo:asWKT ?w BIND(100 AS ?inner) } } \
+         FILTER(?d <= 200) } ORDER BY ?d ?g LIMIT 10",
+        // Unsupported angle unit (uom:degree) stays generic
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:distance(?w, \"POINT(0 0)\"^^geo:wktLiteral, uom:degree) AS ?d) \
+         FILTER(?d <= 1.0) } ORDER BY ?d ?g LIMIT 10",
+        // Non-finite bound (1e308 * 1000 = INF in metres) stays safe
+        "SELECT ?g ?d { ?g geo:asWKT ?w \
+         BIND(geof:distance(\"POINT(0 0)\"^^geo:wktLiteral, ?w, uom:kilometre) AS ?d) \
+         FILTER(?d <= 1e308) } ORDER BY ?d ?g LIMIT 10",
+    ];
+    for q in queries {
+        let fast = run(&snap, q, &opts(true));
+        let slow = run(&snap, q, &opts(false));
+        assert_eq!(rows(&fast), rows(&slow), "{q}");
+    }
+
+    // Skipped (too_large) geometry + index fallback (paused build) preserve exact parity.
+    let s2 = Store::in_memory(StoreOptions::default());
+    let big =
+        "POLYGON((0.001 0.001, 0.002 0.001, 0.003 0.001, 0.003 0.003, 0.001 0.003, 0.001 0.001))";
+    let mut ttl2 = format!(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:big geo:asWKT \"{big}\"^^geo:wktLiteral .\n"
+    );
+    for i in 0..200 {
+        ttl2.push_str(&format!(
+            "ex:f{i} geo:asWKT \"POINT({} 0)\"^^geo:wktLiteral .\n",
+            5.0 + f64::from(i) * 0.1
+        ));
+    }
+    load(&s2, &ttl2);
+    s2.enable_geo(GeoConfig {
+        max_geometry_bytes: 60,
+        ..GeoConfig::default()
+    })
+    .unwrap();
+    let q_big = "SELECT ?g ?d { ?g geo:asWKT ?w \
+                 BIND(geof:metricDistance(\"POINT(0 0)\"^^geo:wktLiteral, ?w) AS ?d) \
+                 FILTER(?d <= 5000) } ORDER BY ?d ?g LIMIT 10";
+    let fast = run(&s2.snapshot(), q_big, &opts(true));
+    let slow = run(&s2.snapshot(), q_big, &opts(false));
+    assert_eq!(rows(&fast), rows(&slow));
+    assert_eq!(fast.table().len(), 1);
+    assert!(rows(&fast)[0].starts_with("big "));
+}

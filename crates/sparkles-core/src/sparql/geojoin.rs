@@ -103,6 +103,11 @@ pub struct SpatialKnnSpec {
     /// the scan's geometry is the call's first argument (the distance is measured in
     /// its CRS)
     pub w_first: bool,
+    /// Optional conservative upper distance pruning bound in metres `(metres, inclusive)`.
+    /// Derived from a finite constant upper bound (`<` or `<=`) on the distance expression
+    /// or its in-scope `Extend` variable; the original `BIND` and exact `FILTER` stay in
+    /// the template so exact unit comparisons and ties are preserved.
+    pub max_metres: Option<(f64, bool)>,
 }
 
 /// Per-row k-nearest-neighbour join (`LATERAL { SELECT ... ORDER BY dist LIMIT k }` or
@@ -203,6 +208,7 @@ mod on {
     use super::*;
     use crate::error::Result;
     use crate::geo::exec::{config, radius_windows, summary};
+    use crate::geo::index::{GeoBase, GeoView};
     use crate::geo::ops::relate;
     use crate::geo::units::{self, UnitKind};
     use crate::geo::{Fnv, GeoConfig, Geom, IndexState};
@@ -928,6 +934,227 @@ mod on {
         }
     }
 
+    /// Whether every indexed/delta geometry for `pred` is guaranteed geographic (no
+    /// projected CRS and no `too_large` skipped geometry whose CRS could be projected),
+    /// so WGS 84 geodesic `lower_bound_m` is a sound lower bound for `distance(?w, q)`.
+    fn predicate_all_geographic(view: &GeoView, base: &GeoBase, pred: Id, slot: u16) -> bool {
+        let counts = base.column.counts();
+        let no_known_projected = !counts
+            .crs
+            .keys()
+            .any(|iri| crate::geo::crs::lookup(iri).is_some_and(|c| !c.is_geographic()));
+        if counts.too_large == 0 && no_known_projected {
+            return true;
+        }
+        if !base.slot_cert(slot).is_some_and(|c| c.is_clean_wgs84()) {
+            return false;
+        }
+        let pred_u64 = pred.0;
+        let no_pred_skipped = !view
+            .overlay
+            .skipped
+            .iter()
+            .chain(view.skipped.iter())
+            .any(|r| r.p == pred_u64);
+        let delta_geographic = view
+            .overlay
+            .rows
+            .iter()
+            .chain(view.tail.iter())
+            .filter(|r| r.row.p == pred_u64)
+            .all(|r| r.entry.crs().known().is_some_and(|c| c.is_geographic()));
+        no_pred_skipped && delta_geographic
+    }
+
+    /// Target distance expression for k-NN upper-bound extraction.
+    struct KnnDistRef<'a> {
+        call_key: &'a str,
+        w: VarId,
+        w_first: bool,
+        other_key: &'a str,
+        metres_per_unit: f64,
+    }
+
+    /// Distance-expression unit factor if `x` refers to the same distance as `target`
+    /// or to its unambiguous in-scope `Extend` target `bind_var`.
+    fn knn_dist_ref_factor(
+        x: &Expr,
+        bind_var: Option<VarId>,
+        target: &KnnDistRef<'_>,
+        ctx: &Ctx,
+    ) -> Result<Option<f64>> {
+        if bind_var.is_some_and(|dv| matches!(x, Expr::Var(v) if *v == dv))
+            || x.cache_key(ctx) == target.call_key
+        {
+            return Ok(Some(target.metres_per_unit));
+        }
+        let Some((fname, args)) = geof_call(x) else {
+            return Ok(None);
+        };
+        let (a_w, a_other, factor) = match (fname, args.len()) {
+            ("metricDistance", 2) => {
+                if target.w_first {
+                    (&args[0], &args[1], 1.0)
+                } else {
+                    (&args[1], &args[0], 1.0)
+                }
+            }
+            ("distance", 3) => {
+                let Some(val) = fold_const_checked(&args[2], ctx)? else {
+                    return Ok(None);
+                };
+                let Some(iri) = unit_iri(&val) else {
+                    return Ok(None);
+                };
+                let Some(u) = units::unit(&iri) else {
+                    return Ok(None);
+                };
+                if u.kind != UnitKind::Length {
+                    return Ok(None);
+                }
+                if target.w_first {
+                    (&args[0], &args[1], u.factor)
+                } else {
+                    (&args[1], &args[0], u.factor)
+                }
+            }
+            _ => return Ok(None),
+        };
+        if var(a_w) == Some(target.w) && a_other.cache_key(ctx) == target.other_key {
+            Ok(Some(factor))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Inspect a single filter conjunct for a finite constant upper bound (`<` or `<=`)
+    /// on the k-NN distance expression, tightening `max_metres` conservatively using the
+    /// same outward-rounding rules as [`lateral_knn`].
+    fn collect_knn_upper_bound(
+        f: &Expr,
+        bind_var: Option<VarId>,
+        target: &KnnDistRef<'_>,
+        ctx: &Ctx,
+        max_metres: &mut Option<(f64, bool)>,
+    ) -> Result<()> {
+        let Expr::Cmp(a, b, op) = f else {
+            return Ok(());
+        };
+        let oriented = if let Some(factor) = knn_dist_ref_factor(a.as_ref(), bind_var, target, ctx)?
+        {
+            Some((b.as_ref(), *op, factor))
+        } else {
+            knn_dist_ref_factor(b.as_ref(), bind_var, target, ctx)?.map(|factor| {
+                (
+                    a.as_ref(),
+                    match *op {
+                        CmpOp::Lt => CmpOp::Gt,
+                        CmpOp::Le => CmpOp::Ge,
+                        CmpOp::Gt => CmpOp::Lt,
+                        CmpOp::Ge => CmpOp::Le,
+                    },
+                    factor,
+                )
+            })
+        };
+        let Some((other, norm_op, factor)) = oriented else {
+            return Ok(());
+        };
+        if !matches!(norm_op, CmpOp::Lt | CmpOp::Le) {
+            return Ok(());
+        }
+        let Some(val) = fold_const_checked(other, ctx)? else {
+            return Ok(());
+        };
+        let Some(num) = number(&val) else {
+            return Ok(());
+        };
+        if !num.is_finite() {
+            return Ok(());
+        }
+        let incl = matches!(norm_op, CmpOp::Le);
+        if num < 0.0 || (num == 0.0 && !incl) {
+            tighten_max(max_metres, 0.0, false);
+        } else if factor == 1.0 {
+            tighten_max(max_metres, num, incl);
+        } else {
+            // Keep exact comparison in the original unit in the template's FILTER while
+            // tightening the pruning envelope conservatively so `num * factor` rounding
+            // never drops a boundary match.
+            let prune_m = (num * factor).next_up().next_up();
+            if prune_m.is_finite() {
+                tighten_max(max_metres, prune_m, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Estimate the cost of executing the `chain` unary/optional operators over one k-NN
+    /// template batch of `batch_rows` rows emerging from `t_core`.
+    fn chain_batch_cost(chain: &[&Node], mut rows: f64, ctx: &Ctx) -> f64 {
+        let costing = plan::Costing::of(ctx);
+        let mut cost = 0.0;
+        for c in chain.iter().rev() {
+            let orig_in = c.children[0].est.max(1.0);
+            let ratio = (c.est / orig_in).clamp(0.0, 10.0);
+            match &c.kind {
+                Kind::Filter(_) | Kind::Extend(..) => {
+                    cost += rows;
+                    rows = (rows * ratio).max(if rows > 0.0 { 1.0 } else { 0.0 });
+                }
+                Kind::LeftJoin { .. } => {
+                    let right = &c.children[1];
+                    let out = (rows * ratio).max(rows);
+                    let probe =
+                        (ctx.opt.batched_join && ctx.opt.probed_optional && !ctx.calls_extensions)
+                            .then(|| super::super::indexjoin::probe_side(right, ctx))
+                            .flatten()
+                            .and_then(|side| {
+                                let keys = rows.max(1.0);
+                                side.cost(keys, right.cost).filter(|&pc| pc < right.cost)
+                            });
+                    cost += match probe {
+                        Some(pc) => pc + rows + out,
+                        None => {
+                            right.cost + plan::hash_base(costing.hash_build, rows, right.est) + out
+                        }
+                    };
+                    rows = out;
+                }
+                Kind::KeyedLeftJoin { .. } | Kind::RangeLeftJoin { .. } => {
+                    let right = &c.children[1];
+                    let out = (rows * ratio).max(rows);
+                    cost += right.cost + plan::hash_base(costing.hash_build, rows, right.est) + out;
+                    rows = out;
+                }
+                Kind::HalfJoin { .. } => {
+                    let right = &c.children[1];
+                    let out = (rows * ratio).max(if rows > 0.0 { 1.0 } else { 0.0 });
+                    cost += right.cost + plan::hash_base(costing.hash_build, rows, right.est) + out;
+                    rows = out;
+                }
+                _ => {
+                    cost += (c.cost - c.children[0].cost).max(0.0);
+                }
+            }
+        }
+        cost
+    }
+
+    /// Whether the geometry scan binding `w` was planned as a probed `IndexJoin` inside
+    /// `core` (indicating a selective partner-first plan that avoided scanning `asWKT`).
+    fn scan_probed_in_core(n: &Node, w: VarId) -> bool {
+        match &n.kind {
+            Kind::IndexJoin(j) => {
+                j.probes
+                    .iter()
+                    .any(|p| p.scan.cols.iter().any(|&(_, v)| v == w))
+                    || n.children.iter().any(|c| scan_probed_in_core(c, w))
+            }
+            _ => n.children.iter().any(|c| scan_probed_in_core(c, w)),
+        }
+    }
+
     fn knn_node(
         child: &Node,
         key: &Expr,
@@ -936,6 +1163,11 @@ mod on {
         k: usize,
         ctx: &Ctx,
     ) -> Result<std::result::Result<Node, String>> {
+        /// Estimated row-unit cost of decoding a geometry and computing exact distance.
+        const DIST_EVAL_COST: f64 = 16.0;
+        /// Per-batch fixed overhead for cloning/building the template cursor.
+        const BATCH_OVERHEAD: f64 = 32.0;
+
         let w = dist.w;
         if ctx.calls_extensions {
             return Ok(Err("the query calls application extensions".into()));
@@ -970,6 +1202,9 @@ mod on {
             }
             s => return Ok(Err(format!("the spatial index is {s}"))),
         }
+        let Some(base) = view.usable() else {
+            return Ok(Err("the spatial index is not usable".into()));
+        };
         let (chain, core) = split_chain(child, ctx);
         let connected = connected_vars(core, w);
         let mut leaves = Vec::new();
@@ -996,17 +1231,128 @@ mod on {
         let Some(shape) = ScanShape::of(&spec).filter(|s| s.obj == w) else {
             return Ok(Err(format!("{} is not the object of a scan", name(ctx, w))));
         };
-        if view.predicate_slot(shape.pred).is_none() {
+        let Some(slot) = view.predicate_slot(shape.pred) else {
             let p = ctx
                 .plan_term(shape.pred)
                 .map_or_else(|| "?".into(), |t| short(&t));
             return Ok(Err(format!("{p} is not an indexed predicate")));
-        }
+        };
         if !scope_covers(&view.config, &shape.graph_filter(&spec), ctx)? {
             return Ok(Err(
                 "the query reads graphs out of the spatial index's scope".into(),
             ));
         }
+
+        // Identify unambiguous Extend scope for `key = Expr::Var(d)` and extract any
+        // finite constant upper distance bound (`<` or `<=`) from filters in scope.
+        let (bind_var, extend_pos, var_scope_clean) = match key {
+            Expr::Var(d) => {
+                let pos = chain
+                    .iter()
+                    .position(|c| matches!(&c.kind, Kind::Extend(v, _) if v == d));
+                let clean = pos.is_some_and(|p| {
+                    !chain[p].children[0].vars.contains(d)
+                        && !chain[..p].iter().any(|c| match &c.kind {
+                            Kind::Extend(v, _) => v == d,
+                            Kind::LeftJoin { .. }
+                            | Kind::KeyedLeftJoin { .. }
+                            | Kind::RangeLeftJoin { .. } => c.children[1].vars.contains(d),
+                            _ => false,
+                        })
+                        && !chain
+                            .iter()
+                            .any(|c| matches!(&c.kind, Kind::Extend(v, _) if *v == w))
+                });
+                (Some(*d), pos, clean)
+            }
+            _ => (
+                None,
+                None,
+                !chain
+                    .iter()
+                    .any(|c| matches!(&c.kind, Kind::Extend(v, _) if *v == w)),
+            ),
+        };
+
+        let call_key = call.cache_key(ctx);
+        let other_key = match geof_call(call) {
+            Some((_, args)) if args.len() >= 2 => args[usize::from(dist.w_first)].cache_key(ctx),
+            _ => String::new(),
+        };
+        let target = KnnDistRef {
+            call_key: &call_key,
+            w,
+            w_first: dist.w_first,
+            other_key: &other_key,
+            metres_per_unit,
+        };
+        let mut max_metres: Option<(f64, bool)> = None;
+        if var_scope_clean || bind_var.is_none() {
+            for (idx, c) in chain.iter().enumerate() {
+                if let Kind::Filter(es) = &c.kind {
+                    let allow_var = var_scope_clean
+                        && bind_var.is_some()
+                        && extend_pos.is_some_and(|p| idx < p);
+                    for e in es.iter().cloned().flat_map(Expr::conjuncts) {
+                        collect_knn_upper_bound(
+                            &e,
+                            allow_var.then_some(bind_var).flatten(),
+                            &target,
+                            ctx,
+                            &mut max_metres,
+                        )?;
+                    }
+                }
+            }
+            for e in filters.iter().cloned().flat_map(Expr::conjuncts) {
+                collect_knn_upper_bound(&e, None, &target, ctx, &mut max_metres)?;
+            }
+        }
+        // When `?w` is the first argument, projected geometries measure Euclidean distance
+        // in their own CRS whose scale factor can be < 1 relative to WGS 84 geodesics;
+        // leave unsafe CRS combinations on the existing unbounded path.
+        if max_metres.is_some()
+            && dist.w_first
+            && !predicate_all_geographic(view, base, shape.pred, slot)
+        {
+            max_metres = None;
+        }
+
+        // rows whose distance is an error sort first, unless an in-scope filter on the
+        // key removes them, or the scan is proven error-free on the WGS 84 fast path.
+        let (key_text, call_text) = (key.display(ctx), call.display(ctx));
+        let graph_filter = shape.graph_filter(&spec);
+        let filter_drops_errors = chain
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| match &c.kind {
+                Kind::Filter(es) => Some((idx, es.iter())),
+                _ => None,
+            })
+            .flat_map(|(idx, es)| {
+                let allow_var =
+                    var_scope_clean && bind_var.is_some() && extend_pos.is_some_and(|p| idx < p);
+                es.map(move |e| (allow_var, e))
+            })
+            .chain(filters.iter().map(|e| (false, e)))
+            .any(|(allow_var, e)| {
+                e.clone().conjuncts().into_iter().any(|conj| {
+                    if allow_var {
+                        drops_errors(&conj, &key_text, &call_text, ctx)
+                    } else {
+                        drops_errors(&conj, &call_text, &call_text, ctx)
+                    }
+                })
+            });
+        let errors = !filter_drops_errors
+            && !crate::geo::knn::scan_proven_error_free_wgs84(
+                ctx,
+                &spec,
+                shape.pred,
+                &dist.q,
+                &graph_filter,
+            )?;
+
         // Read the scan's connected patterns per batch, probing the batch's keys.
         // Independent components are joined on their own keys before crossing them
         // with the batch, so their joins do not enumerate a cross product first.
@@ -1023,19 +1369,58 @@ mod on {
             bound.extend(l.vars.iter().copied());
             joined.push(l);
         }
+        let has_partners = !joined.is_empty() || !leaves.is_empty();
+        // `GRAPH ?g` binds `?g` via a `GraphNames` or named-graphs `Values` leaf, but
+        // `NearestIter` already filters candidates by `graph_filter` (`GraphFilter::Named`),
+        // so a lone graph-binding partner does not drop candidates from the spatial search.
+        let only_graph_names = leaves.is_empty()
+            && !joined.is_empty()
+            && shape.graph_var().is_some_and(|gv| {
+                joined.iter().all(|l| {
+                    matches!(
+                        l.kind,
+                        Kind::GraphNames(_) | Kind::Values(_) | Kind::SharedValues(_)
+                    ) && l.vars == [gv]
+                })
+            });
+        let probed_in_core = scan_probed_in_core(core, w);
+
+        // Estimate how many candidates the nearest-first search will draw before either
+        // proving `k` rows or reaching `max_metres`.
+        let scan_est = scan_node.est.max(1.0);
+        let radius_cap = max_metres.and_then(|(r_m, incl)| {
+            if r_m < 0.0 || (r_m == 0.0 && !incl) {
+                return Some(0.0);
+            }
+            let bbox = dist.q.bbox84()?;
+            let windows = radius_windows(bbox, r_m);
+            Some(view.estimate(&[slot], &windows).min(scan_est))
+        });
+        let pass_rate = if only_graph_names {
+            1.0
+        } else {
+            (core.est / scan_est).clamp(1.0 / scan_est, 1.0)
+        };
+        let cands_for_k = ((k as f64) / pass_rate).min(scan_est);
+        let est_cands = match radius_cap {
+            Some(cap) => cands_for_k.min(cap),
+            None => cands_for_k,
+        };
+
         // the template: a batch of the scan's rows joined with the other patterns, the
         // filters among them, then the operators above the joins
         let batch = k.saturating_mul(2).max(64) as f64;
+        let eff_batch = batch.min(est_cands.max(1.0)).min(scan_est).max(1.0);
         let mut ph = Node::leaf(
             Kind::Values(Table::new(scan_node.vars.clone())),
             scan_node.vars.clone(),
-            batch,
+            eff_batch,
             PLACEHOLDER.into(),
         );
         ph.dist = scan_node
             .vars
             .iter()
-            .map(|&v| (v, batch.min(scan_node.d(v))))
+            .map(|&v| (v, eff_batch.min(scan_node.d(v))))
             .collect();
         let mut pending = filters.clone();
         let mut t = ready_filters(ph, &mut pending, ctx)?;
@@ -1060,6 +1445,7 @@ mod on {
             ));
         }
         t = super::super::indexjoin::fuse_stars(t, ctx);
+        let t_core_cost = t.cost;
         for c in chain.iter().rev() {
             let mut c = (*c).clone();
             c.cost = c.cost - c.children[0].cost + t.cost;
@@ -1071,28 +1457,43 @@ mod on {
         if !path_to(&t, &mut placeholder) {
             return Ok(Err("the template lost its placeholder".into()));
         }
-        // rows whose distance is an error sort first, unless a filter on the key removes
-        // them, or the scan is proven error-free on the WGS 84 fast path.
-        let (key_text, call_text) = (key.display(ctx), call.display(ctx));
-        let graph_filter = shape.graph_filter(&spec);
-        let filter_drops_errors = chain
-            .iter()
-            .filter_map(|c| match &c.kind {
-                Kind::Filter(es) => Some(es.iter()),
-                _ => None,
-            })
-            .flatten()
-            .chain(filters.iter())
-            .flat_map(|e| e.clone().conjuncts())
-            .any(|e| drops_errors(&e, &key_text, &call_text, ctx));
-        let errors = !filter_drops_errors
-            && !crate::geo::knn::scan_proven_error_free_wgs84(
-                ctx,
-                &spec,
-                shape.pred,
-                &dist.q,
-                &graph_filter,
-            )?;
+
+        // Compare estimated KNN candidate + repeated-template work against the original
+        // selective plan when other join patterns are present.
+        let batches = if est_cands <= 0.0 {
+            0.0
+        } else {
+            (est_cands / eff_batch).ceil().max(1.0)
+        };
+        let batch_core_rows = (eff_batch * pass_rate).max(if est_cands > 0.0 { 1.0 } else { 0.0 });
+        let t_batch_cost = t_core_cost + chain_batch_cost(&chain, batch_core_rows, ctx);
+        let knn_out_est = if est_cands <= 0.0 {
+            0.0
+        } else {
+            (est_cands * pass_rate).min(child.est).max(1.0)
+        };
+        let error_scan_cost = if errors { scan_est } else { 0.0 };
+        let tree_search_cost =
+            est_cands + 4.0 * view.levels() as f64 + 0.25 * est_cands * (est_cands + 2.0).log2();
+        let knn_cost = error_scan_cost
+            + tree_search_cost
+            + batches * t_batch_cost
+            + (batches - 1.0).max(0.0) * BATCH_OVERHEAD;
+        if has_partners && !only_graph_names && (probed_in_core || batches >= 4.0) {
+            let dist_eval_rows = extend_pos
+                .map_or(child.est, |p| chain[p].children[0].est)
+                .max(child.est);
+            let k_log = (k as f64).max(2.0).log2() * 0.5;
+            let orig_total = child.cost + dist_eval_rows * DIST_EVAL_COST + child.est * k_log;
+            let knn_total = knn_cost + knn_out_est * DIST_EVAL_COST + knn_out_est * k_log;
+            if knn_total > orig_total {
+                return Ok(Err(format!(
+                    "selective plan (cost {:.0}) beats nearest-neighbour search (cost {:.0})",
+                    orig_total, knn_total
+                )));
+            }
+        }
+
         let mut h = Fnv::new();
         h.field(format!("{spec:?}").as_bytes());
         h.field(&shape.pred.0.to_le_bytes());
@@ -1101,16 +1502,34 @@ mod on {
         h.field(&(k as u64).to_le_bytes());
         h.field(&metres_per_unit.to_bits().to_le_bytes());
         h.field(&[u8::from(errors), u8::from(dist.w_first)]);
+        match max_metres {
+            Some((m, inc)) => {
+                h.field(&[1]);
+                h.field(&m.to_bits().to_le_bytes());
+                h.field(&[u8::from(inc)]);
+            }
+            None => h.field(&[0]),
+        }
+        let bound_desc = match max_metres {
+            Some((m, inc)) => {
+                let cmp = if inc { "<=" } else { "<" };
+                if m.fract() == 0.0 {
+                    format!(" ({cmp} {m:.0}m)")
+                } else {
+                    format!(" ({cmp} {m}m)")
+                }
+            }
+            None => String::new(),
+        };
         let desc = format!(
-            "{} k={k} {}{} {}",
+            "{} k={k} {}{} {}{bound_desc}",
             name(ctx, w),
             dist.fname,
             dist.unit_text.map(|u| format!(" {u}")).unwrap_or_default(),
             summary(&dist.q)
         );
-        // a few batches of the template, and the nearest-first search
-        let est = child.est.min(t.est.max(k as f64));
-        let cost = 2.0 * t.cost + k as f64 * (scan_node.est + 2.0).log2();
+        let est = child.est.min(knn_out_est.max(k as f64));
+        let cost = knn_cost;
         let mut dists = child.dist.clone();
         for d in dists.values_mut() {
             *d = d.min(est.max(1.0));
@@ -1129,6 +1548,7 @@ mod on {
             key: h.finish(),
             order: key.clone(),
             w_first: dist.w_first,
+            max_metres,
         };
         Ok(Ok(Node {
             kind: Kind::SpatialKnn(Box::new(knn)),
@@ -1803,9 +2223,33 @@ mod tests {
             nearest("3 3.5", 5, "uom:metre"),
             nearest("3 3", 6, "uom:metre"),
             nearest("3 3", 5, "uom:kilometre"),
+            "SELECT ?p ?d { ?p geo:asWKT ?w \
+             BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+             FILTER(?d <= 200000) } ORDER BY ?d LIMIT 5"
+                .to_string(),
+            "SELECT ?p ?d { ?p geo:asWKT ?w \
+             BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+             FILTER(?d < 200000) } ORDER BY ?d LIMIT 5"
+                .to_string(),
         ] {
             assert_ne!(base, k(&other), "{other}");
         }
+        assert_ne!(
+            k("SELECT ?p ?d { ?p geo:asWKT ?w \
+               BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+               FILTER(?d <= 200000) } ORDER BY ?d LIMIT 5"),
+            k("SELECT ?p ?d { ?p geo:asWKT ?w \
+               BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+               FILTER(?d < 200000) } ORDER BY ?d LIMIT 5"),
+        );
+        assert_ne!(
+            k("SELECT ?p ?d { ?p geo:asWKT ?w \
+               BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+               FILTER(?d <= 200000) } ORDER BY ?d LIMIT 5"),
+            k("SELECT ?p ?d { ?p geo:asWKT ?w \
+               BIND(geof:distance(?w, \"POINT(3 3)\"^^geo:wktLiteral, uom:metre) AS ?d) \
+               FILTER(?d <= 300000) } ORDER BY ?d LIMIT 5"),
+        );
         let j = |r: u32| {
             key(
                 &snap,

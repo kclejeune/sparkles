@@ -390,7 +390,13 @@ impl KnnState {
         self.charge.resize(bytes)
     }
 
-    fn gather_nearest_batch(&mut self, ctx: &Ctx, batch_target: usize) -> Result<f64> {
+    fn gather_nearest_batch(
+        &mut self,
+        ctx: &Ctx,
+        batch_target: usize,
+        max_metres: Option<(f64, bool)>,
+    ) -> Result<f64> {
+        use crate::geo::search::exceeds_max_metres;
         use crate::id::Id;
         self.pending_cands.clear();
         let mut bound = f64::INFINITY;
@@ -432,7 +438,7 @@ impl KnnState {
                         .extend(chunk.iter().filter(keep).map(|h| [h.s, h.o, h.g]));
                     drop(chunk);
                     self.update_charge()?;
-                    if !bound.is_finite() {
+                    if !bound.is_finite() || exceeds_max_metres(bound, max_metres) {
                         break;
                     }
                 }
@@ -642,11 +648,12 @@ impl SpatialKnn {
                 // Check early-stop condition after a nearest-phase batch.
                 if !st.active_phase_error {
                     let need = spec.k.saturating_sub(st.errors_found);
-                    let proven = st.best.len() >= need
-                        && st
-                            .best
-                            .peek()
-                            .is_some_and(|m| m.0 < st.current_bound / spec.metres_per_unit);
+                    let proven =
+                        crate::geo::search::exceeds_max_metres(st.current_bound, spec.max_metres)
+                            || (st.best.len() >= need
+                                && st.best.peek().is_some_and(|m| {
+                                    m.0 < st.current_bound / spec.metres_per_unit
+                                }));
                     if proven {
                         Self::finalize(
                             ctx,
@@ -708,13 +715,14 @@ impl SpatialKnn {
                     &spec.q,
                     graph,
                     spec.scan.dedup,
+                    spec.max_metres,
                     &mut |b| charge.resize(base_bytes.saturating_add(b)),
                 )?;
                 st.nearest = Some(iter);
                 st.update_charge()?;
             }
             // Gather next batch of candidates from NearestIter.
-            let bound = st.gather_nearest_batch(ctx, batch_target)?;
+            let bound = st.gather_nearest_batch(ctx, batch_target, spec.max_metres)?;
             if st.pending_cands.is_empty() {
                 Self::finalize(
                     ctx,
@@ -959,7 +967,7 @@ mod tests {
         ctx_ok.mem_limit = second_chunk_peak;
         let ctx_ok = Arc::new(ctx_ok);
         let mut st = make_state(&ctx_ok);
-        let bound = st.gather_nearest_batch(&ctx_ok, 48).unwrap();
+        let bound = st.gather_nearest_batch(&ctx_ok, 48, None).unwrap();
         assert!(!bound.is_finite());
         assert_eq!(st.pending_cands.len(), 48);
         assert_eq!(st.pending_cands.capacity(), 48);
@@ -971,7 +979,7 @@ mod tests {
         ctx_tight.mem_limit = second_chunk_peak - 1;
         let ctx_tight = Arc::new(ctx_tight);
         let mut st = make_state(&ctx_tight);
-        let err = st.gather_nearest_batch(&ctx_tight, 48).unwrap_err();
+        let err = st.gather_nearest_batch(&ctx_tight, 48, None).unwrap_err();
         assert!(matches!(
             err,
             Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory && b.requested == second_chunk_peak

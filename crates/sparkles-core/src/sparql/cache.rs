@@ -937,6 +937,9 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
                 "{:?}{:?}{:?}k{:x}e{epoch}h{config:x}",
                 sp.scan.prefix, sp.scan.graph, sp.scan.eqs, sp.key
             );
+            if let Some((m, inc)) = sp.max_metres {
+                let _ = write!(s, "m{:x}{}", m.to_bits(), u8::from(inc));
+            }
             true
         }
         Kind::SpatialKnnJoin(sp) => {
