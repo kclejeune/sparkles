@@ -1582,7 +1582,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                     continue;
                 }
                 if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
-                    for s in std::iter::once(r).chain(r_sup.iter().copied()) {
+                    for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
                         *scan_work += 1;
                         if (*scan_work).is_multiple_of(POLL) && !out.go_on() {
                             return None;
@@ -1591,6 +1591,10 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                         for &(role, a) in &r3[start..] {
                             if role != s {
                                 break;
+                            }
+                            *scan_work += 1;
+                            if (*scan_work).is_multiple_of(32) && !out.go_on() {
+                                return None;
                             }
                             fs.push(a);
                         }
@@ -1729,10 +1733,48 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     sent
 }
 
+/// Pre-admits any moving-reallocation overlap of `v` into `out` before pushing `item`.
+/// Returns `false` without allocating when admission refuses or capacity overflows.
+#[inline]
+fn preadmit_vec_push<T, S: Sink>(v: &mut Vec<T>, item: T, out: &mut S) -> bool {
+    let old_cap = v.capacity();
+    if v.len() == old_cap {
+        let Some(next_cap) = (if old_cap == 0 {
+            Some(4)
+        } else {
+            old_cap.checked_mul(2)
+        }) else {
+            out.speculative_overflow();
+            return false;
+        };
+        let Some(overlap) = old_cap
+            .checked_add(next_cap)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<T>()))
+        else {
+            out.speculative_overflow();
+            return false;
+        };
+        if !out.admit_data(overlap) {
+            return false;
+        }
+        v.reserve_exact(next_cap - old_cap);
+        let new_cap = v.capacity();
+        let kept = new_cap.saturating_sub(old_cap) * std::mem::size_of::<T>();
+        if kept > overlap {
+            out.keep_data(kept - overlap);
+        } else if overlap > kept {
+            out.release_data(overlap - kept);
+        }
+    }
+    v.push(item);
+    true
+}
+
 /// The context derives `d`, a holder with a precomputed block of pure universals:
 /// appends `d` to `HornSt::holders` (pre-admitting any vector growth), delivers R4 on
 /// the immediate path (or arms `out.defer()` for batched `flush_links`), updates
-/// `all_roles`, and marks `dirty` when any existing successor matches a block R3 role.
+/// `all_roles` (pre-admitting growth and polling cancellation every 32 scan steps), and
+/// marks `dirty` when any existing successor matches a block R3 role.
 pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out: &mut S) {
     let bid = hi.blocks.id_of(d);
     if bid == 0 {
@@ -1743,40 +1785,22 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
     if r4.is_empty() && r3.is_empty() {
         return;
     }
-    // Pre-admit any moving-reallocation overlap of `h.holders` before pushing `d`.
+    // Pre-admit `Box<Extra>` and moving-reallocation overlap of `h.holders` before pushing `d`.
+    if st.extra.is_none() {
+        if !out.admit_data(std::mem::size_of::<super::saturate::Extra>()) {
+            return;
+        }
+        st.extra = Some(Box::default());
+    }
     {
-        let h = &mut st.extra.get_or_insert_with(Box::default).horn;
+        let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
         debug_assert!(
             !h.holders.contains(&d),
             "a block-bearing holder derived twice in one context"
         );
-        let old_cap = h.holders.capacity();
-        if h.holders.len() == old_cap {
-            let next_cap = if old_cap == 0 {
-                4
-            } else {
-                old_cap.saturating_mul(2)
-            };
-            let Some(overlap) = old_cap
-                .checked_add(next_cap)
-                .and_then(|n| n.checked_mul(std::mem::size_of::<Ex>()))
-            else {
-                out.speculative_overflow();
-                return;
-            };
-            if !out.admit_data(overlap) {
-                return;
-            }
-            h.holders.reserve_exact(next_cap - old_cap);
-            let new_cap = h.holders.capacity();
-            let kept = new_cap.saturating_sub(old_cap) * std::mem::size_of::<Ex>();
-            if kept > overlap {
-                out.keep_data(kept - overlap);
-            } else if overlap > kept {
-                out.release_data(overlap - kept);
-            }
+        if !preadmit_vec_push(&mut h.holders, d, out) {
+            return;
         }
-        h.holders.push(d);
     }
     let roles = &ix.roles;
     if !r4.is_empty() && !out.defer() && !st.back.is_empty() {
@@ -1804,9 +1828,26 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
     let bottom = st.bottom;
     let back = &st.back;
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
+    let existing_len = h.all_roles.len();
+    let mut role_work = 0usize;
     for &s in r3_roles {
-        if !h.all_roles.contains(&s) {
-            h.all_roles.push(s);
+        role_work += 1;
+        if role_work.is_multiple_of(32) && !out.go_on() {
+            return;
+        }
+        let mut present = false;
+        for &existing in &h.all_roles[..existing_len] {
+            role_work += 1;
+            if role_work.is_multiple_of(32) && !out.go_on() {
+                return;
+            }
+            if existing == s {
+                present = true;
+                break;
+            }
+        }
+        if !present && !preadmit_vec_push(&mut h.all_roles, s, out) {
+            return;
         }
     }
     if !h.dirty && !h.succ.list.is_empty() {
@@ -1819,10 +1860,18 @@ pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out
                 return;
             }
             let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
-            if !r3_roles
-                .iter()
-                .any(|&s| s == r || r_sup.binary_search(&s).is_ok())
-            {
+            let mut matched_role = false;
+            for &s in r3_roles {
+                work += 1;
+                if work.is_multiple_of(32) && !out.go_on() {
+                    return;
+                }
+                if s == r || r_sup.binary_search(&s).is_ok() {
+                    matched_role = true;
+                    break;
+                }
+            }
+            if !matched_role {
                 continue;
             }
             if nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
@@ -4238,8 +4287,16 @@ Ontology(
                         "expected non-empty HolderBlocks on {name}"
                     );
                     // Compare decoded R3 (`alls`) and R4 (`props`) sets across every named
-                    // class and individual context by canonical `(role, filler)` node identity.
-                    let decode_node = |sat: &Saturation, e: Ex| -> String {
+                    // class and individual context by canonical `(role, filler)` node identity,
+                    // including fresh fillers.
+                    fn role_name(sat: &Saturation, r: Role) -> String {
+                        sat.interner
+                            .roles
+                            .get(r as usize)
+                            .map(|p| format!("{p:?}"))
+                            .unwrap_or_else(|| format!("r#{r}"))
+                    }
+                    fn decode_node(sat: &Saturation, e: Ex) -> String {
                         match sat.interner.nodes[e as usize] {
                             Node::Class(id) => {
                                 format!("C:{}", sat.interner.classes[id as usize].as_str())
@@ -4249,16 +4306,23 @@ Ontology(
                             }
                             Node::Bottom => "BOT".to_string(),
                             Node::Top => "TOP".to_string(),
-                            _ => String::new(),
+                            Node::Fresh(id) => format!("F:{id}"),
+                            Node::Forall(r, f) => {
+                                format!("ALL({},{})", role_name(sat, r), decode_node(sat, f))
+                            }
+                            Node::Exist(r, f) => {
+                                format!("EX({},{})", role_name(sat, r), decode_node(sat, f))
+                            }
+                            Node::Conj(a, b) => {
+                                format!("AND({},{})", decode_node(sat, a), decode_node(sat, b))
+                            }
+                            Node::AtMost1(r, f) => {
+                                format!("LE1({},{})", role_name(sat, r), decode_node(sat, f))
+                            }
+                            Node::SelfLoop(r) => format!("SELF({})", role_name(sat, r)),
+                            other => format!("OTHER({other:?})"),
                         }
-                    };
-                    let role_name = |sat: &Saturation, r: Role| -> String {
-                        sat.interner
-                            .roles
-                            .get(r as usize)
-                            .map(|p| format!("{p:?}"))
-                            .unwrap_or_else(|| format!("r#{r}"))
-                    };
+                    }
                     let class_ex = |sat: &Saturation, cls: &Class| -> Option<Ex> {
                         sat.interner.nodes.iter().enumerate().find_map(|(e, n)| {
                             if let Node::Class(id) = *n
@@ -4270,12 +4334,43 @@ Ontology(
                             }
                         })
                     };
-                    for cls in blocks_out.taxonomy.classes() {
-                        let (Some(b_ex), Some(l_ex)) =
-                            (class_ex(&blocks_sat, cls), class_ex(&legacy_sat, cls))
-                        else {
-                            continue;
+                    let nominal_ex =
+                        |sat: &Saturation, ind: &crate::model::NamedIndividual| -> Option<Ex> {
+                            sat.interner.nodes.iter().enumerate().find_map(|(e, n)| {
+                                if let Node::Nominal(id) = *n
+                                    && &sat.interner.individuals[id as usize] == ind
+                                {
+                                    Some(e as Ex)
+                                } else {
+                                    None
+                                }
+                            })
                         };
+                    let mut targets: Vec<(String, Ex, Ex)> = Vec::new();
+                    for cls in blocks_out.taxonomy.classes() {
+                        if let (Some(b_ex), Some(l_ex)) =
+                            (class_ex(&blocks_sat, cls), class_ex(&legacy_sat, cls))
+                        {
+                            targets.push((format!("class {cls:?}"), b_ex, l_ex));
+                        }
+                    }
+                    let mut checked_individuals = 0usize;
+                    for ind in blocks_sat.interner.individuals.iter() {
+                        if let (Some(b_ex), Some(l_ex)) =
+                            (nominal_ex(&blocks_sat, ind), nominal_ex(&legacy_sat, ind))
+                        {
+                            checked_individuals += 1;
+                            targets.push((format!("individual {ind:?}"), b_ex, l_ex));
+                        }
+                    }
+                    if name == "nominals_haskey_atmost_universal_role" {
+                        assert!(
+                            checked_individuals >= 4,
+                            "expected >= 4 individual contexts on {name}, got {checked_individuals}"
+                        );
+                    }
+                    let mut saw_fresh_filler = false;
+                    for (label, b_ex, l_ex) in targets {
                         let (Some(bc), Some(lc)) = (
                             blocks_sat.ctx.get(b_ex as usize).and_then(|c| c.get()),
                             legacy_sat.ctx.get(l_ex as usize).and_then(|c| c.get()),
@@ -4285,36 +4380,40 @@ Ontology(
                         let bst = bc.st.lock();
                         let lst = lc.st.lock();
                         if !bst.init || !lst.init || bst.bottom || lst.bottom {
-                            assert_eq!(bst.bottom, lst.bottom, "bottom mismatch on {name} {cls:?}");
+                            assert_eq!(bst.bottom, lst.bottom, "bottom mismatch on {name} {label}");
                             continue;
                         }
                         let mut b_alls: BTreeSet<(String, String)> = BTreeSet::new();
                         let mut b_props: BTreeSet<(String, String)> = BTreeSet::new();
                         for &(s, x) in &bst.props {
                             let fnm = decode_node(&blocks_sat, x);
-                            if !fnm.is_empty() {
-                                b_props.insert((role_name(&blocks_sat, s), fnm));
+                            if fnm.starts_with("F:") {
+                                saw_fresh_filler = true;
                             }
+                            b_props.insert((role_name(&blocks_sat, s), fnm));
                         }
                         if let Some(x) = &bst.extra {
                             for &(s, a) in &x.horn.alls {
                                 let fnm = decode_node(&blocks_sat, a);
-                                if !fnm.is_empty() {
-                                    b_alls.insert((role_name(&blocks_sat, s), fnm));
+                                if fnm.starts_with("F:") {
+                                    saw_fresh_filler = true;
                                 }
+                                b_alls.insert((role_name(&blocks_sat, s), fnm));
                             }
                             for &hd in &x.horn.holders {
                                 for &(s, a) in b_hi.blocks.r3_of(hd) {
                                     let fnm = decode_node(&blocks_sat, a);
-                                    if !fnm.is_empty() {
-                                        b_alls.insert((role_name(&blocks_sat, s), fnm));
+                                    if fnm.starts_with("F:") {
+                                        saw_fresh_filler = true;
                                     }
+                                    b_alls.insert((role_name(&blocks_sat, s), fnm));
                                 }
                                 for &(s, a) in b_hi.blocks.r4_of(hd) {
                                     let fnm = decode_node(&blocks_sat, a);
-                                    if !fnm.is_empty() {
-                                        b_props.insert((role_name(&blocks_sat, s), fnm));
+                                    if fnm.starts_with("F:") {
+                                        saw_fresh_filler = true;
                                     }
+                                    b_props.insert((role_name(&blocks_sat, s), fnm));
                                 }
                             }
                         }
@@ -4322,26 +4421,28 @@ Ontology(
                         let mut l_props: BTreeSet<(String, String)> = BTreeSet::new();
                         for &(s, x) in &lst.props {
                             let fnm = decode_node(&legacy_sat, x);
-                            if !fnm.is_empty() {
-                                l_props.insert((role_name(&legacy_sat, s), fnm));
-                            }
+                            l_props.insert((role_name(&legacy_sat, s), fnm));
                         }
                         if let Some(x) = &lst.extra {
                             for &(s, a) in &x.horn.alls {
                                 let fnm = decode_node(&legacy_sat, a);
-                                if !fnm.is_empty() {
-                                    l_alls.insert((role_name(&legacy_sat, s), fnm));
-                                }
+                                l_alls.insert((role_name(&legacy_sat, s), fnm));
                             }
                         }
                         let _ = l_ix;
                         assert_eq!(
                             b_alls, l_alls,
-                            "decoded R3 alls mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
+                            "decoded R3 alls mismatch for {label} on {name} (defer={defer_mode:?}, threads={threads})"
                         );
                         assert_eq!(
                             b_props, l_props,
-                            "decoded R4 props mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
+                            "decoded R4 props mismatch for {label} on {name} (defer={defer_mode:?}, threads={threads})"
+                        );
+                    }
+                    if name == "chains_inverses_symmetric_absorbed" {
+                        assert!(
+                            saw_fresh_filler,
+                            "expected fresh automaton fillers to be compared on {name}"
                         );
                     }
                 }
@@ -4389,40 +4490,77 @@ Ontology(
             // Verify every Forall over a universal role is marked GLOBAL and absent from HolderBlocks.
             let ix1 = sat.index.as_ref().unwrap();
             let hi1 = ix1.horn.as_ref().unwrap();
+            let mut saw_univ_forall1 = false;
             for e in 0..hi1.base {
                 if let Node::Forall(r, _) = ix1.head(e).node
                     && ix1.is_universal(r)
                 {
+                    saw_univ_forall1 = true;
                     assert!(
                         hi1.is(e, HornIx::GLOBAL),
                         "universal-role Forall {e} must be marked GLOBAL on first build"
                     );
                 }
             }
+            assert!(
+                saw_univ_forall1,
+                "expected at least one universal-role Forall on first build"
+            );
             for &(s, _) in &hi1.blocks.all {
                 assert!(
                     !ix1.is_universal(s),
                     "HolderBlocks must never contain a universal-role transition"
                 );
             }
-            // Second build over the same interner (e.g. adding a trivial axiom) must agree.
-            let ofn2 = "Prefix(:=<http://ex.org/urole#>)
-Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
-Ontology(
-  SubObjectPropertyOf(ObjectPropertyChain(:r owl:topObjectProperty) :s)
-  SubClassOf(:A ObjectAllValuesFrom(:s :B))
-  ClassAssertion(:A :a)
-  ObjectPropertyAssertion(:r :a :x)
-  ClassAssertion(:C :c)
-  SubClassOf(:D :E)
-)";
-            let axioms2 = ofn_read::parse(ofn2).unwrap().axioms;
-            let kinds2: Vec<&AxiomKind> = axioms2.iter().map(|a| &a.kind).collect();
-            let out2 = with_holder_blocks(hb, || sat.classify(&kinds2, None, &limits)).unwrap();
+            // Real incremental second build over the SAME interner (passing `Some(changed)`
+            // instead of `None`, which would reset the interner) must preserve GLOBAL flags
+            // and entailment.
+            let extra =
+                ofn_read::parse("Prefix(:=<http://ex.org/urole#>)\nOntology( SubClassOf(:D :E) )")
+                    .unwrap()
+                    .axioms;
+            let mut kinds2 = kinds.clone();
+            kinds2.push(&extra[0].kind);
+            let added = [&extra[0].kind];
+            let changed = super::super::Changes {
+                added: &added,
+                removed: &[],
+            };
+            let nodes_before = sat.interner.nodes.len();
+            let out2 =
+                with_holder_blocks(hb, || sat.classify(&kinds2, Some(changed), &limits)).unwrap();
+            assert!(
+                sat.interner.nodes.len() > nodes_before,
+                "incremental second build must reuse and extend the existing interner"
+            );
+            let ix2 = sat.index.as_ref().unwrap();
+            let hi2 = ix2.horn.as_ref().unwrap();
+            let mut saw_univ_forall2 = false;
+            for e in 0..hi2.base {
+                if let Node::Forall(r, _) = ix2.head(e).node
+                    && ix2.is_universal(r)
+                {
+                    saw_univ_forall2 = true;
+                    assert!(
+                        hi2.is(e, HornIx::GLOBAL),
+                        "universal-role Forall {e} must be marked GLOBAL on incremental second build"
+                    );
+                }
+            }
+            assert!(
+                saw_univ_forall2,
+                "expected at least one universal-role Forall on incremental second build"
+            );
+            for &(s, _) in &hi2.blocks.all {
+                assert!(
+                    !ix2.is_universal(s),
+                    "HolderBlocks must never contain a universal-role transition on second build"
+                );
+            }
             let inst2 = sat.describe(&b_cls).unwrap().instances;
             assert!(
                 inst2.contains(&c_ind),
-                "second build (holder_blocks={hb}) must entail :B(:c); got {inst2:?}"
+                "incremental second build (holder_blocks={hb}) must entail :B(:c); got {inst2:?}"
             );
             assert_eq!(out1.consistency, out2.consistency);
         }
@@ -4531,5 +4669,324 @@ Ontology(
         assert_eq!(hs(&mut st).flushed_holders, 1);
         assert_eq!(hs(&mut st).flushed_succ, 1);
         let _ = Node::Top;
+    }
+
+    #[test]
+    fn holder_block_preadmits_all_roles_and_refuses_tight_cap_on_wide_role_expansion() {
+        use super::super::horn::{HolderBlocks, with_holder_blocks};
+        use super::super::index::{Axioms, Index, Interner};
+        use super::super::{Error, Limits, Saturation};
+        use crate::model::AxiomKind;
+        use crate::ofn_read;
+        use std::fmt::Write;
+
+        // 1. Unit check: `holder_block` pre-admits `h.all_roles` growth before allocating
+        //    and polls `go_on()` every 32 items in the membership scan.
+        let mut it = Interner::new();
+        let h_node = it.class(&crate::model::Class::new("http://ex.org/wide#H"));
+        let filler = it.class(&crate::model::Class::new("http://ex.org/wide#F"));
+        let n_roles = 128usize;
+        let roles: Vec<Role> = (0..n_roles)
+            .map(|k| {
+                it.role(super::super::index::RoleName::Object(
+                    crate::model::ObjectProperty::new(format!("http://ex.org/wide#r{k}")),
+                ))
+            })
+            .collect();
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        let n = it.nodes.len();
+        let mut block_id = vec![0u32; n];
+        block_id[h_node as usize] = 1;
+        let all: Vec<(Role, Ex)> = roles.iter().map(|&r| (r, filler)).collect();
+        let blocks = HolderBlocks {
+            block_id,
+            all_at: vec![0, n_roles as u32],
+            all,
+            r3_len: vec![n_roles as u32],
+            r3_roles_at: vec![0, n_roles as u32],
+            r3_roles_len: vec![n_roles as u32],
+            r3_roles: roles.clone(),
+            r4_at: vec![0, 0],
+            r4: Vec::new(),
+        };
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; n],
+            base: n as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+            body_exist: Vec::new(),
+            blocks,
+            defer: None,
+        }));
+        let hi = ix.horn.as_deref().unwrap();
+
+        struct CappedSink {
+            cap: usize,
+            live: usize,
+            peak: usize,
+            refused: bool,
+            polls: usize,
+            cancel_on_poll: usize,
+        }
+        impl Sink for CappedSink {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn go_on(&self) -> bool {
+                true
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                if self.live.saturating_add(bytes) > self.cap {
+                    self.refused = true;
+                    return false;
+                }
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+                true
+            }
+            fn keep_data(&mut self, bytes: usize) {
+                self.live += bytes;
+                self.peak = self.peak.max(self.live);
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.live = self.live.saturating_sub(bytes);
+            }
+        }
+
+        // Allow `Extra` + `holders` (4*4=16) + up to 16 roles (`all_roles` cap 16 = 64 bytes),
+        // refusing the next growth (16 -> 32, overlap = 48 * 4 = 192 bytes).
+        let cap = std::mem::size_of::<super::super::saturate::Extra>() + 16 + 128;
+        let mut st = State::default();
+        let mut sink = CappedSink {
+            cap,
+            live: 0,
+            peak: 0,
+            refused: false,
+            polls: 0,
+            cancel_on_poll: usize::MAX,
+        };
+        holder_block(&ix, hi, &mut st, h_node, &mut sink);
+        assert!(
+            sink.refused,
+            "tight cap must refuse wide all_roles expansion"
+        );
+        assert!(
+            sink.peak <= cap,
+            "admitted peak {} must never exceed cap {cap}",
+            sink.peak
+        );
+        let h_st = &st.extra.as_ref().unwrap().horn;
+        assert!(
+            h_st.all_roles.capacity() * std::mem::size_of::<Role>() <= cap,
+            "actual all_roles allocation {} must stay below cap {cap}",
+            h_st.all_roles.capacity() * std::mem::size_of::<Role>()
+        );
+        assert!(
+            h_st.all_roles.len() < n_roles,
+            "refused expansion must stop early before pushing all {n_roles} roles"
+        );
+
+        // Verify cancellation polling every 32 items inside the membership scan when
+        // `h.all_roles` already contains many roles.
+        struct CancelAfterPoll {
+            polls: std::cell::Cell<usize>,
+            limit: usize,
+        }
+        impl Sink for CancelAfterPoll {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn go_on(&self) -> bool {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                n < self.limit
+            }
+        }
+        let mut st_cancel = State::default();
+        hs(&mut st_cancel).all_roles = (10_000..10_100 as Role).collect();
+        let mut cancel_sink = CancelAfterPoll {
+            polls: std::cell::Cell::new(0),
+            limit: 1,
+        };
+        holder_block(&ix, hi, &mut st_cancel, h_node, &mut cancel_sink);
+        assert_eq!(
+            cancel_sink.polls.get(),
+            1,
+            "membership scan must poll and stop on the very first 32-step boundary"
+        );
+        assert_eq!(
+            hs(&mut st_cancel).all_roles.len(),
+            100,
+            "cancelled membership scan must not push past the first 32-step poll"
+        );
+        let _ = sink.polls;
+        let _ = sink.cancel_on_poll;
+
+        // 2. End-to-end check: 1,500 subclasses inheriting a holder with 2,000 non-absorbed
+        //    pure-universal roles under a 5 MB cap must refuse the Horn run before exceeding
+        //    the budget (previously bypassed admission and allocated ~16.1 MiB unmetered).
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/widecap#>)\nOntology(\n  DisjointClasses(:F :X)\n",
+        );
+        for j in 0..2_000 {
+            writeln!(ofn, "  SubClassOf(:H ObjectAllValuesFrom(:r{j} :F))").unwrap();
+        }
+        for i in 0..1_500 {
+            writeln!(ofn, "  SubClassOf(:C{i} :H)").unwrap();
+        }
+        ofn.push(')');
+        let axioms = ofn_read::parse(&ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let cap_bytes = 5 * 1024 * 1024;
+        let charged = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let charged_cb = std::sync::Arc::clone(&charged);
+        let limits = Limits {
+            threads: 1,
+            max_memory: Some(cap_bytes),
+            charge: Some(std::sync::Arc::new(move |more| {
+                let mut cur = charged_cb.load(std::sync::atomic::Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_add(more);
+                    if next > cap_bytes {
+                        return false;
+                    }
+                    match charged_cb.compare_exchange_weak(
+                        cur,
+                        next,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            })),
+            ..Limits::default()
+        };
+        let mut sat = Saturation::new();
+        let out = with_holder_blocks(true, || sat.classify(&kinds, None, &limits)).unwrap();
+        assert!(
+            out.stats.horn_over_budget,
+            "5 MB cap must refuse wide Horn role expansion (got horn_over_budget=false, peak={})",
+            out.stats.peak_memory
+        );
+        assert_eq!(
+            out.stats.outside_el.taken, 0,
+            "refused Horn run must fall back to EL with zero Horn axioms taken"
+        );
+        assert!(
+            !out.complete,
+            "fallback after Horn memory refusal must report incomplete"
+        );
+        let total_charged = charged.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            total_charged <= cap_bytes,
+            "pooled charge {total_charged} must never exceed cap {cap_bytes}"
+        );
+        assert!(
+            out.stats.peak_memory <= cap_bytes + 512 * 1024,
+            "attempted peak {} must stay tightly bounded near 5 MB cap {cap_bytes}",
+            out.stats.peak_memory
+        );
+        let strict_limits = Limits {
+            strict: true,
+            charge: None,
+            ..limits
+        };
+        let mut strict_sat = Saturation::new();
+        let strict_res =
+            with_holder_blocks(true, || strict_sat.classify(&kinds, None, &strict_limits));
+        assert!(
+            matches!(strict_res, Err(Error::Memory { .. } | Error::Incomplete(_))),
+            "strict mode must reject wide role expansion under 5 MB cap, got {strict_res:?}"
+        );
+    }
+
+    #[test]
+    fn flush_r3_binary_search_polls_cancellation_every_32_entries_inside_matching_run() {
+        use super::super::horn::HolderBlocks;
+        use super::super::index::{Axioms, Index, Interner};
+
+        let mut it = Interner::new();
+        let h_node = it.class(&crate::model::Class::new("http://ex.org/r3poll#H"));
+        let succ_c = it.class(&crate::model::Class::new("http://ex.org/r3poll#Succ"));
+        let r = it.role(super::super::index::RoleName::Object(
+            crate::model::ObjectProperty::new("http://ex.org/r3poll#r"),
+        ));
+        let fillers: Vec<Ex> = (0..100)
+            .map(|k| {
+                it.class(&crate::model::Class::new(format!(
+                    "http://ex.org/r3poll#F{k}"
+                )))
+            })
+            .collect();
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        let n = it.nodes.len();
+        let mut block_id = vec![0u32; n];
+        block_id[h_node as usize] = 1;
+        let all: Vec<(Role, Ex)> = fillers.iter().map(|&f| (r, f)).collect();
+        let blocks = HolderBlocks {
+            block_id,
+            all_at: vec![0, all.len() as u32],
+            all,
+            r3_len: vec![fillers.len() as u32],
+            r3_roles_at: vec![0, 1],
+            r3_roles_len: vec![1],
+            r3_roles: vec![r],
+            r4_at: vec![0, 0],
+            r4: Vec::new(),
+        };
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; n],
+            base: n as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+            body_exist: Vec::new(),
+            blocks,
+            defer: None,
+        }));
+
+        struct PollCounterSink {
+            polls: std::cell::Cell<usize>,
+            cancel_on: usize,
+        }
+        impl Sink for PollCounterSink {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn go_on(&self) -> bool {
+                let n = self.polls.get() + 1;
+                self.polls.set(n);
+                n < self.cancel_on
+            }
+            fn core(&self, _ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+                out.clear();
+                out.push(e);
+            }
+        }
+
+        let mut st = State::default();
+        hs(&mut st).holders.push(h_node);
+        hs(&mut st).all_roles.push(r);
+        hs(&mut st).succ.insert((r, succ_c));
+        hs(&mut st).dirty = true;
+
+        // With 100 matching R3 entries on role `r` and `r_sup = [r]`, `collect_fillers` takes
+        // the binary-search branch and must poll every 32 entries inside the matching run.
+        let mut sink = PollCounterSink {
+            polls: std::cell::Cell::new(0),
+            cancel_on: 2,
+        };
+        let sent = flush(&ix, h_node, &mut st, &mut sink);
+        assert!(
+            !sent,
+            "flush must abort and return false when cancelled inside matching R3 run"
+        );
+        assert_eq!(
+            sink.polls.get(),
+            2,
+            "expected cancellation on poll #2 inside 100-entry matching R3 run"
+        );
     }
 }

@@ -7173,16 +7173,25 @@ impl Index {
                     let mut r4_at = Vec::with_capacity(num_blocks + 1);
                     let mut r4: Vec<(Role, Ex)> = Vec::with_capacity(total_r4);
 
+                    let mut block_work = 0usize;
+                    let mut poll_block = |steps: usize| -> Result<(), Halt> {
+                        let next = block_work.wrapping_add(steps);
+                        if next / 32 != block_work / 32 && stop() {
+                            return Err(Halt::Stopped);
+                        }
+                        block_work = next;
+                        Ok(())
+                    };
                     let mut read = 0usize;
                     let mut write = 0usize;
                     let mut bid = 0u32;
                     while read < told.len() {
-                        poll()?;
+                        poll_block(1)?;
                         let holder = told[read].0;
                         let run_start = read;
                         let mut has_pure = false;
                         while read < told.len() && told[read].0 == holder {
-                            poll()?;
+                            poll_block(1)?;
                             if pure[told[read].1 as usize] {
                                 has_pure = true;
                             }
@@ -7204,6 +7213,7 @@ impl Index {
                         r4_at.push(r4_start as u32);
                         r3_roles_at.push(rr_start as u32);
                         for k in run_start..read {
+                            poll_block(1)?;
                             let pair = told[k];
                             if pure[pair.1 as usize] {
                                 if let Node::Forall(s, a) = it.nodes[pair.1 as usize] {
@@ -7220,10 +7230,16 @@ impl Index {
                             }
                         }
                         let a_slice = &mut all[a_start..];
-                        a_slice.sort_unstable();
+                        if a_slice.len() > 32 {
+                            super::dl_rules::sort_polled(a_slice, &mut poll_block)?;
+                        } else if a_slice.len() > 1 {
+                            poll_block(a_slice.len())?;
+                            a_slice.sort_unstable();
+                        }
                         // Deduplicate `(s, a)` in place within the block tail.
                         let mut a_write = a_start;
                         for k in a_start..all.len() {
+                            poll_block(1)?;
                             if a_write == a_start || all[k] != all[a_write - 1] {
                                 all[a_write] = all[k];
                                 a_write += 1;
@@ -7233,6 +7249,7 @@ impl Index {
                         r3_len.push((a_write - a_start) as u32);
                         let mut last_role: Option<Role> = None;
                         for &(s, _) in &all[a_start..a_write] {
+                            poll_block(1)?;
                             if last_role != Some(s) {
                                 r3_roles.push(s);
                                 last_role = Some(s);
@@ -7240,9 +7257,15 @@ impl Index {
                         }
                         r3_roles_len.push((r3_roles.len() - rr_start) as u32);
                         let r4_slice = &mut r4[r4_start..];
-                        r4_slice.sort_unstable();
+                        if r4_slice.len() > 32 {
+                            super::dl_rules::sort_polled(r4_slice, &mut poll_block)?;
+                        } else if r4_slice.len() > 1 {
+                            poll_block(r4_slice.len())?;
+                            r4_slice.sort_unstable();
+                        }
                         let mut r4_write = r4_start;
                         for k in r4_start..r4.len() {
+                            poll_block(1)?;
                             if r4_write == r4_start || r4[k] != r4[r4_write - 1] {
                                 r4[r4_write] = r4[k];
                                 r4_write += 1;
@@ -13058,6 +13081,88 @@ mod horn_subsumers_index_tests {
             run(true, true, &capped(both_peak)).is_ok(),
             "cap at exact combined peak ({both_peak}) must succeed"
         );
+    }
+
+    #[test]
+    fn holder_blocks_build_and_sort_poll_cancellation_every_32_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // One holder with 128 pure universals with inverses: large enough to trigger the
+        // polled heapsort (> 32) on both `all` and `r4`, while far below `POLL_WORK` (65_536).
+        let n = 128usize;
+        let mut body = String::new();
+        for k in 0..n {
+            body.push_str(&format!(
+                "InverseObjectProperties(:r{k} :ri{k})\n\
+                 SubClassOf(:H ObjectAllValuesFrom(:r{k} :F{k}))\n"
+            ));
+        }
+        let (ax, mut it_full) = normalize_horn(&body);
+
+        // Baseline: count total `stop()` polls across a complete `Index::build`.
+        let total_polls = AtomicUsize::new(0);
+        let ix = Index::build(&ax, &mut it_full, None, &|| {
+            total_polls.fetch_add(1, Ordering::Relaxed);
+            false
+        })
+        .unwrap();
+        let h_ex = it_full.class(&Class::new("http://ex.org/H"));
+        let hi = ix.horn.as_ref().expect("horn index");
+        assert_eq!(hi.blocks.r3_of(h_ex).len(), n);
+        assert_eq!(hi.blocks.r4_of(h_ex).len(), n);
+        let baseline_polls = total_polls.load(Ordering::Relaxed);
+        // Building + polled heapsort of 128-entry `all` and `r4` + dedup + `r3_roles`
+        // executes > 1,000 steps -> at least 30 polls at 32-entry cadence.
+        assert!(
+            baseline_polls >= 30,
+            "expected >= 30 cancellation polls while building/sorting 128-entry holder block, got {baseline_polls}"
+        );
+
+        // Verify cancelling mid-build/sort (e.g. halfway through baseline polls) halts cleanly.
+        let cut = baseline_polls / 2;
+        let seen = AtomicUsize::new(0);
+        let (ax_stop, mut it_stop) = normalize_horn(&body);
+        let res = Index::build(&ax_stop, &mut it_stop, None, &|| {
+            seen.fetch_add(1, Ordering::Relaxed) + 1 >= cut
+        });
+        assert_eq!(
+            res.err(),
+            Some(Halt::Stopped),
+            "cancellation at poll #{cut} must halt HolderBlocks build/sort"
+        );
+        assert_eq!(seen.load(Ordering::Relaxed), cut);
+
+        // Also verify `apply_absorbed` in-place partitioning preserves sorted R3 prefix,
+        // `r3_roles`, and full `all` membership across first and repeated calls.
+        let mut blocks = hi.blocks.clone();
+        let mut flags = vec![0u8; it_full.nodes.len()];
+        let f_even: Vec<Ex> = (0..n)
+            .filter(|k| k % 2 == 0)
+            .map(|k| it_full.class(&Class::new(format!("http://ex.org/F{k}"))))
+            .collect();
+        for &f in &f_even {
+            flags[f as usize] |= super::super::horn::HornIx::ABSORBED;
+        }
+        blocks.apply_absorbed(&flags);
+        let r3_after = blocks.r3_of(h_ex);
+        assert_eq!(r3_after.len(), n / 2);
+        assert!(r3_after.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(blocks.r3_roles_by_id(blocks.id_of(h_ex)).len(), n / 2);
+        assert_eq!(blocks.all_of(h_ex).len(), n);
+
+        // Repeat call with different absorbed set (un-absorb evens, absorb multiples of 4)
+        // must re-sort the prefix in place and recover all non-absorbed entries.
+        flags.fill(0);
+        for k in (0..n).step_by(4) {
+            let f = it_full.class(&Class::new(format!("http://ex.org/F{k}")));
+            flags[f as usize] |= super::super::horn::HornIx::ABSORBED;
+        }
+        blocks.apply_absorbed(&flags);
+        let r3_second = blocks.r3_of(h_ex);
+        assert_eq!(r3_second.len(), n - n / 4);
+        assert!(r3_second.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(blocks.r3_roles_by_id(blocks.id_of(h_ex)).len(), n - n / 4);
+        assert_eq!(blocks.all_of(h_ex).len(), n);
     }
 }
 

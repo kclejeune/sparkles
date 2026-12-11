@@ -5090,7 +5090,9 @@ impl<'a> Run<'a> {
                                     continue;
                                 }
                                 if r4.len() > 16 && r4.len() > (r1_sup.len() + 1) * 4 {
-                                    for s in std::iter::once(r1).chain(r1_sup.iter().copied()) {
+                                    for s in std::iter::once(r1)
+                                        .chain(r1_sup.iter().copied().filter(|&s| s != r1))
+                                    {
                                         comp_work += 1;
                                         if comp_work.is_multiple_of(COMP_POLL) && !out.go_on() {
                                             ok = false;
@@ -8673,7 +8675,7 @@ mod horn_accounting_tests {
         }
     }
 
-    fn run<'a>(ix: &'a Index, ctx: &'a Contexts, bounds: &'a Bounds<'a>) -> Run<'a> {
+    pub(super) fn run<'a>(ix: &'a Index, ctx: &'a Contexts, bounds: &'a Bounds<'a>) -> Run<'a> {
         let serialized_admission =
             bounds.max_memory.is_some() || bounds.charge.is_some() || bounds.dl.is_some();
         let init_live = live_memory(bounds.base_memory, 1, bounds.dynamic, bounds.dl);
@@ -13647,6 +13649,122 @@ mod hot_loop_opt_tests {
             Some(Stop::Work { used: 7 }),
             "Stop::Work must carry DL work units (7), not memory peak ({})",
             totals.peak
+        );
+    }
+
+    #[test]
+    fn flush_links_holder_block_r4_binary_search_sends_each_role_once() {
+        let mut body = String::from(
+            "Prefix(:=<http://ex.org/r4dup#>)\nOntology(\n\
+             SubObjectPropertyOf(:b0 :b_sup)\n\
+             InverseObjectProperties(:p0 :b0)\n\
+             InverseObjectProperties(:p_sup :b_sup)\n\
+             SubClassOf(:H ObjectAllValuesFrom(:p0 :TargetSelf))\n\
+             SubClassOf(:H ObjectAllValuesFrom(:p_sup :TargetSup))\n",
+        );
+        for k in 1..=25 {
+            body.push_str(&format!(
+                "InverseObjectProperties(:p{k} :b{k})\n\
+                 SubClassOf(:H ObjectAllValuesFrom(:p{k} :Other{k}))\n"
+            ));
+        }
+        body.push_str("ClassAssertion(:Src :s)\n)");
+
+        let doc = crate::ofn_read::parse(&body).unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut out_el = Vec::new();
+        for a in &doc.axioms {
+            if crate::classify::el_break(&a.kind).is_some() {
+                out_el.push(&a.kind);
+            } else {
+                crate::classify::index::normalize(&a.kind, &mut it, &mut ax);
+            }
+        }
+        crate::classify::horn::normalize(&out_el, &mut it, &mut ax, None, &|| false).unwrap();
+        ax.classes.extend(it.met_classes());
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+        let h_ex = it.class(&Class::new("http://ex.org/r4dup#H"));
+        let src_ex = it.class(&Class::new("http://ex.org/r4dup#Src"));
+        let target_self = it.class(&Class::new("http://ex.org/r4dup#TargetSelf"));
+        let target_sup = it.class(&Class::new("http://ex.org/r4dup#TargetSup"));
+        let b0 = it
+            .role_id(&RoleName::Object(ObjectProperty::new(
+                "http://ex.org/r4dup#b0",
+            )))
+            .unwrap();
+
+        let hi = ix.horn.as_ref().expect("horn index");
+        let r4 = hi.blocks.r4_of(h_ex);
+        let r1_sup = ix.roles.sup[b0 as usize].as_slice();
+        assert!(
+            r1_sup.contains(&b0),
+            "roles.sup[b0] must already include b0"
+        );
+        assert!(
+            r4.len() > 16 && r4.len() > (r1_sup.len() + 1) * 4,
+            "test fixture must exercise the 17+-entry binary-search path (r4.len()={}, r1_sup.len()={})",
+            r4.len(),
+            r1_sup.len()
+        );
+
+        let mut st = State::default();
+        st.back_by(b0).insert_ex(src_ex);
+        st.extra().horn.holders.push(h_ex);
+
+        let ctx: Contexts = (0..it.nodes.len()).map(|_| OnceLock::new()).collect();
+        let b = test_bounds(1);
+        let run = super::horn_accounting_tests::run(&ix, &ctx, &b);
+        let mut local = Vec::new();
+        let mut woke = VecDeque::new();
+        let mut outbox = Outbox::default();
+        let mut marks = Marks::default();
+        let mut tally = Tally::default();
+        let mut out = Out {
+            run: &run,
+            me: h_ex,
+            local: &mut local,
+            woke: &mut woke,
+            outbox: &mut outbox,
+            marks: &mut marks,
+            pending: true,
+            sent: 0,
+            work: 0,
+            kept: 0,
+            wake_split: false,
+            already_panicking: false,
+            meter: Default::default(),
+        };
+        assert!(run.flush_links(&st, &mut out, &mut tally));
+        drop(out);
+
+        let delivered: Vec<Concl> = ctx[src_ex as usize]
+            .get()
+            .expect("source context must receive R4 conclusions")
+            .todo
+            .lock()
+            .clone();
+        let self_count = delivered
+            .iter()
+            .filter(|&&c| c == Concl::Sub(target_self))
+            .count();
+        let sup_count = delivered
+            .iter()
+            .filter(|&&c| c == Concl::Sub(target_sup))
+            .count();
+        assert_eq!(
+            self_count, 1,
+            "R4 filler for b0 must be delivered exactly once, got {self_count} in {delivered:?}"
+        );
+        assert_eq!(
+            sup_count, 1,
+            "R4 filler for superrole b_sup must be delivered exactly once, got {sup_count} in {delivered:?}"
+        );
+        assert_eq!(
+            delivered.len(),
+            2,
+            "expected zero duplicate or spurious R4 sends, got {delivered:?}"
         );
     }
 }

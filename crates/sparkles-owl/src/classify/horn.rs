@@ -149,15 +149,16 @@ pub struct HornIx {
 /// A holder `h` with pure universals gets a 1-based block id `bid = block_id[h]`
 /// (`0` when `h` has no pure universals). For block index `i = bid - 1`:
 /// - `all[all_at[i]..all_at[i + 1]]` holds every `(role, filler)` pure universal told
-///   of `h`, partitioned stably in place by [`HolderBlocks::apply_absorbed`] so the prefix
-///   of length `r3_len[i]` holds non-absorbed R3 pairs (sorted by `(role, filler)`) and
-///   the suffix holds absorbed-filler pairs.
+///   of `h`, partitioned in place with zero heap allocation by
+///   [`HolderBlocks::apply_absorbed`] so the prefix of length `r3_len[i]` holds
+///   non-absorbed R3 pairs (sorted by `(role, filler)`) and the suffix holds
+///   absorbed-filler pairs.
 /// - `r3_roles[r3_roles_at[i]..r3_roles_at[i] + r3_roles_len[i]]` holds the sorted,
 ///   deduplicated roles of the non-absorbed R3 slice.
 /// - `r4[r4_at[i]..r4_at[i + 1]]` holds the sorted, deduplicated `(inv(role), filler)`
 ///   pairs for every pure universal of `h` whose role has an inverse (including absorbed
 ///   fillers, since R4 still propagates absorbed fillers to predecessors).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HolderBlocks {
     pub block_id: Vec<u32>,
     pub all_at: Vec<u32>,
@@ -244,9 +245,9 @@ impl HolderBlocks {
         self.r4_by_id(self.id_of(holder))
     }
 
-    /// Stably partitions each block's `all` slice in place so non-absorbed fillers form
-    /// the sorted R3 prefix `[start..start + r3_len[i]]` and absorbed fillers follow in
-    /// the suffix, updating `r3_len` and `r3_roles` in place without growing any buffer.
+    /// Partitions each block's `all` slice in place with zero heap allocation so
+    /// non-absorbed fillers form the sorted R3 prefix `[start..start + r3_len[i]]` and
+    /// absorbed fillers follow in the suffix, updating `r3_len` and `r3_roles` in place.
     pub fn apply_absorbed(&mut self, flags: &[u8]) {
         if self.r3_len.is_empty() {
             return;
@@ -256,31 +257,30 @@ impl HolderBlocks {
                 .get(a as usize)
                 .is_some_and(|&f| f & HornIx::ABSORBED != 0)
         };
-        let mut absorbed_tmp: Vec<(Role, Ex)> = Vec::new();
         for i in 0..self.r3_len.len() {
             let start = self.all_at[i] as usize;
             let end = self.all_at[i + 1] as usize;
             let slice = &mut self.all[start..end];
-            if !slice.iter().any(|&(_, a)| is_abs(a)) {
+            let was_partitioned = (self.r3_len[i] as usize) < slice.len();
+            if !was_partitioned && !slice.iter().any(|&(_, a)| is_abs(a)) {
                 continue;
             }
-            // If a prior `absorb` call already partitioned this block, re-sort first so
-            // the non-absorbed prefix stays canonically sorted by `(role, filler)`.
-            if (self.r3_len[i] as usize) < slice.len() {
-                slice.sort_unstable();
-            }
-            absorbed_tmp.clear();
+            // In-place Lomuto partition preserves the sorted order of non-absorbed pairs
+            // when `slice` starts sorted; a repeat call re-sorts the prefix in place.
             let mut write = 0usize;
             for read in 0..slice.len() {
-                let pair = slice[read];
-                if is_abs(pair.1) {
-                    absorbed_tmp.push(pair);
-                } else {
-                    slice[write] = pair;
+                if !is_abs(slice[read].1) {
+                    slice.swap(write, read);
                     write += 1;
                 }
             }
-            slice[write..].copy_from_slice(&absorbed_tmp);
+            if was_partitioned {
+                slice[..write].sort_unstable();
+            }
+            debug_assert!(
+                slice[..write].windows(2).all(|w| w[0] <= w[1]),
+                "HolderBlocks R3 prefix must remain sorted by (role, filler)"
+            );
             self.r3_len[i] = write as u32;
             let rs = self.r3_roles_at[i] as usize;
             let mut rw = rs;
