@@ -6496,7 +6496,7 @@ impl Index {
                 Some(rw) => rw.rewrite(a, it, &mut b, &tick)?,
                 None => a,
             };
-            b.negative_as(neg, it, true);
+            b.negative_as_admit(neg, it, true, body_exist.as_mut().map(|rw| &mut rw.scratch))?;
         }
         checked_span_len(ax.disjoint.len(), SpanGuard::DisjointSets)?;
         checked_span_total(ax.disjoint.iter().map(Vec::len), stop)?;
@@ -6507,33 +6507,58 @@ impl Index {
                     Some(rw) => rw.rewrite(e, it, &mut b, &tick)?,
                     None => e,
                 };
-                b.negative(neg, it);
+                b.negative_as_admit(
+                    neg,
+                    it,
+                    false,
+                    body_exist.as_mut().map(|rw| &mut rw.scratch),
+                )?;
                 disj.push((neg, s as u32));
             }
         }
         for k in &ax.keys {
-            b.negative(k.class, it);
+            b.negative_as_admit(
+                k.class,
+                it,
+                false,
+                body_exist.as_mut().map(|rw| &mut rw.scratch),
+            )?;
         }
         if let Some(h) = &ax.horn {
             for &e in &h.premises {
-                b.negative(e, it);
+                b.negative_as_admit(e, it, false, body_exist.as_mut().map(|rw| &mut rw.scratch))?;
             }
         }
         // the clauses of Tier D read their body atoms as the left sides of inclusions
         if let Some(d) = &ax.dl {
             if let Some(t) = &d.theory {
                 for e in t.premises() {
-                    b.negative(e, it);
+                    b.negative_as_admit(
+                        e,
+                        it,
+                        false,
+                        body_exist.as_mut().map(|rw| &mut rw.scratch),
+                    )?;
                 }
             }
             for (body, _) in &d.clauses {
                 for &e in body {
-                    b.negative(e, it);
+                    b.negative_as_admit(
+                        e,
+                        it,
+                        false,
+                        body_exist.as_mut().map(|rw| &mut rw.scratch),
+                    )?;
                 }
             }
             for (guard, _, _, _, _) in &d.lazy {
                 if let Some(g) = *guard {
-                    b.negative(g, it);
+                    b.negative_as_admit(
+                        g,
+                        it,
+                        false,
+                        body_exist.as_mut().map(|rw| &mut rw.scratch),
+                    )?;
                 }
             }
         }
@@ -6577,12 +6602,12 @@ impl Index {
                 told.push((lhs, c));
             }
         }
-        let (body_exist_markers, mut body_exist_guard, body_exist_markers_bytes) =
+        let (body_exist_markers, mut body_exist_scratch, body_exist_markers_bytes) =
             if let Some(rw) = body_exist {
                 let FinishedBodyExist {
                     imply,
                     markers,
-                    guard: mut rw_guard,
+                    mut scratch,
                     markers_bytes,
                 } = rw.finish(it, &b);
                 if !imply.is_empty() {
@@ -6591,10 +6616,8 @@ impl Index {
                 }
                 let imply_bytes = imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
                 drop(imply);
-                if let Some(g) = rw_guard.as_mut() {
-                    g.shrink(imply_bytes.min(g.bytes()));
-                }
-                (markers, rw_guard, markers_bytes)
+                scratch.release(imply_bytes);
+                (markers, Some(scratch), markers_bytes)
             } else {
                 (Vec::new(), None, 0)
             };
@@ -6780,6 +6803,9 @@ impl Index {
                 &mut b,
                 &mut told,
                 body_exist_markers,
+                body_exist_scratch
+                    .as_mut()
+                    .expect("body_exist_scratch is created whenever ax.horn is Some"),
                 limit,
                 stop,
                 assembly,
@@ -6804,10 +6830,10 @@ impl Index {
                 .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>())
         });
         if body_exist_markers_bytes > retained_body_exist_bytes
-            && let Some(g) = body_exist_guard.as_mut()
+            && let Some(s) = body_exist_scratch.as_mut()
         {
             let freed = body_exist_markers_bytes - retained_body_exist_bytes;
-            g.shrink(freed.min(g.bytes()));
+            s.release(freed);
         }
         tick(it.nodes.len() + b.succ.len() + data_succ.len() + b.pos_seen.0.len())?;
         if let Some(g) = &mut storage {
@@ -6997,7 +7023,10 @@ impl Index {
         // role tables, heads, grouped output buffers and retained `body_exist`
         // markers already have a grant.
         let assembled_bytes = storage.as_ref().map_or(0, |g| g.bytes()).saturating_add(
-            if body_exist_guard.is_some() {
+            if body_exist_scratch
+                .as_ref()
+                .is_some_and(|s| s.guard.is_some())
+            {
                 retained_body_exist_bytes
             } else {
                 0
@@ -7289,7 +7318,7 @@ impl Index {
                 refire_guard,
             )?));
         }
-        drop(body_exist_guard);
+        drop(body_exist_scratch);
         drop(top_atmost_guard);
         let extra_told = std::mem::take(&mut b.told);
         drop(b);
@@ -8340,6 +8369,7 @@ impl<'a> RangeDedup<'a> {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn add_range(
         &mut self,
         range: (Role, Ex),
@@ -8347,6 +8377,7 @@ impl<'a> RangeDedup<'a> {
         it: &mut Interner,
         b: &mut Builder,
         told: &mut Vec<(Ex, Ex)>,
+        exist_scratch: &mut IndexScratch<'_>,
         tick: &mut impl FnMut(usize) -> Result<(), Halt>,
     ) -> Result<(), Halt> {
         let (i, c) = range;
@@ -8367,7 +8398,7 @@ impl<'a> RangeDedup<'a> {
             return Ok(());
         }
         let e = it.node(Node::Exist(i, TOP));
-        b.negative(e, it);
+        b.negative_admit(e, it, exist_scratch)?;
         told.push((e, c));
         if !self.top_by_role.contains_key(&i) {
             self.scratch.insert_map(&mut self.top_by_role, i, e, it)?;
@@ -8399,6 +8430,7 @@ fn horn_index(
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
     mut body_exist: Vec<(Ex, (Role, Ex, Ex))>,
+    exist_scratch: &mut IndexScratch<'_>,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
     assembly: Assembly<'_>,
@@ -8489,10 +8521,10 @@ fn horn_index(
             && linked(i)
         {
             if let Some(dedup) = range_dedup.as_mut() {
-                dedup.add_range((i, c), roles, it, b, told, &mut range_tick)?;
+                dedup.add_range((i, c), roles, it, b, told, exist_scratch, &mut range_tick)?;
             } else {
                 let e = it.node(Node::Exist(i, TOP));
-                b.negative(e, it);
+                b.negative_admit(e, it, exist_scratch)?;
                 told.push((e, c));
             }
         }
@@ -8677,10 +8709,18 @@ fn horn_index(
                 && over_later.get(i as usize).copied().unwrap_or(false)
             {
                 if let Some(dedup) = range_dedup.as_mut() {
-                    dedup.add_range((i, c), &ix.roles, it, b, told, &mut range_tick)?;
+                    dedup.add_range(
+                        (i, c),
+                        &ix.roles,
+                        it,
+                        b,
+                        told,
+                        exist_scratch,
+                        &mut range_tick,
+                    )?;
                 } else {
                     let e = it.node(Node::Exist(i, TOP));
-                    b.negative(e, it);
+                    b.negative_admit(e, it, exist_scratch)?;
                     told.push((e, c));
                 }
             }
@@ -9469,6 +9509,11 @@ fn minimal_roles_scratch_fallible<'a, E>(
 struct Seen(Vec<bool>);
 
 impl Seen {
+    #[inline]
+    fn contains(&self, e: Ex) -> bool {
+        self.0.get(e as usize).copied().unwrap_or(false)
+    }
+
     /// Adds an expression, and says whether it is new.
     #[inline]
     fn insert(&mut self, e: Ex) -> bool {
@@ -9738,7 +9783,7 @@ impl<'a> BodyExistRewriter<'a> {
                         b.exist.push((f2, (r, m)));
                         let live = self.live_bytes(it, b);
                         self.scratch.sync_to(live, it)?;
-                        b.negative(f2, it);
+                        b.negative_admit(f2, it, &mut self.scratch)?;
                         self.insert_memo(e, m, it, b)?;
                     }
                 }
@@ -9757,8 +9802,8 @@ impl<'a> BodyExistRewriter<'a> {
 
     /// Releases all temporary rewriting scratch (`pinned`, `memo`, `stack`) while keeping
     /// the surviving `imply`, `markers`, `b.exist`, and interner growth charged on the
-    /// returned guard.
-    fn finish(mut self, it: &Interner, b: &Builder) -> FinishedBodyExist {
+    /// returned scratch ledger.
+    fn finish(mut self, it: &Interner, b: &Builder) -> FinishedBodyExist<'a> {
         let markers_bytes = self
             .markers
             .capacity()
@@ -9782,16 +9827,16 @@ impl<'a> BodyExistRewriter<'a> {
         FinishedBodyExist {
             imply: self.imply,
             markers: self.markers,
-            guard: self.scratch.into_guard(),
+            scratch: self.scratch,
             markers_bytes,
         }
     }
 }
 
-struct FinishedBodyExist {
+struct FinishedBodyExist<'a> {
     imply: Vec<(Ex, Ex)>,
     markers: Vec<(Ex, (Role, Ex, Ex))>,
-    guard: Option<super::numeric::ScratchGuard>,
+    scratch: IndexScratch<'a>,
     markers_bytes: usize,
 }
 
@@ -9820,15 +9865,29 @@ struct Builder {
 
 impl Builder {
     /// Registers a negative occurrence: the rules that build the expression from its
-    /// parts.
-    fn negative(&mut self, e: Ex, it: &Interner) {
-        self.negative_as(e, it, false)
+    /// parts, pre-admitting any moving-reallocation peak (`old_cap + new_cap`) of
+    /// `self.exist` through `exist_scratch` before pushing and keeping its new capacity
+    /// charged.
+    fn negative_admit(
+        &mut self,
+        e: Ex,
+        it: &Interner,
+        exist_scratch: &mut IndexScratch<'_>,
+    ) -> Result<(), Halt> {
+        self.negative_as_admit(e, it, false, Some(exist_scratch))
     }
 
-    /// [`Builder::negative`], where `told` says that `e` is the left side of a told
-    /// subsumption, the one occurrence of a checker atom whose truth the rule can leave
-    /// to the subsumer.
-    fn negative_as(&mut self, root: Ex, it: &Interner, told: bool) {
+    /// Registers a negative occurrence, where `told` says that `root` is the left side
+    /// of a told subsumption (the one occurrence of a checker atom whose truth the rule
+    /// can leave to the subsumer), optionally admitting `self.exist` growth through
+    /// `exist_scratch`.
+    fn negative_as_admit(
+        &mut self,
+        root: Ex,
+        it: &Interner,
+        told: bool,
+        mut exist_scratch: Option<&mut IndexScratch<'_>>,
+    ) -> Result<(), Halt> {
         let mut stack = vec![root];
         while let Some(e) = stack.pop() {
             // marked before the dedup, since every occurrence counts
@@ -9837,26 +9896,44 @@ impl Builder {
             {
                 self.dt_other.insert(e);
             }
-            if !self.neg_seen.insert(e) {
+            if self.neg_seen.contains(e) {
                 continue;
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b) => {
+                    self.neg_seen.insert(e);
                     self.conj.push((a, (b, e)));
                     self.conj.push((b, (a, e)));
                     stack.push(b);
                     stack.push(a);
                 }
                 Node::Exist(r, f) => {
-                    self.exist.push((f, (r, e)));
+                    if let Some(scratch) = exist_scratch.as_deref_mut() {
+                        scratch.push_vec(&mut self.exist, (f, (r, e)), it)?;
+                    } else {
+                        self.exist.push((f, (r, e)));
+                    }
+                    self.neg_seen.insert(e);
                     stack.push(f);
                 }
-                Node::SelfLoop(r) => self.selfs.push((r, e)),
-                Node::DataSome(r, v) => self.neg_data.push((r, v, e)),
-                Node::DtAtom(_) => self.dt_body.push(e),
-                _ => {}
+                Node::SelfLoop(r) => {
+                    self.neg_seen.insert(e);
+                    self.selfs.push((r, e));
+                }
+                Node::DataSome(r, v) => {
+                    self.neg_seen.insert(e);
+                    self.neg_data.push((r, v, e));
+                }
+                Node::DtAtom(_) => {
+                    self.neg_seen.insert(e);
+                    self.dt_body.push(e);
+                }
+                _ => {
+                    self.neg_seen.insert(e);
+                }
             }
         }
+        Ok(())
     }
 
     /// Registers a positive occurrence: the successor context of each existential
@@ -14430,7 +14507,12 @@ mod comp_factoring_tests {
             .imply
             .capacity()
             .saturating_mul(size_of::<(Ex, Ex)>());
-        let guard_bytes = finished.guard.as_ref().expect("active guard").bytes();
+        let guard_bytes = finished
+            .scratch
+            .guard
+            .as_ref()
+            .expect("active guard")
+            .bytes();
         let expected_retained = markers_bytes + imply_bytes + b_exist_bytes + it_delta;
         assert!(
             guard_bytes >= expected_retained,
@@ -14439,5 +14521,323 @@ mod comp_factoring_tests {
         drop(finished);
         it.ranges.end();
         assert_eq!(budget.retained_storage().1, 0);
+    }
+
+    #[test]
+    fn horn_range_b_exist_growth_admits_overlap_and_retains_charge_through_heads() {
+        use super::super::horn;
+        use super::super::numeric::Budget;
+        use std::mem::size_of;
+
+        let n = 64usize;
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/range_grow#>)\n\
+             Ontology(\n\
+               InverseObjectProperties(:r :ri)\n\
+               InverseObjectProperties(:s :si)\n\
+               ObjectPropertyRange(:si :D)\n\
+               SubClassOf(:A ObjectSomeValuesFrom(:s :B))\n\
+               SubClassOf(:K0 ObjectAllValuesFrom(:ri :G0))\n",
+        );
+        for i in 0..n {
+            ofn.push_str(&format!(
+                "  SubClassOf(ObjectSomeValuesFrom(:r :F{i}) :H{i})\n"
+            ));
+        }
+        ofn.push_str(")\n");
+        let parsed = ofn_read::parse(&ofn).expect("valid OFN");
+        let kinds: Vec<&AxiomKind> = parsed.axioms.iter().map(|a| &a.kind).collect();
+
+        let prepare = |budget: Option<std::sync::Arc<Budget>>| -> (Interner, Axioms) {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let mut outside = Vec::new();
+            for &k in &kinds {
+                if super::super::el_break(k).is_some() {
+                    outside.push(k);
+                    intern_signature(k, &mut it);
+                } else {
+                    let _ = normalize(k, &mut it, &mut ax);
+                }
+            }
+            let taken = horn::normalize(&outside, &mut it, &mut ax, None, &|| false)
+                .expect("horn normalize");
+            assert!(taken.iter().all(|&t| t));
+            assert_eq!(ax.ranges.len(), 1);
+            if let Some(b) = budget {
+                let base = it.bytes() + ax.bytes();
+                let _ = b.baseline(base);
+                it.ranges.begin(b);
+            }
+            (it, ax)
+        };
+
+        let exist_elem = size_of::<(Ex, (Role, Ex))>();
+        let old_exist_bytes = 64 * exist_elem;
+        let new_exist_bytes = 128 * exist_elem;
+
+        // Part 1: Fill `b.exist` with 64 marker rows via `BodyExistRewriter`, finish it,
+        // and force an inverse-linked range registration (`RangeDedup::add_range`) to grow
+        // `b.exist` from 64 to 128. Verify:
+        // (a) admitted growth records the moving-reallocation overlap peak (`old_cap + new_cap`)
+        //     and raises the retained guard charge from 64 to 128 slots;
+        // (b) pre-admission refusal 1 byte below the overlap peak leaves `b.exist` at
+        //     capacity 64 and leaks zero scratch.
+        let uncap_unit = Budget::new(&Limits::default(), 0, None);
+        let (mut it_u, ax_u) = prepare(Some(uncap_unit.clone()));
+        let base_u = it_u.bytes() + ax_u.bytes();
+        let (roles_u, roles_guard_u) =
+            roles(&ax_u, &mut it_u, None, &|| false, None).expect("roles table");
+        let mut b_u = Builder::default();
+        let mut told_u: Vec<(Ex, Ex)> = Vec::with_capacity(ax_u.subs.len());
+        let tick_u = |_: usize| Ok::<(), Halt>(());
+        let h_u = ax_u.horn.as_deref().expect("horn axioms");
+        let mut rw_u = BodyExistRewriter::new(&ax_u, h_u, &it_u, None, &tick_u).expect("rewriter");
+        for &(a, _) in &ax_u.subs {
+            let neg = rw_u
+                .rewrite(a, &mut it_u, &mut b_u, &tick_u)
+                .expect("rewrite");
+            b_u.negative_as_admit(neg, &it_u, true, Some(&mut rw_u.scratch))
+                .expect("negative_as_admit");
+        }
+        for &(a, c) in &ax_u.subs {
+            if a != c {
+                told_u.push((rw_u.get(a), c));
+            }
+        }
+        assert_eq!(b_u.exist.len(), 64);
+        assert_eq!(b_u.exist.capacity(), 64);
+        let FinishedBodyExist {
+            imply: imply_u,
+            markers: _,
+            scratch: mut scratch_u,
+            markers_bytes: _,
+        } = rw_u.finish(&it_u, &b_u);
+        told_u.extend_from_slice(&imply_u);
+        let imply_u_bytes = imply_u.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+        drop(imply_u);
+        scratch_u.release(imply_u_bytes);
+        let mut range_tick_u = |_: usize| Ok::<(), Halt>(());
+        let mut dedup_u = RangeDedup::new(
+            &ax_u,
+            &roles_u,
+            &it_u,
+            &b_u,
+            &told_u,
+            None,
+            &mut range_tick_u,
+        )
+        .expect("range dedup");
+        let (s_role_u, d_u) = ax_u.ranges[0];
+        let si_u = roles_u.inv(s_role_u).expect("inverse of ranged role :s");
+        let guard_before = scratch_u.guard.as_ref().expect("active guard").bytes();
+        let roles_guard_u_bytes = roles_guard_u.as_ref().map_or(0, |g| g.bytes());
+        let cur_before = base_u
+            + roles_guard_u_bytes
+            + guard_before
+            + dedup_u.scratch.guard.as_ref().map_or(0, |g| g.bytes());
+        dedup_u
+            .add_range(
+                (si_u, d_u),
+                &roles_u,
+                &mut it_u,
+                &mut b_u,
+                &mut told_u,
+                &mut scratch_u,
+                &mut range_tick_u,
+            )
+            .expect("uncapped range registration grows b.exist to 128");
+        assert_eq!(b_u.exist.len(), 65);
+        assert_eq!(b_u.exist.capacity(), 128);
+        assert!(
+            uncap_unit.peak() >= cur_before + new_exist_bytes,
+            "overlap peak ({}) must cover pre-range live ({cur_before}) + new b.exist buffer ({new_exist_bytes})",
+            uncap_unit.peak()
+        );
+        let rep_cache_bytes = super::super::dtcheck::range::map_backing_bytes(&dedup_u.rep_cache);
+        drop(dedup_u);
+        let guard_after = scratch_u.guard.as_ref().expect("active guard").bytes();
+        assert_eq!(
+            guard_after,
+            guard_before + (new_exist_bytes - old_exist_bytes),
+            "retained guard must grow by exact 64->128 b.exist delta"
+        );
+        drop(scratch_u);
+        drop(roles_guard_u);
+        it_u.ranges.end();
+        assert_eq!(uncap_unit.retained_storage().1, 0);
+
+        // Tight cap 1 byte below `cur_before + rep_cache_bytes + new_exist_bytes` (strictly
+        // above net delta `cur_before + rep_cache_bytes + (new_exist_bytes - old_exist_bytes)`):
+        // seed the post-finish retained ledger on `refuse_budget` so setup and `equiv_rep`
+        // succeed and `b.negative_admit` itself refuses before reallocating `b.exist`,
+        // keeping `b.exist.capacity() == 64`.
+        let refuse_cap = cur_before + rep_cache_bytes + new_exist_bytes - 1;
+        let refuse_limits = Limits {
+            max_memory: Some(refuse_cap),
+            ..Limits::default()
+        };
+        let refuse_budget = Budget::new(&refuse_limits, 0, None);
+        let (mut it_r, ax_r) = prepare(None);
+        let (roles_r, _) = roles(&ax_r, &mut it_r, None, &|| false, None).expect("roles table");
+        let mut b_r = Builder::default();
+        let mut told_r: Vec<(Ex, Ex)> = Vec::with_capacity(ax_r.subs.len());
+        let tick_r = |_: usize| Ok::<(), Halt>(());
+        let h_r = ax_r.horn.as_deref().expect("horn axioms");
+        let mut rw_r = BodyExistRewriter::new(&ax_r, h_r, &it_r, None, &tick_r).expect("rewriter");
+        for &(a, _) in &ax_r.subs {
+            let neg = rw_r
+                .rewrite(a, &mut it_r, &mut b_r, &tick_r)
+                .expect("rewrite");
+            b_r.negative_as_admit(neg, &it_r, true, Some(&mut rw_r.scratch))
+                .expect("negative_as_admit");
+        }
+        for &(a, c) in &ax_r.subs {
+            if a != c {
+                told_r.push((rw_r.get(a), c));
+            }
+        }
+        assert_eq!(b_r.exist.len(), 64);
+        assert_eq!(b_r.exist.capacity(), 64);
+        let FinishedBodyExist { imply: imply_r, .. } = rw_r.finish(&it_r, &b_r);
+        told_r.extend_from_slice(&imply_r);
+        drop(imply_r);
+        let _ = refuse_budget.baseline(base_u);
+        it_r.ranges.begin(refuse_budget.clone());
+        let mut roles_guard_r = refuse_budget.scratch_guard();
+        roles_guard_r
+            .grow(roles_guard_u_bytes)
+            .expect("roles charge fits");
+        let mut scratch_r = IndexScratch::new(&ax_r, &it_r, Some(refuse_cap));
+        scratch_r
+            .grow(guard_before, &it_r)
+            .expect("retained body_exist + 64-slot b.exist charge fits");
+        let mut range_tick_r = |_: usize| Ok::<(), Halt>(());
+        let mut dedup_r = RangeDedup::new(
+            &ax_r,
+            &roles_r,
+            &it_r,
+            &b_r,
+            &told_r,
+            Some(refuse_cap),
+            &mut range_tick_r,
+        )
+        .expect("range dedup fits below b.exist reallocation peak");
+        let (s_role_r, d_r) = ax_r.ranges[0];
+        let si_r = roles_r.inv(s_role_r).expect("inverse of ranged role :s");
+        let res = dedup_r.add_range(
+            (si_r, d_r),
+            &roles_r,
+            &mut it_r,
+            &mut b_r,
+            &mut told_r,
+            &mut scratch_r,
+            &mut range_tick_r,
+        );
+        assert!(
+            matches!(res, Err(Halt::Memory(_))),
+            "expected Halt::Memory below 64->128 overlap peak ({refuse_cap}), got {res:?}"
+        );
+        assert_eq!(
+            dedup_r.rep_cache.len(),
+            1,
+            "equiv_rep must succeed so refusal occurs at b.exist 64->128 pre-admission"
+        );
+        assert_eq!(b_r.exist.len(), 64);
+        assert_eq!(
+            b_r.exist.capacity(),
+            64,
+            "refused pre-admission must not reallocate b.exist"
+        );
+        assert_eq!(
+            scratch_r.guard.as_ref().expect("active guard").bytes(),
+            guard_before,
+            "refused pre-admission must leave retained guard unchanged"
+        );
+        drop(dedup_r);
+        drop(scratch_r);
+        drop(roles_guard_r);
+        it_r.ranges.end();
+        assert_eq!(refuse_budget.retained_storage().1, 0);
+
+        // Part 2: End-to-end `Index::build_for_run` verifies the updated 128-slot `b.exist`
+        // capacity remains charged simultaneously with `ix.heads`.
+        let probe_budget = Budget::new(&Limits::default(), 0, None);
+        let (mut it_p, ax_p) = prepare(Some(probe_budget.clone()));
+        let (_, probe_roles_guard) =
+            roles(&ax_p, &mut it_p, None, &|| false, None).expect("probe roles");
+        let roles_bytes = probe_roles_guard.as_ref().map_or(0, |g| g.bytes());
+        drop(probe_roles_guard);
+        it_p.ranges.end();
+
+        let uncap_full = Budget::new(&Limits::default(), 0, None);
+        let (mut it_f, mut ax_f) = prepare(Some(uncap_full.clone()));
+        let it_bytes_before = it_f.bytes();
+        let base_before = it_bytes_before + ax_f.bytes();
+        let ix = Index::build_for_run(&mut ax_f, &mut it_f, None, &|| false, false, None)
+            .expect("uncapped full build succeeds");
+        it_f.ranges.end();
+        assert_eq!(uncap_full.retained_storage().1, 0);
+        assert_eq!(
+            ix.horn.as_ref().expect("horn index").body_exist.len(),
+            64,
+            "64 marker rows"
+        );
+        assert_eq!(
+            ix.exist.len(),
+            65,
+            "64 marker rows + 1 inverse-linked range exist entry"
+        );
+        assert_eq!(
+            ix.exist_of(ix.head(TOP)).len(),
+            1,
+            "inverse-linked range must register Exist(inv(:si), TOP)"
+        );
+
+        let it_delta = it_f.bytes().saturating_sub(it_bytes_before);
+        let retained_markers = ix
+            .horn
+            .as_ref()
+            .expect("horn index")
+            .body_exist
+            .capacity()
+            .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>());
+        let heads_bytes = it_f.nodes.len().saturating_mul(size_of::<Head>());
+        let told_min = (ax_f.subs.len() + n).saturating_mul(size_of::<(Ex, Ex)>());
+        let simultaneous_floor = base_before
+            + roles_bytes
+            + told_min
+            + heads_bytes
+            + retained_markers
+            + new_exist_bytes
+            + it_delta;
+        assert!(
+            uncap_full.peak() >= simultaneous_floor,
+            "peak {} must include grown 128-slot b.exist ({new_exist_bytes}) simultaneously with roles ({roles_bytes}), told ({told_min}), heads ({heads_bytes}), retained markers ({retained_markers}), and interner ({it_delta}) over base {base_before} (floor={simultaneous_floor})",
+            uncap_full.peak()
+        );
+
+        let tight_cap = simultaneous_floor - 1;
+        let tight_limits = Limits {
+            max_memory: Some(tight_cap),
+            ..Limits::default()
+        };
+        let tight_full = Budget::new(&tight_limits, 0, None);
+        let (mut it_t, mut ax_t) = prepare(Some(tight_full.clone()));
+        let err = Index::build_for_run(
+            &mut ax_t,
+            &mut it_t,
+            Some(tight_cap),
+            &|| false,
+            false,
+            None,
+        );
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "expected Halt::Memory below simultaneous heads + 128-slot b.exist floor {tight_cap}, got {:?}",
+            err.err()
+        );
+        it_t.ranges.end();
+        assert_eq!(tight_full.retained_storage().1, 0);
     }
 }
