@@ -4643,6 +4643,27 @@ fn store_ids(
     Ok(ids)
 }
 
+/// Peak heap bytes needed to accumulate up to `upper` quads purely in memory (including
+/// transient reallocation doubling before [`SortedQuadSpooler::finish`]).
+fn in_memory_peak_quad_bytes(upper: u128) -> usize {
+    const QUAD_BYTES: usize = size_of::<[Id; 4]>();
+    let Ok(u) = usize::try_from(upper) else {
+        return usize::MAX;
+    };
+    let in_mem_cap = u.saturating_add(1);
+    if in_mem_cap <= 1024 {
+        in_mem_cap.saturating_mul(QUAD_BYTES)
+    } else {
+        // Largest power of two strictly less than `in_mem_cap` (at least 1024), matching
+        // `buf_cap`'s doubling steps prior to reaching `in_mem_cap`.
+        let prev_pow2 = 1usize << (usize::BITS - 1 - (in_mem_cap - 1).leading_zeros());
+        prev_pow2
+            .max(1024)
+            .saturating_add(in_mem_cap)
+            .saturating_mul(QUAD_BYTES)
+    }
+}
+
 /// Compute bounded [`QuadRunOptions`] for [`write_full`] from the remaining budget,
 /// accounting for the full spill, compaction, and replay codec working set.
 ///
@@ -4687,15 +4708,7 @@ fn write_full_run_options(budget: &Budget, exact_upper: Option<u128>) -> (QuadRu
         && let Ok(u) = usize::try_from(upper)
     {
         let in_mem_cap = u.saturating_add(1);
-        let peak_in_mem = if in_mem_cap <= 1024 {
-            in_mem_cap.saturating_mul(QUAD_BYTES)
-        } else {
-            let prev = (in_mem_cap - 1)
-                .checked_next_power_of_two()
-                .map_or(in_mem_cap, |p| p / 2)
-                .max(1024);
-            prev.saturating_add(in_mem_cap).saturating_mul(QUAD_BYTES)
-        };
+        let peak_in_mem = in_memory_peak_quad_bytes(upper);
         if in_mem_cap <= DEFAULT_MAX_RUN_QUADS && peak_in_mem <= avail {
             return (
                 QuadRunOptions {
@@ -4807,13 +4820,30 @@ fn write_full_run_options(budget: &Budget, exact_upper: Option<u128>) -> (QuadRu
 /// buffer size, and block row bound before failing.
 fn admit_spill_codec_working_set(
     held: &mut Held,
+    spill_reserve: &mut Option<Held>,
     spooler: &mut SortedQuadSpooler,
     run_opts: &mut QuadRunOptions,
     max_run_quads: usize,
     run_opts_fixed: bool,
 ) -> Result<usize, budget::BudgetFailure> {
+    let try_admit = |held: &mut Held,
+                     spill_reserve: &mut Option<Held>,
+                     ws: usize|
+     -> Result<(), budget::BudgetFailure> {
+        let pre = spill_reserve.as_ref().map_or(0, Held::bytes);
+        if ws > pre {
+            held.try_grow(ws - pre)?;
+        }
+        if let Some(mut reserve) = spill_reserve.take() {
+            if pre > ws {
+                reserve.shrink(pre - ws);
+            }
+            held.absorb(reserve);
+        }
+        Ok(())
+    };
     let initial_ws = run_opts.codec_working_set_bytes();
-    match held.try_grow(initial_ws) {
+    match try_admit(held, spill_reserve, initial_ws) {
         Ok(()) => {
             spooler
                 .set_spill_params(
@@ -4838,7 +4868,7 @@ fn admit_spill_codec_working_set(
                     fan_in,
                     run_opts.merge_io_buf_bytes,
                 );
-                match held.try_grow(ws) {
+                match try_admit(held, spill_reserve, ws) {
                     Ok(()) => {
                         run_opts.max_merge_fan_in = fan_in;
                         spooler
@@ -4863,7 +4893,7 @@ fn admit_spill_codec_working_set(
                 let mut block_rows = run_opts.max_block_rows.clamp(1, DEFAULT_MAX_BLOCK_ROWS);
                 loop {
                     let ws = compaction_working_set_bytes(block_rows, 2, io);
-                    match held.try_grow(ws) {
+                    match try_admit(held, spill_reserve, ws) {
                         Ok(()) => {
                             run_opts.max_merge_fan_in = 2;
                             run_opts.merge_io_buf_bytes = io;
@@ -4970,6 +5000,21 @@ fn write_full_inner(
 
     let mut spooler = SortedQuadSpooler::new(run_opts.clone());
     let mut held = Held::new(&d.budget);
+    // Under a parent-only budget (`memory_parent` set, `max_memory` unset), reserve the
+    // minimum spill codec working set up front whenever the output might not fit purely in
+    // memory within that same budget. That prevents an initial 1,024-quad (32 KiB) buffer
+    // allocation from consuming a tight parent grant before spilling becomes necessary.
+    let min_codec_ws = compaction_working_set_bytes(1, 2, 4096);
+    let may_need_spill = exact_upper.is_none_or(|u| in_memory_peak_quad_bytes(u) > min_codec_ws);
+    let mut spill_reserve = if !run_opts_fixed
+        && d.budget.local_limit().is_none()
+        && d.budget.has_parent()
+        && may_need_spill
+    {
+        Held::try_new_exact(&d.budget, min_codec_ws).ok()
+    } else {
+        None
+    };
     let mut buf_cap = 0usize;
     let mut spill_charged = false;
     let mut admitted_codec_ws = 0usize;
@@ -5046,6 +5091,7 @@ fn write_full_inner(
                                 if !spill_charged {
                                     admitted_codec_ws = admit_spill_codec_working_set(
                                         &mut held,
+                                        &mut spill_reserve,
                                         &mut spooler,
                                         &mut run_opts,
                                         max_run_quads,
@@ -5065,30 +5111,80 @@ fn write_full_inner(
                                     .map_err(map_write_error)?;
                                 cur_len = spooler.buffered_quads();
                             }
-                        } else if !run_opts_fixed && buf_cap == 0 && next_cap > 1 {
-                            // Step down the initial buffer chunk under a very tight
-                            // parent-only grant before giving up.
-                            let mut cap = next_cap / 2;
-                            let mut admitted = None;
-                            let mut last_err = grow_err;
-                            while cap >= 1 {
-                                let bytes = cap
-                                    .checked_mul(QUAD_BYTES)
-                                    .ok_or_else(|| d.budget.overflow())?;
-                                match held.try_grow(bytes) {
-                                    Ok(()) => {
-                                        admitted = Some(cap);
+                        } else if !run_opts_fixed && buf_cap == 0 {
+                            // Step down the initial buffer chunk under a tight parent-only
+                            // grant while keeping any pre-reserved minimum spill codec
+                            // headroom intact. Only if even a 1-quad buffer cannot fit
+                            // beside `spill_reserve` do we release `spill_reserve` and retry
+                            // so inputs whose actual distinct quads fit purely in memory
+                            // can still succeed.
+                            let try_step_down = |held: &mut Held,
+                                                 start_cap: usize,
+                                                 leave_headroom: bool|
+                             -> Result<usize, budget::BudgetFailure> {
+                                let mut cap = start_cap;
+                                let mut last_err = grow_err.clone();
+                                while cap >= 1 {
+                                    let bytes = cap
+                                        .checked_mul(QUAD_BYTES)
+                                        .ok_or_else(|| d.budget.overflow())?;
+                                    match Held::try_new_exact(&d.budget, bytes) {
+                                        Ok(probe) => {
+                                            // When stepping down under a tight parent-only
+                                            // grant, keep half of the admitted chunk when
+                                            // `cap >= 2` so concurrent streaming scratch
+                                            // (such as compressed component expansion) still
+                                            // has headroom alongside the spill buffer.
+                                            if leave_headroom && cap >= 2 {
+                                                drop(probe);
+                                                let kept = cap / 2;
+                                                let kept_bytes = kept
+                                                    .checked_mul(QUAD_BYTES)
+                                                    .ok_or_else(|| d.budget.overflow())?;
+                                                let exact =
+                                                    Held::try_new_exact(&d.budget, kept_bytes)?;
+                                                held.absorb(exact);
+                                                return Ok(kept);
+                                            }
+                                            held.absorb(probe);
+                                            return Ok(cap);
+                                        }
+                                        Err(e) => last_err = e,
+                                    }
+                                    if cap == 1 {
                                         break;
                                     }
-                                    Err(e) => last_err = e,
+                                    cap /= 2;
                                 }
-                                if cap == 1 {
-                                    break;
+                                Err(last_err)
+                            };
+                            let admitted_cap = if next_cap > 1 {
+                                match try_step_down(&mut held, next_cap / 2, true) {
+                                    Ok(cap) => cap,
+                                    Err(err) => {
+                                        if spill_reserve.take().is_some() {
+                                            try_step_down(&mut held, next_cap, false).map_err(
+                                                |e| {
+                                                    e.with_context(
+                                                        " (writing the inferred graph)".into(),
+                                                    )
+                                                },
+                                            )?
+                                        } else {
+                                            return Err(err
+                                                .with_context(
+                                                    " (writing the inferred graph)".into(),
+                                                )
+                                                .into());
+                                        }
+                                    }
                                 }
-                                cap /= 2;
-                            }
-                            let Some(admitted_cap) = admitted else {
-                                return Err(last_err
+                            } else if spill_reserve.take().is_some() {
+                                try_step_down(&mut held, 1, false).map_err(|e| {
+                                    e.with_context(" (writing the inferred graph)".into())
+                                })?
+                            } else {
+                                return Err(grow_err
                                     .with_context(" (writing the inferred graph)".into())
                                     .into());
                             };
@@ -5109,6 +5205,7 @@ fn write_full_inner(
         if !spill_charged && cur_len.saturating_add(1) >= max_run_quads {
             admitted_codec_ws = admit_spill_codec_working_set(
                 &mut held,
+                &mut spill_reserve,
                 &mut spooler,
                 &mut run_opts,
                 max_run_quads,
@@ -5143,9 +5240,13 @@ fn write_full_inner(
     // vocabulary untouched (do not intern an unused `INFERRED_GRAPH` IRI).
     let Some(g) = target_graph else {
         drop(spooler);
+        drop(spill_reserve);
         drop(held);
         return Ok(w);
     };
+
+    // Release any unused pre-reserved spill headroom before finalizing an in-memory run.
+    drop(spill_reserve);
 
     let runs = spooler
         .finish_checked(check_core_cancel)

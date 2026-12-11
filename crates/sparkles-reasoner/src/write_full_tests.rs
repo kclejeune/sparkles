@@ -1720,7 +1720,8 @@ fn write_full_full_codec_working_set_admitted_and_refused_when_unfit() {
 
     // 3. Without a test override, when remaining `max_memory` headroom at `write_full`
     //    entry cannot cover either an in-memory buffer or the minimum spill codec
-    //    working set (~12.5 KiB), `write_full` refuses cleanly before spilling.
+    //    working set (including the active codec's internal working set), `write_full`
+    //    refuses cleanly before spilling.
     {
         let store = Store::in_memory(StoreOptions {
             bulk_threshold: 4,
@@ -2171,5 +2172,287 @@ fn write_full_witness_validation_and_post_staging_rollback_no_term_leak() {
             bnode_baseline,
             "post-write_full failure must roll back allocated blank-node IDs"
         );
+    }
+}
+
+#[test]
+fn write_full_small_block_codec_working_set_covers_measured_heap_peak() {
+    use sparkles_core::builder::{
+        QuadRunOptions, SortedQuadSpooler, compaction_working_set_bytes, replay_working_set_bytes,
+    };
+
+    let spill_dir = tempfile::tempdir().unwrap();
+    let run_opts = QuadRunOptions {
+        max_run_quads: 32,
+        max_block_rows: 16,
+        max_merge_fan_in: 2,
+        merge_io_buf_bytes: 4096,
+        max_disk_bytes: None,
+        temp_dir: Some(spill_dir.path().to_path_buf()),
+    };
+    let codec_ws = compaction_working_set_bytes(16, 2, 4096);
+    assert_eq!(run_opts.codec_working_set_bytes(), codec_ws);
+
+    // 16-row blocks / fan-in 2 / 4 KiB I/O buffers must include the codec encoder working
+    // set (at least the 16 KiB LZ4 hash search table, or zstd's larger context) on top of
+    // the three 4 KiB I/O buffers and block scratch.
+    assert!(
+        codec_ws > 3 * 4096 + 16 * 1024,
+        "16-row / fan-in 2 / 4 KiB codec working set ({codec_ws}) must include the 16 KiB LZ4 table"
+    );
+
+    let g = Id::from_i64(7).unwrap();
+    let quads: Vec<[Id; 4]> = (0..256i64)
+        .map(|i| {
+            [
+                Id::from_i64(i * 17 + 3).unwrap(),
+                Id::from_i64(1).unwrap(),
+                Id::from_i64(i * 29 + 11).unwrap(),
+                g,
+            ]
+        })
+        .collect();
+    let buf_bytes = run_opts.max_run_quads * size_of::<[Id; 4]>();
+
+    // Measure actual thread heap peak across spilling (8 runs -> multi-level fan-in 2
+    // compaction) and finalization, plus replay.
+    let (runs, spill_peak) = crate::alloc_probe::peak_of(|| {
+        let mut spooler = SortedQuadSpooler::new(run_opts.clone());
+        for &q in &quads {
+            spooler.push(q).unwrap();
+        }
+        spooler.finish().unwrap()
+    });
+    assert!(runs.is_spilled());
+    assert!(runs.run_count() <= 2);
+    assert!(
+        spill_peak <= buf_bytes + codec_ws,
+        "measured spill/compaction heap peak ({spill_peak} B) exceeded accounted buf + codec working set ({} B)",
+        buf_bytes + codec_ws
+    );
+
+    let replay_ws = runs.replay_working_set_bytes();
+    assert_eq!(
+        replay_ws,
+        replay_working_set_bytes(16, runs.run_count(), 4096)
+    );
+    let (replayed_count, replay_peak) = crate::alloc_probe::peak_of(|| {
+        let mut count = 0usize;
+        for item in runs.iter().unwrap() {
+            let _ = item.unwrap();
+            count += 1;
+        }
+        count
+    });
+    assert_eq!(replayed_count, quads.len());
+    assert!(
+        replay_peak <= replay_ws,
+        "measured replay heap peak ({replay_peak} B) exceeded accounted replay working set ({replay_ws} B)"
+    );
+    drop(runs);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+}
+
+#[test]
+fn write_full_parent_only_tight_budget_reserves_spill_headroom_and_succeeds() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 40-node symmetric+transitive clique produces 40^2 - 39 = 1,561 distinct `ex:connected`
+    // triples (> 1,024 distinct quads).
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n",
+    );
+    for i in 0..39 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+
+    let make_parent = || {
+        let cap = Arc::new(AtomicU64::new(u64::MAX));
+        let live = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let cap_res = cap.clone();
+        let live_res = live.clone();
+        let peak_res = peak.clone();
+        let live_rel = live.clone();
+        let domain = sparkles_budget::MemoryDomain::new();
+        let parent = domain.parent(
+            move |bytes| {
+                let limit = cap_res.load(Ordering::Acquire);
+                let mut cur = live_res.load(Ordering::Acquire);
+                loop {
+                    let next = cur.saturating_add(bytes);
+                    if next > limit {
+                        return Err(sparkles_budget::ParentRefused::Limit {
+                            limit,
+                            requested: next,
+                            scope: sparkles_budget::Scope::Work,
+                        });
+                    }
+                    match live_res.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            peak_res.fetch_max(next, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(now) => cur = now,
+                    }
+                }
+            },
+            move |bytes| {
+                live_rel.fetch_sub(bytes, Ordering::AcqRel);
+            },
+        );
+        (parent, cap, live, peak)
+    };
+
+    let min_codec_ws = sparkles_core::builder::compaction_working_set_bytes(1, 2, 4096);
+    let tight_headroom = min_codec_ws + 8 * 1024;
+    // Key regression invariant: remaining grant is strictly smaller than an unreserved
+    // 1,024-quad (32 KiB) initial buffer plus `min_codec_ws`, so greedily allocating
+    // 32 KiB before reserving spill headroom would exhaust the grant and fail.
+    assert!(
+        tight_headroom < 1024 * size_of::<[Id; 4]>() + min_codec_ws,
+        "tight headroom ({tight_headroom}) must sit below 32 KiB + min_codec_ws ({})",
+        1024 * size_of::<[Id; 4]>() + min_codec_ws
+    );
+
+    // 1. Tight parent-only grant (`min_codec_ws + 8 KiB`, ~37 KiB under LZ4) with >1,024
+    //    distinct quads must reserve spill headroom up front, spill cleanly, and commit.
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 4,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let (parent, cap, live, peak) = make_parent();
+        let exec = pool::Exec::admit(Some(1), None, None).unwrap();
+        let opts = ReasonOptions {
+            max_memory: None,
+            memory_parent: Some(parent),
+            max_inferred: usize::MAX,
+            threads: Some(1),
+            ..Default::default()
+        };
+        let mut txn = store.write();
+        let snap = txn.base().clone();
+        let d = derive(
+            &exec,
+            snap.clone(),
+            &Profile::OwlRl,
+            &Extras::default(),
+            &[Id::DEFAULT_GRAPH],
+            &opts,
+        )
+        .unwrap();
+        assert!(d.budget.has_parent());
+        assert!(d.budget.local_limit().is_none());
+
+        let expected_count = d.exact_derived_counts(None).unwrap().valid_rdf;
+        assert!(
+            expected_count > 1024,
+            "test dataset must derive >1,024 distinct quads, got {expected_count}"
+        );
+
+        // Pin any internal `d.budget` reservation slack so `write_full` sees exactly
+        // `tight_headroom` bytes of remaining parent grant.
+        let reserved_on_parent = live.load(Ordering::Acquire) as usize;
+        let slack = reserved_on_parent.saturating_sub(d.budget.used());
+        let _pin_slack = Held::try_new_exact(&d.budget, slack).unwrap();
+        assert_eq!(d.budget.used(), reserved_on_parent);
+
+        let tight_cap = (reserved_on_parent + tight_headroom) as u64;
+        peak.store(reserved_on_parent as u64, Ordering::Release);
+        cap.store(tight_cap, Ordering::Release);
+
+        let _ = test_take_write_full_spool_stats();
+        let w = write_full(&mut txn, &snap, &d, &opts, None)
+            .expect("tight parent-only grant above min_codec_ws must spill and succeed");
+        let stats = test_take_write_full_spool_stats().expect("spool stats recorded");
+        assert!(stats.spilled, "tight parent-only grant must spill runs");
+        assert_eq!(w.inferred as u128, expected_count);
+        txn.commit().unwrap();
+
+        assert_eq!(inferred_count_raw(&store) as u128, expected_count);
+        assert!(
+            peak.load(Ordering::Acquire) <= tight_cap,
+            "parent peak {} exceeded tight cap {tight_cap}",
+            peak.load(Ordering::Acquire)
+        );
+        drop(w);
+        drop(_pin_slack);
+        drop(d);
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "parent credit must be fully released after commit"
+        );
+    }
+
+    // 2. A parent-only grant strictly below `min_codec_ws` (and below in-memory size for
+    //    >1,024 quads) must still fail cleanly with `ParentRefused` and roll back.
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 4,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let (parent, cap, live, _peak) = make_parent();
+        let exec = pool::Exec::admit(Some(1), None, None).unwrap();
+        let opts = ReasonOptions {
+            max_memory: None,
+            memory_parent: Some(parent),
+            max_inferred: usize::MAX,
+            threads: Some(1),
+            ..Default::default()
+        };
+        let mut txn = store.write();
+        let snap = txn.base().clone();
+        let d = derive(
+            &exec,
+            snap.clone(),
+            &Profile::OwlRl,
+            &Extras::default(),
+            &[Id::DEFAULT_GRAPH],
+            &opts,
+        )
+        .unwrap();
+        let reserved_on_parent = live.load(Ordering::Acquire) as usize;
+        let slack = reserved_on_parent.saturating_sub(d.budget.used());
+        let _pin_slack = Held::try_new_exact(&d.budget, slack).unwrap();
+        let too_small_cap = (reserved_on_parent + min_codec_ws.saturating_sub(1024)) as u64;
+        cap.store(too_small_cap, Ordering::Release);
+
+        let err = write_full(&mut txn, &snap, &d, &opts, None)
+            .err()
+            .expect("parent grant below min_codec_ws must refuse >1,024 quads");
+        assert!(
+            err.downcast_ref::<sparkles_budget::ParentRefused>()
+                .is_some(),
+            "expected ParentRefused, got {err:#}"
+        );
+        drop(txn);
+        drop(_pin_slack);
+        drop(d);
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(store.snapshot().lookup_iri(INFERRED_GRAPH).is_none());
+        assert_eq!(live.load(Ordering::Acquire), 0);
     }
 }

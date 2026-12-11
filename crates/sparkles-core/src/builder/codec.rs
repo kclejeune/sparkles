@@ -66,6 +66,47 @@ pub(super) fn max_compressed_size(raw_len: usize) -> usize {
     }
 }
 
+/// Conservative upper bound on the heap working set allocated internally by the active
+/// block encoder on one thread (excluding caller-owned input and output buffers).
+///
+/// - Without `zstd`, `lz4_flex::block::compress` allocates a heap hash search table of
+///   8 KiB (`HashTable4KU16`) for inputs under 64 KiB or 16 KiB (`HashTable4K`) for larger
+///   inputs.
+/// - With `zstd`, each thread retains one level-1 `zstd::bulk::Compressor` (`ZSTD_CCtx`)
+///   sized for single-shot blocks up to `RUN_BLOCK * 10` bytes.
+pub(super) const fn encoder_working_set_bytes() -> usize {
+    #[cfg(feature = "zstd")]
+    {
+        // Level-1 single-shot ZSTD_CCtx workspace for inputs up to 320 KiB (`windowLog=19`,
+        // `hashLog=14`, `ZSTD_fast`, 128 KiB max block) stays under ~700 KiB; 1 MiB gives a
+        // conservative upper bound across libzstd 1.5.x builds.
+        1024 * 1024
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        16 * 1024
+    }
+}
+
+/// Conservative upper bound on the heap working set allocated internally by the active
+/// block decoder on one thread (excluding caller-owned input and output buffers).
+///
+/// - Without `zstd`, `lz4_flex::block::decompress_into` decodes directly into the caller's
+///   output buffer with zero heap allocation.
+/// - With `zstd`, each thread retains one `zstd::bulk::Decompressor` (`ZSTD_DCtx`).
+pub(super) const fn decoder_working_set_bytes() -> usize {
+    #[cfg(feature = "zstd")]
+    {
+        // `sizeof(ZSTD_DCtx)` in libzstd 1.5.x is ~132–160 KiB; 192 KiB is a conservative
+        // upper bound.
+        192 * 1024
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        0
+    }
+}
+
 /// Decompress a block of `len` bytes into `out`. Each thread keeps one zstd context.
 /// `what` names the file in an error.
 pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str) -> Result<()> {
@@ -107,4 +148,50 @@ pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str)
         return Err(bad(&format!("{} bytes instead of {len}", out.len())));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_working_set_bounds_cover_active_backend() {
+        #[cfg(not(feature = "zstd"))]
+        {
+            assert_eq!(encoder_working_set_bytes(), 16 * 1024);
+            assert_eq!(decoder_working_set_bytes(), 0);
+        }
+
+        #[cfg(feature = "zstd")]
+        {
+            // Verify the conservative constants strictly cover a real level-1 CCtx after
+            // compressing a full 320 KiB column (`RUN_BLOCK * 10`) and a real DCtx after
+            // decompressing it.
+            let raw: Vec<u8> = (0..(32 * 1024 * 10))
+                .map(|i| ((i * 31 + 17) & 0xff) as u8)
+                .collect();
+            let mut cctx = zstd::zstd_safe::CCtx::create();
+            cctx.set_parameter(zstd::zstd_safe::CParameter::CompressionLevel(1))
+                .unwrap();
+            let mut comp = Vec::with_capacity(max_compressed_size(raw.len()));
+            cctx.compress2(&mut comp, &raw).unwrap();
+            let actual_enc = cctx.sizeof();
+            assert!(
+                actual_enc <= encoder_working_set_bytes(),
+                "zstd level-1 CCtx ({actual_enc} B) exceeded encoder_working_set_bytes() ({} B)",
+                encoder_working_set_bytes()
+            );
+
+            let mut dctx = zstd::zstd_safe::DCtx::create();
+            let mut out = Vec::with_capacity(raw.len());
+            let n = dctx.decompress(&mut out, &comp).unwrap();
+            assert_eq!(n, raw.len());
+            let actual_dec = dctx.sizeof();
+            assert!(
+                actual_dec <= decoder_working_set_bytes(),
+                "zstd DCtx ({actual_dec} B) exceeded decoder_working_set_bytes() ({} B)",
+                decoder_working_set_bytes()
+            );
+        }
+    }
 }

@@ -9,6 +9,7 @@
 //! Dropping either the spooler or the finished [`SortedQuadRuns`] removes all temporary
 //! run files.
 
+use super::codec;
 use super::runs::{self, Cursor, PAR_SORT_MIN, RUN_BLOCK, RunWriter};
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::{Id, Tag};
@@ -40,11 +41,13 @@ pub const DEFAULT_MERGE_IO_BUF_BYTES: usize = 64 * 1024;
 /// buffer).
 ///
 /// Covers all `max_merge_fan_in` open read cursors (buffered I/O, decoded key block,
-/// compressed column buffer, decompressed varint scratch, and k-way merge heap) plus one
-/// [`RunWriter`] (buffered I/O, pending key block, and block-encoder scratch). Since
-/// single-run spill writes hold only one `BufWriter` plus block-encoder scratch and
-/// finalized replay holds at most `max_merge_fan_in` cursors, this value strictly bounds
-/// all three phases.
+/// compressed column buffer, decompressed varint scratch, and k-way merge heap), the
+/// shared codec decoder working set, and one [`RunWriter`] (buffered I/O, pending key
+/// block, block-encoder scratch, and codec encoder internal working set such as LZ4's
+/// 16 KiB hash search table or zstd's compression context). Since single-run spill writes
+/// hold only one `BufWriter` plus block-encoder scratch and finalized replay holds at most
+/// `max_merge_fan_in` cursors plus the decoder working set, this value strictly bounds all
+/// three phases.
 pub fn compaction_working_set_bytes(
     max_block_rows: usize,
     max_merge_fan_in: usize,
@@ -58,10 +61,12 @@ pub fn compaction_working_set_bytes(
         .saturating_add(size_of::<Reverse<(Key, usize)>>());
     k.saturating_mul(per_cursor)
         .saturating_add(runs::run_writer_working_set_bytes(r, io))
+        .saturating_add(codec::decoder_working_set_bytes())
 }
 
 /// Worst-case heap working-set bytes required to replay `run_count` spilled runs with
-/// blocks of up to `max_block_rows` keys and `merge_io_buf_bytes` buffered I/O per run.
+/// blocks of up to `max_block_rows` keys and `merge_io_buf_bytes` buffered I/O per run,
+/// including the active codec decoder's internal working set.
 pub fn replay_working_set_bytes(
     max_block_rows: usize,
     run_count: usize,
@@ -79,7 +84,9 @@ pub fn replay_working_set_bytes(
         } else {
             0
         });
-    run_count.saturating_mul(per_cursor)
+    run_count
+        .saturating_mul(per_cursor)
+        .saturating_add(codec::decoder_working_set_bytes())
 }
 
 /// Configuration for [`SortedQuadSpooler`].
@@ -830,7 +837,8 @@ impl SortedQuadRuns {
     ///
     /// For in-memory runs this is the retained key buffer capacity; for spilled runs this
     /// covers every open cursor's buffered I/O, decoded key block, compressed column
-    /// buffer, decompressed varint scratch, and k-way merge heap.
+    /// buffer, decompressed varint scratch, k-way merge heap, and the codec decoder's
+    /// internal working set.
     pub fn replay_working_set_bytes(&self) -> usize {
         match &self.storage {
             Storage::Memory(keys) => keys.capacity().saturating_mul(size_of::<Key>()),
@@ -1385,5 +1393,54 @@ mod tests {
         assert!(spooler.is_poisoned());
         assert!(matches!(spooler.finish(), Err(Error::Invalid(_))));
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn working_set_accounts_for_codec_encoder_and_decoder_overhead() {
+        let opts = QuadRunOptions {
+            max_run_quads: 16,
+            max_block_rows: 16,
+            max_merge_fan_in: 2,
+            merge_io_buf_bytes: 4096,
+            ..Default::default()
+        };
+        let per_cursor = runs::cursor_working_set_bytes(16, 4096)
+            + size_of::<Cursor>()
+            + size_of::<Reverse<(Key, usize)>>();
+        let expected_compaction = 2 * per_cursor
+            + runs::run_writer_working_set_bytes(16, 4096)
+            + codec::decoder_working_set_bytes();
+        assert_eq!(
+            compaction_working_set_bytes(16, 2, 4096),
+            expected_compaction
+        );
+        assert_eq!(opts.codec_working_set_bytes(), expected_compaction);
+
+        let expected_replay = 2 * per_cursor + codec::decoder_working_set_bytes();
+        assert_eq!(replay_working_set_bytes(16, 2, 4096), expected_replay);
+        assert_eq!(opts.replay_working_set_bytes_for(2), expected_replay);
+        assert!(expected_compaction >= expected_replay);
+
+        // Under LZ4, 16-row blocks with fan-in 2 and 4 KiB I/O buffers must include the
+        // 16 KiB LZ4 hash search table on top of the 3 * 4 KiB I/O buffers and block scratch.
+        #[cfg(not(feature = "zstd"))]
+        assert!(
+            expected_compaction > 3 * 4096 + 16 * 1024,
+            "16-row / fan-in 2 / 4 KiB compaction working set ({expected_compaction}) must include the 16 KiB LZ4 table"
+        );
+
+        // Spilled `SortedQuadRuns::replay_working_set_bytes()` matches `replay_working_set_bytes`.
+        let g = Id::from_i64(5).unwrap();
+        let mut spooler = SortedQuadSpooler::new(opts.clone());
+        for i in 0..48i64 {
+            spooler.push(make_quad(5, i, 1, i * 2)).unwrap();
+        }
+        let runs = spooler.finish().unwrap();
+        assert!(runs.is_spilled());
+        assert_eq!(runs.only_graph(), Some(g));
+        assert_eq!(
+            runs.replay_working_set_bytes(),
+            replay_working_set_bytes(16, runs.run_count(), 4096)
+        );
     }
 }

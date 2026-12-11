@@ -247,7 +247,8 @@ fn write_encoded_block(
 }
 
 /// Worst-case heap scratch bytes held simultaneously while encoding one run block of up to
-/// `block_rows` keys via [`write_encoded_block`].
+/// `block_rows` keys via [`write_encoded_block`], including the active codec encoder's
+/// internal working set (e.g. LZ4's 16 KiB hash search table or zstd's encoder context).
 pub(super) fn encode_block_scratch_bytes(block_rows: usize) -> usize {
     let r = block_rows.clamp(1, RUN_BLOCK);
     let max_raw = r.saturating_mul(10);
@@ -257,14 +258,17 @@ pub(super) fn encode_block_scratch_bytes(block_rows: usize) -> usize {
     let max_comp = codec::max_compressed_size(max_raw);
     let max_col = 4usize.saturating_add(max_comp);
     // Simultaneously live during column 3: `raw`, all four `cols` (allocated with
-    // `reserve_exact`), and the `comp` Vec returned by `codec::compress`.
+    // `reserve_exact`), the `comp` Vec returned by `codec::compress`, and the encoder's
+    // internal working set (hash table or compression context).
     max_raw_cap
         .saturating_add(max_col.saturating_mul(4))
         .saturating_add(max_comp)
+        .saturating_add(codec::encoder_working_set_bytes())
 }
 
 /// Worst-case heap bytes held by one inline [`Cursor`] reading blocks of up to
-/// `block_rows` keys with `io_buf_bytes` buffered I/O.
+/// `block_rows` keys with `io_buf_bytes` buffered I/O (excluding the shared per-thread
+/// codec decoder context, which is accounted for once per merge or replay).
 pub(super) fn cursor_working_set_bytes(block_rows: usize, io_buf_bytes: usize) -> usize {
     let r = block_rows.clamp(1, RUN_BLOCK);
     let io = io_buf_bytes.max(4096);
@@ -277,7 +281,8 @@ pub(super) fn cursor_working_set_bytes(block_rows: usize, io_buf_bytes: usize) -
 }
 
 /// Worst-case heap bytes held by one [`RunWriter`] buffering and encoding blocks of up to
-/// `block_rows` keys with `io_buf_bytes` buffered I/O.
+/// `block_rows` keys with `io_buf_bytes` buffered I/O (including the codec encoder's
+/// internal working set).
 pub(super) fn run_writer_working_set_bytes(block_rows: usize, io_buf_bytes: usize) -> usize {
     let r = block_rows.clamp(1, RUN_BLOCK);
     let io = io_buf_bytes.max(4096);
@@ -953,6 +958,29 @@ mod tests {
             matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
             "expected InvalidData on undersized column length, got {err:?}"
         );
+    }
+
+    #[test]
+    fn working_set_estimates_include_codec_encoder_overhead() {
+        let block_rows = 16usize;
+        let io_buf = 4096usize;
+        let max_raw = block_rows * 10;
+        let max_raw_cap = max_raw.next_power_of_two();
+        let max_comp = codec::max_compressed_size(max_raw);
+        let max_col = 4 + max_comp;
+        let without_encoder_ws = max_raw_cap + 4 * max_col + max_comp;
+
+        let scratch = encode_block_scratch_bytes(block_rows);
+        assert_eq!(
+            scratch,
+            without_encoder_ws + codec::encoder_working_set_bytes(),
+            "encode_block_scratch_bytes must include codec encoder internal working set"
+        );
+        #[cfg(not(feature = "zstd"))]
+        assert_eq!(scratch - without_encoder_ws, 16 * 1024);
+
+        let writer_ws = run_writer_working_set_bytes(block_rows, io_buf);
+        assert_eq!(writer_ws, io_buf + block_rows * size_of::<Key>() + scratch);
     }
 
     /// A measurement of the delta coding of run blocks and index columns, not a check.
