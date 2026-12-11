@@ -1036,20 +1036,24 @@ function countUnionsInSse(src: string): number {
       continue;
     }
     if (ch === '<') {
-      // Only scan `<...>` as an IRI token when `<` is followed by a valid IRI start character
-      // and closes with `>` without crossing whitespace, newlines, or nested delimiters.
+      // Only scan `<...>` as an IRI token when `<` is followed by a valid IRIREF start
+      // character and closes with `>` without crossing disallowed IRIREF characters
+      // (W3C SPARQL IRIREF: \u0000-\u0020, <, >, ", {, }, |, ^, `, and unescaped \).
+      // Single quotes (') are valid inside IRIREF (e.g., <http://example.org/o'brien>).
       // Comparison operators such as `(< ?x 5)` and `(<= ?x 5)` stay ordinary tokens.
       afterOpenParen = false;
       const next = i + 1 < n ? src[i + 1] : '';
+      const isDisallowedIriChar = (c: string): boolean =>
+        c <= ' ' ||
+        c === '<' ||
+        c === '"' ||
+        c === '{' ||
+        c === '}' ||
+        c === '|' ||
+        c === '^' ||
+        c === '`';
       const invalidStart =
-        !next ||
-        next <= ' ' ||
-        next === '=' ||
-        next === '(' ||
-        next === ')' ||
-        next === '<' ||
-        next === '"' ||
-        next === "'";
+        !next || next === '=' || next === '(' || next === ')' || isDisallowedIriChar(next);
       if (!invalidStart) {
         let j = i + 1;
         let validIri = false;
@@ -1060,11 +1064,15 @@ function countUnionsInSse(src: string): number {
             j++;
             break;
           }
-          if (c <= ' ' || c === '<' || c === '"' || c === "'") {
+          if (isDisallowedIriChar(c)) {
             break;
           }
-          if (c === '\\' && j + 1 < n) j += 2;
-          else j++;
+          if (c === '\\') {
+            if (j + 1 >= n) break;
+            j += 2;
+          } else {
+            j++;
+          }
         }
         if (validIri) {
           i = j;

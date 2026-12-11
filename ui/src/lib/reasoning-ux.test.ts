@@ -690,6 +690,33 @@ describe('extractQlRewriteInfo', () => {
     expect(qlInfo.unionCount).toBe(2);
     expect(qlInfo.totalBranches).toBe(3);
   });
+
+  it('scans valid IRIREFs containing apostrophes before (union ...) without starting a string literal (P1-6)', () => {
+    const sseWithApostropheIri =
+      "(join (bgp (triple ?s <http://example.org/o'brien> ?x)) (union (bgp (triple ?s ex:a ?o)) (bgp (triple ?s ex:b ?o))))";
+    expect(countUnionsInAlgebra(sseWithApostropheIri)).toBe(1);
+
+    const qlInfo = extractQlRewriteInfo({
+      explain: {
+        algebra: sseWithApostropheIri,
+        plan: {
+          operator: 'Rewrite',
+          description: 'OWL 2 QL UCQ rewriting',
+          columns: ['s', 'o'],
+          sortedOn: [],
+          estimatedRows: 10,
+          estimatedCost: 1,
+          actualRows: 10,
+          timeMs: 1.0,
+          cached: false,
+          children: [],
+        },
+      },
+      profile: 'owl-ql',
+    });
+    expect(qlInfo.unionCount).toBe(1);
+    expect(qlInfo.totalBranches).toBe(2);
+  });
 });
 
 describe('compareReasoningRuns and snapshot keying (P1-7)', () => {
