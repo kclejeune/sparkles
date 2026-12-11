@@ -198,8 +198,8 @@ impl Reserve {
 /// Execution policy for counted-proxy symbolic cardinality mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CountedMode {
-    /// Automatically enable symbolic counted mode when at least one counted-eligible role
-    /// component has a counted cardinality restriction (`n > 0`).
+    /// Automatically enable symbolic counted mode per counted-eligible role component that
+    /// carries a cardinality bound exceeding `LEAST` (`Min > LEAST` or `Max/Exact >= LEAST`).
     Auto,
     /// Force the legacy explicit `<= 32` tableau path.
     #[cfg(test)]
@@ -250,11 +250,11 @@ struct CountedProfile {
     admitted: bool,
     /// Whether symbolic counted-proxy mode is active for at least one role component in this `Kb`.
     active: bool,
-    /// Whether every forward object property component in the module is counted-eligible.
+    /// Whether every forward object property component in the module is counted in this `Kb`.
     /// When `false` and `active` is `true`, non-counted roles use the standard tableau path.
     all_counted: bool,
-    /// Per forward object property (`r / 2`) counted eligibility (`true` only when `active` is
-    /// `true` and the property's connected component is counted-eligible).
+    /// Per forward object property (`r / 2`) counted-mode activation (`true` only when `active`
+    /// is `true` and the property's connected component is counted under the selected mode).
     counted_role: Vec<bool>,
     /// Connected components of forward object properties.
     role_components: Vec<RoleComponent>,
@@ -287,6 +287,24 @@ impl CountedProfile {
     #[inline]
     fn has_non_counted_roles(&self) -> bool {
         !self.active || !self.all_counted
+    }
+
+    /// Whether role ID `r` is a forward role belonging to component `comp`.
+    #[inline]
+    fn role_in_comp(&self, r: u32, comp: u32) -> bool {
+        r.is_multiple_of(2) && self.role_comp_of.get((r / 2) as usize).copied() == Some(comp)
+    }
+
+    /// Local index of forward role `r` inside component `comp`, if it belongs to `comp`.
+    #[inline]
+    fn local_role_index(&self, r: u32, comp: u32) -> Option<usize> {
+        if !self.role_in_comp(r, comp) {
+            return None;
+        }
+        self.role_components[comp as usize]
+            .roles
+            .binary_search(&r)
+            .ok()
     }
 }
 
@@ -2142,20 +2160,30 @@ impl Kb {
     ) -> Result<Option<()>, Error> {
         let nprops = self.properties.len();
         let temp_bytes = nprops.saturating_mul(
-            2 * size_of::<usize>() + size_of::<u8>() + 3 * size_of::<bool>() + size_of::<u32>(),
+            2 * size_of::<usize>() + size_of::<u8>() + 4 * size_of::<bool>() + size_of::<u32>(),
         );
         self.mem.need(temp_bytes, s)?;
 
+        let mut polls = 0usize;
+        let mut step_poll = || -> Result<bool, Error> {
+            polls += 1;
+            if polls.is_multiple_of(32) {
+                s.spend_and_poll(32)
+            } else {
+                Ok(true)
+            }
+        };
+
         let mut uf_parent: Vec<usize> = Vec::with_capacity(nprops);
         for p in 0..nprops {
-            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             uf_parent.push(p);
         }
         let mut uf_rank: Vec<u8> = vec![0; nprops];
         let mut role_ineligible: Vec<bool> = vec![false; nprops];
-        let mut role_has_card: Vec<bool> = vec![false; nprops];
+        let mut role_has_large_card: Vec<bool> = vec![false; nprops];
 
         fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
             let mut root = x;
@@ -2189,10 +2217,8 @@ impl Kb {
         // `SubObjectPropertyOf`, `EquivalentObjectProperties`, `InverseObjectProperties`,
         // `SymmetricObjectProperty`) and `disjoint_roles`, and mark transitive, chained,
         // reflexive, or inverse-linked roles ineligible.
-        let mut polls = 0usize;
         for (p, ineligible) in role_ineligible.iter_mut().enumerate() {
-            polls += 1;
-            if polls.is_multiple_of(32) && !s.spend(32)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             let fwd = 2 * p;
@@ -2207,8 +2233,7 @@ impl Kb {
                 *ineligible = true;
             }
             for &u in self.sup[fwd].iter() {
-                polls += 1;
-                if polls.is_multiple_of(32) && !s.spend(32)? {
+                if !step_poll()? {
                     return Ok(None);
                 }
                 if !u.is_multiple_of(2) {
@@ -2217,15 +2242,13 @@ impl Kb {
                 uf_union(&mut uf_parent, &mut uf_rank, p, (u / 2) as usize);
             }
             for &u in self.sup[inv_r].iter() {
-                polls += 1;
-                if polls.is_multiple_of(32) && !s.spend(32)? {
+                if !step_poll()? {
                     return Ok(None);
                 }
                 uf_union(&mut uf_parent, &mut uf_rank, p, (u / 2) as usize);
             }
             for &d in self.disjoint_roles[fwd].iter() {
-                polls += 1;
-                if polls.is_multiple_of(32) && !s.spend(32)? {
+                if !step_poll()? {
                     return Ok(None);
                 }
                 if !d.is_multiple_of(2) {
@@ -2234,8 +2257,7 @@ impl Kb {
                 uf_union(&mut uf_parent, &mut uf_rank, p, (d / 2) as usize);
             }
             for &d in self.disjoint_roles[inv_r].iter() {
-                polls += 1;
-                if polls.is_multiple_of(32) && !s.spend(32)? {
+                if !step_poll()? {
                     return Ok(None);
                 }
                 uf_union(&mut uf_parent, &mut uf_rank, p, (d / 2) as usize);
@@ -2276,7 +2298,7 @@ impl Kb {
 
         let scan_expr = |root: &C,
                          role_ineligible: &mut [bool],
-                         role_has_card: &mut [bool],
+                         role_has_large_card: &mut [bool],
                          has_nominals: &mut bool,
                          has_tbox_nominals: &mut bool,
                          module_unknown_role: &mut bool|
@@ -2322,14 +2344,26 @@ impl Kb {
                         }
                         stack.push(f);
                     }
-                    C::ObjectMinCardinality(n, p, f)
-                    | C::ObjectMaxCardinality(n, p, f)
-                    | C::ObjectExactCardinality(n, p, f) => {
+                    C::ObjectMinCardinality(n, p, f) => {
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
                             mark_ineligible(p, role_ineligible, module_unknown_role);
-                        } else if *n > 0 {
+                        } else if *n > LEAST {
                             if let Some(pid) = prop_of(p) {
-                                role_has_card[pid] = true;
+                                role_has_large_card[pid] = true;
+                            } else {
+                                *module_unknown_role = true;
+                            }
+                        }
+                        if let Some(f) = f {
+                            stack.push(f);
+                        }
+                    }
+                    C::ObjectMaxCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f) => {
+                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
+                            mark_ineligible(p, role_ineligible, module_unknown_role);
+                        } else if *n >= LEAST {
+                            if let Some(pid) = prop_of(p) {
+                                role_has_large_card[pid] = true;
                             } else {
                                 *module_unknown_role = true;
                             }
@@ -2370,8 +2404,8 @@ impl Kb {
                 K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ch), sup) => {
                     let sup_pid = prop_of(sup);
                     let mut has_inv = matches!(sup, ObjectPropertyExpression::InverseOf(_));
-                    for (ci, w) in ch.iter().enumerate() {
-                        if ci > 0 && ci.is_multiple_of(32) && !s.spend(32)? {
+                    for w in ch.iter() {
+                        if !step_poll()? {
                             return Ok(None);
                         }
                         if matches!(w, ObjectPropertyExpression::InverseOf(_)) {
@@ -2383,8 +2417,8 @@ impl Kb {
                     }
                     if ch.len() >= 2 || has_inv {
                         mark_ineligible(sup, &mut role_ineligible, &mut module_unknown_role);
-                        for (ci, w) in ch.iter().enumerate() {
-                            if ci > 0 && ci.is_multiple_of(32) && !s.spend(32)? {
+                        for w in ch.iter() {
+                            if !step_poll()? {
                                 return Ok(None);
                             }
                             mark_ineligible(w, &mut role_ineligible, &mut module_unknown_role);
@@ -2405,32 +2439,8 @@ impl Kb {
                 K::EquivalentObjectProperties(ps) => {
                     let mut first_pid: Option<usize> = None;
                     let mut has_inv = false;
-                    for (pi, p) in ps.iter().enumerate() {
-                        if pi > 0 && pi.is_multiple_of(32) && !s.spend(32)? {
-                            return Ok(None);
-                        }
-                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
-                            has_inv = true;
-                        }
-                        if let Some(pid) = prop_of(p) {
-                            if let Some(fp) = first_pid {
-                                uf_union(&mut uf_parent, &mut uf_rank, fp, pid);
-                            } else {
-                                first_pid = Some(pid);
-                            }
-                        }
-                    }
-                    if has_inv {
-                        for p in ps {
-                            mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
-                        }
-                    }
-                }
-                K::DisjointObjectProperties(ps) => {
-                    let mut first_pid: Option<usize> = None;
-                    let mut has_inv = false;
-                    for (pi, p) in ps.iter().enumerate() {
-                        if pi > 0 && pi.is_multiple_of(32) && !s.spend(32)? {
+                    for p in ps.iter() {
+                        if !step_poll()? {
                             return Ok(None);
                         }
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
@@ -2446,6 +2456,36 @@ impl Kb {
                     }
                     if has_inv {
                         for p in ps.iter() {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
+                            mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
+                        }
+                    }
+                }
+                K::DisjointObjectProperties(ps) => {
+                    let mut first_pid: Option<usize> = None;
+                    let mut has_inv = false;
+                    for p in ps.iter() {
+                        if !step_poll()? {
+                            return Ok(None);
+                        }
+                        if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
+                            has_inv = true;
+                        }
+                        if let Some(pid) = prop_of(p) {
+                            if let Some(fp) = first_pid {
+                                uf_union(&mut uf_parent, &mut uf_rank, fp, pid);
+                            } else {
+                                first_pid = Some(pid);
+                            }
+                        }
+                    }
+                    if has_inv {
+                        for p in ps.iter() {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             mark_ineligible(p, &mut role_ineligible, &mut module_unknown_role);
                         }
                     }
@@ -2464,7 +2504,7 @@ impl Kb {
                     if scan_expr(
                         c,
                         &mut role_ineligible,
-                        &mut role_has_card,
+                        &mut role_has_large_card,
                         &mut has_nominals,
                         &mut has_tbox_nominals,
                         &mut module_unknown_role,
@@ -2484,7 +2524,7 @@ impl Kb {
                     if scan_expr(
                         l,
                         &mut role_ineligible,
-                        &mut role_has_card,
+                        &mut role_has_large_card,
                         &mut has_nominals,
                         &mut has_tbox_nominals,
                         &mut module_unknown_role,
@@ -2493,7 +2533,7 @@ impl Kb {
                         || scan_expr(
                             r,
                             &mut role_ineligible,
-                            &mut role_has_card,
+                            &mut role_has_large_card,
                             &mut has_nominals,
                             &mut has_tbox_nominals,
                             &mut module_unknown_role,
@@ -2508,7 +2548,7 @@ impl Kb {
                         if scan_expr(
                             c,
                             &mut role_ineligible,
-                            &mut role_has_card,
+                            &mut role_has_large_card,
                             &mut has_nominals,
                             &mut has_tbox_nominals,
                             &mut module_unknown_role,
@@ -2524,7 +2564,7 @@ impl Kb {
                         if scan_expr(
                             c,
                             &mut role_ineligible,
-                            &mut role_has_card,
+                            &mut role_has_large_card,
                             &mut has_nominals,
                             &mut has_tbox_nominals,
                             &mut module_unknown_role,
@@ -2540,7 +2580,7 @@ impl Kb {
                         if scan_expr(
                             c,
                             &mut role_ineligible,
-                            &mut role_has_card,
+                            &mut role_has_large_card,
                             &mut has_nominals,
                             &mut has_tbox_nominals,
                             &mut module_unknown_role,
@@ -2555,7 +2595,7 @@ impl Kb {
                     if scan_expr(
                         c,
                         &mut role_ineligible,
-                        &mut role_has_card,
+                        &mut role_has_large_card,
                         &mut has_nominals,
                         &mut has_tbox_nominals,
                         &mut module_unknown_role,
@@ -2570,7 +2610,7 @@ impl Kb {
                     if scan_expr(
                         c,
                         &mut role_ineligible,
-                        &mut role_has_card,
+                        &mut role_has_large_card,
                         &mut has_nominals,
                         &mut has_tbox_nominals,
                         &mut module_unknown_role,
@@ -2591,8 +2631,9 @@ impl Kb {
         let mut root_to_comp: Vec<u32> = vec![u32::MAX; nprops];
         let mut comp_sizes: Vec<usize> = Vec::with_capacity(nprops);
         let mut comp_eligible: Vec<bool> = Vec::with_capacity(nprops);
+        let mut comp_has_large_card: Vec<bool> = Vec::with_capacity(nprops);
         for (p, &ineligible) in role_ineligible.iter().enumerate() {
-            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             let root = uf_find(&mut uf_parent, p);
@@ -2601,6 +2642,7 @@ impl Kb {
                 root_to_comp[root] = id;
                 comp_sizes.push(0);
                 comp_eligible.push(true);
+                comp_has_large_card.push(false);
                 id
             } else {
                 root_to_comp[root]
@@ -2609,10 +2651,34 @@ impl Kb {
             if ineligible {
                 comp_eligible[cid as usize] = false;
             }
+            if role_has_large_card[p] {
+                comp_has_large_card[cid as usize] = true;
+            }
         }
 
-        let all_eligible = !module_unknown_role && comp_eligible.iter().all(|&e| e);
-        let any_eligible = !module_unknown_role && comp_eligible.iter().any(|&e| e);
+        let mut all_eligible = !module_unknown_role;
+        let mut any_eligible = false;
+        let mut has_eligible_large_card = false;
+        let mut all_counted_if_auto = !module_unknown_role;
+        for cid in 0..comp_eligible.len() {
+            if !step_poll()? {
+                return Ok(None);
+            }
+            if comp_eligible[cid] {
+                if !module_unknown_role {
+                    any_eligible = true;
+                    if comp_has_large_card[cid] {
+                        has_eligible_large_card = true;
+                    } else {
+                        all_counted_if_auto = false;
+                    }
+                }
+            } else {
+                all_eligible = false;
+                all_counted_if_auto = false;
+            }
+        }
+
         // Pure forward-only modules admit nominals via anchor slots. Mixed modules (which also
         // contain transitive/inverse/chained/reflexive/symmetric/IFP/Self components) require no
         // TBox nominals (`ObjectOneOf` / `ObjectHasValue`) so every counted proxy subtree unravels
@@ -2625,32 +2691,23 @@ impl Kb {
             any_eligible
         };
 
-        let mut has_eligible_card = false;
-        if admitted {
-            for (p, &has_card) in role_has_card.iter().enumerate() {
-                if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
-                    return Ok(None);
-                }
-                if has_card {
-                    let cid = root_to_comp[uf_find(&mut uf_parent, p)] as usize;
-                    if comp_eligible[cid] {
-                        has_eligible_card = true;
-                        break;
-                    }
-                }
-            }
-        }
-
         let active = match mode {
-            CountedMode::Auto => admitted && has_eligible_card,
+            CountedMode::Auto => admitted && has_eligible_large_card,
             #[cfg(test)]
             CountedMode::ExplicitOnly => false,
             #[cfg(test)]
             CountedMode::CountedOnly => admitted,
         };
+        let all_counted = match mode {
+            CountedMode::Auto => active && all_counted_if_auto,
+            #[cfg(test)]
+            CountedMode::ExplicitOnly => false,
+            #[cfg(test)]
+            CountedMode::CountedOnly => active && all_eligible,
+        };
         self.counted.admitted = admitted;
         self.counted.active = active;
-        self.counted.all_counted = active && all_eligible;
+        self.counted.all_counted = all_counted;
         self.counted.has_nominals = has_nominals;
 
         if !active {
@@ -2658,10 +2715,11 @@ impl Kb {
                 uf_parent,
                 uf_rank,
                 role_ineligible,
-                role_has_card,
+                role_has_large_card,
                 root_to_comp,
                 comp_sizes,
                 comp_eligible,
+                comp_has_large_card,
             ));
             self.mem.release(temp_bytes, s);
             return Ok(Some(()));
@@ -2679,24 +2737,31 @@ impl Kb {
         let mut comp_of: Vec<u32> = vec![0; nprops];
         let mut counted_role: Vec<bool> = vec![false; nprops];
         let mut member_vecs: Vec<Vec<u32>> = Vec::with_capacity(ncomps);
-        for (cid, &sz) in comp_sizes.iter().enumerate() {
-            if cid > 0 && cid.is_multiple_of(32) && !s.spend(32)? {
+        for &sz in &comp_sizes {
+            if !step_poll()? {
                 return Ok(None);
             }
             member_vecs.push(Vec::with_capacity(sz));
         }
         for p in 0..nprops {
-            if p > 0 && p.is_multiple_of(32) && !s.spend(32)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             let cid = root_to_comp[uf_find(&mut uf_parent, p)];
+            let c_idx = cid as usize;
             comp_of[p] = cid;
-            counted_role[p] = comp_eligible[cid as usize];
-            member_vecs[cid as usize].push((2 * p) as u32);
+            counted_role[p] = match mode {
+                CountedMode::Auto => comp_eligible[c_idx] && comp_has_large_card[c_idx],
+                #[cfg(test)]
+                CountedMode::ExplicitOnly => false,
+                #[cfg(test)]
+                CountedMode::CountedOnly => comp_eligible[c_idx],
+            };
+            member_vecs[c_idx].push((2 * p) as u32);
         }
         let mut comps: Vec<RoleComponent> = Vec::with_capacity(ncomps);
-        for (cid, members) in member_vecs.into_iter().enumerate() {
-            if cid > 0 && cid.is_multiple_of(32) && !s.spend(32)? {
+        for members in member_vecs {
+            if !step_poll()? {
                 return Ok(None);
             }
             comps.push(RoleComponent {
@@ -2711,10 +2776,11 @@ impl Kb {
             uf_parent,
             uf_rank,
             role_ineligible,
-            role_has_card,
+            role_has_large_card,
             root_to_comp,
             comp_sizes,
             comp_eligible,
+            comp_has_large_card,
         ));
         self.mem.release(temp_bytes, s);
 
@@ -7948,17 +8014,17 @@ impl Search<'_, '_, '_> {
     }
 
     /// Collects current live distinct required anchors `(rep, closed_roles, edge_dep)` on
-    /// `source` for forward roles in `comp_roles`.
+    /// `source` for forward roles in component `comp`.
     fn collect_required_anchors(
         &mut self,
         source: u32,
-        comp_roles: &[u32],
+        comp: u32,
     ) -> Result<Vec<(u32, Vec<u32>, u32)>, Stop> {
         let mut by_rep: HashMap<u32, (Vec<u32>, u32)> = HashMap::new();
         let n_sr = self.st.nodes[source as usize].self_roles.len();
         for idx in 0..n_sr {
             let (r, e) = self.st.nodes[source as usize].self_roles[idx];
-            if comp_roles.binary_search(&r).is_ok() {
+            if self.kb.counted.role_in_comp(r, comp) {
                 let entry = by_rep.entry(source).or_insert_with(|| (Vec::new(), 0));
                 entry.0.push(r);
                 entry.1 = self.union(entry.1, e)?;
@@ -7967,7 +8033,7 @@ impl Search<'_, '_, '_> {
         let n_lk = self.st.nodes[source as usize].links.len();
         for idx in 0..n_lk {
             let (raw_y, r, e) = self.st.nodes[source as usize].links[idx];
-            if comp_roles.binary_search(&r).is_ok() {
+            if self.kb.counted.role_in_comp(r, comp) {
                 let y = self.rep(raw_y);
                 if !self.st.nodes[y as usize].pruned {
                     let entry = by_rep.entry(y).or_insert_with(|| (Vec::new(), 0));
@@ -7999,7 +8065,6 @@ impl Search<'_, '_, '_> {
         else {
             return Ok(false);
         };
-        let comp_roles = self.kb.counted.role_components[comp as usize].roles.clone();
 
         // Check proxy children are live, have matching multiplicity, and are not invalidated.
         if !plan.enum_complete {
@@ -8035,7 +8100,7 @@ impl Search<'_, '_, '_> {
         }
 
         // Check required anchors match `plan.anchor_slots` with distinct live reps & valid types.
-        let req_anchors = self.collect_required_anchors(source, &comp_roles)?;
+        let req_anchors = self.collect_required_anchors(source, comp)?;
         if req_anchors.len() != plan.anchor_slots.len() {
             return Ok(false);
         }
@@ -8060,7 +8125,7 @@ impl Search<'_, '_, '_> {
         for &(c, _) in &label {
             match self.kb.cons[c as usize] {
                 Con::Least(1, r, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {
-                    if comp_roles.binary_search(&r).is_ok()
+                    if self.kb.counted.role_in_comp(r, comp)
                         && let Con::Nom(i) = self.kb.cons[q as usize]
                     {
                         let z = self.rep(self.st.nom_node[i as usize]);
@@ -8074,7 +8139,7 @@ impl Search<'_, '_, '_> {
                         }
                     }
                 }
-                Con::Least(n, r, q) if comp_roles.binary_search(&r).is_ok() => {
+                Con::Least(n, r, q) if self.kb.counted.role_in_comp(r, comp) => {
                     let nq = if q == TOP {
                         None
                     } else {
@@ -8105,7 +8170,7 @@ impl Search<'_, '_, '_> {
                         return Ok(false);
                     }
                 }
-                Con::Most(n, r, q) if comp_roles.binary_search(&r).is_ok() => {
+                Con::Most(n, r, q) if self.kb.counted.role_in_comp(r, comp) => {
                     let nq = if q == TOP {
                         None
                     } else {
@@ -8136,7 +8201,7 @@ impl Search<'_, '_, '_> {
                         return Ok(false);
                     }
                 }
-                Con::All(r, f) if comp_roles.binary_search(&r).is_ok() => {
+                Con::All(r, f) if self.kb.counted.role_in_comp(r, comp) => {
                     for &(_, child) in &plan.children {
                         if self.edge_dep(child, r).is_some() && !self.has(child, f) {
                             return Ok(false);
@@ -8176,21 +8241,20 @@ impl Search<'_, '_, '_> {
             return Ok(false);
         }
         self.tick()?;
-        let comp_roles = self.kb.counted.role_components[comp as usize].roles.clone();
-        let nroles = comp_roles.len();
+        let nroles = self.kb.counted.role_components[comp as usize].roles.len();
         if nroles == 0 {
             return Ok(false);
         }
 
-        let req_anchors = self.collect_required_anchors(source, &comp_roles)?;
+        let req_anchors = self.collect_required_anchors(source, comp)?;
         let label = self.st.nodes[source as usize].label.clone();
         let mut has_least = false;
         let mut has_most = false;
         for &(c, _) in &label {
             match self.kb.cons[c as usize] {
                 Con::Least(1, _, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {}
-                Con::Least(_, r, _) if comp_roles.binary_search(&r).is_ok() => has_least = true,
-                Con::Most(_, r, _) if comp_roles.binary_search(&r).is_ok() => has_most = true,
+                Con::Least(_, r, _) if self.kb.counted.role_in_comp(r, comp) => has_least = true,
+                Con::Most(_, r, _) if self.kb.counted.role_in_comp(r, comp) => has_most = true,
                 _ => {}
             }
         }
@@ -8279,7 +8343,7 @@ impl Search<'_, '_, '_> {
             match self.kb.cons[c as usize] {
                 Con::Least(1, _, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {}
                 Con::Least(n, r, q) => {
-                    if let Ok(lr) = comp_roles.binary_search(&r) {
+                    if let Some(lr) = self.kb.counted.local_role_index(r, comp) {
                         base_dep = self.union(base_dep, d)?;
                         let filler = add_pred(self, q, &mut preds, &mut pred_idx)?;
                         let entry = row_map.entry((lr, filler)).or_insert((0, None));
@@ -8287,7 +8351,7 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 Con::Most(n, r, q) => {
-                    if let Ok(lr) = comp_roles.binary_search(&r) {
+                    if let Some(lr) = self.kb.counted.local_role_index(r, comp) {
                         base_dep = self.union(base_dep, d)?;
                         let filler = add_pred(self, q, &mut preds, &mut pred_idx)?;
                         let entry = row_map.entry((lr, filler)).or_insert((0, None));
@@ -8382,7 +8446,8 @@ impl Search<'_, '_, '_> {
             Ok(())
         };
 
-        for (lr, &r) in comp_roles.iter().enumerate() {
+        for lr in 0..nroles {
+            let r = self.kb.counted.role_components[comp as usize].roles[lr];
             let r_ranges = self.kb.range[r as usize].clone();
             for f in r_ranges {
                 ingest_universal(self, lr, f, &mut preds, &mut pred_idx, &mut role_clauses)?;
@@ -8390,7 +8455,7 @@ impl Search<'_, '_, '_> {
         }
         for &(c, d) in &label {
             if let Con::All(r, f) = self.kb.cons[c as usize]
-                && let Ok(lr) = comp_roles.binary_search(&r)
+                && let Some(lr) = self.kb.counted.local_role_index(r, comp)
             {
                 base_dep = self.union(base_dep, d)?;
                 ingest_universal(self, lr, f, &mut preds, &mut pred_idx, &mut role_clauses)?;
@@ -8403,7 +8468,7 @@ impl Search<'_, '_, '_> {
         let mut observers: Vec<CountObserver> = Vec::new();
         let some_guards = self.st.nodes[source as usize].some_guards.clone();
         for (r, target, rest, dg) in some_guards {
-            if let Ok(lr) = comp_roles.binary_search(&r)
+            if let Some(lr) = self.kb.counted.local_role_index(r, comp)
                 && !self.has(source, rest)
             {
                 let eff_contradicted = rest == BOT
@@ -8440,7 +8505,8 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
-        for (lr, &r) in comp_roles.iter().enumerate() {
+        for lr in 0..nroles {
+            let r = self.kb.counted.role_components[comp as usize].roles[lr];
             let p_idx = (r / 2) as usize;
             let ocount = self.kb.counted.observers_by_role[p_idx].len();
             for at in 0..ocount {
@@ -8532,7 +8598,7 @@ impl Search<'_, '_, '_> {
             }
             let mut rbits = WordSet::new(nroles);
             for &r in req_roles {
-                if let Ok(lr) = comp_roles.binary_search(&r) {
+                if let Some(lr) = self.kb.counted.local_role_index(r, comp) {
                     rbits.set(lr);
                 }
             }
@@ -8582,23 +8648,26 @@ impl Search<'_, '_, '_> {
         // Build local role closure & disjointness tables.
         let mut role_sup: Vec<Vec<usize>> = vec![Vec::new(); nroles];
         let mut role_disjoint: Vec<Vec<usize>> = vec![Vec::new(); nroles];
-        for (i, &r) in comp_roles.iter().enumerate() {
-            for &u in self.kb.sup[r as usize].iter() {
-                if let Ok(j) = comp_roles.binary_search(&u) {
-                    role_sup[i].push(j);
-                }
-            }
-            for &d in self.kb.disjoint_roles[r as usize].iter() {
-                if let Ok(j) = comp_roles.binary_search(&d) {
-                    role_disjoint[i].push(j);
-                }
-            }
-        }
-
-        // Compute deterministic signature of this `CountInterface` for assumption scoping.
         let mut interface_sig = mix(comp);
-        for &r in comp_roles.iter() {
-            interface_sig = interface_sig.wrapping_mul(31).wrapping_add(mix(r));
+        {
+            let comp_roles: &[u32] = &self.kb.counted.role_components[comp as usize].roles;
+            for (i, &r) in comp_roles.iter().enumerate() {
+                for &u in self.kb.sup[r as usize].iter() {
+                    if let Ok(j) = comp_roles.binary_search(&u) {
+                        role_sup[i].push(j);
+                    }
+                }
+                for &d in self.kb.disjoint_roles[r as usize].iter() {
+                    if let Ok(j) = comp_roles.binary_search(&d) {
+                        role_disjoint[i].push(j);
+                    }
+                }
+            }
+
+            // Compute deterministic signature of this `CountInterface` for assumption scoping.
+            for &r in comp_roles {
+                interface_sig = interface_sig.wrapping_mul(31).wrapping_add(mix(r));
+            }
         }
         for &p in &preds {
             interface_sig = interface_sig.wrapping_mul(31).wrapping_add(mix(p));
@@ -8617,7 +8686,9 @@ impl Search<'_, '_, '_> {
         let (told, told_credit) = self.build_count_told(&preds)?;
         *temp_credit = temp_credit.saturating_add(told_credit);
         let interface = CountInterface {
-            roles: comp_roles.to_vec(),
+            roles: self.kb.counted.role_components[comp as usize]
+                .roles
+                .to_vec(),
             role_sup,
             role_disjoint,
             preds,
@@ -8775,7 +8846,8 @@ impl Search<'_, '_, '_> {
 
                 // 2. Try adding a compatible extra role in `comp` onto an existing required anchor.
                 for (rep, req_roles, _) in &req_anchors {
-                    for &r in comp_roles.iter() {
+                    for lr in 0..nroles {
+                        let r = self.kb.counted.role_components[comp as usize].roles[lr];
                         if req_roles.binary_search(&r).is_ok() {
                             continue;
                         }
@@ -8818,7 +8890,8 @@ impl Search<'_, '_, '_> {
                         }
                     }
                     for cand_rep in cand_reps {
-                        for &r in comp_roles.iter() {
+                        for lr in 0..nroles {
+                            let r = self.kb.counted.role_components[comp as usize].roles[lr];
                             let already = if cand_rep == source {
                                 self.self_dep(source, r).is_some()
                             } else {
@@ -9077,14 +9150,13 @@ impl Search<'_, '_, '_> {
             comps.dedup();
 
             for comp in comps {
-                let comp_roles = self.kb.counted.role_components[comp as usize].roles.clone();
                 let mut has_least = false;
                 let mut has_most = false;
                 let x_label = self.st.nodes[x as usize].label.clone();
                 for &(c, _) in &x_label {
                     match self.kb.cons[c as usize] {
                         Con::Least(1, r, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {
-                            if comp_roles.binary_search(&r).is_ok()
+                            if self.kb.counted.role_in_comp(r, comp)
                                 && let Con::Nom(i) = self.kb.cons[q as usize]
                             {
                                 let z = self.rep(self.st.nom_node[i as usize]);
@@ -9100,16 +9172,16 @@ impl Search<'_, '_, '_> {
                                 }
                             }
                         }
-                        Con::Least(_, r, _) if comp_roles.binary_search(&r).is_ok() => {
+                        Con::Least(_, r, _) if self.kb.counted.role_in_comp(r, comp) => {
                             has_least = true;
                         }
-                        Con::Most(_, r, _) if comp_roles.binary_search(&r).is_ok() => {
+                        Con::Most(_, r, _) if self.kb.counted.role_in_comp(r, comp) => {
                             has_most = true;
                         }
                         _ => {}
                     }
                 }
-                let req_anchors = self.collect_required_anchors(x, &comp_roles)?;
+                let req_anchors = self.collect_required_anchors(x, comp)?;
                 if has_least || (has_most && !req_anchors.is_empty()) {
                     if !self.plan_still_valid(x, comp)? {
                         self.push_count_dirty(x, comp)?;

@@ -1860,9 +1860,14 @@ fn per_component_proxy_backpropagation_and_transitivity_unsat_and_observers() {
     for cls in ["A", "BadA", "TransBad"] {
         let exp = sat_mode(small_mixed, cls, CountedMode::ExplicitOnly);
         let auto = sat_mode(small_mixed, cls, CountedMode::Auto);
+        let cnt = sat_mode(small_mixed, cls, CountedMode::CountedOnly);
         assert_eq!(
             exp, auto,
             "ExplicitOnly vs Auto mismatch on mixed class {cls}"
+        );
+        assert_eq!(
+            exp, cnt,
+            "ExplicitOnly vs CountedOnly mismatch on mixed class {cls}"
         );
     }
     assert_eq!(
@@ -2047,5 +2052,230 @@ fn per_component_partitioning_budget_refusal_has_zero_scratch_leak() {
     assert!(
         saw_success,
         "expected Kb::read to succeed once cap is generous"
+    );
+}
+
+#[test]
+fn auto_keeps_small_cardinality_on_wide_subproperty_chain_explicit() {
+    // P1-1 regression: `ObjectMinCardinality(1 :p0 :B)` on a 33-role subproperty chain must
+    // stay on the explicit tableau in `CountedMode::Auto` and return SAT (not Unknown from the
+    // ILP solver's 32-role component cap).
+    let mut chain_only = String::new();
+    for i in 0..33 {
+        writeln!(chain_only, "Declaration(ObjectProperty(:p{i}))").unwrap();
+    }
+    for i in 0..32 {
+        writeln!(chain_only, "SubObjectPropertyOf(:p{i} :p{})", i + 1).unwrap();
+    }
+    writeln!(chain_only, "SubClassOf(:A ObjectMinCardinality(1 :p0 :B))").unwrap();
+
+    let axioms = ontology(&chain_only);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read(&rows, s)
+            .unwrap()
+            .expect("Auto must read small cardinality on 33-role chain");
+        assert!(
+            !kb.counted.active,
+            "Auto must not activate counted mode when no component exceeds LEAST"
+        );
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+    assert_eq!(
+        sat_mode(&chain_only, "A", CountedMode::Auto),
+        Some(true),
+        "Auto must return SAT (not Unknown) for Min(1) on a 33-role subproperty chain"
+    );
+
+    // Even when a disjoint component in the same ontology DOES require counted mode (`n = 1000`),
+    // the 33-role small-cardinality component must stay explicit while `:r` uses counted mode.
+    let mixed_wide = format!(
+        "{chain_only}\
+         SubClassOf(:Big ObjectMinCardinality(1000 :r :C))\n\
+         SubClassOf(:Both ObjectIntersectionOf(:A :Big))\n"
+    );
+    let mixed_axioms = ontology(&mixed_wide);
+    let mixed_rows: Vec<&K> = mixed_axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read(&mixed_rows, s)
+            .unwrap()
+            .expect("Auto must read mixed ontology with wide small-card chain + large-card role");
+        assert!(kb.counted.active);
+        assert!(!kb.counted.all_counted);
+        let r_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:r",
+            )))
+            .unwrap();
+        let p0_id = kb
+            .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+                "urn:t:p0",
+            )))
+            .unwrap();
+        assert!(
+            kb.counted.is_counted_role(r_id),
+            ":r has n > LEAST so it must be counted"
+        );
+        assert!(
+            !kb.counted.is_counted_role(p0_id),
+            "33-role small-card component :p0 must remain on the explicit tableau in Auto"
+        );
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+    assert_eq!(sat_mode(&mixed_wide, "A", CountedMode::Auto), Some(true));
+    assert_eq!(sat_mode(&mixed_wide, "Big", CountedMode::Auto), Some(true));
+    assert_eq!(
+        sat_mode(&mixed_wide, "Both", CountedMode::Auto),
+        Some(true),
+        "conjunction of counted :r and explicit 33-role :p0 chain must return SAT"
+    );
+}
+
+#[test]
+fn partitioner_polls_cancellation_every_32_steps_and_charges_inverse_marking() {
+    // P1-2 regression:
+    // 1. Partitioner loops must poll cancellation directly every 32 steps (not only every 1,024
+    //    charged units via `spend`), so even <1,024-unit modules cancel inside `build_counted_profile`.
+    // 2. Inverse-equivalence and inverse-disjointness marking passes must charge work and poll.
+    let mut decls = String::new();
+    for i in 0..64 {
+        writeln!(decls, "Declaration(ObjectProperty(:p{i}))").unwrap();
+    }
+    let decl_axioms = ontology(&decls);
+    let decl_rows: Vec<&K> = decl_axioms.iter().map(|a| &a.kind).collect();
+
+    let make_case = |kind: &str, with_inv: bool| -> String {
+        let mut body = decls.clone();
+        write!(body, "{kind}(").unwrap();
+        for i in 0..64 {
+            write!(body, ":p{i} ").unwrap();
+        }
+        if with_inv {
+            write!(body, "ObjectInverseOf(:p0)").unwrap();
+        }
+        writeln!(body, ")").unwrap();
+        body
+    };
+
+    for kind in ["EquivalentObjectProperties", "DisjointObjectProperties"] {
+        let plain_axioms = ontology(&make_case(kind, false));
+        let plain_rows: Vec<&K> = plain_axioms.iter().map(|a| &a.kind).collect();
+        let inv_axioms = ontology(&make_case(kind, true));
+        let inv_rows: Vec<&K> = inv_axioms.iter().map(|a| &a.kind).collect();
+
+        // Read a declaration-only KB so `sup` and `disjoint_roles` are identical between plain
+        // and inverse runs; the only difference in `build_counted_profile` is the `if has_inv`
+        // marking pass itself.
+        let run_profile =
+            |rows: &[&K], cancel_after_val: usize| -> (Result<Option<()>, Error>, usize, usize) {
+                let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let cancel_after = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+                let polls_cb = Arc::clone(&polls);
+                let cancel_cb = Arc::clone(&cancel_after);
+                let limits = Limits {
+                    cancelled: Some(Arc::new(move || {
+                        let n = polls_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                        n >= cancel_cb.load(Ordering::Relaxed)
+                    })),
+                    ..Limits::default()
+                };
+                let admit = |bytes: usize| bytes <= 1 << 28;
+                let meter = Meter::new(Some(&admit));
+                let s = Scratch {
+                    meter: &meter,
+                    limits: &limits,
+                    work: Cell::new(0),
+                };
+                let mut kb = Kb::read_with_mode(&decl_rows, CountedMode::ExplicitOnly, &s)
+                    .unwrap()
+                    .unwrap();
+                // Reset work & poll counters right before `build_counted_profile`.
+                s.work.set(0);
+                polls.store(0, Ordering::Relaxed);
+                cancel_after.store(cancel_after_val, Ordering::Relaxed);
+
+                let res = kb.build_counted_profile(rows, CountedMode::Auto, &s);
+                let work_used = s.work.get();
+                let polls_used = polls.load(Ordering::Relaxed);
+                kb.mem.free(&s);
+                assert_eq!(
+                    meter.live(),
+                    0,
+                    "meter leaked {} bytes after build_counted_profile ({kind})",
+                    meter.live()
+                );
+                (res, work_used, polls_used)
+            };
+
+        let (plain_res, plain_work, plain_polls) = run_profile(&plain_rows, usize::MAX);
+        assert!(plain_res.unwrap().is_some());
+        let (inv_res, inv_work, inv_polls) = run_profile(&inv_rows, usize::MAX);
+        assert!(inv_res.unwrap().is_some());
+
+        // The 65-element inverse marking pass must charge work (>= 64 units) and add polls (>= 2).
+        assert!(
+            inv_work >= plain_work + 64,
+            "{kind} inverse marking pass must charge work: plain_work={plain_work}, inv_work={inv_work}"
+        );
+        assert!(
+            inv_polls >= plain_polls + 2,
+            "{kind} inverse marking pass must poll cancellation at 32-step cadence: plain_polls={plain_polls}, inv_polls={inv_polls}"
+        );
+
+        // Verify cancellation triggers strictly on poll #2 (well before 1,024 work units).
+        let (cancel_res, cancel_work, cancel_polls) = run_profile(&inv_rows, 2);
+        assert!(
+            matches!(cancel_res, Err(Error::Cancelled)),
+            "{kind} expected Error::Cancelled on poll #2, got {cancel_res:?}"
+        );
+        assert_eq!(cancel_polls, 2);
+        assert!(
+            cancel_work < RANGE_POLL_STEP,
+            "{kind} cancellation must fire well before RANGE_POLL_STEP ({RANGE_POLL_STEP}), got work={cancel_work}"
+        );
+    }
+}
+
+#[test]
+fn wide_component_over_ilp_limit_declines_cleanly_without_role_list_clone() {
+    // P1-3 regression: a >32-role component entering `solve_counted_inner` (when `n > LEAST`) or
+    // `verify_count_plan` (in `CountedOnly` with an anchor link) must borrow from `kb.counted`
+    // without unadmitted role-list clones and leave zero leaked bytes.
+    let mut wide_large = String::new();
+    for i in 0..40 {
+        writeln!(wide_large, "Declaration(ObjectProperty(:p{i}))").unwrap();
+    }
+    for i in 0..39 {
+        writeln!(wide_large, "SubObjectPropertyOf(:p{i} :p{})", i + 1).unwrap();
+    }
+    writeln!(
+        wide_large,
+        "SubClassOf(:A ObjectMinCardinality(100 :p0 :B))"
+    )
+    .unwrap();
+    assert_eq!(
+        sat_mode(&wide_large, "A", CountedMode::Auto),
+        None,
+        "40-role component exceeding ILP max_roles (32) must decline cleanly to Unknown"
+    );
+
+    // Exercise `verify_count_plan` on a 40-role component with an ABox anchor link and no card.
+    let mut wide_verify = String::new();
+    for i in 0..40 {
+        writeln!(wide_verify, "Declaration(ObjectProperty(:p{i}))").unwrap();
+    }
+    for i in 0..39 {
+        writeln!(wide_verify, "SubObjectPropertyOf(:p{i} :p{})", i + 1).unwrap();
+    }
+    writeln!(wide_verify, "Declaration(Class(:Tag))").unwrap();
+    writeln!(wide_verify, "ObjectPropertyAssertion(:p0 :i1 :i2)").unwrap();
+    assert_eq!(
+        sat_mode(&wide_verify, "Tag", CountedMode::CountedOnly),
+        Some(true),
+        "verify_count_plan on a 40-role counted component with anchor link must succeed cleanly"
     );
 }

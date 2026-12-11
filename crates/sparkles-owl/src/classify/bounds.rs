@@ -136,6 +136,15 @@ impl Scratch<'_> {
         Ok(now <= ROW_WORK)
     }
 
+    /// Charges entries read, polls cancellation directly, and says whether the call is still
+    /// within its bound.
+    fn spend_and_poll(&self, n: usize) -> Result<bool, Error> {
+        poll(self.limits)?;
+        let now = self.work.get().saturating_add(n);
+        self.work.set(now);
+        Ok(now <= ROW_WORK)
+    }
+
     fn grow(&self, bytes: usize) -> Result<(), Error> {
         admit(self.meter.grow(bytes), self.limits)
     }
