@@ -824,9 +824,8 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
             mem: Ledger::new(s.meter),
             work: &mut work,
         };
-        let told = search
+        let (told, told_credit) = search
             .build_count_told(&preds)
-            .ok()
             .expect("build_count_told should succeed");
         let iface = CountInterface {
             roles: vec![0],
@@ -854,6 +853,9 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
                 },
             )
         };
+        drop(told);
+        search.mem.give(told_credit);
+        assert_eq!(search.mem.other, 0);
         assert_eq!(status, RegionEnumStatus::Complete);
         assert_eq!(
             emitted, 68,
@@ -929,21 +931,46 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
         assert_eq!(s.meter.mark(), mark);
     }
 
-    // Injected tight memory limit during counted solve restores meter to entry mark.
+    // Injected tight memory limit that passes KB setup + root setup and specifically hits
+    // `Error::Memory` inside the counted solver, then restores meter cleanly to entry mark.
     {
         let limits = Limits::default();
-        let meter_unbounded = Meter::new(None);
-        let s_unb = Scratch {
-            meter: &meter_unbounded,
+        let meter_probe = Meter::new(None);
+        let s_probe = Scratch {
+            meter: &meter_probe,
             limits: &limits,
             work: Cell::new(0),
         };
-        let mut kb_probe = Kb::read(&rows, &s_unb).unwrap().unwrap();
-        let kb_peak = meter_unbounded.peak();
-        kb_probe.mem.free(&s_unb);
-        assert_eq!(meter_unbounded.live(), 0);
+        let mut kb_probe = Kb::read(&rows, &s_probe).unwrap().unwrap();
+        let a_probe = kb_probe
+            .intern(Con::Atom(kb_probe.atom_of[&class("A")]), &s_probe)
+            .unwrap();
+        let setup_peak = meter_probe.peak();
+        let mut work_probe = WORK;
+        let mut atoms_probe = Vec::new();
+        assert_eq!(
+            test(
+                &mut kb_probe,
+                &[a_probe],
+                &mut atoms_probe,
+                &mut work_probe,
+                &mut 0,
+                &s_probe
+            )
+            .unwrap(),
+            Some(true)
+        );
+        let solve_peak = meter_probe.peak();
+        kb_probe.mem.free(&s_probe);
+        assert_eq!(meter_probe.live(), 0);
+        assert!(
+            solve_peak > setup_peak + CHUNK,
+            "counted solve must reserve substantially above KB setup ({solve_peak} vs {setup_peak})"
+        );
 
-        let tight_cap = kb_peak.saturating_add(4 * 1024);
+        // Set cap strictly above KB + initial Search setup (one CHUNK) and strictly below
+        // full counted solver peak so failure occurs inside the counted solver, never setup.
+        let tight_cap = setup_peak.saturating_add(CHUNK).min(solve_peak - 1);
         let admit = |n: usize| n <= tight_cap;
         let meter = Meter::new(Some(&admit));
         let s = Scratch {
@@ -952,19 +979,689 @@ fn acceptance_6_67_disjoint_fillers_budget_and_stop_accounting() {
             work: Cell::new(0),
         };
         let mark = s.meter.mark();
-        if let Ok(Some(mut kb)) = Kb::read(&rows, &s) {
-            let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s);
-            if let Ok(a_con) = a_con {
-                let mut work = WORK;
-                let mut atoms = Vec::new();
-                let res = test(&mut kb, &[a_con], &mut atoms, &mut work, &mut 0, &s);
-                assert!(
-                    matches!(res, Err(Error::Memory { .. }) | Ok(None)),
-                    "expected Error::Memory or None under tight cap, got {res:?}"
-                );
-            }
-            kb.mem.free(&s);
-        }
+        let mut kb = Kb::read(&rows, &s)
+            .expect("Kb::read must fit under tight_cap")
+            .expect("Kb::read must succeed");
+        let a_con = kb
+            .intern(Con::Atom(kb.atom_of[&class("A")]), &s)
+            .expect("intern must fit under tight_cap");
+        let after_setup = meter.peak();
+        let mut work = WORK;
+        let mut atoms = Vec::new();
+        let res = test(&mut kb, &[a_con], &mut atoms, &mut work, &mut 0, &s);
+        assert!(
+            matches!(res, Err(Error::Memory { .. })),
+            "expected Error::Memory inside counted solver under tight_cap, got {res:?}"
+        );
+        assert!(
+            meter.peak() > after_setup,
+            "solver must have entered and reserved memory beyond setup before hitting cap"
+        );
+        kb.mem.free(&s);
         assert_eq!(s.meter.mark(), mark);
     }
+}
+
+#[test]
+fn build_count_told_meters_disjoint_pair_projection_and_uses_compact_groups() {
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:r)) \
+         Declaration(Class(:A)) Declaration(Class(:L)) Declaration(Class(:R)) \
+         SubClassOf(ObjectIntersectionOf(:L :R) owl:Nothing) ",
+    );
+    let n = 40usize;
+    let mut qcrs = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let _ = write!(
+            body,
+            "Declaration(Class(:L{i})) SubClassOf(:L{i} :L) \
+             Declaration(Class(:R{i})) SubClassOf(:R{i} :R) "
+        );
+        qcrs.push(format!("ObjectMinCardinality(1 :r :L{i})"));
+        qcrs.push(format!("ObjectMinCardinality(1 :r :R{i})"));
+    }
+    let _ = write!(
+        body,
+        "SubClassOf(:A ObjectIntersectionOf({}))",
+        qcrs.join(" ")
+    );
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    // 1. Compact group representation + live Ledger credit retention under unbounded meter.
+    let setup_live = scratch(|s| {
+        let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
+            .unwrap()
+            .unwrap();
+        let mut preds = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            let l_id = kb.atom_of[&class(&format!("L{i}"))];
+            let r_id = kb.atom_of[&class(&format!("R{i}"))];
+            preds.push(kb.intern(Con::Atom(l_id), s).unwrap());
+            preds.push(kb.intern(Con::Atom(r_id), s).unwrap());
+        }
+        let kb_live = s.meter.live();
+        let mut work = WORK;
+        let mut search = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work,
+        };
+        let (told, credit) = search
+            .build_count_told(&preds)
+            .expect("build_count_told should succeed under generous meter");
+        assert!(
+            told.disjoint.iter().all(Vec::is_empty),
+            "pairwise disjointness must use compact groups rather than O(n²) pairs"
+        );
+        assert_eq!(
+            told.disj_group_members.len(),
+            1,
+            "Disjoint(L, R) must produce exactly one compact 2-side group"
+        );
+        assert_eq!(
+            told.disj_group_members[0].len(),
+            2 * n,
+            "compact group must hold 2n members instead of 2n² pairs"
+        );
+        assert!(credit > 0 && search.mem.other == credit);
+        drop(told);
+        search.mem.give(credit);
+        assert_eq!(search.mem.other, 0);
+
+        // 2. Width limit enforced BEFORE projection.
+        search.st.count.budget.ilp.max_atoms = 10;
+        let over = search.build_count_told(&preds);
+        assert!(
+            matches!(over, Err(Stop::Over)),
+            "expected Stop::Over when preds exceed max_atoms, got {over:?}"
+        );
+        assert_eq!(search.mem.other, 0);
+
+        drop(search);
+        kb.mem.free(s);
+        kb_live
+    });
+
+    // 3. Tight Meter cap rejects `build_count_told` via `Error::Memory` and restores meter cleanly.
+    let limits = Limits::default();
+    let tight_cap = setup_live.saturating_add(512);
+    let admit = |bytes: usize| bytes <= tight_cap;
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mark = s.meter.mark();
+    let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, &s)
+        .expect("KB setup must succeed under tight_cap")
+        .expect("KB must read");
+    let mut preds = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let l_id = kb.atom_of[&class(&format!("L{i}"))];
+        let r_id = kb.atom_of[&class(&format!("R{i}"))];
+        preds.push(kb.intern(Con::Atom(l_id), &s).unwrap());
+        preds.push(kb.intern(Con::Atom(r_id), &s).unwrap());
+    }
+    let mut work = WORK;
+    let mut search = Search {
+        kb: &mut kb,
+        s: &s,
+        st: State {
+            test_root: u32::MAX,
+            ..State::default()
+        },
+        deps: Deps::new(),
+        stack: Vec::new(),
+        next_epoch: 0,
+        cur_epoch: 0,
+        node_stamp: Vec::new(),
+        node_trail: Vec::new(),
+        or_trail: Vec::new(),
+        dirty_trail: Vec::new(),
+        least_trail: Vec::new(),
+        mem: Ledger::new(s.meter),
+        work: &mut work,
+    };
+    let res = search.build_count_told(&preds);
+    assert!(
+        matches!(res, Err(Stop::Fail(Error::Memory { .. }))),
+        "expected Error::Memory from build_count_told under tight budget, got {res:?}"
+    );
+    assert_eq!(search.mem.other, 0);
+    drop(search);
+    kb.mem.free(&s);
+    assert_eq!(s.meter.mark(), mark);
+}
+
+#[test]
+fn ilp_result_memory_stays_live_through_rc_install_undo_and_drop() {
+    // 1. Branched support installation -> undo -> choice pop -> final drop.
+    let body = "\
+        Declaration(ObjectProperty(:r)) \
+        Declaration(Class(:A)) Declaration(Class(:F)) Declaration(Class(:G)) \
+        SubClassOf(:A ObjectMinCardinality(2 :r :F)) \
+        SubClassOf(:A ObjectMaxCardinality(5 :r :G))";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
+            .unwrap()
+            .unwrap();
+        let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+        let comp = kb.counted.role_comp_of[0];
+        let mut work = WORK;
+        let mut search = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work,
+        };
+        let root = search.alloc_node(u32::MAX, false, 0).unwrap();
+        search.add(root, a_con, 0).unwrap();
+        while let Some((x, c)) = search.st.agenda.pop() {
+            search.expand(x, c).unwrap();
+        }
+        let live_before = search.mem.nodes.get();
+
+        // Run `solve_counted`: creates a support choice and installs Branch 0 (`CountPlanState`).
+        assert!(search.solve_counted(root, comp).unwrap());
+        assert_eq!(search.stack.len(), 1, "branched path must push 1 Choice");
+        let installed_plan = Rc::clone(&search.st.nodes[root as usize].count_plans[0]);
+        let shared_bytes = installed_plan.shared.bytes;
+        let state_bytes = installed_plan.bytes;
+        assert!(
+            shared_bytes > 0 && state_bytes > 0,
+            "shared solver payload and installed plan state must carry positive live bytes"
+        );
+        let pending_bytes = match &search.stack[0].alts[0] {
+            Alt::InstallCountPlan { plan, .. } => plan.bytes,
+            _ => panic!("expected Branch 0 to be Alt::InstallCountPlan"),
+        };
+        let keys_bytes = match &search.stack[0].alts[1] {
+            Alt::CountSupportCut { keys, .. } => keys.bytes,
+            _ => panic!("expected Branch 1 to be Alt::CountSupportCut"),
+        };
+        assert!(pending_bytes > 0 && keys_bytes > 0);
+        let live_installed = search.mem.nodes.get();
+        assert!(
+            live_installed >= live_before + shared_bytes + state_bytes + pending_bytes + keys_bytes,
+            "live Ledger bytes must include shared payload + plan state + pending + support keys \
+             ({live_installed} vs {})",
+            live_before + shared_bytes + state_bytes + pending_bytes + keys_bytes
+        );
+
+        // Drop our local Rc handle to `installed_plan` before undoing Branch 0 so refcount hits 0.
+        drop(installed_plan);
+        let choice = search.stack.pop().unwrap();
+        search.undo_to(&choice);
+        // After undo (while `choice` is still alive), `CountPlanState` has dropped (`-state_bytes`),
+        // while `SharedCountPlanData` + `PendingCountPlan` + `TrackedSupportKeys` stay live!
+        let live_after_undo = search.mem.nodes.get();
+        assert!(
+            live_after_undo < live_installed,
+            "undo must drop CountPlanState and proxy children bytes"
+        );
+        assert!(
+            live_after_undo >= live_before + shared_bytes + pending_bytes + keys_bytes,
+            "shared payload and choice payloads must remain live until Choice drops"
+        );
+        search.mem.give(choice.bytes);
+        drop(choice);
+        // After `Choice` drops, `SharedCountPlanData`, `PendingCountPlan`, and `TrackedSupportKeys`
+        // all release their live charges cleanly back to `live_before`!
+        let live_after_choice_drop = search.mem.nodes.get();
+        assert_eq!(
+            live_after_choice_drop, live_before,
+            "dropping Choice must release shared payload, pending plan, and support keys cleanly"
+        );
+
+        // 2. Direct installation without choice alternatives (`undecided.is_empty()`):
+        // Mark all enumerated columns `Positive` via a fresh solve_counted after extracting one
+        // column from a single-region interface (`>= 2 r.Top` -> 1 column).
+        drop(search);
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+
+    // Direct installation test (`undecided.is_empty()` -> no `Choice` pushed on `search.stack`).
+    let body_direct = "\
+        Declaration(ObjectProperty(:r)) \
+        Declaration(Class(:A)) \
+        SubClassOf(:A ObjectMinCardinality(2 :r owl:Thing))";
+    let axioms_direct = ontology(body_direct);
+    let rows_direct: Vec<&K> = axioms_direct.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read_with_mode(&rows_direct, CountedMode::CountedOnly, s)
+            .unwrap()
+            .unwrap();
+        let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+        let comp = kb.counted.role_comp_of[0];
+        let mut work = WORK;
+        let mut search = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work,
+        };
+        let root = search.alloc_node(u32::MAX, false, 0).unwrap();
+        search.add(root, a_con, 0).unwrap();
+        while let Some((x, c)) = search.st.agenda.pop() {
+            search.expand(x, c).unwrap();
+        }
+
+        // First solve to obtain the exact `(interface_sig, sem_key)` of the unique column.
+        assert!(search.solve_counted(root, comp).unwrap());
+        let first_plan = Rc::clone(&search.st.nodes[root as usize].count_plans[0]);
+        let sig = first_plan.interface_sig;
+        let only_key = SemanticRegionKey::from_region(
+            &first_plan.shared.interface,
+            &first_plan.shared.columns[0],
+        );
+        drop(first_plan);
+        let choice = search.stack.pop().unwrap();
+        search.undo_to(&choice);
+        search.mem.give(choice.bytes);
+        drop(choice);
+
+        // Pre-record `ColumnAssumption::Positive` on `root` so `undecided.is_empty()` and
+        // `solve_counted` installs directly without pushing any `Choice`.
+        search
+            .record_count_assumption(root, comp, sig, only_key, ColumnAssumption::Positive, 0)
+            .unwrap();
+        let live_before_direct = search.mem.nodes.get();
+        assert!(search.solve_counted(root, comp).unwrap());
+        assert!(
+            search.stack.is_empty(),
+            "direct installation must not push a Choice"
+        );
+        let direct_plan = Rc::clone(&search.st.nodes[root as usize].count_plans[0]);
+        let direct_shared = direct_plan.shared.bytes;
+        let direct_state = direct_plan.bytes;
+        assert!(direct_shared > 0 && direct_state > 0);
+        let live_after_direct = search.mem.nodes.get();
+        assert!(
+            live_after_direct >= live_before_direct + direct_shared + direct_state,
+            "direct installation must retain live Ledger bytes for SharedCountPlanData and CountPlanState"
+        );
+        drop(direct_plan);
+
+        // Pruning the installed plan must drop both `CountPlanState` and `SharedCountPlanData`.
+        search.prune_count_plan(root, comp).unwrap();
+        let live_after_prune = search.mem.nodes.get();
+        assert!(
+            live_after_prune <= live_after_direct - direct_shared - direct_state,
+            "pruning direct plan must release both shared payload and plan state charges"
+        );
+        drop(search);
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+}
+
+#[test]
+fn observer_target_above_16_preds_is_split_and_honors_width_budget() {
+    // 17 pairwise disjoint fillers F0..F16 + global observer `∃r.G ⊑ C1 ⊔ C2`, where `A ⊑ ¬C1 ⊓ ¬C2`.
+    // Because `D = C1 ⊔ C2` is not syntactically negated by a single literal in `A`'s label,
+    // `∃r.G ⊑ D` takes the active observer registration path at `preds.len() == 17 >= 16`.
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:r)) \
+         Declaration(Class(:A)) Declaration(Class(:G)) \
+         Declaration(Class(:C1)) Declaration(Class(:C2)) \
+         SubClassOf(ObjectSomeValuesFrom(:r :G) ObjectUnionOf(:C1 :C2)) \
+         SubClassOf(:A ObjectComplementOf(:C1)) \
+         SubClassOf(:A ObjectComplementOf(:C2)) ",
+    );
+    let mut names = Vec::with_capacity(17);
+    let mut qcrs = Vec::with_capacity(17);
+    for i in 0..17 {
+        let _ = write!(body, "Declaration(Class(:F{i})) ");
+        names.push(format!(":F{i}"));
+        qcrs.push(format!("ObjectMinCardinality(1 :r :F{i})"));
+    }
+    let _ = write!(
+        body,
+        "DisjointClasses({}) SubClassOf(:A ObjectIntersectionOf({}))",
+        names.join(" "),
+        qcrs.join(" ")
+    );
+
+    // 1. Default budget: 18th predicate `G` is registered and split on every proxy child (SAT).
+    assert_eq!(sat_mode(&body, "A", CountedMode::CountedOnly), Some(true));
+    assert_eq!(sat_mode(&body, "A", CountedMode::ExplicitOnly), Some(true));
+
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
+            .unwrap()
+            .unwrap();
+        let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+        let g_con = kb.intern(Con::Atom(kb.atom_of[&class("G")]), s).unwrap();
+        let not_g = kb.not(g_con, s).unwrap();
+        let mut work = WORK;
+        let mut search = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work,
+        };
+        assert_eq!(search.run(&[a_con], true, None).unwrap(), Some(true));
+        let root = search.rep(search.st.test_root);
+        let plan = &search.st.nodes[root as usize].count_plans[0];
+        let g_idx = plan
+            .shared
+            .interface
+            .preds
+            .iter()
+            .position(|&p| p == g_con)
+            .expect("18th observer target predicate G must be registered in interface.preds");
+        assert!(
+            plan.shared.interface.preds.len() >= 18,
+            "expected >= 18 tracked predicates, got {}",
+            plan.shared.interface.preds.len()
+        );
+        assert!(
+            plan.shared
+                .interface
+                .observers
+                .iter()
+                .any(|o| o.target == Some((g_idx, true))),
+            "observer for 18th target G must be registered in interface.observers"
+        );
+        for &(_, child) in &plan.children {
+            assert!(
+                search.has(child, g_con) || search.has(child, not_g),
+                "every proxy child must explicitly split on 18th observer target G"
+            );
+            assert!(
+                search.has(child, not_g),
+                "because +G triggers C1 ⊔ C2 contradicting ¬C1 ⊓ ¬C2, live proxy must choose ¬G"
+            );
+        }
+        drop(search);
+
+        // 2. Tight width cap (`max_atoms = 17`): registering 18th predicate `G` must return
+        // explicit unknown (`Ok(None)`), never silently dropping the observer.
+        let mut work_cap = WORK;
+        let mut search_cap = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                count: CountRuntime {
+                    budget: CountBudget {
+                        ilp: dl_card::SolveBudget {
+                            max_atoms: 17,
+                            ..CountBudget::default().ilp
+                        },
+                        ..CountBudget::default()
+                    },
+                    ..CountRuntime::default()
+                },
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work_cap,
+        };
+        assert_eq!(
+            search_cap.run(&[a_con], true, None).unwrap(),
+            None,
+            "exceeding max_atoms on 18th observer predicate must return explicit unknown (None)"
+        );
+        drop(search_cap);
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+
+    // 3. Semantic UNSAT check: forcing `F0..F16 ⊑ G` triggers the 18th observer and clashes.
+    let mut unsat_body = body.clone();
+    for i in 0..17 {
+        let _ = write!(unsat_body, " SubClassOf(:F{i} :G)");
+    }
+    assert_eq!(
+        sat_mode(&unsat_body, "A", CountedMode::CountedOnly),
+        Some(false)
+    );
+    assert_eq!(
+        sat_mode(&unsat_body, "A", CountedMode::ExplicitOnly),
+        Some(false)
+    );
+}
+
+#[test]
+fn build_count_told_inner_loop_polls_cancellation() {
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:r)) \
+         Declaration(Class(:L)) Declaration(Class(:R)) \
+         SubClassOf(ObjectIntersectionOf(:L :R) owl:Nothing) ",
+    );
+    let n = 40usize;
+    for i in 0..n {
+        let _ = write!(
+            body,
+            "Declaration(Class(:L{i})) SubClassOf(:L{i} :L) \
+             Declaration(Class(:R{i})) SubClassOf(:R{i} :R) "
+        );
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel_after = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+    let polls_cb = Arc::clone(&polls);
+    let cancel_cb = Arc::clone(&cancel_after);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            let n = polls_cb.fetch_add(1, Ordering::Relaxed) + 1;
+            n >= cancel_cb.load(Ordering::Relaxed)
+        })),
+        ..Limits::default()
+    };
+    let admit = |bytes: usize| bytes <= 1 << 28;
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mark = s.meter.mark();
+    let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, &s)
+        .unwrap()
+        .unwrap();
+    let mut preds = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let l_id = kb.atom_of[&class(&format!("L{i}"))];
+        let r_id = kb.atom_of[&class(&format!("R{i}"))];
+        preds.push(kb.intern(Con::Atom(l_id), &s).unwrap());
+        preds.push(kb.intern(Con::Atom(r_id), &s).unwrap());
+    }
+
+    // Reset poll counter right before `build_count_told` and cancel on poll #4 (strictly AFTER
+    // entering the inner projection loops, well before completion).
+    polls.store(0, Ordering::Relaxed);
+    cancel_after.store(4, Ordering::Relaxed);
+    let mut work = WORK;
+    let mut search = Search {
+        kb: &mut kb,
+        s: &s,
+        st: State {
+            test_root: u32::MAX,
+            ..State::default()
+        },
+        deps: Deps::new(),
+        stack: Vec::new(),
+        next_epoch: 0,
+        cur_epoch: 0,
+        node_stamp: Vec::new(),
+        node_trail: Vec::new(),
+        or_trail: Vec::new(),
+        dirty_trail: Vec::new(),
+        least_trail: Vec::new(),
+        mem: Ledger::new(s.meter),
+        work: &mut work,
+    };
+    let res = search.build_count_told(&preds);
+    assert!(
+        matches!(res, Err(Stop::Fail(Error::Cancelled))),
+        "expected Error::Cancelled inside build_count_told inner loops, got {res:?}"
+    );
+    assert_eq!(
+        polls.load(Ordering::Relaxed),
+        4,
+        "cancellation must fire inside the inner loop on the 4th bounded poll"
+    );
+    assert_eq!(search.mem.other, 0);
+    drop(search);
+    kb.mem.free(&s);
+    assert_eq!(s.meter.mark(), mark);
+}
+
+#[test]
+fn same_row_contradiction_honors_complete_and_proved_infeasible_gate() {
+    let body = "\
+        Declaration(ObjectProperty(:r)) \
+        Declaration(Class(:A)) Declaration(Class(:F)) \
+        SubClassOf(:A ObjectMinCardinality(100 :r :F)) \
+        SubClassOf(:A ObjectMaxCardinality(90 :r :F))";
+    let axioms = ontology(body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
+            .unwrap()
+            .unwrap();
+        let a_con = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+
+        // With `max_regions: 0`, region enumeration returns `Budget` (not `Complete`), so
+        // `≥100 r.F ⊓ ≤90 r.F` MUST return unknown (`None`) rather than taking a shortcut.
+        let mut work_budget = WORK;
+        let mut search_budget = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                count: CountRuntime {
+                    budget: CountBudget {
+                        max_regions: 0,
+                        ..CountBudget::default()
+                    },
+                    ..CountRuntime::default()
+                },
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work_budget,
+        };
+        assert_eq!(
+            search_budget.run(&[a_con], true, None).unwrap(),
+            None,
+            "same-row contradiction must NOT bypass Complete region enumeration proof gate"
+        );
+        drop(search_budget);
+
+        // Under default budget (`Complete` + `ProvedInfeasible`), returns sound UNSAT.
+        let mut work_ok = WORK;
+        let mut search_ok = Search {
+            kb: &mut kb,
+            s,
+            st: State {
+                test_root: u32::MAX,
+                ..State::default()
+            },
+            deps: Deps::new(),
+            stack: Vec::new(),
+            next_epoch: 0,
+            cur_epoch: 0,
+            node_stamp: Vec::new(),
+            node_trail: Vec::new(),
+            or_trail: Vec::new(),
+            dirty_trail: Vec::new(),
+            least_trail: Vec::new(),
+            mem: Ledger::new(s.meter),
+            work: &mut work_ok,
+        };
+        assert_eq!(search_ok.run(&[a_con], true, None).unwrap(), Some(false));
+        drop(search_ok);
+
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
 }

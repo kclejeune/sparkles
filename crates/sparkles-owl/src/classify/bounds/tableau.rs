@@ -146,6 +146,7 @@ enum Con {
 }
 
 /// What ends a test before its verdict.
+#[derive(Debug)]
 enum Stop {
     /// a clash under the choices of a dependency set
     Clash(u32),
@@ -3408,6 +3409,13 @@ impl<'m> Ledger<'m> {
     fn give(&mut self, bytes: usize) {
         self.other = self.other.saturating_sub(bytes);
     }
+
+    /// Reserves `bytes` and adds them to the RAII-tracked live counter (`nodes`).
+    fn track_live(&mut self, bytes: usize, s: &Scratch<'_>) -> Result<Rc<Cell<usize>>, Error> {
+        self.room(bytes, s)?;
+        self.nodes.set(self.nodes.get().saturating_add(bytes));
+        Ok(Rc::clone(&self.nodes))
+    }
 }
 
 impl Drop for Ledger<'_> {
@@ -3650,30 +3658,74 @@ impl AnchorSlot {
     }
 }
 
+/// Shared counted-proxy solver payload (`CountInterface`, enumerated columns, and ILP solution)
+/// whose `Ledger` byte charge stays live from solver handoff until the final `Rc` drops.
+#[derive(Debug)]
+struct SharedCountPlanData {
+    interface: CountInterface,
+    columns: Box<[RegionKey]>,
+    counts: Box<[u128]>,
+    bytes: usize,
+    live: Rc<Cell<usize>>,
+}
+
+impl Drop for SharedCountPlanData {
+    fn drop(&mut self) {
+        self.live.set(self.live.get().saturating_sub(self.bytes));
+    }
+}
+
+/// Shared support-cut semantic keys owned by [`Alt::CountSupportCut`] alternatives, tracking
+/// their `Ledger` byte charge until the final `Rc` drops.
+#[derive(Debug)]
+struct TrackedSupportKeys {
+    keys: Box<[SemanticRegionKey]>,
+    bytes: usize,
+    live: Rc<Cell<usize>>,
+}
+
+impl Drop for TrackedSupportKeys {
+    fn drop(&mut self) {
+        self.live.set(self.live.get().saturating_sub(self.bytes));
+    }
+}
+
 /// Active counted-proxy plan installed on a source node for one connected role component.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CountPlanState {
     comp: u32,
-    interface: Rc<CountInterface>,
-    columns: Rc<[RegionKey]>,
-    counts: Rc<[u128]>,
+    shared: Rc<SharedCountPlanData>,
     /// Active support: `(column_idx, proxy_child_node_id)` for each column with `counts[col] >= 1`.
     children: Vec<(usize, u32)>,
     anchor_slots: Vec<AnchorSlot>,
     enum_complete: bool,
     plan_dep: u32,
     interface_sig: u64,
+    bytes: usize,
+    live: Rc<Cell<usize>>,
+}
+
+impl Drop for CountPlanState {
+    fn drop(&mut self) {
+        self.live.set(self.live.get().saturating_sub(self.bytes));
+    }
 }
 
 /// Payload carried by [`Alt::InstallCountPlan`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PendingCountPlan {
-    interface: Rc<CountInterface>,
-    columns: Rc<[RegionKey]>,
-    counts: Rc<[u128]>,
+    shared: Rc<SharedCountPlanData>,
     anchor_slots: Vec<AnchorSlot>,
     enum_complete: bool,
     interface_sig: u64,
+    bytes: usize,
+    live: Rc<Cell<usize>>,
+}
+
+impl Drop for PendingCountPlan {
+    fn drop(&mut self) {
+        self.live.set(self.live.get().saturating_sub(self.bytes));
+    }
 }
 
 /// Blocking status of a completion-graph node, recording the actual blocker ID.
@@ -3945,8 +3997,8 @@ enum Alt {
         source: u32,
         comp: u32,
         interface_sig: u64,
-        positives: Rc<[SemanticRegionKey]>,
-        zero: SemanticRegionKey,
+        keys: Rc<TrackedSupportKeys>,
+        cut_idx: usize,
     },
 }
 
@@ -5565,21 +5617,27 @@ impl Search<'_, '_, '_> {
                 self.push_count_dirty(src, comp)?;
                 Ok(())
             }
-            Alt::InstallCountPlan { source, comp, plan } => {
-                self.install_count_plan(source, comp, &plan, dep)
-            }
+            Alt::InstallCountPlan { source, comp, plan } => self.install_count_plan(
+                source,
+                comp,
+                &plan.shared,
+                &plan.anchor_slots,
+                plan.enum_complete,
+                plan.interface_sig,
+                dep,
+            ),
             Alt::CountSupportCut {
                 source,
                 comp,
                 interface_sig,
-                positives,
-                zero,
+                keys,
+                cut_idx,
             } => {
                 let source = self.rep(source);
                 if self.st.nodes[source as usize].pruned {
                     return Ok(());
                 }
-                for pos_key in positives.iter() {
+                for pos_key in &keys.keys[..cut_idx] {
                     self.record_count_assumption(
                         source,
                         comp,
@@ -5593,7 +5651,7 @@ impl Search<'_, '_, '_> {
                     source,
                     comp,
                     interface_sig,
-                    zero,
+                    keys.keys[cut_idx].clone(),
                     ColumnAssumption::Zero,
                     dep,
                 )?;
@@ -5610,23 +5668,17 @@ impl Search<'_, '_, '_> {
             | Alt::NnRule(..)
             | Alt::Distinct(..)
             | Alt::AddAnchorEdge(..)
-            | Alt::ForbidAnchorEdge(..) => 0,
-            Alt::InstallCountPlan { plan, .. } => size_of::<PendingCountPlan>()
-                .saturating_add(plan.anchor_slots.iter().map(AnchorSlot::heap_bytes).sum())
-                .saturating_add(plan.counts.len().saturating_mul(size_of::<u128>())),
-            Alt::CountSupportCut {
-                positives, zero, ..
-            } => positives
-                .iter()
-                .map(|k| size_of::<SemanticRegionKey>().saturating_add(k.heap_bytes()))
-                .sum::<usize>()
-                .saturating_add(zero.heap_bytes()),
+            | Alt::ForbidAnchorEdge(..)
+            // `PendingCountPlan`, `SharedCountPlanData`, and `TrackedSupportKeys` hold live
+            // RAII charges on `Ledger::nodes` through installation, undo, and final drop.
+            | Alt::InstallCountPlan { .. }
+            | Alt::CountSupportCut { .. } => 0,
         }
     }
 
     /// Takes the first of `alts` and keeps the others for a clash that depends on it.
     fn choose(&mut self, alts: Vec<Alt>, base: u32) -> Result<(), Stop> {
-        self.choose_inner(alts, base, None)
+        self.choose_inner(alts, base, None, 0)
     }
 
     fn choose_inner(
@@ -5634,23 +5686,45 @@ impl Search<'_, '_, '_> {
         alts: Vec<Alt>,
         base: u32,
         count_support_meta: Option<(u32, u32, u64, u64, u64)>,
+        pre_admitted: usize,
     ) -> Result<(), Stop> {
-        self.tick()?;
+        if let Err(e) = self.tick() {
+            if pre_admitted > 0 {
+                self.mem.give(pre_admitted);
+            }
+            return Err(e);
+        }
         let Some(first) = alts.first().cloned() else {
+            if pre_admitted > 0 {
+                self.mem.give(pre_admitted);
+            }
             return Err(Stop::Clash(base));
         };
         if alts.len() == 1 {
+            if pre_admitted > 0 {
+                self.mem.give(pre_admitted);
+            }
             return self.apply(first, base);
         }
         let extra: usize = alts.iter().map(Self::alt_heap_bytes).sum();
-        let bytes = alts
+        let total_bytes = alts
             .len()
             .saturating_mul(size_of::<Alt>())
             .saturating_add(2 * size_of::<Choice>())
             .saturating_add(extra);
-        self.mem.take(bytes, self.s)?;
+        let need_more = total_bytes.saturating_sub(pre_admitted);
+        if need_more > 0
+            && let Err(e) = self.mem.take(need_more, self.s)
+        {
+            if pre_admitted > 0 {
+                self.mem.give(pre_admitted);
+            }
+            return Err(Stop::Fail(e));
+        }
+        let bytes = pre_admitted.saturating_add(need_more);
         self.next_epoch = self.next_epoch.wrapping_add(1);
         if self.next_epoch == 0 {
+            self.mem.give(bytes);
             return Err(Stop::Over);
         }
         let epoch = self.next_epoch;
@@ -5781,18 +5855,34 @@ impl Search<'_, '_, '_> {
                 None
             };
 
-            let Some(choice) = self.stack.last_mut() else {
-                return Ok(false);
-            };
-            if let Some((src, comp, iface_sig, zero)) = learned_cut {
-                choice.alts.truncate(1);
-                choice.alts.push(Alt::CountSupportCut {
+            let learned_cut_alt = if let Some((src, comp, iface_sig, zero)) = learned_cut {
+                let cut_bytes = size_of::<TrackedSupportKeys>()
+                    .saturating_add(2 * size_of::<usize>())
+                    .saturating_add(size_of::<SemanticRegionKey>())
+                    .saturating_add(zero.heap_bytes());
+                let live = self.mem.track_live(cut_bytes, self.s)?;
+                let keys = Rc::new(TrackedSupportKeys {
+                    keys: vec![zero].into_boxed_slice(),
+                    bytes: cut_bytes,
+                    live,
+                });
+                Some(Alt::CountSupportCut {
                     source: src,
                     comp,
                     interface_sig: iface_sig,
-                    positives: Rc::from([]),
-                    zero,
-                });
+                    keys,
+                    cut_idx: 0,
+                })
+            } else {
+                None
+            };
+
+            let Some(choice) = self.stack.last_mut() else {
+                return Ok(false);
+            };
+            if let Some(cut_alt) = learned_cut_alt {
+                choice.alts.truncate(1);
+                choice.alts.push(cut_alt);
             }
             let failed = self
                 .deps
@@ -6733,10 +6823,84 @@ impl Search<'_, '_, '_> {
         }
     }
 
-    /// Builds [`CountTold`] projected onto `preds`, propagating both told `A ⊑ B`, pairwise
-    /// disjointness, and wide n-ary `atom_disj_groups` through intermediate told superclasses.
-    fn build_count_told(&mut self, preds: &[u32]) -> Result<CountTold, Stop> {
+    /// Cooperative work + cancellation poll for counted-proxy inner loops.
+    fn poll_counted_step(&mut self) -> Result<(), Stop> {
+        if *self.work == 0 {
+            return Err(Stop::Over);
+        }
+        *self.work -= 1;
+        poll(self.s.limits)?;
+        Ok(())
+    }
+
+    /// Pre-admits vector growth against `mem` before pushing `val`, covering both old and new
+    /// buffers across reallocation and tracking the exact net delta in `held`.
+    fn admit_vec_push_ledger<T>(
+        v: &mut Vec<T>,
+        val: T,
+        mem: &mut Ledger<'_>,
+        s: &Scratch<'_>,
+        held: &mut usize,
+    ) -> Result<(), Stop> {
+        if v.len() == v.capacity() {
+            let old_cap = v.capacity();
+            let new_cap = old_cap.saturating_mul(2).max(4);
+            let new_bytes = new_cap.checked_mul(size_of::<T>()).ok_or(Stop::Over)?;
+            let old_bytes = old_cap.saturating_mul(size_of::<T>());
+            mem.take(new_bytes, s)?;
+            v.reserve_exact(new_cap - v.len());
+            v.push(val);
+            mem.give(old_bytes);
+            *held = held.saturating_add(new_bytes).saturating_sub(old_bytes);
+            return Ok(());
+        }
+        v.push(val);
+        Ok(())
+    }
+
+    /// Builds [`CountTold`] projected onto `preds`, enforcing the configured predicate width
+    /// limit before projection, representing both wide n-ary and pairwise disjointness via
+    /// compact disjoint groups (avoiding `O(n²)` pair materialization), polling work/cancellation
+    /// in bounded inner batches, and pre-admitting every buffer against [`Ledger`].
+    /// Returns `(told, retained_bytes)` with `retained_bytes` still held on `self.mem`.
+    fn build_count_told(&mut self, preds: &[u32]) -> Result<(CountTold, usize), Stop> {
+        let mut held = 0usize;
+        match self.build_count_told_inner(preds, &mut held) {
+            Ok((told, retained)) => {
+                let excess = held.saturating_sub(retained);
+                if excess > 0 {
+                    self.mem.give(excess);
+                }
+                Ok((told, retained))
+            }
+            Err(e) => {
+                if held > 0 {
+                    self.mem.give(held);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn build_count_told_inner(
+        &mut self,
+        preds: &[u32],
+        held: &mut usize,
+    ) -> Result<(CountTold, usize), Stop> {
         let npreds = preds.len();
+        if npreds > self.st.count.budget.ilp.max_atoms {
+            return Err(Stop::Over);
+        }
+        self.poll_counted_step()?;
+
+        // Pre-admit base `CountTold` outer vectors before allocating.
+        let base_told_bytes = npreds.saturating_mul(
+            3 * size_of::<Vec<usize>>() + size_of::<Vec<(usize, u32)>>() + size_of::<bool>(),
+        );
+        self.mem.take(base_told_bytes, self.s)?;
+        *held = held.saturating_add(base_told_bytes);
+        let mut retained = base_told_bytes;
+
         let mut told = CountTold {
             implies: vec![Vec::new(); npreds],
             implied_by: vec![Vec::new(); npreds],
@@ -6746,14 +6910,32 @@ impl Search<'_, '_, '_> {
             unsat: vec![false; npreds],
             clauses: Vec::new(),
         };
+
+        // Pre-admit temporary predicate/atom lookup maps before allocating.
+        let maps_bytes = npreds
+            .max(4)
+            .saturating_mul(4)
+            .saturating_mul(size_of::<u32>() + size_of::<usize>());
+        self.mem.take(maps_bytes, self.s)?;
+        *held = held.saturating_add(maps_bytes);
         let mut pred_of: HashMap<u32, usize> = HashMap::with_capacity(npreds);
+        let mut atom_to_pred: HashMap<u32, usize> = HashMap::with_capacity(npreds);
         for (i, &c) in preds.iter().enumerate() {
+            if i > 0 && i.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
             pred_of.insert(c, i);
+            if let Con::Atom(a) = self.kb.cons[c as usize] {
+                atom_to_pred.insert(a, i);
+            }
         }
-        let mut group_map: HashMap<u32, usize> = HashMap::new();
+
+        let mut super_hits: Vec<(u32, usize)> = Vec::new();
+        let mut steps = 0usize;
         for (i, &ci) in preds.iter().enumerate() {
-            if i.is_multiple_of(32) {
-                self.tick()?;
+            steps += 1;
+            if steps.is_multiple_of(32) {
+                self.poll_counted_step()?;
             }
             match self.kb.cons[ci as usize].clone() {
                 Con::Atom(a) => {
@@ -6764,54 +6946,56 @@ impl Search<'_, '_, '_> {
                         told.unsat[i] = true;
                     }
                     if au < self.kb.counted.told_types.supers.len() {
-                        // Wide n-ary disjoint groups through intermediate told superclasses.
-                        for &u in self.kb.counted.told_types.supers[au].iter() {
-                            for &g in &self.kb.atom_disj_groups[u as usize] {
-                                let lg = *group_map.entry(g).or_insert_with(|| {
-                                    let id = told.disj_group_members.len();
-                                    told.disj_group_members.push(Vec::new());
-                                    id
-                                });
-                                told.pred_disj_groups[i].push((lg, u));
-                                told.disj_group_members[lg].push((i, u));
+                        let sup_len = self.kb.counted.told_types.supers[au].len();
+                        for si in 0..sup_len {
+                            steps += 1;
+                            if steps.is_multiple_of(32) {
+                                self.poll_counted_step()?;
                             }
-                        }
-                        // Told subsumptions and pairwise disjointness against other atomic preds.
-                        for (j, &cj) in preds.iter().enumerate() {
-                            if i == j {
-                                continue;
-                            }
-                            if let Con::Atom(b) = self.kb.cons[cj as usize] {
-                                let bu = b as usize;
-                                let sup_a = &self.kb.counted.told_types.supers[au];
-                                if sup_a.binary_search(&b).is_ok() {
-                                    told.implies[i].push(j);
-                                    told.implied_by[j].push(i);
-                                }
-                                if bu < self.kb.counted.told_types.supers.len() {
-                                    let sup_b = &self.kb.counted.told_types.supers[bu];
-                                    let is_pair_disj = sup_a.iter().any(|&ua| {
-                                        let dj =
-                                            &self.kb.counted.told_types.pair_disjoint[ua as usize];
-                                        !dj.is_empty() && shares_sorted(sup_b, dj)
-                                    });
-                                    if is_pair_disj {
-                                        told.disjoint[i].push(j);
-                                    }
-                                }
-                            }
+                            let u = self.kb.counted.told_types.supers[au][si];
+                            Self::admit_vec_push_ledger(
+                                &mut super_hits,
+                                (u, i),
+                                &mut self.mem,
+                                self.s,
+                                held,
+                            )?;
                         }
                     }
                 }
                 Con::And(cs) => {
-                    let mut all_mapped = Vec::with_capacity(cs.len());
+                    let map_bytes =
+                        cs.len()
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<(usize, bool)>());
+                    self.mem.take(map_bytes, self.s)?;
+                    *held = held.saturating_add(map_bytes);
+                    let mut all_mapped = Vec::with_capacity(cs.len() + 1);
                     let mut complete = true;
                     for &d in cs.iter() {
+                        steps += 1;
+                        if steps.is_multiple_of(32) {
+                            self.poll_counted_step()?;
+                        }
                         if let Some((canon, pos)) = self.canonical_pred(d)?
                             && let Some(&j) = pred_of.get(&canon)
                         {
                             // +i => (j, pos)  i.e.  (-i ∨ (j, pos))
-                            told.clauses.push(vec![(i, false), (j, pos)]);
+                            let cl_bytes = 2 * size_of::<(usize, bool)>();
+                            self.mem.take(cl_bytes, self.s)?;
+                            *held = held.saturating_add(cl_bytes);
+                            let before = *held;
+                            Self::admit_vec_push_ledger(
+                                &mut told.clauses,
+                                vec![(i, false), (j, pos)],
+                                &mut self.mem,
+                                self.s,
+                                held,
+                            )?;
+                            retained = retained
+                                .saturating_add(cl_bytes)
+                                .saturating_add(*held)
+                                .saturating_sub(before);
                             all_mapped.push((j, !pos));
                         } else {
                             complete = false;
@@ -6820,18 +7004,57 @@ impl Search<'_, '_, '_> {
                     if complete && !all_mapped.is_empty() {
                         // (∧ (j, pos)) => +i  i.e.  (∨ (j, !pos)) ∨ +i
                         all_mapped.push((i, true));
-                        told.clauses.push(all_mapped);
+                        let before = *held;
+                        Self::admit_vec_push_ledger(
+                            &mut told.clauses,
+                            all_mapped,
+                            &mut self.mem,
+                            self.s,
+                            held,
+                        )?;
+                        retained = retained
+                            .saturating_add(map_bytes)
+                            .saturating_add(*held)
+                            .saturating_sub(before);
+                    } else {
+                        drop(all_mapped);
+                        self.mem.give(map_bytes);
+                        *held = held.saturating_sub(map_bytes);
                     }
                 }
                 Con::Or(ds) => {
+                    let map_bytes =
+                        ds.len()
+                            .saturating_add(1)
+                            .saturating_mul(size_of::<(usize, bool)>());
+                    self.mem.take(map_bytes, self.s)?;
+                    *held = held.saturating_add(map_bytes);
                     let mut all_mapped = Vec::with_capacity(ds.len() + 1);
                     let mut complete = true;
                     for &d in ds.iter() {
+                        steps += 1;
+                        if steps.is_multiple_of(32) {
+                            self.poll_counted_step()?;
+                        }
                         if let Some((canon, pos)) = self.canonical_pred(d)?
                             && let Some(&j) = pred_of.get(&canon)
                         {
                             // (j, pos) => +i  i.e.  ((j, !pos) ∨ +i)
-                            told.clauses.push(vec![(j, !pos), (i, true)]);
+                            let cl_bytes = 2 * size_of::<(usize, bool)>();
+                            self.mem.take(cl_bytes, self.s)?;
+                            *held = held.saturating_add(cl_bytes);
+                            let before = *held;
+                            Self::admit_vec_push_ledger(
+                                &mut told.clauses,
+                                vec![(j, !pos), (i, true)],
+                                &mut self.mem,
+                                self.s,
+                                held,
+                            )?;
+                            retained = retained
+                                .saturating_add(cl_bytes)
+                                .saturating_add(*held)
+                                .saturating_sub(before);
                             all_mapped.push((j, pos));
                         } else {
                             complete = false;
@@ -6840,25 +7063,269 @@ impl Search<'_, '_, '_> {
                     if complete && !all_mapped.is_empty() {
                         // +i => (∨ (j, pos))  i.e.  (-i ∨ ∨ (j, pos))
                         all_mapped.push((i, false));
-                        told.clauses.push(all_mapped);
+                        let before = *held;
+                        Self::admit_vec_push_ledger(
+                            &mut told.clauses,
+                            all_mapped,
+                            &mut self.mem,
+                            self.s,
+                            held,
+                        )?;
+                        retained = retained
+                            .saturating_add(map_bytes)
+                            .saturating_add(*held)
+                            .saturating_sub(before);
+                    } else {
+                        drop(all_mapped);
+                        self.mem.give(map_bytes);
+                        *held = held.saturating_sub(map_bytes);
                     }
                 }
                 _ => {}
             }
         }
+
+        super_hits.sort_unstable();
+        super_hits.dedup();
+        self.poll_counted_step()?;
+
+        // Index contiguous `(super_atom, start, end)` slices in `super_hits`.
+        let mut unique_supers: Vec<(u32, usize, usize)> = Vec::new();
+        {
+            let mut idx = 0usize;
+            while idx < super_hits.len() {
+                steps += 1;
+                if steps.is_multiple_of(32) {
+                    self.poll_counted_step()?;
+                }
+                let u = super_hits[idx].0;
+                let start = idx;
+                while idx < super_hits.len() && super_hits[idx].0 == u {
+                    idx += 1;
+                }
+                Self::admit_vec_push_ledger(
+                    &mut unique_supers,
+                    (u, start, idx),
+                    &mut self.mem,
+                    self.s,
+                    held,
+                )?;
+            }
+        }
+
+        // Collect subsumptions, wide n-ary disjoint group hits, and compact pairwise disjoint groups.
+        let mut wide_group_hits: Vec<(u32, usize)> = Vec::new();
+        for ui in 0..unique_supers.len() {
+            steps += 1;
+            if steps.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
+            let (u, start, end) = unique_supers[ui];
+
+            // 1. Told subsumptions: every pred `i` with superclass `u` implies `j = pred(u)`.
+            if let Some(&j) = atom_to_pred.get(&u) {
+                for &(_, i) in &super_hits[start..end] {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
+                    if i != j {
+                        let before = *held;
+                        Self::admit_vec_push_ledger(
+                            &mut told.implies[i],
+                            j,
+                            &mut self.mem,
+                            self.s,
+                            held,
+                        )?;
+                        Self::admit_vec_push_ledger(
+                            &mut told.implied_by[j],
+                            i,
+                            &mut self.mem,
+                            self.s,
+                            held,
+                        )?;
+                        retained = retained.saturating_add(*held).saturating_sub(before);
+                    }
+                }
+            }
+
+            // 2. Wide n-ary disjoint groups touched by superclass `u`.
+            let g_len = self.kb.atom_disj_groups.get(u as usize).map_or(0, Vec::len);
+            for gi in 0..g_len {
+                steps += 1;
+                if steps.is_multiple_of(32) {
+                    self.poll_counted_step()?;
+                }
+                let g = self.kb.atom_disj_groups[u as usize][gi];
+                Self::admit_vec_push_ledger(
+                    &mut wide_group_hits,
+                    (g, ui),
+                    &mut self.mem,
+                    self.s,
+                    held,
+                )?;
+            }
+
+            // 3. Pairwise disjointness `(u, v)` represented as a compact 2-side disjoint group
+            // (`O(|under(u)| + |under(v)|)` instead of `O(|under(u)| * |under(v)|)` pairs).
+            let dj_len = self
+                .kb
+                .counted
+                .told_types
+                .pair_disjoint
+                .get(u as usize)
+                .map_or(0, |s| s.len());
+            for vi in 0..dj_len {
+                steps += 1;
+                if steps.is_multiple_of(32) {
+                    self.poll_counted_step()?;
+                }
+                let v = self.kb.counted.told_types.pair_disjoint[u as usize][vi];
+                if u >= v {
+                    continue;
+                }
+                let Ok(v_ui) = unique_supers.binary_search_by_key(&v, |e| e.0) else {
+                    continue;
+                };
+                let (_, v_start, v_end) = unique_supers[v_ui];
+                let lg = told.disj_group_members.len();
+                let total_members = (end - start).saturating_add(v_end - v_start);
+                let mem_bytes = total_members.saturating_mul(size_of::<(usize, u32)>());
+                self.mem.take(mem_bytes, self.s)?;
+                *held = held.saturating_add(mem_bytes);
+                let mut members = Vec::with_capacity(total_members);
+                let before_group = *held;
+                for &(_, i) in &super_hits[start..end] {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
+                    members.push((i, u));
+                    Self::admit_vec_push_ledger(
+                        &mut told.pred_disj_groups[i],
+                        (lg, u),
+                        &mut self.mem,
+                        self.s,
+                        held,
+                    )?;
+                }
+                for &(_, j) in &super_hits[v_start..v_end] {
+                    steps += 1;
+                    if steps.is_multiple_of(32) {
+                        self.poll_counted_step()?;
+                    }
+                    members.push((j, v));
+                    Self::admit_vec_push_ledger(
+                        &mut told.pred_disj_groups[j],
+                        (lg, v),
+                        &mut self.mem,
+                        self.s,
+                        held,
+                    )?;
+                }
+                Self::admit_vec_push_ledger(
+                    &mut told.disj_group_members,
+                    members,
+                    &mut self.mem,
+                    self.s,
+                    held,
+                )?;
+                retained = retained
+                    .saturating_add(mem_bytes)
+                    .saturating_add(*held)
+                    .saturating_sub(before_group);
+            }
+        }
+
+        // Emit active wide n-ary disjoint groups (only those touched by >= 2 distinct superclasses).
+        wide_group_hits.sort_unstable();
+        wide_group_hits.dedup();
+        {
+            let mut idx = 0usize;
+            while idx < wide_group_hits.len() {
+                steps += 1;
+                if steps.is_multiple_of(32) {
+                    self.poll_counted_step()?;
+                }
+                let g = wide_group_hits[idx].0;
+                let g_start = idx;
+                while idx < wide_group_hits.len() && wide_group_hits[idx].0 == g {
+                    idx += 1;
+                }
+                if idx - g_start < 2 {
+                    continue;
+                }
+                let lg = told.disj_group_members.len();
+                let total_members: usize = wide_group_hits[g_start..idx]
+                    .iter()
+                    .map(|&(_, ui)| {
+                        let (_, s, e) = unique_supers[ui];
+                        e - s
+                    })
+                    .sum();
+                let mem_bytes = total_members.saturating_mul(size_of::<(usize, u32)>());
+                self.mem.take(mem_bytes, self.s)?;
+                *held = held.saturating_add(mem_bytes);
+                let mut members = Vec::with_capacity(total_members);
+                let before_group = *held;
+                for &(_, ui) in &wide_group_hits[g_start..idx] {
+                    let (u, s, e) = unique_supers[ui];
+                    for &(_, i) in &super_hits[s..e] {
+                        steps += 1;
+                        if steps.is_multiple_of(32) {
+                            self.poll_counted_step()?;
+                        }
+                        members.push((i, u));
+                        Self::admit_vec_push_ledger(
+                            &mut told.pred_disj_groups[i],
+                            (lg, u),
+                            &mut self.mem,
+                            self.s,
+                            held,
+                        )?;
+                    }
+                }
+                Self::admit_vec_push_ledger(
+                    &mut told.disj_group_members,
+                    members,
+                    &mut self.mem,
+                    self.s,
+                    held,
+                )?;
+                retained = retained
+                    .saturating_add(mem_bytes)
+                    .saturating_add(*held)
+                    .saturating_sub(before_group);
+            }
+        }
+
         for list in &mut told.implies {
+            steps += 1;
+            if steps.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
             list.sort_unstable();
             list.dedup();
         }
         for list in &mut told.implied_by {
+            steps += 1;
+            if steps.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
             list.sort_unstable();
             list.dedup();
         }
-        for list in &mut told.disjoint {
-            list.sort_unstable();
-            list.dedup();
-        }
-        Ok(told)
+
+        // Drop temporary scratch before returning so `build_count_told` releases scratch credit.
+        drop((
+            pred_of,
+            atom_to_pred,
+            super_hits,
+            unique_supers,
+            wide_group_hits,
+        ));
+        Ok((told, retained))
     }
 
     /// Checks whether adding `(source -> anchor, r)` is locally compatible with disjoint roles,
@@ -6919,14 +7386,19 @@ impl Search<'_, '_, '_> {
         Ok(())
     }
 
-    /// Installs a witnessed [`PendingCountPlan`] on `(source, comp)`, allocating exactly ONE
+    /// Installs a witnessed counted plan on `(source, comp)`, allocating exactly ONE
     /// blockable proxy child per occupied anonymous column (`counts[col] >= 1`) and firing
-    /// source observers.
+    /// source observers. Keeps live `Ledger` reservations attached to both the shared solver
+    /// payload (`shared`) and the installed `CountPlanState` until final drop.
+    #[allow(clippy::too_many_arguments)]
     fn install_count_plan(
         &mut self,
         source: u32,
         comp: u32,
-        pending: &PendingCountPlan,
+        shared: &Rc<SharedCountPlanData>,
+        anchor_slots: &[AnchorSlot],
+        enum_complete: bool,
+        interface_sig: u64,
         dep: u32,
     ) -> Result<(), Stop> {
         let source = self.rep(source);
@@ -6936,15 +7408,15 @@ impl Search<'_, '_, '_> {
         self.prune_count_plan(source, comp)?;
 
         let mut children: Vec<(usize, u32)> = Vec::new();
-        for (ci, &mult) in pending.counts.iter().enumerate() {
+        for (ci, &mult) in shared.counts.iter().enumerate() {
             if mult == 0 {
                 continue;
             }
-            let sem_key = SemanticRegionKey::from_region(&pending.interface, &pending.columns[ci]);
+            let sem_key = SemanticRegionKey::from_region(&shared.interface, &shared.columns[ci]);
             self.record_count_assumption(
                 source,
                 comp,
-                pending.interface_sig,
+                interface_sig,
                 sem_key.clone(),
                 ColumnAssumption::Positive,
                 dep,
@@ -6975,33 +7447,28 @@ impl Search<'_, '_, '_> {
             children.push((ci, y));
         }
 
-        let state = Rc::new(CountPlanState {
-            comp,
-            interface: Rc::clone(&pending.interface),
-            columns: Rc::clone(&pending.columns),
-            counts: Rc::clone(&pending.counts),
-            children,
-            anchor_slots: pending.anchor_slots.clone(),
-            enum_complete: pending.enum_complete,
-            plan_dep: dep,
-            interface_sig: pending.interface_sig,
-        });
-        let plan_bytes = size_of::<Rc<CountPlanState>>()
-            .saturating_add(size_of::<CountPlanState>())
+        let state_bytes = size_of::<CountPlanState>()
+            .saturating_add(2 * size_of::<usize>())
             .saturating_add(
-                state
-                    .children
-                    .len()
+                children
+                    .capacity()
                     .saturating_mul(size_of::<(usize, u32)>()),
             )
-            .saturating_add(
-                state
-                    .anchor_slots
-                    .iter()
-                    .map(AnchorSlot::heap_bytes)
-                    .sum::<usize>(),
-            );
-        self.change(source, plan_bytes)?.count_plans.push(state);
+            .saturating_add(anchor_slots.len().saturating_mul(size_of::<AnchorSlot>()))
+            .saturating_add(anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
+        let live = self.mem.track_live(state_bytes, self.s)?;
+        let state = Rc::new(CountPlanState {
+            comp,
+            shared: Rc::clone(shared),
+            children,
+            anchor_slots: anchor_slots.to_vec(),
+            enum_complete,
+            plan_dep: dep,
+            interface_sig,
+            bytes: state_bytes,
+            live,
+        });
+        self.change(source, ENTRY)?.count_plans.push(state);
         self.fire_count_observers(source, comp)?;
         Ok(())
     }
@@ -7069,15 +7536,16 @@ impl Search<'_, '_, '_> {
             if (child as usize) >= self.st.nodes.len()
                 || self.st.nodes[child as usize].pruned
                 || self.st.nodes[child as usize].parent != source
-                || plan.counts[ci] == 0
+                || plan.shared.counts[ci] == 0
                 || self.st.nodes[child as usize]
                     .proxy
                     .as_ref()
-                    .is_none_or(|pe| pe.multiplicity != plan.counts[ci])
+                    .is_none_or(|pe| pe.multiplicity != plan.shared.counts[ci])
             {
                 return Ok(false);
             }
-            let sem = SemanticRegionKey::from_region(&plan.interface, &plan.columns[ci]);
+            let sem =
+                SemanticRegionKey::from_region(&plan.shared.interface, &plan.shared.columns[ci]);
             if self.st.nodes[source as usize]
                 .count_assumptions
                 .iter()
@@ -7144,7 +7612,7 @@ impl Search<'_, '_, '_> {
                             continue;
                         }
                         if q == TOP || self.has_or_disjoint(child, q) {
-                            total = total.saturating_add(plan.counts[ci]);
+                            total = total.saturating_add(plan.shared.counts[ci]);
                         } else if nq.is_some_and(|not_q| !self.has_or_disjoint(child, not_q)) {
                             return Ok(false);
                         }
@@ -7175,7 +7643,7 @@ impl Search<'_, '_, '_> {
                             continue;
                         }
                         if q == TOP || self.has_or_disjoint(child, q) {
-                            total = total.saturating_add(plan.counts[ci]);
+                            total = total.saturating_add(plan.shared.counts[ci]);
                         } else if nq.is_some_and(|not_q| !self.has_or_disjoint(child, not_q)) {
                             return Ok(false);
                         }
@@ -7215,6 +7683,20 @@ impl Search<'_, '_, '_> {
     /// Resolves the counted-proxy cardinality constraints of `(source, comp)`.
     /// Returns `Ok(true)` if the state changed (branched, installed, or fired an observer).
     fn solve_counted(&mut self, source: u32, comp: u32) -> Result<bool, Stop> {
+        let mut temp_credit = 0usize;
+        let res = self.solve_counted_inner(source, comp, &mut temp_credit);
+        if temp_credit > 0 {
+            self.mem.give(temp_credit);
+        }
+        res
+    }
+
+    fn solve_counted_inner(
+        &mut self,
+        source: u32,
+        comp: u32,
+        temp_credit: &mut usize,
+    ) -> Result<bool, Stop> {
         let source = self.rep(source);
         if self.st.nodes[source as usize].pruned {
             return Ok(false);
@@ -7277,6 +7759,12 @@ impl Search<'_, '_, '_> {
         // Re-planning: prune stale proxy children first so anchors & labels are clean.
         self.prune_count_plan(source, comp)?;
 
+        let budget = self.st.count.budget;
+        if nroles > budget.ilp.max_roles {
+            return Err(Stop::Over);
+        }
+        let max_atoms = budget.ilp.max_atoms;
+
         // Build `CountInterface` for `(source, comp)`.
         let mut preds: Vec<u32> = Vec::new();
         let mut pred_idx: HashMap<u32, usize> = HashMap::new();
@@ -7291,6 +7779,9 @@ impl Search<'_, '_, '_> {
             let idx = if let Some(&i) = pred_idx.get(&canon) {
                 i
             } else {
+                if preds.len() >= max_atoms {
+                    return Err(Stop::Over);
+                }
                 let i = preds.len();
                 preds.push(canon);
                 pred_idx.insert(canon, i);
@@ -7305,8 +7796,10 @@ impl Search<'_, '_, '_> {
         }
 
         // Collect rows keyed by `(local_role, Option<(local_pred, pos)>)`.
+        // Every counted arithmetic clash (including same-row `min > max`) routes through
+        // `enumerate_regions_collected` (`Complete`) + `solve_count_plan` (`ProvedInfeasible`).
         type CountRowKey = (usize, Option<(usize, bool)>);
-        type CountRowAcc = (u128, Option<u128>, u32);
+        type CountRowAcc = (u128, Option<u128>);
         let mut row_map: HashMap<CountRowKey, CountRowAcc> = HashMap::new();
         for &(c, d) in &label {
             match self.kb.cons[c as usize] {
@@ -7315,19 +7808,17 @@ impl Search<'_, '_, '_> {
                     if let Ok(lr) = comp_roles.binary_search(&r) {
                         base_dep = self.union(base_dep, d)?;
                         let filler = add_pred(self, q, &mut preds, &mut pred_idx)?;
-                        let entry = row_map.entry((lr, filler)).or_insert((0, None, 0));
+                        let entry = row_map.entry((lr, filler)).or_insert((0, None));
                         entry.0 = entry.0.max(u128::from(n));
-                        entry.2 = self.union(entry.2, d)?;
                     }
                 }
                 Con::Most(n, r, q) => {
                     if let Ok(lr) = comp_roles.binary_search(&r) {
                         base_dep = self.union(base_dep, d)?;
                         let filler = add_pred(self, q, &mut preds, &mut pred_idx)?;
-                        let entry = row_map.entry((lr, filler)).or_insert((0, None, 0));
+                        let entry = row_map.entry((lr, filler)).or_insert((0, None));
                         let ub = u128::from(n);
                         entry.1 = Some(entry.1.map_or(ub, |cur| cur.min(ub)));
-                        entry.2 = self.union(entry.2, d)?;
                     }
                 }
                 _ => {}
@@ -7337,14 +7828,7 @@ impl Search<'_, '_, '_> {
         let mut row_keys: Vec<(usize, Option<(usize, bool)>)> = row_map.keys().copied().collect();
         row_keys.sort_unstable();
         for key in row_keys {
-            let (min, max, rdep) = row_map[&key];
-            if let Some(u) = max
-                && min > u
-            {
-                let live = self.live_choice_dep()?;
-                let d = self.union(rdep, live)?;
-                self.clash_on(source, d)?;
-            }
+            let (min, max) = row_map[&key];
             rows.push(CountRow {
                 role: key.0,
                 filler: key.1,
@@ -7440,6 +7924,8 @@ impl Search<'_, '_, '_> {
         }
 
         // Collect active observers (both global `SourceObserver`s and `source.some_guards`).
+        // Every active observer target predicate is registered; exceeding `max_atoms` returns
+        // explicit `Stop::Over` (unknown) rather than silently skipping an observer.
         let mut observers: Vec<CountObserver> = Vec::new();
         let some_guards = self.st.nodes[source as usize].some_guards.clone();
         for (r, target, rest, dg) in some_guards {
@@ -7484,6 +7970,9 @@ impl Search<'_, '_, '_> {
             let p_idx = (r / 2) as usize;
             let ocount = self.kb.counted.observers_by_role[p_idx].len();
             for at in 0..ocount {
+                if at > 0 && at.is_multiple_of(32) {
+                    self.poll_counted_step()?;
+                }
                 let obs_idx = self.kb.counted.observers_by_role[p_idx][at] as usize;
                 let obs = self.kb.counted.observers[obs_idx];
                 if self.has(source, obs.effect) {
@@ -7519,23 +8008,14 @@ impl Search<'_, '_, '_> {
                         target: None,
                         effect: obs.effect,
                     });
-                } else if let Some((canon, pos)) = self.canonical_pred(obs.target)? {
-                    if let Some(&pi) = pred_idx.get(&canon) {
-                        observers.push(CountObserver {
-                            role: lr,
-                            target: Some((pi, pos)),
-                            effect: obs.effect,
-                        });
-                    } else if preds.len() < 16 {
-                        let pi = preds.len();
-                        preds.push(canon);
-                        pred_idx.insert(canon, pi);
-                        observers.push(CountObserver {
-                            role: lr,
-                            target: Some((pi, pos)),
-                            effect: obs.effect,
-                        });
-                    }
+                } else if let Some((pi, pos)) =
+                    add_pred(self, obs.target, &mut preds, &mut pred_idx)?
+                {
+                    observers.push(CountObserver {
+                        role: lr,
+                        target: Some((pi, pos)),
+                        effect: obs.effect,
+                    });
                 }
             }
         }
@@ -7638,7 +8118,8 @@ impl Search<'_, '_, '_> {
             }
         }
 
-        let told = self.build_count_told(&preds)?;
+        let (told, told_credit) = self.build_count_told(&preds)?;
+        *temp_credit = temp_credit.saturating_add(told_credit);
         let interface = CountInterface {
             roles: comp_roles.to_vec(),
             role_sup,
@@ -7651,9 +8132,11 @@ impl Search<'_, '_, '_> {
             forced_true_anon: Vec::new(),
             anchors: anchor_choices,
         };
+        let iface_credit = interface.heap_bytes();
+        self.mem.take(iface_credit, self.s)?;
+        *temp_credit = temp_credit.saturating_add(iface_credit);
 
         // Enumerate disjointness-pruned regions with full Ledger/work/cancel hooks.
-        let budget = self.st.count.budget;
         let (enum_status, columns_vec, cols_credit, hook_err, hook_over) = {
             let mut hooks = CountSolveHooks::new(&mut self.mem, self.s, self.work);
             let (st, cols, ret) =
@@ -7661,18 +8144,21 @@ impl Search<'_, '_, '_> {
             let credit = hooks.transfer_retained(ret);
             (st, cols, credit, hooks.err.take(), hooks.work_exhausted)
         };
+        *temp_credit = temp_credit.saturating_add(cols_credit);
+        // `told` is no longer needed once region enumeration completes.
+        drop(told);
+        self.mem.give(told_credit);
+        *temp_credit = temp_credit.saturating_sub(told_credit);
+
         if let Some(e) = hook_err {
-            self.mem.give(cols_credit);
             return Err(Stop::Fail(e));
         }
         if hook_over {
-            self.mem.give(cols_credit);
             return Err(Stop::Over);
         }
         match enum_status {
             RegionEnumStatus::Complete => {}
             RegionEnumStatus::Budget | RegionEnumStatus::Stopped => {
-                self.mem.give(cols_credit);
                 return Err(Stop::Over);
             }
         }
@@ -7680,17 +8166,28 @@ impl Search<'_, '_, '_> {
         // Map active column assumptions for `(comp, interface_sig)` onto column indices.
         let mut assumptions: Vec<(usize, ColumnAssumption)> = Vec::new();
         let mut has_zero_cut = false;
-        let mut sem_keys: Vec<SemanticRegionKey> = Vec::with_capacity(columns_vec.len());
-        let sem_map_bytes = columns_vec
+        let per_sem_key_bytes = size_of::<SemanticRegionKey>().saturating_add(
+            interface
+                .roles
+                .len()
+                .saturating_add(interface.preds.len())
+                .saturating_mul(size_of::<u32>()),
+        );
+        let sem_vec_credit = columns_vec.len().saturating_mul(per_sem_key_bytes);
+        let sem_map_credit = columns_vec
             .len()
-            .saturating_mul(size_of::<SemanticRegionKey>() + 4 * size_of::<u32>());
-        if let Err(e) = self.mem.room(sem_map_bytes, self.s) {
-            self.mem.give(cols_credit);
-            return Err(Stop::Fail(e));
-        }
+            .saturating_mul(per_sem_key_bytes.saturating_add(2 * size_of::<usize>()));
+        self.mem
+            .take(sem_vec_credit.saturating_add(sem_map_credit), self.s)?;
+        *temp_credit = temp_credit.saturating_add(sem_vec_credit.saturating_add(sem_map_credit));
+
+        let mut sem_keys: Vec<SemanticRegionKey> = Vec::with_capacity(columns_vec.len());
         let mut col_by_sem: HashMap<SemanticRegionKey, usize> =
             HashMap::with_capacity(columns_vec.len());
         for (ci, rk) in columns_vec.iter().enumerate() {
+            if ci > 0 && ci.is_multiple_of(32) {
+                self.poll_counted_step()?;
+            }
             let sk = SemanticRegionKey::from_region(&interface, rk);
             col_by_sem.insert(sk.clone(), ci);
             sem_keys.push(sk);
@@ -7707,45 +8204,59 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
+        drop(col_by_sem);
+        self.mem.give(sem_map_credit);
+        *temp_credit = temp_credit.saturating_sub(sem_map_credit);
 
-        // Pre-admit retained `CountPlan::counts` BEFORE calling `solve_count_plan` because
-        // `solve_ilp_with_hooks` releases its internal `HookTracker` on drop.
+        // Pre-admit cloned `CountProblem` buffers and retained `CountPlan::counts` BEFORE
+        // calling `solve_count_plan` because `solve_ilp_with_hooks` releases its tracker on drop.
+        let problem_clone_credit = interface
+            .rows
+            .len()
+            .saturating_mul(size_of::<CountRow>())
+            .saturating_add(
+                interface
+                    .anchors
+                    .len()
+                    .saturating_mul(size_of::<AnchorChoice>()),
+            )
+            .saturating_add(interface.anchors.iter().map(AnchorChoice::heap_bytes).sum());
         let counts_credit = columns_vec.len().saturating_mul(size_of::<u128>());
-        if let Err(e) = self.mem.take(counts_credit, self.s) {
-            self.mem.give(cols_credit);
-            return Err(Stop::Fail(e));
-        }
+        self.mem
+            .take(problem_clone_credit.saturating_add(counts_credit), self.s)?;
+        *temp_credit =
+            temp_credit.saturating_add(problem_clone_credit.saturating_add(counts_credit));
+
         let problem = CountProblem {
             columns: columns_vec,
             rows: interface.rows.clone(),
             anchor_choices: interface.anchors.clone(),
         };
-        let _obs_count = interface.observers.len();
         let (solve_status, ilp_err, ilp_over) = {
             let mut hooks = CountSolveHooks::new(&mut self.mem, self.s, self.work);
             let st = dl_card::solve_count_plan(&problem, &assumptions, budget.ilp, &mut hooks);
             (st, hooks.err.take(), hooks.work_exhausted)
         };
+        let CountProblem {
+            columns: solved_columns,
+            rows: problem_rows,
+            anchor_choices: problem_anchors,
+        } = problem;
+        drop((problem_rows, problem_anchors));
+        self.mem.give(problem_clone_credit);
+        *temp_credit = temp_credit.saturating_sub(problem_clone_credit);
+
         if let Some(e) = ilp_err {
-            self.mem.give(counts_credit);
-            self.mem.give(cols_credit);
             return Err(Stop::Fail(e));
         }
         if ilp_over {
-            self.mem.give(counts_credit);
-            self.mem.give(cols_credit);
             return Err(Stop::Over);
         }
 
         match solve_status {
-            CountSolveStatus::Budget | CountSolveStatus::Stopped => {
-                self.mem.give(counts_credit);
-                self.mem.give(cols_credit);
-                Err(Stop::Over)
-            }
+            CountSolveStatus::Budget | CountSolveStatus::Stopped => Err(Stop::Over),
             CountSolveStatus::ProvedInfeasible => {
-                self.mem.give(counts_credit);
-                self.mem.give(cols_credit);
+                drop((solved_columns, sem_keys, interface));
                 let live = self.live_choice_dep()?;
                 let live_dep = self.union(base_dep, live)?;
 
@@ -7844,13 +8355,36 @@ impl Search<'_, '_, '_> {
                 unreachable!()
             }
             CountSolveStatus::Witness(plan) => {
-                // Transfer ownership of `columns` and `counts` into `PendingCountPlan`;
-                // `Choice::bytes` / `Node::bytes` will hold the retained credit.
-                self.mem.give(counts_credit);
-                self.mem.give(cols_credit);
+                // Hand off `interface`, `solved_columns`, and `plan.counts` into RAII-tracked
+                // `Rc<SharedCountPlanData>` BEFORE releasing `counts_credit`/`cols_credit`/
+                // `iface_credit`, so peak conversion and retained `Rc` storage are never unbooked.
+                let cols_slice_bytes = solved_columns
+                    .len()
+                    .saturating_mul(size_of::<RegionKey>())
+                    .saturating_add(solved_columns.iter().map(RegionKey::heap_bytes).sum());
+                let counts_slice_bytes = plan.counts.len().saturating_mul(size_of::<u128>());
+                let payload_bytes = size_of::<SharedCountPlanData>()
+                    .saturating_add(2 * size_of::<usize>())
+                    .saturating_add(iface_credit)
+                    .saturating_add(cols_slice_bytes)
+                    .saturating_add(counts_slice_bytes);
+                let live_counter = self.mem.track_live(payload_bytes, self.s)?;
+                let shared = Rc::new(SharedCountPlanData {
+                    interface,
+                    columns: solved_columns.into_boxed_slice(),
+                    counts: plan.counts.into_boxed_slice(),
+                    bytes: payload_bytes,
+                    live: live_counter,
+                });
+                // Old `Vec` buffers are now owned inside `SharedCountPlanData`; release temp credits.
+                let handoff = counts_credit
+                    .saturating_add(cols_credit)
+                    .saturating_add(iface_credit);
+                self.mem.give(handoff);
+                *temp_credit = temp_credit.saturating_sub(handoff);
 
                 let mut undecided: Vec<usize> = Vec::new();
-                for (ci, &mult) in plan.counts.iter().enumerate() {
+                for (ci, &mult) in shared.counts.iter().enumerate() {
                     if mult > 0
                         && !assumptions
                             .iter()
@@ -7859,20 +8393,77 @@ impl Search<'_, '_, '_> {
                         undecided.push(ci);
                     }
                 }
-                let pending = PendingCountPlan {
-                    interface: Rc::new(interface),
-                    columns: problem.columns.into(),
-                    counts: plan.counts.into(),
-                    anchor_slots,
-                    enum_complete: true,
-                    interface_sig,
-                };
                 let live = self.live_choice_dep()?;
                 let live_dep = self.union(base_dep, live)?;
                 if undecided.is_empty() {
-                    self.install_count_plan(source, comp, &pending, live_dep)?;
+                    drop(sem_keys);
+                    self.mem.give(sem_vec_credit);
+                    *temp_credit = temp_credit.saturating_sub(sem_vec_credit);
+                    self.install_count_plan(
+                        source,
+                        comp,
+                        &shared,
+                        &anchor_slots,
+                        true,
+                        interface_sig,
+                        live_dep,
+                    )?;
                     return Ok(true);
                 }
+
+                // Pre-admit shared `TrackedSupportKeys`, `PendingCountPlan`, and `alts` BEFORE
+                // allocating them so no support alternative is constructed unbooked.
+                let support_keys_bytes = size_of::<TrackedSupportKeys>()
+                    .saturating_add(2 * size_of::<usize>())
+                    .saturating_add(
+                        undecided
+                            .len()
+                            .saturating_mul(size_of::<SemanticRegionKey>()),
+                    )
+                    .saturating_add(
+                        undecided
+                            .iter()
+                            .map(|&ci| sem_keys[ci].heap_bytes())
+                            .sum::<usize>(),
+                    );
+                let keys_live = self.mem.track_live(support_keys_bytes, self.s)?;
+                let support_keys = Rc::new(TrackedSupportKeys {
+                    keys: undecided
+                        .iter()
+                        .map(|&ci| sem_keys[ci].clone())
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                    bytes: support_keys_bytes,
+                    live: keys_live,
+                });
+                drop(sem_keys);
+                self.mem.give(sem_vec_credit);
+                *temp_credit = temp_credit.saturating_sub(sem_vec_credit);
+
+                let pending_bytes = size_of::<PendingCountPlan>()
+                    .saturating_add(2 * size_of::<usize>())
+                    .saturating_add(
+                        anchor_slots
+                            .capacity()
+                            .saturating_mul(size_of::<AnchorSlot>()),
+                    )
+                    .saturating_add(anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
+                let pending_live = self.mem.track_live(pending_bytes, self.s)?;
+                let pending = Rc::new(PendingCountPlan {
+                    shared,
+                    anchor_slots,
+                    enum_complete: true,
+                    interface_sig,
+                    bytes: pending_bytes,
+                    live: pending_live,
+                });
+
+                let alts_vec_bytes = undecided
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<Alt>());
+                self.mem.take(alts_vec_bytes, self.s)?;
+                *temp_credit = temp_credit.saturating_add(alts_vec_bytes);
 
                 // Build mutually exclusive & exhaustive Boolean support split:
                 //   Branch 0: install preferred support S
@@ -7881,19 +8472,16 @@ impl Search<'_, '_, '_> {
                 alts.push(Alt::InstallCountPlan {
                     source,
                     comp,
-                    plan: Rc::new(pending),
+                    plan: pending,
                 });
-                let mut prefix: Vec<SemanticRegionKey> = Vec::with_capacity(undecided.len());
-                for &ci in &undecided {
-                    let zero = sem_keys[ci].clone();
+                for cut_idx in 0..undecided.len() {
                     alts.push(Alt::CountSupportCut {
                         source,
                         comp,
                         interface_sig,
-                        positives: Rc::from(prefix.as_slice()),
-                        zero: zero.clone(),
+                        keys: Rc::clone(&support_keys),
+                        cut_idx,
                     });
-                    prefix.push(zero);
                 }
                 let meta = (
                     source,
@@ -7902,7 +8490,9 @@ impl Search<'_, '_, '_> {
                     self.st.nodes[source as usize].sig,
                     self.st.count.nom_mutations,
                 );
-                self.choose_inner(alts, live_dep, Some(meta))?;
+                // Transfer `alts_vec_bytes` ownership directly into `choose_inner`.
+                *temp_credit = temp_credit.saturating_sub(alts_vec_bytes);
+                self.choose_inner(alts, live_dep, Some(meta), alts_vec_bytes)?;
                 Ok(true)
             }
         }

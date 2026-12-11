@@ -1498,7 +1498,7 @@ fn model_cache_harvest_skips_indirectly_blocked_witness() {
             work: &mut work,
         };
         assert_eq!(search.run(&[start_atom], true, None).unwrap(), Some(true));
-        let blocked = search.blocking().ok().expect("blocking should succeed");
+        let blocked = search.blocking().expect("blocking should succeed");
         let has_blocked_incomplete = search.st.nodes.iter().enumerate().any(|(i, n)| {
             !n.pruned
                 && n.merged_into == u32::MAX

@@ -10385,6 +10385,15 @@ pub(crate) struct CountRoleClause {
     pub(crate) literals: Vec<(usize, bool)>,
 }
 
+impl CountRoleClause {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.literals
+            .capacity()
+            .saturating_mul(size_of::<(usize, bool)>())
+    }
+}
+
 /// A distinct named anchor's resolved role mask and predicate valuation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct AnchorChoice {
@@ -10396,6 +10405,16 @@ pub(crate) struct AnchorChoice {
     pub(crate) positive: WordSet,
     /// Local predicates falsified on `rep`.
     pub(crate) negative: WordSet,
+}
+
+impl AnchorChoice {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.roles
+            .heap_bytes()
+            .saturating_add(self.positive.heap_bytes())
+            .saturating_add(self.negative.heap_bytes())
+    }
 }
 
 /// One observer guard in a [`CountInterface`].
@@ -10429,6 +10448,71 @@ pub(crate) struct CountInterface {
     pub(crate) forced_true_anon: Vec<usize>,
     /// Distinct named anchors with resolved roles and predicate valuations.
     pub(crate) anchors: Vec<AnchorChoice>,
+}
+
+impl CountInterface {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let role_sup_inner: usize = self
+            .role_sup
+            .iter()
+            .map(|v| v.capacity().saturating_mul(size_of::<usize>()))
+            .sum();
+        let role_disj_inner: usize = self
+            .role_disjoint
+            .iter()
+            .map(|v| v.capacity().saturating_mul(size_of::<usize>()))
+            .sum();
+        let rc_inner: usize = self
+            .role_clauses
+            .iter()
+            .map(CountRoleClause::heap_bytes)
+            .sum();
+        let anc_inner: usize = self.anchors.iter().map(AnchorChoice::heap_bytes).sum();
+        self.roles
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(
+                self.role_sup
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<usize>>()),
+            )
+            .saturating_add(role_sup_inner)
+            .saturating_add(
+                self.role_disjoint
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<usize>>()),
+            )
+            .saturating_add(role_disj_inner)
+            .saturating_add(self.preds.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.rows.capacity().saturating_mul(size_of::<CountRow>()))
+            .saturating_add(
+                self.observers
+                    .capacity()
+                    .saturating_mul(size_of::<CountObserver>()),
+            )
+            .saturating_add(
+                self.role_clauses
+                    .capacity()
+                    .saturating_mul(size_of::<CountRoleClause>()),
+            )
+            .saturating_add(rc_inner)
+            .saturating_add(
+                self.forced_false_anon
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(
+                self.forced_true_anon
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(
+                self.anchors
+                    .capacity()
+                    .saturating_mul(size_of::<AnchorChoice>()),
+            )
+            .saturating_add(anc_inner)
+    }
 }
 
 /// Told subsumption and disjointness facts projected onto local predicate indices `0..npreds`.
@@ -10574,6 +10658,9 @@ where
     if nroles == 0 {
         return RegionEnumStatus::Complete;
     }
+    if nroles > budget.ilp.max_roles || npreds > budget.ilp.max_atoms {
+        return RegionEnumStatus::Budget;
+    }
 
     let entry_mark = hooks.held();
 
@@ -10589,8 +10676,15 @@ where
     }
 
     let mut role_sub: Vec<Vec<usize>> = vec![Vec::new(); nroles];
+    let mut setup_steps = 0usize;
     for (r, sups) in interface.role_sup.iter().enumerate() {
         for &u in sups {
+            setup_steps += 1;
+            if setup_steps.is_multiple_of(32) && hooks.poll(1) {
+                drop(role_sub);
+                hooks.release_to(entry_mark);
+                return RegionEnumStatus::Stopped;
+            }
             if u < nroles && u != r {
                 role_sub[u].push(r);
             }
@@ -10622,6 +10716,7 @@ where
         .saturating_add(pred_clause_edges.saturating_mul(size_of::<usize>()))
         .saturating_add(total_clauses.saturating_mul(size_of::<bool>()));
     if !hooks.take(pred_ws_bytes) {
+        drop(role_sub);
         hooks.release_to(entry_mark);
         return RegionEnumStatus::Stopped;
     }
@@ -10629,6 +10724,12 @@ where
     let mut pred_clauses: Vec<Vec<usize>> = vec![Vec::new(); npreds];
     for (ci, cl) in told.clauses.iter().enumerate() {
         for &(p, _) in cl {
+            setup_steps += 1;
+            if setup_steps.is_multiple_of(32) && hooks.poll(1) {
+                drop((role_sub, pred_clauses));
+                hooks.release_to(entry_mark);
+                return RegionEnumStatus::Stopped;
+            }
             if p < npreds {
                 pred_clauses[p].push(ci);
             }
@@ -10637,12 +10738,24 @@ where
     for (ri, rc) in interface.role_clauses.iter().enumerate() {
         let ci = n_told_clauses + ri;
         for &(p, _) in &rc.literals {
+            setup_steps += 1;
+            if setup_steps.is_multiple_of(32) && hooks.poll(1) {
+                drop((role_sub, pred_clauses));
+                hooks.release_to(entry_mark);
+                return RegionEnumStatus::Stopped;
+            }
             if p < npreds {
                 pred_clauses[p].push(ci);
             }
         }
     }
     for list in &mut pred_clauses {
+        setup_steps += 1;
+        if setup_steps.is_multiple_of(32) && hooks.poll(1) {
+            drop((role_sub, pred_clauses));
+            hooks.release_to(entry_mark);
+            return RegionEnumStatus::Stopped;
+        }
         list.sort_unstable();
         list.dedup();
     }
@@ -10816,6 +10929,7 @@ where
                                hooks: &mut HookTracker<'_>|
          -> Result<bool, RegionEnumStatus> {
             let mut head = 0usize;
+            let mut scan_steps = 0usize;
             while head < pqueue.len() {
                 if head.is_multiple_of(16) && hooks.poll(1) {
                     pqueue.clear();
@@ -10826,6 +10940,11 @@ where
                 if pval[p] == 1 {
                     if let Some(imps) = told.implies.get(p) {
                         for &q in imps {
+                            scan_steps += 1;
+                            if scan_steps.is_multiple_of(32) && hooks.poll(1) {
+                                pqueue.clear();
+                                return Err(RegionEnumStatus::Stopped);
+                            }
                             if q < npreds && !assign_pred(q, 1, pval, ptrail, pqueue) {
                                 pqueue.clear();
                                 return Ok(false);
@@ -10833,8 +10952,9 @@ where
                         }
                     }
                     if let Some(disjs) = told.disjoint.get(p) {
-                        for (di, &d) in disjs.iter().enumerate() {
-                            if di > 0 && di.is_multiple_of(64) && hooks.poll(1) {
+                        for &d in disjs {
+                            scan_steps += 1;
+                            if scan_steps.is_multiple_of(32) && hooks.poll(1) {
                                 pqueue.clear();
                                 return Err(RegionEnumStatus::Stopped);
                             }
@@ -10847,8 +10967,9 @@ where
                     if let Some(groups) = told.pred_disj_groups.get(p) {
                         for &(g, mem_p) in groups {
                             if let Some(members) = told.disj_group_members.get(g) {
-                                for (mi, &(other_p, mem_o)) in members.iter().enumerate() {
-                                    if mi > 0 && mi.is_multiple_of(64) && hooks.poll(1) {
+                                for &(other_p, mem_o) in members {
+                                    scan_steps += 1;
+                                    if scan_steps.is_multiple_of(32) && hooks.poll(1) {
                                         pqueue.clear();
                                         return Err(RegionEnumStatus::Stopped);
                                     }
@@ -10867,6 +10988,11 @@ where
                     && let Some(subs) = told.implied_by.get(p)
                 {
                     for &s in subs {
+                        scan_steps += 1;
+                        if scan_steps.is_multiple_of(32) && hooks.poll(1) {
+                            pqueue.clear();
+                            return Err(RegionEnumStatus::Stopped);
+                        }
                         if s < npreds && !assign_pred(s, -1, pval, ptrail, pqueue) {
                             pqueue.clear();
                             return Ok(false);
@@ -10874,6 +11000,11 @@ where
                     }
                 }
                 for &ci in &pred_clauses[p] {
+                    scan_steps += 1;
+                    if scan_steps.is_multiple_of(32) && hooks.poll(1) {
+                        pqueue.clear();
+                        return Err(RegionEnumStatus::Stopped);
+                    }
                     if !clause_active[ci] {
                         continue;
                     }
@@ -10882,6 +11013,11 @@ where
                     let mut unassigned_count = 0usize;
                     let mut last_unassigned: (usize, bool) = (0, false);
                     for &(lp, want_pos) in lits {
+                        scan_steps += 1;
+                        if scan_steps.is_multiple_of(32) && hooks.poll(1) {
+                            pqueue.clear();
+                            return Err(RegionEnumStatus::Stopped);
+                        }
                         let v = pval[lp];
                         if (want_pos && v == 1) || (!want_pos && v == -1) {
                             sat = true;
@@ -10917,22 +11053,39 @@ where
         };
 
         // Initial forced predicate assignments.
+        let mut init_steps = 0usize;
         for (p, &is_unsat) in told.unsat.iter().enumerate().take(npreds) {
+            init_steps += 1;
+            if init_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             if is_unsat && !assign_pred(p, -1, pval, ptrail, pqueue) {
                 return Ok(());
             }
         }
         for &p in &interface.forced_false_anon {
+            init_steps += 1;
+            if init_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             if p < npreds && !assign_pred(p, -1, pval, ptrail, pqueue) {
                 return Ok(());
             }
         }
         for &p in &interface.forced_true_anon {
+            init_steps += 1;
+            if init_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             if p < npreds && !assign_pred(p, 1, pval, ptrail, pqueue) {
                 return Ok(());
             }
         }
         for (ci, &is_active) in clause_active.iter().enumerate().take(total_clauses) {
+            init_steps += 1;
+            if init_steps.is_multiple_of(32) && hooks.poll(1) {
+                return Err(RegionEnumStatus::Stopped);
+            }
             if !is_active {
                 continue;
             }
@@ -11231,7 +11384,12 @@ pub(crate) fn solve_count_plan(
     }
     // 0 = free, 1 = Zero, 2 = Positive
     let mut col_state: Vec<u8> = vec![0; ncols];
+    let mut scan_steps = 0usize;
     for &(ci, kind) in assumptions {
+        scan_steps += 1;
+        if scan_steps.is_multiple_of(32) && tracker.poll(1) {
+            return CountSolveStatus::Stopped;
+        }
         if ci >= ncols {
             continue;
         }
@@ -11248,6 +11406,10 @@ pub(crate) fn solve_count_plan(
     let mut col_to_var: Vec<usize> = vec![usize::MAX; ncols];
     let mut active_nvars = 0usize;
     for ci in 0..ncols {
+        scan_steps += 1;
+        if scan_steps.is_multiple_of(32) && tracker.poll(1) {
+            return CountSolveStatus::Stopped;
+        }
         if col_state[ci] != 1 {
             col_to_var[ci] = active_nvars;
             active_nvars += 1;
@@ -11290,6 +11452,10 @@ pub(crate) fn solve_count_plan(
 
     // Add `x_v >= 1` for every `Positive` column assumption.
     for ci in 0..ncols {
+        scan_steps += 1;
+        if scan_steps.is_multiple_of(32) && tracker.poll(1) {
+            return CountSolveStatus::Stopped;
+        }
         if col_state[ci] == 2 {
             let v = col_to_var[ci];
             if !push_unit_con(&mut constraints, &[v], Sense::Ge, 1, &mut tracker) {
@@ -11299,12 +11465,17 @@ pub(crate) fn solve_count_plan(
     }
 
     // Build exact linear rows after subtracting distinct matching anchor contributions.
+    let mut row_steps = 0usize;
     for (ri, row) in problem.rows.iter().enumerate() {
         if ri.is_multiple_of(32) && tracker.poll(1) {
             return CountSolveStatus::Stopped;
         }
         let mut anchor_count = 0u128;
         for a in &problem.anchor_choices {
+            row_steps += 1;
+            if row_steps.is_multiple_of(32) && tracker.poll(1) {
+                return CountSolveStatus::Stopped;
+            }
             if a.matches_row(row) {
                 anchor_count = anchor_count.saturating_add(1);
             }
@@ -11327,7 +11498,8 @@ pub(crate) fn solve_count_plan(
 
         vars_buf.clear();
         for (ci, col) in problem.columns.iter().enumerate() {
-            if ci > 0 && ci.is_multiple_of(64) && tracker.poll(1) {
+            row_steps += 1;
+            if row_steps.is_multiple_of(32) && tracker.poll(1) {
                 return CountSolveStatus::Stopped;
             }
             let v = col_to_var[ci];
@@ -13668,5 +13840,135 @@ mod tests {
             solve_count_plan(&problem_anchor, &[], SolveBudget::default(), &mut hooks),
             CountSolveStatus::Witness(CountPlan { counts: vec![1] })
         );
+    }
+
+    #[test]
+    fn bounded_inner_loop_polling_cancels_inside_clause_scan_and_anchor_row_build() {
+        struct CancelAfterHooks {
+            cancel_on_call: usize,
+            poll_calls: usize,
+            live: usize,
+        }
+        impl SolveHooks for CancelAfterHooks {
+            fn grow(&mut self, bytes: usize) -> bool {
+                self.live = self.live.saturating_add(bytes);
+                true
+            }
+            fn release(&mut self, bytes: usize) {
+                self.live = self.live.saturating_sub(bytes);
+            }
+            fn poll_work(&mut self, _units: usize) -> bool {
+                self.poll_calls += 1;
+                self.poll_calls >= self.cancel_on_call
+            }
+        }
+
+        // 1. Trigger cancellation AFTER entering `propagate_preds` clause-occurrence / literal
+        // scanning (`pred_clauses[p]` & `lits` loop) with wide clauses touching predicate 0.
+        let npreds = 40;
+        let mut clauses = Vec::new();
+        for k in 0..80 {
+            let mut lits = Vec::with_capacity(npreds);
+            lits.push((0, false));
+            for p in 1..npreds {
+                lits.push((p, (p + k) % 2 == 0));
+            }
+            clauses.push(lits);
+        }
+        // Unit clause forcing predicate 0 = true so `propagate_preds` scans all 80 wide clauses.
+        clauses.push(vec![(0, true)]);
+
+        let iface = CountInterface {
+            roles: vec![0],
+            role_sup: vec![vec![0]],
+            role_disjoint: vec![vec![]],
+            preds: (0..npreds as u32).collect(),
+            rows: vec![],
+            observers: vec![],
+            role_clauses: vec![],
+            forced_false_anon: vec![],
+            forced_true_anon: vec![],
+            anchors: vec![],
+        };
+        let told = CountTold {
+            implies: vec![vec![]; npreds],
+            implied_by: vec![vec![]; npreds],
+            disjoint: vec![vec![]; npreds],
+            pred_disj_groups: vec![vec![]; npreds],
+            disj_group_members: vec![],
+            unsat: vec![false; npreds],
+            clauses,
+        };
+
+        // Measure how many polls occur before entering `propagate_preds` vs full completion:
+        // setup builds `pred_clauses` over ~3200 literals (~100 polls), then `propagate_preds`
+        // scans `pred_clauses[0]` & literals. Cancel just past setup + first propagation batch.
+        let mut probe = CancelAfterHooks {
+            cancel_on_call: usize::MAX,
+            poll_calls: 0,
+            live: 0,
+        };
+        let tiny_budget = CountBudget {
+            max_regions: 1,
+            ..CountBudget::default()
+        };
+        let _ = enumerate_regions_pruned(&iface, &told, tiny_budget, &mut probe, |_| true);
+        let setup_plus_prop_polls = probe.poll_calls;
+        assert!(
+            setup_plus_prop_polls > 105,
+            "expected bounded inner polling during setup and clause literal scanning, got {setup_plus_prop_polls}"
+        );
+        assert_eq!(probe.live, 0);
+
+        // Cancel strictly inside the clause/literal scan inner loop (well before full completion).
+        let cut = setup_plus_prop_polls.saturating_sub(20).max(105);
+        let mut cancel_clause = CancelAfterHooks {
+            cancel_on_call: cut,
+            poll_calls: 0,
+            live: 0,
+        };
+        let st = enumerate_regions_pruned(&iface, &told, tiny_budget, &mut cancel_clause, |_| true);
+        assert_eq!(st, RegionEnumStatus::Stopped);
+        assert_eq!(cancel_clause.poll_calls, cut);
+        assert_eq!(cancel_clause.live, 0);
+
+        // 2. Trigger cancellation AFTER entering `solve_count_plan`'s single-row anchor scan loop.
+        let mut r0 = WordSet::new(1);
+        r0.set(0);
+        let p0 = WordSet::new(0);
+        let n0 = WordSet::new(0);
+        let col = RegionKey {
+            roles: r0.clone(),
+            positive: p0.clone(),
+            negative: n0.clone(),
+        };
+        let anchors: Vec<AnchorChoice> = (0..500u32)
+            .map(|rep| AnchorChoice {
+                rep,
+                roles: r0.clone(),
+                positive: p0.clone(),
+                negative: n0.clone(),
+            })
+            .collect();
+        let problem = CountProblem {
+            columns: vec![col],
+            rows: vec![CountRow {
+                role: 0,
+                filler: None,
+                min: 1,
+                max: Some(1000),
+            }],
+            anchor_choices: anchors,
+        };
+        // Poll 1: entry; Poll 2: outer row 0 entry; Poll 3: inside anchor loop at anchor #32!
+        let mut cancel_anchor = CancelAfterHooks {
+            cancel_on_call: 3,
+            poll_calls: 0,
+            live: 0,
+        };
+        let st2 = solve_count_plan(&problem, &[], SolveBudget::default(), &mut cancel_anchor);
+        assert_eq!(st2, CountSolveStatus::Stopped);
+        assert_eq!(cancel_anchor.poll_calls, 3);
+        assert_eq!(cancel_anchor.live, 0);
     }
 }
