@@ -8940,12 +8940,7 @@ fn select_chains<E>(
                 chains.push((m, i));
             }
         }
-        if polled_sort {
-            super::dl_rules::sort_polled(&mut chains, tick)?;
-        } else {
-            tick(chains.len())?;
-            chains.sort();
-        }
+        super::dl_rules::sort_polled(&mut chains, tick)?;
         chains.dedup();
 
         let mask_words = chains.len().div_ceil(64);
@@ -13751,7 +13746,10 @@ mod comp_factoring_tests {
         let tight_cap = base_out.stats.peak_memory.saturating_add(peak / 2);
         let inc_res = sat.classify(
             &same_refs,
-            None,
+            Some(super::super::Changes {
+                added: &same_refs[old_refs.len()..],
+                removed: &[],
+            }),
             &Limits {
                 max_memory: Some(tight_cap),
                 ..Limits::default()
