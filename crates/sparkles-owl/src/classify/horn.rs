@@ -27,8 +27,9 @@
 //! simple roles, stays left out and reported, which is sound.
 
 use super::index::{
-    Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, POLL_WORK, Role, RoleName, Roles, Scope,
-    TOP, class_expression,
+    Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, POLL_WORK, Role, RoleDisjointGroup,
+    RoleName, Roles, Scope, TOP, class_expression, normalize_role_disjoint_group,
+    role_disjoint_pair,
 };
 use crate::model::*;
 use crate::vocab;
@@ -49,8 +50,8 @@ pub const AT_LEAST_WITNESSES: u32 = 2;
 /// What the Horn normalization adds to the normalized axioms.
 #[derive(Default)]
 pub struct HornAx {
-    /// pairs of roles that cannot link one pair of elements together
-    pub clash: Vec<(Role, Role)>,
+    /// declared groups of object roles that cannot link one pair of elements together
+    pub clash: Vec<RoleDisjointGroup>,
     /// the fillers of at-most restrictions, which the index reads as premises
     pub premises: Vec<Ex>,
     /// the automaton of each role that a chain or transitivity reaches
@@ -65,9 +66,19 @@ pub struct HornAx {
 
 impl HornAx {
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.clash.capacity() * 8
+        let mut total = self
+            .clash
+            .capacity()
+            .saturating_mul(std::mem::size_of::<RoleDisjointGroup>())
             + self.premises.capacity() * 4
             + self.autos.capacity() * std::mem::size_of::<(Role, Nfa)>();
+        for g in &self.clash {
+            tick(1)?;
+            total = total.saturating_add(
+                g.capacity()
+                    .saturating_mul(std::mem::size_of::<(Role, bool)>()),
+            );
+        }
         for a in self.autos.values() {
             tick(1)?;
             total += a.trans.capacity() * std::mem::size_of::<(u32, Option<Role>, u32)>();
@@ -76,7 +87,13 @@ impl HornAx {
     }
 
     pub fn logical_bytes(&self) -> usize {
-        self.clash.len() * 8
+        self.clash
+            .iter()
+            .map(|g| {
+                std::mem::size_of::<RoleDisjointGroup>()
+                    + g.len() * std::mem::size_of::<(Role, bool)>()
+            })
+            .sum::<usize>()
             + self.premises.len() * 4
             + self.autos.len() * std::mem::size_of::<(Role, Nfa)>()
             + self
@@ -3464,7 +3481,7 @@ struct Out {
     role_subs: Vec<(Role, Role)>,
     chains: Vec<(Vec<Role>, Role)>,
     reflexive: Vec<Role>,
-    clash: Vec<(Role, Role)>,
+    clash: Vec<RoleDisjointGroup>,
     premises: Vec<Ex>,
     /// the data axioms of checker components, as the EL normalization keeps them
     dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
@@ -3491,7 +3508,12 @@ impl Out {
                 .sum::<usize>()
             + self.chains.capacity() * 32
             + self.reflexive.capacity() * 4
-            + self.clash.capacity() * 8
+            + self.clash.capacity() * std::mem::size_of::<RoleDisjointGroup>()
+            + self
+                .clash
+                .iter()
+                .map(|g| g.capacity() * std::mem::size_of::<(Role, bool)>())
+                .sum::<usize>()
             + self.premises.capacity() * 4
             + self.dt_ranges.capacity() * 8
             + self.dt_disjoint.capacity() * 8
@@ -3780,6 +3802,94 @@ struct Norm<'a, 'b> {
     budget: Option<&'a mut PairBudget<'b>>,
     stop: &'a dyn Fn() -> bool,
     halt: Option<Halt>,
+}
+
+/// Scans a property operand list, resolves each distinct operand once into a [`Role`],
+/// builds one normalized [`RoleDisjointGroup`] (multiplicity saturating at 2 after mapping
+/// to internal roles), checks the live post-interning memory budget before every allocation,
+/// and polls cancellation throughout operand scanning and sorting.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_role_disjoint_group<T: Eq>(
+    ps: &[T],
+    it: &mut Interner,
+    mut resolve: impl FnMut(&mut Interner, &T) -> Result<Role, Why>,
+    existing_out_bytes: usize,
+    out_len: usize,
+    out_cap: usize,
+    mut budget: Option<&mut PairBudget<'_>>,
+    stop: &dyn Fn() -> bool,
+    halt: &mut Option<Halt>,
+) -> Result<Option<RoleDisjointGroup>, Why> {
+    let mut entries: RoleDisjointGroup = Vec::new();
+    let mut work = 0usize;
+    let mut i = 0usize;
+    while i < ps.len() {
+        work += 1;
+        if work.is_multiple_of(POLL_WORK) && stop() {
+            *halt = Some(Halt::Stopped);
+            return Err("cancelled");
+        }
+        let mut j = i + 1;
+        while j < ps.len() && ps[j] == ps[i] {
+            work += 1;
+            if work.is_multiple_of(POLL_WORK) && stop() {
+                *halt = Some(Halt::Stopped);
+                return Err("cancelled");
+            }
+            j += 1;
+        }
+        let r = resolve(it, &ps[i])?;
+        if entries.len() == entries.capacity()
+            && let Some(b) = budget.as_deref_mut()
+        {
+            let next_cap = entries.capacity().saturating_mul(2).max(4);
+            let extra = existing_out_bytes
+                .saturating_add(next_cap.saturating_mul(std::mem::size_of::<(Role, bool)>()));
+            if let Err(h) = b.check(it, extra) {
+                *halt = Some(h);
+                return Err("memory budget exceeded");
+            }
+        }
+        entries.push((r, j - i >= 2));
+        i = j;
+    }
+
+    if stop() {
+        *halt = Some(Halt::Stopped);
+        return Err("cancelled");
+    }
+
+    if !normalize_role_disjoint_group(&mut entries) {
+        return Ok(None);
+    }
+
+    if stop() {
+        *halt = Some(Halt::Stopped);
+        return Err("cancelled");
+    }
+
+    if let Some(b) = budget {
+        let group_bytes = entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Role, bool)>());
+        let out_grow_bytes = if out_len == out_cap {
+            out_cap
+                .saturating_mul(2)
+                .max(4)
+                .saturating_mul(std::mem::size_of::<RoleDisjointGroup>())
+        } else {
+            0
+        };
+        let extra = existing_out_bytes
+            .saturating_add(group_bytes)
+            .saturating_add(out_grow_bytes);
+        if let Err(h) = b.check(it, extra) {
+            *halt = Some(h);
+            return Err("memory budget exceeded");
+        }
+    }
+
+    Ok(Some(entries))
 }
 
 /// Scans a sorted multiset slice of property operands, resolves each distinct operand
@@ -4646,27 +4756,28 @@ impl Norm<'_, '_> {
             K::AsymmetricObjectProperty(p) => {
                 let r = self.simple_role(p)?;
                 let i = self.simple_role(&p.inverse())?;
-                self.out.clash.push((r, i));
-                self.out.clash.push((i, r));
+                self.out.clash.push(role_disjoint_pair(r, i));
                 Ok(())
             }
             K::DisjointObjectProperties(ps) => {
                 let rb = self.rb;
-                let other_bytes = self
-                    .out
-                    .bytes()
-                    .saturating_sub(self.out.clash.capacity() * 8);
-                emit_role_pairs(
+                let existing_bytes = self.out.bytes();
+                let out_len = self.out.clash.len();
+                let out_cap = self.out.clash.capacity();
+                if let Some(group) = emit_role_disjoint_group(
                     ps.as_slice(),
-                    true,
                     self.it,
                     |it, p| simple_role_in(it, rb, p),
-                    &mut self.out.clash,
-                    other_bytes,
+                    existing_bytes,
+                    out_len,
+                    out_cap,
                     self.budget.as_deref_mut(),
                     self.stop,
                     &mut self.halt,
-                )
+                )? {
+                    self.out.clash.push(group);
+                }
+                Ok(())
             }
             _ => Err("an axiom the Horn rules do not take"),
         }
@@ -5292,7 +5403,7 @@ pub fn normalize(
     let total_dt_disjoint: usize = class_out.iter().map(|o| o.dt_disjoint.len()).sum();
     let pair_size = std::mem::size_of::<(Role, Role)>();
     let clash_extra = if clash_sources > 1 {
-        total_clash.saturating_mul(pair_size)
+        total_clash.saturating_mul(std::mem::size_of::<RoleDisjointGroup>())
     } else {
         0
     };
@@ -5328,10 +5439,19 @@ pub fn normalize(
     roles.commit(ax, &mut h);
     let sync_post_accum = |post: &mut DetachedBudget, ax: &Axioms, h: &HornAx| {
         if post.is_bounded() {
+            let clash_inner: usize = h
+                .clash
+                .iter()
+                .map(|g| {
+                    g.capacity()
+                        .saturating_mul(std::mem::size_of::<(Role, bool)>())
+                })
+                .sum();
             let h_bytes = h
                 .clash
                 .capacity()
-                .saturating_mul(8)
+                .saturating_mul(std::mem::size_of::<RoleDisjointGroup>())
+                .saturating_add(clash_inner)
                 .saturating_add(h.premises.capacity().saturating_mul(4));
             let delta = ax
                 .bytes()
@@ -5851,7 +5971,10 @@ mod reduction_tests {
         let mut ax = Axioms::default();
         let taken = normalize(&[&obj_same], &mut it, &mut ax, None, &|| false).unwrap();
         assert_eq!(taken, vec![true]);
-        assert_eq!(ax.horn.as_ref().unwrap().clash.len(), 1);
+        let clash_same = &ax.horn.as_ref().unwrap().clash;
+        assert_eq!(clash_same.len(), 1);
+        assert_eq!(clash_same[0].len(), 1);
+        assert!(clash_same[0][0].1, "repeated property sets repeated flag");
 
         let mut obj_mix_vec = vec![p; 500];
         obj_mix_vec.push(q);
@@ -5860,8 +5983,11 @@ mod reduction_tests {
         let mut ax = Axioms::default();
         let taken = normalize(&[&obj_mix], &mut it, &mut ax, None, &|| false).unwrap();
         assert_eq!(taken, vec![true]);
-        // (p, p), (p, q), (q, p)
-        assert_eq!(ax.horn.as_ref().unwrap().clash.len(), 3);
+        // One factored group containing [(p, true), (q, false)].
+        let clash_mix = &ax.horn.as_ref().unwrap().clash;
+        assert_eq!(clash_mix.len(), 1);
+        assert_eq!(clash_mix[0].len(), 2);
+        assert_eq!(clash_mix[0].iter().filter(|&&(_, rep)| rep).count(), 1);
 
         let data_same = AxiomKind::DisjointDataProperties(vec![d.clone(); 500].into());
         let mut it = Interner::new();
@@ -5905,9 +6031,9 @@ mod reduction_tests {
         use std::cell::Cell;
 
         // 1. Stale pre-interning baseline gap: 400 fresh distinct object properties
-        // produce 400 * 399 = 159,600 symmetric pairs (1,276,800 bytes), while interning
+        // produce a single linear group of 400 entries (~3.2 KiB), while interning
         // those 400 properties + inverses adds > 38 KiB to the interner. A limit just
-        // above pre-interning baseline + pair bytes must reject rather than admit an
+        // above pre-interning baseline + group bytes must reject rather than admit an
         // allocation that exceeds the post-normalization budget.
         let distinct_400: Vec<ObjectPropertyExpression> = (0..400)
             .map(|i| {
@@ -5923,8 +6049,8 @@ mod reduction_tests {
         // baseline that would be observed right before resolving the role operands.
         it.scope_axiom(&disjoint_400);
         let pre_baseline = it.bytes() + ax.bytes();
-        let pair_bytes = 400usize * 399 * std::mem::size_of::<(Role, Role)>();
-        let tight_limit = pre_baseline + pair_bytes + 1024;
+        let group_bytes = 400usize * std::mem::size_of::<(Role, bool)>();
+        let tight_limit = pre_baseline + group_bytes + 1024;
         let err = normalize(
             &[&disjoint_400],
             &mut it,
@@ -5934,22 +6060,24 @@ mod reduction_tests {
         );
         assert!(
             matches!(err, Err(Halt::Memory(_))),
-            "expected Halt::Memory when post-interning + scratch + pairs exceed limit, got {err:?}"
+            "expected Halt::Memory when post-interning + group exceed limit, got {err:?}"
         );
 
-        // Verify a limit above post-interning + scratch + pairs succeeds.
+        // Verify a limit above post-interning + group bytes succeeds cleanly without O(n^2) pairs.
         let mut it_ok = Interner::new();
         let mut ax_ok = Axioms::default();
         let taken = normalize(
             &[&disjoint_400],
             &mut it_ok,
             &mut ax_ok,
-            Some(pre_baseline + pair_bytes + 512 * 1024),
+            Some(pre_baseline + group_bytes + 512 * 1024),
             &|| false,
         )
         .unwrap();
         assert_eq!(taken, vec![true]);
-        assert_eq!(ax_ok.horn.as_ref().unwrap().clash.len(), 400 * 399);
+        let groups = &ax_ok.horn.as_ref().unwrap().clash;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 400);
 
         // 2. Cancellation before reserve: pre-cancelled stop on a small list of distinct
         // roles must halt before reserving pairs.
@@ -6041,7 +6169,8 @@ mod reduction_tests {
 
     #[test]
     fn role_pair_aggregate_commit_respects_memory_budget_in_horn() {
-        // 1. Multiple DisjointObjectProperties axioms committing into `h.clash`.
+        // 1. Multiple DisjointObjectProperties axioms committing into `h.clash` store
+        // linear groups (2 groups total: 400 entries + 1 repeated entry) rather than 400*399 pairs.
         let distinct_400: Vec<ObjectPropertyExpression> = (0..400)
             .map(|i| {
                 ObjectPropertyExpression::Property(ObjectProperty::new(format!(
@@ -6053,24 +6182,23 @@ mod reduction_tests {
         let dup_first = AxiomKind::DisjointObjectProperties(
             vec![distinct_400[0].clone(), distinct_400[0].clone()].into(),
         );
-        let pair_bytes = 400usize * 399 * std::mem::size_of::<(Role, Role)>();
+        let group_bytes = 400usize * std::mem::size_of::<(Role, bool)>();
 
         let mut it = Interner::new();
         let mut ax = Axioms::default();
         let pre_baseline = it.bytes() + ax.bytes();
-        // Fits the per-axiom buffers (~1.22 MiB + overhead) but not simultaneous source +
-        // destination buffers (~2.44 MiB) during commit.
-        let tight_commit_limit = pre_baseline + pair_bytes + 512 * 1024;
+        // Tight limit below interning + group storage must reject cleanly without modifying `ax`.
+        let tight_limit = pre_baseline + group_bytes;
         let err = normalize(
             &[&disjoint_400, &dup_first],
             &mut it,
             &mut ax,
-            Some(tight_commit_limit),
+            Some(tight_limit),
             &|| false,
         );
         assert!(
             matches!(err, Err(Halt::Memory(_))),
-            "expected Halt::Memory when Horn clash commit exceeds budget, got {err:?}"
+            "expected Halt::Memory when Horn clash normalization exceeds budget, got {err:?}"
         );
         assert!(
             ax.horn.is_none(),
@@ -6083,12 +6211,16 @@ mod reduction_tests {
             &[&disjoint_400, &dup_first],
             &mut it_ok,
             &mut ax_ok,
-            Some(pre_baseline + 2 * pair_bytes + 512 * 1024),
+            Some(pre_baseline + 512 * 1024),
             &|| false,
         )
         .unwrap();
         assert_eq!(taken, vec![true, true]);
-        assert_eq!(ax_ok.horn.as_ref().unwrap().clash.len(), 400 * 399 + 1);
+        let groups = &ax_ok.horn.as_ref().unwrap().clash;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 400);
+        assert_eq!(groups[1].len(), 1);
+        assert!(groups[1][0].1);
 
         // 2. Multiple DisjointDataProperties axioms committing into `ax.dt_disjoint`.
         let dt_400_props: Vec<DataProperty> = (0..400)

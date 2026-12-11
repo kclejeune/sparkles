@@ -1710,11 +1710,20 @@ fn merge_all<S: Sink>(
         })
         .collect();
     if !roles.clash.is_empty() {
+        let mut work = 0usize;
         for (i, &(r1, _)) in links.iter().enumerate() {
             for &(r2, _) in &links[..i] {
-                if r1 != r2 && (roles.clashes(r1, r2) || roles.clashes(r2, r1)) {
-                    sends.me(Concl::Sub(BOTTOM), out);
-                    return true;
+                if r1 != r2 {
+                    let Some(clashes) = roles.clashes_polled(r1, r2, |w| {
+                        work += w;
+                        !work.is_multiple_of(POLL) || out.go_on()
+                    }) else {
+                        return false;
+                    };
+                    if clashes {
+                        sends.me(Concl::Sub(BOTTOM), out);
+                        return true;
+                    }
                 }
             }
         }
@@ -1799,7 +1808,14 @@ fn identify<S: Sink>(
                 send_core(ix, m, n2, out);
             }
             if let Some(i) = roles.inv(r2) {
-                if roles.clashes(r1, i) || roles.clashes(i, r1) {
+                let mut work = 0usize;
+                let Some(clashes) = roles.clashes_polled(r1, i, |w| {
+                    work += w;
+                    !work.is_multiple_of(POLL) || out.go_on()
+                }) else {
+                    return;
+                };
+                if clashes {
                     out.send(m, Concl::Sub(BOTTOM));
                     return;
                 }
@@ -1955,14 +1971,20 @@ pub fn self_loop<S: Sink>(ix: &Index, me: Ex, st: &mut State, r: Role, out: &mut
     if let Some(i) = roles.inv(r) {
         out.me(Concl::Loop(i));
     }
-    if !roles.clash.is_empty()
-        && st
-            .loops
-            .iter()
-            .any(|&l| roles.clashes(l, r) || roles.clashes(r, l))
-    {
-        out.me(Concl::Sub(BOTTOM));
-        return;
+    if !roles.clash.is_empty() {
+        let mut work = 0usize;
+        for &l in &st.loops {
+            let Some(clashes) = roles.clashes_polled(l, r, |w| {
+                work += w;
+                !work.is_multiple_of(POLL) || out.go_on()
+            }) else {
+                return;
+            };
+            if clashes {
+                out.me(Concl::Sub(BOTTOM));
+                return;
+            }
+        }
     }
     if !has_atmost(ix, st) {
         return;
@@ -1996,10 +2018,14 @@ fn is_singular(st: &State) -> bool {
     st.extra.as_ref().is_some_and(|x| x.horn.singular)
 }
 
-/// Whether two roles clash, in either order.
-fn clash(ix: &Index, r1: Role, r2: Role) -> bool {
+/// Whether two roles clash (symmetric), polling traversed postings and propagating
+/// cancellation as `None`.
+fn clash_polled(ix: &Index, r1: Role, r2: Role, poll: impl FnMut(usize) -> bool) -> Option<bool> {
     let roles = &ix.roles;
-    !roles.clash.is_empty() && (roles.clashes(r1, r2) || roles.clashes(r2, r1))
+    if roles.clash.is_empty() {
+        return Some(false);
+    }
+    roles.clashes_polled(r1, r2, poll)
 }
 
 /// Sends a conclusion to the contexts that stand for the same element as this one: the
@@ -2289,8 +2315,6 @@ fn r7_spare<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: 
                 }
             }
         }
-        // a lookup of a clash reads the table of the roles that clash twice
-        let lookup = 2 * roles.clash.len();
         for &(m1, r1) in &real {
             if !read(1, out) {
                 return;
@@ -2309,10 +2333,10 @@ fn r7_spare<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: 
                 if m2 == m1 || (only.is_none() && m2 > m1) {
                     continue;
                 }
-                if !read(lookup, out) {
+                let Some(is_clash) = clash_polled(ix, r1, r2, |w| read(w, out)) else {
                     return;
-                }
-                if clash(ix, r1, r2) {
+                };
+                if is_clash {
                     out.send(m1, Concl::Sub(BOTTOM));
                     out.send(m2, Concl::Sub(BOTTOM));
                 } else {
@@ -2338,8 +2362,16 @@ fn r8_back<S: Sink>(ix: &Index, _me: Ex, st: &mut State, m: Ex, r: Role, out: &m
     // the scans poll the run's bounds, and the answer is whether the run goes on
     let mut work = 0usize;
     for (r2, srcs) in &st.back {
-        if *r2 != r && srcs.contains(&m) && clash(ix, r, *r2) {
-            out.send(m, Concl::Sub(BOTTOM));
+        if *r2 != r && srcs.contains(&m) {
+            let Some(is_clash) = clash_polled(ix, r, *r2, |w| {
+                work += w;
+                !work.is_multiple_of(64) || out.go_on()
+            }) else {
+                return false;
+            };
+            if is_clash {
+                out.send(m, Concl::Sub(BOTTOM));
+            }
         }
         work += 1;
         if work.is_multiple_of(64) && !out.go_on() {
@@ -2350,9 +2382,17 @@ fn r8_back<S: Sink>(ix: &Index, _me: Ex, st: &mut State, m: Ex, r: Role, out: &m
         && let Some(x) = &st.extra
     {
         for &(r1, n) in &x.horn.succ.list {
-            if n == m && clash(ix, r1, i) {
-                out.me(Concl::Sub(BOTTOM));
-                break;
+            if n == m {
+                let Some(is_clash) = clash_polled(ix, r1, i, |w| {
+                    work += w;
+                    !work.is_multiple_of(64) || out.go_on()
+                }) else {
+                    return false;
+                };
+                if is_clash {
+                    out.me(Concl::Sub(BOTTOM));
+                    break;
+                }
             }
             work += 1;
             if work.is_multiple_of(64) && !out.go_on() {
@@ -2369,9 +2409,24 @@ fn r8_succ<S: Sink>(ix: &Index, st: &State, r1: Role, n: Ex, out: &mut S) {
     if !is_singular(st) || ix.roles.clash.is_empty() {
         return;
     }
+    let mut work = 0usize;
     for (r2, srcs) in &st.back {
-        if srcs.contains(&n) && ix.roles.inv(*r2).is_some_and(|i| clash(ix, r1, i)) {
-            out.me(Concl::Sub(BOTTOM));
+        if srcs.contains(&n)
+            && let Some(i) = ix.roles.inv(*r2)
+        {
+            let Some(is_clash) = clash_polled(ix, r1, i, |w| {
+                work += w;
+                !work.is_multiple_of(64) || out.go_on()
+            }) else {
+                return;
+            };
+            if is_clash {
+                out.me(Concl::Sub(BOTTOM));
+                return;
+            }
+        }
+        work += 1;
+        if work.is_multiple_of(64) && !out.go_on() {
             return;
         }
     }
@@ -2898,15 +2953,47 @@ mod tests {
         let mut out = stopped(0);
         r7(&ix, me, &mut st, Some(n), &mut out);
         assert_eq!((out.sent, out.checks.get()), (0, 1));
-        // a long table of roles that clash, none of them the roles of the pair, is read
-        // for each pair, so the run ends before the first pair is made
-        ix.roles.clash = vec![(1, 1); 500];
+        // Long-miss polling: two distinct roles whose disjointness postings are long (500
+        // non-overlapping groups each) poll traversed postings and stop before emitting `Same`.
+        let mut sup = ix.roles.sup.clone();
+        let extra_roles = 1010usize;
+        if sup.len() < extra_roles {
+            for r in sup.len()..extra_roles {
+                sup.push(vec![r as Role]);
+            }
+        }
+        // Make role 3 also invert to role 0 so both role 2 and role 3 are counted by `atmost (0, TOP)`.
+        sup[3] = vec![3];
+        let mut inv = ix.roles.inv.clone();
+        if inv.len() < extra_roles {
+            inv.resize(extra_roles, crate::classify::index::NO_ROLE);
+        }
+        inv[3] = 0;
+        let mut groups = Vec::with_capacity(1000);
+        for k in 0..500 as Role {
+            groups.push(crate::classify::index::role_disjoint_pair(2, 10 + k));
+            groups.push(crate::classify::index::role_disjoint_pair(3, 510 + k));
+        }
+        ix.roles.sup = sup;
+        ix.roles.inv = inv;
+        ix.roles.clash = crate::classify::index::RoleDisjointIndex::build(
+            &groups,
+            &ix.roles.sup,
+            &ix.roles.inv,
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
         let mut st = State::default();
         hs(&mut st).singular = true;
         hs(&mut st).atmost.push((0, TOP));
         st.back.push((2, Small::default()));
         st.back[0].1.insert(n);
-        st.back[0].1.insert(m);
+        st.back.push((3, Small::default()));
+        st.back[1].1.insert(m);
         hs(&mut st).real_preds.insert(n);
         hs(&mut st).real_preds.insert(m);
         let mut out = stopped(0);

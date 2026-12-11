@@ -260,8 +260,8 @@ pub struct DlIx {
     /// guarded lazy clause ids indexed by their guard expression over x
     lazy_by_guard: FxHashMap<Ex, Vec<u32>>,
     counting_rules: Option<Box<CountingRules>>,
-    /// the pairs of disjoint roles, closed under inverses and order
-    pub(super) rdis: Vec<(Role, Role)>,
+    /// factored object-role disjointness index (closed under inverses)
+    pub(super) rdis: super::index::RoleDisjointIndex,
     /// By role, whether it is simple and below a declared irreflexive role or its inverse.
     pub(super) irreflexive: Vec<bool>,
     /// with counting, for each role and qualified role t, whether a role literal below t
@@ -818,18 +818,17 @@ impl DlIx {
                 }
             }
         }
-        for &(a, b) in &dl.rdis {
-            let mut add = |x: Role, y: Role| {
-                d.rdis.push((x, y));
-                d.rdis.push((y, x));
-            };
-            add(a, b);
-            if let (Some(i), Some(j)) = (ix.roles.inv(a), ix.roles.inv(b)) {
-                add(i, j);
-            }
-        }
-        d.rdis.sort_unstable();
-        d.rdis.dedup();
+        d.rdis = super::index::RoleDisjointIndex::build(
+            &dl.rdis,
+            &ix.roles.sup,
+            &ix.roles.inv,
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .expect("infallible DlIx role disjointness build");
         if d.counting {
             d.carry = d.carried(ix, &roles);
         }
@@ -1386,7 +1385,9 @@ impl DlIx {
             || self.witnesses.len() != old.witnesses.len()
             || !slice_eq_poll(&self.quals, &old.quals, &mut ticks, stop)?
             || !slice_eq_poll(&self.atmosts, &old.atmosts, &mut ticks, stop)?
-            || !slice_eq_poll(&self.rdis, &old.rdis, &mut ticks, stop)?
+            || !self
+                .rdis
+                .same_groups_with_stop(&old.rdis, &mut ticks, stop)?
             || !slice_eq_poll(&self.carry, &old.carry, &mut ticks, stop)?
             || !slice_eq_poll(&self.self_quals, &old.self_quals, &mut ticks, stop)?
             || !slice_eq_poll(&self.self_atoms, &old.self_atoms, &mut ticks, stop)?
@@ -1667,7 +1668,7 @@ impl DlIx {
                 .counting_rules
                 .as_deref()
                 .map_or(0, CountingRules::bytes)
-            + self.rdis.capacity() * 8
+            + self.rdis.bytes_poll(tick)?
             + self.irreflexive.capacity()
             + self.carry.capacity()
             + self.consts.capacity() * 8
@@ -1782,7 +1783,7 @@ impl DlIx {
                 .counting_rules
                 .as_deref()
                 .map_or(0, CountingRules::logical_bytes)
-            + self.rdis.len() * 8
+            + self.rdis.logical_bytes()
             + self.irreflexive.len()
             + self.carry.len()
             + self.consts.len() * 8
@@ -10538,17 +10539,57 @@ fn on_rl<S: Sink>(
         return false;
     }
     found.rule = "rdis";
-    for &(a, b) in &dx.rdis {
-        if dx.sub(ix, s, a)
-            && !for_each_partner_rl(ix, dx, st, f, b, |pb, ph, without| {
-                let Some(bytes) = side_parts_bytes(prem, pb, ph, without, None) else {
+    if !dx.rdis.is_empty() && dx.rdis.participates(s) {
+        let meter = Meter::checks();
+        if st.subs.contains(&f)
+            && let Some(r) = role_of(ix, f)
+        {
+            let Some(unit_clash) = dx.rdis.clashes_polled(s, r, |w| meter.read_mut(w, guard))
+            else {
+                return false;
+            };
+            if unit_clash {
+                let Some(bytes) = side_parts_bytes(prem, &[], &[], None, None) else {
                     guard.speculative_overflow();
                     return false;
                 };
-                found.push_admitted(bytes, || merge_parts(prem, pb, ph, without, None), guard)
-            })
-        {
-            return false;
+                return found.push_admitted(
+                    bytes,
+                    || merge_parts(prem, &[], &[], None, None),
+                    guard,
+                );
+            }
+        }
+        if let Some(d) = dl(st) {
+            for (i, l) in d.store.over(f) {
+                if !meter.read_mut(1, guard) {
+                    return false;
+                }
+                if l.kind() == RL {
+                    let Some(is_clash) = dx
+                        .rdis
+                        .clashes_polled(s, l.atom(), |w| meter.read_mut(w, guard))
+                    else {
+                        return false;
+                    };
+                    if is_clash {
+                        let cl = &d.store.clauses[i as usize].c;
+                        let Some(bytes) =
+                            side_parts_bytes(prem, cl.body(), cl.head(), Some(l), None)
+                        else {
+                            guard.speculative_overflow();
+                            return false;
+                        };
+                        if !found.push_admitted(
+                            bytes,
+                            || merge_parts(prem, cl.body(), cl.head(), Some(l), None),
+                            guard,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
         }
     }
     true

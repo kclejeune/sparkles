@@ -9,7 +9,7 @@
 //! variables, so runtime and memory depend on the number of concepts and roles rather than
 //! the magnitude of the cardinality bounds `n` and `m`.
 
-use super::index::{Ex, Role};
+use super::index::{Ex, Role, RoleDisjointGroup, RoleDisjointIndex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -2782,8 +2782,9 @@ impl CardQuery {
 pub(crate) struct QcrBackground {
     /// For each role `r`, all superroles `s` with `r ⊑ s` (including `r` itself).
     pub(crate) role_supers: FxHashMap<Role, Vec<Role>>,
-    /// Pairs of disjoint roles `(r, s)` (symmetric, closed under subroles).
-    pub(crate) role_disjoint: Vec<(Role, Role)>,
+    /// Projected object-role disjointness groups over the tracked superrole closure
+    /// (multiplicity preserved, groups with `< 2` surviving positions dropped).
+    pub(crate) role_disjoint: Vec<RoleDisjointGroup>,
     /// Role ranges `(r, D)`: every `r`-filler satisfies `D`.
     pub(crate) role_ranges: Vec<(Role, FillerExpr)>,
     /// Atom subsumptions `(a, b)`: every element in `a` is in `b` (`a ⊑ b`).
@@ -2808,7 +2809,7 @@ impl QcrBackground {
                 .saturating_add(
                     self.role_disjoint
                         .capacity()
-                        .saturating_mul(size_of::<(Role, Role)>()),
+                        .saturating_mul(size_of::<RoleDisjointGroup>()),
                 )
                 .saturating_add(
                     self.role_ranges
@@ -2839,6 +2840,10 @@ impl QcrBackground {
             tick(1)?;
             total = total.saturating_add(v.capacity().saturating_mul(size_of::<Role>()));
         }
+        for g in &self.role_disjoint {
+            tick(1)?;
+            total = total.saturating_add(g.capacity().saturating_mul(size_of::<(Role, bool)>()));
+        }
         for (_, expr) in &self.role_ranges {
             tick(1)?;
             total = total.saturating_add(expr.bytes());
@@ -2861,7 +2866,11 @@ impl QcrBackground {
             .values()
             .map(|v| size_of::<(Role, Vec<Role>)>() + v.len() * size_of::<Role>())
             .sum::<usize>()
-            + self.role_disjoint.len() * size_of::<(Role, Role)>()
+            + self
+                .role_disjoint
+                .iter()
+                .map(|g| size_of::<RoleDisjointGroup>() + g.len() * size_of::<(Role, bool)>())
+                .sum::<usize>()
             + self
                 .role_ranges
                 .iter()
@@ -3829,12 +3838,108 @@ fn closed_role_supers(r: Role, bg: &QcrBackground) -> Vec<Role> {
     out
 }
 
-/// Returns `true` if any superrole in `sa` is declared disjoint from any superrole in `sb`.
-fn supers_disjoint(sa: &[Role], sb: &[Role], bg: &QcrBackground) -> bool {
-    bg.role_disjoint.iter().any(|&(p, q)| {
-        (sa.binary_search(&p).is_ok() && sb.binary_search(&q).is_ok())
-            || (sa.binary_search(&q).is_ok() && sb.binary_search(&p).is_ok())
-    })
+/// Returns `Some(true)` if superrole closures `sa` and `sb` hit two distinct positions of
+/// group `g` (two different members, or one repeated member present in both `sa` and `sb`),
+/// polling `poll` over traversed entries and returning `None` on stop/cancellation.
+fn group_disjoint_hit(
+    sa: &[Role],
+    sb: &[Role],
+    g: &[(Role, bool)],
+    walk_ops: &mut usize,
+    mut poll: impl FnMut(usize) -> bool,
+) -> Option<bool> {
+    let mut a_first: Option<(Role, bool)> = None;
+    let mut a_second = false;
+    let mut b_first: Option<Role> = None;
+    let mut b_second = false;
+    if g.len() <= (sa.len() + sb.len()).saturating_mul(4) {
+        for &(m, rep) in g {
+            *walk_ops += 1;
+            if (*walk_ops).is_multiple_of(32) && !poll(1) {
+                return None;
+            }
+            let in_a = sa.binary_search(&m).is_ok();
+            let in_b = sb.binary_search(&m).is_ok();
+            if in_a {
+                if a_first.is_none() {
+                    a_first = Some((m, rep));
+                } else {
+                    a_second = true;
+                }
+            }
+            if in_b {
+                if b_first.is_none() {
+                    b_first = Some(m);
+                } else {
+                    b_second = true;
+                }
+            }
+            if in_a && in_b && rep {
+                return Some(true);
+            }
+            if let (Some((af, _)), Some(bf)) = (a_first, b_first)
+                && (af != bf || a_second || b_second)
+            {
+                return Some(true);
+            }
+        }
+    } else {
+        for &s in sa {
+            *walk_ops += 1;
+            if (*walk_ops).is_multiple_of(32) && !poll(1) {
+                return None;
+            }
+            if let Ok(idx) = g.binary_search_by_key(&s, |&(r, _)| r) {
+                let (_, rep) = g[idx];
+                if a_first.is_none() {
+                    a_first = Some((s, rep));
+                } else {
+                    a_second = true;
+                }
+                if rep && sb.binary_search(&s).is_ok() {
+                    return Some(true);
+                }
+                if a_second {
+                    break;
+                }
+            }
+        }
+        let Some((af, af_rep)) = a_first else {
+            return Some(false);
+        };
+        for &s in sb {
+            *walk_ops += 1;
+            if (*walk_ops).is_multiple_of(32) && !poll(1) {
+                return None;
+            }
+            if g.binary_search_by_key(&s, |&(r, _)| r).is_ok() && (s != af || a_second || af_rep) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Returns `Some(true)` if any group in `bg.role_disjoint` has two distinct positions hit by
+/// `sa` and `sb` (including `sa == sb` for self-disjoint roles), polling `hooks` and
+/// returning `None` if stopped.
+fn supers_disjoint_polled(
+    sa: &[Role],
+    sb: &[Role],
+    bg: &QcrBackground,
+    walk_ops: &mut usize,
+    hooks: &mut HookTracker<'_>,
+) -> Option<bool> {
+    for g in &bg.role_disjoint {
+        *walk_ops += 1;
+        if (*walk_ops).is_multiple_of(32) && hooks.poll(1) {
+            return None;
+        }
+        if group_disjoint_hit(sa, sb, g, walk_ops, |u| !hooks.poll(u))? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Solves a local system of qualified cardinality restrictions over disjoint Venn regions.
@@ -4064,16 +4169,8 @@ fn solve_qcr_tracked(
                     return Some(true);
                 }
             }
-            for &(p, q) in &bg.role_disjoint {
-                *walk_ops += 1;
-                if (*walk_ops).is_multiple_of(32) && hooks.poll(1) {
-                    return None;
-                }
-                if (sa.binary_search(&p).is_ok() && sb.binary_search(&q).is_ok())
-                    || (sa.binary_search(&q).is_ok() && sb.binary_search(&p).is_ok())
-                {
-                    return Some(true);
-                }
+            if supers_disjoint_polled(sa, sb, bg, walk_ops, hooks)? {
+                return Some(true);
             }
             if let Some(wg) = extra.witness_graph {
                 for &(i, j) in &wg.edges {
@@ -4558,11 +4655,18 @@ fn build_role_masks(
     }
 
     // Disjoint role pairs within `roles`, inheriting disjointness from ALL superroles
-    // (including `i == j` when a single role inherits two mutually disjoint superroles!).
+    // (including `i == j` when a single role inherits two mutually disjoint superroles or a
+    // repeated group member, and off-component disjoint superroles).
     let mut local_rdis: Vec<(usize, usize)> = Vec::new();
+    let mut walk_ops = 0usize;
     for i in 0..nr {
         for j in i..nr {
-            if supers_disjoint(&full_supers[i], &full_supers[j], bg) {
+            let Some(disj) =
+                supers_disjoint_polled(&full_supers[i], &full_supers[j], bg, &mut walk_ops, hooks)
+            else {
+                return RoleMaskBuild::Stopped;
+            };
+            if disj {
                 if local_rdis.len() == local_rdis.capacity() {
                     let grow = local_rdis
                         .capacity()
@@ -8916,7 +9020,7 @@ impl CardIx {
     pub(crate) fn build_admitted<E>(
         card: &CardAx,
         role_supers: &[Vec<Role>],
-        role_disjoint: &[(Role, Role)],
+        role_disjoint: &RoleDisjointIndex,
         role_ranges: &[Option<Ex>],
         told_subs: &[(Ex, Ex)],
         disjoint_sets: &[Vec<Ex>],
@@ -9098,53 +9202,44 @@ impl CardIx {
             }
         }
 
-        // Collect disjoint role pairs and propagate inherited superrole disjointness down
-        // to every pair `(u, v)` of tracked roles (including `u == v` for self-disjoint roles),
-        // admitting buffer growth BEFORE pushing so quadratic role-pair blowups refuse cleanly.
-        let base_count = role_disjoint
-            .iter()
-            .filter(|(a, b)| tracked_roles.contains(a) && tracked_roles.contains(b))
-            .count();
-        take_scratch(
-            base_count
-                .saturating_mul(size_of::<(Role, Role)>())
-                .saturating_mul(2),
-            admit,
-        )?;
-        let mut base_rdis: Vec<(Role, Role)> = Vec::with_capacity(base_count);
-        for &(a, b) in role_disjoint {
-            if tracked_roles.contains(&a) && tracked_roles.contains(&b) {
-                base_rdis.push((a, b));
-            }
-        }
-        let mut rdis: Vec<(Role, Role)> = Vec::with_capacity(base_count);
-        rdis.extend_from_slice(&base_rdis);
-        if !base_rdis.is_empty() {
-            take_scratch(tracked_roles.len().saturating_mul(size_of::<Role>()), admit)?;
-            let tracked_vec: Vec<Role> = tracked_roles.iter().copied().collect();
-            for &u in &tracked_vec {
-                let su = &role_supers_map[&u];
-                for &v in &tracked_vec {
-                    tick(1)?;
-                    let sv = &role_supers_map[&v];
-                    let inherits = base_rdis.iter().any(|&(p, q)| {
-                        (su.binary_search(&p).is_ok() && sv.binary_search(&q).is_ok())
-                            || (su.binary_search(&q).is_ok() && sv.binary_search(&p).is_ok())
-                    });
-                    if inherits {
-                        if rdis.len() == rdis.capacity() {
-                            let next_cap = rdis.capacity().saturating_mul(2).max(16);
-                            let grow = next_cap.saturating_mul(size_of::<(Role, Role)>());
-                            take_scratch(grow, admit)?;
-                        }
-                        rdis.push((u, v));
-                    }
+        // Project declared role disjointness groups onto the tracked superrole closure,
+        // keeping multiplicity and dropping groups with `< 2` surviving positions.
+        let mut rdis: Vec<RoleDisjointGroup> = Vec::new();
+        for group in role_disjoint.groups() {
+            tick(1 + group.len())?;
+            let mut surviving = 0usize;
+            let mut positions = 0usize;
+            for &(r, rep) in group {
+                if tracked_roles.contains(&r) {
+                    surviving += 1;
+                    positions += if rep { 2 } else { 1 };
                 }
             }
-            rdis.sort_unstable();
+            if positions < 2 {
+                continue;
+            }
+            let inner_bytes = surviving.saturating_mul(size_of::<(Role, bool)>());
+            let outer_grow = if rdis.len() == rdis.capacity() {
+                rdis.capacity()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(size_of::<RoleDisjointGroup>())
+            } else {
+                0
+            };
+            take_scratch(inner_bytes.saturating_add(outer_grow), admit)?;
+            let mut kept: RoleDisjointGroup = Vec::with_capacity(surviving);
+            for &(r, rep) in group {
+                if tracked_roles.contains(&r) {
+                    kept.push((r, rep));
+                }
+            }
+            rdis.push(kept);
+        }
+        if rdis.len() > 1 {
+            super::dl_rules::sort_polled(&mut rdis, tick)?;
             rdis.dedup();
         }
-        drop(base_rdis);
 
         // Build adjacency of told subsumptions and conjunction projections (forward and reverse).
         let adj_est = hash_table_bytes(
@@ -10121,8 +10216,11 @@ impl CardIx {
                 return Ok(false);
             }
         }
-        if !slice_eq_poll(&self.bg.role_disjoint, &other.bg.role_disjoint, tick)? {
-            return Ok(false);
+        for (ga, gb) in self.bg.role_disjoint.iter().zip(&other.bg.role_disjoint) {
+            tick(1)?;
+            if !slice_eq_poll(ga, gb, tick)? {
+                return Ok(false);
+            }
         }
         for ((ar, af), (br, bf)) in self.bg.role_ranges.iter().zip(&other.bg.role_ranges) {
             tick(1)?;
@@ -10346,8 +10444,7 @@ mod tests {
         bg.role_supers.insert(0, vec![0, 2]);
         bg.role_supers.insert(1, vec![1, 2]);
         bg.role_supers.insert(2, vec![2]);
-        bg.role_disjoint.push((0, 1));
-        bg.role_disjoint.push((1, 0));
+        bg.role_disjoint.push(vec![(0, false), (1, false)]);
 
         let a = FillerExpr::Atom(0);
         // >= 60_000 s.A, >= 50_000 t.A, <= 109_999 r.A => UNSAT (60k + 50k > 109,999).
@@ -10657,7 +10754,7 @@ mod tests {
         bg.role_supers.insert(0, vec![0, 2, 3]);
         bg.role_supers.insert(1, vec![1, 2, 4]);
         bg.role_supers.insert(2, vec![2]);
-        bg.role_disjoint.push((3, 4));
+        bg.role_disjoint.push(vec![(3, false), (4, false)]);
         let cons = [
             CardConstraint {
                 role: 0,
@@ -10895,12 +10992,24 @@ mod tests {
             .collect();
         let nom = FxHashSet::default();
 
+        let rdis_ix = RoleDisjointIndex::build(
+            &[vec![(0, false), (1, false)]],
+            &supers,
+            &[],
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+
         // 1. Immediate refusal on first admission request must happen before ANY heap growth.
         let (res, peak_before_first) = measure(|| {
             CardIx::build_admitted(
                 &card,
                 &supers,
-                &[(0, 1)],
+                &rdis_ix,
                 &[],
                 &[],
                 &[],
@@ -10920,16 +11029,56 @@ mod tests {
             peak_before_first.peak
         );
 
-        // 2. Cap below quadratic inherited role-disjointness pair table (250k pairs * 8 B = 2 MiB)
-        //    must refuse BEFORE materializing the table with zero unadmitted overrun.
-        let cap = 128 * 1024usize;
+        // 2. Factored disjointness groups fit cleanly under 128 KiB (no 2 MiB quadratic
+        //    role-pair blowup), and a tight cap below the linear role-superrole tables still
+        //    refuses cleanly with zero unadmitted overrun.
+        let loose_cap = 128 * 1024usize;
+        let mut held = 0usize;
+        admit_begin();
+        let (ok_res, ok_peak) = measure(|| {
+            CardIx::build_admitted(
+                &card,
+                &supers,
+                &rdis_ix,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &nom,
+                64,
+                &mut |_| Ok(()),
+                &mut |bytes, grow| {
+                    if grow {
+                        let next = held.saturating_add(bytes);
+                        if next > loose_cap {
+                            return Err(());
+                        }
+                        held = next;
+                        admit_add(bytes as isize);
+                    } else {
+                        held = held.saturating_sub(bytes);
+                        admit_add(-(bytes as isize));
+                    }
+                    Ok(())
+                },
+            )
+        });
+        let (_admitted_ok, over_ok) = admit_end();
+        let (built, _) = ok_res.expect("factored groups must fit under 128 KiB cap");
+        assert_eq!(built.bg.role_disjoint, vec![vec![(0, false), (1, false)]]);
+        assert!(ok_peak.peak <= loose_cap);
+        assert_eq!(over_ok, 0);
+
+        let cap = 2 * 1024usize;
         let mut held = 0usize;
         admit_begin();
         let (capped_res, capped_peak) = measure(|| {
             CardIx::build_admitted(
                 &card,
                 &supers,
-                &[(0, 1)],
+                &rdis_ix,
                 &[],
                 &[],
                 &[],
@@ -10958,7 +11107,7 @@ mod tests {
         let (_admitted, over) = admit_end();
         assert!(
             capped_res.is_err(),
-            "tight cap {cap} must refuse before 2 MiB quadratic role-pair growth"
+            "tight cap {cap} must refuse before exceeding budget"
         );
         assert!(
             capped_peak.peak <= cap,
@@ -12080,6 +12229,130 @@ mod tests {
         assert!(
             u_ticks < width,
             "wide universal filler must cancel mid-filler ({u_ticks} vs {width})"
+        );
+    }
+
+    #[test]
+    fn factored_qcr_self_disjoint_repeated_and_off_component_superroles() {
+        // 1. Self-disjoint role via repeated member `[(3, true)]` inherited by role 0 (`0 ⊑ 3`).
+        let mut bg_rep = QcrBackground::default();
+        bg_rep.role_supers.insert(0, vec![0, 3]);
+        bg_rep.role_supers.insert(3, vec![3]);
+        bg_rep.role_disjoint.push(vec![(3, true)]);
+        let cons_self = [CardConstraint {
+            role: 0,
+            filler: FillerExpr::Top,
+            kind: CardKind::Min,
+            n: 1,
+        }];
+        assert_eq!(
+            solve_qcr(&cons_self, &[], &bg_rep, SolveBudget::default(), &|| false),
+            QcrOutcome::Unsat,
+            "role below a repeated disjointness group member is self-disjoint (empty)"
+        );
+
+        // 2. Self-disjoint role via two distinct off-component superroles in one group.
+        let mut bg_two = QcrBackground::default();
+        bg_two.role_supers.insert(0, vec![0, 10, 11]);
+        bg_two.role_supers.insert(10, vec![10]);
+        bg_two.role_supers.insert(11, vec![11]);
+        bg_two
+            .role_disjoint
+            .push(vec![(10, false), (11, false), (12, false)]);
+        assert_eq!(
+            solve_qcr(&cons_self, &[], &bg_two, SolveBudget::default(), &|| false),
+            QcrOutcome::Unsat,
+            "role below two distinct members of one disjointness group is self-disjoint"
+        );
+
+        // 3. Wide-fan projection in CardIx::build_admitted: Disjoint(L, R) with 200 subroles
+        //    under L and 200 under R keeps only the single projected group [(L, false), (R, false)]
+        //    (no 200x200 quadratic base_rdis expansion).
+        let l: Role = 400;
+        let r: Role = 401;
+        let top_r: Role = 402;
+        let mut sup: Vec<Vec<Role>> = vec![Vec::new(); 403];
+        for i in 0..200 as Role {
+            sup[i as usize] = vec![i, l, top_r];
+            sup[(200 + i) as usize] = vec![200 + i, r, top_r];
+        }
+        sup[l as usize] = vec![l, top_r];
+        sup[r as usize] = vec![r, top_r];
+        sup[top_r as usize] = vec![top_r];
+        let rdis_ix = RoleDisjointIndex::build(
+            &[vec![(l, false), (r, false)]],
+            &sup,
+            &[],
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let mut premises = Vec::new();
+        for i in 0..200 as Role {
+            premises.push(CardPremise {
+                holder: 10 + i,
+                role: i,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 2,
+            });
+            premises.push(CardPremise {
+                holder: 210 + i,
+                role: 200 + i,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 2,
+            });
+        }
+        let card_ax = CardAx {
+            premises,
+            ..CardAx::default()
+        };
+        let (built, _) = CardIx::build_admitted(
+            &card_ax,
+            &sup,
+            &rdis_ix,
+            &vec![None; 403],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &FxHashSet::default(),
+            1,
+            &mut |_| Ok::<(), crate::classify::index::Halt>(()),
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(built.bg.role_disjoint.len(), 1);
+        assert_eq!(built.bg.role_disjoint[0], vec![(l, false), (r, false)]);
+        // Verify QCR solver still detects disjointness between subrole 0 and subrole 200 via L/R.
+        let qcr_cons = [
+            CardConstraint {
+                role: 0,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 5,
+            },
+            CardConstraint {
+                role: 200,
+                filler: FillerExpr::Top,
+                kind: CardKind::Min,
+                n: 5,
+            },
+            CardConstraint {
+                role: top_r,
+                filler: FillerExpr::Top,
+                kind: CardKind::Max,
+                n: 9,
+            },
+        ];
+        assert_eq!(
+            solve_qcr(&qcr_cons, &[], &built.bg, SolveBudget::default(), &|| false),
+            QcrOutcome::Unsat
         );
     }
 }

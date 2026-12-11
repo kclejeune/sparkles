@@ -4052,11 +4052,11 @@ fn on_role<S: Sink>(
                 }
             }
         }
-        for &(a, b) in &dx.rdis {
-            if !dx.sub(ix, s, a) {
-                continue;
-            }
+        if !dx.rdis.is_empty() && dx.rdis.participates(s) {
             for &i in r.roles_of.get(&u).into_iter().flatten() {
+                if !meter.read(1, &*out) {
+                    return false;
+                }
                 let c = &x.store.clauses[i as usize];
                 if x.store.is_dead(i as usize) {
                     continue;
@@ -4082,24 +4082,30 @@ fn on_role<S: Sink>(
                     }
                     let (ends, n) = from(lv, inv);
                     for &(w, t, g) in &ends[..n] {
-                        if w == u
-                            && g == f
-                            && dx.sub(ix, t, b)
-                            && !put_with_fact_parts_admitted(
-                                ix,
-                                st,
-                                out,
-                                found,
-                                ground,
-                                c.fact,
-                                prem,
-                                c.c.body(),
-                                c.c.head(),
-                                Some(l),
-                                None,
-                            )
-                        {
-                            return false;
+                        if w == u && g == f {
+                            let Some(is_clash) = dx
+                                .rdis
+                                .clashes_polled(s, t, |units| meter.read(units, &*out))
+                            else {
+                                return false;
+                            };
+                            if is_clash
+                                && !put_with_fact_parts_admitted(
+                                    ix,
+                                    st,
+                                    out,
+                                    found,
+                                    ground,
+                                    c.fact,
+                                    prem,
+                                    c.c.body(),
+                                    c.c.head(),
+                                    Some(l),
+                                    None,
+                                )
+                            {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -11630,7 +11636,9 @@ pub(super) mod tests {
             self.ax.disjoint.push(classes);
         }
         pub(in crate::classify) fn disjoint_roles(&mut self, a: Role, b: Role) {
-            self.dl.rdis.push((a, b));
+            self.dl
+                .rdis
+                .push(crate::classify::index::role_disjoint_pair(a, b));
         }
         pub(in crate::classify) fn role_sub(&mut self, sub: Role, sup: Role) {
             self.ax.role_subs.push((sub, sup));
@@ -13341,7 +13349,8 @@ pub(super) mod tests {
         let some = s.some(r, e);
         s.sub(na, some);
         s.ax.role_subs.push((r, t));
-        s.dl.rdis.push((r, t));
+        s.dl.rdis
+            .push(crate::classify::index::role_disjoint_pair(r, t));
         let d = saturate_root(s);
         assert!(d.bottom());
     }
@@ -17290,7 +17299,8 @@ pub(super) mod tests {
         let nb = s.ind("b");
         let r = s.role("r");
         let t = s.role("t");
-        s.dl.rdis.push((r, t));
+        s.dl.rdis
+            .push(crate::classify::index::role_disjoint_pair(r, t));
         let d = saturate_seeded(s, None, |ix, _| {
             let (ua, ub) = (c(na, ix), c(nb, ix));
             vec![
@@ -19002,7 +19012,8 @@ pub(super) mod tests {
         let [a, z] = ["A", "Z"].map(|n| s.class(n));
         let r = s.role("s");
         let t = s.role("t");
-        s.dl.rdis.push((r, t));
+        s.dl.rdis
+            .push(crate::classify::index::role_disjoint_pair(r, t));
         let cs = probe_flush(
             s,
             |_| z,

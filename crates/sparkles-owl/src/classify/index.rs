@@ -2220,6 +2220,534 @@ impl CompIndex {
     }
 }
 
+/// One normalized declared object-role disjointness group: sorted unique `(role, repeated)`
+/// entries, where `repeated == true` means the role appeared at least twice in the group
+/// (multiplicity saturates at 2 after mapping to internal roles). Asymmetry of `p` is
+/// represented as `[p, inv(p)]` (or `[(p, true)]` when `p == inv(p)`).
+pub type RoleDisjointGroup = Vec<(Role, bool)>;
+
+/// Builds a normalized two-position role disjointness group for `(a, b)`.
+#[inline]
+pub fn role_disjoint_pair(a: Role, b: Role) -> RoleDisjointGroup {
+    if a == b {
+        vec![(a, true)]
+    } else if a < b {
+        vec![(a, false), (b, false)]
+    } else {
+        vec![(b, false), (a, false)]
+    }
+}
+
+/// Sorts and merges duplicate internal roles in `entries` (saturating multiplicity at 2),
+/// returning `true` when at least two positions survive.
+pub fn normalize_role_disjoint_group(entries: &mut RoleDisjointGroup) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    entries.sort_unstable_by_key(|&(r, _)| r);
+    let mut write = 0usize;
+    for read in 0..entries.len() {
+        let (r, rep) = entries[read];
+        if write > 0 && entries[write - 1].0 == r {
+            entries[write - 1].1 = true;
+        } else {
+            entries[write] = (r, rep);
+            write += 1;
+        }
+    }
+    entries.truncate(write);
+    entries.len() >= 2 || (entries.len() == 1 && entries[0].1)
+}
+
+/// Packed inverted posting entry: `(group_id << 1) | u32::from(repeated)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct GroupHit(u32);
+
+impl GroupHit {
+    #[inline]
+    fn new(group: u32, repeated: bool) -> Self {
+        Self((group << 1) | u32::from(repeated))
+    }
+
+    #[inline]
+    fn group(self) -> u32 {
+        self.0 >> 1
+    }
+
+    #[inline]
+    fn repeated(self) -> bool {
+        (self.0 & 1) != 0
+    }
+}
+
+/// Factored object-role disjointness index over declared groups of `(role, repeated)` entries,
+/// inverted postings from declared roles to groups, and interned superrole projections.
+///
+/// Two concrete roles clash iff their superrole closures hit two distinct positions of one
+/// group (either two different members of the group or one repeated member).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleDisjointIndex {
+    /// Sorted, deduplicated normalized declared groups (inverse-mirrored groups kept separate).
+    groups: Vec<RoleDisjointGroup>,
+    /// Sorted unique declared roles appearing in `groups`.
+    decl_roles: Vec<Role>,
+    /// CSR inverted postings for each declared role `di`:
+    /// `post_hits[post_offs[di]..post_offs[di + 1]]`, sorted ascending by `group_id`.
+    post_offs: Vec<u32>,
+    post_hits: Vec<GroupHit>,
+    /// For each concrete role `r`, its interned projection signature ID onto `decl_roles`
+    /// (`0` = participates in no group). Empty when `groups.is_empty()`.
+    role_sig: Vec<u32>,
+    /// CSR of interned projection signatures (`0` = empty):
+    /// `sig_members[sig_offs[s]..sig_offs[s + 1]]` are sorted indices into `decl_roles`.
+    sig_offs: Vec<u32>,
+    sig_members: Vec<u32>,
+    /// For each signature `s`, whether any role with signature `s` clashes with itself.
+    sig_self_clash: Vec<bool>,
+}
+
+impl RoleDisjointIndex {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    #[inline]
+    pub fn groups(&self) -> &[RoleDisjointGroup] {
+        &self.groups
+    }
+
+    #[inline]
+    pub fn participates(&self, r: Role) -> bool {
+        self.role_sig.get(r as usize).copied().unwrap_or(0) != 0
+    }
+
+    /// Whether concrete role `r` clashes with itself (shared across all roles with the same
+    /// superrole projection).
+    #[inline]
+    pub fn self_clashes(&self, r: Role) -> bool {
+        let sig = self.role_sig.get(r as usize).copied().unwrap_or(0) as usize;
+        self.sig_self_clash.get(sig).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn sig_members(&self, sig: u32) -> &[u32] {
+        let s = sig as usize;
+        if s + 1 >= self.sig_offs.len() {
+            return &[];
+        }
+        &self.sig_members[self.sig_offs[s] as usize..self.sig_offs[s + 1] as usize]
+    }
+
+    #[inline]
+    fn postings(&self, di: u32) -> &[GroupHit] {
+        let d = di as usize;
+        if d + 1 >= self.post_offs.len() {
+            return &[];
+        }
+        &self.post_hits[self.post_offs[d] as usize..self.post_offs[d + 1] as usize]
+    }
+
+    /// Symmetric clash test between concrete roles `r1` and `r2`, polling `poll(units)` over
+    /// traversed postings. Returns `None` if `poll` requests a stop (never turning an
+    /// interrupted lookup into `false`).
+    pub fn clashes_polled(
+        &self,
+        r1: Role,
+        r2: Role,
+        mut poll: impl FnMut(usize) -> bool,
+    ) -> Option<bool> {
+        let s1 = self.role_sig.get(r1 as usize).copied().unwrap_or(0);
+        if s1 == 0 {
+            return Some(false);
+        }
+        let s2 = self.role_sig.get(r2 as usize).copied().unwrap_or(0);
+        if s2 == 0 {
+            return Some(false);
+        }
+        if s1 == s2 {
+            if !poll(1) {
+                return None;
+            }
+            return Some(
+                self.sig_self_clash
+                    .get(s1 as usize)
+                    .copied()
+                    .unwrap_or(false),
+            );
+        }
+        let m1 = self.sig_members(s1);
+        let m2 = self.sig_members(s2);
+        for &di1 in m1 {
+            let p1 = self.postings(di1);
+            for &di2 in m2 {
+                let p2 = self.postings(di2);
+                if di1 == di2 {
+                    for &h in p1 {
+                        if !poll(1) {
+                            return None;
+                        }
+                        if h.repeated() {
+                            return Some(true);
+                        }
+                    }
+                } else if p1.len().saturating_mul(4) < p2.len() {
+                    for &h in p1 {
+                        if !poll(1) {
+                            return None;
+                        }
+                        if p2.binary_search_by_key(&h.group(), |x| x.group()).is_ok() {
+                            return Some(true);
+                        }
+                    }
+                } else if p2.len().saturating_mul(4) < p1.len() {
+                    for &h in p2 {
+                        if !poll(1) {
+                            return None;
+                        }
+                        if p1.binary_search_by_key(&h.group(), |x| x.group()).is_ok() {
+                            return Some(true);
+                        }
+                    }
+                } else {
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < p1.len() && j < p2.len() {
+                        if !poll(1) {
+                            return None;
+                        }
+                        match p1[i].group().cmp(&p2[j].group()) {
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                            std::cmp::Ordering::Equal => return Some(true),
+                        }
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// Visits every declared partner role `b` that clashes with concrete role `s`, polling
+    /// `poll(units)` over traversed postings and group entries. Returns `None` if `poll`
+    /// stops, `Some(false)` if `cb` stops early, and `Some(true)` on normal completion.
+    #[allow(dead_code)]
+    pub fn for_each_partner_polled(
+        &self,
+        s: Role,
+        mut poll: impl FnMut(usize) -> bool,
+        mut cb: impl FnMut(Role) -> bool,
+    ) -> Option<bool> {
+        let sig = self.role_sig.get(s as usize).copied().unwrap_or(0);
+        if sig == 0 {
+            return Some(true);
+        }
+        for &di in self.sig_members(sig) {
+            let a = self.decl_roles[di as usize];
+            for &hit in self.postings(di) {
+                if !poll(1) {
+                    return None;
+                }
+                for &(b, _) in &self.groups[hit.group() as usize] {
+                    if !poll(1) {
+                        return None;
+                    }
+                    if (b != a || hit.repeated()) && !cb(b) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        Some(true)
+    }
+
+    /// Compares declared groups against `other` with cooperative polling, independent of
+    /// signature numbering.
+    pub fn same_groups_with_stop(
+        &self,
+        other: &Self,
+        ticks: &mut usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<bool> {
+        if self.groups.len() != other.groups.len() {
+            return Some(false);
+        }
+        for (ga, gb) in self.groups.iter().zip(&other.groups) {
+            if tick_changed(ticks, stop) {
+                return None;
+            }
+            if !slice_eq_poll(ga, gb, ticks, stop)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = super::vec_bytes(&self.groups)
+            + super::vec_bytes(&self.decl_roles)
+            + super::vec_bytes(&self.post_offs)
+            + super::vec_bytes(&self.post_hits)
+            + super::vec_bytes(&self.role_sig)
+            + super::vec_bytes(&self.sig_offs)
+            + super::vec_bytes(&self.sig_members)
+            + super::vec_bytes(&self.sig_self_clash);
+        for g in &self.groups {
+            tick(1)?;
+            total = total.saturating_add(super::vec_bytes(g));
+        }
+        Ok(total)
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.groups
+            .iter()
+            .map(|g| size_of::<RoleDisjointGroup>() + g.len() * size_of::<(Role, bool)>())
+            .sum::<usize>()
+            + self.decl_roles.len() * size_of::<Role>()
+            + self.post_offs.len() * size_of::<u32>()
+            + self.post_hits.len() * size_of::<GroupHit>()
+            + self.role_sig.len() * size_of::<u32>()
+            + self.sig_offs.len() * size_of::<u32>()
+            + self.sig_members.len() * size_of::<u32>()
+            + self.sig_self_clash.len() * size_of::<bool>()
+    }
+
+    /// Builds a factored [`RoleDisjointIndex`] from declared `raw_groups`, `sup`, and `inv`.
+    /// Each inverse-mirrored group is kept separate from its original.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build<E>(
+        raw_groups: &[RoleDisjointGroup],
+        sup: &[Vec<Role>],
+        inv: &[Role],
+        memory: Option<&crate::transform::Meter<'_>>,
+        check: &mut impl FnMut(bool) -> Result<(), E>,
+        grow: &mut impl FnMut(usize) -> Result<(), E>,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+        polled_sort: bool,
+    ) -> Result<Self, E> {
+        if raw_groups.is_empty() {
+            return Ok(Self::default());
+        }
+        let mem_grow = |b: usize, check: &mut dyn FnMut(bool) -> Result<(), E>| -> Result<(), E> {
+            if let Some(m) = memory {
+                check(m.grow(b))?;
+            }
+            Ok(())
+        };
+        let mem_free = |b: usize| {
+            if let Some(m) = memory {
+                m.free(b);
+            }
+        };
+
+        let mut groups: Vec<RoleDisjointGroup> = Vec::new();
+        let mut groups_inner_bytes = 0usize;
+        for raw in raw_groups {
+            tick(1 + raw.len())?;
+            let mut g = raw.clone();
+            if normalize_role_disjoint_group(&mut g) {
+                g.shrink_to_fit();
+                let b = size_of::<RoleDisjointGroup>() + g.len() * size_of::<(Role, bool)>();
+                grow(b)?;
+                mem_grow(b, check)?;
+                groups_inner_bytes = groups_inner_bytes.saturating_add(b);
+                groups.push(g);
+            }
+            if !inv.is_empty() {
+                let mut mirrored: RoleDisjointGroup = Vec::new();
+                for &(r, rep) in raw {
+                    if let Some(&ir) = inv.get(r as usize)
+                        && ir != NO_ROLE
+                    {
+                        mirrored.push((ir, rep));
+                    }
+                }
+                if normalize_role_disjoint_group(&mut mirrored) {
+                    mirrored.shrink_to_fit();
+                    let b =
+                        size_of::<RoleDisjointGroup>() + mirrored.len() * size_of::<(Role, bool)>();
+                    grow(b)?;
+                    mem_grow(b, check)?;
+                    groups_inner_bytes = groups_inner_bytes.saturating_add(b);
+                    groups.push(mirrored);
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Ok(Self::default());
+        }
+        if polled_sort {
+            super::dl_rules::sort_polled(&mut groups, tick)?;
+        } else {
+            tick(groups.len())?;
+            groups.sort_unstable();
+        }
+        groups.dedup();
+        groups.shrink_to_fit();
+        // `GroupHit` packs `(gid << 1) | rep`, requiring `groups.len() < (1 << 31)`.
+        check(groups.len() < (1usize << 31))?;
+        let _ = groups_inner_bytes;
+
+        // Collect sorted unique declared roles and total postings count.
+        let total_hits: usize = groups.iter().map(Vec::len).sum();
+        let temp_decl_bytes = total_hits.saturating_mul(size_of::<Role>());
+        mem_grow(temp_decl_bytes, check)?;
+        let mut decl_roles: Vec<Role> = Vec::with_capacity(total_hits);
+        for g in &groups {
+            tick(1 + g.len())?;
+            for &(r, _) in g {
+                decl_roles.push(r);
+            }
+        }
+        if polled_sort {
+            super::dl_rules::sort_polled(&mut decl_roles, tick)?;
+        } else {
+            tick(decl_roles.len())?;
+            decl_roles.sort_unstable();
+        }
+        decl_roles.dedup();
+        decl_roles.shrink_to_fit();
+        let decl_bytes = decl_roles.len() * size_of::<Role>();
+        mem_free(temp_decl_bytes.saturating_sub(decl_bytes));
+        grow(decl_bytes)?;
+
+        // Build CSR inverted postings from declared roles to groups.
+        let n = sup.len();
+        let temp_map_bytes = n.saturating_mul(size_of::<u32>());
+        mem_grow(temp_map_bytes, check)?;
+        let mut decl_id_of = vec![u32::MAX; n];
+        for (di, &r) in decl_roles.iter().enumerate() {
+            if (r as usize) < n {
+                decl_id_of[r as usize] = di as u32;
+            }
+        }
+        let counts_bytes = decl_roles.len().saturating_mul(size_of::<u32>());
+        mem_grow(counts_bytes, check)?;
+        let mut post_counts = vec![0u32; decl_roles.len()];
+        for g in &groups {
+            tick(1 + g.len())?;
+            for &(r, _) in g {
+                let di = decl_roles.binary_search(&r).expect("declared role present");
+                post_counts[di] += 1;
+            }
+        }
+        let post_bytes = (decl_roles.len() + 1) * size_of::<u32>()
+            + total_hits.saturating_mul(size_of::<GroupHit>());
+        grow(post_bytes)?;
+        mem_grow(post_bytes, check)?;
+        let mut post_offs = Vec::with_capacity(decl_roles.len() + 1);
+        let mut acc = 0u32;
+        post_offs.push(0);
+        for &c in &post_counts {
+            acc += c;
+            post_offs.push(acc);
+        }
+        let mut post_hits = vec![GroupHit(0); total_hits];
+        let mut cursor = post_offs[..decl_roles.len()].to_vec();
+        for (gid, g) in groups.iter().enumerate() {
+            tick(1 + g.len())?;
+            for &(r, rep) in g {
+                let di = decl_roles.binary_search(&r).expect("declared role present");
+                let pos = &mut cursor[di];
+                post_hits[*pos as usize] = GroupHit::new(gid as u32, rep);
+                *pos += 1;
+            }
+        }
+        drop((post_counts, cursor));
+        mem_free(counts_bytes);
+
+        // Project each concrete role's sup[r] onto decl_roles and intern identical projections.
+        let sig_base_bytes = n.saturating_mul(size_of::<u32>()) + 2 * size_of::<u32>();
+        grow(sig_base_bytes)?;
+        mem_grow(sig_base_bytes, check)?;
+        let mut role_sig = vec![0u32; n];
+        let mut sig_offs: Vec<u32> = vec![0, 0];
+        let mut sig_members: Vec<u32> = Vec::new();
+        let mut intern: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+        let mut intern_bytes = 0usize;
+        let mut proj: Vec<u32> = Vec::new();
+        for (r, sups) in sup.iter().enumerate() {
+            tick(1 + sups.len())?;
+            proj.clear();
+            for &s in sups {
+                if let Some(&di) = decl_id_of.get(s as usize)
+                    && di != u32::MAX
+                {
+                    proj.push(di);
+                }
+            }
+            if !proj.is_empty() {
+                let id = if let Some(&id) = intern.get(proj.as_slice()) {
+                    id
+                } else {
+                    let id = (sig_offs.len() - 1) as u32;
+                    let add_ops = proj.len() * size_of::<u32>() + size_of::<u32>();
+                    grow(add_ops)?;
+                    mem_grow(add_ops, check)?;
+                    sig_members.extend_from_slice(&proj);
+                    sig_offs.push(sig_members.len() as u32);
+                    let map_add = size_of::<(Vec<u32>, u32)>() + proj.len() * size_of::<u32>();
+                    mem_grow(map_add, check)?;
+                    intern_bytes = intern_bytes.saturating_add(map_add);
+                    intern.insert(proj.clone(), id);
+                    id
+                };
+                role_sig[r] = id;
+            }
+        }
+        drop((decl_id_of, intern, proj));
+        mem_free(temp_map_bytes.saturating_add(intern_bytes));
+        sig_offs.shrink_to_fit();
+        sig_members.shrink_to_fit();
+
+        // Compute self-clash once per unique interned signature (shared across concrete roles).
+        let num_sigs = sig_offs.len().saturating_sub(1);
+        let self_clash_bytes = num_sigs.saturating_mul(size_of::<bool>());
+        let seen_group_bytes = groups.len().saturating_mul(size_of::<u32>());
+        grow(self_clash_bytes)?;
+        mem_grow(self_clash_bytes.saturating_add(seen_group_bytes), check)?;
+        let mut sig_self_clash = vec![false; num_sigs];
+        let mut seen_group = vec![0u32; groups.len()];
+        let mut stamp = 0u32;
+        for s in 1..num_sigs {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_group.fill(0);
+                stamp = 1;
+            }
+            let members = &sig_members[sig_offs[s] as usize..sig_offs[s + 1] as usize];
+            let mut clashes = false;
+            'sig: for &di in members {
+                let hits = &post_hits
+                    [post_offs[di as usize] as usize..post_offs[di as usize + 1] as usize];
+                tick(1 + hits.len())?;
+                for &h in hits {
+                    let g = h.group() as usize;
+                    if h.repeated() || seen_group[g] == stamp {
+                        clashes = true;
+                        break 'sig;
+                    }
+                    seen_group[g] = stamp;
+                }
+            }
+            sig_self_clash[s] = clashes;
+        }
+        drop(seen_group);
+        mem_free(seen_group_bytes);
+
+        Ok(Self {
+            groups,
+            decl_roles,
+            post_offs,
+            post_hits,
+            role_sig,
+            sig_offs,
+            sig_members,
+            sig_self_clash,
+        })
+    }
+}
+
 /// The rules of the role hierarchy, the chains and the ranges.
 #[derive(Default, PartialEq)]
 #[cfg_attr(test, derive(Clone))]
@@ -2250,10 +2778,9 @@ pub struct Roles {
     pub any_empty: bool,
     /// for each role, its inverse, [`NO_ROLE`] when the run has none
     pub inv: Vec<Role>,
-    /// pairs of roles that cannot both link one element to another: a role under the
-    /// first and a role under the second between the same pair is a clash, which
-    /// disjoint and asymmetric roles give
-    pub clash: Vec<(Role, Role)>,
+    /// factored object-role disjointness index over declared groups (and separate inverse
+    /// mirrors), which disjoint and asymmetric roles give
+    pub clash: RoleDisjointIndex,
     /// for each role, whether its chains compose left-linearly
     /// ([`Roles::finish_chains`], roadmap item 956)
     pub linear: Vec<bool>,
@@ -2266,7 +2793,7 @@ impl Roles {
     /// The bytes the tables take, roughly, polling `tick` across each per-role table walk.
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         let mut total = super::vec_bytes(&self.inv)
-            + super::vec_bytes(&self.clash)
+            + self.clash.bytes_poll(tick)?
             + self.right.len()
             + self.left.len()
             + super::vec_bytes(&self.reflexive)
@@ -2301,6 +2828,7 @@ impl Roles {
                 .sum::<usize>()
             + self.empty.len()
             + self.linear.len()
+            + self.clash.logical_bytes()
     }
 
     /// The functional superroles of a data role, itself included.
@@ -2528,12 +3056,15 @@ impl Roles {
         self.inv.get(r as usize).copied().filter(|&i| i != NO_ROLE)
     }
 
-    /// Whether two roles between the same pair of elements, both read from the first
-    /// element to the second, contradict a disjointness or an asymmetry.
-    pub fn clashes(&self, r1: Role, r2: Role) -> bool {
-        self.clash
-            .iter()
-            .any(|&(s, t)| self.sub(r1, s) && self.sub(r2, t))
+    /// Polled role-disjointness clash test (symmetric), propagating cancellation as `None`.
+    #[inline]
+    pub fn clashes_polled(
+        &self,
+        r1: Role,
+        r2: Role,
+        poll: impl FnMut(usize) -> bool,
+    ) -> Option<bool> {
+        self.clash.clashes_polled(r1, r2, poll)
     }
 }
 
@@ -4147,7 +4678,7 @@ impl Index {
             || b.empty.len() < a.empty.len()
             || b.linear.len() < a.linear.len()
             || b.inv.len() < a.inv.len()
-            || a.clash.len() != b.clash.len()
+            || a.clash.groups().len() != b.clash.groups().len()
             || old.selfs.len() != self.selfs.len()
             || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
             || old.dt.is_some() != self.dt.is_some()
@@ -4270,7 +4801,7 @@ impl Index {
         if !slice_eq_poll(&a.empty, &b.empty[..a.empty.len()], &mut ticks, stop)?
             || !slice_eq_poll(&a.linear, &b.linear[..a.linear.len()], &mut ticks, stop)?
             || !slice_eq_poll(&a.inv, &b.inv[..a.inv.len()], &mut ticks, stop)?
-            || !slice_eq_poll(&a.clash, &b.clash, &mut ticks, stop)?
+            || !a.clash.same_groups_with_stop(&b.clash, &mut ticks, stop)?
             || !slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop)?
         {
             return Some(false);
@@ -7870,20 +8401,23 @@ fn roles(
     } else {
         Vec::new()
     };
-    let mut clash = Vec::new();
-    if let Some(h) = &ax.horn {
-        for &(s, t) in &h.clash {
-            check(memory.push(&mut clash, (s, t)))?;
-            if let (Some(&i), Some(&j)) = (inv.get(s as usize), inv.get(t as usize))
-                && i != NO_ROLE
-                && j != NO_ROLE
-            {
-                check(memory.push(&mut clash, (i, j)))?;
-            }
-        }
-    }
-    clash.sort_unstable();
-    clash.dedup();
+    let clash = if let Some(h) = &ax.horn {
+        let mut check_mut = |ok: bool| check(ok);
+        let mut grow_mut = |b: usize| grow(b);
+        let mut tick_mut = |w: usize| tick(w);
+        RoleDisjointIndex::build(
+            &h.clash,
+            &sup,
+            &inv,
+            Some(&memory),
+            &mut check_mut,
+            &mut grow_mut,
+            &mut tick_mut,
+            assembly.is_some(),
+        )?
+    } else {
+        RoleDisjointIndex::default()
+    };
     let mut roles = Roles {
         sup,
         comp,
@@ -7902,7 +8436,8 @@ fn roles(
     };
     if !roles.clash.is_empty() {
         for r in 0..n as Role {
-            if roles.clashes(r, r) {
+            tick(1)?;
+            if roles.clash.self_clashes(r) {
                 roles.empty[r as usize] = true;
             }
         }
@@ -10881,6 +11416,144 @@ mod comp_factoring_tests {
         assert!(
             comp_2n < 32 * 1024,
             "factored CompIndex at n=500 should be < 32 KiB, got {comp_2n} B"
+        );
+    }
+
+    #[test]
+    fn wide_fan_role_disjointness_stays_linear_and_detects_clashes() {
+        let run_case = |n: usize| -> (usize, usize) {
+            // Horn fixture: L_0..L_{n-1} ⊑ L, R_0..R_{n-1} ⊑ R, Disjoint(L, R),
+            // M ⊑ L_0 and M ⊑ R_0 (self-disjoint -> empty role -> Bad ⊑ owl:Nothing),
+            // plus functional superrole F ⊒ L, R forcing a clash on Good ⊑ ∃L_0.X ⊓ ∃R_0.X ⊓ ≤1 F.⊤.
+            let mut body = String::from(
+                "Prefix(:=<http://ex.org/>)\nOntology(\n\
+                 DisjointObjectProperties(:L :R)\n\
+                 SubObjectPropertyOf(:L :F)\n\
+                 SubObjectPropertyOf(:R :F)\n\
+                 SubObjectPropertyOf(:M :L0)\n\
+                 SubObjectPropertyOf(:M :R0)\n\
+                 SubClassOf(:Bad ObjectSomeValuesFrom(:M :X))\n\
+                 SubClassOf(:Good ObjectIntersectionOf(\
+                     ObjectSomeValuesFrom(:L0 :X) \
+                     ObjectSomeValuesFrom(:R0 :X) \
+                     ObjectMaxCardinality(1 :F owl:Thing)))\n",
+            );
+            for i in 0..n {
+                body.push_str(&format!("SubObjectPropertyOf(:L{i} :L)\n"));
+                body.push_str(&format!("SubObjectPropertyOf(:R{i} :R)\n"));
+            }
+            body.push(')');
+            let doc = ofn_read::parse(&body).unwrap();
+            let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let mut rest = Vec::new();
+            for k in &kinds {
+                if normalize(k, &mut it, &mut ax).is_some() {
+                    rest.push(*k);
+                }
+            }
+            let _ =
+                super::super::horn::normalize(&rest, &mut it, &mut ax, None, &|| false).unwrap();
+            let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+            let res = Classifier::of(&doc.axioms)
+                .classify(&Limits::default())
+                .unwrap();
+            let bad = Class(crate::model::Iri::new("http://ex.org/Bad").unwrap());
+            let good = Class(crate::model::Iri::new("http://ex.org/Good").unwrap());
+            let nothing = Class::nothing();
+            assert!(
+                res.taxonomy.is_subclass(&bad, &nothing),
+                "n={n}: self-disjoint role M must make Bad unsatisfiable"
+            );
+            assert!(
+                res.taxonomy.is_subclass(&good, &nothing),
+                "n={n}: L0/R0 clash under <=1 F must make Good unsatisfiable"
+            );
+            (ix.roles.clash.logical_bytes(), ix.roles.logical_bytes())
+        };
+
+        let (clash_n, roles_n) = run_case(200);
+        let (clash_2n, roles_2n) = run_case(400);
+        assert!(
+            clash_2n * 10 <= clash_n * 25,
+            "RoleDisjointIndex logical bytes grew super-linearly: n=200 -> {clash_n} B, n=400 -> {clash_2n} B"
+        );
+        assert!(
+            roles_2n * 10 <= roles_n * 25,
+            "Roles logical bytes grew super-linearly: n=200 -> {roles_n} B, n=400 -> {roles_2n} B"
+        );
+        assert!(
+            clash_2n < 32 * 1024,
+            "factored RoleDisjointIndex at n=400 should be < 32 KiB, got {clash_2n} B"
+        );
+    }
+
+    #[test]
+    fn role_disjoint_diagonal_collapse_and_cancellation_propagation() {
+        // 1. Diagonal collapse in Tier D:
+        //    - AsymmetricObjectProperty(:asym) collapses :asym and inv(:asym) to SelfLoop(:asym) ⊑ ⊥.
+        //    - DisjointObjectProperties(:rep :rep :other) collapses repeated :rep to SelfLoop(:rep) ⊑ ⊥.
+        //    - Wide DisjointObjectProperties(:d0 .. :d99) projects to a single ax.disjoint group (linear).
+        let mut body = String::from(
+            "Prefix(:=<http://ex.org/>)\nOntology(\n\
+             SubClassOf(:Trigger ObjectUnionOf(:U1 :U2))\n\
+             AsymmetricObjectProperty(:asym)\n\
+             SubClassOf(:HasAsym ObjectHasSelf(:asym))\n\
+             DisjointObjectProperties(:rep :rep :other)\n\
+             SubClassOf(:HasRep ObjectHasSelf(:rep))\n\
+             DisjointObjectProperties(",
+        );
+        for i in 0..100 {
+            body.push_str(&format!(":d{i} "));
+        }
+        body.push_str(
+            ")\n\
+             SubClassOf(:BothSelf ObjectIntersectionOf(ObjectHasSelf(:d0) ObjectHasSelf(:d99)))\n)",
+        );
+        let doc = ofn_read::parse(&body).unwrap();
+        let res = Classifier::of(&doc.axioms)
+            .classify(&Limits::default())
+            .unwrap();
+        let nothing = Class::nothing();
+        for name in ["HasAsym", "HasRep", "BothSelf"] {
+            let c = Class(crate::model::Iri::new(format!("http://ex.org/{name}")).unwrap());
+            assert!(
+                res.taxonomy.is_subclass(&c, &nothing),
+                "{name} must be unsatisfiable via diagonal collapse"
+            );
+        }
+
+        // 2. Cancellation during `clashes_polled` propagates `None` (never `Some(false)`).
+        // Put the shared group `(98, 99)` AFTER 40 non-matching groups for both 98 and 99 so
+        // the sorted posting scan traverses misses before reaching the match.
+        let sup: Vec<Vec<Role>> = (0..100 as Role).map(|r| vec![r]).collect();
+        let mut groups = Vec::new();
+        for k in 0..40 as Role {
+            groups.push(role_disjoint_pair(k, 98));
+            groups.push(role_disjoint_pair(40 + k, 99));
+        }
+        groups.push(role_disjoint_pair(98, 99));
+        let idx = RoleDisjointIndex::build(
+            &groups,
+            &sup,
+            &[],
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(idx.clashes_polled(98, 99, |_| true), Some(true));
+        let mut ticks = 0usize;
+        assert_eq!(
+            idx.clashes_polled(98, 99, |w| {
+                ticks += w;
+                ticks < 3
+            }),
+            None,
+            "interrupted clash lookup must return None, never Some(false)"
         );
     }
 }

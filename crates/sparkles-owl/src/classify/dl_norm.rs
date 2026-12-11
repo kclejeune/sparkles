@@ -29,7 +29,10 @@
 
 use super::dl_card::{CardAx, CardKind, CardPremise, CardQuery, CardTarget, FillerExpr};
 use super::horn::RoleBox;
-use super::index::{Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, Role, RoleName, Scope, TOP};
+use super::index::{
+    Axioms, BOTTOM, Ex, Halt, Interner, NO_ROLE, Node, Role, RoleDisjointGroup, RoleName, Scope,
+    TOP, role_disjoint_pair,
+};
 use crate::model::*;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -51,7 +54,8 @@ pub struct DlAx {
     /// the at-most restrictions `M ⊑ ≤n S.B`: the holder M, n, S and B, ⊤ when unqualified
     pub atmost: Vec<(Ex, u32, Role, Ex)>,
     /// the pairs of disjoint roles
-    pub rdis: Vec<(Role, Role)>,
+    /// declared groups of disjoint object roles (asymmetry represented as `[p, inv(p)]`)
+    pub rdis: Vec<RoleDisjointGroup>,
     /// Simple irreflexive roles whose loops the rooted rules check.
     pub irreflexive: Vec<Role>,
     /// whether the run takes a number restriction, so that successors can be equal
@@ -111,7 +115,7 @@ impl DlAx {
             + super::saturate::table_bytes(self.hyp.capacity(), 8)
             + self.clauses.capacity() * std::mem::size_of::<(Vec<Ex>, Vec<Ex>)>()
             + self.atmost.capacity() * 16
-            + self.rdis.capacity() * 8
+            + self.rdis.capacity() * std::mem::size_of::<RoleDisjointGroup>()
             + self.irreflexive.capacity() * size_of::<Role>()
             + self.ne.capacity() * std::mem::size_of::<(Ex, Vec<Ex>)>()
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
@@ -128,6 +132,13 @@ impl DlAx {
         for (b, h) in &self.clauses {
             tick(1)?;
             total += (b.capacity() + h.capacity()) * 4;
+        }
+        for g in &self.rdis {
+            tick(1)?;
+            total = total.saturating_add(
+                g.capacity()
+                    .saturating_mul(std::mem::size_of::<(Role, bool)>()),
+            );
         }
         for (_, es) in &self.ne {
             tick(1)?;
@@ -158,7 +169,14 @@ impl DlAx {
                 .sum::<usize>()
             + super::saturate::table_bytes(self.hyp.len(), 8)
             + self.atmost.len() * 16
-            + self.rdis.len() * 8
+            + self
+                .rdis
+                .iter()
+                .map(|g| {
+                    std::mem::size_of::<RoleDisjointGroup>()
+                        + g.len() * std::mem::size_of::<(Role, bool)>()
+                })
+                .sum::<usize>()
             + self.irreflexive.len() * size_of::<Role>()
             + self.ne.len() * std::mem::size_of::<(Ex, Vec<Ex>)>()
             + self.ne.iter().map(|(_, es)| es.len() * 4).sum::<usize>()
@@ -367,7 +385,7 @@ struct Out {
     chains: Vec<(Vec<Role>, Role)>,
     clauses: Vec<(Vec<Ex>, Vec<Ex>)>,
     atmost: Vec<(Ex, u32, Role, Ex)>,
-    rdis: Vec<(Role, Role)>,
+    rdis: Vec<RoleDisjointGroup>,
     /// the irreflexive roles, which must be simple
     irreflexive: Vec<Role>,
     reflexive: Vec<Role>,
@@ -557,6 +575,14 @@ impl Out {
         self.lazy.push(ax);
     }
 
+    fn push_rdis(&mut self, g: RoleDisjointGroup) {
+        self.inner_bytes = self.inner_bytes.saturating_add(
+            g.capacity()
+                .saturating_mul(std::mem::size_of::<(Role, bool)>()),
+        );
+        self.rdis.push(g);
+    }
+
     fn push_card_premise(&mut self, p: CardPremise) {
         self.inner_bytes = self.inner_bytes.saturating_add(p.filler.bytes());
         self.card_premises.push(p);
@@ -588,7 +614,7 @@ impl Out {
             + self.chains.capacity() * 32
             + self.clauses.capacity() * 48
             + self.atmost.capacity() * 16
-            + self.rdis.capacity() * 8
+            + self.rdis.capacity() * std::mem::size_of::<RoleDisjointGroup>()
             + self.irreflexive.capacity() * 4
             + self.reflexive.capacity() * 4
             + self.ne.capacity() * 32
@@ -671,6 +697,10 @@ impl Out {
         for (_, _, _, _, head) in &self.lazy {
             tick(1)?;
             total += head.capacity() * 4;
+        }
+        for g in &self.rdis {
+            tick(1)?;
+            total = total.saturating_add(g.capacity() * std::mem::size_of::<(Role, bool)>());
         }
         for p in &self.card_premises {
             tick(1)?;
@@ -3947,26 +3977,43 @@ impl Norm<'_, '_> {
                 self.record_card_premise(m, r, None, CardKind::Max, 1)?;
             }
             K::DisjointObjectProperties(ps) => {
-                let other_bytes = self
-                    .out
-                    .bytes_fast()
-                    .saturating_sub(self.out.rdis.capacity() * 8);
+                let existing_bytes = self.out.bytes_fast();
+                let out_len = self.out.rdis.len();
+                let out_cap = self.out.rdis.capacity();
                 let inverse = &mut self.out.inverse;
-                super::horn::emit_role_pairs(
+                if let Some(group) = super::horn::emit_role_disjoint_group(
                     ps.as_slice(),
-                    false,
                     self.it,
                     |it, p| role_in(it, inverse, p),
-                    &mut self.out.rdis,
-                    other_bytes,
+                    existing_bytes,
+                    out_len,
+                    out_cap,
                     self.budget.as_deref_mut(),
                     self.stop,
                     &mut self.halt,
-                )?;
+                )? {
+                    self.out.push_rdis(group);
+                }
             }
             K::AsymmetricObjectProperty(p) => {
                 let (r, i) = (self.role(p)?, self.role(&p.inverse())?);
-                self.out.rdis.push((r, i));
+                let g = role_disjoint_pair(r, i);
+                if let Some(b) = self.budget.as_deref_mut() {
+                    let g_bytes = g
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(Role, bool)>());
+                    let outer_grow = vec_grow_for(&self.out.rdis, 1).unwrap_or(usize::MAX);
+                    let extra = self
+                        .out
+                        .bytes_fast()
+                        .saturating_add(g_bytes)
+                        .saturating_add(outer_grow);
+                    if let Err(h) = b.check(self.it, extra) {
+                        self.halt = Some(h);
+                        return Err("memory budget exceeded");
+                    }
+                }
+                self.out.push_rdis(g);
             }
             K::IrreflexiveObjectProperty(p) if self.rooted => {
                 // A role and its inverse have the same loops. This declaration
@@ -4706,7 +4753,7 @@ fn normalize_within(
         || all
             .rdis
             .iter()
-            .any(|&(a, b)| !rb.simple(a) || !rb.simple(b))
+            .any(|g| g.iter().any(|&(r, _)| !rb.simple(r)))
         || all.irreflexive.iter().any(|&r| !rb.simple(r));
     if non_simple && !diagonals {
         return Ok(None);
@@ -6603,6 +6650,8 @@ fn count_reaches_diagonal(
 struct DiagonalRules<'a> {
     it: &'a mut Interner,
     subs: &'a mut Vec<(Ex, Ex)>,
+    disjoint: &'a mut Vec<Vec<Ex>>,
+    disjoint_inner: usize,
     inv: &'a [Role],
     limit: Option<usize>,
     baseline: usize,
@@ -6636,9 +6685,18 @@ impl DiagonalRules<'_> {
             }
             Ok(())
         };
+        let mut disjoint_inner = 0usize;
+        if limit.is_some() {
+            for d in &ax.disjoint {
+                tick(1)?;
+                disjoint_inner = disjoint_inner.saturating_add(24 + d.capacity() * 4);
+            }
+        }
         let baseline = if limit.is_some() {
             ax.bytes_poll(&mut tick)?
                 .saturating_sub(ax.subs.capacity() * 8)
+                .saturating_sub(ax.disjoint.capacity() * 24)
+                .saturating_sub(disjoint_inner)
                 .saturating_add(out.bytes_poll(&mut tick)?)
                 .saturating_add(super::dl_clause::hash_table_bytes(
                     seen.capacity(),
@@ -6652,6 +6710,8 @@ impl DiagonalRules<'_> {
         let mut rules = DiagonalRules {
             it,
             subs: &mut ax.subs,
+            disjoint: &mut ax.disjoint,
+            disjoint_inner,
             inv,
             limit,
             baseline,
@@ -6686,12 +6746,64 @@ impl DiagonalRules<'_> {
             let d = rules.diagonal(r)?;
             rules.include(d, BOTTOM)?;
         }
-        for &(a, b) in &out.rdis {
-            tick(1)?;
-            let a = rules.diagonal(a)?;
-            let b = rules.diagonal(b)?;
-            let both = rules.both(a, b)?;
-            rules.include(both, BOTTOM)?;
+        for group in &out.rdis {
+            tick(1 + group.len())?;
+            let proj_bytes = group.len().checked_mul(std::mem::size_of::<(Ex, bool)>());
+            rules.check(proj_bytes)?;
+            let mut projected: Vec<(Ex, bool)> = Vec::with_capacity(group.len());
+            let prev_held = rules.held;
+            rules.held = rules.held.saturating_add(
+                projected
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, bool)>()),
+            );
+            for &(r, rep) in group {
+                tick(1)?;
+                let d = rules.diagonal(r)?;
+                projected.push((d, rep));
+            }
+            super::dl_rules::sort_polled(&mut projected, &mut tick)?;
+            let mut write = 0usize;
+            for read in 0..projected.len() {
+                let (d, rep) = projected[read];
+                if write > 0 && projected[write - 1].0 == d {
+                    projected[write - 1].1 = true;
+                } else {
+                    projected[write] = (d, rep);
+                    write += 1;
+                }
+            }
+            projected.truncate(write);
+            let mut non_rep = 0usize;
+            for &(d, rep) in &projected {
+                tick(1)?;
+                if rep {
+                    rules.include(d, BOTTOM)?;
+                } else {
+                    non_rep += 1;
+                }
+            }
+            if non_rep >= 2 {
+                let set_bytes = non_rep.checked_mul(std::mem::size_of::<Ex>());
+                let outer_grow = super::dl_clause::vec_grow_bound(rules.disjoint);
+                rules.check(
+                    set_bytes
+                        .and_then(|s| s.checked_add(24))
+                        .and_then(|s| s.checked_add(outer_grow?)),
+                )?;
+                let mut set: Vec<Ex> = Vec::with_capacity(non_rep);
+                for &(d, rep) in &projected {
+                    if !rep {
+                        set.push(d);
+                    }
+                }
+                rules.disjoint_inner = rules
+                    .disjoint_inner
+                    .saturating_add(24 + set.capacity().saturating_mul(4));
+                rules.disjoint.push(set);
+            }
+            drop(projected);
+            rules.held = prev_held;
         }
         for e in 0..nodes as Ex {
             tick(1)?;
@@ -6773,6 +6885,14 @@ impl DiagonalRules<'_> {
                         .checked_mul(std::mem::size_of::<(Ex, Ex)>())?,
                 )
             })
+            .and_then(|u| {
+                u.checked_add(
+                    self.disjoint
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<Vec<Ex>>())?,
+                )
+            })
+            .and_then(|u| u.checked_add(self.disjoint_inner))
             .and_then(|u| u.checked_add(self.held));
         match used {
             Some(used) if used <= limit => Ok(()),
@@ -8188,6 +8308,8 @@ mod tests {
             .unwrap();
         assert_eq!(taken, vec![true, true]);
         assert_eq!(dl.rdis.len(), 1);
+        assert_eq!(dl.rdis[0].len(), 1);
+        assert!(dl.rdis[0][0].1);
 
         let mut mix_vec = vec![p; 500];
         mix_vec.push(q);
@@ -8198,7 +8320,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(taken, vec![true, true]);
-        assert_eq!(dl.rdis.len(), 2);
+        assert_eq!(dl.rdis.len(), 1);
+        assert_eq!(dl.rdis[0].len(), 2);
+        assert_eq!(dl.rdis[0].iter().filter(|&&(_, rep)| rep).count(), 1);
     }
 
     #[test]
@@ -8220,7 +8344,7 @@ mod tests {
             ..Allowed::default()
         };
 
-        // 1. Stale pre-interning baseline gap in Tier D role pass.
+        // 1. Stale pre-interning baseline gap in Tier D role pass (linear group storage).
         let distinct_400: Vec<ObjectPropertyExpression> = (0..400)
             .map(|i| {
                 ObjectPropertyExpression::Property(ObjectProperty::new(format!(
@@ -8233,8 +8357,8 @@ mod tests {
         let mut ax = Axioms::default();
         it.scope_axiom(&disjoint_400);
         let pre_baseline = it.bytes() + ax.bytes();
-        let pair_bytes = (400usize * 399 / 2) * std::mem::size_of::<(Role, Role)>();
-        let tight_limit = pre_baseline + pair_bytes + 1024;
+        let group_bytes = 400usize * std::mem::size_of::<(Role, bool)>();
+        let tight_limit = pre_baseline + group_bytes + 1024;
         let err = normalize(
             &[&disj, &disjoint_400],
             &mut it,
@@ -8245,7 +8369,7 @@ mod tests {
         );
         assert!(
             matches!(err, Err(Halt::Memory(_))),
-            "expected Halt::Memory in dl_norm when post-interning + scratch + pairs exceed limit, got {:?}",
+            "expected Halt::Memory in dl_norm when post-interning + group exceed limit, got {:?}",
             err.err()
         );
 
@@ -8255,14 +8379,15 @@ mod tests {
             &[&disj, &disjoint_400],
             &mut it_ok,
             &mut ax_ok,
-            Some(pre_baseline + pair_bytes + 512 * 1024),
+            Some(pre_baseline + group_bytes + 512 * 1024),
             &|| false,
             allowed,
         )
         .unwrap()
         .unwrap();
         assert_eq!(taken, vec![true, true]);
-        assert_eq!(dl.rdis.len(), 400 * 399 / 2);
+        assert_eq!(dl.rdis.len(), 1);
+        assert_eq!(dl.rdis[0].len(), 400);
 
         // 2. Cancellation before reserve in Tier D.
         let distinct_20: Vec<ObjectPropertyExpression> = (0..20)
@@ -8349,12 +8474,10 @@ mod tests {
         let mut it = Interner::new();
         let mut ax = Axioms::default();
         let pre_baseline = it.bytes() + ax.bytes();
-        let pair_bytes = (400usize * 399 / 2) * std::mem::size_of::<(Role, Role)>();
+        let group_bytes = 400usize * std::mem::size_of::<(Role, bool)>();
 
-        // 1. Extending `all.rdis` from 79,800 to 159,600 slots (~1.22 MiB) when adding 1 pair
-        // must fail under a budget that fits the first axiom + overhead (~894 KiB) but not the
-        // doubled aggregate buffer.
-        let growth_limit = pre_baseline + pair_bytes + 256 * 1024;
+        // 1. Tight limit below post-interning + group storage fails cleanly.
+        let growth_limit = pre_baseline + group_bytes;
         let err = normalize(
             &[&disj, &disjoint_400, &dup_first],
             &mut it,
@@ -8369,41 +8492,25 @@ mod tests {
             err.err()
         );
 
-        // 2. When the limit allows the doubled aggregate (2 * pair_bytes) + 128 KiB headroom,
-        // a third axiom emitting 19,900 pairs (159,200 bytes) must see the retained 159,600-slot
-        // capacity of `all.rdis` and fail rather than charging only 79,801 slots.
-        let mut it2 = Interner::new();
-        let mut ax2 = Axioms::default();
-        let retained_limit = pre_baseline + 2 * pair_bytes + 128 * 1024;
-        let err2 = normalize(
-            &[&disj, &disjoint_400, &dup_first, &disjoint_200],
-            &mut it2,
-            &mut ax2,
-            Some(retained_limit),
-            &|| false,
-            allowed,
-        );
-        assert!(
-            matches!(err2, Err(Halt::Memory(_))),
-            "expected Halt::Memory when third axiom exceeds budget over retained aggregate capacity, got {:?}",
-            err2.err()
-        );
-
-        // 3. With enough headroom for the retained aggregate + third axiom buffer, all succeed.
+        // 2. With linear headroom (well below the old quadratic pair table), all three groups fit.
         let mut it_ok = Interner::new();
         let mut ax_ok = Axioms::default();
         let (taken, dl) = normalize(
             &[&disj, &disjoint_400, &dup_first, &disjoint_200],
             &mut it_ok,
             &mut ax_ok,
-            Some(pre_baseline + 3 * pair_bytes + 512 * 1024),
+            Some(pre_baseline + 512 * 1024),
             &|| false,
             allowed,
         )
         .unwrap()
         .unwrap();
         assert_eq!(taken, vec![true, true, true, true]);
-        assert_eq!(dl.rdis.len(), 400 * 399 / 2 + 1 + 200 * 199 / 2);
+        assert_eq!(dl.rdis.len(), 3);
+        assert_eq!(dl.rdis[0].len(), 400);
+        assert_eq!(dl.rdis[1].len(), 1);
+        assert!(dl.rdis[1][0].1);
+        assert_eq!(dl.rdis[2].len(), 200);
     }
 
     #[test]
@@ -9452,7 +9559,7 @@ mod tests {
         a.push_ne(11, vec![12, 13, 14, 15]);
         a.push_lazy((Some(16), 2, 0, 17, vec![18, 19]));
         a.atmost.push((20, 1, 0, TOP));
-        a.rdis.push((0, 1));
+        a.push_rdis(role_disjoint_pair(0, 1));
         a.irreflexive.push(0);
         a.reflexive.push(1);
         a.least.push((22, 23, 2, 0, TOP));
@@ -9472,7 +9579,7 @@ mod tests {
         for i in 0..32u32 {
             b.push_ne(100 + i, vec![200 + i, 300 + i, 400 + i]);
             b.push_lazy((None, 1, 0, TOP, vec![500 + i]));
-            b.rdis.push((i, i + 1));
+            b.push_rdis(role_disjoint_pair(i, i + 1));
         }
         assert_eq!(b.bytes_fast(), b.bytes());
 
