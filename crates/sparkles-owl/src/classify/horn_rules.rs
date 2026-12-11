@@ -1711,13 +1711,18 @@ fn merge_all<S: Sink>(
         .collect();
     if !roles.clash.is_empty() {
         let mut work = 0usize;
+        let mut poll = |w: usize| {
+            let before = work;
+            work = work.saturating_add(w);
+            before / POLL == work / POLL || out.go_on()
+        };
         for (i, &(r1, _)) in links.iter().enumerate() {
             for &(r2, _) in &links[..i] {
+                if !poll(1) {
+                    return false;
+                }
                 if r1 != r2 {
-                    let Some(clashes) = roles.clashes_polled(r1, r2, |w| {
-                        work += w;
-                        !work.is_multiple_of(POLL) || out.go_on()
-                    }) else {
+                    let Some(clashes) = roles.clashes_polled(r1, r2, &mut poll) else {
                         return false;
                     };
                     if clashes {
@@ -2980,9 +2985,9 @@ mod tests {
             &groups,
             &ix.roles.sup,
             &ix.roles.inv,
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )
@@ -3002,6 +3007,62 @@ mod tests {
         let mut out = Polled::new();
         r7(&ix, me, &mut st, None, &mut out);
         assert_eq!(out.sent.len(), 2);
+    }
+
+    /// `merge_all` polls `out.go_on()` across miss-heavy successor pairs even when none of the
+    /// successors' roles participate in `roles.clash` (signature 0) or share equal roles.
+    #[test]
+    fn merge_all_miss_heavy_clash_scan_polls_unprojected_and_equal_roles() {
+        use crate::classify::index::RoleName;
+        use crate::model::ObjectProperty;
+
+        let mut it = Interner::new();
+        let s = it.role(RoleName::Object(ObjectProperty::new("urn:miss:s")));
+        let u1 = it.role(RoleName::Object(ObjectProperty::new("urn:miss:u1")));
+        let u2 = it.role(RoleName::Object(ObjectProperty::new("urn:miss:u2")));
+        let d1 = it.role(RoleName::Object(ObjectProperty::new("urn:miss:d1")));
+        let d2 = it.role(RoleName::Object(ObjectProperty::new("urn:miss:d2")));
+        let mut ax = Axioms::default();
+        ax.role_subs.push((u1, s));
+        ax.role_subs.push((u2, s));
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        // Put an unrelated disjoint pair `(d1, d2)` in `roles.clash` so `u1` and `u2` both have
+        // signature 0 (no disjointness projection).
+        ix.roles.clash = crate::classify::index::RoleDisjointIndex::build(
+            &[crate::classify::index::role_disjoint_pair(d1, d2)],
+            &ix.roles.sup,
+            &ix.roles.inv,
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let mut st = State::default();
+        // Enough distinct successors under `u1` and `u2` so `n * (n - 1) / 2 > POLL`.
+        let count = 40usize;
+        let mut succs = Vec::with_capacity(count);
+        for k in 0..count {
+            let n = it.class(&Class::new(format!("urn:miss:m{k}")));
+            succs.push((if k % 2 == 0 { u1 } else { u2 }, n));
+        }
+        let hst = hs(&mut st);
+        for &(r, n) in &succs {
+            hst.succ.list.push((r, n));
+        }
+        let mut sends = Sends::new(TOP);
+        let mut out = Stopped {
+            sent: 0,
+            checks: std::cell::Cell::new(0),
+            allow: 0,
+        };
+        let sent = merge_all(&ix, &mut st, s, TOP, &mut sends, &mut out);
+        assert!(!sent, "stopped miss-heavy clash scan must abort cleanly");
+        assert!(
+            out.checks.get() >= 1,
+            "merge_all must poll out.go_on() on miss-heavy unprojected/equal role pairs"
+        );
     }
 
     /// R3 at a real context sends each individual among its successors the fillers of

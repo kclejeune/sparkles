@@ -124,6 +124,95 @@ impl<'m> Held<'m> {
         Ok(())
     }
 
+    fn insert_map_with<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        m: &mut FxHashMap<K, V>,
+        extra_bytes: usize,
+        limits: &Limits,
+        make: impl FnOnce() -> (K, V),
+    ) -> Result<(), Error> {
+        let entry_size = size_of::<(K, V)>();
+        let old_table = super::dl_clause::hash_table_bytes(m.capacity(), entry_size);
+        let table_grow =
+            super::dl_clause::hash_table_grow_bound(m.len(), m.capacity(), 1, entry_size).ok_or(
+                Error::Memory {
+                    used: usize::MAX,
+                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                },
+            )?;
+        let add = table_grow.checked_add(extra_bytes).ok_or(Error::Memory {
+            used: usize::MAX,
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+        })?;
+        self.grow(add, limits)?;
+        let (k, v) = make();
+        m.insert(k, v);
+        let new_table = super::dl_clause::hash_table_bytes(m.capacity(), entry_size);
+        let kept_table = new_table.saturating_sub(old_table);
+        let release = table_grow.saturating_sub(kept_table);
+        if release > 0 {
+            self.trim_to(self.bytes.saturating_sub(release));
+        }
+        Ok(())
+    }
+
+    fn insert_set_with<K: Eq + std::hash::Hash>(
+        &mut self,
+        set: &mut FxHashSet<K>,
+        extra_bytes: usize,
+        limits: &Limits,
+        make: impl FnOnce() -> K,
+    ) -> Result<(), Error> {
+        let entry_size = size_of::<K>();
+        let old_table = super::dl_clause::hash_table_bytes(set.capacity(), entry_size);
+        let table_grow =
+            super::dl_clause::hash_table_grow_bound(set.len(), set.capacity(), 1, entry_size)
+                .ok_or(Error::Memory {
+                    used: usize::MAX,
+                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                })?;
+        let add = table_grow.checked_add(extra_bytes).ok_or(Error::Memory {
+            used: usize::MAX,
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+        })?;
+        self.grow(add, limits)?;
+        set.insert(make());
+        let new_table = super::dl_clause::hash_table_bytes(set.capacity(), entry_size);
+        let kept_table = new_table.saturating_sub(old_table);
+        let release = table_grow.saturating_sub(kept_table);
+        if release > 0 {
+            self.trim_to(self.bytes.saturating_sub(release));
+        }
+        Ok(())
+    }
+
+    fn push_with<T>(
+        &mut self,
+        v: &mut Vec<T>,
+        extra_bytes: usize,
+        limits: &Limits,
+        make: impl FnOnce() -> T,
+    ) -> Result<(), Error> {
+        let grow = super::dl_clause::vec_grow_bound(v).ok_or(Error::Memory {
+            used: usize::MAX,
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+        })?;
+        let peak = grow.checked_add(extra_bytes).ok_or(Error::Memory {
+            used: usize::MAX,
+            limit: limits.max_memory.unwrap_or(usize::MAX),
+        })?;
+        self.grow(peak, limits)?;
+        let before = vec_bytes(v);
+        v.push(make());
+        let after = vec_bytes(v);
+        let kept_vec = after.saturating_sub(before);
+        let release = grow.saturating_sub(kept_vec);
+        if release > 0 {
+            self.trim_to(self.bytes.saturating_sub(release));
+        }
+        Ok(())
+    }
+
     fn trim_to(&mut self, bytes: usize) {
         debug_assert!(bytes <= self.bytes);
         self.meter.free(self.bytes.saturating_sub(bytes));
@@ -3632,17 +3721,15 @@ impl<'a, 'm> Facts<'a, 'm> {
                         return false;
                     }
                 }
-                if !type_sets[i].contains(c) {
-                    let entry_bytes = c
-                        .len()
-                        .saturating_mul(2)
-                        .saturating_add(size_of::<String>() * 2 + 24);
-                    if let Err(e) = kept_held.grow(entry_bytes, s.limits) {
-                        failed = Some(e);
-                        return false;
-                    }
-                    type_sets[i].insert(c.to_owned());
-                    types[i].push(c.to_owned());
+                if !type_sets[i].contains(c)
+                    && let Err(e) = kept_held
+                        .insert_set_with(&mut type_sets[i], c.len(), s.limits, || c.to_owned())
+                        .and_then(|()| {
+                            kept_held.push_with(&mut types[i], c.len(), s.limits, || c.to_owned())
+                        })
+                {
+                    failed = Some(e);
+                    return false;
                 }
             }
             true
@@ -3683,7 +3770,7 @@ impl<'a, 'm> Facts<'a, 'm> {
         let add_class_disjoint_group = |groups: &mut FxHashMap<String, Vec<(u32, bool)>>,
                                         next_gid: &mut u32,
                                         kept: &mut Held<'m>,
-                                        members: &mut Vec<&str>|
+                                        members: &mut [&str]|
          -> Result<Option<()>, Error> {
             if members.len() < 2 {
                 return Ok(Some(()));
@@ -3709,11 +3796,9 @@ impl<'a, 'm> Facts<'a, 'm> {
                 }
                 let repeated = j - i >= 2;
                 if !groups.contains_key(cls) {
-                    kept.grow(
-                        cls.len() + size_of::<(String, Vec<(u32, bool)>)>() + 24,
-                        s.limits,
-                    )?;
-                    groups.insert(cls.to_owned(), Vec::new());
+                    kept.insert_map_with(groups, cls.len(), s.limits, || {
+                        (cls.to_owned(), Vec::new())
+                    })?;
                 }
                 let list = groups.get_mut(cls).expect("inserted above");
                 kept.push(list, (gid, repeated), s.limits)?;
@@ -3762,7 +3847,7 @@ impl<'a, 'm> Facts<'a, 'm> {
                 }
                 K::SubClassOf(C::Class(a), C::ObjectComplementOf(b)) => {
                     if let C::Class(b) = b.as_ref() {
-                        let mut pair = vec![a.as_str(), b.as_str()];
+                        let mut pair = [a.as_str(), b.as_str()];
                         if add_class_disjoint_group(
                             &mut disjoint_class_groups,
                             &mut next_class_gid,
@@ -3780,7 +3865,7 @@ impl<'a, 'm> Facts<'a, 'm> {
                 {
                     let mut it = cs.iter();
                     if let (Some(C::Class(a)), Some(C::Class(b))) = (it.next(), it.next()) {
-                        let mut pair = vec![a.as_str(), b.as_str()];
+                        let mut pair = [a.as_str(), b.as_str()];
                         if add_class_disjoint_group(
                             &mut disjoint_class_groups,
                             &mut next_class_gid,
@@ -4447,12 +4532,14 @@ impl<'a, 'm> Facts<'a, 'm> {
                             return Ok(None);
                         }
                         if !type_sets[u].contains(c.as_str()) {
-                            kept_held.grow(
-                                c.len().saturating_mul(2) + size_of::<String>() * 2 + 16,
+                            kept_held.insert_set_with(
+                                &mut type_sets[u],
+                                c.len(),
                                 s.limits,
+                                || c.clone(),
                             )?;
-                            type_sets[u].insert(c.clone());
-                            types[u].push(c.clone());
+                            kept_held.grow(c.len(), s.limits)?;
+                            kept_held.push(&mut types[u], c.clone(), s.limits)?;
                             grew = true;
                         }
                     }

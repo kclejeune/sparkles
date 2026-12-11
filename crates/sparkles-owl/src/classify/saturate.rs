@@ -1924,15 +1924,21 @@ impl Drop for Taken<'_, '_> {
     }
 }
 
-/// A worker owns the logical destination uses its outbox has yet to deliver.
+/// A worker owns the logical destination uses its outbox has yet to deliver, plus any
+/// retained bytes charged for its reusable composition scratch buffers.
 struct OutboxRetirement<'r, 'a> {
     run: &'r Run<'a>,
     outbox: &'r mut Outbox,
     tally: &'r mut Tally,
+    marks: &'r mut Marks,
 }
 
 impl Drop for OutboxRetirement<'_, '_> {
     fn drop(&mut self) {
+        let comp = std::mem::take(&mut self.marks.comp_charged);
+        if comp > 0 {
+            self.run.credit(comp);
+        }
         if self.run.ix.top_chain.is_none() {
             return;
         }
@@ -2960,6 +2966,141 @@ struct Marks {
     dests: Vec<Ex>,
     /// reusable scratch for factored role-composition lookups and forward messages
     comp: CompScratch,
+    /// live bytes currently charged against the run's memory budget for `comp`
+    comp_charged: usize,
+}
+
+/// Composition lookup work units between bounds/cancellation polls.
+const COMP_POLL: usize = 256;
+
+fn comp_fwd_into_out(
+    roles: &super::index::Roles,
+    r1: Role,
+    r2: Role,
+    comp: &mut CompScratch,
+    comp_charged: &mut usize,
+    comp_work: &mut usize,
+    out: &mut Out<'_, '_>,
+) -> bool {
+    let out_cell = std::cell::RefCell::new(out);
+    roles
+        .comp_fwd_into_fallible(
+            r1,
+            r2,
+            comp,
+            |bytes, grow| {
+                let mut o = out_cell.borrow_mut();
+                if grow {
+                    if bytes == usize::MAX {
+                        o.speculative_overflow();
+                        return Err(());
+                    }
+                    if !o.admit_data(bytes) {
+                        return Err(());
+                    }
+                    *comp_charged = comp_charged.saturating_add(bytes);
+                } else {
+                    let rel = bytes.min(*comp_charged);
+                    *comp_charged -= rel;
+                    o.release_data(rel);
+                }
+                Ok(())
+            },
+            |units| {
+                let before = *comp_work;
+                *comp_work = comp_work.saturating_add(units);
+                if before / COMP_POLL != *comp_work / COMP_POLL && !out_cell.borrow().go_on() {
+                    return Err(());
+                }
+                Ok(())
+            },
+        )
+        .is_ok()
+}
+
+fn comp_with_out<'a>(
+    roles: &'a super::index::Roles,
+    r1: Role,
+    r2: Role,
+    comp: &'a mut CompScratch,
+    comp_charged: &mut usize,
+    comp_work: &mut usize,
+    out: &mut Out<'_, '_>,
+) -> Option<&'a [Role]> {
+    let out_cell = std::cell::RefCell::new(out);
+    roles
+        .comp_with_fallible(
+            r1,
+            r2,
+            comp,
+            |bytes, grow| {
+                let mut o = out_cell.borrow_mut();
+                if grow {
+                    if bytes == usize::MAX {
+                        o.speculative_overflow();
+                        return Err(());
+                    }
+                    if !o.admit_data(bytes) {
+                        return Err(());
+                    }
+                    *comp_charged = comp_charged.saturating_add(bytes);
+                } else {
+                    let rel = bytes.min(*comp_charged);
+                    *comp_charged -= rel;
+                    o.release_data(rel);
+                }
+                Ok(())
+            },
+            |units| {
+                let before = *comp_work;
+                *comp_work = comp_work.saturating_add(units);
+                if before / COMP_POLL != *comp_work / COMP_POLL && !out_cell.borrow().go_on() {
+                    return Err(());
+                }
+                Ok(())
+            },
+        )
+        .ok()
+}
+
+fn comp_with_guard<'a, S: Sink>(
+    roles: &'a super::index::Roles,
+    r1: Role,
+    r2: Role,
+    comp: &'a mut CompScratch,
+    comp_work: &mut usize,
+    guard: &mut Guard<'_, S>,
+) -> Option<&'a [Role]> {
+    let guard_cell = std::cell::RefCell::new(guard);
+    roles
+        .comp_with_fallible(
+            r1,
+            r2,
+            comp,
+            |bytes, grow| {
+                let mut g = guard_cell.borrow_mut();
+                if grow {
+                    if bytes == usize::MAX {
+                        g.speculative_overflow();
+                        return Err(());
+                    }
+                    g.admit_add(bytes).then_some(()).ok_or(())
+                } else {
+                    let want = g.bytes().saturating_sub(bytes);
+                    g.release_to(want);
+                    Ok(())
+                }
+            },
+            |units| {
+                let before = *comp_work;
+                *comp_work = comp_work.saturating_add(units);
+                if before / COMP_POLL != *comp_work / COMP_POLL && !guard_cell.borrow().go_on() {
+                    return Err(());
+                }
+                Ok(())
+            },
+        )
+        .ok()
 }
 
 /// The products of one group of a context's links that a flush builds at a time, so that
@@ -4661,6 +4802,7 @@ impl<'a> Run<'a> {
         // a check of the bounds after every SEND_EVERY messages, as the rules make them;
         // if cut short, `Run::process` marks `st.interrupted = true` for partial answers
         let mut ok = true;
+        let mut comp_work = 0usize;
         if !st.back.is_empty() && (!st.props.is_empty() || !st.fwd.list.is_empty()) {
             'sources: for (i, (r1, srcs)) in st.back.iter().enumerate() {
                 let mark = marks.back[i].min(srcs.list.len());
@@ -4697,7 +4839,18 @@ impl<'a> Run<'a> {
                         let mut last_r2: Option<Role> = None;
                         for &(r2, f) in fwds {
                             if last_r2 != Some(r2) {
-                                roles.comp_fwd_into(r1, r2, &mut marks.comp);
+                                if !comp_fwd_into_out(
+                                    roles,
+                                    r1,
+                                    r2,
+                                    &mut marks.comp,
+                                    &mut marks.comp_charged,
+                                    &mut comp_work,
+                                    out,
+                                ) {
+                                    ok = false;
+                                    break 'sources;
+                                }
                                 last_r2 = Some(r2);
                             }
                             let mut rem = marks.comp.fwd.as_slice();
@@ -4758,7 +4911,19 @@ impl<'a> Run<'a> {
                         if sources.is_empty() {
                             continue;
                         }
-                        for &t in roles.comp_with(*r1, r2, &mut marks.comp) {
+                        let Some(ts) = comp_with_out(
+                            roles,
+                            *r1,
+                            r2,
+                            &mut marks.comp,
+                            &mut marks.comp_charged,
+                            &mut comp_work,
+                            out,
+                        ) else {
+                            ok = false;
+                            break 'targets;
+                        };
+                        for &t in ts {
                             let mut rem = sources;
                             while !rem.is_empty() {
                                 let space = RUN_CHUNK - marks.run.len();
@@ -5253,8 +5418,13 @@ impl<'a> Run<'a> {
             run: self,
             outbox: &mut outbox,
             tally: &mut tally,
+            marks: &mut marks,
         };
-        let (tally, outbox) = (&mut *retirement.tally, &mut *retirement.outbox);
+        let (tally, outbox, marks) = (
+            &mut *retirement.tally,
+            &mut *retirement.outbox,
+            &mut *retirement.marks,
+        );
         loop {
             if round >= ROOTS_PER_ROUND && mine.is_empty() {
                 round = 0;
@@ -5344,7 +5514,7 @@ impl<'a> Run<'a> {
             if WORKER.with(|w| w.get() == HELPER) {
                 self.helper_worked.store(true, Ordering::Release);
             }
-            self.process::<R>(next, &mut mine, tally, &mut local, outbox, &mut marks);
+            self.process::<R>(next, &mut mine, tally, &mut local, outbox, marks);
             #[cfg(test)]
             if R::DISJ && !self.stopped() && self.bounds.dl.is_some_and(|d| d.split_probe_reached())
             {
@@ -6881,10 +7051,29 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                 }
                 if roles.left.get(r as usize).copied().unwrap_or(false) {
                     let mut comp_scratch = CompScratch::default();
+                    let mut guard = Guard::new(out);
+                    let mut comp_work = 0usize;
+                    let mut halted = false;
                     for &(r2, f) in &st.fwd.list {
-                        for &t in roles.comp_with(r, r2, &mut comp_scratch) {
-                            compose(roles, e, t, f, roles.keeps_composed(r, r2, t), out);
+                        let Some(ts) = comp_with_guard(
+                            roles,
+                            r,
+                            r2,
+                            &mut comp_scratch,
+                            &mut comp_work,
+                            &mut guard,
+                        ) else {
+                            halted = true;
+                            break;
+                        };
+                        for &t in ts {
+                            compose(roles, e, t, f, roles.keeps_composed(r, r2, t), guard.sink());
                         }
+                    }
+                    drop(comp_scratch);
+                    drop(guard);
+                    if halted || out.stopped() {
+                        return true;
                     }
                 }
             }
@@ -6918,11 +7107,23 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             }
             if !out.defer() {
                 let mut comp_scratch = CompScratch::default();
+                let mut guard = Guard::new(out);
+                let mut comp_work = 0usize;
                 for (r1, srcs) in &st.back {
-                    for &t in roles.comp_with(*r1, r2, &mut comp_scratch) {
+                    let Some(ts) = comp_with_guard(
+                        roles,
+                        *r1,
+                        r2,
+                        &mut comp_scratch,
+                        &mut comp_work,
+                        &mut guard,
+                    ) else {
+                        break;
+                    };
+                    for &t in ts {
                         let fwd = roles.keeps_composed(*r1, r2, t);
                         for &e in &srcs.list {
-                            compose(roles, e, t, f, fwd, out);
+                            compose(roles, e, t, f, fwd, guard.sink());
                         }
                     }
                 }
@@ -6957,17 +7158,47 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             let r_right = roles.right.get(r as usize).copied().unwrap_or(false);
             if r_left || r_right {
                 let mut comp_scratch = CompScratch::default();
+                let mut guard = Guard::new(out);
+                let mut comp_work = 0usize;
+                let mut halted = false;
                 for &l in &st.loops {
                     if r_right {
-                        for &t in roles.comp_with(l, r, &mut comp_scratch) {
-                            out.me(Concl::Loop(t));
+                        let Some(ts) = comp_with_guard(
+                            roles,
+                            l,
+                            r,
+                            &mut comp_scratch,
+                            &mut comp_work,
+                            &mut guard,
+                        ) else {
+                            halted = true;
+                            break;
+                        };
+                        for &t in ts {
+                            guard.sink().me(Concl::Loop(t));
                         }
                     }
                     if r_left {
-                        for &t in roles.comp_with(r, l, &mut comp_scratch) {
-                            out.me(Concl::Loop(t));
+                        let Some(ts) = comp_with_guard(
+                            roles,
+                            r,
+                            l,
+                            &mut comp_scratch,
+                            &mut comp_work,
+                            &mut guard,
+                        ) else {
+                            halted = true;
+                            break;
+                        };
+                        for &t in ts {
+                            guard.sink().me(Concl::Loop(t));
                         }
                     }
+                }
+                drop(comp_scratch);
+                drop(guard);
+                if halted || out.stopped() {
+                    return true;
                 }
             }
             if R::HORN {
@@ -10006,6 +10237,113 @@ mod horn_accounting_tests {
         ];
         want.sort();
         assert_eq!(activate(vec![Concl::Back(e2, f.s)], &mut outbox), want);
+    }
+
+    /// `flush_links` propagates memory refusal and cancellation during multi-row composition
+    /// resolution instead of silently treating a refused lookup as an empty result.
+    #[test]
+    fn flush_links_propagates_composition_lookup_memory_refusal_and_cancellation() {
+        let mut body = String::from("Prefix(:=<http://ex.org/>)\nOntology(\n");
+        for i in 0..24 {
+            body.push_str(&format!(
+                "SubObjectPropertyOf(:L :a{i})\n\
+                 SubObjectPropertyOf(:R :b{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:a{i} :b{i}) :t{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:a0 :t{i}) :t{i})\n"
+            ));
+        }
+        body.push_str(
+            "SubClassOf(:Src ObjectSomeValuesFrom(:L :Mid))\n\
+             SubClassOf(:Mid ObjectSomeValuesFrom(:R :Dst))\n)",
+        );
+        let doc = crate::ofn_read::parse(&body).unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        for a in &doc.axioms {
+            assert!(crate::classify::index::normalize(&a.kind, &mut it, &mut ax).is_none());
+        }
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let l = it
+            .role_id(&RoleName::Object(ObjectProperty::new("http://ex.org/L")))
+            .unwrap();
+        let r = it
+            .role_id(&RoleName::Object(ObjectProperty::new("http://ex.org/R")))
+            .unwrap();
+        let src = it.class(&Class::new("http://ex.org/Src"));
+        let mid = it.class(&Class::new("http://ex.org/Mid"));
+        let dst = it.class(&Class::new("http://ex.org/Dst"));
+
+        let mut st = State::default();
+        st.back_by(l).insert_ex(src);
+        st.fwd.insert((r, dst));
+
+        // 1. Memory refusal: tight cap already saturated so `comp_fwd_into_out` refuses growth.
+        let ctx: Contexts = (0..it.nodes.len()).map(|_| OnceLock::new()).collect();
+        let mut b_mem = bounds(true);
+        b_mem.max_memory = Some(64);
+        b_mem.base_memory = 64;
+        let run_mem = run(&ix, &ctx, &b_mem);
+        let mut local = Vec::new();
+        let mut woke = VecDeque::new();
+        let mut outbox = Outbox::default();
+        let mut marks = Marks::default();
+        let mut tally = Tally::default();
+        let mut out = Out {
+            run: &run_mem,
+            me: mid,
+            local: &mut local,
+            woke: &mut woke,
+            outbox: &mut outbox,
+            marks: &mut marks,
+            pending: true,
+            sent: 0,
+            work: 0,
+            kept: 0,
+            wake_split: false,
+            already_panicking: false,
+            meter: Default::default(),
+        };
+        let ok_mem = run_mem.flush_links(&st, &mut out, &mut tally);
+        drop(out);
+        assert!(
+            !ok_mem,
+            "flush_links must return false on composition scratch memory refusal"
+        );
+        assert!(run_mem.stopped());
+
+        // 2. Cancellation: cancelled flag set so composition polling aborts `flush_links`.
+        let stop = || true;
+        let mut b_cancel = bounds(true);
+        b_cancel.cancelled = Some(&stop);
+        let run_cancel = run(&ix, &ctx, &b_cancel);
+        let mut marks2 = Marks::default();
+        let mut outbox2 = Outbox::default();
+        let mut tally2 = Tally::default();
+        let mut out2 = Out {
+            run: &run_cancel,
+            me: mid,
+            local: &mut local,
+            woke: &mut woke,
+            outbox: &mut outbox2,
+            marks: &mut marks2,
+            pending: true,
+            sent: 0,
+            work: 0,
+            kept: 0,
+            wake_split: false,
+            already_panicking: false,
+            meter: Default::default(),
+        };
+        let ok_cancel = run_cancel.flush_links(&st, &mut out2, &mut tally2);
+        drop(out2);
+        assert!(
+            !ok_cancel,
+            "flush_links must return false when cancelled during composition lookup"
+        );
+        assert!(run_cancel.stopped());
+        if marks2.comp_charged > 0 {
+            run_cancel.credit(marks2.comp_charged);
+        }
     }
 
     /// A run that answers in part and stops inside an activation still sends the products

@@ -10,7 +10,7 @@
 //! existing contexts onto the saturation worklist.
 
 use super::dl_clause::{checked_hash_table_bytes, hash_table_grow_bound};
-use super::index::{AdditiveDelta, CompScratch, Ex, Index, Node, Role, Roles};
+use super::index::{AdditiveDelta, CompIndex, CompScratch, Ex, Index, Node, Role, Roles};
 use super::retained_norm::vec_growth;
 use super::saturate::{self, Concl, Ctx};
 use super::{Error, Limits, Marks, POLL_INVALIDATE, cover_memory, poll};
@@ -605,7 +605,23 @@ pub(super) fn diff_indices(
 
         // Verify no old composition disappeared, and record newly added / newly forward-kept ones
         // by grouping old role IDs by joint `(old, new)` left & right signatures.
-        if !(old.roles.comp.is_empty() && new.roles.comp.is_empty()) {
+        // Skip the composition diff altogether when declared rows, pre-existing superrole
+        // closures, and forward-link/linear flags are all unchanged (e.g. range-only edits).
+        let any_sup_grew = new_sups.iter().any(|v| !v.is_empty());
+        let any_fwd_recheck = new_fwd_roles.iter().any(|&b| b);
+        let mut same_decl = old.roles.comp.rows().len() == new.roles.comp.rows().len();
+        if same_decl {
+            for (ra, rb) in old.roles.comp.rows().iter().zip(new.roles.comp.rows()) {
+                tick(1)?;
+                if ra.left != rb.left || ra.right != rb.right || ra.targets != rb.targets {
+                    same_decl = false;
+                    break;
+                }
+            }
+        }
+        if !(old.roles.comp.is_empty() && new.roles.comp.is_empty())
+            && !(same_decl && !any_sup_grew && !any_fwd_recheck)
+        {
             let sig_map_bytes = old_roles.saturating_mul(2 * std::mem::size_of::<u32>());
             budget.add_scratch(sig_map_bytes)?;
             let mut left_sig_map: Vec<u32> = Vec::with_capacity(old_roles);
@@ -680,30 +696,97 @@ pub(super) fn diff_indices(
             let mut old_scratch = CompScratch::default();
             let mut new_scratch = CompScratch::default();
             let mut any_recheck = false;
-            for (jl, &(old_ls, new_ls)) in joint_left.iter().enumerate() {
-                if old_ls == 0 && new_ls == 0 {
-                    continue;
-                }
-                for (jr, &(old_rs, new_rs)) in joint_right.iter().enumerate() {
-                    if old_rs == 0 && new_rs == 0 {
-                        continue;
+            let mem_limit = budget.limits.max_memory.unwrap_or(usize::MAX);
+            let state = std::cell::RefCell::new((&mut *budget, &mut tick, &mut temp_bytes));
+            let monotone = CompIndex::for_each_sparse_joint_pair(
+                &old.roles.comp,
+                &new.roles.comp,
+                &joint_left,
+                &joint_right,
+                &mut |bytes, grow| {
+                    let mut st = state.borrow_mut();
+                    if grow {
+                        st.0.add_scratch(bytes)?;
+                        *st.2 = st.2.saturating_add(bytes);
+                    } else {
+                        let rel = bytes.min(*st.2);
+                        *st.2 -= rel;
+                        st.0.free_scratch(rel);
                     }
-                    tick(1)?;
-                    let old_ts = old.roles.comp_by_sig(old_ls, old_rs, &mut old_scratch);
-                    let new_ts = new.roles.comp_by_sig(new_ls, new_rs, &mut new_scratch);
+                    Ok(())
+                },
+                &mut |w| {
+                    let mut st = state.borrow_mut();
+                    (st.1)(w)
+                },
+                &mut || Error::Memory {
+                    limit: mem_limit,
+                    used: usize::MAX,
+                },
+                |jl, jr| {
+                    let (old_ls, new_ls) = joint_left[jl];
+                    let (old_rs, new_rs) = joint_right[jr];
+                    let old_ts = old.roles.comp_by_sig_fallible(
+                        old_ls,
+                        old_rs,
+                        &mut old_scratch,
+                        |bytes, grow| {
+                            let mut st = state.borrow_mut();
+                            if grow {
+                                st.0.add_scratch(bytes)?;
+                                *st.2 = st.2.saturating_add(bytes);
+                            } else {
+                                let rel = bytes.min(*st.2);
+                                *st.2 -= rel;
+                                st.0.free_scratch(rel);
+                            }
+                            Ok(())
+                        },
+                        |w| {
+                            let mut st = state.borrow_mut();
+                            (st.1)(w)
+                        },
+                    )?;
+                    let new_ts = new.roles.comp_by_sig_fallible(
+                        new_ls,
+                        new_rs,
+                        &mut new_scratch,
+                        |bytes, grow| {
+                            let mut st = state.borrow_mut();
+                            if grow {
+                                st.0.add_scratch(bytes)?;
+                                *st.2 = st.2.saturating_add(bytes);
+                            } else {
+                                let rel = bytes.min(*st.2);
+                                *st.2 -= rel;
+                                st.0.free_scratch(rel);
+                            }
+                            Ok(())
+                        },
+                        |w| {
+                            let mut st = state.borrow_mut();
+                            (st.1)(w)
+                        },
+                    )?;
                     // Monotonicity: no old minimal target may disappear.
                     for &t in old_ts {
-                        tick(1)?;
+                        {
+                            let mut st = state.borrow_mut();
+                            (st.1)(1)?;
+                        }
                         if new_ts.binary_search(&t).is_err() {
-                            return Ok(None);
+                            return Ok(false);
                         }
                     }
                     let mut entries: Vec<(Role, bool)> = Vec::new();
                     for &t in new_ts {
-                        tick(1)?;
+                        {
+                            let mut st = state.borrow_mut();
+                            (st.1)(1)?;
+                        }
                         let was_in = old_ts.binary_search(&t).is_ok();
                         if !was_in {
-                            budget.push_vec(&mut entries, (t, false))?;
+                            state.borrow_mut().0.push_vec(&mut entries, (t, false))?;
                         } else if (t as usize) < old_roles
                             && new.roles.keeps_forward(t)
                             && (!old.roles.keeps_forward(t)
@@ -711,7 +794,7 @@ pub(super) fn diff_indices(
                                     && !new.roles.linear.get(t as usize).copied().unwrap_or(false)))
                         {
                             any_recheck = true;
-                            budget.push_vec(&mut entries, (t, true))?;
+                            state.borrow_mut().0.push_vec(&mut entries, (t, true))?;
                         }
                     }
                     if !entries.is_empty() {
@@ -723,13 +806,17 @@ pub(super) fn diff_indices(
                             std::mem::size_of::<((u32, u32), Vec<(Role, bool)>)>(),
                         )
                         .unwrap_or(usize::MAX);
-                        budget.add_scratch(map_grow)?;
+                        state.borrow_mut().0.add_scratch(map_grow)?;
                         comp_diff.pairs.insert(key, entries);
                     }
-                }
-            }
+                    Ok(true)
+                },
+            )?;
             drop((joint_left, joint_right, old_scratch, new_scratch));
             budget.free_scratch(temp_bytes);
+            if !monotone {
+                return Ok(None);
+            }
 
             if comp_diff.pairs.is_empty() {
                 drop((left_sig_map, right_sig_map));
@@ -1484,4 +1571,132 @@ pub(super) fn seed_monotone_diff(
     super::retained_norm::DIFF_ADDITIVE_SEEDED.with(|c| c.set(c.get() + seeds.len()));
 
     Ok(SeedOutcome { seeds, seed_count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::index::{Axioms, Interner, normalize};
+    use crate::ofn_read;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn diff_el_skips_unchanged_comp_on_range_edit_and_propagates_comp_refusal() {
+        // 1. Range-only edit with 300 unrelated chains skips composition diff cleanly.
+        let n = 300usize;
+        let mut base = String::from("Prefix(:=<http://ex.org/>)\nOntology(\n");
+        for i in 0..n {
+            base.push_str(&format!(
+                "SubObjectPropertyOf(ObjectPropertyChain(:a{i} :b{i}) :c{i})\n"
+            ));
+        }
+        let mut base_src = base.clone();
+        base_src.push(')');
+        let mut range_src = base;
+        range_src.push_str("ObjectPropertyRange(:c0 :Rng)\n)");
+
+        let build_ix = |src: &str| {
+            let doc = ofn_read::parse(src).unwrap();
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            for a in &doc.axioms {
+                assert!(normalize(&a.kind, &mut it, &mut ax).is_none());
+            }
+            Index::build(&ax, &mut it, None, &|| false).unwrap()
+        };
+        let old_ix = build_ix(&base_src);
+        let new_ix = build_ix(&range_src);
+
+        let limits = Limits::default();
+        let mut budget = DiffBudget::new(&limits, 0, 0);
+        let diff = diff_indices(&old_ix, &new_ix, 0, 0, false, &limits, &mut budget)
+            .unwrap()
+            .expect("range-only edit must produce monotone diff");
+        assert!(
+            diff.comp_diff.pairs.is_empty() && diff.comp_diff.left_sig.is_empty(),
+            "range-only edit must skip composition diff completely"
+        );
+
+        // 2. Multi-row composition diff under tight memory and cancellation propagates
+        //    `Err(Error::Memory)` / `Err(Error::Cancelled)` separately from `Ok(None)`.
+        let mut multi_old = String::from("Prefix(:=<http://ex.org/>)\nOntology(\n");
+        for i in 0..32 {
+            multi_old.push_str(&format!(
+                "SubObjectPropertyOf(:L :a{i})\n\
+                 SubObjectPropertyOf(:R :b{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:a{i} :b{i}) :t{i})\n"
+            ));
+        }
+        let mut multi_new = multi_old.clone();
+        multi_old.push(')');
+        multi_new.push_str("SubObjectPropertyOf(ObjectPropertyChain(:a0 :b0) :extra)\n)");
+        let old_m = build_ix(&multi_old);
+        let new_m = build_ix(&multi_new);
+
+        // Tight memory limit that fits the header arrays but refuses multi-row scratch growth.
+        let full_limits = Limits::default();
+        let mut full_budget = DiffBudget::new(&full_limits, 0, 0);
+        let full_diff = diff_indices(&old_m, &new_m, 0, 0, false, &full_limits, &mut full_budget)
+            .unwrap()
+            .expect("unbounded multi-row diff succeeds");
+        assert!(!full_diff.comp_diff.pairs.is_empty());
+
+        let tight_limits = Limits {
+            max_memory: Some(256),
+            ..Limits::default()
+        };
+        let mut tight_budget = DiffBudget::new(&tight_limits, 0, 0);
+        let mem_res = diff_indices(
+            &old_m,
+            &new_m,
+            0,
+            0,
+            false,
+            &tight_limits,
+            &mut tight_budget,
+        );
+        assert!(
+            matches!(mem_res, Err(Error::Memory { .. })),
+            "memory refusal during diff_indices composition lookup must return Err(Error::Memory), got {:?}",
+            mem_res.as_ref().map(|o| o.is_some())
+        );
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel_flag = Arc::clone(&cancel);
+        let cancel_limits = Limits {
+            cancelled: Some(Arc::new(move || {
+                cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+            })),
+            ..Limits::default()
+        };
+        // Build a chain edit with enough rows to cross POLL_INVALIDATE during composition lookup.
+        let mut big_old = String::from("Prefix(:=<http://ex.org/>)\nOntology(\n");
+        for i in 0..256 {
+            big_old.push_str(&format!(
+                "SubObjectPropertyOf(:L :a{i})\n\
+                 SubObjectPropertyOf(:R :b{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:a{i} :b{i}) :t{i})\n"
+            ));
+        }
+        let mut big_new = big_old.clone();
+        big_old.push(')');
+        big_new.push_str("SubObjectPropertyOf(ObjectPropertyChain(:a0 :b0) :extra)\n)");
+        let old_big = build_ix(&big_old);
+        let new_big = build_ix(&big_new);
+        let mut cancel_budget = DiffBudget::new(&cancel_limits, 0, 0);
+        let cancel_res = diff_indices(
+            &old_big,
+            &new_big,
+            0,
+            0,
+            false,
+            &cancel_limits,
+            &mut cancel_budget,
+        );
+        assert!(
+            matches!(cancel_res, Err(Error::Cancelled)),
+            "cancellation during diff_indices must return Err(Error::Cancelled)"
+        );
+    }
 }

@@ -818,21 +818,43 @@ impl DlIx {
                 }
             }
         }
-        d.rdis = super::index::RoleDisjointIndex::build(
-            &dl.rdis,
-            &ix.roles.sup,
-            &ix.roles.inv,
-            None,
-            &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
-            false,
-        )
-        .expect("infallible DlIx role disjointness build");
+        // `d.rdis` is built in `Index::build` via [`DlIx::build_rdis`] so its buffers are
+        // pre-admitted and polled against the caller's memory and cancellation bounds.
         if d.counting {
             d.carry = d.carried(ix, &roles);
         }
         d
+    }
+
+    /// Populates `self.rdis` from normalized `dl.rdis` under cooperative stop polling (`tick`)
+    /// and scoped memory admission (`admit`). Returns the retained capacity bytes of
+    /// [`RoleDisjointIndex`].
+    pub(super) fn build_rdis(
+        &mut self,
+        dl: &super::dl_norm::DlAx,
+        ix: &Index,
+        tick: &mut impl FnMut(usize) -> Result<(), super::index::Halt>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), super::index::Halt>,
+        polled_sort: bool,
+    ) -> Result<usize, super::index::Halt> {
+        if dl.rdis.is_empty() {
+            return Ok(0);
+        }
+        let mut grow = |_: usize| Ok::<(), super::index::Halt>(());
+        let mut overflow = || super::index::Halt::Memory(usize::MAX);
+        let built = super::index::RoleDisjointIndex::build(
+            &dl.rdis,
+            &ix.roles.sup,
+            &ix.roles.inv,
+            admit,
+            &mut grow,
+            &mut overflow,
+            tick,
+            polled_sort,
+        )?;
+        let retained = built.bytes_poll(tick)?;
+        self.rdis = built;
+        Ok(retained)
     }
 
     /// Populates `self.card` from normalized `dl.card` under cooperative stop polling (`tick`)
@@ -10561,34 +10583,37 @@ fn on_rl<S: Sink>(
             }
         }
         if let Some(d) = dl(st) {
-            for (i, l) in d.store.over(f) {
-                if !meter.read_mut(1, guard) {
-                    return false;
-                }
-                if l.kind() == RL {
-                    let Some(is_clash) = dx
-                        .rdis
-                        .clashes_polled(s, l.atom(), |w| meter.read_mut(w, guard))
-                    else {
+            let guard_cell = std::cell::RefCell::new(guard);
+            let ok = d.store.for_each_over_metered(
+                f,
+                |w| meter.read_mut(w, *guard_cell.borrow_mut()),
+                |i, l| {
+                    if l.kind() != RL {
+                        return true;
+                    }
+                    let Some(is_clash) = dx.rdis.clashes_polled(s, l.atom(), |w| {
+                        meter.read_mut(w, *guard_cell.borrow_mut())
+                    }) else {
                         return false;
                     };
-                    if is_clash {
-                        let cl = &d.store.clauses[i as usize].c;
-                        let Some(bytes) =
-                            side_parts_bytes(prem, cl.body(), cl.head(), Some(l), None)
-                        else {
-                            guard.speculative_overflow();
-                            return false;
-                        };
-                        if !found.push_admitted(
-                            bytes,
-                            || merge_parts(prem, cl.body(), cl.head(), Some(l), None),
-                            guard,
-                        ) {
-                            return false;
-                        }
+                    if !is_clash {
+                        return true;
                     }
-                }
+                    let cl = &d.store.clauses[i as usize].c;
+                    let Some(bytes) = side_parts_bytes(prem, cl.body(), cl.head(), Some(l), None)
+                    else {
+                        guard_cell.borrow_mut().speculative_overflow();
+                        return false;
+                    };
+                    found.push_admitted(
+                        bytes,
+                        || merge_parts(prem, cl.body(), cl.head(), Some(l), None),
+                        *guard_cell.borrow_mut(),
+                    )
+                },
+            );
+            if !ok {
+                return false;
             }
         }
     }
@@ -21543,5 +21568,78 @@ mod nom_ix_tests {
             "non-stepped run must retain fractional solver work and trip dl_work={threshold}: \
              {unstepped_over:?}"
         );
+    }
+
+    /// Unrooted Tier D `on_rl` uses `for_each_over_metered` so dead-clause misses in `by_f[f]`
+    /// are billed and stop promptly when `out.go_on()` returns `false`.
+    #[test]
+    fn unrooted_rdis_uses_metered_store_traversal_over_dead_misses() {
+        use crate::classify::dl_norm;
+        use crate::classify::dl_rules::{Clause, Found, Lit, METER_CHECK, ds, on_rl};
+        use crate::classify::index::{Axioms, Index, Interner, Node, RoleName, role_disjoint_pair};
+        use crate::classify::saturate::{Guard, State};
+        use crate::model::{Class, ObjectProperty};
+
+        let mut it = Interner::new();
+        let r = it.role(RoleName::Object(ObjectProperty::new("urn:rdis:r")));
+        let s = it.role(RoleName::Object(ObjectProperty::new("urn:rdis:s")));
+        let c = it.class(&Class::new("urn:rdis:C"));
+        let f = it.node(Node::Exist(r, c));
+        let mut ax = Axioms::default();
+        let mut dl_ax = dl_norm::DlAx {
+            counting: true,
+            ..Default::default()
+        };
+        dl_ax.rdis.push(role_disjoint_pair(r, s));
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+        let mut st = State::default();
+        let store = &mut ds(&mut st).store;
+        // Populate `by_f[f]` with > METER_CHECK dead clauses (pure misses for `store.over(f)`).
+        let dead_count = METER_CHECK * 4 + 16;
+        for k in 0..dead_count {
+            let a = it.class(&Class::new(format!("urn:rdis:d{k}")));
+            assert!(
+                store
+                    .add(Clause::new(vec![Lit::x(a)], vec![Lit::rl(f, s)]))
+                    .is_some()
+            );
+            let id = store.clauses.len() - 1;
+            store.clauses[id].set_dead_for_test(true);
+            store.by_f.entry(f).or_default().push(id as u32);
+        }
+
+        struct StopSink {
+            run: super::DlRun,
+            checks: std::cell::Cell<usize>,
+        }
+        impl super::Sink for StopSink {
+            fn me(&mut self, _: super::Concl) {}
+            fn send(&mut self, _: super::Ex, _: super::Concl) {}
+            fn dl(&self) -> &super::DlRun {
+                &self.run
+            }
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                false
+            }
+        }
+        let mut out = StopSink {
+            run: super::DlRun::default(),
+            checks: std::cell::Cell::new(0),
+        };
+        let prem = (vec![], vec![]);
+        let mut found = Found::default();
+        let ok = on_rl(&ix, &st, f, r, &prem, &mut found, &mut Guard::new(&mut out));
+        assert!(
+            !ok,
+            "unrooted rdis traversal over dead misses in by_f must poll and stop cleanly"
+        );
+        assert!(
+            out.checks.get() >= 1,
+            "unrooted rdis traversal must poll out.go_on() over dead misses"
+        );
+        assert!(found.one.is_empty());
     }
 }

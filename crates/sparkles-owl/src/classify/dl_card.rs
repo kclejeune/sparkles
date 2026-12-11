@@ -10996,9 +10996,9 @@ mod tests {
             &[vec![(0, false), (1, false)]],
             &supers,
             &[],
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )
@@ -12283,9 +12283,9 @@ mod tests {
             &[vec![(l, false), (r, false)]],
             &sup,
             &[],
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )

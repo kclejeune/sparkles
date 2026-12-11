@@ -1616,6 +1616,154 @@ pub struct CompScratch {
     pub fwd: Vec<Role>,
 }
 
+impl CompScratch {
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        super::vec_bytes(&self.targets)
+            .saturating_add(super::vec_bytes(&self.dropped))
+            .saturating_add(super::vec_bytes(&self.fwd))
+    }
+}
+
+#[inline]
+fn checked_u32_len<E>(n: usize, overflow: &mut (impl FnMut() -> E + ?Sized)) -> Result<u32, E> {
+    u32::try_from(n).map_err(|_| overflow())
+}
+
+#[inline]
+fn checked_add_u32<E>(
+    a: u32,
+    b: u32,
+    overflow: &mut (impl FnMut() -> E + ?Sized),
+) -> Result<u32, E> {
+    a.checked_add(b).ok_or_else(overflow)
+}
+
+#[inline]
+fn checked_mul_usize<E>(
+    a: usize,
+    b: usize,
+    overflow: &mut (impl FnMut() -> E + ?Sized),
+) -> Result<usize, E> {
+    a.checked_mul(b).ok_or_else(overflow)
+}
+
+#[inline]
+fn checked_add_usize<E>(
+    a: usize,
+    b: usize,
+    overflow: &mut (impl FnMut() -> E + ?Sized),
+) -> Result<usize, E> {
+    a.checked_add(b).ok_or_else(overflow)
+}
+
+/// Builds CSR prefix-sum offsets from `counts`, failing through `overflow` if any cumulative
+/// offset overflows `u32`. Caller must have pre-admitted `(counts.len() + 1) * size_of::<u32>()`.
+fn build_csr_offs<E>(
+    counts: &[u32],
+    overflow: &mut (impl FnMut() -> E + ?Sized),
+) -> Result<Vec<u32>, E> {
+    let mut offs = Vec::with_capacity(counts.len() + 1);
+    let mut acc = 0u32;
+    offs.push(0);
+    for &c in counts {
+        acc = checked_add_u32(acc, c, overflow)?;
+        offs.push(acc);
+    }
+    Ok(offs)
+}
+
+/// Grows `v` to hold at least `add` more elements, pre-admitting peak reallocation overlap
+/// through `admit(bytes, true)` before reserving and releasing freed old-buffer bytes through
+/// `admit(bytes, false)` afterward.
+fn reserve_vec_with<T, E>(
+    v: &mut Vec<T>,
+    add: usize,
+    admit: &mut (impl FnMut(usize, bool) -> Result<(), E> + ?Sized),
+) -> Result<(), E> {
+    let elem = size_of::<T>();
+    let Some(need) = v.len().checked_add(add) else {
+        return admit(usize::MAX, true);
+    };
+    if need <= v.capacity() {
+        return Ok(());
+    }
+    let old_bytes = v.capacity().saturating_mul(elem);
+    let target = super::dl_clause::next_vec_cap(v.capacity(), elem)
+        .map_or(usize::MAX, |next| next.max(need));
+    let Some(new_bytes) = target.checked_mul(elem) else {
+        return admit(usize::MAX, true);
+    };
+    admit(new_bytes, true)?;
+    v.reserve_exact(target - v.len());
+    let actual_bytes = v.capacity().saturating_mul(elem);
+    let kept_delta = actual_bytes.saturating_sub(old_bytes);
+    let release = new_bytes.saturating_sub(kept_delta);
+    if release > 0 {
+        let _ = admit(release, false);
+    }
+    Ok(())
+}
+
+/// Shrinks `v` to fit while pre-admitting the transient copy buffer when `capacity > len`
+/// and releasing the freed excess capacity afterward.
+fn shrink_vec_with<T, E>(
+    v: &mut Vec<T>,
+    admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+) -> Result<(), E> {
+    if v.capacity() <= v.len() {
+        return Ok(());
+    }
+    let elem = size_of::<T>();
+    let old_bytes = v.capacity().saturating_mul(elem);
+    let transient = v.len().saturating_mul(elem);
+    if transient > 0 {
+        admit(transient, true)?;
+    }
+    v.shrink_to_fit();
+    let new_bytes = v.capacity().saturating_mul(elem);
+    let release = old_bytes
+        .saturating_add(transient)
+        .saturating_sub(new_bytes);
+    if release > 0 {
+        let _ = admit(release, false);
+    }
+    Ok(())
+}
+
+/// Inserts a cloned `Vec<u32>` key into an interning map after pre-admitting both peak
+/// hash-table bucket reallocation and key storage, releasing any freed old-table overlap
+/// afterward and adding the net retained bytes to `intern_bytes`.
+fn insert_intern_vec<E>(
+    map: &mut FxHashMap<Vec<u32>, u32>,
+    key_slice: &[u32],
+    id: u32,
+    intern_bytes: &mut usize,
+    admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+    overflow: &mut impl FnMut() -> E,
+) -> Result<(), E> {
+    let entry_size = size_of::<(Vec<u32>, u32)>();
+    let old_table = super::dl_clause::hash_table_bytes(map.capacity(), entry_size);
+    let table_grow =
+        super::dl_clause::hash_table_grow_bound(map.len(), map.capacity(), 1, entry_size)
+            .ok_or_else(&mut *overflow)?;
+    let key_bytes = checked_mul_usize(key_slice.len(), size_of::<u32>(), overflow)?;
+    let add = checked_add_usize(table_grow, key_bytes, overflow)?;
+    admit(add, true)?;
+    let key = key_slice.to_vec();
+    map.insert(key, id);
+    let new_table = super::dl_clause::hash_table_bytes(map.capacity(), entry_size);
+    let kept_table = new_table.saturating_sub(old_table);
+    let release = table_grow.saturating_sub(kept_table);
+    if release > 0 {
+        let _ = admit(release, false);
+    }
+    *intern_bytes = intern_bytes
+        .saturating_add(kept_table)
+        .saturating_add(key_bytes);
+    Ok(())
+}
+
 /// Resolution result for a role composition lookup.
 pub enum CompSlice<'a> {
     Empty,
@@ -1700,7 +1848,7 @@ impl CompIndex {
     }
 
     #[inline]
-    fn left_sig_ops(&self, sig: u32) -> &[u32] {
+    pub(super) fn left_sig_ops(&self, sig: u32) -> &[u32] {
         let s = sig as usize;
         if s + 1 >= self.left_sig_offs.len() {
             return &[];
@@ -1709,7 +1857,7 @@ impl CompIndex {
     }
 
     #[inline]
-    fn right_sig_ops(&self, sig: u32) -> &[u32] {
+    pub(super) fn right_sig_ops(&self, sig: u32) -> &[u32] {
         let s = sig as usize;
         if s + 1 >= self.right_sig_offs.len() {
             return &[];
@@ -1717,26 +1865,31 @@ impl CompIndex {
         &self.right_sig_ops[self.right_sig_offs[s] as usize..self.right_sig_offs[s + 1] as usize]
     }
 
-    /// Resolves composition targets for signature pair `(ls, rs)`, borrowing the stored row
-    /// slice directly whenever at most one row matches and writing into `targets`/`dropped`
-    /// only on multi-row matches.
-    pub fn resolve_sig_into<'a>(
+    /// Resolves composition targets for signature pair `(ls, rs)` with fallible buffer
+    /// admission (`reserve(bytes, grow)`) and cooperative work polling (`poll(units)`).
+    /// Borrows the stored row slice directly whenever at most one row matches and writes
+    /// into `targets`/`dropped` only on multi-row matches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_sig_into_fallible<'a, E>(
         &'a self,
         ls: u32,
         rs: u32,
         sup: &[Vec<Role>],
         targets: &mut Vec<Role>,
         dropped: &mut Vec<bool>,
-    ) -> CompSlice<'a> {
+        mut reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        mut poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<CompSlice<'a>, E> {
         if ls == 0 || rs == 0 {
-            return CompSlice::Empty;
+            return Ok(CompSlice::Empty);
         }
         let l_ops = self.left_sig_ops(ls);
         let r_ops = self.right_sig_ops(rs);
         if l_ops.is_empty() || r_ops.is_empty() {
-            return CompSlice::Empty;
+            return Ok(CompSlice::Empty);
         }
         if l_ops.len() == 1 && r_ops.len() == 1 {
+            poll(1)?;
             let li = l_ops[0] as usize;
             let ri = r_ops[0];
             let start = self.left_offs[li] as usize;
@@ -1747,30 +1900,43 @@ impl CompIndex {
             } else {
                 row_rs.binary_search(&ri).ok()
             };
-            return match found {
+            return Ok(match found {
                 Some(pos) => CompSlice::Borrowed(&self.rows[start + pos].targets),
                 None => CompSlice::Empty,
-            };
+            });
         }
         let mut first_row: Option<usize> = None;
         let mut multi = false;
-        let mut visit = |k: usize| {
+        let mut visit = |k: usize,
+                         reserve: &mut dyn FnMut(usize, bool) -> Result<(), E>,
+                         poll: &mut dyn FnMut(usize) -> Result<(), E>|
+         -> Result<(), E> {
             if !multi {
                 match first_row {
                     None => first_row = Some(k),
                     Some(first) => {
                         multi = true;
                         targets.clear();
-                        targets.extend_from_slice(&self.rows[first].targets);
-                        targets.extend_from_slice(&self.rows[k].targets);
+                        let t1 = &self.rows[first].targets;
+                        let t2 = &self.rows[k].targets;
+                        poll(1 + t1.len() + t2.len())?;
+                        reserve_vec_with(targets, t1.len(), reserve)?;
+                        targets.extend_from_slice(t1);
+                        reserve_vec_with(targets, t2.len(), reserve)?;
+                        targets.extend_from_slice(t2);
                     }
                 }
             } else {
-                targets.extend_from_slice(&self.rows[k].targets);
+                let tk = &self.rows[k].targets;
+                poll(1 + tk.len())?;
+                reserve_vec_with(targets, tk.len(), reserve)?;
+                targets.extend_from_slice(tk);
             }
+            Ok(())
         };
         if l_ops.len() <= r_ops.len() {
             for &li in l_ops {
+                poll(1)?;
                 let start = self.left_offs[li as usize] as usize;
                 let end = self.left_offs[li as usize + 1] as usize;
                 let row_rs = &self.row_right_idx[start..end];
@@ -1779,28 +1945,31 @@ impl CompIndex {
                 }
                 if r_ops.len() == 1 {
                     if let Ok(pos) = row_rs.binary_search(&r_ops[0]) {
-                        visit(start + pos);
+                        visit(start + pos, &mut reserve, &mut poll)?;
                     }
                 } else if row_rs.len().saturating_mul(4) < r_ops.len() {
                     for (pos, &ri) in row_rs.iter().enumerate() {
+                        poll(1)?;
                         if r_ops.binary_search(&ri).is_ok() {
-                            visit(start + pos);
+                            visit(start + pos, &mut reserve, &mut poll)?;
                         }
                     }
                 } else if r_ops.len().saturating_mul(4) < row_rs.len() {
                     for &ri in r_ops {
+                        poll(1)?;
                         if let Ok(pos) = row_rs.binary_search(&ri) {
-                            visit(start + pos);
+                            visit(start + pos, &mut reserve, &mut poll)?;
                         }
                     }
                 } else {
                     let (mut i, mut j) = (0usize, 0usize);
                     while i < row_rs.len() && j < r_ops.len() {
+                        poll(1)?;
                         match row_rs[i].cmp(&r_ops[j]) {
                             std::cmp::Ordering::Less => i += 1,
                             std::cmp::Ordering::Greater => j += 1,
                             std::cmp::Ordering::Equal => {
-                                visit(start + i);
+                                visit(start + i, &mut reserve, &mut poll)?;
                                 i += 1;
                                 j += 1;
                             }
@@ -1810,6 +1979,7 @@ impl CompIndex {
             }
         } else {
             for &ri in r_ops {
+                poll(1)?;
                 let start = self.right_offs[ri as usize] as usize;
                 let end = self.right_offs[ri as usize + 1] as usize;
                 let r_rows = &self.right_rows[start..end];
@@ -1820,32 +1990,35 @@ impl CompIndex {
                     if let Ok(pos) =
                         r_rows.binary_search_by_key(&l_ops[0], |&k| self.row_left_idx[k as usize])
                     {
-                        visit(r_rows[pos] as usize);
+                        visit(r_rows[pos] as usize, &mut reserve, &mut poll)?;
                     }
                 } else if r_rows.len().saturating_mul(4) < l_ops.len() {
                     for &k in r_rows {
+                        poll(1)?;
                         let li = self.row_left_idx[k as usize];
                         if l_ops.binary_search(&li).is_ok() {
-                            visit(k as usize);
+                            visit(k as usize, &mut reserve, &mut poll)?;
                         }
                     }
                 } else if l_ops.len().saturating_mul(4) < r_rows.len() {
                     for &li in l_ops {
+                        poll(1)?;
                         if let Ok(pos) =
                             r_rows.binary_search_by_key(&li, |&k| self.row_left_idx[k as usize])
                         {
-                            visit(r_rows[pos] as usize);
+                            visit(r_rows[pos] as usize, &mut reserve, &mut poll)?;
                         }
                     }
                 } else {
                     let (mut i, mut j) = (0usize, 0usize);
                     while i < r_rows.len() && j < l_ops.len() {
+                        poll(1)?;
                         let li = self.row_left_idx[r_rows[i] as usize];
                         match li.cmp(&l_ops[j]) {
                             std::cmp::Ordering::Less => i += 1,
                             std::cmp::Ordering::Greater => j += 1,
                             std::cmp::Ordering::Equal => {
-                                visit(r_rows[i] as usize);
+                                visit(r_rows[i] as usize, &mut reserve, &mut poll)?;
                                 i += 1;
                                 j += 1;
                             }
@@ -1855,39 +2028,230 @@ impl CompIndex {
             }
         }
         if !multi {
-            return match first_row {
+            return Ok(match first_row {
                 Some(k) => CompSlice::Borrowed(&self.rows[k].targets),
                 None => CompSlice::Empty,
-            };
+            });
         }
-        minimal_roles_scratch(targets, dropped, |r| sup[r as usize].as_slice());
-        CompSlice::Scratch
+        minimal_roles_scratch_fallible(
+            targets,
+            dropped,
+            |r| sup[r as usize].as_slice(),
+            &mut reserve,
+            &mut poll,
+        )?;
+        Ok(CompSlice::Scratch)
     }
 
     #[inline]
-    pub fn resolve_sig<'a>(
+    pub fn resolve_sig_fallible<'a, E>(
         &'a self,
         ls: u32,
         rs: u32,
         sup: &[Vec<Role>],
         scratch: &'a mut CompScratch,
-    ) -> &'a [Role] {
-        match self.resolve_sig_into(ls, rs, sup, &mut scratch.targets, &mut scratch.dropped) {
-            CompSlice::Empty => &[],
-            CompSlice::Borrowed(ts) => ts,
-            CompSlice::Scratch => &scratch.targets,
+        reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&'a [Role], E> {
+        match self.resolve_sig_into_fallible(
+            ls,
+            rs,
+            sup,
+            &mut scratch.targets,
+            &mut scratch.dropped,
+            reserve,
+            poll,
+        )? {
+            CompSlice::Empty => Ok(&[]),
+            CompSlice::Borrowed(ts) => Ok(ts),
+            CompSlice::Scratch => Ok(&scratch.targets),
         }
     }
 
     #[inline]
-    pub fn resolve_pair<'a>(
+    pub fn resolve_pair_fallible<'a, E>(
         &'a self,
         r1: Role,
         r2: Role,
         sup: &[Vec<Role>],
         scratch: &'a mut CompScratch,
-    ) -> &'a [Role] {
-        self.resolve_sig(self.left_sig_of(r1), self.right_sig_of(r2), sup, scratch)
+        reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&'a [Role], E> {
+        self.resolve_sig_fallible(
+            self.left_sig_of(r1),
+            self.right_sig_of(r2),
+            sup,
+            scratch,
+            reserve,
+            poll,
+        )
+    }
+
+    /// Walks every joint signature pair `(jl, jr)` where `joint_left[jl] = (old_ls, new_ls)`
+    /// and `joint_right[jr] = (old_rs, new_rs)` can match at least one declared composition
+    /// row in `old` or `new`. Each reachable pair is visited at most once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn for_each_sparse_joint_pair<E>(
+        old: &Self,
+        new: &Self,
+        joint_left: &[(u32, u32)],
+        joint_right: &[(u32, u32)],
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
+        mut cb: impl FnMut(usize, usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        if joint_left.is_empty() || joint_right.is_empty() {
+            return Ok(true);
+        }
+        let build_right_map = |comp: &Self,
+                               pick_old: bool,
+                               admit: &mut dyn FnMut(usize, bool) -> Result<(), E>,
+                               tick: &mut dyn FnMut(usize) -> Result<(), E>,
+                               overflow: &mut dyn FnMut() -> E|
+         -> Result<(Vec<u32>, Vec<u32>, usize), E> {
+            let n_decl = comp.decl_right.len();
+            if n_decl == 0 {
+                return Ok((Vec::new(), Vec::new(), 0));
+            }
+            let counts_bytes = checked_mul_usize(n_decl, size_of::<u32>(), overflow)?;
+            admit(counts_bytes, true)?;
+            let mut counts = vec![0u32; n_decl];
+            let mut total = 0usize;
+            for &(old_rs, new_rs) in joint_right {
+                tick(1)?;
+                let rs = if pick_old { old_rs } else { new_rs };
+                if rs == 0 {
+                    continue;
+                }
+                for &ri in comp.right_sig_ops(rs) {
+                    tick(1)?;
+                    let c = &mut counts[ri as usize];
+                    *c = checked_add_u32(*c, 1, overflow)?;
+                    total = checked_add_usize(total, 1, overflow)?;
+                }
+            }
+            let offs_bytes = checked_mul_usize(n_decl + 1, size_of::<u32>(), overflow)?;
+            let vals_bytes = checked_mul_usize(total, size_of::<u32>(), overflow)?;
+            let cursor_bytes = counts_bytes;
+            let csr_bytes = checked_add_usize(offs_bytes, vals_bytes, overflow)?;
+            let peak_add = checked_add_usize(csr_bytes, cursor_bytes, overflow)?;
+            if let Err(e) = admit(peak_add, true) {
+                drop(counts);
+                let _ = admit(counts_bytes, false);
+                return Err(e);
+            }
+            let offs = match build_csr_offs(&counts, overflow) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(counts);
+                    let _ = admit(counts_bytes.saturating_add(peak_add), false);
+                    return Err(e);
+                }
+            };
+            let mut vals = vec![0u32; total];
+            let mut cursor = offs[..n_decl].to_vec();
+            for (jr, &(old_rs, new_rs)) in joint_right.iter().enumerate() {
+                tick(1)?;
+                let rs = if pick_old { old_rs } else { new_rs };
+                if rs == 0 {
+                    continue;
+                }
+                let jr_u32 = match checked_u32_len(jr, overflow) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop((counts, cursor, offs, vals));
+                        let _ = admit(counts_bytes.saturating_add(peak_add), false);
+                        return Err(e);
+                    }
+                };
+                for &ri in comp.right_sig_ops(rs) {
+                    tick(1)?;
+                    let pos = &mut cursor[ri as usize];
+                    vals[*pos as usize] = jr_u32;
+                    *pos += 1;
+                }
+            }
+            drop((counts, cursor));
+            let _ = admit(counts_bytes.saturating_add(cursor_bytes), false);
+            Ok((offs, vals, csr_bytes))
+        };
+
+        let (old_r_offs, old_r_jrs, old_bytes) = build_right_map(old, true, admit, tick, overflow)?;
+        let (new_r_offs, new_r_jrs, new_bytes) =
+            match build_right_map(new, false, admit, tick, overflow) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop((old_r_offs, old_r_jrs));
+                    let _ = admit(old_bytes, false);
+                    return Err(e);
+                }
+            };
+        let seen_bytes = match checked_mul_usize(joint_right.len(), size_of::<u32>(), overflow) {
+            Ok(b) => b,
+            Err(e) => {
+                drop((old_r_offs, old_r_jrs, new_r_offs, new_r_jrs));
+                let _ = admit(old_bytes.saturating_add(new_bytes), false);
+                return Err(e);
+            }
+        };
+        if let Err(e) = admit(seen_bytes, true) {
+            drop((old_r_offs, old_r_jrs, new_r_offs, new_r_jrs));
+            let _ = admit(old_bytes.saturating_add(new_bytes), false);
+            return Err(e);
+        }
+        let mut seen_jr = vec![0u32; joint_right.len()];
+        let mut stamp = 0u32;
+        let total_held = old_bytes
+            .saturating_add(new_bytes)
+            .saturating_add(seen_bytes);
+
+        let res = (|| -> Result<bool, E> {
+            for (jl, &(old_ls, new_ls)) in joint_left.iter().enumerate() {
+                tick(1)?;
+                if old_ls == 0 && new_ls == 0 {
+                    continue;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    seen_jr.fill(0);
+                    stamp = 1;
+                }
+                for (comp, ls, r_offs, r_jrs) in [
+                    (old, old_ls, &old_r_offs, &old_r_jrs),
+                    (new, new_ls, &new_r_offs, &new_r_jrs),
+                ] {
+                    if ls == 0 || r_offs.is_empty() {
+                        continue;
+                    }
+                    for &li in comp.left_sig_ops(ls) {
+                        tick(1)?;
+                        let r_start = comp.left_offs[li as usize] as usize;
+                        let r_end = comp.left_offs[li as usize + 1] as usize;
+                        for &ri in &comp.row_right_idx[r_start..r_end] {
+                            tick(1)?;
+                            let j_start = r_offs[ri as usize] as usize;
+                            let j_end = r_offs[ri as usize + 1] as usize;
+                            for &jr in &r_jrs[j_start..j_end] {
+                                tick(1)?;
+                                let jr_idx = jr as usize;
+                                if seen_jr[jr_idx] != stamp {
+                                    seen_jr[jr_idx] = stamp;
+                                    if !cb(jl, jr_idx)? {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        drop((old_r_offs, old_r_jrs, new_r_offs, new_r_jrs, seen_jr));
+        let _ = admit(total_held, false);
+        res
     }
 
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
@@ -1938,25 +2302,15 @@ impl CompIndex {
     fn build<E>(
         sup: &[Vec<Role>],
         binary: &[(Role, Role, Role)],
-        memory: Option<&crate::transform::Meter<'_>>,
-        check: &mut impl FnMut(bool) -> Result<(), E>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
         grow: &mut impl FnMut(usize) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
         tick: &mut impl FnMut(usize) -> Result<(), E>,
         polled_sort: bool,
     ) -> Result<(Self, Vec<bool>, Vec<bool>), E> {
         let n = sup.len();
-        let mem_grow = |b: usize, check: &mut dyn FnMut(bool) -> Result<(), E>| -> Result<(), E> {
-            if let Some(m) = memory {
-                check(m.grow(b))?;
-            }
-            Ok(())
-        };
-        let mem_free = |b: usize| {
-            if let Some(m) = memory {
-                m.free(b);
-            }
-        };
-        mem_grow(2 * n * size_of::<bool>(), check)?;
+        let flag_bytes = checked_mul_usize(n, 2 * size_of::<bool>(), overflow)?;
+        admit(flag_bytes, true)?;
         let mut left = vec![false; n];
         let mut right = vec![false; n];
         if binary.is_empty() {
@@ -1964,8 +2318,9 @@ impl CompIndex {
         }
 
         // 1. Sort binary rules by (a, b, t) and group into minimal declared rows.
-        let sorted_bytes = binary.len().saturating_mul(size_of::<(Role, Role, Role)>());
-        mem_grow(sorted_bytes, check)?;
+        let sorted_bytes =
+            checked_mul_usize(binary.len(), size_of::<(Role, Role, Role)>(), overflow)?;
+        admit(sorted_bytes, true)?;
         let mut rules: Vec<(Role, Role, Role)> = binary.to_vec();
         if polled_sort {
             super::dl_rules::sort_polled(&mut rules, tick)?;
@@ -1976,6 +2331,7 @@ impl CompIndex {
         rules.dedup();
 
         let mut rows: Vec<CompRow> = Vec::new();
+        let mut dropped_buf: Vec<bool> = Vec::new();
         let mut i = 0usize;
         while i < rules.len() {
             let (a, b, _) = rules[i];
@@ -1983,36 +2339,55 @@ impl CompIndex {
             while j < rules.len() && rules[j].0 == a && rules[j].1 == b {
                 j += 1;
             }
-            let mut targets: Vec<Role> = Vec::with_capacity(j - i);
+            let cand_len = j - i;
+            let cand_bytes = checked_mul_usize(cand_len, size_of::<Role>(), overflow)?;
+            admit(cand_bytes, true)?;
+            let mut targets: Vec<Role> = Vec::with_capacity(cand_len);
             for &(_, _, t) in &rules[i..j] {
                 targets.push(t);
             }
-            minimal_roles(&mut targets, |r| sup[r as usize].as_slice(), &mut *tick)?;
+            minimal_roles_scratch_fallible(
+                &mut targets,
+                &mut dropped_buf,
+                |r| sup[r as usize].as_slice(),
+                admit,
+                tick,
+            )?;
             if !targets.is_empty() {
-                targets.shrink_to_fit();
-                let row_bytes = size_of::<CompRow>() + targets.len() * size_of::<Role>();
+                shrink_vec_with(&mut targets, admit)?;
+                let target_bytes = checked_mul_usize(targets.len(), size_of::<Role>(), overflow)?;
+                let row_bytes = checked_add_usize(size_of::<CompRow>(), target_bytes, overflow)?;
                 grow(row_bytes)?;
-                mem_grow(row_bytes, check)?;
+                reserve_vec_with(&mut rows, 1, admit)?;
                 rows.push(CompRow {
                     left: a,
                     right: b,
                     targets,
                 });
+            } else {
+                drop(targets);
+                let _ = admit(cand_bytes, false);
             }
             i = j;
         }
-        drop(rules);
-        mem_free(sorted_bytes);
+        let dropped_bytes = dropped_buf.capacity().saturating_mul(size_of::<bool>());
+        drop((rules, dropped_buf));
+        let _ = admit(sorted_bytes.saturating_add(dropped_bytes), false);
         if rows.is_empty() {
             return Ok((Self::default(), left, right));
         }
+        shrink_vec_with(&mut rows, admit)?;
 
         // 2. Collect sorted unique declared left and right operands + sparse postings.
+        let rows_u32 = checked_u32_len(rows.len(), overflow)?;
+        let decl_right_tmp = checked_mul_usize(rows.len(), size_of::<Role>(), overflow)?;
+        admit(decl_right_tmp, true)?;
         let mut decl_left: Vec<Role> = Vec::new();
         let mut decl_right: Vec<Role> = Vec::with_capacity(rows.len());
         for row in &rows {
             tick(1)?;
             if decl_left.last() != Some(&row.left) {
+                reserve_vec_with(&mut decl_left, 1, admit)?;
                 decl_left.push(row.left);
             }
             decl_right.push(row.right);
@@ -2020,79 +2395,97 @@ impl CompIndex {
         if polled_sort {
             super::dl_rules::sort_polled(&mut decl_right, tick)?;
         } else {
+            tick(decl_right.len())?;
             decl_right.sort_unstable();
         }
         decl_right.dedup();
-        decl_left.shrink_to_fit();
-        decl_right.shrink_to_fit();
+        shrink_vec_with(&mut decl_left, admit)?;
+        shrink_vec_with(&mut decl_right, admit)?;
+        let _ = checked_u32_len(decl_left.len(), overflow)?;
+        let _ = checked_u32_len(decl_right.len(), overflow)?;
 
-        let postings_bytes = (decl_left.len() + decl_right.len()) * size_of::<Role>()
-            + (decl_left.len() + 1 + decl_right.len() + 1 + 3 * rows.len()) * size_of::<u32>();
+        let decl_bytes = checked_mul_usize(
+            checked_add_usize(decl_left.len(), decl_right.len(), overflow)?,
+            size_of::<Role>(),
+            overflow,
+        )?;
+        let csr_u32_count = checked_add_usize(
+            checked_add_usize(
+                checked_add_usize(decl_left.len(), 1, overflow)?,
+                checked_add_usize(decl_right.len(), 1, overflow)?,
+                overflow,
+            )?,
+            checked_mul_usize(3, rows.len(), overflow)?,
+            overflow,
+        )?;
+        let csr_bytes = checked_mul_usize(csr_u32_count, size_of::<u32>(), overflow)?;
+        let postings_bytes = checked_add_usize(decl_bytes, csr_bytes, overflow)?;
         grow(postings_bytes)?;
-        mem_grow(postings_bytes, check)?;
+        let right_tmp_bytes = checked_mul_usize(decl_right.len(), 2 * size_of::<u32>(), overflow)?;
+        admit(
+            checked_add_usize(csr_bytes, right_tmp_bytes, overflow)?,
+            true,
+        )?;
 
         let mut left_offs: Vec<u32> = Vec::with_capacity(decl_left.len() + 1);
         let mut row_left_idx: Vec<u32> = Vec::with_capacity(rows.len());
         let mut row_right_idx: Vec<u32> = Vec::with_capacity(rows.len());
         let mut right_counts: Vec<u32> = vec![0u32; decl_right.len()];
-        let right_counts_bytes = decl_right.len() * size_of::<u32>();
-        mem_grow(right_counts_bytes, check)?;
 
         let mut cur_li = 0usize;
         left_offs.push(0);
         for (k, row) in rows.iter().enumerate() {
             tick(1)?;
+            let k_u32 = checked_u32_len(k, overflow)?;
             while decl_left[cur_li] != row.left {
-                left_offs.push(k as u32);
+                left_offs.push(k_u32);
                 cur_li += 1;
             }
             let ri = decl_right
                 .binary_search(&row.right)
                 .expect("declared right operand present");
-            row_left_idx.push(cur_li as u32);
-            row_right_idx.push(ri as u32);
-            right_counts[ri] += 1;
+            row_left_idx.push(checked_u32_len(cur_li, overflow)?);
+            row_right_idx.push(checked_u32_len(ri, overflow)?);
+            right_counts[ri] = checked_add_u32(right_counts[ri], 1, overflow)?;
         }
-        left_offs.push(rows.len() as u32);
+        left_offs.push(rows_u32);
         debug_assert_eq!(left_offs.len(), decl_left.len() + 1);
 
-        let mut right_offs: Vec<u32> = Vec::with_capacity(decl_right.len() + 1);
-        let mut acc = 0u32;
-        right_offs.push(0);
-        for &c in &right_counts {
-            acc += c;
-            right_offs.push(acc);
-        }
+        let right_offs = build_csr_offs(&right_counts, overflow)?;
         let mut right_rows: Vec<u32> = vec![0u32; rows.len()];
         let mut right_cursor = right_offs[..decl_right.len()].to_vec();
         for (k, &ri) in row_right_idx.iter().enumerate() {
             tick(1)?;
             let pos = &mut right_cursor[ri as usize];
-            right_rows[*pos as usize] = k as u32;
+            right_rows[*pos as usize] = checked_u32_len(k, overflow)?;
             *pos += 1;
         }
         drop((right_counts, right_cursor));
-        mem_free(right_counts_bytes);
+        let _ = admit(right_tmp_bytes, false);
 
         // 3. Project sup[x] onto declared left/right operands and intern identical signatures.
-        let temp_map_bytes = 2 * n * size_of::<u32>();
-        mem_grow(temp_map_bytes, check)?;
+        let temp_map_bytes = checked_mul_usize(n, 2 * size_of::<u32>(), overflow)?;
+        admit(temp_map_bytes, true)?;
         let mut left_id_of = vec![u32::MAX; n];
         for (li, &a) in decl_left.iter().enumerate() {
             if (a as usize) < n {
-                left_id_of[a as usize] = li as u32;
+                left_id_of[a as usize] = checked_u32_len(li, overflow)?;
             }
         }
         let mut right_id_of = vec![u32::MAX; n];
         for (ri, &b) in decl_right.iter().enumerate() {
             if (b as usize) < n {
-                right_id_of[b as usize] = ri as u32;
+                right_id_of[b as usize] = checked_u32_len(ri, overflow)?;
             }
         }
 
-        let sig_tables_bytes = 2 * n * size_of::<u32>() + 4 * size_of::<u32>();
+        let sig_tables_bytes = checked_add_usize(
+            checked_mul_usize(n, 2 * size_of::<u32>(), overflow)?,
+            4 * size_of::<u32>(),
+            overflow,
+        )?;
         grow(sig_tables_bytes)?;
-        mem_grow(sig_tables_bytes, check)?;
+        admit(sig_tables_bytes, true)?;
         let mut left_sig = vec![0u32; n];
         let mut right_sig = vec![0u32; n];
         let mut left_sig_offs: Vec<u32> = vec![0, 0];
@@ -2113,11 +2506,13 @@ impl CompIndex {
                 if let Some(&li) = left_id_of.get(s as usize)
                     && li != u32::MAX
                 {
+                    reserve_vec_with(&mut l_proj, 1, admit)?;
                     l_proj.push(li);
                 }
                 if let Some(&ri) = right_id_of.get(s as usize)
                     && ri != u32::MAX
                 {
+                    reserve_vec_with(&mut r_proj, 1, admit)?;
                     r_proj.push(ri);
                 }
             }
@@ -2126,16 +2521,27 @@ impl CompIndex {
                 let id = if let Some(&id) = left_intern.get(l_proj.as_slice()) {
                     id
                 } else {
-                    let id = (left_sig_offs.len() - 1) as u32;
-                    let add_ops = l_proj.len() * size_of::<u32>() + size_of::<u32>();
+                    let id = checked_u32_len(left_sig_offs.len() - 1, overflow)?;
+                    let next_len = checked_add_usize(left_sig_ops.len(), l_proj.len(), overflow)?;
+                    let next_off = checked_u32_len(next_len, overflow)?;
+                    let add_ops = checked_add_usize(
+                        checked_mul_usize(l_proj.len(), size_of::<u32>(), overflow)?,
+                        size_of::<u32>(),
+                        overflow,
+                    )?;
                     grow(add_ops)?;
-                    mem_grow(add_ops, check)?;
+                    reserve_vec_with(&mut left_sig_ops, l_proj.len(), admit)?;
+                    reserve_vec_with(&mut left_sig_offs, 1, admit)?;
+                    insert_intern_vec(
+                        &mut left_intern,
+                        &l_proj,
+                        id,
+                        &mut intern_bytes,
+                        admit,
+                        overflow,
+                    )?;
                     left_sig_ops.extend_from_slice(&l_proj);
-                    left_sig_offs.push(left_sig_ops.len() as u32);
-                    let map_add = size_of::<(Vec<u32>, u32)>() + l_proj.len() * size_of::<u32>();
-                    mem_grow(map_add, check)?;
-                    intern_bytes = intern_bytes.saturating_add(map_add);
-                    left_intern.insert(l_proj.clone(), id);
+                    left_sig_offs.push(next_off);
                     id
                 };
                 left_sig[x] = id;
@@ -2145,21 +2551,36 @@ impl CompIndex {
                 let id = if let Some(&id) = right_intern.get(r_proj.as_slice()) {
                     id
                 } else {
-                    let id = (right_sig_offs.len() - 1) as u32;
-                    let add_ops = r_proj.len() * size_of::<u32>() + size_of::<u32>();
+                    let id = checked_u32_len(right_sig_offs.len() - 1, overflow)?;
+                    let next_len = checked_add_usize(right_sig_ops.len(), r_proj.len(), overflow)?;
+                    let next_off = checked_u32_len(next_len, overflow)?;
+                    let add_ops = checked_add_usize(
+                        checked_mul_usize(r_proj.len(), size_of::<u32>(), overflow)?,
+                        size_of::<u32>(),
+                        overflow,
+                    )?;
                     grow(add_ops)?;
-                    mem_grow(add_ops, check)?;
+                    reserve_vec_with(&mut right_sig_ops, r_proj.len(), admit)?;
+                    reserve_vec_with(&mut right_sig_offs, 1, admit)?;
+                    insert_intern_vec(
+                        &mut right_intern,
+                        &r_proj,
+                        id,
+                        &mut intern_bytes,
+                        admit,
+                        overflow,
+                    )?;
                     right_sig_ops.extend_from_slice(&r_proj);
-                    right_sig_offs.push(right_sig_ops.len() as u32);
-                    let map_add = size_of::<(Vec<u32>, u32)>() + r_proj.len() * size_of::<u32>();
-                    mem_grow(map_add, check)?;
-                    intern_bytes = intern_bytes.saturating_add(map_add);
-                    right_intern.insert(r_proj.clone(), id);
+                    right_sig_offs.push(next_off);
                     id
                 };
                 right_sig[x] = id;
             }
         }
+        let proj_bytes = l_proj
+            .capacity()
+            .saturating_add(r_proj.capacity())
+            .saturating_mul(size_of::<u32>());
         drop((
             left_id_of,
             right_id_of,
@@ -2168,12 +2589,17 @@ impl CompIndex {
             l_proj,
             r_proj,
         ));
-        mem_free(temp_map_bytes.saturating_add(intern_bytes));
+        let _ = admit(
+            temp_map_bytes
+                .saturating_add(intern_bytes)
+                .saturating_add(proj_bytes),
+            false,
+        );
 
-        left_sig_offs.shrink_to_fit();
-        left_sig_ops.shrink_to_fit();
-        right_sig_offs.shrink_to_fit();
-        right_sig_ops.shrink_to_fit();
+        shrink_vec_with(&mut left_sig_offs, admit)?;
+        shrink_vec_with(&mut left_sig_ops, admit)?;
+        shrink_vec_with(&mut right_sig_offs, admit)?;
+        shrink_vec_with(&mut right_sig_ops, admit)?;
 
         Ok((
             Self {
@@ -2241,12 +2667,32 @@ pub fn role_disjoint_pair(a: Role, b: Role) -> RoleDisjointGroup {
 /// Sorts and merges duplicate internal roles in `entries` (saturating multiplicity at 2),
 /// returning `true` when at least two positions survive.
 pub fn normalize_role_disjoint_group(entries: &mut RoleDisjointGroup) -> bool {
+    normalize_role_disjoint_group_polled(
+        entries,
+        &mut |_| Ok::<(), std::convert::Infallible>(()),
+        false,
+    )
+    .unwrap_or_else(|e| match e {})
+}
+
+/// Polled variant of [`normalize_role_disjoint_group`].
+fn normalize_role_disjoint_group_polled<E>(
+    entries: &mut RoleDisjointGroup,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+    polled_sort: bool,
+) -> Result<bool, E> {
     if entries.is_empty() {
-        return false;
+        return Ok(false);
     }
-    entries.sort_unstable_by_key(|&(r, _)| r);
+    if polled_sort {
+        super::dl_rules::sort_polled(entries, tick)?;
+    } else {
+        tick(entries.len())?;
+        entries.sort_unstable_by_key(|&(r, _)| r);
+    }
     let mut write = 0usize;
     for read in 0..entries.len() {
+        tick(1)?;
         let (r, rep) = entries[read];
         if write > 0 && entries[write - 1].0 == r {
             entries[write - 1].1 = true;
@@ -2256,7 +2702,7 @@ pub fn normalize_role_disjoint_group(entries: &mut RoleDisjointGroup) -> bool {
         }
     }
     entries.truncate(write);
-    entries.len() >= 2 || (entries.len() == 1 && entries[0].1)
+    Ok(entries.len() >= 2 || (entries.len() == 1 && entries[0].1))
 }
 
 /// Packed inverted posting entry: `(group_id << 1) | u32::from(repeated)`.
@@ -2357,6 +2803,9 @@ impl RoleDisjointIndex {
         r2: Role,
         mut poll: impl FnMut(usize) -> bool,
     ) -> Option<bool> {
+        if !poll(1) {
+            return None;
+        }
         let s1 = self.role_sig.get(r1 as usize).copied().unwrap_or(0);
         if s1 == 0 {
             return Some(false);
@@ -2366,9 +2815,6 @@ impl RoleDisjointIndex {
             return Some(false);
         }
         if s1 == s2 {
-            if !poll(1) {
-                return None;
-            }
             return Some(
                 self.sig_self_clash
                     .get(s1 as usize)
@@ -2437,6 +2883,9 @@ impl RoleDisjointIndex {
         mut poll: impl FnMut(usize) -> bool,
         mut cb: impl FnMut(Role) -> bool,
     ) -> Option<bool> {
+        if !poll(1) {
+            return None;
+        }
         let sig = self.role_sig.get(s as usize).copied().unwrap_or(0);
         if sig == 0 {
             return Some(true);
@@ -2519,57 +2968,72 @@ impl RoleDisjointIndex {
         raw_groups: &[RoleDisjointGroup],
         sup: &[Vec<Role>],
         inv: &[Role],
-        memory: Option<&crate::transform::Meter<'_>>,
-        check: &mut impl FnMut(bool) -> Result<(), E>,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
         grow: &mut impl FnMut(usize) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
         tick: &mut impl FnMut(usize) -> Result<(), E>,
         polled_sort: bool,
     ) -> Result<Self, E> {
         if raw_groups.is_empty() {
             return Ok(Self::default());
         }
-        let mem_grow = |b: usize, check: &mut dyn FnMut(bool) -> Result<(), E>| -> Result<(), E> {
-            if let Some(m) = memory {
-                check(m.grow(b))?;
-            }
-            Ok(())
-        };
-        let mem_free = |b: usize| {
-            if let Some(m) = memory {
-                m.free(b);
-            }
-        };
 
         let mut groups: Vec<RoleDisjointGroup> = Vec::new();
-        let mut groups_inner_bytes = 0usize;
         for raw in raw_groups {
             tick(1 + raw.len())?;
+            let raw_bytes = checked_mul_usize(raw.len(), size_of::<(Role, bool)>(), overflow)?;
+            admit(raw_bytes, true)?;
             let mut g = raw.clone();
-            if normalize_role_disjoint_group(&mut g) {
-                g.shrink_to_fit();
-                let b = size_of::<RoleDisjointGroup>() + g.len() * size_of::<(Role, bool)>();
+            if normalize_role_disjoint_group_polled(&mut g, tick, polled_sort)? {
+                shrink_vec_with(&mut g, admit)?;
+                let b = checked_add_usize(
+                    size_of::<RoleDisjointGroup>(),
+                    checked_mul_usize(g.len(), size_of::<(Role, bool)>(), overflow)?,
+                    overflow,
+                )?;
                 grow(b)?;
-                mem_grow(b, check)?;
-                groups_inner_bytes = groups_inner_bytes.saturating_add(b);
+                reserve_vec_with(&mut groups, 1, admit)?;
                 groups.push(g);
+            } else {
+                drop(g);
+                let _ = admit(raw_bytes, false);
             }
             if !inv.is_empty() {
-                let mut mirrored: RoleDisjointGroup = Vec::new();
-                for &(r, rep) in raw {
+                let mut mir_len = 0usize;
+                for &(r, _) in raw {
+                    tick(1)?;
                     if let Some(&ir) = inv.get(r as usize)
                         && ir != NO_ROLE
                     {
-                        mirrored.push((ir, rep));
+                        mir_len += 1;
                     }
                 }
-                if normalize_role_disjoint_group(&mut mirrored) {
-                    mirrored.shrink_to_fit();
-                    let b =
-                        size_of::<RoleDisjointGroup>() + mirrored.len() * size_of::<(Role, bool)>();
-                    grow(b)?;
-                    mem_grow(b, check)?;
-                    groups_inner_bytes = groups_inner_bytes.saturating_add(b);
-                    groups.push(mirrored);
+                if mir_len > 0 {
+                    let mir_bytes =
+                        checked_mul_usize(mir_len, size_of::<(Role, bool)>(), overflow)?;
+                    admit(mir_bytes, true)?;
+                    let mut mirrored: RoleDisjointGroup = Vec::with_capacity(mir_len);
+                    for &(r, rep) in raw {
+                        if let Some(&ir) = inv.get(r as usize)
+                            && ir != NO_ROLE
+                        {
+                            mirrored.push((ir, rep));
+                        }
+                    }
+                    if normalize_role_disjoint_group_polled(&mut mirrored, tick, polled_sort)? {
+                        shrink_vec_with(&mut mirrored, admit)?;
+                        let b = checked_add_usize(
+                            size_of::<RoleDisjointGroup>(),
+                            checked_mul_usize(mirrored.len(), size_of::<(Role, bool)>(), overflow)?,
+                            overflow,
+                        )?;
+                        grow(b)?;
+                        reserve_vec_with(&mut groups, 1, admit)?;
+                        groups.push(mirrored);
+                    } else {
+                        drop(mirrored);
+                        let _ = admit(mir_bytes, false);
+                    }
                 }
             }
         }
@@ -2582,16 +3046,33 @@ impl RoleDisjointIndex {
             tick(groups.len())?;
             groups.sort_unstable();
         }
+        let inner_before: usize = groups
+            .iter()
+            .map(|g| g.capacity().saturating_mul(size_of::<(Role, bool)>()))
+            .sum();
         groups.dedup();
-        groups.shrink_to_fit();
+        let inner_after: usize = groups
+            .iter()
+            .map(|g| g.capacity().saturating_mul(size_of::<(Role, bool)>()))
+            .sum();
+        let dedup_freed = inner_before.saturating_sub(inner_after);
+        if dedup_freed > 0 {
+            let _ = admit(dedup_freed, false);
+        }
+        shrink_vec_with(&mut groups, admit)?;
         // `GroupHit` packs `(gid << 1) | rep`, requiring `groups.len() < (1 << 31)`.
-        check(groups.len() < (1usize << 31))?;
-        let _ = groups_inner_bytes;
+        if groups.len() >= (1usize << 31) {
+            return Err(overflow());
+        }
 
         // Collect sorted unique declared roles and total postings count.
-        let total_hits: usize = groups.iter().map(Vec::len).sum();
-        let temp_decl_bytes = total_hits.saturating_mul(size_of::<Role>());
-        mem_grow(temp_decl_bytes, check)?;
+        let mut total_hits = 0usize;
+        for g in &groups {
+            total_hits = checked_add_usize(total_hits, g.len(), overflow)?;
+        }
+        let _ = checked_u32_len(total_hits, overflow)?;
+        let temp_decl_bytes = checked_mul_usize(total_hits, size_of::<Role>(), overflow)?;
+        admit(temp_decl_bytes, true)?;
         let mut decl_roles: Vec<Role> = Vec::with_capacity(total_hits);
         for g in &groups {
             tick(1 + g.len())?;
@@ -2606,60 +3087,67 @@ impl RoleDisjointIndex {
             decl_roles.sort_unstable();
         }
         decl_roles.dedup();
-        decl_roles.shrink_to_fit();
-        let decl_bytes = decl_roles.len() * size_of::<Role>();
-        mem_free(temp_decl_bytes.saturating_sub(decl_bytes));
+        shrink_vec_with(&mut decl_roles, admit)?;
+        let _ = checked_u32_len(decl_roles.len(), overflow)?;
+        let decl_bytes = checked_mul_usize(decl_roles.len(), size_of::<Role>(), overflow)?;
         grow(decl_bytes)?;
 
         // Build CSR inverted postings from declared roles to groups.
         let n = sup.len();
-        let temp_map_bytes = n.saturating_mul(size_of::<u32>());
-        mem_grow(temp_map_bytes, check)?;
+        let temp_map_bytes = checked_mul_usize(n, size_of::<u32>(), overflow)?;
+        admit(temp_map_bytes, true)?;
         let mut decl_id_of = vec![u32::MAX; n];
         for (di, &r) in decl_roles.iter().enumerate() {
             if (r as usize) < n {
-                decl_id_of[r as usize] = di as u32;
+                decl_id_of[r as usize] = checked_u32_len(di, overflow)?;
             }
         }
-        let counts_bytes = decl_roles.len().saturating_mul(size_of::<u32>());
-        mem_grow(counts_bytes, check)?;
+        let counts_bytes = checked_mul_usize(decl_roles.len(), size_of::<u32>(), overflow)?;
+        admit(counts_bytes, true)?;
         let mut post_counts = vec![0u32; decl_roles.len()];
         for g in &groups {
             tick(1 + g.len())?;
             for &(r, _) in g {
                 let di = decl_roles.binary_search(&r).expect("declared role present");
-                post_counts[di] += 1;
+                post_counts[di] = checked_add_u32(post_counts[di], 1, overflow)?;
             }
         }
-        let post_bytes = (decl_roles.len() + 1) * size_of::<u32>()
-            + total_hits.saturating_mul(size_of::<GroupHit>());
+        let post_bytes = checked_add_usize(
+            checked_mul_usize(
+                checked_add_usize(decl_roles.len(), 1, overflow)?,
+                size_of::<u32>(),
+                overflow,
+            )?,
+            checked_mul_usize(total_hits, size_of::<GroupHit>(), overflow)?,
+            overflow,
+        )?;
+        let cursor_bytes = counts_bytes;
         grow(post_bytes)?;
-        mem_grow(post_bytes, check)?;
-        let mut post_offs = Vec::with_capacity(decl_roles.len() + 1);
-        let mut acc = 0u32;
-        post_offs.push(0);
-        for &c in &post_counts {
-            acc += c;
-            post_offs.push(acc);
-        }
+        admit(checked_add_usize(post_bytes, cursor_bytes, overflow)?, true)?;
+        let post_offs = build_csr_offs(&post_counts, overflow)?;
         let mut post_hits = vec![GroupHit(0); total_hits];
         let mut cursor = post_offs[..decl_roles.len()].to_vec();
         for (gid, g) in groups.iter().enumerate() {
             tick(1 + g.len())?;
+            let gid_u32 = checked_u32_len(gid, overflow)?;
             for &(r, rep) in g {
                 let di = decl_roles.binary_search(&r).expect("declared role present");
                 let pos = &mut cursor[di];
-                post_hits[*pos as usize] = GroupHit::new(gid as u32, rep);
+                post_hits[*pos as usize] = GroupHit::new(gid_u32, rep);
                 *pos += 1;
             }
         }
         drop((post_counts, cursor));
-        mem_free(counts_bytes);
+        let _ = admit(counts_bytes.saturating_add(cursor_bytes), false);
 
         // Project each concrete role's sup[r] onto decl_roles and intern identical projections.
-        let sig_base_bytes = n.saturating_mul(size_of::<u32>()) + 2 * size_of::<u32>();
+        let sig_base_bytes = checked_add_usize(
+            checked_mul_usize(n, size_of::<u32>(), overflow)?,
+            2 * size_of::<u32>(),
+            overflow,
+        )?;
         grow(sig_base_bytes)?;
-        mem_grow(sig_base_bytes, check)?;
+        admit(sig_base_bytes, true)?;
         let mut role_sig = vec![0u32; n];
         let mut sig_offs: Vec<u32> = vec![0, 0];
         let mut sig_members: Vec<u32> = Vec::new();
@@ -2673,6 +3161,7 @@ impl RoleDisjointIndex {
                 if let Some(&di) = decl_id_of.get(s as usize)
                     && di != u32::MAX
                 {
+                    reserve_vec_with(&mut proj, 1, admit)?;
                     proj.push(di);
                 }
             }
@@ -2680,32 +3169,45 @@ impl RoleDisjointIndex {
                 let id = if let Some(&id) = intern.get(proj.as_slice()) {
                     id
                 } else {
-                    let id = (sig_offs.len() - 1) as u32;
-                    let add_ops = proj.len() * size_of::<u32>() + size_of::<u32>();
+                    let id = checked_u32_len(sig_offs.len() - 1, overflow)?;
+                    let next_len = checked_add_usize(sig_members.len(), proj.len(), overflow)?;
+                    let next_off = checked_u32_len(next_len, overflow)?;
+                    let add_ops = checked_add_usize(
+                        checked_mul_usize(proj.len(), size_of::<u32>(), overflow)?,
+                        size_of::<u32>(),
+                        overflow,
+                    )?;
                     grow(add_ops)?;
-                    mem_grow(add_ops, check)?;
+                    reserve_vec_with(&mut sig_members, proj.len(), admit)?;
+                    reserve_vec_with(&mut sig_offs, 1, admit)?;
+                    insert_intern_vec(&mut intern, &proj, id, &mut intern_bytes, admit, overflow)?;
                     sig_members.extend_from_slice(&proj);
-                    sig_offs.push(sig_members.len() as u32);
-                    let map_add = size_of::<(Vec<u32>, u32)>() + proj.len() * size_of::<u32>();
-                    mem_grow(map_add, check)?;
-                    intern_bytes = intern_bytes.saturating_add(map_add);
-                    intern.insert(proj.clone(), id);
+                    sig_offs.push(next_off);
                     id
                 };
                 role_sig[r] = id;
             }
         }
+        let proj_bytes = proj.capacity().saturating_mul(size_of::<u32>());
         drop((decl_id_of, intern, proj));
-        mem_free(temp_map_bytes.saturating_add(intern_bytes));
-        sig_offs.shrink_to_fit();
-        sig_members.shrink_to_fit();
+        let _ = admit(
+            temp_map_bytes
+                .saturating_add(intern_bytes)
+                .saturating_add(proj_bytes),
+            false,
+        );
+        shrink_vec_with(&mut sig_offs, admit)?;
+        shrink_vec_with(&mut sig_members, admit)?;
 
         // Compute self-clash once per unique interned signature (shared across concrete roles).
         let num_sigs = sig_offs.len().saturating_sub(1);
-        let self_clash_bytes = num_sigs.saturating_mul(size_of::<bool>());
-        let seen_group_bytes = groups.len().saturating_mul(size_of::<u32>());
+        let self_clash_bytes = checked_mul_usize(num_sigs, size_of::<bool>(), overflow)?;
+        let seen_group_bytes = checked_mul_usize(groups.len(), size_of::<u32>(), overflow)?;
         grow(self_clash_bytes)?;
-        mem_grow(self_clash_bytes.saturating_add(seen_group_bytes), check)?;
+        admit(
+            checked_add_usize(self_clash_bytes, seen_group_bytes, overflow)?,
+            true,
+        )?;
         let mut sig_self_clash = vec![false; num_sigs];
         let mut seen_group = vec![0u32; groups.len()];
         let mut stamp = 0u32;
@@ -2733,7 +3235,7 @@ impl RoleDisjointIndex {
             sig_self_clash[s] = clashes;
         }
         drop(seen_group);
-        mem_free(seen_group_bytes);
+        let _ = admit(seen_group_bytes, false);
 
         Ok(Self {
             groups,
@@ -2854,20 +3356,51 @@ impl Roles {
                 .is_some_and(|v| v.binary_search(&s).is_ok())
     }
 
+    /// Resolves the minimal targets that chains compose `(r1, r2)` into with fallible scratch
+    /// admission and cooperative polling.
+    #[inline]
+    pub fn comp_with_fallible<'a, E>(
+        &'a self,
+        r1: Role,
+        r2: Role,
+        scratch: &'a mut CompScratch,
+        reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&'a [Role], E> {
+        if !self.left.get(r1 as usize).copied().unwrap_or(false) {
+            return Ok(&[]);
+        }
+        self.comp
+            .resolve_pair_fallible(r1, r2, &self.sup, scratch, reserve, poll)
+    }
+
     /// Resolves the minimal targets that chains compose `(r1, r2)` into, borrowing a stored
     /// row slice on singleton matches and reusing `scratch` on multi-row matches.
     #[inline]
     pub fn comp_with<'a>(&'a self, r1: Role, r2: Role, scratch: &'a mut CompScratch) -> &'a [Role] {
-        if !self.left.get(r1 as usize).copied().unwrap_or(false) {
-            return &[];
-        }
-        self.comp.resolve_pair(r1, r2, &self.sup, scratch)
+        self.comp_with_fallible(
+            r1,
+            r2,
+            scratch,
+            |_, _| Ok::<(), std::convert::Infallible>(()),
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|e| match e {})
     }
 
-    /// Resolves the minimal targets for a signature pair `(ls, rs)`.
+    /// Resolves the minimal targets for a signature pair `(ls, rs)` with fallible scratch
+    /// admission and cooperative polling.
     #[inline]
-    pub fn comp_by_sig<'a>(&'a self, ls: u32, rs: u32, scratch: &'a mut CompScratch) -> &'a [Role] {
-        self.comp.resolve_sig(ls, rs, &self.sup, scratch)
+    pub fn comp_by_sig_fallible<'a, E>(
+        &'a self,
+        ls: u32,
+        rs: u32,
+        scratch: &'a mut CompScratch,
+        reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<&'a [Role], E> {
+        self.comp
+            .resolve_sig_fallible(ls, rs, &self.sup, scratch, reserve, poll)
     }
 
     #[inline]
@@ -2878,44 +3411,82 @@ impl Roles {
     /// Derives into `scratch.fwd` what the source of the links that `(r1, r2)` composes takes,
     /// one message each: a forward link by each target `t` that [`Roles::keeps_composed`]
     /// keeps, followed by [`NO_ROLE`] when `t` is an empty role, in the ascending order of
-    /// composition targets.
+    /// composition targets. Pre-admits `scratch` buffer growth through `reserve` and polls
+    /// `poll` across posting traversal, target reduction, and message emission.
     #[inline]
-    pub fn comp_fwd_into(&self, r1: Role, r2: Role, scratch: &mut CompScratch) {
+    pub fn comp_fwd_into_fallible<E>(
+        &self,
+        r1: Role,
+        r2: Role,
+        scratch: &mut CompScratch,
+        mut reserve: impl FnMut(usize, bool) -> Result<(), E>,
+        mut poll: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         scratch.fwd.clear();
         if !self.left.get(r1 as usize).copied().unwrap_or(false) {
-            return;
+            return Ok(());
         }
         let ls = self.comp.left_sig_of(r1);
         let rs = self.comp.right_sig_of(r2);
-        match self.comp.resolve_sig_into(
+        match self.comp.resolve_sig_into_fallible(
             ls,
             rs,
             &self.sup,
             &mut scratch.targets,
             &mut scratch.dropped,
-        ) {
+            &mut reserve,
+            &mut poll,
+        )? {
             CompSlice::Empty => {}
             CompSlice::Borrowed(ts) => {
                 for &t in ts {
-                    if self.keeps_composed(r1, r2, t) {
-                        scratch.fwd.push(t);
-                    }
-                    if self.is_empty_role(t) {
-                        scratch.fwd.push(NO_ROLE);
+                    poll(1)?;
+                    let keep = self.keeps_composed(r1, r2, t);
+                    let emp = self.is_empty_role(t);
+                    let add = usize::from(keep) + usize::from(emp);
+                    if add > 0 {
+                        reserve_vec_with(&mut scratch.fwd, add, &mut reserve)?;
+                        if keep {
+                            scratch.fwd.push(t);
+                        }
+                        if emp {
+                            scratch.fwd.push(NO_ROLE);
+                        }
                     }
                 }
             }
             CompSlice::Scratch => {
                 for &t in &scratch.targets {
-                    if self.keeps_composed(r1, r2, t) {
-                        scratch.fwd.push(t);
-                    }
-                    if self.is_empty_role(t) {
-                        scratch.fwd.push(NO_ROLE);
+                    poll(1)?;
+                    let keep = self.keeps_composed(r1, r2, t);
+                    let emp = self.is_empty_role(t);
+                    let add = usize::from(keep) + usize::from(emp);
+                    if add > 0 {
+                        reserve_vec_with(&mut scratch.fwd, add, &mut reserve)?;
+                        if keep {
+                            scratch.fwd.push(t);
+                        }
+                        if emp {
+                            scratch.fwd.push(NO_ROLE);
+                        }
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn comp_fwd_into(&self, r1: Role, r2: Role, scratch: &mut CompScratch) {
+        self.comp_fwd_into_fallible(
+            r1,
+            r2,
+            scratch,
+            |_, _| Ok::<(), std::convert::Infallible>(()),
+            |_| Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|e| match e {});
     }
 
     #[cfg(test)]
@@ -2951,49 +3522,125 @@ impl Roles {
     /// roles that `t` with itself does, and every role `s` that composes with a link by
     /// `t` on its right composes alike with the roles equivalent to `t`, into roles `V`
     /// each of which some role of `V` composed with `t` gives again.
-    /// `grow` takes the bytes of the tables it adds before it adds them.
+    /// `admit` pre-admits and releases temporary and retained buffer bytes, `grow` charges
+    /// logical retained bytes, and `tick` polls cancellation/work bounds across every scan.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_chains<E>(
         &mut self,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
         mut grow: impl FnMut(usize) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<(), E> {
         let n = self.sup.len();
+        let linear_bytes = checked_mul_usize(n, size_of::<bool>(), overflow)?;
+        grow(linear_bytes)?;
+        admit(linear_bytes, true)?;
         let mut linear = vec![false; n];
         if !self.comp.is_empty() {
             let mut scratch = CompScratch::default();
             let mut candidates: Vec<Role> = Vec::new();
             for t in 0..n as Role {
-                if self.keeps_forward(t) && self.comp_with(t, t, &mut scratch).contains(&t) {
+                tick(1)?;
+                if self.keeps_forward(t)
+                    && self
+                        .comp_with_fallible(t, t, &mut scratch, &mut *admit, &mut *tick)?
+                        .contains(&t)
+                {
+                    reserve_vec_with(&mut candidates, 1, admit)?;
                     candidates.push(t);
                 }
             }
             if !candidates.is_empty() {
-                // Invert left_sig_ops: declared left operand index -> realizable left sig IDs.
+                // Build a compact CSR inverting left_sig_ops: declared left operand -> realizable
+                // left signature IDs, pre-admitting all buffers before allocation.
                 let num_ls = self.comp.num_left_sigs();
-                let mut decl_left_to_sigs: Vec<Vec<u32>> =
-                    vec![Vec::new(); self.comp.decl_left.len()];
+                let n_decl = self.comp.decl_left.len();
+                let counts_bytes = checked_mul_usize(n_decl, size_of::<u32>(), overflow)?;
+                admit(counts_bytes, true)?;
+                let mut counts = vec![0u32; n_decl];
+                let mut total_entries = 0usize;
                 for ls in 1..num_ls as u32 {
+                    tick(1)?;
                     for &li in self.comp.left_sig_ops(ls) {
-                        decl_left_to_sigs[li as usize].push(ls);
+                        tick(1)?;
+                        let c = &mut counts[li as usize];
+                        *c = checked_add_u32(*c, 1, overflow)?;
+                        total_entries = checked_add_usize(total_entries, 1, overflow)?;
                     }
                 }
+                let offs_bytes = checked_mul_usize(
+                    checked_add_usize(n_decl, 1, overflow)?,
+                    size_of::<u32>(),
+                    overflow,
+                )?;
+                let sigs_bytes = checked_mul_usize(total_entries, size_of::<u32>(), overflow)?;
+                let cursor_bytes = counts_bytes;
+                let seen_bytes = checked_mul_usize(num_ls, size_of::<u32>(), overflow)?;
+                let csr_bytes = checked_add_usize(offs_bytes, sigs_bytes, overflow)?;
+                let phase_add = checked_add_usize(
+                    checked_add_usize(csr_bytes, cursor_bytes, overflow)?,
+                    seen_bytes,
+                    overflow,
+                )?;
+                admit(phase_add, true)?;
+                let decl_left_offs = build_csr_offs(&counts, overflow)?;
+                let mut decl_left_sigs = vec![0u32; total_entries];
+                let mut cursor = decl_left_offs[..n_decl].to_vec();
+                for ls in 1..num_ls as u32 {
+                    tick(1)?;
+                    for &li in self.comp.left_sig_ops(ls) {
+                        tick(1)?;
+                        let pos = &mut cursor[li as usize];
+                        decl_left_sigs[*pos as usize] = ls;
+                        *pos += 1;
+                    }
+                }
+                drop((counts, cursor));
+                let _ = admit(counts_bytes.saturating_add(cursor_bytes), false);
+
                 let mut seen_ls = vec![0u32; num_ls];
                 let mut stamp = 0u32;
                 let mut matching_ls: Vec<u32> = Vec::new();
+                let mut class: Vec<Role> = Vec::new();
+                let mut tt: Vec<Role> = Vec::new();
+                let mut st: Vec<Role> = Vec::new();
                 let mut scratch_b = CompScratch::default();
                 let mut scratch_u = CompScratch::default();
 
-                for t in candidates {
-                    let class: Vec<Role> = self.sup[t as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&s| self.sub(s, t))
-                        .collect();
-                    let tt = self.comp_with(t, t, &mut scratch).to_vec();
-                    let uniform = class.iter().all(|&a| {
-                        class
-                            .iter()
-                            .all(|&b| self.comp_with(a, b, &mut scratch_b) == tt.as_slice())
-                    });
+                for &t in &candidates {
+                    tick(1 + self.sup[t as usize].len())?;
+                    class.clear();
+                    for &s in &self.sup[t as usize] {
+                        tick(1)?;
+                        if self.sub(s, t) {
+                            reserve_vec_with(&mut class, 1, admit)?;
+                            class.push(s);
+                        }
+                    }
+                    tt.clear();
+                    let tt_slice =
+                        self.comp_with_fallible(t, t, &mut scratch, &mut *admit, &mut *tick)?;
+                    reserve_vec_with(&mut tt, tt_slice.len(), admit)?;
+                    tt.extend_from_slice(tt_slice);
+
+                    let mut uniform = true;
+                    'eq_pairs: for &a in &class {
+                        for &b in &class {
+                            tick(1)?;
+                            let ab = self.comp_with_fallible(
+                                a,
+                                b,
+                                &mut scratch_b,
+                                &mut *admit,
+                                &mut *tick,
+                            )?;
+                            if ab != tt.as_slice() {
+                                uniform = false;
+                                break 'eq_pairs;
+                            }
+                        }
+                    }
                     if !uniform {
                         continue;
                     }
@@ -3006,37 +3653,112 @@ impl Roles {
                     matching_ls.clear();
                     let rs_t = self.comp.right_sig_of(t);
                     for &ri in self.comp.right_sig_ops(rs_t) {
+                        tick(1)?;
                         let start = self.comp.right_offs[ri as usize] as usize;
                         let end = self.comp.right_offs[ri as usize + 1] as usize;
                         for &row_k in &self.comp.right_rows[start..end] {
+                            tick(1)?;
                             let li = self.comp.row_left_idx[row_k as usize] as usize;
-                            for &ls in &decl_left_to_sigs[li] {
+                            let s_start = decl_left_offs[li] as usize;
+                            let s_end = decl_left_offs[li + 1] as usize;
+                            for &ls in &decl_left_sigs[s_start..s_end] {
+                                tick(1)?;
                                 if seen_ls[ls as usize] != stamp {
                                     seen_ls[ls as usize] = stamp;
+                                    reserve_vec_with(&mut matching_ls, 1, admit)?;
                                     matching_ls.push(ls);
                                 }
                             }
                         }
                     }
-                    let covered = matching_ls.iter().all(|&ls| {
-                        let st = self.comp_by_sig(ls, rs_t, &mut scratch).to_vec();
-                        if st.is_empty() {
-                            return true;
+                    let mut covered = true;
+                    'cover: for &ls in &matching_ls {
+                        tick(1)?;
+                        st.clear();
+                        let st_slice = self.comp_by_sig_fallible(
+                            ls,
+                            rs_t,
+                            &mut scratch,
+                            &mut *admit,
+                            &mut *tick,
+                        )?;
+                        if st_slice.is_empty() {
+                            continue;
                         }
-                        class.iter().all(|&a| {
+                        reserve_vec_with(&mut st, st_slice.len(), admit)?;
+                        st.extend_from_slice(st_slice);
+                        for &a in &class {
+                            tick(1)?;
                             let rs_a = self.comp.right_sig_of(a);
-                            self.comp_by_sig(ls, rs_a, &mut scratch_b) == st.as_slice()
-                        }) && st.iter().all(|w| {
-                            st.iter()
-                                .any(|&u| self.comp_with(u, t, &mut scratch_u).contains(w))
-                        })
-                    });
+                            let sa = self.comp_by_sig_fallible(
+                                ls,
+                                rs_a,
+                                &mut scratch_b,
+                                &mut *admit,
+                                &mut *tick,
+                            )?;
+                            if sa != st.as_slice() {
+                                covered = false;
+                                break 'cover;
+                            }
+                        }
+                        for &w in &st {
+                            let mut has_u = false;
+                            for &u in &st {
+                                tick(1)?;
+                                if self
+                                    .comp_with_fallible(
+                                        u,
+                                        t,
+                                        &mut scratch_u,
+                                        &mut *admit,
+                                        &mut *tick,
+                                    )?
+                                    .contains(&w)
+                                {
+                                    has_u = true;
+                                    break;
+                                }
+                            }
+                            if !has_u {
+                                covered = false;
+                                break 'cover;
+                            }
+                        }
+                    }
                     linear[t as usize] = covered;
                 }
+                let temp_vecs_bytes = super::vec_bytes(&matching_ls)
+                    .saturating_add(super::vec_bytes(&class))
+                    .saturating_add(super::vec_bytes(&tt))
+                    .saturating_add(super::vec_bytes(&st))
+                    .saturating_add(scratch_b.bytes())
+                    .saturating_add(scratch_u.bytes());
+                drop((
+                    decl_left_offs,
+                    decl_left_sigs,
+                    seen_ls,
+                    matching_ls,
+                    class,
+                    tt,
+                    st,
+                    scratch_b,
+                    scratch_u,
+                ));
+                let _ = admit(
+                    csr_bytes
+                        .saturating_add(seen_bytes)
+                        .saturating_add(temp_vecs_bytes),
+                    false,
+                );
+            }
+            let base_temp = super::vec_bytes(&candidates).saturating_add(scratch.bytes());
+            drop((candidates, scratch));
+            if base_temp > 0 {
+                let _ = admit(base_temp, false);
             }
         }
         self.linear = linear;
-        grow(n)?;
         Ok(())
     }
 
@@ -4729,13 +5451,25 @@ impl Index {
         }
         // Fast path: identical normalized declarations and already-verified equal `sup[0..n]`
         // guarantee identical projections and composition results for all old role pairs.
-        let same_decl = a.comp.rows.len() == b.comp.rows.len()
-            && a.comp.rows.iter().zip(&b.comp.rows).all(|(ra, rb)| {
-                ra.left == rb.left && ra.right == rb.right && ra.targets == rb.targets
-            });
+        let mut same_decl = a.comp.rows.len() == b.comp.rows.len();
+        if same_decl {
+            for (ra, rb) in a.comp.rows.iter().zip(&b.comp.rows) {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                if ra.left != rb.left
+                    || ra.right != rb.right
+                    || !slice_eq_poll(&ra.targets, &rb.targets, &mut ticks, stop)?
+                {
+                    same_decl = false;
+                    break;
+                }
+            }
+        }
         if !same_decl {
-            // Group old role IDs by joint `(old_sig, new_sig)` and compare resolved slices,
-            // never relying on signature numbering or cache state.
+            // Group old role IDs by joint `(old_sig, new_sig)` and compare resolved slices only
+            // for signature pairs reachable through sparse rows in either index, never relying on
+            // signature numbering or cache state.
             let mut joint_left: Vec<(u32, u32)> = Vec::new();
             let mut joint_right: Vec<(u32, u32)> = Vec::new();
             for r in 0..n as Role {
@@ -4757,17 +5491,69 @@ impl Index {
             joint_right.dedup();
             let mut sa = CompScratch::default();
             let mut sb = CompScratch::default();
-            for &(als, bls) in &joint_left {
-                for &(ars, brs) in &joint_right {
-                    if tick_changed(&mut ticks, stop) {
-                        return None;
-                    }
-                    let va = a.comp_by_sig(als, ars, &mut sa);
-                    let vb = b.comp_by_sig(bls, brs, &mut sb);
-                    if !slice_eq_poll(va, vb, &mut ticks, stop)? {
-                        return Some(false);
-                    }
+            let ticks_cell = Cell::new(ticks);
+            let mut tick_stop = |w: usize| -> Result<(), ()> {
+                let before = ticks_cell.get();
+                let after = before.saturating_add(w);
+                ticks_cell.set(after);
+                if before / POLL_WORK != after / POLL_WORK && stop() {
+                    return Err(());
                 }
+                Ok(())
+            };
+            let equal = match CompIndex::for_each_sparse_joint_pair(
+                &a.comp,
+                &b.comp,
+                &joint_left,
+                &joint_right,
+                &mut |_, _| Ok::<(), ()>(()),
+                &mut tick_stop,
+                &mut || (),
+                |jl, jr| {
+                    let (als, bls) = joint_left[jl];
+                    let (ars, brs) = joint_right[jr];
+                    let va = a.comp_by_sig_fallible(
+                        als,
+                        ars,
+                        &mut sa,
+                        |_, _| Ok(()),
+                        |w| {
+                            let before = ticks_cell.get();
+                            let after = before.saturating_add(w);
+                            ticks_cell.set(after);
+                            if before / POLL_WORK != after / POLL_WORK && stop() {
+                                return Err(());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let vb = b.comp_by_sig_fallible(
+                        bls,
+                        brs,
+                        &mut sb,
+                        |_, _| Ok(()),
+                        |w| {
+                            let before = ticks_cell.get();
+                            let after = before.saturating_add(w);
+                            ticks_cell.set(after);
+                            if before / POLL_WORK != after / POLL_WORK && stop() {
+                                return Err(());
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    let mut t = ticks_cell.get();
+                    let eq = slice_eq_poll(va, vb, &mut t, stop).ok_or(())?;
+                    ticks_cell.set(t);
+                    Ok(eq)
+                },
+            ) {
+                Ok(eq) => eq,
+                Err(()) => return None,
+            };
+            ticks = ticks_cell.get();
+            if !equal {
+                return Some(false);
             }
         }
         if !slice_eq_poll(&a.right, &b.right[..a.right.len()], &mut ticks, stop)?
@@ -5654,7 +6440,7 @@ impl Index {
                 }
                 tick(6 * it.nodes.len() + 5 * it.roles.len() + 3 * b.exist.len())?;
             }
-            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop)?;
+            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop, assembly)?;
             // Without universals, at-most restrictions, loops or role clashes the EL rules derive all.
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
@@ -5872,9 +6658,10 @@ impl Index {
             };
             let mut dl_committed = assembled_bytes;
             let needs_top = dx.root.is_some();
+            let needs_rdis = !d.rdis.is_empty();
             let needs_card = dx.counting && !d.card.is_empty();
             let needs_guards = dx.wants_guards(&mut tick)?;
-            if needs_top || needs_card || needs_guards {
+            if needs_top || needs_rdis || needs_card || needs_guards {
                 if stop() {
                     return Err(Halt::Stopped);
                 }
@@ -5886,7 +6673,7 @@ impl Index {
                 // refusal here is no refusal of the index: the caller's own admission
                 // decides that, as it does for a run without a directory, and the run
                 // keeps the plain postings.
-                let directory_only = !needs_top && !needs_card;
+                let directory_only = !needs_top && !needs_rdis && !needs_card;
                 let mut directory_refused = false;
                 #[cfg(test)]
                 let mut index_charged = 0usize;
@@ -5945,6 +6732,12 @@ impl Index {
                     let top_bytes = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
                     retained = retained
                         .checked_add(top_bytes)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                }
+                if needs_rdis {
+                    let rdis_bytes = dx.build_rdis(d, &ix, &mut tick, &mut admit, true)?;
+                    retained = retained
+                        .checked_add(rdis_bytes)
                         .ok_or(Halt::Memory(usize::MAX))?;
                 }
                 if needs_card {
@@ -7230,6 +8023,7 @@ fn horn_index(
     told: &mut Vec<(Ex, Ex)>,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
+    assembly: Assembly<'_>,
 ) -> Result<super::horn::HornIx, Halt> {
     let roles = &ix.roles;
     // the roles of the links the saturation creates: those of the positive existential
@@ -7358,7 +8152,7 @@ fn horn_index(
         .exist
         .iter()
         .all(|&(_, (r, _))| roles.inv(r).is_some() || !reached(r));
-    let selection = (fires && !roles.any_empty && invertible).then(|| {
+    let selection = if fires && !roles.any_empty && invertible {
         let mut seeds: Vec<Role> = b
             .exist
             .iter()
@@ -7367,8 +8161,60 @@ fn horn_index(
             .collect();
         seeds.sort_unstable();
         seeds.dedup();
-        select_chains(roles, &ax.chains, &seeds)
-    });
+        let mut sel_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
+        let mut sel_live = 0usize;
+        let mut sel_retained = 0usize;
+        let mut sel_admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if grow {
+                let next = sel_live
+                    .checked_add(bytes)
+                    .ok_or(Halt::Memory(usize::MAX))?;
+                if let Some(g) = sel_guard.as_mut() {
+                    g.grow(bytes).map_err(dt_fires_halt)?;
+                }
+                if limit.is_some_and(|l| next > l) {
+                    return Err(Halt::Memory(next));
+                }
+                sel_live = next;
+            } else {
+                let drop_bytes = bytes.min(sel_live);
+                sel_live -= drop_bytes;
+                if let Some(g) = sel_guard.as_mut() {
+                    g.release(drop_bytes);
+                }
+            }
+            Ok(())
+        };
+        let mut sel_grow = |bytes: usize| -> Result<(), Halt> {
+            let next = sel_retained
+                .checked_add(bytes)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            if limit.is_some_and(|l| next > l) {
+                return Err(Halt::Memory(next));
+            }
+            sel_retained = next;
+            Ok(())
+        };
+        let tick = index_tick(assembly, stop);
+        let mut sel_tick = |w: usize| tick(w);
+        let mut sel_overflow = || Halt::Memory(usize::MAX);
+        let sel = select_chains(
+            roles,
+            &ax.chains,
+            &seeds,
+            &mut sel_admit,
+            &mut sel_grow,
+            &mut sel_overflow,
+            &mut sel_tick,
+            assembly.is_some(),
+        )?;
+        Some((sel, sel_guard))
+    } else {
+        None
+    };
     let mut unfold: Vec<(Ex, Role, Ex)> = Vec::new();
     let mut alls: Vec<(Ex, Ex)> = Vec::new();
     let mut direct_gone: Vec<Ex> = Vec::new();
@@ -7383,7 +8229,7 @@ fn horn_index(
                 if run
                     || selection
                         .as_ref()
-                        .is_some_and(|s| s.composed.binary_search(&r).is_err()) =>
+                        .is_some_and(|(s, _)| s.composed.binary_search(&r).is_err()) =>
             {
                 unfold.push((f, i, e))
             }
@@ -7497,7 +8343,7 @@ fn horn_index(
     // composes. A loop has a reflexive role, the role of a self-restriction, a link's role
     // when an at-most restriction identifies a predecessor with a successor, or a chain's
     // result. Without a selection the run composes every chain and prunes nothing.
-    let live_roles: Option<Vec<Role>> = selection.as_ref().map(|sel| {
+    let live_roles: Option<Vec<Role>> = if let Some((sel, _)) = selection.as_ref() {
         let mut v: Vec<Role> = b
             .succ
             .iter()
@@ -7507,14 +8353,48 @@ fn horn_index(
             })
             .collect();
         let mut scratch = CompScratch::default();
+        let mut scratch_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
+        let mut scratch_live = 0usize;
+        let tick = index_tick(assembly, stop);
+        let mut live_tick = |w: usize| tick(w);
+        let mut live_admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if grow {
+                let next = scratch_live
+                    .checked_add(bytes)
+                    .ok_or(Halt::Memory(usize::MAX))?;
+                if let Some(g) = scratch_guard.as_mut() {
+                    g.grow(bytes).map_err(dt_fires_halt)?;
+                }
+                if limit.is_some_and(|l| next > l) {
+                    return Err(Halt::Memory(next));
+                }
+                scratch_live = next;
+            } else {
+                let drop_bytes = bytes.min(scratch_live);
+                scratch_live -= drop_bytes;
+                if let Some(g) = scratch_guard.as_mut() {
+                    g.release(drop_bytes);
+                }
+            }
+            Ok(())
+        };
         for row in sel.comp.rows() {
-            v.extend_from_slice(sel.comp.resolve_pair(
+            live_tick(1)?;
+            let ts = sel.comp.resolve_pair_fallible(
                 row.left,
                 row.right,
                 &ix.roles.sup,
                 &mut scratch,
-            ));
+                &mut live_admit,
+                &mut live_tick,
+            )?;
+            v.extend_from_slice(ts);
         }
+        drop(scratch);
+        drop(scratch_guard);
         v.extend(ix.roles.reflexive.iter().copied());
         v.extend(it.nodes.iter().filter_map(|n| match *n {
             Node::SelfLoop(r) => Some(r),
@@ -7524,8 +8404,10 @@ fn horn_index(
         v.extend(invs);
         v.sort_unstable();
         v.dedup();
-        v
-    });
+        Some(v)
+    } else {
+        None
+    };
     // The roles with a live role under them, as a table: a transition's role is tested
     // by lookups, where a scan of the live roles for each transition of a long chain's
     // automaton is their product.
@@ -7638,13 +8520,55 @@ fn horn_index(
             flags[f as usize] |= super::horn::HornIx::FILLER;
         }
     }
-    if let Some(sel) = selection {
+    if let Some((sel, sel_guard)) = selection {
         ix.roles.comp = sel.comp;
         ix.roles.left = sel.left;
         ix.roles.right = sel.right;
-        // the selection keeps some of the chains, so its table is no larger than the
-        // one the role table's build charged
-        let _ = ix.roles.finish_chains(|_| Ok::<(), ()>(()));
+        drop(sel_guard);
+        // The selection keeps a subset of the chains; admit any scratch and poll stop while
+        // recomputing left-linear flags over the selected composition table.
+        let mut fin_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
+        let mut fin_live = 0usize;
+        let mut fin_admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if grow {
+                let next = fin_live
+                    .checked_add(bytes)
+                    .ok_or(Halt::Memory(usize::MAX))?;
+                if let Some(g) = fin_guard.as_mut() {
+                    g.grow(bytes).map_err(dt_fires_halt)?;
+                }
+                if limit.is_some_and(|l| next > l) {
+                    return Err(Halt::Memory(next));
+                }
+                fin_live = next;
+            } else {
+                let drop_bytes = bytes.min(fin_live);
+                fin_live -= drop_bytes;
+                if let Some(g) = fin_guard.as_mut() {
+                    g.release(drop_bytes);
+                }
+            }
+            Ok(())
+        };
+        let mut fin_grow = |bytes: usize| -> Result<(), Halt> {
+            if limit.is_some_and(|l| bytes > l) {
+                return Err(Halt::Memory(bytes));
+            }
+            Ok(())
+        };
+        let tick = index_tick(assembly, stop);
+        let mut fin_tick = |w: usize| tick(w);
+        let mut fin_overflow = || Halt::Memory(usize::MAX);
+        ix.roles.finish_chains(
+            &mut fin_admit,
+            &mut fin_grow,
+            &mut fin_overflow,
+            &mut fin_tick,
+        )?;
+        drop(fin_guard);
     }
     dead.sort_unstable();
     dead.dedup();
@@ -7788,81 +8712,121 @@ struct Selection {
 /// stays on composed links when every chain of its closure has two operands, and the
 /// others are unfolded as every negative existential over a role that chains reach is.
 /// The run composes the chains of the closures and no others.
-fn select_chains(roles: &Roles, told: &[(Vec<Role>, Role)], seeds: &[Role]) -> Selection {
+#[allow(clippy::too_many_arguments)]
+fn select_chains<E>(
+    roles: &Roles,
+    told: &[(Vec<Role>, Role)],
+    seeds: &[Role],
+    admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+    grow: &mut impl FnMut(usize) -> Result<(), E>,
+    overflow: &mut impl FnMut() -> E,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+    polled_sort: bool,
+) -> Result<Selection, E> {
     let mut chains: Vec<(Vec<Role>, Role)> = Vec::with_capacity(2 * told.len());
     for (ops, t) in told {
+        tick(1 + ops.len())?;
         chains.push((ops.clone(), *t));
         let mirror: Option<Vec<Role>> = ops.iter().rev().map(|&o| roles.inv(o)).collect();
         if let (Some(m), Some(i)) = (mirror, roles.inv(*t)) {
             chains.push((m, i));
         }
     }
-    chains.sort();
+    if polled_sort {
+        super::dl_rules::sort_polled(&mut chains, tick)?;
+    } else {
+        tick(chains.len())?;
+        chains.sort();
+    }
     chains.dedup();
-    let letter_closed = |s2: Role| {
-        chains
-            .iter()
-            .filter(|(_, z)| roles.sub(*z, s2))
-            .all(|(ops, _)| ops.iter().all(|&o| roles.sub(o, s2)))
-    };
-    // the chains of a seed's closure
-    let closure = |t: Role| -> Option<Vec<usize>> {
-        let mut need = vec![t];
-        let mut picked: Vec<usize> = Vec::new();
-        loop {
-            let mut grew = false;
-            for (k, (ops, v)) in chains.iter().enumerate() {
-                if picked.contains(&k) || !need.iter().any(|&u| roles.sub(*v, u)) {
-                    continue;
-                }
-                let [s1, s2] = ops[..] else { return None };
-                picked.push(k);
-                grew = true;
-                let direct = roles.sub(*v, s1) && letter_closed(s2);
-                for o in [Some(s1), (!direct).then_some(s2)].into_iter().flatten() {
-                    if !need.contains(&o) {
-                        need.push(o);
+    let letter_closed =
+        |s2: Role, tick: &mut dyn FnMut(usize) -> Result<(), E>| -> Result<bool, E> {
+            for (ops, z) in &chains {
+                tick(1)?;
+                if roles.sub(*z, s2) {
+                    for &o in ops {
+                        tick(1)?;
+                        if !roles.sub(o, s2) {
+                            return Ok(false);
+                        }
                     }
                 }
             }
-            if !grew {
-                break;
+            Ok(true)
+        };
+    // the chains of a seed's closure
+    let closure =
+        |t: Role, tick: &mut dyn FnMut(usize) -> Result<(), E>| -> Result<Option<Vec<usize>>, E> {
+            let mut need = vec![t];
+            let mut picked: Vec<usize> = Vec::new();
+            loop {
+                let mut grew = false;
+                for (k, (ops, v)) in chains.iter().enumerate() {
+                    tick(1)?;
+                    if picked.contains(&k) || !need.iter().any(|&u| roles.sub(*v, u)) {
+                        continue;
+                    }
+                    let [s1, s2] = ops[..] else {
+                        return Ok(None);
+                    };
+                    picked.push(k);
+                    grew = true;
+                    let direct = roles.sub(*v, s1) && letter_closed(s2, tick)?;
+                    for o in [Some(s1), (!direct).then_some(s2)].into_iter().flatten() {
+                        if !need.contains(&o) {
+                            need.push(o);
+                        }
+                    }
+                }
+                if !grew {
+                    break;
+                }
             }
-        }
-        Some(picked)
-    };
+            Ok(Some(picked))
+        };
     let mut composed: Vec<Role> = Vec::new();
     let mut picked: Vec<usize> = Vec::new();
     for &t in seeds {
-        if let Some(ks) = closure(t) {
+        tick(1)?;
+        if let Some(ks) = closure(t, tick)? {
             composed.push(t);
             picked.extend(ks);
         }
     }
-    picked.sort_unstable();
+    if polled_sort {
+        super::dl_rules::sort_polled(&mut picked, tick)?;
+    } else {
+        tick(picked.len())?;
+        picked.sort_unstable();
+    }
     picked.dedup();
+    let sel_bin_bytes = checked_mul_usize(picked.len(), size_of::<(Role, Role, Role)>(), overflow)?;
+    admit(sel_bin_bytes, true)?;
     let mut selected_binary: Vec<(Role, Role, Role)> = Vec::with_capacity(picked.len());
     for &k in &picked {
+        tick(1)?;
         let (ops, v) = &chains[k];
         selected_binary.push((ops[0], ops[1], *v));
     }
-    let (comp, left, right) = CompIndex::build(
+    let build_res = CompIndex::build(
         &roles.sup,
         &selected_binary,
-        None,
-        &mut |_| Ok::<(), ()>(()),
-        &mut |_| Ok::<(), ()>(()),
-        &mut |_| Ok::<(), ()>(()),
-        false,
-    )
-    .expect("infallible selection build");
+        admit,
+        grow,
+        overflow,
+        tick,
+        polled_sort,
+    );
+    drop(selected_binary);
+    let _ = admit(sel_bin_bytes, false);
+    let (comp, left, right) = build_res?;
     composed.sort_unstable();
-    Selection {
+    Ok(Selection {
         composed,
         comp,
         left,
         right,
-    }
+    })
 }
 
 /// Keeps the least roles of `v`, the roles that a chain composes a pair of links into,
@@ -7874,6 +8838,7 @@ fn select_chains(roles: &Roles, told: &[(Vec<Role>, Role)], seeds: &[Role]) -> S
 /// each link once by the role and once by its inverse, since the Horn rules add the mirror
 /// image of its transitivity. `tick` takes the work of each role as the reduction goes,
 /// the length of its superrole list, so that the caller polls its stop.
+#[cfg(test)]
 fn minimal_roles<'a, E>(
     v: &mut Vec<Role>,
     sup: impl Fn(Role) -> &'a [Role],
@@ -7904,21 +8869,31 @@ fn minimal_roles<'a, E>(
     Ok(())
 }
 
-/// Scratch-reusing version of [`minimal_roles`] for runtime multi-row composition resolution.
-fn minimal_roles_scratch<'a>(
+/// Scratch-reusing, fallible version of [`minimal_roles`] for composition build and runtime
+/// multi-row composition resolution.
+fn minimal_roles_scratch_fallible<'a, E>(
     v: &mut Vec<Role>,
     dropped: &mut Vec<bool>,
     sup: impl Fn(Role) -> &'a [Role],
-) {
-    v.sort_unstable();
+    reserve: &mut impl FnMut(usize, bool) -> Result<(), E>,
+    poll: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    if v.len() > 32 {
+        super::dl_rules::sort_polled(v, poll)?;
+    } else {
+        poll(v.len())?;
+        v.sort_unstable();
+    }
     v.dedup();
     if v.len() < 2 {
-        return;
+        return Ok(());
     }
     dropped.clear();
+    reserve_vec_with(dropped, v.len(), reserve)?;
     dropped.resize(v.len(), false);
     for &u in v.iter() {
         let above = sup(u);
+        poll(1 + above.len())?;
         for &s in above {
             let Ok(k) = v.binary_search(&s) else { continue };
             if s != u && !(s < u && sup(s).binary_search(&u).is_ok()) {
@@ -7931,6 +8906,7 @@ fn minimal_roles_scratch<'a>(
         k += 1;
         !dropped[k - 1]
     });
+    Ok(())
 }
 
 /// A set of expressions, as a flag for each.
@@ -8272,15 +9248,26 @@ fn roles(
     }
     drop((direct, frontier, seen));
     memory.free(temporary);
-    let mut check_mut = |ok: bool| check(ok);
+    let mut admit_mem = |b: usize, do_grow: bool| -> Result<(), Halt> {
+        if b == 0 {
+            return Ok(());
+        }
+        if do_grow {
+            check(memory.grow(b))?;
+        } else {
+            memory.free(b);
+        }
+        Ok(())
+    };
     let mut grow_mut = |b: usize| grow(b);
+    let mut overflow_mut = || Halt::Memory(usize::MAX);
     let mut tick_mut = |w: usize| tick(w);
     let (comp, left, right) = CompIndex::build(
         &sup,
         &binary,
-        Some(&memory),
-        &mut check_mut,
+        &mut admit_mem,
         &mut grow_mut,
+        &mut overflow_mut,
         &mut tick_mut,
         assembly.is_some(),
     )?;
@@ -8402,16 +9389,27 @@ fn roles(
         Vec::new()
     };
     let clash = if let Some(h) = &ax.horn {
-        let mut check_mut = |ok: bool| check(ok);
+        let mut admit_mem = |b: usize, do_grow: bool| -> Result<(), Halt> {
+            if b == 0 {
+                return Ok(());
+            }
+            if do_grow {
+                check(memory.grow(b))?;
+            } else {
+                memory.free(b);
+            }
+            Ok(())
+        };
         let mut grow_mut = |b: usize| grow(b);
+        let mut overflow_mut = || Halt::Memory(usize::MAX);
         let mut tick_mut = |w: usize| tick(w);
         RoleDisjointIndex::build(
             &h.clash,
             &sup,
             &inv,
-            Some(&memory),
-            &mut check_mut,
+            &mut admit_mem,
             &mut grow_mut,
+            &mut overflow_mut,
             &mut tick_mut,
             assembly.is_some(),
         )?
@@ -8445,8 +9443,20 @@ fn roles(
     roles.any_empty = roles.empty.contains(&true);
     // the products of the chains read the empty roles
     tick(n)?;
-    check(memory.grow(n * size_of::<bool>()))?;
-    roles.finish_chains(grow)?;
+    let mut admit_fin = |b: usize, do_grow: bool| -> Result<(), Halt> {
+        if b == 0 {
+            return Ok(());
+        }
+        if do_grow {
+            check(memory.grow(b))?;
+        } else {
+            memory.free(b);
+        }
+        Ok(())
+    };
+    let mut overflow_fin = || Halt::Memory(usize::MAX);
+    let mut tick_fin = |w: usize| tick(w);
+    roles.finish_chains(&mut admit_fin, grow, &mut overflow_fin, &mut tick_fin)?;
     let mut guard = reservation.into_inner();
     if let Some(g) = &mut guard {
         let retained = roles.bytes_poll(&mut &tick)?;
@@ -11042,9 +12052,9 @@ mod comp_factoring_tests {
         let (comp, left, right) = CompIndex::build(
             sup,
             binary,
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )
@@ -11059,7 +12069,14 @@ mod comp_factoring_tests {
             inv: inv.to_vec(),
             ..Roles::default()
         };
-        roles.finish_chains(|_| Ok::<(), ()>(())).unwrap();
+        roles
+            .finish_chains(
+                &mut |_, _| Ok::<(), ()>(()),
+                |_| Ok::<(), ()>(()),
+                &mut || (),
+                &mut |_| Ok::<(), ()>(()),
+            )
+            .unwrap();
         let mut oracle = EagerCompOracle::build(sup, binary, empty);
 
         assert_eq!(roles.left, oracle.left, "{label}: left flags");
@@ -11201,9 +12218,9 @@ mod comp_factoring_tests {
         let (full_comp, full_left, full_right) = CompIndex::build(
             &sup3,
             &full_binary,
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )
@@ -11217,7 +12234,17 @@ mod comp_factoring_tests {
             inv: inv3.clone(),
             ..Roles::default()
         };
-        let sel = select_chains(&full_roles, &told_chains, &[2]);
+        let sel = select_chains(
+            &full_roles,
+            &told_chains,
+            &[2],
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
         assert_eq!(sel.composed, vec![2]);
         // Only reg ∘ part ⊑ reg is selected (not part ∘ part ⊑ part).
         let sel_binary = vec![(2, 6, 2)];
@@ -11230,7 +12257,14 @@ mod comp_factoring_tests {
             inv: inv3.clone(),
             ..Roles::default()
         };
-        sel_roles.finish_chains(|_| Ok::<(), ()>(())).unwrap();
+        sel_roles
+            .finish_chains(
+                &mut |_, _| Ok::<(), ()>(()),
+                |_| Ok::<(), ()>(()),
+                &mut || (),
+                &mut |_| Ok::<(), ()>(()),
+            )
+            .unwrap();
         let sel_oracle = EagerCompOracle::build(&sup3, &sel_binary, &[false; 8]);
         assert_eq!(sel_roles.left, sel_oracle.left);
         assert_eq!(sel_roles.right, sel_oracle.right);
@@ -11538,9 +12572,9 @@ mod comp_factoring_tests {
             &groups,
             &sup,
             &[],
-            None,
+            &mut |_, _| Ok::<(), ()>(()),
             &mut |_| Ok::<(), ()>(()),
-            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
             &mut |_| Ok::<(), ()>(()),
             false,
         )
@@ -11554,6 +12588,409 @@ mod comp_factoring_tests {
             }),
             None,
             "interrupted clash lookup must return None, never Some(false)"
+        );
+    }
+
+    #[test]
+    fn comp_lookup_refusal_and_cancellation_propagate() {
+        // Roles 0..8 are declared left operands A_i, 8..16 are declared right operands B_i,
+        // 16..24 are targets T_i, 24 is concrete left L ⊑ A_0..A_7, 25 is concrete right R ⊑ B_0..B_7.
+        // Resolving (L, R) hits 8 rows -> allocates `targets`, `dropped`, and `fwd`.
+        let mut sup: Vec<Vec<Role>> = (0..26 as Role).map(|r| vec![r]).collect();
+        sup[24] = (0..8 as Role).chain(std::iter::once(24)).collect();
+        sup[25] = (8..16 as Role).chain(std::iter::once(25)).collect();
+        let mut binary = Vec::new();
+        for i in 0..8 as Role {
+            binary.push((i, 8 + i, 16 + i));
+        }
+        // Make T_0..T_7 forward-kept by making them right operands of a dummy chain.
+        binary.push((0, 16, 16));
+        let (comp, left, right) = CompIndex::build(
+            &sup,
+            &binary,
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let roles = Roles {
+            sup,
+            comp,
+            left,
+            right,
+            empty: vec![false; 26],
+            ..Roles::default()
+        };
+
+        // Sanity: unbounded resolution succeeds with all 8 targets.
+        let mut ok_scratch = CompScratch::default();
+        let got = roles
+            .comp_with_fallible(
+                24,
+                25,
+                &mut ok_scratch,
+                |_, _| Ok::<(), &'static str>(()),
+                |_| Ok::<(), &'static str>(()),
+            )
+            .unwrap();
+        assert_eq!(got, &[16, 17, 18, 19, 20, 21, 22, 23]);
+
+        // 1. Memory refusal on `targets` / `dropped` / `fwd` propagates Err("mem"), never Ok(&[]).
+        for fail_at in 1..=3 {
+            let mut scratch = CompScratch::default();
+            let mut grants = 0usize;
+            let res = roles.comp_fwd_into_fallible(
+                24,
+                25,
+                &mut scratch,
+                |bytes, grow| {
+                    if grow && bytes > 0 {
+                        grants += 1;
+                        if grants >= fail_at {
+                            return Err("mem");
+                        }
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            );
+            assert_eq!(
+                res,
+                Err("mem"),
+                "refusal on growth #{fail_at} must propagate Err(\"mem\")"
+            );
+        }
+
+        // 2. Cancellation during posting traversal & target reduction propagates Err("cancel").
+        let mut total_ticks = 0usize;
+        let mut scratch = CompScratch::default();
+        roles
+            .comp_fwd_into_fallible(
+                24,
+                25,
+                &mut scratch,
+                |_, _| Ok::<(), &'static str>(()),
+                |w| {
+                    total_ticks += w;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(
+            total_ticks >= 16,
+            "multi-row lookup must bill traversal and reduction work (got {total_ticks})"
+        );
+        for stop_at in [1, total_ticks / 2, total_ticks] {
+            let mut scratch = CompScratch::default();
+            let mut seen = 0usize;
+            let res = roles.comp_fwd_into_fallible(
+                24,
+                25,
+                &mut scratch,
+                |_, _| Ok(()),
+                |w| {
+                    seen += w;
+                    if seen >= stop_at {
+                        Err("cancel")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(
+                res,
+                Err("cancel"),
+                "cancellation at tick {stop_at}/{total_ticks} must propagate Err(\"cancel\")"
+            );
+        }
+    }
+
+    #[test]
+    fn tier_d_rdis_build_refusal_and_pre_admission() {
+        // 1. Direct `RoleDisjointIndex::build`: immediate refusal on first admission,
+        //    and exact live-bytes match against `bytes_poll` on full build.
+        let n = 64usize;
+        let sup: Vec<Vec<Role>> = (0..n as Role).map(|r| vec![r]).collect();
+        let inv: Vec<Role> = (0..n as Role).map(|r| (n as Role - 1) - r).collect();
+        let group: RoleDisjointGroup = (0..32 as Role).map(|r| (r, false)).collect();
+        let mut first_admit = false;
+        let refused = RoleDisjointIndex::build(
+            std::slice::from_ref(&group),
+            &sup,
+            &inv,
+            &mut |bytes, grow| {
+                if grow && bytes > 0 {
+                    first_admit = true;
+                    return Err("oom");
+                }
+                Ok(())
+            },
+            &mut |_| Ok(()),
+            &mut || "overflow",
+            &mut |_| Ok(()),
+            true,
+        );
+        assert!(first_admit);
+        assert_eq!(refused, Err("oom"));
+
+        let mut live = 0usize;
+        let built = RoleDisjointIndex::build(
+            std::slice::from_ref(&group),
+            &sup,
+            &inv,
+            &mut |bytes, grow| {
+                if grow {
+                    live = live.saturating_add(bytes);
+                } else {
+                    live = live.saturating_sub(bytes);
+                }
+                Ok::<(), &'static str>(())
+            },
+            &mut |_| Ok(()),
+            &mut || "overflow",
+            &mut |_| Ok(()),
+            true,
+        )
+        .unwrap();
+        let retained = built
+            .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap();
+        assert_eq!(
+            live, retained,
+            "all temporary build buffers in RoleDisjointIndex::build must be released cleanly"
+        );
+
+        // 2. Full Tier D `Index::build` with wide `DisjointObjectProperties`:
+        //    must refuse with `Halt::Memory` under a tight budget and `Halt::Stopped` on stop.
+        let mut body = String::from(
+            "Prefix(:=<http://ex.org/>)\nOntology(\n\
+             SubClassOf(:A ObjectUnionOf(:B :C))\n\
+             SubClassOf(:A ObjectMaxCardinality(1 :r0 owl:Thing))\n\
+             DisjointObjectProperties(",
+        );
+        for i in 0..300 {
+            body.push_str(&format!(":r{i} "));
+        }
+        body.push_str(")\n)");
+        let doc = ofn_read::parse(&body).unwrap();
+        let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let (_, dl_ax) = super::super::dl_norm::normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            super::super::dl_norm::Allowed {
+                counting: true,
+                ..super::super::dl_norm::Allowed::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!dl_ax.rdis.is_empty());
+        ax.dl = Some(Box::new(dl_ax));
+
+        let ix_full = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let dx_full = ix_full.dl.as_deref().unwrap();
+        let rdis_bytes = dx_full
+            .rdis
+            .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap();
+        assert!(rdis_bytes > 4096);
+
+        // Tight budget that allows base roles/index but refuses Tier D `rdis` construction.
+        let base_without_rdis = ix_full.bytes().saturating_sub(rdis_bytes);
+        let tight = base_without_rdis.saturating_add(rdis_bytes / 4);
+        let budget = super::super::numeric::Budget::new(
+            &Limits {
+                max_memory: Some(tight),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.budget = Some(budget);
+        let mem_res = Index::build(&ax, &mut it, Some(tight), &|| false);
+        it.ranges.budget = None;
+        assert!(
+            matches!(mem_res, Err(Halt::Memory(_))),
+            "Tier D rdis build under tight memory limit must return Halt::Memory"
+        );
+
+        // Cooperative stop during Tier D `rdis` construction returns `Halt::Stopped`.
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop_after = || polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2;
+        let stop_res = Index::build(&ax, &mut it, None, &stop_after);
+        assert!(
+            matches!(stop_res, Err(Halt::Stopped)),
+            "Tier D rdis build must observe cooperative stop"
+        );
+    }
+
+    #[test]
+    fn clashes_polled_polls_non_participating_roles() {
+        let sup: Vec<Vec<Role>> = (0..4 as Role).map(|r| vec![r]).collect();
+        let idx = RoleDisjointIndex::build(
+            &[role_disjoint_pair(0, 1)],
+            &sup,
+            &[],
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        // Roles 2 and 3 have signature 0 (no disjointness projection) yet must still bill `poll(1)`.
+        let mut units = 0usize;
+        assert_eq!(
+            idx.clashes_polled(2, 3, |w| {
+                units += w;
+                true
+            }),
+            Some(false)
+        );
+        assert!(units >= 1);
+        assert_eq!(
+            idx.clashes_polled(2, 3, |_| false),
+            None,
+            "stopped poll on unprojected roles must return None, never Some(false)"
+        );
+    }
+
+    #[test]
+    fn incremental_el_sparse_comp_diff_and_range_edit_stay_linear() {
+        // 300 unrelated chains a_i ∘ b_i ⊑ c_i: Cartesian product of joint signatures is 90,000,
+        // while sparse reachable pairs are only ~300.
+        let n = 300usize;
+        let mut base = String::from("Prefix(:=<http://ex.org/>)\nOntology(\n");
+        for i in 0..n {
+            base.push_str(&format!(
+                "SubObjectPropertyOf(ObjectPropertyChain(:a{i} :b{i}) :c{i})\n"
+            ));
+        }
+        base.push_str(
+            "SubClassOf(:S ObjectSomeValuesFrom(:a0 :M))\n\
+             SubClassOf(:M ObjectSomeValuesFrom(:b0 :E))\n\
+             SubClassOf(ObjectSomeValuesFrom(:c0 :E) :Goal)\n",
+        );
+        let mut base_src = base.clone();
+        base_src.push(')');
+        let base_doc = ofn_read::parse(&base_src).unwrap();
+
+        let mut range_edit_src = base.clone();
+        range_edit_src.push_str("ObjectPropertyRange(:c0 :Rng)\n)");
+        let range_doc = ofn_read::parse(&range_edit_src).unwrap();
+
+        let mut chain_edit_src = base;
+        chain_edit_src.push_str("SubObjectPropertyOf(ObjectPropertyChain(:a0 :b0) :extra)\n)");
+        let chain_doc = ofn_read::parse(&chain_edit_src).unwrap();
+
+        // 1. Incremental range-only edit agrees with fresh classification.
+        let limits = Limits::default();
+        let mut sat = super::super::Saturation::new();
+        let base_refs: Vec<&AxiomKind> = base_doc.axioms.iter().map(|a| &a.kind).collect();
+        sat.classify(&base_refs, None, &limits).unwrap();
+        let range_refs: Vec<&AxiomKind> = range_doc.axioms.iter().map(|a| &a.kind).collect();
+        let inc_range = sat.classify(&range_refs, None, &limits).unwrap();
+        let mut fresh = super::super::Saturation::new();
+        let fresh_range = fresh.classify(&range_refs, None, &limits).unwrap();
+        assert_eq!(inc_range.taxonomy, fresh_range.taxonomy);
+
+        // 2. Sparse joint-pair iteration on a 1-chain edit visits O(N) pairs, not O(N^2).
+        let build_ix = |axioms: &[crate::model::Axiom]| {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            for a in axioms {
+                assert!(normalize(&a.kind, &mut it, &mut ax).is_none());
+            }
+            Index::build(&ax, &mut it, None, &|| false).unwrap()
+        };
+        let old_ix = build_ix(&base_doc.axioms);
+        let new_ix = build_ix(&chain_doc.axioms);
+        let old_n = old_ix.roles.sup.len();
+        let mut jl: Vec<(u32, u32)> = (0..old_n as Role)
+            .map(|r| {
+                (
+                    old_ix.roles.comp.left_sig_of(r),
+                    new_ix.roles.comp.left_sig_of(r),
+                )
+            })
+            .filter(|&p| p != (0, 0))
+            .collect();
+        jl.sort_unstable();
+        jl.dedup();
+        let mut jr: Vec<(u32, u32)> = (0..old_n as Role)
+            .map(|r| {
+                (
+                    old_ix.roles.comp.right_sig_of(r),
+                    new_ix.roles.comp.right_sig_of(r),
+                )
+            })
+            .filter(|&p| p != (0, 0))
+            .collect();
+        jr.sort_unstable();
+        jr.dedup();
+        assert!(jl.len() >= n && jr.len() >= n);
+        let mut visited = 0usize;
+        CompIndex::for_each_sparse_joint_pair(
+            &old_ix.roles.comp,
+            &new_ix.roles.comp,
+            &jl,
+            &jr,
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok(()),
+            &mut || (),
+            |_, _| {
+                visited += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(
+            visited <= n + 10,
+            "sparse joint-pair iteration must stay O(N) (~{n}), visited {visited} vs Cartesian {}",
+            jl.len() * jr.len()
+        );
+    }
+
+    #[test]
+    fn checked_csr_offset_and_u32_narrowing_overflow() {
+        assert_eq!(
+            build_csr_offs(&[u32::MAX, 1], &mut || "overflow"),
+            Err("overflow")
+        );
+        assert_eq!(
+            build_csr_offs(&[u32::MAX / 2 + 1, u32::MAX / 2 + 1], &mut || "overflow"),
+            Err("overflow")
+        );
+        assert_eq!(
+            build_csr_offs(&[3, 5, 2], &mut || "overflow"),
+            Ok(vec![0, 3, 8, 10])
+        );
+        assert_eq!(
+            checked_u32_len(u32::MAX as usize + 1, &mut || "overflow"),
+            Err("overflow")
+        );
+        assert_eq!(
+            checked_u32_len(u32::MAX as usize, &mut || "overflow"),
+            Ok(u32::MAX)
+        );
+        assert_eq!(
+            checked_add_u32(u32::MAX, 1, &mut || "overflow"),
+            Err("overflow")
+        );
+        assert_eq!(
+            checked_mul_usize(usize::MAX, 2, &mut || "overflow"),
+            Err("overflow")
+        );
+        assert_eq!(
+            checked_add_usize(usize::MAX, 1, &mut || "overflow"),
+            Err("overflow")
         );
     }
 }

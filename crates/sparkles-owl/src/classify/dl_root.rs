@@ -4062,6 +4062,9 @@ fn on_role<S: Sink>(
                     continue;
                 }
                 for &l in x.store.maxima(i) {
+                    if !meter.read(1, &*out) {
+                        return false;
+                    }
                     let lv = out.dl().lits.view(l, inv);
                     if ground && (gbody || c.gbody) && !prem_dom {
                         let Some(dom) = super::dl_rules::has_dominated_local_head(
@@ -23141,5 +23144,110 @@ Ontology(<http://example.org/g6>
                 "stop_at={stop_at}: stopped build must not commit retained bytes"
             );
         }
+    }
+
+    /// Rooted Tier D `on_role` bills/polls every clause maximum in `x.store.maxima(i)` before
+    /// filtering, so a single clause with many non-matching maximal literals still stops promptly.
+    #[test]
+    fn rooted_rdis_bills_each_clause_maximum_before_filtering() {
+        use crate::classify::dl_norm::DlAx;
+        use crate::classify::dl_rules::METER_CHECK;
+        use crate::classify::index::{Axioms, Interner, RoleName, role_disjoint_pair};
+        use crate::model::{Class, NamedIndividual, ObjectProperty};
+        use std::cell::Cell;
+
+        let mut it = Interner::new();
+        let _a_ex = it.nominal(&NamedIndividual::new("urn:root_rdis:a"));
+        let _b_ex = it.nominal(&NamedIndividual::new("urn:root_rdis:b"));
+        let a = 0u32;
+        let b = 1u32;
+        let r = it.role(RoleName::Object(ObjectProperty::new("urn:root_rdis:r")));
+        let s = it.role(RoleName::Object(ObjectProperty::new("urn:root_rdis:s")));
+        let mut ax = Axioms::default();
+        let mut dl_ax = DlAx {
+            root: Some(TOP),
+            ..Default::default()
+        };
+        dl_ax.rdis.push(role_disjoint_pair(r, s));
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+        let mut st = State::default();
+        let run = DlRun::default();
+        let inv = inv_of(&ix, dix(&ix));
+        let u = a;
+        let mut head = Vec::new();
+        // Add > METER_CHECK * 4 non-matching maximal literals on constant `u` to a single
+        // live clause so the outer `roles_of` loop only ticks once while `maxima(i)` has many items.
+        let n_max = METER_CHECK * 4 + 16;
+        for k in 0..n_max {
+            let ck = it.class(&Class::new(format!("urn:root_rdis:c{k}")));
+            let Made::Lit(lit) = run.lits.lit(XLit::Atom(ck, RTerm::C(u)), inv) else {
+                panic!("expected literal");
+            };
+            head.push(lit);
+        }
+        let x = ds(&mut st);
+        assert!(x.store.add(Clause::new(vec![], head)).is_some());
+        let cid = (x.store.clauses.len() - 1) as u32;
+        let order = Rooted {
+            ix: &ix,
+            lits: &run.lits,
+            inv: &inv,
+            ground_total: false,
+            total_named: false,
+        };
+        let mut max = Vec::new();
+        assert_eq!(x.store.next(&ix, Some(&order), &mut max), Some(cid));
+        assert_eq!(x.store.maxima(cid).len(), n_max);
+        x.root
+            .get_or_insert_with(Box::default)
+            .roles_of
+            .entry(u)
+            .or_default()
+            .push(cid);
+
+        struct StopOnCheck {
+            run: DlRun,
+            checks: Cell<usize>,
+        }
+        impl Sink for StopOnCheck {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                &self.run
+            }
+            fn go_on(&self) -> bool {
+                self.checks.set(self.checks.get() + 1);
+                false
+            }
+        }
+        let mut sink = StopOnCheck {
+            run,
+            checks: Cell::new(0),
+        };
+        let mut guard = Guard::new(&mut sink);
+        let prem = (vec![], vec![]);
+        let mut found = Found::default();
+        let ok = on_role(
+            &ix,
+            &st,
+            &mut guard,
+            r,
+            u,
+            RTerm::C(b),
+            &prem,
+            &mut found,
+            false,
+        );
+        drop(guard);
+        assert!(
+            !ok,
+            "rooted rdis scan must bill each clause maximum before filtering and stop cleanly"
+        );
+        assert!(
+            sink.checks.get() >= 1,
+            "rooted rdis maxima scan must invoke go_on()"
+        );
     }
 }
