@@ -142,7 +142,8 @@ fn past_the_bound_the_owl_rl_demand_program_answers_with_a_warning() {
     let s = store(&onto);
     let q = "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }";
     let rewritten = run(&s, q, &ql(None));
-    let fallback = run(&s, q, &ql(Some(50)));
+    // Factored rewriting stays within 4 irreducible alternatives; a smaller cap triggers fallback.
+    let fallback = run(&s, q, &ql(Some(2)));
     assert_eq!(answers(&rewritten), answers(&fallback));
     assert_eq!(answers(&rewritten).len(), 1);
     assert_eq!(rewritten.reasoning().unwrap().report.tables, 0);
@@ -378,16 +379,17 @@ fn a_unification_keeps_the_value_of_an_initial_binding() {
 /// The queries the rewriting keeps are charged to the query's memory budget.
 #[test]
 fn the_rewriting_is_charged_to_the_memory_budget() {
+    let pad = "p".repeat(16 * 1024);
     let mut onto = String::from("ex:A a owl:Class .\n");
     for i in 0..30 {
         onto.push_str(&format!(
-            "ex:p{i} a owl:ObjectProperty ; rdfs:domain ex:A .\n"
+            "ex:p{i}_{pad} a owl:ObjectProperty ; rdfs:domain ex:A .\n"
         ));
     }
     let s = store(&onto);
     let o = QueryOptions {
-        // past the terminology's charge, far below the rewriting's
-        max_memory_bytes: Some(4 << 20),
+        // past the terminology's charge, below the four factored VALUES tables' emitted charge
+        max_memory_bytes: Some(2 << 20),
         ..ql(Some(1_000_000))
     };
     let e = query(
@@ -540,8 +542,13 @@ fn copies_of_wider_branches_count_against_the_bound() {
         q.push_str(&format!("ex:a ex:p{i} ?v{i} . "));
     }
     q.push('}');
-    // the owl-rl fallback cannot use the existentials, as its warning says
-    let r = run(&store(&onto), &q, &ql(Some(2048)));
+    let s = store(&onto);
+    // Independent factors suppress witnesses locally (10 copies total), answering cleanly at 2048.
+    assert!(run(&s, &q, &ql(Some(2048))).boolean);
+    // A coupled 4-atom witness lattice sharing non-distinguished `?x` has 16 branches (<= 24)
+    // but 65 wider-group copies (> 24), so the copies bound triggers owl-rl fallback.
+    let coupled_q = "ASK { ?x ex:p0 ?v0 . ?x ex:p1 ?v1 . ?x ex:p2 ?v2 . ?x ex:p3 ?v3 }";
+    let r = run(&s, coupled_q, &ql(Some(24)));
     assert!(!r.boolean);
     let warned = format!("{:?}", r.plan().warnings);
     assert!(warned.contains("copies"), "{warned}");

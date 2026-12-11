@@ -107,6 +107,8 @@ fn inverse_and_sub_properties_swap_and_rename_positions() {
 
 #[test]
 fn a_rewriting_past_the_bound_is_left_for_derivation() {
+    // Independent heterogeneous factors fold into O(k) branches instead of 41 * 41 = 1,681,
+    // so they rewrite cleanly at max = 100 and fall back only past their residual cap (max = 2).
     let mut onto = String::new();
     for i in 0..40 {
         onto.push_str(&format!(
@@ -115,6 +117,10 @@ fn a_rewriting_past_the_bound_is_left_for_derivation() {
         ));
     }
     let r = rewritten(&onto, "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }", 100);
+    assert_eq!(branches(&r), vec![4]);
+    assert!(r.derive.is_empty());
+
+    let r = rewritten(&onto, "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }", 2);
     assert!(branches(&r).is_empty());
     assert_eq!(r.derive.len(), 1);
     assert!(
@@ -122,9 +128,6 @@ fn a_rewriting_past_the_bound_is_left_for_derivation() {
         "{:?}",
         r.warnings
     );
-    // under the bound it is rewritten: 41 × 41 branches
-    let r = rewritten(&onto, "SELECT ?x ?y { ?x a ex:A . ?y a ex:B }", 2_000);
-    assert_eq!(branches(&r), vec![41 * 41]);
 }
 
 #[test]
@@ -172,14 +175,17 @@ fn axioms_outside_owl_2_ql_are_listed_and_ignored() {
 
 #[test]
 fn unification_binds_distinguished_variables_again() {
-    // R(x, y) ∧ R(x, z) with y, z distinguished reduce to one atom with z bound to y
+    // Shared non-distinguished witness `?c` forces `R(?y, ?c) ∧ R(?z, ?c)` to unify and
+    // re-bind distinguished `?y` and `?z` with `Assign` (`LET`).
     let t = tbox(&format!(
         "@prefix ex: <{EX}> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
          @prefix owl: <http://www.w3.org/2002/07/owl#> . ex:q a owl:ObjectProperty . \
-         ex:r a owl:ObjectProperty . ex:q rdfs:subPropertyOf ex:r ."
+         ex:r a owl:ObjectProperty . ex:q rdfs:subPropertyOf ex:r . \
+         ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:q ; \
+             owl:someValuesFrom owl:Thing ] ."
     ));
     let q = parse(&format!(
-        "PREFIX ex: <{EX}> SELECT ?y ?z {{ ex:a ex:r ?y . ex:a ex:r ?z }}"
+        "PREFIX ex: <{EX}> SELECT ?y ?z {{ ?y ex:r ?c . ?z ex:r ?c }}"
     ));
     let r = rewrite_query(&q, &[], &t, 1024, None, &|| Ok(()))
         .unwrap()
@@ -582,7 +588,8 @@ fn an_abandoned_rewriting_releases_its_memory() {
         "PREFIX ex: <{EX}> SELECT * {{ {} }}",
         groups.join(" UNION ")
     ));
-    let r = rewrite_query(&q, &[], &t, 50, Some(128 * 1024), &|| Ok(()))
+    // Each BGP has 4 irreducible alternatives (A + VALUES p* on ?x and on ?y), exceeding max = 2.
+    let r = rewrite_query(&q, &[], &t, 2, Some(128 * 1024), &|| Ok(()))
         .unwrap()
         .unwrap();
     assert_eq!(r.derive.len(), 20);

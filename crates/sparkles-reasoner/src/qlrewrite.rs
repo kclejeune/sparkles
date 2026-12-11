@@ -75,12 +75,6 @@ use std::sync::Arc;
 /// (`budget.maxUnion`, spec F17 §7).
 pub const DEFAULT_MAX_UNION: usize = 1_024;
 
-/// When at least two atoms in a basic graph pattern have named class or property
-/// hierarchies whose product passes this bound, the rewriter factors homogeneous
-/// named subclasses and subproperties into `VALUES` bindings before combinatorial
-/// `UNION` expansion.
-const FLAT_MULTI_ATOM_LIMIT: usize = 16;
-
 #[cfg(test)]
 thread_local! {
     /// Turns `VALUES` factoring off in tests to differentially verify parity against flat
@@ -1908,11 +1902,11 @@ impl Bgp<'_> {
         }
     }
 
-    /// The most general unifier of the pairs of terms, as a substitution and the bindings
-    /// of `q` with the distinguished variables it binds, if the pairs unify.
-    fn unify(&self, q: &Cq, pairs: &[(T, T)]) -> Option<Unifier> {
+    /// The most general unifier of the pairs of terms, as a substitution and `base_binds`
+    /// with any new variable bindings, if the pairs unify.
+    fn unify_binds(&self, base_binds: &[(u32, T)], pairs: &[(T, T)]) -> Option<Unifier> {
         let mut sub: FxHashMap<u32, T> = FxHashMap::default();
-        let mut binds = q.binds.clone();
+        let mut binds = base_binds.to_vec();
         for &(x, y) in pairs {
             let (x, y) = (find(&sub, x), find(&sub, y));
             match (x, y) {
@@ -1958,6 +1952,12 @@ impl Bgp<'_> {
             }
         }
         Some((sub, binds))
+    }
+
+    /// The most general unifier of the pairs of terms, as a substitution and the bindings
+    /// of `q` with the distinguished variables it binds, if the pairs unify.
+    fn unify(&self, q: &Cq, pairs: &[(T, T)]) -> Option<Unifier> {
+        self.unify_binds(&q.binds, pairs)
     }
 
     /// `q` with atom `i` replaced by `unified` and atom `j`, if any, left out, under the
@@ -2165,8 +2165,9 @@ fn cq_bytes(q: &Cq) -> usize {
         + 32
 }
 
-// ------------------------------------------------------ pre-expansion VALUES factoring
+// ----------------------------------------- legacy hierarchy-factored oracle (test only)
 
+#[cfg(test)]
 /// A factored atom whose named class or role represents the union of its homogeneous
 /// named subclasses or subproperties (rendered as a `VALUES` binding when it has more
 /// than one named alternative).
@@ -2184,6 +2185,7 @@ enum FAtom {
     AuxR(u32, T, T),
 }
 
+#[cfg(test)]
 impl FAtom {
     fn terms(&self) -> impl Iterator<Item = T> {
         let (a, b) = match *self {
@@ -2204,14 +2206,15 @@ impl FAtom {
 }
 
 /// A conjunctive query of the hierarchy-factored rewriting.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FCq {
     atoms: Vec<FAtom>,
     binds: Vec<(u32, T)>,
 }
 
+#[cfg(test)]
 impl FCq {
-    #[cfg(test)]
     fn bound_vars(&self) -> FxHashSet<u32> {
         let mut out: FxHashSet<u32> = FxHashSet::default();
         for a in &self.atoms {
@@ -2237,6 +2240,7 @@ impl FCq {
     }
 }
 
+#[cfg(test)]
 fn fcq_bytes(q: &FCq) -> usize {
     q.atoms.len() * std::mem::size_of::<FAtom>()
         + q.binds.len() * std::mem::size_of::<(u32, T)>()
@@ -2245,6 +2249,7 @@ fn fcq_bytes(q: &FCq) -> usize {
 }
 
 /// Reflexive-transitive subrole closure of a named property `p`.
+#[cfg(test)]
 struct RoleClosure {
     /// Sorted, deduplicated named properties `q` with `q ⊑ p`.
     fwd_named: Vec<u32>,
@@ -2258,6 +2263,7 @@ struct RoleClosure {
     all: FxHashSet<Role>,
 }
 
+#[cfg(test)]
 fn role_closure_bytes(rc: &RoleClosure) -> usize {
     std::mem::size_of::<RoleClosure>()
         + 64
@@ -2269,6 +2275,7 @@ fn role_closure_bytes(rc: &RoleClosure) -> usize {
 }
 
 /// Closure of a basic concept under concept and role inclusions.
+#[cfg(test)]
 #[derive(Default)]
 struct BasicClosure {
     /// For a class closure: all named subclasses `c'` with `T ⊨ c' ⊑ c` (sorted).
@@ -2280,6 +2287,7 @@ struct BasicClosure {
     exists_named: Vec<Role>,
 }
 
+#[cfg(test)]
 fn basic_closure_bytes(bc: &BasicClosure) -> usize {
     std::mem::size_of::<BasicClosure>()
         + 64
@@ -2345,6 +2353,7 @@ fn admit_vec_push<T>(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct ExpandedBasics {
     classes: Vec<u32>,
@@ -2357,6 +2366,7 @@ struct ExpandedBasics {
 /// `tbox.roles`, returning the three output vectors already admitted and charged in `held`.
 /// `feed_seeds` may perform its own outer polling (for empty lookups) before pushing each
 /// discovered seed.
+#[cfg(test)]
 fn expand_basics_with<F>(
     tbox: &Tbox,
     feed_seeds: F,
@@ -2484,6 +2494,7 @@ where
     })
 }
 
+#[cfg(test)]
 fn expand_basics_iter(
     tbox: &Tbox,
     seeds: impl IntoIterator<Item = Basic>,
@@ -2504,6 +2515,7 @@ fn expand_basics_iter(
 }
 
 /// Lazily memoized, budget-charged TBox hierarchy closures for one BGP rewriting.
+#[cfg(test)]
 struct Hierarchy<'a> {
     tbox: &'a Tbox,
     base: u32,
@@ -2515,6 +2527,7 @@ struct Hierarchy<'a> {
     exists_closures: FxHashMap<Role, BasicClosure>,
 }
 
+#[cfg(test)]
 impl<'a> Hierarchy<'a> {
     fn new(
         tbox: &'a Tbox,
@@ -2934,6 +2947,7 @@ impl<'a> Hierarchy<'a> {
     }
 }
 
+#[cfg(test)]
 impl Bgp<'_> {
     fn normalize_factored(&self, mut q: FCq) -> FCq {
         q.atoms.sort_unstable();
@@ -3149,28 +3163,6 @@ impl Bgp<'_> {
 
     /// Hierarchy-factored PerfectRef from `q0`, or `None` when the rewriting passes `max`
     /// branches. Every closure and intermediate query is charged to `budget`.
-    fn factored_perfect_ref(
-        &self,
-        q0: FCq,
-        max: usize,
-        hier: &mut Hierarchy<'_>,
-        hier_held: &mut crate::budget::Held,
-        stop: &dyn Fn() -> Result<()>,
-        budget: &Arc<crate::budget::Budget>,
-    ) -> Result<Option<(Vec<FCq>, crate::budget::Held)>> {
-        let mut held = crate::budget::Held::new(budget);
-        let Some(out) =
-            self.factored_perfect_ref_charged(q0, max, hier, hier_held, stop, budget, &mut held)?
-        else {
-            return Ok(None);
-        };
-        let kept_bytes = out
-            .iter()
-            .fold(0usize, |acc, q| acc.saturating_add(fcq_bytes(q)));
-        held.shrink(held.bytes().saturating_sub(kept_bytes));
-        Ok(Some((out, held)))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn factored_perfect_ref_charged(
         &self,
@@ -3551,116 +3543,6 @@ fn estimate_rendered_bytes(
         .saturating_add(set_bytes)
 }
 
-/// Size the heap owned by a temporary factored branch (including its `VALUES` tables)
-/// and its group key, excluding the slots in the group vectors.
-fn estimate_factored_rendered_bytes(
-    q: &FCq,
-    hier: &Hierarchy<'_>,
-    consts: &[Term],
-    names: &[Variable],
-    iri: impl Fn(u32) -> usize,
-) -> usize {
-    let term_len = |t: T| -> usize {
-        match t {
-            T::Const(c) => match &consts[c as usize] {
-                Term::NamedNode(n) => n.as_str().len(),
-                Term::Literal(l) => {
-                    l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
-                }
-                _ => 64,
-            },
-            T::Free => FRESH_NAME_BYTES,
-            T::Var(v) => names[v as usize].as_str().len(),
-        }
-    };
-    let pattern_slot = size_of::<TriplePattern>().max(3 * 48);
-    let binding_slot = size_of::<(u32, Expression)>().max(128);
-    let value_slot = size_of::<NamedNode>().max(48);
-    let value_table_overhead = size_of::<(Variable, Vec<NamedNode>)>()
-        .saturating_add(FRESH_NAME_BYTES)
-        .saturating_add(64);
-    let rdf_type_len = oxrdf::vocab::rdf::TYPE.as_str().len();
-    let mut patterns: usize = 0;
-    let mut values: usize = 0;
-    for &a in &q.atoms {
-        let (atom_bytes, vals) = match a {
-            FAtom::C(c, x) => {
-                let vals = hier.class_values(c);
-                let obj_len = if vals.len() > 1 {
-                    FRESH_NAME_BYTES
-                } else {
-                    iri(vals[0])
-                };
-                (
-                    term_len(x)
-                        .saturating_add(rdf_type_len)
-                        .saturating_add(obj_len)
-                        .saturating_add(pattern_slot),
-                    vals,
-                )
-            }
-            FAtom::R(p, s, o) => {
-                let vals = hier.fwd_values(p);
-                let pred_len = if vals.len() > 1 {
-                    FRESH_NAME_BYTES
-                } else {
-                    iri(vals[0])
-                };
-                (
-                    term_len(s)
-                        .saturating_add(pred_len)
-                        .saturating_add(term_len(o))
-                        .saturating_add(pattern_slot),
-                    vals,
-                )
-            }
-            FAtom::InvR(p, s, o) => {
-                let vals = hier.inv_values(p);
-                let pred_len = if vals.len() > 1 {
-                    FRESH_NAME_BYTES
-                } else {
-                    iri(vals[0])
-                };
-                (
-                    term_len(s)
-                        .saturating_add(pred_len)
-                        .saturating_add(term_len(o))
-                        .saturating_add(pattern_slot),
-                    vals,
-                )
-            }
-            FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-        };
-        patterns = patterns.saturating_add(atom_bytes);
-        if vals.len() > 1 {
-            values = values.saturating_add(value_table_overhead);
-            for &sym in vals {
-                values = values.saturating_add(iri(sym).saturating_add(value_slot));
-            }
-        }
-    }
-    let mut binds: usize = 0;
-    let mut bind_names: usize = 0;
-    for &(v, t) in &q.binds {
-        binds = binds.saturating_add(binding_slot);
-        if t != T::Free {
-            binds = binds.saturating_add(term_len(t));
-            bind_names = bind_names.saturating_add(names[v as usize].as_str().len());
-        }
-    }
-    let set_bytes = q
-        .atoms
-        .len()
-        .saturating_mul(2)
-        .saturating_add(q.binds.len())
-        .saturating_mul(size_of::<u32>());
-    patterns
-        .saturating_add(values)
-        .saturating_add(binds)
-        .saturating_add(bind_names)
-        .saturating_add(set_bytes)
-}
-
 /// Admit the new buffer alongside the old one before growing a group vector.
 fn reserve_group_slot<T>(vec: &mut Vec<T>, held: &mut crate::budget::Held) -> Result<()> {
     let old = vec.capacity();
@@ -3712,6 +3594,7 @@ fn bound_vars_sorted(q: &Cq) -> Vec<u32> {
     out
 }
 
+#[cfg(test)]
 fn fill_bound_vars_factored(q: &FCq, out: &mut Vec<u32>) {
     out.clear();
     for a in &q.atoms {
@@ -3733,17 +3616,6 @@ fn fill_bound_vars_factored(q: &FCq, out: &mut Vec<u32>) {
     }
     out.sort_unstable();
     out.dedup();
-}
-
-fn bound_vars_sorted_factored(q: &FCq) -> Vec<u32> {
-    let mut out = Vec::with_capacity(
-        q.atoms
-            .len()
-            .saturating_mul(2)
-            .saturating_add(q.binds.len()),
-    );
-    fill_bound_vars_factored(q, &mut out);
-    out
 }
 
 /// What became of one basic graph pattern.
@@ -3985,227 +3857,51 @@ impl Rewriter<'_> {
             atoms,
             binds: Vec::new(),
         };
-        let to_factored = |q: &Cq| -> FCq {
-            FCq {
-                atoms: q
-                    .atoms
-                    .iter()
-                    .map(|a| match *a {
-                        Atom::C(c, x) => FAtom::C(c, x),
-                        Atom::R(p, s, o) => FAtom::R(p, s, o),
-                        _ => unreachable!("a pattern makes class and property atoms"),
-                    })
-                    .collect(),
-                binds: q.binds.clone(),
-            }
-        };
-        // Payload fields come before their `Held` guards so payloads drop before credit returns.
-        enum PlanBranches<'a> {
-            Flat {
-                branches: Vec<Cq>,
-                _branches_held: crate::budget::Held,
-            },
-            Factored {
-                branches: Vec<FCq>,
-                _branches_held: crate::budget::Held,
-                hier: Hierarchy<'a>,
-                _hier_held: crate::budget::Held,
-            },
+        let start = bgp.normalize(q0.clone());
+        // Multi-atom BGPs run the factored choice-set rewriter directly so independent
+        // heterogeneous factors lower in O(k · m) without Cartesian UNION expansion.
+        // Single-atom BGPs use flat PerfectRef when within `max_union` (already O(m)) and
+        // fall through to factored `VALUES` lowering when a single atom exceeds `max_union`.
+        if factoring_enabled() && start.atoms.len() > 1 {
+            return factored::rewrite_bgp_factored(
+                self,
+                &bgp,
+                q0,
+                base,
+                &extra,
+                patterns.len(),
+                t0,
+            );
         }
-        // Pre-expansion factoring check: factor homogeneous named subclass/subproperty
-        // hierarchies into compact `VALUES` bindings BEFORE combinatorial `UNION`
-        // expansion when their flat product (including role hierarchies exposed by domain,
-        // range, or existential replacements) crosses `FLAT_MULTI_ATOM_LIMIT` (multi-atom)
-        // or `max_union` (any pattern). Skip allocating closures on small single-atom
-        // queries whose flat union cannot pass `max_union`. The factored rewriting holds
-        // no individual or datatype atom, so a TBox that makes them is not factored.
-        let factoring = factoring_enabled() && !tbox.extended;
-        let may_pre_factor =
-            factoring && (q0.atoms.len() > 1 || 3 * tbox.names.len() > self.max_union);
-        let mut pre_hier: Option<(Hierarchy<'_>, crate::budget::Held)> = None;
-        if may_pre_factor {
-            let mut hier_held = crate::budget::Held::new(&self.budget);
-            let mut hier = Hierarchy::new(tbox, base, self.stop, &mut hier_held)?;
-            let q0_unbound = bgp.unbound_terms(&q0);
-            let mut has_factorable = false;
-            let mut expanding_atoms = 0usize;
-            let mut flat_product = 1usize;
-            let mut pre_steps = 0usize;
-            for &a in &q0.atoms {
-                pre_steps += 1;
-                if pre_steps.is_multiple_of(256) {
-                    (self.stop)()?;
-                }
-                let (width, atom_factorable) = match a {
-                    Atom::C(c, _) => {
-                        hier.class_closure(c, self.stop, &mut hier_held)?;
-                        let class_len = hier.class_closures[&c].classes.len();
-                        let exists_len = hier.class_closures[&c].exists_named.len();
-                        let mut w = class_len;
-                        let mut fac = class_len > 1;
-                        for idx in 0..exists_len {
-                            pre_steps += 1;
-                            if pre_steps.is_multiple_of(256) {
-                                (self.stop)()?;
-                            }
-                            let rp = hier.class_closures[&c].exists_named[idx].p;
-                            let rc = hier.role_closure(rp, self.stop, &mut hier_held)?;
-                            w = w.saturating_add(
-                                rc.fwd_named.len().saturating_add(rc.inv_named.len()),
-                            );
-                            fac |= rc.fwd_named.len() > 1 || rc.inv_named.len() > 1;
-                        }
-                        (w, fac)
+        let (branches, branches_held) =
+            match bgp.perfect_ref(q0.clone(), self.max_union, self.stop, &self.budget)? {
+                Some((branches, branches_held)) => {
+                    // no inclusion applied: the pattern keeps its own form and multiplicities
+                    if branches.len() == 1 && branches[0] == start {
+                        drop(branches);
+                        drop(branches_held);
+                        return Ok(Outcome::Unchanged);
                     }
-                    Atom::R(p, s, o) => {
-                        let rc = hier.role_closure(p, self.stop, &mut hier_held)?;
-                        let mut w = rc.fwd_named.len().saturating_add(rc.inv_named.len());
-                        let mut fac = rc.fwd_named.len() > 1 || rc.inv_named.len() > 1;
-                        for (term, inv) in [(o, false), (s, true)] {
-                            if !q0_unbound.contains(&term) {
-                                continue;
-                            }
-                            let r0 = Role { p, inv };
-                            hier.exists_closure(r0, self.stop, &mut hier_held)?;
-                            let ec_classes = hier.exists_closures[&r0].classes.len();
-                            for idx in 0..ec_classes {
-                                pre_steps += 1;
-                                if pre_steps.is_multiple_of(256) {
-                                    (self.stop)()?;
-                                }
-                                let ec_c = hier.exists_closures[&r0].classes[idx];
-                                let cl = hier
-                                    .class_closure(ec_c, self.stop, &mut hier_held)?
-                                    .classes
-                                    .len();
-                                w = w.saturating_add(cl);
-                                fac |= cl > 1;
-                            }
-                            let ec_roles = hier.exists_closures[&r0].exists_named.len();
-                            for idx in 0..ec_roles {
-                                pre_steps += 1;
-                                if pre_steps.is_multiple_of(256) {
-                                    (self.stop)()?;
-                                }
-                                let rp = hier.exists_closures[&r0].exists_named[idx].p;
-                                let rc = hier.role_closure(rp, self.stop, &mut hier_held)?;
-                                w = w.saturating_add(
-                                    rc.fwd_named.len().saturating_add(rc.inv_named.len()),
-                                );
-                                fac |= rc.fwd_named.len() > 1 || rc.inv_named.len() > 1;
-                            }
-                        }
-                        (w, fac)
-                    }
-                    Atom::Top(_) | Atom::Rd(..) => {
-                        unreachable!("a pattern makes class and property atoms")
-                    }
-                };
-                has_factorable |= atom_factorable;
-                if width > 1 {
-                    expanding_atoms += 1;
-                    flat_product = flat_product.saturating_mul(width);
+                    (branches, branches_held)
                 }
-            }
-            if has_factorable
-                && ((expanding_atoms >= 2 && flat_product > FLAT_MULTI_ATOM_LIMIT)
-                    || flat_product > self.max_union)
-            {
-                pre_hier = Some((hier, hier_held));
-            } else {
-                drop(hier);
-                drop(hier_held);
-            }
-        }
-        let plan = if let Some((mut hier, mut hier_held)) = pre_hier {
-            let fq0 = to_factored(&q0);
-            let Some((branches, branches_held)) = bgp.factored_perfect_ref(
-                fq0,
-                self.max_union,
-                &mut hier,
-                &mut hier_held,
-                self.stop,
-                &self.budget,
-            )?
-            else {
-                drop(hier);
-                drop(hier_held);
-                return Ok(Outcome::Derive(format!(
-                    "its rewriting passed budget.maxUnion ({} branches)",
-                    self.max_union
-                )));
-            };
-            PlanBranches::Factored {
-                branches,
-                _branches_held: branches_held,
-                hier,
-                _hier_held: hier_held,
-            }
-        } else {
-            let start = bgp.normalize(q0.clone());
-            if let Some((branches, branches_held)) =
-                bgp.perfect_ref(q0.clone(), self.max_union, self.stop, &self.budget)?
-            {
-                // no inclusion applied: the pattern keeps its own form and multiplicities
-                if branches.len() == 1 && branches[0] == start {
-                    drop(branches);
-                    drop(branches_held);
-                    return Ok(Outcome::Unchanged);
+                None if factoring_enabled() => {
+                    return factored::rewrite_bgp_factored(
+                        self,
+                        &bgp,
+                        q0,
+                        base,
+                        &extra,
+                        patterns.len(),
+                        t0,
+                    );
                 }
-                PlanBranches::Flat {
-                    branches,
-                    _branches_held: branches_held,
-                }
-            } else if factoring {
-                // Flat expansion exceeded `max_union` (for instance through existentials
-                // unlocking deeper hierarchies); try factored rewriting before falling back.
-                let mut hier_held = crate::budget::Held::new(&self.budget);
-                let mut hier = Hierarchy::new(tbox, base, self.stop, &mut hier_held)?;
-                let fq0 = to_factored(&q0);
-                let Some((branches, branches_held)) = bgp.factored_perfect_ref(
-                    fq0,
-                    self.max_union,
-                    &mut hier,
-                    &mut hier_held,
-                    self.stop,
-                    &self.budget,
-                )?
-                else {
-                    drop(hier);
-                    drop(hier_held);
+                None => {
                     return Ok(Outcome::Derive(format!(
                         "its rewriting passed budget.maxUnion ({} branches)",
                         self.max_union
                     )));
-                };
-                PlanBranches::Factored {
-                    branches,
-                    _branches_held: branches_held,
-                    hier,
-                    _hier_held: hier_held,
                 }
-            } else {
-                return Ok(Outcome::Derive(format!(
-                    "its rewriting passed budget.maxUnion ({} branches)",
-                    self.max_union
-                )));
-            }
-        };
-        if let PlanBranches::Factored { branches, hier, .. } = &plan {
-            let start_factored = bgp.normalize_factored(to_factored(&q0));
-            let expanded_in_place = branches.iter().any(|q| {
-                q.atoms.iter().any(|a| match *a {
-                    FAtom::C(c, _) => hier.class_values(c) != [c],
-                    FAtom::R(p, _, _) => hier.fwd_values(p) != [p],
-                    FAtom::InvR(..) => true,
-                    FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-                })
-            });
-            if branches.len() == 1 && branches[0] == start_factored && !expanded_in_place {
-                drop(plan);
-                return Ok(Outcome::Unchanged);
-            }
-        }
+            };
         let iri = |s: u32| -> &str {
             if s >= base {
                 extra[(s - base) as usize].as_str()
@@ -4284,541 +3980,80 @@ impl Rewriter<'_> {
             }
             Ok(())
         };
-        match &plan {
-            PlanBranches::Flat { branches, .. } => {
-                for q in branches {
-                    (self.stop)()?;
-                    let est_bytes =
-                        estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
-                            .saturating_mul(graph_factor);
-                    groups_held
-                        .try_grow(est_bytes)
-                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-                    let mut patterns = Vec::with_capacity(q.atoms.len());
-                    let (mut tops, mut filters) = (Vec::new(), Vec::new());
-                    for a in &q.atoms {
-                        patterns.push(match *a {
-                            Atom::C(c, x) => TriplePattern {
-                                subject: tp(x, self),
-                                predicate: NamedNodePattern::NamedNode(
-                                    oxrdf::vocab::rdf::TYPE.into(),
-                                ),
-                                object: TermPattern::NamedNode(NamedNode::new_unchecked(iri(c))),
-                            },
-                            Atom::R(p, s, o) => TriplePattern {
-                                subject: tp(s, self),
-                                predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(
-                                    iri(p),
-                                )),
-                                object: tp(o, self),
-                            },
-                            // a value of the property, in the datatype
-                            Atom::Rd(p, s, d) => {
-                                let v = self.fresh_var();
-                                filters.push(datatype_filter(&v, iri(d)));
-                                TriplePattern {
-                                    subject: tp(s, self),
-                                    predicate: NamedNodePattern::NamedNode(
-                                        NamedNode::new_unchecked(iri(p)),
-                                    ),
-                                    object: TermPattern::Variable(v),
-                                }
-                            }
-                            // an individual of the stored facts; normalization leaves no
-                            // other individual atom in a branch
-                            Atom::Top(T::Var(v)) => {
-                                let x = names[v as usize].clone();
-                                tops.push(individuals(&x, &graphs, || self.fresh_var()));
-                                continue;
-                            }
-                            Atom::Top(_) => continue,
-                        });
-                    }
-                    let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
-                    for &(v, t) in &q.binds {
-                        let expression = match t {
-                            T::Const(c) => match &bgp.consts[c as usize] {
-                                Term::NamedNode(n) => Expression::NamedNode(n.clone()),
-                                Term::Literal(l) => Expression::Literal(l.clone()),
-                                other => unreachable!("a constant of a pattern: {other}"),
-                            },
-                            T::Var(w) => Expression::Variable(names[w as usize].clone()),
-                            T::Free => continue,
-                        };
-                        binds.push((v, expression));
-                    }
-                    let set = bound_vars_sorted(q);
-                    let bind_names = binds
-                        .iter()
-                        .map(|(v, _)| names[*v as usize].as_str().len())
-                        .sum();
-                    let b = Rendered {
-                        patterns,
-                        values: Vec::new(),
-                        binds,
-                        bind_names,
-                        extra: tops,
-                        filters,
-                    };
-                    push_group(&mut groups, &mut groups_held, set, b)?;
-                }
-            }
-            PlanBranches::Factored { branches, hier, .. } => {
-                enum AtomChoice<'h> {
-                    Class(&'h [u32]),
-                    ConstPred(u32),
-                    ValuesPred(Vec<u32>),
-                }
-                let mut rendered_count = 0usize;
-                for q in branches {
-                    (self.stop)()?;
-                    // Keep built-in ARQ/Sparkles and registered extension property function
-                    // IRIs as constant predicates so the planner recognizes them as calls.
-                    let mut has_pf_in_values = false;
-                    let mut pf_checks = 0usize;
-                    'pf_scan: for a in &q.atoms {
-                        let vals = match *a {
-                            FAtom::R(p, ..) => hier.fwd_values(p),
-                            FAtom::InvR(p, ..) => hier.inv_values(p),
-                            FAtom::C(..) => continue,
-                            FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-                        };
-                        if vals.len() <= 1 {
-                            continue;
-                        }
-                        for &s in vals {
-                            pf_checks += 1;
-                            if pf_checks.is_multiple_of(256) {
-                                (self.stop)()?;
-                            }
-                            if self.is_property_function(iri(s)) {
-                                has_pf_in_values = true;
-                                break 'pf_scan;
-                            }
+        for q in &branches {
+            (self.stop)()?;
+            let est_bytes = estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
+                .saturating_mul(graph_factor);
+            groups_held
+                .try_grow(est_bytes)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+            let mut patterns = Vec::with_capacity(q.atoms.len());
+            let (mut tops, mut filters) = (Vec::new(), Vec::new());
+            for a in &q.atoms {
+                patterns.push(match *a {
+                    Atom::C(c, x) => TriplePattern {
+                        subject: tp(x, self),
+                        predicate: NamedNodePattern::NamedNode(oxrdf::vocab::rdf::TYPE.into()),
+                        object: TermPattern::NamedNode(NamedNode::new_unchecked(iri(c))),
+                    },
+                    Atom::R(p, s, o) => TriplePattern {
+                        subject: tp(s, self),
+                        predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri(p))),
+                        object: tp(o, self),
+                    },
+                    // a value of the property, in the datatype
+                    Atom::Rd(p, s, d) => {
+                        let v = self.fresh_var();
+                        filters.push(datatype_filter(&v, iri(d)));
+                        TriplePattern {
+                            subject: tp(s, self),
+                            predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri(
+                                p,
+                            ))),
+                            object: TermPattern::Variable(v),
                         }
                     }
-                    if !has_pf_in_values {
-                        rendered_count = rendered_count.saturating_add(1);
-                        if rendered_count > self.max_union {
-                            drop(groups);
-                            drop(groups_held);
-                            drop(plan);
-                            return Ok(Outcome::Derive(format!(
-                                "its rewriting passed budget.maxUnion ({} branches)",
-                                self.max_union
-                            )));
-                        }
-                        let est_bytes =
-                            estimate_factored_rendered_bytes(q, hier, &bgp.consts, &names, |s| {
-                                iri(s).len()
-                            })
-                            .saturating_mul(graph_factor);
-                        groups_held
-                            .try_grow(est_bytes)
-                            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-                        let mut patterns = Vec::with_capacity(q.atoms.len());
-                        let mut values: Vec<(Variable, Vec<NamedNode>)> = Vec::new();
-                        for a in &q.atoms {
-                            patterns.push(match *a {
-                                FAtom::C(c, x) => {
-                                    let vals = hier.class_values(c);
-                                    let object = if vals.len() > 1 {
-                                        let var = self.fresh_var();
-                                        let nodes = vals
-                                            .iter()
-                                            .map(|&s| NamedNode::new_unchecked(iri(s)))
-                                            .collect();
-                                        values.push((var.clone(), nodes));
-                                        TermPattern::Variable(var)
-                                    } else {
-                                        TermPattern::NamedNode(NamedNode::new_unchecked(iri(
-                                            vals[0]
-                                        )))
-                                    };
-                                    TriplePattern {
-                                        subject: tp(x, self),
-                                        predicate: NamedNodePattern::NamedNode(
-                                            oxrdf::vocab::rdf::TYPE.into(),
-                                        ),
-                                        object,
-                                    }
-                                }
-                                FAtom::R(p, s, o) => {
-                                    let vals = hier.fwd_values(p);
-                                    let predicate = if vals.len() > 1 {
-                                        let var = self.fresh_var();
-                                        let nodes = vals
-                                            .iter()
-                                            .map(|&sym| NamedNode::new_unchecked(iri(sym)))
-                                            .collect();
-                                        values.push((var.clone(), nodes));
-                                        NamedNodePattern::Variable(var)
-                                    } else {
-                                        NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri(
-                                            vals[0],
-                                        )))
-                                    };
-                                    TriplePattern {
-                                        subject: tp(s, self),
-                                        predicate,
-                                        object: tp(o, self),
-                                    }
-                                }
-                                FAtom::InvR(p, s, o) => {
-                                    let vals = hier.inv_values(p);
-                                    let predicate = if vals.len() > 1 {
-                                        let var = self.fresh_var();
-                                        let nodes = vals
-                                            .iter()
-                                            .map(|&sym| NamedNode::new_unchecked(iri(sym)))
-                                            .collect();
-                                        values.push((var.clone(), nodes));
-                                        NamedNodePattern::Variable(var)
-                                    } else {
-                                        NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri(
-                                            vals[0],
-                                        )))
-                                    };
-                                    TriplePattern {
-                                        subject: tp(s, self),
-                                        predicate,
-                                        object: tp(o, self),
-                                    }
-                                }
-                                FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-                            });
-                        }
-                        let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
-                        for &(v, t) in &q.binds {
-                            let expression = match t {
-                                T::Const(c) => match &bgp.consts[c as usize] {
-                                    Term::NamedNode(n) => Expression::NamedNode(n.clone()),
-                                    Term::Literal(l) => Expression::Literal(l.clone()),
-                                    other => unreachable!("a constant of a pattern: {other}"),
-                                },
-                                T::Var(w) => Expression::Variable(names[w as usize].clone()),
-                                T::Free => continue,
-                            };
-                            binds.push((v, expression));
-                        }
-                        let set = bound_vars_sorted_factored(q);
-                        let bind_names = binds
-                            .iter()
-                            .map(|(v, _)| names[*v as usize].as_str().len())
-                            .sum();
-                        let b = Rendered {
-                            patterns,
-                            values,
-                            binds,
-                            bind_names,
-                            extra: Vec::new(),
-                            filters: Vec::new(),
-                        };
-                        push_group(&mut groups, &mut groups_held, set, b)?;
+                    // an individual of the stored facts; normalization leaves no
+                    // other individual atom in a branch
+                    Atom::Top(T::Var(v)) => {
+                        let x = names[v as usize].clone();
+                        tops.push(individuals(&x, &graphs, || self.fresh_var()));
                         continue;
                     }
-                    // Partition property-function IRIs out of VALUES lists into constant-
-                    // predicate alternatives while keeping non-call subproperties factored.
-                    let mut choices_charged = 0usize;
-                    let mut choices: Vec<Vec<AtomChoice<'_>>> = Vec::new();
-                    let mut split_total = 1usize;
-                    for &a in &q.atoms {
-                        let mut atom_choices: Vec<AtomChoice<'_>> = Vec::new();
-                        match a {
-                            FAtom::C(c, _) => {
-                                admit_vec_push(
-                                    &mut atom_choices,
-                                    AtomChoice::Class(hier.class_values(c)),
-                                    &mut groups_held,
-                                    &mut choices_charged,
-                                )?;
-                            }
-                            FAtom::R(p, ..) | FAtom::InvR(p, ..) => {
-                                let vals = match a {
-                                    FAtom::R(..) => hier.fwd_values(p),
-                                    FAtom::InvR(..) => hier.inv_values(p),
-                                    _ => unreachable!(),
-                                };
-                                let mut normal: Vec<u32> = Vec::new();
-                                for (idx, &sym) in vals.iter().enumerate() {
-                                    if idx.is_multiple_of(256) {
-                                        (self.stop)()?;
-                                    }
-                                    if self.is_property_function(iri(sym)) {
-                                        admit_vec_push(
-                                            &mut atom_choices,
-                                            AtomChoice::ConstPred(sym),
-                                            &mut groups_held,
-                                            &mut choices_charged,
-                                        )?;
-                                    } else {
-                                        admit_vec_push(
-                                            &mut normal,
-                                            sym,
-                                            &mut groups_held,
-                                            &mut choices_charged,
-                                        )?;
-                                    }
-                                }
-                                if normal.len() == 1 {
-                                    let only = normal[0];
-                                    let cap_bytes =
-                                        normal.capacity().saturating_mul(size_of::<u32>());
-                                    drop(normal);
-                                    let rel = cap_bytes.min(choices_charged);
-                                    groups_held.shrink(rel);
-                                    choices_charged = choices_charged.saturating_sub(rel);
-                                    admit_vec_push(
-                                        &mut atom_choices,
-                                        AtomChoice::ConstPred(only),
-                                        &mut groups_held,
-                                        &mut choices_charged,
-                                    )?;
-                                } else if normal.len() > 1 {
-                                    admit_vec_push(
-                                        &mut atom_choices,
-                                        AtomChoice::ValuesPred(normal),
-                                        &mut groups_held,
-                                        &mut choices_charged,
-                                    )?;
-                                }
-                            }
-                            FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
-                        }
-                        split_total = split_total.saturating_mul(atom_choices.len());
-                        admit_vec_push(
-                            &mut choices,
-                            atom_choices,
-                            &mut groups_held,
-                            &mut choices_charged,
-                        )?;
-                    }
-                    rendered_count = rendered_count.saturating_add(split_total);
-                    if rendered_count > self.max_union {
-                        drop(choices);
-                        groups_held.shrink(choices_charged);
-                        drop(groups);
-                        drop(groups_held);
-                        drop(plan);
-                        return Ok(Outcome::Derive(format!(
-                            "its rewriting passed budget.maxUnion ({} branches)",
-                            self.max_union
-                        )));
-                    }
-                    let mut odo = vec![0usize; choices.len()];
-                    loop {
-                        (self.stop)()?;
-                        // Estimate exact heap for this combination before allocating patterns/fresh vars.
-                        let est_bytes = {
-                            let term_len = |t: T| -> usize {
-                                match t {
-                                    T::Const(c) => match &bgp.consts[c as usize] {
-                                        Term::NamedNode(n) => n.as_str().len(),
-                                        Term::Literal(l) => {
-                                            l.value().len()
-                                                + l.datatype().as_str().len()
-                                                + l.language().map_or(0, str::len)
-                                        }
-                                        _ => 64,
-                                    },
-                                    T::Free => FRESH_NAME_BYTES,
-                                    T::Var(v) => names[v as usize].as_str().len(),
-                                }
-                            };
-                            let pattern_slot = size_of::<TriplePattern>().max(3 * 48);
-                            let binding_slot = size_of::<(u32, Expression)>().max(128);
-                            let value_slot = size_of::<NamedNode>().max(48);
-                            let value_table_overhead = size_of::<(Variable, Vec<NamedNode>)>()
-                                .saturating_add(FRESH_NAME_BYTES)
-                                .saturating_add(64);
-                            let rdf_type_len = oxrdf::vocab::rdf::TYPE.as_str().len();
-                            let mut pat_bytes = 0usize;
-                            let mut val_bytes = 0usize;
-                            for (k, &a) in q.atoms.iter().enumerate() {
-                                match (a, &choices[k][odo[k]]) {
-                                    (FAtom::C(_, x), AtomChoice::Class(vals)) => {
-                                        let obj_len = if vals.len() > 1 {
-                                            val_bytes =
-                                                val_bytes.saturating_add(value_table_overhead);
-                                            for &sym in *vals {
-                                                val_bytes = val_bytes.saturating_add(
-                                                    iri(sym).len().saturating_add(value_slot),
-                                                );
-                                            }
-                                            FRESH_NAME_BYTES
-                                        } else {
-                                            iri(vals[0]).len()
-                                        };
-                                        pat_bytes = pat_bytes.saturating_add(
-                                            term_len(x)
-                                                .saturating_add(rdf_type_len)
-                                                .saturating_add(obj_len)
-                                                .saturating_add(pattern_slot),
-                                        );
-                                    }
-                                    (
-                                        FAtom::R(_, s, o) | FAtom::InvR(_, s, o),
-                                        AtomChoice::ConstPred(sym),
-                                    ) => {
-                                        pat_bytes = pat_bytes.saturating_add(
-                                            term_len(s)
-                                                .saturating_add(iri(*sym).len())
-                                                .saturating_add(term_len(o))
-                                                .saturating_add(pattern_slot),
-                                        );
-                                    }
-                                    (
-                                        FAtom::R(_, s, o) | FAtom::InvR(_, s, o),
-                                        AtomChoice::ValuesPred(syms),
-                                    ) => {
-                                        val_bytes = val_bytes.saturating_add(value_table_overhead);
-                                        for &sym in syms {
-                                            val_bytes = val_bytes.saturating_add(
-                                                iri(sym).len().saturating_add(value_slot),
-                                            );
-                                        }
-                                        pat_bytes = pat_bytes.saturating_add(
-                                            term_len(s)
-                                                .saturating_add(FRESH_NAME_BYTES)
-                                                .saturating_add(term_len(o))
-                                                .saturating_add(pattern_slot),
-                                        );
-                                    }
-                                    _ => unreachable!("matched atom choice"),
-                                }
-                            }
-                            let mut bind_bytes = 0usize;
-                            let mut bind_name_bytes = 0usize;
-                            for &(v, t) in &q.binds {
-                                bind_bytes = bind_bytes.saturating_add(binding_slot);
-                                if t != T::Free {
-                                    bind_bytes = bind_bytes.saturating_add(term_len(t));
-                                    bind_name_bytes = bind_name_bytes
-                                        .saturating_add(names[v as usize].as_str().len());
-                                }
-                            }
-                            let set_bytes = q
-                                .atoms
-                                .len()
-                                .saturating_mul(2)
-                                .saturating_add(q.binds.len())
-                                .saturating_mul(size_of::<u32>());
-                            pat_bytes
-                                .saturating_add(val_bytes)
-                                .saturating_add(bind_bytes)
-                                .saturating_add(bind_name_bytes)
-                                .saturating_add(set_bytes)
-                        };
-                        groups_held
-                            .try_grow(est_bytes)
-                            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-                        let mut patterns = Vec::with_capacity(q.atoms.len());
-                        let mut values: Vec<(Variable, Vec<NamedNode>)> = Vec::new();
-                        for (k, &a) in q.atoms.iter().enumerate() {
-                            patterns.push(match (a, &choices[k][odo[k]]) {
-                                (FAtom::C(_, x), AtomChoice::Class(vals)) => {
-                                    let object = if vals.len() > 1 {
-                                        let var = self.fresh_var();
-                                        let nodes = vals
-                                            .iter()
-                                            .map(|&s| NamedNode::new_unchecked(iri(s)))
-                                            .collect();
-                                        values.push((var.clone(), nodes));
-                                        TermPattern::Variable(var)
-                                    } else {
-                                        TermPattern::NamedNode(NamedNode::new_unchecked(iri(
-                                            vals[0]
-                                        )))
-                                    };
-                                    TriplePattern {
-                                        subject: tp(x, self),
-                                        predicate: NamedNodePattern::NamedNode(
-                                            oxrdf::vocab::rdf::TYPE.into(),
-                                        ),
-                                        object,
-                                    }
-                                }
-                                (
-                                    FAtom::R(_, s, o) | FAtom::InvR(_, s, o),
-                                    AtomChoice::ConstPred(sym),
-                                ) => TriplePattern {
-                                    subject: tp(s, self),
-                                    predicate: NamedNodePattern::NamedNode(
-                                        NamedNode::new_unchecked(iri(*sym)),
-                                    ),
-                                    object: tp(o, self),
-                                },
-                                (
-                                    FAtom::R(_, s, o) | FAtom::InvR(_, s, o),
-                                    AtomChoice::ValuesPred(syms),
-                                ) => {
-                                    let var = self.fresh_var();
-                                    let nodes = syms
-                                        .iter()
-                                        .map(|&sym| NamedNode::new_unchecked(iri(sym)))
-                                        .collect();
-                                    values.push((var.clone(), nodes));
-                                    TriplePattern {
-                                        subject: tp(s, self),
-                                        predicate: NamedNodePattern::Variable(var),
-                                        object: tp(o, self),
-                                    }
-                                }
-                                _ => unreachable!("matched atom choice"),
-                            });
-                        }
-                        let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
-                        for &(v, t) in &q.binds {
-                            let expression = match t {
-                                T::Const(c) => match &bgp.consts[c as usize] {
-                                    Term::NamedNode(n) => Expression::NamedNode(n.clone()),
-                                    Term::Literal(l) => Expression::Literal(l.clone()),
-                                    other => unreachable!("a constant of a pattern: {other}"),
-                                },
-                                T::Var(w) => Expression::Variable(names[w as usize].clone()),
-                                T::Free => continue,
-                            };
-                            binds.push((v, expression));
-                        }
-                        let set = bound_vars_sorted_factored(q);
-                        let bind_names = binds
-                            .iter()
-                            .map(|(v, _)| names[*v as usize].as_str().len())
-                            .sum();
-                        let b = Rendered {
-                            patterns,
-                            values,
-                            binds,
-                            bind_names,
-                            extra: Vec::new(),
-                            filters: Vec::new(),
-                        };
-                        push_group(&mut groups, &mut groups_held, set, b)?;
-                        // Advance odometer across atom choices.
-                        let mut pos = odo.len();
-                        while pos > 0 {
-                            pos -= 1;
-                            odo[pos] += 1;
-                            if odo[pos] < choices[pos].len() {
-                                break;
-                            }
-                            odo[pos] = 0;
-                            if pos == 0 {
-                                pos = usize::MAX;
-                                break;
-                            }
-                        }
-                        if odo.is_empty() || pos == usize::MAX {
-                            break;
-                        }
-                    }
-                    drop(choices);
-                    groups_held.shrink(choices_charged);
-                }
+                    Atom::Top(_) => continue,
+                });
             }
+            let mut binds: Vec<(u32, Expression)> = Vec::with_capacity(q.binds.len());
+            for &(v, t) in &q.binds {
+                let expression = match t {
+                    T::Const(c) => match &bgp.consts[c as usize] {
+                        Term::NamedNode(n) => Expression::NamedNode(n.clone()),
+                        Term::Literal(l) => Expression::Literal(l.clone()),
+                        other => unreachable!("a constant of a pattern: {other}"),
+                    },
+                    T::Var(w) => Expression::Variable(names[w as usize].clone()),
+                    T::Free => continue,
+                };
+                binds.push((v, expression));
+            }
+            let set = bound_vars_sorted(q);
+            let bind_names = binds
+                .iter()
+                .map(|(v, _)| names[*v as usize].as_str().len())
+                .sum();
+            let b = Rendered {
+                patterns,
+                values: Vec::new(),
+                binds,
+                bind_names,
+                extra: tops,
+                filters,
+            };
+            push_group(&mut groups, &mut groups_held, set, b)?;
         }
         let n: usize = groups.iter().map(|(_, g)| g.len()).sum();
-        drop(plan);
+        drop(branches);
+        drop(branches_held);
         // a branch: its triple patterns read in the default graph and the named input
         // graphs, the individuals of its individual atoms, its `VALUES` tables, its datatype
         // filters and a `LET` for each variable unification gave a value
@@ -4898,11 +4133,12 @@ impl Rewriter<'_> {
             )));
         }
         // Admit both the first emitted copy of every branch and every wider-group
-        // anti-join copy while `groups_held` stays charged for the overlapping temporary
-        // `Rendered` state. A copy reads each triple pattern in every input graph.
-        self.emitted_held
-            .try_grow(bytes.saturating_mul(graph_factor))
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        // anti-join copy into a candidate reservation while `groups_held` stays charged
+        // for the overlapping temporary `Rendered` state, transferring to `self.emitted_held`
+        // only after lowering succeeds.
+        let mut bgp_emitted =
+            crate::budget::Held::try_new(&self.budget, bytes.saturating_mul(graph_factor))
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         let mut parts = Vec::with_capacity(groups.len());
         for (set, group) in &groups {
             (self.stop)()?;
@@ -4942,7 +4178,7 @@ impl Rewriter<'_> {
         drop(groups);
         drop(groups_held);
         let union = union_of(parts).expect("the rewriting keeps the query it starts from");
-        self.emitted_held
+        bgp_emitted
             .try_merge(&mut names_held)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         drop(names_held);
@@ -4955,7 +4191,7 @@ impl Rewriter<'_> {
             }),
         };
         if visible_len < bgp.vars.len() {
-            self.emitted_held
+            bgp_emitted
                 .try_grow(visible_bytes)
                 .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
             let mut visible = Vec::with_capacity(visible_len);
@@ -4968,6 +4204,9 @@ impl Rewriter<'_> {
                 variables: visible,
             };
         }
+        self.emitted_held
+            .try_merge(&mut bgp_emitted)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         let mut counters = serde_json::Map::new();
         counters.insert("patterns".into(), patterns.len().into());
         counters.insert("branches".into(), n.into());
@@ -5814,6 +5053,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
     )))
 }
 
+mod factored;
 mod prune;
 
 #[cfg(test)]
