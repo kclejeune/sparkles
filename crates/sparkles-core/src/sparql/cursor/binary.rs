@@ -16,11 +16,13 @@ use crate::id::Id;
 use crate::sparql::charged::Charged;
 use crate::sparql::ctx::{Ctx, OwnedCharge, RetainedCharge};
 use crate::sparql::expr::Expr;
+use crate::sparql::indexjoin::{self, OptionalProbeSpec};
 use crate::sparql::join::hash::{Join, Probe, composite_key};
 use crate::sparql::join::inequality::{RangeIndex, RangeSpec};
 use crate::sparql::plan::{JoinAlgo, Kind, Node};
 use crate::sparql::table::{Table, VarId};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) use crate::sparql::join::hash::{
     EqualityIndex, HashIndex, Mode, NO_ROW, gather, map_bytes, spills,
@@ -105,6 +107,31 @@ impl JoinKey {
     }
 }
 
+/// Per-batch optional-probe state for cursor `LeftJoin` when probing the right-hand
+/// triple pattern for bound left-side keys is cheaper than materializing the full right
+/// scan.
+pub(super) struct OptionalProbeState {
+    plan: OptionalProbeSpec,
+    probe_key_col: usize,
+    build_key_col: usize,
+    probed_keys: usize,
+    stats: indexjoin::Stats,
+    matched_rows: usize,
+    time_ms: f64,
+    used: bool,
+    redacted: bool,
+}
+
+/// EXPLAIN summary reported to `cursor.rs` when `Binary` answered a `LeftJoin` via
+/// optional-probe without falling back to a full right-side build.
+pub(super) struct OptionalProbeReport<'a> {
+    pub base_desc: &'a str,
+    pub stats: &'a indexjoin::Stats,
+    pub matched_rows: usize,
+    pub time_ms: f64,
+    pub redacted: bool,
+}
+
 pub(crate) struct Binary {
     pub(super) mode: Mode,
     pub(super) probe_side: usize,
@@ -154,6 +181,9 @@ pub(crate) struct Binary {
     /// Index in `shared` of an implicit active-graph column excluded from `MINUS`
     /// user-variable domain intersection checks.
     pub(super) minus_skip: Option<usize>,
+    /// Active optional-probe state for `LeftJoin`; cleared to `None` if execution falls
+    /// back to materializing the full right child (e.g. `UNDEF` key or key budget exceeded).
+    pub(super) opt_probe: Option<OptionalProbeState>,
     _charge: Option<RetainedCharge>,
 }
 
@@ -259,7 +289,42 @@ impl Binary {
             build_est: build.est,
             spill: None,
             minus_skip,
+            opt_probe: None,
             _charge: charge,
+        })
+    }
+
+    pub(super) fn with_optional_probe(
+        mut self,
+        ctx: &Ctx,
+        plan: Option<OptionalProbeSpec>,
+    ) -> Self {
+        self.opt_probe = plan.and_then(|plan| {
+            let probe_key_col = self.probe_vars.iter().position(|v| *v == plan.key)?;
+            let build_key_col = self.build_vars.iter().position(|v| *v == plan.key)?;
+            Some(OptionalProbeState {
+                plan,
+                probe_key_col,
+                build_key_col,
+                probed_keys: 0,
+                stats: indexjoin::Stats::default(),
+                matched_rows: 0,
+                time_ms: 0.0,
+                used: false,
+                redacted: ctx.should_redact_plan(),
+            })
+        });
+        self
+    }
+
+    pub(super) fn opt_probe_report(&self) -> Option<OptionalProbeReport<'_>> {
+        let st = self.opt_probe.as_ref()?;
+        st.used.then_some(OptionalProbeReport {
+            base_desc: &st.plan.right_desc,
+            stats: &st.stats,
+            matched_rows: st.matched_rows,
+            time_ms: st.time_ms,
+            redacted: st.redacted,
         })
     }
 
@@ -929,6 +994,143 @@ impl Binary {
         Ok(count)
     }
 
+    /// Fetch the next left batch when optional-probe is active and either probe its bound
+    /// distinct keys into `self.build`, or fall back to full `self.build()` if an `UNDEF`
+    /// key appears or cumulative keys exceed the break-even threshold.
+    ///
+    /// Returns `Ok(true)` if a probe batch and matching build table are ready to join,
+    /// `Ok(false)` if the left input is exhausted or the fallback started a spill (caller
+    /// must flush any already-accumulated output before entering `self.spill`).
+    fn prepare_optional_probe_batch(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        cap: usize,
+    ) -> Result<bool> {
+        if self.probe.as_ref().is_some_and(|b| self.row < b.table.len) {
+            return Ok(true);
+        }
+        // Release the previous batch's probe and per-batch probed right table first so
+        // retained memory stays bounded to one batch at a time.
+        self.set_probe(None);
+        self.clear_index();
+        self.build = None;
+        self.row = 0;
+        self.offset = 0;
+        self.matched = false;
+        let Some(probe_buf) = children[self.probe_side].next(ctx, options, cap)? else {
+            return Ok(false);
+        };
+        let (probe_key_col, build_key_col, max_keys, already_probed) = {
+            let st = self.opt_probe.as_ref().expect("active optional probe");
+            (
+                st.probe_key_col,
+                st.build_key_col,
+                st.plan.max_keys,
+                st.probed_keys,
+            )
+        };
+        let key_col = &probe_buf.table.cols[probe_key_col];
+        let has_undef = key_col[..probe_buf.table.len].iter().any(|x| x.is_undef());
+        if has_undef {
+            self.opt_probe = None;
+            self.set_probe(Some(probe_buf));
+            self.build(ctx, children, options)?;
+            return Ok(self.spill.is_none());
+        }
+        ctx.check()?;
+        let key_bytes = crate::sparql::ctx::table_bytes(probe_buf.table.len, 1);
+        let key_charge = ctx.charge(key_bytes)?;
+        let mut keys: Vec<u64> = Vec::with_capacity(probe_buf.table.len);
+        keys.extend(key_col[..probe_buf.table.len].iter().map(|x| x.0));
+        if probe_buf.table.sorted.first() != Some(&self.probe_vars[probe_key_col]) {
+            keys.sort_unstable();
+        }
+        keys.dedup();
+        let new_total = already_probed.saturating_add(keys.len());
+        if new_total > max_keys {
+            drop(keys);
+            drop(key_charge);
+            self.opt_probe = None;
+            self.set_probe(Some(probe_buf));
+            self.build(ctx, children, options)?;
+            return Ok(self.spill.is_none());
+        }
+        let start = Instant::now();
+        let probed_table = {
+            let st = self.opt_probe.as_mut().expect("active optional probe");
+            match st.plan.probe_keys(ctx, &keys, &mut st.stats) {
+                Ok(t) => t,
+                Err(error) if spills(ctx, &error) => {
+                    drop(keys);
+                    drop(key_charge);
+                    self.opt_probe = None;
+                    self.set_probe(Some(probe_buf));
+                    self.build(ctx, children, options)?;
+                    return Ok(self.spill.is_none());
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        drop(keys);
+        drop(key_charge);
+        let bytes = match super::capacity_bytes_checked(ctx, &probed_table) {
+            Ok(b) => b,
+            Err(error) if spills(ctx, &error) => {
+                drop(probed_table);
+                self.opt_probe = None;
+                self.set_probe(Some(probe_buf));
+                self.build(ctx, children, options)?;
+                return Ok(self.spill.is_none());
+            }
+            Err(error) => return Err(error),
+        };
+        let charge = match OwnedCharge::new(ctx, bytes) {
+            Ok(c) => c,
+            Err(error) if spills(ctx, &error) => {
+                drop(probed_table);
+                self.opt_probe = None;
+                self.set_probe(Some(probe_buf));
+                self.build(ctx, children, options)?;
+                return Ok(self.spill.is_none());
+            }
+            Err(error) => return Err(error),
+        };
+        let matched = probed_table.len;
+        let probed_buf = Buffer {
+            table: probed_table,
+            charge,
+        };
+        if probed_buf.table.len > 1 {
+            match self.build_index(
+                ctx,
+                &probed_buf.table,
+                JoinKey::Single(probe_key_col, build_key_col),
+            ) {
+                Ok(()) => {}
+                Err(error) if spills(ctx, &error) => {
+                    drop(probed_buf);
+                    self.opt_probe = None;
+                    self.set_probe(Some(probe_buf));
+                    self.build(ctx, children, options)?;
+                    return Ok(self.spill.is_none());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(st) = self.opt_probe.as_mut() {
+            st.probed_keys = new_total;
+            st.matched_rows = st.matched_rows.saturating_add(matched);
+            st.time_ms += elapsed_ms;
+            st.used = true;
+        }
+        self.build = Some(probed_buf);
+        self.set_probe(Some(probe_buf));
+        Ok(true)
+    }
+
     pub(super) fn next(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -942,13 +1144,22 @@ impl Binary {
             self.spill = Some(spill);
             return batch;
         }
-        if !self.ensure_probe(ctx, children, options, cap)? {
-            return Ok(None);
-        }
-        if self.build.is_none() && self.spill.is_none() {
-            self.build(ctx, children, options)?;
-            if self.spill.is_some() {
-                return self.next(ctx, children, options, vars, cap);
+        if self.opt_probe.is_some() {
+            if !self.prepare_optional_probe_batch(ctx, children, options, cap)? {
+                if self.spill.is_some() {
+                    return self.next(ctx, children, options, vars, cap);
+                }
+                return Ok(None);
+            }
+        } else {
+            if !self.ensure_probe(ctx, children, options, cap)? {
+                return Ok(None);
+            }
+            if self.build.is_none() && self.spill.is_none() {
+                self.build(ctx, children, options)?;
+                if self.spill.is_some() {
+                    return self.next(ctx, children, options, vars, cap);
+                }
             }
         }
         let mut output = Buffer::new(ctx, vars, cap)?;
@@ -957,7 +1168,11 @@ impl Binary {
         let mut rp: Vec<u32> = Vec::with_capacity(cap);
         while output.table.len < cap {
             ctx.check()?;
-            if !self.ensure_probe(ctx, children, options, cap)? {
+            if self.opt_probe.is_some() {
+                if !self.prepare_optional_probe_batch(ctx, children, options, cap)? {
+                    break;
+                }
+            } else if !self.ensure_probe(ctx, children, options, cap)? {
                 break;
             }
             let room = cap - output.table.len;
@@ -979,6 +1194,9 @@ impl Binary {
             gather(&mut output.table, &self.columns, probe, build, &lp, &rp);
         }
         output.reconcile()?;
+        if output.table.is_empty() && self.spill.is_some() {
+            return self.next(ctx, children, options, vars, cap);
+        }
         Ok((!output.table.is_empty()).then_some(output))
     }
 }

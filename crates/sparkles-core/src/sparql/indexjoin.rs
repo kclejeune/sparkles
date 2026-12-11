@@ -1431,12 +1431,29 @@ fn read_ranges(
                                     .all(|&g| rule.graph.accepts(g)));
                         if plain {
                             let t = ranges.part(r);
+                            let add = j - i;
+                            if add > 0
+                                && out[t].len.saturating_add(add)
+                                    > out[t].cols.first().map_or(usize::MAX, Vec::capacity)
+                            {
+                                ctx.check()?;
+                                ctx.check_output(total(out).saturating_add(add), width)?;
+                            }
                             let tab = &mut out[t];
                             for (n, &c) in cols[t].iter().enumerate() {
                                 tab.cols[n].extend(b.cols[c][i..j].iter().map(|&x| Id(x)));
                             }
-                            tab.len += j - i;
+                            tab.len += add;
                         } else {
+                            let t = ranges.part(r);
+                            let add = j - i;
+                            if add > 0
+                                && out[t].len.saturating_add(add)
+                                    > out[t].cols.first().map_or(usize::MAX, Vec::capacity)
+                            {
+                                ctx.check()?;
+                                ctx.check_output(total(out).saturating_add(add), width)?;
+                            }
                             for x in i..j {
                                 push(&b.key(x), r, &mut last, out);
                             }
@@ -1548,6 +1565,15 @@ fn read_ranges_gallop(
                 first = false;
                 stats.rows += run.len();
                 seen += run.len();
+                if !run.is_empty() {
+                    let t = ranges.part(r);
+                    if out[t].len.saturating_add(run.len())
+                        > out[t].cols.first().map_or(usize::MAX, Vec::capacity)
+                    {
+                        ctx.check()?;
+                        ctx.check_output(total(out).saturating_add(run.len()), width)?;
+                    }
+                }
                 for k in run {
                     push_row(rule, ranges, cols, k, r, &mut last, out);
                 }
@@ -1638,12 +1664,28 @@ fn read_ranges_gallop(
                         .iter()
                         .all(|&g| rule.graph.accepts(g)));
             if plain {
+                let add = j - i;
+                if add > 0
+                    && out[t].len.saturating_add(add)
+                        > out[t].cols.first().map_or(usize::MAX, Vec::capacity)
+                {
+                    ctx.check()?;
+                    ctx.check_output(total(out).saturating_add(add), width)?;
+                }
                 let tab = &mut out[t];
                 for (k, &c) in cols[t].iter().enumerate() {
                     tab.cols[k].extend(blk.cols[c][i..j].iter().map(|&v| Id(v)));
                 }
-                tab.len += j - i;
+                tab.len += add;
             } else {
+                let add = j - i;
+                if add > 0
+                    && out[t].len.saturating_add(add)
+                        > out[t].cols.first().map_or(usize::MAX, Vec::capacity)
+                {
+                    ctx.check()?;
+                    ctx.check_output(total(out).saturating_add(add), width)?;
+                }
                 for y in i..j {
                     push_row(rule, ranges, cols, &blk.key(y), r, &mut last, out);
                 }
@@ -2068,6 +2110,116 @@ pub(super) fn probe_for(ctx: &Ctx, probe: &Node, left: &Table) -> Result<Option<
         t.sorted = vec![side.key];
     }
     Ok(Some((t.project(&probe.vars), stats)))
+}
+
+/// Prepared right-side probe plan for streaming cursor `LeftJoin` optional-probe:
+/// reuses [`probe_leaf`] / [`probe_side`] eligibility and [`probe_for`]'s cost
+/// threshold so bounded left-side batches probe the right-side pattern directly
+/// instead of materializing the full right-hand scan.
+pub(super) struct OptionalProbeSpec {
+    pub spec: IndexJoinSpec,
+    pub key: VarId,
+    pub right_vars: Vec<VarId>,
+    pub right_desc: String,
+    /// Maximum cumulative distinct keys for which probing costs less than scanning
+    /// the right pattern whole.
+    pub max_keys: usize,
+}
+
+impl OptionalProbeSpec {
+    /// Build a cursor optional-probe spec for a `Kind::LeftJoin` node when its right
+    /// child is a probeable, non-observable pattern sorted on a variable that the left
+    /// child certainly binds and probing at least one key beats scanning the right side.
+    pub(super) fn new(ctx: &Ctx, node: &Node) -> Option<Self> {
+        let Kind::LeftJoin { expr } = &node.kind else {
+            return None;
+        };
+        if !(ctx.opt.batched_join && ctx.opt.probed_optional) || ctx.calls_extensions {
+            return None;
+        }
+        if expr
+            .as_ref()
+            .is_some_and(|e| super::exprcache::observable(ctx, e).is_some())
+        {
+            return None;
+        }
+        let left = node.children.first()?;
+        let right = node.children.get(1)?;
+        if super::join::inequality::node_observable(ctx, right) {
+            return None;
+        }
+        let (_, scan, filter) = probe_leaf(right)?;
+        if filter
+            .iter()
+            .any(|e| super::exprcache::observable(ctx, e).is_some())
+        {
+            return None;
+        }
+        let side = probe_side(right, ctx)?;
+        if !left.vars.contains(&side.key) || !left.certain.contains(&side.key) {
+            return None;
+        }
+        let worth = |keys: usize| {
+            side.cost(keys as f64, right.cost)
+                .is_some_and(|c| c < right.cost)
+        };
+        if !worth(1) {
+            return None;
+        }
+        // Binary search the exact largest distinct-key count for which probing beats
+        // scanning the full right pattern.
+        let cap = (side.rows.ceil() as usize).max(1);
+        let mut lo = 1usize;
+        let mut hi = 1usize;
+        while hi < cap && worth(hi) {
+            lo = hi;
+            hi = hi.saturating_mul(2).min(cap);
+        }
+        if worth(hi) {
+            lo = hi;
+        } else {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if worth(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        Some(Self {
+            spec: IndexJoinSpec {
+                key: side.key,
+                probes: vec![Probe {
+                    scan: scan.clone(),
+                    filter,
+                    star: None,
+                }],
+            },
+            key: side.key,
+            right_vars: right.vars.clone(),
+            right_desc: right.desc.clone(),
+            max_keys: lo,
+        })
+    }
+
+    /// Probe the right-side pattern for `keys` (sorted, distinct, non-UNDEF) and
+    /// accumulate index-join statistics into `stats`.
+    pub(super) fn probe_keys(&self, ctx: &Ctx, keys: &[u64], stats: &mut Stats) -> Result<Table> {
+        ctx.check()?;
+        stats.keys = stats.keys.saturating_add(keys.len());
+        let mut t = if keys.is_empty() {
+            Table::new(self.spec.probes[0].scan.cols.iter().map(|c| c.1).collect())
+        } else {
+            read_probes(ctx, &self.spec, keys, false, stats)?
+                .pop()
+                .expect("one probe")
+        };
+        if !t.cols.is_empty() && t.cols[0].is_sorted() {
+            t.sorted = vec![self.key];
+        }
+        Ok(t.project(&self.right_vars))
+    }
 }
 
 /// Whether the second column is ordered within every primary-key span. Check the

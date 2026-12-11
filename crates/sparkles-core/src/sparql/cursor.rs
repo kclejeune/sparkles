@@ -4503,6 +4503,9 @@ impl Operator {
             .collect();
         // Read before the children below become shells.
         let reads_ahead = super::demand::reads_ahead(ctx, &node);
+        let optional_probe = joins
+            .then(|| super::indexjoin::OptionalProbeSpec::new(ctx, &node))
+            .flatten();
         // A fallback materializes only its own operator when it reads its children as
         // input tables. Those children then stream as cursors of their own.
         let inputs = materializes
@@ -4587,8 +4590,13 @@ impl Operator {
             }
         }
         // A merge join needs both inputs ordered on its key. When an input cannot
-        // promise that order, the hash join takes its place.
-        let merge_key = if joins {
+        // promise that order, or when probing the right side of an OPTIONAL for the
+        // left side's keys is estimated cheaper than scanning the full right side,
+        // the hash/probe join takes its place.
+        let prefer_optional_probe = optional_probe
+            .as_ref()
+            .is_some_and(|spec| node.children[0].est <= spec.max_keys as f64);
+        let merge_key = if joins && !prefer_optional_probe {
             merge::eligible_key(ctx, &node, |i| children[i].order.first().copied())
         } else {
             None
@@ -4640,7 +4648,10 @@ impl Operator {
             .then(|| ripple::Ripple::new(ctx, &node))
             .transpose()?;
         let binary = (incremental_binary && ripple.is_none())
-            .then(|| binary::Binary::new(ctx, &node, !order.is_empty() || probe_value_ordered))
+            .then(|| {
+                binary::Binary::new(ctx, &node, !order.is_empty() || probe_value_ordered)
+                    .map(|b| b.with_optional_probe(ctx, optional_probe))
+            })
             .transpose()?;
         if binary.is_some()
             && let Kind::Join {
@@ -5337,6 +5348,41 @@ impl Operator {
         }
         if let State::GraphBranches(branches) = &mut self.state {
             branches.update_plan(plan);
+        }
+        if let State::Binary(binary) = &self.state
+            && let Some(report) = binary.opt_probe_report()
+            && let Some(right) = plan.children.get_mut(1)
+        {
+            fn mark_skipped_plan(plan: &mut CursorPlan, why: &str) {
+                plan.operator.actual_rows = -1;
+                plan.operator.time_ms = 0.0;
+                plan.operator.fidelity_mut().skipped = Some(why.to_string());
+                plan.complete = true;
+                for child in &mut plan.children {
+                    mark_skipped_plan(child, why);
+                }
+            }
+            right.operator.actual_rows = report.matched_rows as i64;
+            right.operator.time_ms = report.time_ms;
+            right.complete = self.done;
+            if !report.redacted {
+                right.operator.description = format!(
+                    "{} [probed for the left side's keys: {}]",
+                    report.base_desc,
+                    report
+                        .stats
+                        .note()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                );
+                right.operator.counters = Some(report.stats.counters());
+            }
+            for child in &mut right.children {
+                mark_skipped_plan(
+                    child,
+                    "the OPTIONAL probed the pattern for its left side's keys",
+                );
+            }
         }
         if let State::View(view) = &self.state
             && let Some(child) = view.rebuild_plan()

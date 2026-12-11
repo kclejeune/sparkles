@@ -8738,6 +8738,7 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
             if let Kind::OrderBy { limit, .. } = &mut n.kind {
                 *limit = Some(k);
             }
+            push_topk_into_left_join(&mut n, ctx);
             ordered_topk(
                 super::geojoin::spatial_knn(super::vectortopk::vector_topk(n, ctx)?, ctx)?,
                 ctx,
@@ -8751,7 +8752,8 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
             if let Kind::OrderBy { limit, .. } = &mut n.children[0].kind {
                 *limit = Some(k);
             }
-            let order = n.children.pop().unwrap();
+            let mut order = n.children.pop().unwrap();
+            push_topk_into_left_join(&mut order, ctx);
             n.children.push(ordered_topk(
                 super::geojoin::spatial_knn(super::vectortopk::vector_topk(order, ctx)?, ctx)?,
                 ctx,
@@ -8785,6 +8787,89 @@ fn slice(child: Node, start: usize, length: Option<usize>, ctx: &Ctx) -> Result<
         n.est = n.est.min(l as f64);
     }
     Ok(n)
+}
+
+/// Narrow, sound TopK pushdown into the left side of a `LeftJoin`:
+/// When `ORDER BY ?v [...] LIMIT k` sits directly above `LeftJoin(left, right, expr)`
+/// where `?v` is a strictly unique, non-literal subject variable of `left` (so no two
+/// left rows can ever tie under SPARQL `order_cmp`) and every left row produces at
+/// least one output row in a SPARQL `LeftJoin`, only the first `k` left rows ordered
+/// by `?v` can ever appear in the top `k` results. The outer `OrderBy` stays above
+/// `LeftJoin` to preserve secondary order keys, multiple right matches, and `OFFSET`.
+fn push_topk_into_left_join(order: &mut Node, ctx: &Ctx) {
+    let Kind::OrderBy {
+        keys,
+        limit: Some(k),
+    } = &order.kind
+    else {
+        return;
+    };
+    let k = *k;
+    if k == 0 || ctx.calls_extensions {
+        return;
+    }
+    let Some(&(Expr::Var(v), asc)) = keys.first() else {
+        return;
+    };
+    let Some(lj) = order.children.first_mut() else {
+        return;
+    };
+    let Kind::LeftJoin { expr } = &lj.kind else {
+        return;
+    };
+    if lj.children.len() != 2 {
+        return;
+    }
+    if expr
+        .as_ref()
+        .is_some_and(|e| super::exprcache::observable(ctx, e).is_some())
+        || super::join::inequality::node_observable(ctx, &lj.children[1])
+    {
+        return;
+    }
+    if !lj.children[1].vars.contains(&v) {
+        return;
+    }
+    let is_unique_subject = match &lj.children[0].kind {
+        Kind::Path {
+            spec,
+            bound_from_left: false,
+        } => {
+            matches!(spec.subj, PathEnd::Var(sv) if sv == v)
+                && matches!(spec.obj, PathEnd::Const(_))
+                && spec.count.is_none()
+                && spec.graph_var.is_none()
+                && spec.min >= 1
+                && lj.children[0].vars == [v]
+                && lj.children[0].certain.contains(&v)
+                && (spec.simple.is_some_and(|(_, rev)| !rev)
+                    || spec
+                        .preds
+                        .as_ref()
+                        .is_some_and(|ps| !ps.is_empty() && ps.iter().all(|&(_, rev)| !rev)))
+        }
+        _ => false,
+    };
+    if !is_unique_subject {
+        return;
+    }
+    let left = std::mem::replace(&mut lj.children[0], Node::unit());
+    let desc = format!("{}(?{})", if asc { "ASC" } else { "DESC" }, ctx.var_name(v));
+    let mut topk = Node::unary(
+        Kind::OrderBy {
+            keys: vec![(Expr::Var(v), asc)],
+            limit: Some(k),
+        },
+        left,
+        desc,
+    );
+    topk.sorted.clear();
+    topk.est = topk.est.min(k as f64);
+    topk.cost += topk.children[0].est * (k as f64).max(2.0).log2() * 0.5;
+    for d in topk.dist.values_mut() {
+        *d = d.min(topk.est.max(1.0));
+    }
+    lj.children[0] = topk;
 }
 
 /// Pass a LIMIT of `k` rows without OFFSET into an operator below it whose first `k`
