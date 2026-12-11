@@ -821,3 +821,110 @@ fn horn_body_exist_rewriter_admits_budget_polls_cancel_and_releases_scratch() {
         "all temporary BodyExistRewriter scratch must be released after cancellation"
     );
 }
+
+#[test]
+fn horn_body_exist_keeps_retained_charges_across_heads_allocation() {
+    use super::horn;
+    use super::index::{self, Axioms, Halt, Interner};
+    use super::numeric::Budget;
+    use std::mem::size_of;
+
+    // Many distinct negative body existentials `∃r.F_i ⊑ H_i` plus a single universal to
+    // keep `ix.horn` active (`fires == true`), so `BodyExistRewriter` produces substantial
+    // retained `ix.horn.body_exist`, `b.exist`, and interner growth that must remain
+    // charged simultaneously with `ix.heads` (`it.nodes.len() * size_of::<Head>()`).
+    let n = 1_500usize;
+    let mut body = String::from(
+        "InverseObjectProperties(:r :ri)\n\
+         SubClassOf(:K0 ObjectAllValuesFrom(:ri :G0))\n",
+    );
+    for i in 0..n {
+        body.push_str(&format!(
+            "SubClassOf(ObjectSomeValuesFrom(:r :F{i}) :H{i})\n"
+        ));
+    }
+    let axioms = doc(&body);
+    let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+    let prepare = |budget: Option<std::sync::Arc<Budget>>| -> (Interner, Axioms) {
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut outside = Vec::new();
+        for &k in &kinds {
+            if matches!(
+                k,
+                AxiomKind::InverseObjectProperties(..)
+                    | AxiomKind::SubClassOf(_, ClassExpression::ObjectAllValuesFrom(..))
+            ) {
+                outside.push(k);
+                index::intern_signature(k, &mut it);
+            } else {
+                let _ = index::normalize(k, &mut it, &mut ax);
+            }
+        }
+        let taken =
+            horn::normalize(&outside, &mut it, &mut ax, None, &|| false).expect("horn normalize");
+        assert!(taken.iter().all(|&t| t));
+        if let Some(b) = budget {
+            let base = it.bytes() + ax.bytes();
+            let _ = b.baseline(base);
+            it.ranges.begin(b);
+        }
+        (it, ax)
+    };
+
+    let uncap = Budget::new(&Limits::default(), 0, None);
+    let (mut it, mut ax) = prepare(Some(uncap.clone()));
+    let it_bytes_before = it.bytes();
+    let base_before = it_bytes_before + ax.bytes();
+    let ix = Index::build_for_run(&mut ax, &mut it, None, &|| false, false, None)
+        .expect("uncapped build succeeds");
+    it.ranges.end();
+    assert_eq!(uncap.retained_storage().1, 0);
+
+    let it_delta = it.bytes().saturating_sub(it_bytes_before);
+    let retained_markers = ix
+        .horn
+        .as_ref()
+        .expect("horn index")
+        .body_exist
+        .capacity()
+        .saturating_mul(size_of::<(index::Ex, (index::Role, index::Ex, index::Ex))>());
+    let min_b_exist = n.saturating_mul(size_of::<(index::Ex, (index::Role, index::Ex))>());
+    let heads_bytes = it.nodes.len().saturating_mul(size_of::<index::Head>());
+    // At `ix.heads` allocation, `storage` already holds `told` (>= `ax.subs.len()` + `n`
+    // imply entries) + `heads`, while `body_exist_guard` keeps `retained_markers + b_exist + it_delta`.
+    let told_min = (ax.subs.len() + n).saturating_mul(size_of::<(index::Ex, index::Ex)>());
+    let simultaneous_floor =
+        base_before + told_min + heads_bytes + retained_markers + min_b_exist + it_delta;
+    assert!(
+        uncap.peak() >= simultaneous_floor,
+        "peak {} must cover simultaneous heads ({heads_bytes}) + told ({told_min}) + retained markers ({retained_markers}) + b.exist ({min_b_exist}) + interner ({it_delta}) over base {base_before} (floor={simultaneous_floor})",
+        uncap.peak()
+    );
+
+    // A cap strictly below `simultaneous_floor` (even though well above `base + heads + told`)
+    // must fail with `Halt::Memory` and leak zero scratch.
+    let tight_cap = simultaneous_floor - 1;
+    let tight_limits = Limits {
+        max_memory: Some(tight_cap),
+        ..Limits::default()
+    };
+    let tight = Budget::new(&tight_limits, 0, None);
+    let (mut it_t, mut ax_t) = prepare(Some(tight.clone()));
+    let err = Index::build_for_run(
+        &mut ax_t,
+        &mut it_t,
+        Some(tight_cap),
+        &|| false,
+        false,
+        None,
+    );
+    assert!(
+        matches!(err, Err(Halt::Memory(_))),
+        "expected Halt::Memory below simultaneous heads + retained body_exist floor {tight_cap}, got {:?}",
+        err.err()
+    );
+    it_t.ranges.end();
+    assert_eq!(tight.retained_storage().1, 0);
+}

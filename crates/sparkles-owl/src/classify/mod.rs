@@ -20134,7 +20134,7 @@ impl Saturation {
                         let stop_err = budget.stopped().err().or_else(|| {
                             found.as_ref().err().map(|&h| match h {
                                 index::Halt::Memory(used) => Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used,
                                 },
                                 index::Halt::Stopped => {
@@ -20186,7 +20186,7 @@ impl Saturation {
                                     self.dirty = true;
                                 }
                                 Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used,
                                 }
                             }
@@ -20272,7 +20272,7 @@ impl Saturation {
                                     self.dirty = true;
                                 }
                                 return Err(Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used: attempted,
                                 });
                             };
@@ -20285,7 +20285,7 @@ impl Saturation {
                                     self.dirty = true;
                                 }
                                 return Err(Error::Memory {
-                                    limit: limits.max_memory.unwrap_or(usize::MAX),
+                                    limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                     used: usize::MAX,
                                 });
                             }
@@ -20327,12 +20327,15 @@ impl Saturation {
                             let used_now = base_now
                                 .saturating_add(budget.held.load(Ordering::Relaxed).max(0) as usize)
                                 .saturating_add(outer_bytes);
+                            let outer_limit = phase_limits.max_memory;
+                            #[cfg(test)]
+                            el_test_hooks::record_worlds_outer_vec(used_now, outer_limit);
                             let mut outer_vec = Vec::new();
-                            if limits.max_memory.is_none_or(|m| used_now <= m)
+                            if outer_limit.is_none_or(|m| used_now <= m)
                                 && (charge_fn.is_none()
                                     || cover_memory(
                                         used_now,
-                                        limits.max_memory,
+                                        outer_limit,
                                         charge_fn,
                                         &mut totals.paid,
                                     ))
@@ -20366,7 +20369,7 @@ impl Saturation {
                                             self.dirty = true;
                                         }
                                         Error::Memory {
-                                            limit: limits.max_memory.unwrap_or(usize::MAX),
+                                            limit: phase_limits.max_memory.unwrap_or(usize::MAX),
                                             used: usize::MAX,
                                         }
                                     })?;
@@ -26899,6 +26902,9 @@ pub(super) mod el_test_hooks {
         pub worlds_join_pre_peak: usize,
         pub worlds_join_reserved_used: usize,
         pub worlds_join_reserved_phys_cap: usize,
+        pub worlds_outer_vec_checked: usize,
+        pub worlds_outer_vec_used: usize,
+        pub worlds_outer_vec_limit: usize,
     }
 
     type ScanCallback = Arc<dyn Fn(ScanEvent) + Send + Sync>;
@@ -26942,6 +26948,9 @@ pub(super) mod el_test_hooks {
         worlds_join_pre_peak: AtomicUsize,
         worlds_join_reserved_used: AtomicUsize,
         worlds_join_reserved_phys_cap: AtomicUsize,
+        worlds_outer_vec_checked: AtomicUsize,
+        worlds_outer_vec_used: AtomicUsize,
+        worlds_outer_vec_limit: AtomicUsize,
         scan_cb: Option<ScanCallback>,
     }
 
@@ -26986,6 +26995,9 @@ pub(super) mod el_test_hooks {
                 worlds_join_pre_peak: AtomicUsize::new(0),
                 worlds_join_reserved_used: AtomicUsize::new(0),
                 worlds_join_reserved_phys_cap: AtomicUsize::new(0),
+                worlds_outer_vec_checked: AtomicUsize::new(0),
+                worlds_outer_vec_used: AtomicUsize::new(0),
+                worlds_outer_vec_limit: AtomicUsize::new(usize::MAX),
                 scan_cb,
             }
         }
@@ -27054,6 +27066,9 @@ pub(super) mod el_test_hooks {
                 worlds_join_reserved_phys_cap: self
                     .worlds_join_reserved_phys_cap
                     .load(Ordering::Relaxed),
+                worlds_outer_vec_checked: self.worlds_outer_vec_checked.load(Ordering::Relaxed),
+                worlds_outer_vec_used: self.worlds_outer_vec_used.load(Ordering::Relaxed),
+                worlds_outer_vec_limit: self.worlds_outer_vec_limit.load(Ordering::Relaxed),
             }
         }
     }
@@ -27335,6 +27350,17 @@ pub(super) mod el_test_hooks {
                     .fetch_max(used, Ordering::Relaxed);
                 p.worlds_join_reserved_phys_cap
                     .fetch_max(phys_cap, Ordering::Relaxed);
+            }
+        });
+    }
+
+    pub(super) fn record_worlds_outer_vec(used: usize, limit: Option<usize>) {
+        ACTIVE_PROBE.with(|slot| {
+            if let Some(p) = slot.borrow().as_ref() {
+                p.worlds_outer_vec_checked.fetch_add(1, Ordering::Relaxed);
+                p.worlds_outer_vec_used.fetch_max(used, Ordering::Relaxed);
+                p.worlds_outer_vec_limit
+                    .store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
             }
         });
     }
@@ -43890,6 +43916,178 @@ Ontology(\n\
         assert!(
             !out_defer.stats.horn_deferred,
             "declined deferred-state preflight must not report horn_deferred"
+        );
+    }
+
+    #[test]
+    fn horn_memory_non_partial_phase3_outer_vec_enforces_phase_limits() {
+        // Build a tracked Horn ontology with `2 * MIN_CLASSES` classes reaching an
+        // individual so that `threads = 2` produces two non-empty dep chunks in the
+        // non-partial Phase 3 join branch (`non_empty_dep_chunks > 1`).
+        let n_classes = 2 * MIN_CLASSES;
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/hmem_outer#>)\n\
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
+Ontology(\n\
+  InverseObjectProperties(:p :pi)\n\
+  ClassAssertion(:Item :a)\n\
+  SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :Item) :HasAnyItem)\n\
+  SubClassOf(:R ObjectAllValuesFrom(:pi :S))\n",
+        );
+        for i in 0..n_classes {
+            ofn.push_str(&format!(
+                "  SubClassOf(:W{i} ObjectSomeValuesFrom(:p ObjectOneOf(:a)))\n\
+                 SubClassOf(:W{i} ObjectAllValuesFrom(:p :R))\n"
+            ));
+        }
+        ofn.push_str(")\n");
+        let axioms = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        let base_limits = Limits {
+            threads: 2,
+            ..Limits::default()
+        };
+        let mut sat_base = Saturation::new();
+        let (out_base, counts) =
+            el_test_hooks::with_counts(|| sat_base.classify(&kinds, None, &base_limits).unwrap());
+        assert_eq!(out_base.stats.tier, Tier::Horn);
+        assert!(!out_base.stats.horn_over_budget);
+        assert!(
+            counts.worlds_join_reserved > 0,
+            "fixture must reach non-partial Phase 3 worlds join"
+        );
+        assert!(
+            !sat_base.el_deps.is_empty(),
+            "uncapped tracked Horn run must retain Phase 3 EL deps"
+        );
+        let join_used = counts.worlds_join_reserved_used;
+        let outer_bytes = 2 * std::mem::size_of::<Vec<(index::Ex, world::WorldDep)>>();
+        assert!(
+            counts.worlds_join_pre_peak <= join_used,
+            "fixture must peak at worlds_join (pre_peak={} <= join_used={join_used})",
+            counts.worlds_join_pre_peak
+        );
+        assert!(
+            out_base.stats.peak_memory >= join_used + outer_bytes,
+            "uncapped peak {} must cover worlds_join ({join_used}) + outer_vec ({outer_bytes})",
+            out_base.stats.peak_memory
+        );
+
+        // Run with `max_memory: None` and explicit `horn_memory`: non-partial Phase 3
+        // `outer_vec` must check `phase_limits.max_memory` (`Some(horn_cap)`) rather than
+        // `limits.max_memory` (`None`).
+        let horn_cap = out_base.stats.peak_memory.saturating_mul(2);
+        let mut sat_horn_only = Saturation::new();
+        let (out_horn_only, counts_horn_only) = el_test_hooks::with_counts(|| {
+            sat_horn_only
+                .classify(
+                    &kinds,
+                    None,
+                    &Limits {
+                        threads: 2,
+                        max_memory: None,
+                        horn_memory: Some(horn_cap),
+                        ..Limits::default()
+                    },
+                )
+                .unwrap()
+        });
+        assert_eq!(out_horn_only.stats.tier, Tier::Horn);
+        assert!(!out_horn_only.stats.horn_over_budget);
+        assert!(
+            counts_horn_only.worlds_outer_vec_checked >= 1,
+            "tracked Horn run with 2 chunks must reach non-partial Phase 3 outer_vec admission"
+        );
+        assert_eq!(
+            counts_horn_only.worlds_outer_vec_limit, horn_cap,
+            "non-partial Phase 3 outer_vec must enforce horn_memory ({horn_cap}) when max_memory is None"
+        );
+        assert!(counts_horn_only.worlds_outer_vec_used > 0);
+
+        // With both `max_memory` and lower `horn_memory`, `outer_vec` must still enforce
+        // the `phase_limits` intersection (`horn_cap`), not the higher `limits.max_memory`.
+        let mut sat_inter = Saturation::new();
+        let (out_inter, counts_inter) = el_test_hooks::with_counts(|| {
+            sat_inter
+                .classify(
+                    &kinds,
+                    None,
+                    &Limits {
+                        threads: 2,
+                        max_memory: Some(horn_cap.saturating_mul(4)),
+                        horn_memory: Some(horn_cap),
+                        ..Limits::default()
+                    },
+                )
+                .unwrap()
+        });
+        assert_eq!(out_inter.stats.tier, Tier::Horn);
+        assert!(!out_inter.stats.horn_over_budget);
+        assert!(counts_inter.worlds_outer_vec_checked >= 1);
+        assert_eq!(
+            counts_inter.worlds_outer_vec_limit, horn_cap,
+            "non-partial Phase 3 outer_vec must enforce phase_limits intersection ({horn_cap})"
+        );
+    }
+
+    #[test]
+    fn iao_split_dl_norm_polls_stop_every_split_step_not_16k() {
+        use crate::model::{Individual, NamedIndividual};
+
+        // 1,024 named members is far below `64 * 256 = 16_384`, so the old bug (calling
+        // `self.poll()` every 64 members) never polled `stop()` once during
+        // `split_named_one_of_polled`. Polling `self.stop` directly at each 64-member step
+        // cancels inside the split scan before `self.sub` interns a single individual.
+        let c = Class::new("http://ex.org/dl_split_poll#C");
+        let members: std::collections::BTreeSet<Individual> = (0..1_024)
+            .map(|i| {
+                Individual::Named(NamedIndividual::new(format!(
+                    "http://ex.org/dl_split_poll#a{i}"
+                )))
+            })
+            .collect();
+        let ax_kind = AxiomKind::EquivalentClasses(
+            [
+                ClassExpression::Class(c),
+                ClassExpression::ObjectOneOf(members),
+            ]
+            .into(),
+        );
+
+        let mut it = index::Interner::new();
+        let mut ax = index::Axioms::default();
+        let polls = std::cell::Cell::new(0usize);
+        let stop = || {
+            let n = polls.get() + 1;
+            polls.set(n);
+            n >= 4
+        };
+        let res = dl_norm::normalize_split(
+            &[&ax_kind],
+            &mut it,
+            &mut ax,
+            None,
+            &stop,
+            dl_norm::Allowed {
+                rooted: true,
+                ..dl_norm::Allowed::default()
+            },
+        );
+        assert!(
+            matches!(res, Err(index::Halt::Stopped)),
+            "expected Halt::Stopped during wide split scan, got {:?}",
+            res.err()
+        );
+        assert!(
+            polls.get() >= 4,
+            "stop callback must be polled at split scan cadence, got {} polls",
+            polls.get()
+        );
+        assert!(
+            it.individuals.is_empty(),
+            "cancellation must occur inside split_named_one_of_polled before self.sub interns individuals (got {})",
+            it.individuals.len()
         );
     }
 }

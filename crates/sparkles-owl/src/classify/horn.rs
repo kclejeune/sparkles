@@ -2096,7 +2096,13 @@ impl Nfa {
                         &mut trans,
                         (at as u32, l, q_id),
                         &mut trans_bytes,
-                        &mut |extra| admit(base_bytes.saturating_add(extra)),
+                        &mut |extra| {
+                            admit(
+                                base_bytes
+                                    .checked_add(extra)
+                                    .ok_or(Halt::Memory(usize::MAX))?,
+                            )
+                        },
                     )?;
                 }
             }
@@ -2950,8 +2956,9 @@ impl Nfa {
     }
 }
 
-/// Helper for growing a `Vec<T>` with exact doubling while admitting the capacity delta
-/// through `admit` before allocation.
+/// Helper for growing a `Vec<T>` with exact doubling while admitting the full
+/// moving-reallocation overlap peak (`old_cap + new_cap`) through `admit` before
+/// allocation, then settling `*scratch` to the live capacity (`new_cap`).
 fn admit_vec_push<T>(
     v: &mut Vec<T>,
     value: T,
@@ -2960,11 +2967,17 @@ fn admit_vec_push<T>(
 ) -> Result<(), Halt> {
     if v.len() == v.capacity() {
         let old_cap = v.capacity();
-        let next_cap = old_cap.saturating_mul(2).max(4);
-        let delta = next_cap
-            .saturating_sub(old_cap)
-            .saturating_mul(std::mem::size_of::<T>());
-        admit(scratch.saturating_add(delta))?;
+        let next_cap = old_cap
+            .checked_mul(2)
+            .ok_or(Halt::Memory(usize::MAX))?
+            .max(4);
+        let new_bytes = next_cap
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        let peak = scratch
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(peak)?;
         v.reserve_exact(next_cap - v.len());
         let actual_delta = v
             .capacity()
@@ -2976,22 +2989,29 @@ fn admit_vec_push<T>(
     Ok(())
 }
 
-/// Helper for ensuring `v` has room for `additional` more items, admitting the capacity
-/// delta through `admit` before calling `reserve_exact`.
+/// Helper for ensuring `v` has room for `additional` more items, admitting the full
+/// moving-reallocation overlap peak (`old_cap + new_cap`) through `admit` before calling
+/// `reserve_exact`, then settling `*scratch` to the live capacity (`new_cap`).
 fn admit_vec_reserve<T>(
     v: &mut Vec<T>,
     additional: usize,
     scratch: &mut usize,
     admit: &mut dyn FnMut(usize) -> Result<(), Halt>,
 ) -> Result<(), Halt> {
-    let needed = v.len().saturating_add(additional);
+    let needed = v
+        .len()
+        .checked_add(additional)
+        .ok_or(Halt::Memory(usize::MAX))?;
     if needed > v.capacity() {
         let old_cap = v.capacity();
         let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
-        let delta = next_cap
-            .saturating_sub(old_cap)
-            .saturating_mul(std::mem::size_of::<T>());
-        admit(scratch.saturating_add(delta))?;
+        let new_bytes = next_cap
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(Halt::Memory(usize::MAX))?;
+        let peak = scratch
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        admit(peak)?;
         v.reserve_exact(next_cap - v.len());
         let actual_delta = v
             .capacity()
@@ -5102,27 +5122,6 @@ impl Norm<'_, '_> {
                 vec![],
             ),
             K::EquivalentClasses(cs) => {
-                let mut halted = false;
-                let split = super::index::split_named_one_of_polled(ax, &mut || {
-                    if (self.stop)() {
-                        halted = true;
-                        Err("cancelled")
-                    } else {
-                        Ok(())
-                    }
-                });
-                match split {
-                    Err(why) => {
-                        if halted {
-                            self.halt = Some(Halt::Stopped);
-                        }
-                        return Err(why);
-                    }
-                    Ok(Some(_)) => {
-                        return Err("an enumeration of several individuals in a positive position");
-                    }
-                    Ok(None) => {}
-                }
                 let cs: Vec<&ClassExpression> = cs.iter().collect();
                 for w in 0..cs.len() {
                     let next = cs[(w + 1) % cs.len()];
@@ -5489,6 +5488,14 @@ pub fn normalize(
     let mut class_out: Vec<Out> = Vec::new();
     for (i, k) in axioms.iter().enumerate() {
         if taken[i] || Norm::is_role_axiom(k) {
+            continue;
+        }
+        // Reject matched named `ObjectOneOf` splits before `scope_axiom` so wide
+        // enumerations are never cloned into `it.scope_axioms` outside admission.
+        let split = super::index::split_named_one_of_polled(k, &mut || {
+            if stop() { Err(Halt::Stopped) } else { Ok(()) }
+        })?;
+        if split.is_some() {
             continue;
         }
         // the fresh classes of an axiom are those of its last run (roadmap item 753)
@@ -6285,20 +6292,33 @@ fn emit_uncovered_range_auto(
                 }
             }
             let old_map_cap = label_uncovered.capacity();
-            let map_grow = if label_uncovered.len() >= old_map_cap {
-                super::dl_clause::next_hash_table_bytes(old_map_cap, size_of::<(Role, Vec<Ex>)>())
-                    .ok_or(Halt::Memory(usize::MAX))?
-            } else {
-                0
-            };
+            let old_map_bytes = super::dl_clause::checked_hash_table_bytes(
+                old_map_cap,
+                size_of::<(Role, Vec<Ex>)>(),
+            )
+            .ok_or(Halt::Memory(usize::MAX))?;
+            let map_grow = super::dl_clause::hash_table_grow_bound(
+                label_uncovered.len(),
+                old_map_cap,
+                1,
+                size_of::<(Role, Vec<Ex>)>(),
+            )
+            .ok_or(Halt::Memory(usize::MAX))?;
             if map_grow > 0 || needed_bytes > 0 {
-                post.check(it, needed_bytes.saturating_add(map_grow))?;
+                post.check(
+                    it,
+                    needed_bytes
+                        .checked_add(map_grow)
+                        .ok_or(Halt::Memory(usize::MAX))?,
+                )?;
             }
             label_uncovered.insert(l, needed);
-            let actual_map_delta = label_uncovered
-                .capacity()
-                .saturating_sub(old_map_cap)
-                .saturating_mul(size_of::<(Role, Vec<Ex>)>() + 1);
+            let new_map_bytes = super::dl_clause::checked_hash_table_bytes(
+                label_uncovered.capacity(),
+                size_of::<(Role, Vec<Ex>)>(),
+            )
+            .ok_or(Halt::Memory(usize::MAX))?;
+            let actual_map_delta = new_map_bytes.saturating_sub(old_map_bytes);
             let added = needed_bytes.saturating_add(actual_map_delta);
             lu_bytes = lu_bytes.saturating_add(added);
             temp_held = temp_held.saturating_add(added);
@@ -6309,9 +6329,10 @@ fn emit_uncovered_range_auto(
             tick_n(1)?;
             let prev_out = outputs_bytes;
             admit_vec_push(&mut outputs, (u, l, c), &mut outputs_bytes, &mut |extra| {
-                // `temp_held` already holds `prev_out`, so admitting `extra` covers the
-                // full `old_cap + new_cap` overlap peak during reallocation.
-                post.check(it, extra)
+                // `temp_held` already holds `prev_out`, so subtracting `prev_out` from
+                // `extra` (`prev_out + new_cap`) checks the full `old_cap + new_cap`
+                // overlap peak during reallocation without double-counting `old_cap`.
+                post.check(it, extra.saturating_sub(prev_out))
             })?;
             if outputs_bytes > prev_out {
                 temp_held = temp_held.saturating_add(outputs_bytes - prev_out);
@@ -7769,6 +7790,282 @@ mod reduction_tests {
             horn_ax.autos.len() <= 2,
             "only the inspected `small` role automaton should be built, got {}",
             horn_ax.autos.len()
+        );
+    }
+
+    #[test]
+    fn horn_admit_vec_and_eps_free_admit_reallocation_overlap_peak() {
+        use std::mem::size_of;
+
+        // 1. `admit_vec_push` admits `old_cap + new_cap` overlap peak and settles to `new_cap`.
+        let mut v: Vec<u64> = Vec::new();
+        let mut scratch = 0usize;
+        let mut peaks = Vec::new();
+        for i in 0..9u64 {
+            admit_vec_push(&mut v, i, &mut scratch, &mut |peak| {
+                peaks.push(peak);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            peaks,
+            vec![
+                4 * size_of::<u64>(),
+                (4 + 8) * size_of::<u64>(),
+                (8 + 16) * size_of::<u64>(),
+            ]
+        );
+        assert_eq!(scratch, 16 * size_of::<u64>());
+
+        // Refusing between `new_cap` and `old_cap + new_cap` leaves `v` and `scratch` untouched.
+        let mut v2: Vec<u64> = Vec::new();
+        let mut scratch2 = 0usize;
+        for i in 0..4u64 {
+            admit_vec_push(&mut v2, i, &mut scratch2, &mut |_| Ok(())).unwrap();
+        }
+        let between_cap = 10 * size_of::<u64>(); // > 8 * 8 (new_cap), < (4 + 8) * 8 (overlap)
+        let err = admit_vec_push(&mut v2, 4, &mut scratch2, &mut |peak| {
+            if peak > between_cap {
+                Err(Halt::Memory(peak))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(err, Err(Halt::Memory((4 + 8) * size_of::<u64>())));
+        assert_eq!(v2.len(), 4);
+        assert_eq!(v2.capacity(), 4);
+        assert_eq!(scratch2, 4 * size_of::<u64>());
+
+        // 2. `admit_vec_reserve` admits `old_cap + new_cap` overlap peak and settles to `new_cap`.
+        let mut reserve_peaks = Vec::new();
+        admit_vec_reserve(&mut v2, 6, &mut scratch2, &mut |peak| {
+            reserve_peaks.push(peak);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(reserve_peaks, vec![(4 + 10) * size_of::<u64>()]);
+        assert_eq!(scratch2, 10 * size_of::<u64>());
+
+        // 3. `eps_free_admit` admits `base_bytes + old_cap + new_cap` on `trans` reallocation.
+        let nfa = Nfa {
+            states: 2,
+            start: 0,
+            end: 1,
+            trans: (0..9 as Role).map(|l| (0, Some(l), 1)).collect(),
+        };
+        let n = 2usize;
+        let lbl_m = 9usize;
+        let expected_base = (n + 1) * 2 * size_of::<u32>()
+            + n * (6 * size_of::<u32>() + size_of::<Option<u32>>() + 3)
+            + lbl_m * size_of::<(Role, u32)>();
+        let mut max_admitted = 0usize;
+        let ef = nfa
+            .eps_free_admit(
+                &mut |extra| {
+                    max_admitted = max_admitted.max(extra);
+                    Ok(())
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(ef.trans.len(), 9);
+        let expected_overlap = expected_base + (8 + 16) * size_of::<(u32, Role, u32)>();
+        assert_eq!(max_admitted, expected_overlap);
+
+        // A cap between `base + new_cap` and `base + old_cap + new_cap` must refuse cleanly.
+        let below_overlap = expected_overlap - 1;
+        let refused = nfa.eps_free_admit(
+            &mut |extra| {
+                if extra > below_overlap {
+                    Err(Halt::Memory(extra))
+                } else {
+                    Ok(())
+                }
+            },
+            &|| false,
+        );
+        assert_eq!(refused, Err(Halt::Memory(expected_overlap)));
+    }
+
+    #[test]
+    fn horn_emit_uncovered_range_auto_accounts_full_label_uncovered_table() {
+        use std::mem::size_of;
+
+        // Build a minimal RoleBox with one non-simple role `r` whose automaton has 16
+        // distinct uncovered final labels `l0..l15` (so `label_uncovered` grows through
+        // 4 -> 8 -> 16 -> 32 buckets, and `outputs` grows through 4 -> 8 -> 16).
+        let n_labels = 16usize;
+        let mut it = Interner::new();
+        let r = it.role(RoleName::Object(ObjectProperty::new("http://ex.org/lu#r")));
+        let mut labels = Vec::with_capacity(n_labels);
+        for i in 0..n_labels {
+            labels.push(it.role(RoleName::Object(ObjectProperty::new(format!(
+                "http://ex.org/lu#l{i}"
+            )))));
+        }
+        let filler = it.class(&Class::new("http://ex.org/lu#C"));
+        let n_roles = it.roles.len();
+        let mut rb = RoleBox {
+            sup: (0..n_roles as Role).map(|x| vec![x]).collect(),
+            chains: Vec::new(),
+            simple: vec![true; n_roles],
+            autos: FxHashMap::default(),
+            states: 2,
+            bytes: 0,
+            auto_bytes: 0,
+            auto_trans_bytes: 0,
+        };
+        rb.simple[r as usize] = false;
+        let nfa = Nfa {
+            states: 2,
+            start: 0,
+            end: 1,
+            trans: labels.iter().map(|&l| (0, Some(l), 1)).collect(),
+        };
+        rb.autos.insert(r, nfa);
+        let a_retained = rb.autos[&r]
+            .eps_free_admit(&mut |_| Ok(()), &|| false)
+            .unwrap()
+            .retained_bytes();
+
+        let by_filler: FxHashMap<Ex, Vec<Role>> = FxHashMap::default();
+        let mut ax = Axioms::default();
+        let mut keep_auto = vec![false; n_roles];
+        let base_fixed = rb.retained_bytes();
+        let budget_pool = super::super::numeric::Budget::new(
+            &crate::classify::Limits {
+                max_memory: Some(64 * 1024 * 1024),
+                ..Default::default()
+            },
+            0,
+            None,
+        );
+        let base_bytes = it.bytes() + ax.bytes();
+        let _ = budget_pool.baseline(base_bytes);
+        budget_pool.begin_pairs(base_bytes);
+        it.ranges.begin(budget_pool.clone());
+        let mut post = DetachedBudget {
+            limit: Some(64 * 1024 * 1024),
+            initial_ax_bytes: ax.bytes(),
+            dt_static_bytes: None,
+            fixed_bytes: base_fixed,
+            accum_bytes: 0,
+            pool: Some(budget_pool.clone()),
+        };
+        post.set_fixed(base_fixed);
+        let push_sub = |ax: &mut Axioms,
+                        post: &mut DetachedBudget,
+                        it: &Interner,
+                        pair: (Ex, Ex)|
+         -> Result<(), Halt> {
+            let old_cap = ax.subs.capacity();
+            if ax.subs.len() == old_cap {
+                let next_cap = old_cap.saturating_mul(2).max(4);
+                let grow = next_cap.saturating_mul(size_of::<(Ex, Ex)>());
+                post.check(it, grow)?;
+            }
+            ax.subs.push(pair);
+            let delta = ax
+                .subs
+                .capacity()
+                .saturating_sub(old_cap)
+                .saturating_mul(size_of::<(Ex, Ex)>());
+            if delta > 0 {
+                post.add_accum(delta);
+            }
+            Ok(())
+        };
+        emit_uncovered_range_auto(
+            r,
+            &[filler],
+            &rb,
+            &by_filler,
+            &[],
+            1,
+            &mut keep_auto,
+            &mut ax,
+            &mut it,
+            &mut post,
+            base_fixed,
+            &push_sub,
+            &|| false,
+        )
+        .unwrap();
+        post.set_fixed(base_fixed);
+        budget_pool.end_pairs();
+        it.ranges.end();
+
+        // When the 15th distinct label triggers the `16 -> 32` bucket rehash of
+        // `label_uncovered` (cap 14 -> 28), live `temp_held` already holds:
+        // - `a_retained`
+        // - `hash_table_bytes(14, size_of::<(Role, Vec<Ex>)>())` (16 full buckets + ctrl + trailer)
+        // - `14 * 4 * size_of::<Ex>()` (`needed` vecs)
+        // - `16 * size_of::<(u32, Role, Ex)>()` (`outputs` cap 16)
+        // plus `next_hash_table_bytes(14, size_of::<(Role, Vec<Ex>)>())` (32 full buckets) and
+        // `4 * size_of::<Ex>()` for the 15th `needed` vec.
+        let entry_sz = size_of::<(Role, Vec<Ex>)>();
+        let full_14_table = super::super::dl_clause::hash_table_bytes(14, entry_sz);
+        let usable_only_14 = 14 * (entry_sz + 1);
+        assert!(
+            full_14_table > usable_only_14,
+            "full hash-table allocation must exceed usable-slots estimate"
+        );
+        let next_32_table = super::super::dl_clause::next_hash_table_bytes(14, entry_sz).unwrap();
+        let expected_rehash_peak = base_bytes
+            + base_fixed
+            + a_retained
+            + full_14_table
+            + next_32_table
+            + 15 * 4 * size_of::<Ex>()
+            + 16 * size_of::<(u32, Role, Ex)>();
+        assert!(
+            budget_pool.peak() >= expected_rehash_peak,
+            "peak {} must include full hash-table baseline ({full_14_table} vs usable {usable_only_14}), expected >= {expected_rehash_peak}",
+            budget_pool.peak()
+        );
+    }
+
+    #[test]
+    fn horn_normalize_skips_matched_one_of_before_scope_axiom_clone() {
+        use crate::model::{Individual, NamedIndividual};
+
+        let c = Class::new("http://ex.org/oneof#C");
+        let members: std::collections::BTreeSet<Individual> = (0..1_000)
+            .map(|i| Individual::Named(NamedIndividual::new(format!("http://ex.org/oneof#a{i}"))))
+            .collect();
+        let split_ax = AxiomKind::EquivalentClasses(
+            [
+                ClassExpression::Class(c),
+                ClassExpression::ObjectOneOf(members),
+            ]
+            .into(),
+        );
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let scope_before = it.scope_bytes();
+        let taken = normalize(&[&split_ax], &mut it, &mut ax, None, &|| false).unwrap();
+        assert_eq!(taken, vec![false]);
+        assert_eq!(
+            it.scope_bytes(),
+            scope_before,
+            "matched named ObjectOneOf split must be rejected before scope_axiom clones it"
+        );
+
+        // Cancellation during the pre-scope split scan also halts without cloning the axiom.
+        let polls = std::cell::Cell::new(0usize);
+        let err = normalize(&[&split_ax], &mut it, &mut ax, None, &|| {
+            let n = polls.get() + 1;
+            polls.set(n);
+            n >= 4
+        });
+        assert_eq!(err, Err(Halt::Stopped));
+        assert!(polls.get() >= 4);
+        assert_eq!(
+            it.scope_bytes(),
+            scope_before,
+            "cancelled split scan must leave scope_bytes unchanged"
         );
     }
 }

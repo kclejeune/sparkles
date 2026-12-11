@@ -6577,25 +6577,27 @@ impl Index {
                 told.push((lhs, c));
             }
         }
-        let (body_exist_markers, body_exist_guard) = if let Some(rw) = body_exist {
-            let FinishedBodyExist {
-                imply,
-                markers,
-                guard: mut rw_guard,
-            } = rw.finish(it);
-            if !imply.is_empty() {
-                reserve_told(&mut told, imply.len(), &mut storage)?;
-                told.extend_from_slice(&imply);
-            }
-            let imply_bytes = imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
-            drop(imply);
-            if let Some(g) = rw_guard.as_mut() {
-                g.shrink(imply_bytes.min(g.bytes()));
-            }
-            (markers, rw_guard)
-        } else {
-            (Vec::new(), None)
-        };
+        let (body_exist_markers, mut body_exist_guard, body_exist_markers_bytes) =
+            if let Some(rw) = body_exist {
+                let FinishedBodyExist {
+                    imply,
+                    markers,
+                    guard: mut rw_guard,
+                    markers_bytes,
+                } = rw.finish(it, &b);
+                if !imply.is_empty() {
+                    reserve_told(&mut told, imply.len(), &mut storage)?;
+                    told.extend_from_slice(&imply);
+                }
+                let imply_bytes = imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+                drop(imply);
+                if let Some(g) = rw_guard.as_mut() {
+                    g.shrink(imply_bytes.min(g.bytes()));
+                }
+                (markers, rw_guard, markers_bytes)
+            } else {
+                (Vec::new(), None, 0)
+            };
         if let Some(d) = &ax.dl {
             if let Some(t) = &d.theory {
                 for j in t.jobs() {
@@ -6793,7 +6795,20 @@ impl Index {
                 ix.horn = Some(Box::new(hi));
             }
         }
-        drop(body_exist_guard);
+        // Release any `markers` capacity freed when `horn_index` shrank or dropped
+        // `body_exist`, while keeping retained `ix.horn.body_exist`, `b.exist`, and
+        // interner growth charged across `ix.heads` and the rest of `Index::build`.
+        let retained_body_exist_bytes = ix.horn.as_ref().map_or(0, |h| {
+            h.body_exist
+                .capacity()
+                .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>())
+        });
+        if body_exist_markers_bytes > retained_body_exist_bytes
+            && let Some(g) = body_exist_guard.as_mut()
+        {
+            let freed = body_exist_markers_bytes - retained_body_exist_bytes;
+            g.shrink(freed.min(g.bytes()));
+        }
         tick(it.nodes.len() + b.succ.len() + data_succ.len() + b.pos_seen.0.len())?;
         if let Some(g) = &mut storage {
             g.grow(it.nodes.len() * size_of::<Head>())
@@ -6979,8 +6994,15 @@ impl Index {
         ix.vals = it.copy_values()?;
         ix.numeric_ledger = it.ranges.ledger.clone();
         // Later admissions include the whole index in their estimate. These
-        // role tables, heads and grouped output buffers already have a grant.
-        let assembled_bytes = storage.as_ref().map_or(0, |g| g.bytes());
+        // role tables, heads, grouped output buffers and retained `body_exist`
+        // markers already have a grant.
+        let assembled_bytes = storage.as_ref().map_or(0, |g| g.bytes()).saturating_add(
+            if body_exist_guard.is_some() {
+                retained_body_exist_bytes
+            } else {
+                0
+            },
+        );
         if let Some(d) = &ax.dl {
             let mut dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
             let mut reads = 0usize;
@@ -7267,6 +7289,7 @@ impl Index {
                 refire_guard,
             )?));
         }
+        drop(body_exist_guard);
         drop(top_atmost_guard);
         let extra_told = std::mem::take(&mut b.told);
         drop(b);
@@ -9574,7 +9597,7 @@ impl<'a> BodyExistRewriter<'a> {
         })
     }
 
-    fn live_bytes(&self, it: &Interner) -> usize {
+    fn live_bytes(&self, it: &Interner, b: &Builder) -> usize {
         super::dl_clause::hash_table_bytes(self.pinned.capacity(), size_of::<Ex>())
             .saturating_add(super::dl_clause::hash_table_bytes(
                 self.memo.capacity(),
@@ -9591,23 +9614,28 @@ impl<'a> BodyExistRewriter<'a> {
                     .capacity()
                     .saturating_mul(size_of::<(Ex, bool)>()),
             )
+            .saturating_add(
+                b.exist
+                    .capacity()
+                    .saturating_mul(size_of::<(Ex, (Role, Ex))>()),
+            )
             .saturating_add(it.bytes().saturating_sub(self.initial_it_bytes))
     }
 
-    fn push_stack(&mut self, item: (Ex, bool), it: &Interner) -> Result<(), Halt> {
+    fn push_stack(&mut self, item: (Ex, bool), it: &Interner, b: &Builder) -> Result<(), Halt> {
         let grow = super::dl_clause::vec_grow_bound(&self.stack).ok_or(Halt::Memory(usize::MAX))?;
         if grow > 0 {
             self.scratch.grow(grow, it)?;
         }
         self.stack.push(item);
         if grow > 0 {
-            let live = self.live_bytes(it);
+            let live = self.live_bytes(it, b);
             self.scratch.sync_to(live, it)?;
         }
         Ok(())
     }
 
-    fn insert_memo(&mut self, k: Ex, v: Ex, it: &Interner) -> Result<(), Halt> {
+    fn insert_memo(&mut self, k: Ex, v: Ex, it: &Interner, b: &Builder) -> Result<(), Halt> {
         let grow = if !self.memo.contains_key(&k) && self.memo.len() >= self.memo.capacity() {
             super::dl_clause::next_hash_table_bytes(self.memo.capacity(), size_of::<(Ex, Ex)>())
                 .ok_or(Halt::Memory(usize::MAX))?
@@ -9619,7 +9647,7 @@ impl<'a> BodyExistRewriter<'a> {
         }
         self.memo.insert(k, v);
         if grow > 0 {
-            let live = self.live_bytes(it);
+            let live = self.live_bytes(it, b);
             self.scratch.sync_to(live, it)?;
         }
         Ok(())
@@ -9636,22 +9664,22 @@ impl<'a> BodyExistRewriter<'a> {
             return Ok(mapped);
         }
         self.stack.clear();
-        self.push_stack((root, false), it)?;
+        self.push_stack((root, false), it, b)?;
         while let Some((e, expanded)) = self.stack.pop() {
             tick(1)?;
             if self.memo.contains_key(&e) {
                 continue;
             }
             if self.pinned.contains(&e) {
-                self.insert_memo(e, e, it)?;
+                self.insert_memo(e, e, it, b)?;
                 continue;
             }
             match it.nodes[e as usize] {
                 Node::Conj(a, b_node) => {
                     if !expanded {
-                        self.push_stack((e, true), it)?;
-                        self.push_stack((b_node, false), it)?;
-                        self.push_stack((a, false), it)?;
+                        self.push_stack((e, true), it, b)?;
+                        self.push_stack((b_node, false), it, b)?;
+                        self.push_stack((a, false), it, b)?;
                     } else {
                         let a2 = self.memo[&a];
                         let b2 = self.memo[&b_node];
@@ -9665,18 +9693,18 @@ impl<'a> BodyExistRewriter<'a> {
                             }
                             let c = it.conj(a2, b2);
                             if conj_grow > 0 {
-                                let live = self.live_bytes(it);
+                                let live = self.live_bytes(it, b);
                                 self.scratch.sync_to(live, it)?;
                             }
                             c
                         };
-                        self.insert_memo(e, out, it)?;
+                        self.insert_memo(e, out, it, b)?;
                     }
                 }
                 Node::Exist(r, f) if f != TOP => {
                     if !expanded {
-                        self.push_stack((e, true), it)?;
-                        self.push_stack((f, false), it)?;
+                        self.push_stack((e, true), it, b)?;
+                        self.push_stack((f, false), it, b)?;
                     } else {
                         let f2 = self.memo[&f];
                         let scope = Scope::BodyExist(e);
@@ -9708,14 +9736,14 @@ impl<'a> BodyExistRewriter<'a> {
                         self.markers.push((m, (r, f2, e)));
                         self.imply.push((e, m));
                         b.exist.push((f2, (r, m)));
-                        let live = self.live_bytes(it);
+                        let live = self.live_bytes(it, b);
                         self.scratch.sync_to(live, it)?;
                         b.negative(f2, it);
-                        self.insert_memo(e, m, it)?;
+                        self.insert_memo(e, m, it, b)?;
                     }
                 }
                 _ => {
-                    self.insert_memo(e, e, it)?;
+                    self.insert_memo(e, e, it, b)?;
                 }
             }
         }
@@ -9728,16 +9756,22 @@ impl<'a> BodyExistRewriter<'a> {
     }
 
     /// Releases all temporary rewriting scratch (`pinned`, `memo`, `stack`) while keeping
-    /// the surviving `imply`, `markers`, and interner growth charged on the returned guard.
-    fn finish(mut self, it: &Interner) -> FinishedBodyExist {
+    /// the surviving `imply`, `markers`, `b.exist`, and interner growth charged on the
+    /// returned guard.
+    fn finish(mut self, it: &Interner, b: &Builder) -> FinishedBodyExist {
         let markers_bytes = self
             .markers
             .capacity()
             .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>());
         let imply_bytes = self.imply.capacity().saturating_mul(size_of::<(Ex, Ex)>());
+        let b_exist_bytes = b
+            .exist
+            .capacity()
+            .saturating_mul(size_of::<(Ex, (Role, Ex))>());
         let it_delta = it.bytes().saturating_sub(self.initial_it_bytes);
         let retained = markers_bytes
             .saturating_add(imply_bytes)
+            .saturating_add(b_exist_bytes)
             .saturating_add(it_delta);
         drop(self.pinned);
         drop(self.memo);
@@ -9749,6 +9783,7 @@ impl<'a> BodyExistRewriter<'a> {
             imply: self.imply,
             markers: self.markers,
             guard: self.scratch.into_guard(),
+            markers_bytes,
         }
     }
 }
@@ -9757,6 +9792,7 @@ struct FinishedBodyExist {
     imply: Vec<(Ex, Ex)>,
     markers: Vec<(Ex, (Role, Ex, Ex))>,
     guard: Option<super::numeric::ScratchGuard>,
+    markers_bytes: usize,
 }
 
 /// The occurrences an index build collects before it groups them by expression.
@@ -14338,5 +14374,70 @@ mod comp_factoring_tests {
             Err(super::super::Error::Memory { .. }) => {}
             Err(other) => panic!("unexpected error under tight budget: {other:?}"),
         }
+    }
+
+    #[test]
+    fn horn_body_exist_rewriter_keeps_b_exist_live_in_ledger() {
+        use super::super::numeric::Budget;
+        use std::mem::size_of;
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let r = it.role(RoleName::Object(ObjectProperty::new("http://ex.org/be#r")));
+        let mut roots = Vec::new();
+        for i in 0..64usize {
+            let f = it.class(&Class::new(format!("http://ex.org/be#F{i}")));
+            let h = it.class(&Class::new(format!("http://ex.org/be#H{i}")));
+            let ex_node = it.node(Node::Exist(r, f));
+            ax.subs.push((ex_node, h));
+            roots.push(ex_node);
+        }
+        let h_ax = super::super::horn::HornAx::default();
+        let budget = Budget::new(&crate::classify::Limits::default(), 0, None);
+        let base = it.bytes() + ax.bytes();
+        let _ = budget.baseline(base);
+        it.ranges.begin(budget.clone());
+
+        let mut b = Builder::default();
+        let tick = |_: usize| Ok::<(), Halt>(());
+        let mut rw = BodyExistRewriter::new(&ax, &h_ax, &it, None, &tick).unwrap();
+        let it_before = it.bytes();
+        for &root in &roots {
+            rw.rewrite(root, &mut it, &mut b, &tick).unwrap();
+            let b_exist_bytes = b
+                .exist
+                .capacity()
+                .saturating_mul(size_of::<(Ex, (Role, Ex))>());
+            assert!(
+                rw.scratch.live >= rw.live_bytes(&it, &b),
+                "scratch.live ({}) must keep live b.exist ({b_exist_bytes}) charged",
+                rw.scratch.live
+            );
+        }
+        let b_exist_bytes = b
+            .exist
+            .capacity()
+            .saturating_mul(size_of::<(Ex, (Role, Ex))>());
+        let it_delta = it.bytes().saturating_sub(it_before);
+        assert!(b_exist_bytes >= 64 * size_of::<(Ex, (Role, Ex))>());
+
+        let finished = rw.finish(&it, &b);
+        let markers_bytes = finished
+            .markers
+            .capacity()
+            .saturating_mul(size_of::<(Ex, (Role, Ex, Ex))>());
+        let imply_bytes = finished
+            .imply
+            .capacity()
+            .saturating_mul(size_of::<(Ex, Ex)>());
+        let guard_bytes = finished.guard.as_ref().expect("active guard").bytes();
+        let expected_retained = markers_bytes + imply_bytes + b_exist_bytes + it_delta;
+        assert!(
+            guard_bytes >= expected_retained,
+            "finished guard ({guard_bytes}) must retain markers ({markers_bytes}) + imply ({imply_bytes}) + b.exist ({b_exist_bytes}) + interner ({it_delta})"
+        );
+        drop(finished);
+        it.ranges.end();
+        assert_eq!(budget.retained_storage().1, 0);
     }
 }

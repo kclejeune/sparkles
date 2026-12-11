@@ -4078,8 +4078,14 @@ impl Norm<'_, '_> {
             K::SubClassOf(c, d) => self.sub(&[c], &[d]),
             K::EquivalentClasses(cs) => {
                 if self.split_named_one_of
-                    && let Some(split) =
-                        super::index::split_named_one_of_polled(ax, &mut || self.poll())?
+                    && let Some(split) = super::index::split_named_one_of_polled(ax, &mut || {
+                        if (self.stop)() {
+                            self.halt = Some(Halt::Stopped);
+                            Err("cancelled")
+                        } else {
+                            Ok(())
+                        }
+                    })?
                 {
                     return self.sub(&[split.class_ce], &[split.members_ce]);
                 }
