@@ -383,24 +383,48 @@ fn clauses<E>(
                     }
                 }
             }
+            // Report `global` only when a disjunctive direction `cs[i] ⊑ cs[j]` (`i != j`,
+            // `add(p_i.neg, p_j.pos) > 1`) is not ⊥-local (`!bottom(cs[i]) && !top(cs[j])`).
             let global = if report_global && most > 1 {
-                let mut all_bot = true;
-                for c in cs {
-                    if !bottom(c, state)? {
-                        all_bot = false;
-                        break;
+                let mut best_nonbot_neg: [(u8, usize); 2] = [(0, usize::MAX); 2];
+                let mut best_nontop_pos: [(u8, usize); 2] = [(0, usize::MAX); 2];
+                for (i, c) in cs.iter().enumerate() {
+                    let p = class(c, state)?;
+                    if (best_nonbot_neg[1].1 == usize::MAX || p.neg > best_nonbot_neg[1].0)
+                        && !bottom(c, state)?
+                    {
+                        if best_nonbot_neg[0].1 == usize::MAX || p.neg > best_nonbot_neg[0].0 {
+                            best_nonbot_neg = [(p.neg, i), best_nonbot_neg[0]];
+                        } else {
+                            best_nonbot_neg[1] = (p.neg, i);
+                        }
                     }
-                }
-                let mut all_top = true;
-                if !all_bot {
-                    for c in cs {
-                        if !top(c, state)? {
-                            all_top = false;
-                            break;
+                    if (best_nontop_pos[1].1 == usize::MAX || p.pos > best_nontop_pos[1].0)
+                        && !top(c, state)?
+                    {
+                        if best_nontop_pos[0].1 == usize::MAX || p.pos > best_nontop_pos[0].0 {
+                            best_nontop_pos = [(p.pos, i), best_nontop_pos[0]];
+                        } else {
+                            best_nontop_pos[1] = (p.pos, i);
                         }
                     }
                 }
-                !(all_bot || all_top)
+                let mut found = false;
+                for &(neg, i) in &best_nonbot_neg {
+                    if i == usize::MAX {
+                        continue;
+                    }
+                    for &(pos, j) in &best_nontop_pos {
+                        if j != usize::MAX && i != j && add(neg, pos) > 1 {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                found
             } else {
                 false
             };
@@ -1011,5 +1035,31 @@ mod tests {
         });
         assert_eq!(res, Err(()));
         assert_eq!(ticks, 10);
+    }
+
+    #[test]
+    fn equivalent_classes_named_one_of_is_local_while_top_disjunction_is_global() {
+        let eq_c = of("EquivalentClasses(:C ObjectOneOf(:a :b :c))");
+        assert!(!eq_c.horn);
+        assert!(
+            !eq_c.global,
+            "C ≡ {{a, b, c}} has ⊥-local disjunctive direction C ⊑ {{a, b, c}}"
+        );
+
+        let eq_rev = of("EquivalentClasses(ObjectOneOf(:a :b :c) :C)");
+        assert!(!eq_rev.horn);
+        assert!(!eq_rev.global);
+
+        let eq_top = of("EquivalentClasses(owl:Thing ObjectOneOf(:a :b))");
+        assert!(!eq_top.horn);
+        assert!(eq_top.global, "⊤ ⊑ {{a, b}} is global");
+
+        let eq_comp = of("EquivalentClasses(:A ObjectComplementOf(:B))");
+        assert!(!eq_comp.horn);
+        assert!(eq_comp.global, "¬B ⊑ A is global");
+
+        let pos_ctrl = of("SubClassOf(owl:Thing ObjectUnionOf(:A :B))");
+        assert!(!pos_ctrl.horn);
+        assert!(pos_ctrl.global, "⊤ ⊑ A ⊔ B remains global");
     }
 }

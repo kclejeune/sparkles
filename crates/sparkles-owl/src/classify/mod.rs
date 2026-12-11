@@ -13608,10 +13608,35 @@ impl Saturation {
             let selected = projection
                 .as_ref()
                 .map_or(candidates.as_slice(), |(keys, _)| keys.as_slice());
+            let split_residuals: Vec<Option<AxiomKind>> = if selected
+                .iter()
+                .any(|k| index::split_named_one_of(k).is_some())
+            {
+                selected
+                    .iter()
+                    .map(|k| index::split_named_one_of(k).map(|s| s.residual()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let effective_selected_buf: Vec<&AxiomKind> = if split_residuals.is_empty() {
+                Vec::new()
+            } else {
+                selected
+                    .iter()
+                    .zip(&split_residuals)
+                    .map(|(k, res)| res.as_ref().unwrap_or(*k))
+                    .collect()
+            };
+            let dl_input = if effective_selected_buf.is_empty() {
+                selected
+            } else {
+                effective_selected_buf.as_slice()
+            };
             let stopped = std::cell::OnceCell::new();
             let absorb = self.dl_absorb_mode(limits);
             let normalized = dl_norm::normalize(
-                selected,
+                dl_input,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
@@ -13789,8 +13814,33 @@ impl Saturation {
             self.horn_tried = true;
             // a Tier D normalization that took nothing may have interned into the interner
             self.begin_pairs(&ax, chain_ranges_bytes, limits)?;
+            let horn_split_residuals: Vec<Option<AxiomKind>> = if candidates
+                .iter()
+                .any(|k| index::split_named_one_of(k).is_some())
+            {
+                candidates
+                    .iter()
+                    .map(|k| index::split_named_one_of(k).map(|s| s.residual()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let horn_effective_buf: Vec<&AxiomKind> = if horn_split_residuals.is_empty() {
+                Vec::new()
+            } else {
+                candidates
+                    .iter()
+                    .zip(&horn_split_residuals)
+                    .map(|(k, res)| res.as_ref().unwrap_or(*k))
+                    .collect()
+            };
+            let horn_input = if horn_effective_buf.is_empty() {
+                candidates.as_slice()
+            } else {
+                horn_effective_buf.as_slice()
+            };
             let normalized = horn::normalize(
-                &candidates,
+                horn_input,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
@@ -14193,8 +14243,11 @@ impl Saturation {
         chain_ranged.extend(chain_origins.into_iter().flatten());
         let mut excluded = Vec::with_capacity(entries);
         for (i, (rule, message)) in outside {
+            let axiom = index::split_named_one_of(axioms[*i])
+                .map(|s| s.residual())
+                .unwrap_or_else(|| axioms[*i].clone());
             excluded.push(Excluded {
-                axiom: axioms[*i].clone(),
+                axiom,
                 gap: Gap::Outside {
                     rule: rule.clone(),
                     message: message.clone(),
@@ -24608,7 +24661,13 @@ fn normalize_axioms<'k>(
             continue;
         }
         if is_outside[at + i] {
-            index::intern_signature(k, it);
+            if index::split_named_one_of(k).is_some() {
+                let _ = index::normalize(k, it, &mut out.ax);
+                it.ranges.check()?;
+                it.check_dt_stop(limits)?;
+            } else {
+                index::intern_signature(k, it);
+            }
             continue;
         }
         // a chain into the top property holds of every ontology, and its normalization
@@ -43146,6 +43205,166 @@ Ontology(
         assert!(polls.load(Ordering::Acquire) >= 1);
         assert_eq!(completed.load(Ordering::Acquire), 0);
         assert!(sat_pub.dirty);
+    }
+
+    fn with_horn_memory_default<T>(floor: usize, factor: usize, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<(usize, usize)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HORN_MEMORY_DEFAULT_OVERRIDE.with(|c| c.set(self.0));
+            }
+        }
+        let _guard =
+            Restore(HORN_MEMORY_DEFAULT_OVERRIDE.with(|c| c.replace(Some((floor, factor)))));
+        f()
+    }
+
+    #[test]
+    fn iao_split_named_one_of_members_inconsistency_outside_global_and_edits() {
+        let base_axioms = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/iao#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  Declaration(Class(:C))
+  Declaration(Class(:Other))
+  Declaration(Class(:SubOther))
+  SubClassOf(:SubOther :Other)
+  EquivalentClasses(:C ObjectOneOf(:a1 :a2 :a3))
+)",
+        )
+        .unwrap()
+        .axioms;
+        let c_cls = Class::new("http://ex.org/iao#C");
+        let a1 = NamedIndividual::new("http://ex.org/iao#a1");
+        let a2 = NamedIndividual::new("http://ex.org/iao#a2");
+        let a3 = NamedIndividual::new("http://ex.org/iao#a3");
+
+        // 1. Default Tier D run: all listed members acquire C, outsideGlobal == 0,
+        // source axiom counted once and taken completely.
+        let mut k = Classifier::of(&base_axioms);
+        let out = k.classify(&Limits::default()).unwrap();
+        assert_eq!(out.consistency, Consistency::Consistent);
+        assert!(out.complete);
+        assert!(k.excluded().is_empty());
+        assert_eq!(out.stats.outside_el.disjunctive, 1);
+        assert_eq!(out.stats.outside_el.global, 0);
+        assert_eq!(out.stats.outside_el.taken, 1);
+        let real = k.realization().expect("realization");
+        for ind in [&a1, &a2, &a3] {
+            let types = real
+                .types
+                .iter()
+                .find(|(i, _)| i == ind)
+                .map(|(_, ts)| ts.as_slice())
+                .unwrap_or(&[]);
+            assert!(
+                types.contains(&c_cls),
+                "individual {} must acquire :C",
+                ind.as_str()
+            );
+        }
+
+        // 2. EL-only / Horn fallback still gives all listed members :C via EL split path,
+        // excludes only the residual SubClassOf(:C ObjectOneOf(:a1 :a2 :a3)), and keeps
+        // unrelated classes complete via bottom-locality coverage.
+        let mut k_el = Classifier::of(&base_axioms);
+        let out_el = k_el
+            .classify(&Limits {
+                el_only: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        assert_eq!(out_el.stats.outside_el.disjunctive, 1);
+        assert_eq!(out_el.stats.outside_el.global, 0);
+        assert_eq!(out_el.stats.outside_el.taken, 0);
+        assert_eq!(k_el.excluded().len(), 1);
+        assert!(
+            matches!(
+                &k_el.excluded()[0].axiom,
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(c),
+                    ClassExpression::ObjectOneOf(inds)
+                ) if c == &c_cls && inds.len() == 3
+            ),
+            "excluded residual must be SubClassOf(:C ObjectOneOf(..)), got {:?}",
+            k_el.excluded()
+        );
+        let real_el = k_el.realization().expect("el realization");
+        for ind in [&a1, &a2, &a3] {
+            let types = real_el
+                .types
+                .iter()
+                .find(|(i, _)| i == ind)
+                .map(|(_, ts)| ts.as_slice())
+                .unwrap_or(&[]);
+            assert!(
+                types.contains(&c_cls),
+                "EL path must still assign :C to {}",
+                ind.as_str()
+            );
+        }
+
+        // 3. Adding C(b) + DifferentIndividuals(b, a_i) yields inconsistency.
+        let extra_inconsistent = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/iao#>)
+Ontology(
+  ClassAssertion(:C :b)
+  DifferentIndividuals(:b :a1)
+  DifferentIndividuals(:b :a2)
+  DifferentIndividuals(:b :a3)
+)",
+        )
+        .unwrap()
+        .axioms;
+        k.add(&extra_inconsistent);
+        let out_inc = k.classify(&Limits::default()).unwrap();
+        assert_eq!(out_inc.consistency, Consistency::Inconsistent);
+        assert!(!out_inc.consistent);
+
+        // 4. Removing the inconsistency restores consistency and matches fresh classification.
+        k.remove(&extra_inconsistent);
+        let out_restored = k.classify(&Limits::default()).unwrap();
+        assert_eq!(out_restored.consistency, Consistency::Consistent);
+        assert_eq!(out_restored.taxonomy, out.taxonomy);
+
+        // 5. Removing EquivalentClasses(:C ObjectOneOf(..)) invalidates member assertions cleanly.
+        let eq_only: Vec<Axiom> = base_axioms
+            .iter()
+            .filter(|a| matches!(a.kind, AxiomKind::EquivalentClasses(_)))
+            .cloned()
+            .collect();
+        k.remove(&eq_only);
+        let out_gone = k.classify(&Limits::default()).unwrap();
+        assert_eq!(out_gone.consistency, Consistency::Consistent);
+        assert_eq!(out_gone.stats.outside_el.disjunctive, 0);
+        let real_gone = k.realization().expect("restored realization");
+        for ind in [&a1, &a2, &a3] {
+            let types = real_gone
+                .types
+                .iter()
+                .find(|(i, _)| i == ind)
+                .map(|(_, ts)| ts.as_slice())
+                .unwrap_or(&[]);
+            assert!(
+                !types.contains(&c_cls),
+                "removing EquivalentClasses must remove :C from {}",
+                ind.as_str()
+            );
+        }
+
+        // 6. Positive control: ⊤ ⊑ A ⊔ B still has outsideGlobal == 1.
+        let global_axioms = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/iao#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  SubClassOf(owl:Thing ObjectUnionOf(:A :B))
+)",
+        )
+        .unwrap()
+        .axioms;
+        let mut kg = Classifier::of(&global_axioms);
+        let out_g = kg.classify(&Limits::default()).unwrap();
+        assert_eq!(out_g.stats.outside_el.global, 1);
     }
 }
 

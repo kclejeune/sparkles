@@ -4182,6 +4182,57 @@ pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
     }
 }
 
+/// A binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` axiom split into its EL
+/// member assertions `ClassAssertion(C, aᵢ)` and its residual disjunctive direction
+/// `SubClassOf(C ObjectOneOf(a₁ … aₖ))`, retaining provenance to the original source axiom.
+pub(super) struct NamedOneOfSplit<'a> {
+    pub class: &'a Class,
+    pub members: &'a std::collections::BTreeSet<Individual>,
+    pub source: &'a AxiomKind,
+}
+
+impl NamedOneOfSplit<'_> {
+    /// Residual disjunctive direction `SubClassOf(C ObjectOneOf(a₁ … aₖ))` for Tier D and
+    /// exclusion reporting.
+    pub(super) fn residual(&self) -> AxiomKind {
+        AxiomKind::SubClassOf(
+            ClassExpression::Class(self.class.clone()),
+            ClassExpression::ObjectOneOf(self.members.clone()),
+        )
+    }
+}
+
+/// Matches a binary `EquivalentClasses(C ObjectOneOf(a₁ … aₖ))` (in either operand order)
+/// where `C` is an ordinary named class (not `owl:Thing` or `owl:Nothing`) and the
+/// enumeration holds at least two distinct named individuals.
+pub(super) fn split_named_one_of(ax: &AxiomKind) -> Option<NamedOneOfSplit<'_>> {
+    let AxiomKind::EquivalentClasses(cs) = ax else {
+        return None;
+    };
+    if cs.len() != 2 {
+        return None;
+    }
+    let mut iter = cs.iter();
+    let (a, b) = (iter.next()?, iter.next()?);
+    let (class, members) = match (a, b) {
+        (ClassExpression::Class(c), ClassExpression::ObjectOneOf(inds))
+        | (ClassExpression::ObjectOneOf(inds), ClassExpression::Class(c)) => (c, inds),
+        _ => return None,
+    };
+    if class.as_str() == vocab::OWL_THING
+        || class.as_str() == vocab::OWL_NOTHING
+        || members.len() < 2
+        || !members.iter().all(|i| matches!(i, Individual::Named(_)))
+    {
+        return None;
+    }
+    Some(NamedOneOfSplit {
+        class,
+        members,
+        source: ax,
+    })
+}
+
 /// [`normalize`], with an error for an axiom left out. Every branch interns all its
 /// expressions before it adds to `out`, so that an error leaves `out` as it was. The
 /// answer says, besides, whether the normalization interned every class of the axiom.
@@ -4219,14 +4270,25 @@ fn normalize_axiom(
             out.subs.push((a, b));
         }
         K::EquivalentClasses(cs) => {
-            let es: Vec<Ex> = cs
-                .iter()
-                .map(|c| ce(c, it, &mut partial))
-                .collect::<Result<_, _>>()?;
-            for w in 0..es.len() {
-                let next = es[(w + 1) % es.len()];
-                if es[w] != next {
-                    out.subs.push((es[w], next));
+            if let Some(split) = split_named_one_of(ax) {
+                debug_assert!(std::ptr::eq(split.source, ax));
+                let class_ex = it.class(split.class);
+                for ind in split.members {
+                    let n = it.individual(ind);
+                    out.individuals.push(n);
+                    out.subs.push((n, class_ex));
+                }
+                partial = Some(OUTSIDE_EL_EXPRESSION);
+            } else {
+                let es: Vec<Ex> = cs
+                    .iter()
+                    .map(|c| ce(c, it, &mut partial))
+                    .collect::<Result<_, _>>()?;
+                for w in 0..es.len() {
+                    let next = es[(w + 1) % es.len()];
+                    if es[w] != next {
+                        out.subs.push((es[w], next));
+                    }
                 }
             }
         }
