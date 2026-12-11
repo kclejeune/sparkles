@@ -861,6 +861,12 @@ mod on {
         let Some((key, asc)) = keys.first() else {
             return Ok(n);
         };
+        if keys
+            .iter()
+            .any(|(e, _)| super::super::exprcache::observable(ctx, e).is_some())
+        {
+            return Ok(n);
+        }
         let child = &n.children[0];
         let (chain, _) = split_chain(child, ctx);
         let call = match key {
@@ -1073,6 +1079,10 @@ mod on {
             return Ok(());
         }
         let incl = matches!(norm_op, CmpOp::Le);
+        // `geo::search::exceeds_max_metres` adds a conservative `PRUNE_EPS_M` outward
+        // rounding allowance when comparing lower bounds against `max_metres`, so exact
+        // boundary matches (including `<= 0` when GeographicLib rounds tiny separations
+        // to `0.0`) are never pruned.
         if num < 0.0 || (num == 0.0 && !incl) {
             tighten_max(max_metres, 0.0, false);
         } else if factor == 1.0 {
@@ -1171,6 +1181,11 @@ mod on {
         let w = dist.w;
         if ctx.calls_extensions {
             return Ok(Err("the query calls application extensions".into()));
+        }
+        if super::super::join::inequality::node_observable(ctx, child) {
+            return Ok(Err(
+                "the query contains observable or side-effecting expressions".into(),
+            ));
         }
         let unit = match dist.unit {
             Ok(u) => u,
@@ -1289,7 +1304,9 @@ mod on {
         let mut max_metres: Option<(f64, bool)> = None;
         if var_scope_clean || bind_var.is_none() {
             for (idx, c) in chain.iter().enumerate() {
-                if let Kind::Filter(es) = &c.kind {
+                if let Kind::Filter(es) = &c.kind
+                    && !super::super::join::inequality::node_observable(ctx, &c.children[0])
+                {
                     let allow_var = var_scope_clean
                         && bind_var.is_some()
                         && extend_pos.is_some_and(|p| idx < p);
@@ -1304,8 +1321,10 @@ mod on {
                     }
                 }
             }
-            for e in filters.iter().cloned().flat_map(Expr::conjuncts) {
-                collect_knn_upper_bound(&e, None, &target, ctx, &mut max_metres)?;
+            if !super::super::join::inequality::node_observable(ctx, core) {
+                for e in filters.iter().cloned().flat_map(Expr::conjuncts) {
+                    collect_knn_upper_bound(&e, None, &target, ctx, &mut max_metres)?;
+                }
             }
         }
         // When `?w` is the first argument, projected geometries measure Euclidean distance

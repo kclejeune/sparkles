@@ -1213,17 +1213,47 @@ mod on {
             not_pushed("the query reads graphs out of the spatial index's scope");
             return Ok((n, exprs));
         }
-        // windows: every match lies in each atom's window
-        let world = vec![[-180.0, -90.0, 180.0, 90.0]];
-        let mut windows = world;
+        // Distance radius windows wrap at ±180°/±90° and require both the indexed
+        // geometries and the query geometry to lie within standard WGS 84 bounds.
+        let all_wgs84_bounds = view.all_in_wgs84_bounds();
+        let mut kept_atoms = Vec::with_capacity(atoms.len());
+        let mut kept_pushed = Vec::with_capacity(pushed.len());
+        for (a, e) in atoms.into_iter().zip(pushed) {
+            let radius_unsafe = a.radius_m.is_some()
+                && (!all_wgs84_bounds
+                    || a.q
+                        .bbox84()
+                        .is_some_and(|b| !crate::geo::index::wgs84_box_in_bounds(b)));
+            if radius_unsafe {
+                not_pushed("distance pushdown skipped for coordinates outside WGS 84 bounds");
+                rest.push(e);
+            } else {
+                kept_atoms.push(a);
+                kept_pushed.push(e);
+            }
+        }
+        let atoms = kept_atoms;
+        let pushed = kept_pushed;
+        if atoms.is_empty() {
+            return Ok((n, exprs));
+        }
+        // windows: every match lies in each atom's window. Do not clip to
+        // [-180, 180] × [-90, 90], because same-CRS WKT geometries can hold
+        // coordinates outside those bounds and exact topological tests evaluate
+        // them without clipping.
+        let mut windows: Option<Vec<[f64; 4]>> = None;
         for a in &atoms {
             let ws = match (a.q.bbox84(), a.radius_m) {
                 (None, _) => Vec::new(),
                 (Some(b), None) => vec![b],
                 (Some(b), Some(r)) => radius_windows(b, r),
             };
-            windows = intersect(&windows, &ws);
+            windows = Some(match windows {
+                None => ws,
+                Some(cur) => intersect(&cur, &ws),
+            });
         }
+        let windows = windows.unwrap_or_default();
         let window_rows = view.estimate(&[slot], &windows).min(n.est);
         let sel: f64 = atoms.iter().map(|a| a.sel).product();
         let refine: f64 = atoms.iter().map(|a| refine_cost(&a.q)).sum();
@@ -2378,5 +2408,120 @@ ex:far geo:hasGeometry ex:gf . ex:gf geo:asKML "<Point><coordinates>40,40</coord
             "selective sides of q11 should still probe via IndexJoin: {:#?}",
             q11_fast.plan()
         );
+    }
+
+    #[test]
+    fn out_of_range_same_crs_polygon_parity_across_spatial_scan_probe_and_plain() {
+        // Regression (P0-2): SpatialScan must not clip same-CRS windows to ±180°/±90°,
+        // so POINT(181 0) inside a polygon spanning 179°..182° returns identical rows
+        // across SpatialScan, IndexJoin probe, and spatial_pushdown=false.
+        let s = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from(
+            "@prefix ex: <http://example.org/> .\n\
+             @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+             ex:oor_rare ex:kind \"rare\" ; geo:hasGeometry ex:g_oor_rare .\n\
+             ex:g_oor_rare geo:asWKT \"POINT(181 0)\"^^geo:wktLiteral .\n\
+             ex:in_rare ex:kind \"rare\" ; geo:hasGeometry ex:g_in_rare .\n\
+             ex:g_in_rare geo:asWKT \"POINT(179.5 0)\"^^geo:wktLiteral .\n\
+             ex:oor_common ex:kind \"common\" ; geo:hasGeometry ex:g_oor_common .\n\
+             ex:g_oor_common geo:asWKT \"POINT(181 0.25)\"^^geo:wktLiteral .\n",
+        );
+        for i in 0..4000 {
+            let x = f64::from(i % 80) * 0.25;
+            let y = f64::from(i / 80) * 0.4;
+            ttl.push_str(&format!(
+                "ex:f{i} ex:kind \"common\" ; geo:hasGeometry ex:g{i} .\n\
+                 ex:g{i} geo:asWKT \"POINT({x} {y})\"^^geo:wktLiteral .\n"
+            ));
+        }
+        s.load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        s.enable_geo(crate::geo::GeoConfig::default()).unwrap();
+        let snap = s.snapshot();
+
+        let poly = "\"POLYGON((179 -1, 182 -1, 182 1, 179 1, 179 -1))\"^^geo:wktLiteral";
+
+        // 1. Direct SpatialScan over all geometries vs spatial_pushdown=false.
+        let q_scan =
+            format!("SELECT ?g {{ ?g geo:asWKT ?w FILTER(geof:sfIntersects(?w, {poly})) }}");
+        let fast_scan = run_on(&snap, &q_scan, true);
+        let slow_scan = run_on(&snap, &q_scan, false);
+        assert!(
+            find(fast_scan.plan(), "SpatialScan").is_some(),
+            "expected SpatialScan for narrow 179..182 polygon: {:#?}",
+            fast_scan.plan()
+        );
+        assert_eq!(names(&fast_scan), names(&slow_scan));
+        assert_eq!(
+            names(&fast_scan),
+            vec!["g_in_rare", "g_oor_common", "g_oor_rare"]
+        );
+
+        // 2. Selective partner probing asWKT via IndexJoin over a broad polygon spanning
+        // -1..182 (covering all 4000 common features + POINT(181 0)) vs plain scan.
+        let broad_poly = "\"POLYGON((-1 -1, 182 -1, 182 25, -1 25, -1 -1))\"^^geo:wktLiteral";
+        let q_probe = format!(
+            "SELECT ?f {{ ?f ex:kind \"rare\" ; geo:hasGeometry ?g . \
+             ?g geo:asWKT ?w FILTER(geof:sfIntersects(?w, {broad_poly})) }}"
+        );
+        let fast_probe = run_on(&snap, &q_probe, true);
+        let slow_probe = run_on(&snap, &q_probe, false);
+        assert!(
+            filtered_probe(fast_probe.plan()),
+            "expected IndexJoin probe for rare + broad -1..182 polygon: {:#?}",
+            fast_probe.plan()
+        );
+        assert_eq!(names(&fast_probe), names(&slow_probe));
+        assert_eq!(names(&fast_probe), vec!["in_rare", "oor_rare"]);
+
+        // 3. Common partner + narrow 179..182 polygon uses SpatialScan and matches plain.
+        let q_common = format!(
+            "SELECT ?f {{ ?f ex:kind \"common\" ; geo:hasGeometry ?g . \
+             ?g geo:asWKT ?w FILTER(geof:sfIntersects(?w, {poly})) }}"
+        );
+        let fast_common = run_on(&snap, &q_common, true);
+        let slow_common = run_on(&snap, &q_common, false);
+        assert!(
+            find(fast_common.plan(), "SpatialScan").is_some(),
+            "expected SpatialScan for common + narrow 179..182 polygon: {:#?}",
+            fast_common.plan()
+        );
+        assert_eq!(names(&fast_common), names(&slow_common));
+        assert_eq!(names(&fast_common), vec!["oor_common"]);
+
+        // 4. Streaming cursor SpatialScan agrees on POINT(181 0).
+        let cur = crate::sparql::query_cursor(
+            snap,
+            &format!("{PREFIXES}{q_scan}"),
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            &crate::sparql::CursorOptions::default(),
+        )
+        .unwrap();
+        let crate::sparql::QueryExecution::Select(mut cur) = cur else {
+            panic!("expected Select cursor");
+        };
+        let mut cur_names = Vec::new();
+        while let Some(batch) = cur.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                let row = batch.row(i).unwrap();
+                let s = row.values()[0].as_ref().unwrap().to_string();
+                let name = s
+                    .trim_matches(|c| c == '<' || c == '>')
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                cur_names.push(name);
+            }
+        }
+        cur_names.sort();
+        assert_eq!(cur_names, vec!["g_in_rare", "g_oor_common", "g_oor_rare"]);
     }
 }

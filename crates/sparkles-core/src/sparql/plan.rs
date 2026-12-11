@@ -8811,6 +8811,13 @@ fn push_topk_into_left_join(order: &mut Node, ctx: &Ctx) {
     let Some(&(Expr::Var(v), asc)) = keys.first() else {
         return;
     };
+    if keys
+        .iter()
+        .skip(1)
+        .any(|(e, _)| super::exprcache::observable(ctx, e).is_some())
+    {
+        return;
+    }
     let Some(lj) = order.children.first_mut() else {
         return;
     };

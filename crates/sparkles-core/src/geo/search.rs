@@ -271,11 +271,23 @@ pub fn nearest(
     nearest_with(ctx, preds, q, graph, false, st, sink)
 }
 
+/// Conservative outward allowance (in metres) added to a finite non-negative k-NN
+/// pruning cutoff so geodesic-vs-spherical discrepancies and GeographicLib tiny-angle
+/// rounding (e.g. `POINT(0 0)` vs `POINT(1e-18 0)` returning `0.0` while the spherical
+/// lower bound stays positive) never prune an exact match.
+pub(crate) const PRUNE_EPS_M: f64 = 1e-6;
+
 /// Whether a lower bound `lb` (in metres) proves all unseen candidates exceed `max_metres`.
 #[inline]
 pub(crate) fn exceeds_max_metres(lb: f64, max_metres: Option<(f64, bool)>) -> bool {
     match max_metres {
-        Some((lim, incl)) => lb > lim || (!incl && lb >= lim),
+        Some((lim, incl)) => {
+            if lim < 0.0 || (lim == 0.0 && !incl) {
+                return true;
+            }
+            let cutoff = lim + PRUNE_EPS_M;
+            cutoff.is_finite() && lb > cutoff
+        }
         None => false,
     }
 }

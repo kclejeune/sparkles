@@ -1206,6 +1206,26 @@ impl GeoView {
             .map_or(0, |t| t.num_levels() as u32)
     }
 
+    /// Whether every indexed envelope in the base tree, overlay tree, and tail lies
+    /// within standard WGS 84 geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+    pub(crate) fn all_in_wgs84_bounds(&self) -> bool {
+        let tree_ok = |t: &Option<PackedTree>| {
+            t.as_ref().is_none_or(|pt| {
+                let tr = pt.tree();
+                wgs84_box_in_bounds(tr.bbox(tr.root()).map(f64::from))
+            })
+        };
+        let Some(base) = self.usable() else {
+            return false;
+        };
+        tree_ok(&base.tree)
+            && tree_ok(&self.overlay.tree)
+            && self
+                .tail
+                .iter()
+                .all(|r| wgs84_box_in_bounds(r.entry.bbox84()))
+    }
+
     /// The view of a transaction's uncommitted changes, which the index does not cover.
     pub fn for_txn(&self) -> GeoView {
         GeoView {

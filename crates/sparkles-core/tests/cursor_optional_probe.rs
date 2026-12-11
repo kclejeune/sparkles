@@ -315,34 +315,44 @@ fn cursor_left_join_optional_probe_respects_cancellation_and_memory_budget() {
          }} LIMIT 2500"
     );
 
-    // 1. Cancellation refusal.
-    let cancel = Arc::new(AtomicBool::new(true));
-    let cancel_err = match query_cursor(
+    // 1. Mid-scan cancellation refusal: start uncancelled, enter optional-probe and yield
+    // a first batch, then trigger cancellation before the probe continues.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let sparkles_core::sparql::QueryExecution::Select(mut cur) = query_cursor(
         s.snapshot(),
         &q,
         &QueryOptions {
-            cancel: Some(cancel),
+            cancel: Some(cancel.clone()),
             no_cache: true,
             ..Default::default()
         },
-        &CursorOptions::default(),
-    ) {
-        Err(e) => e,
-        Ok(QueryExecution::Select(mut cur)) => loop {
-            match cur.next_batch() {
-                Err(e) => break e,
-                Ok(Some(_)) => continue,
-                Ok(None) => panic!("expected Cancelled error, cursor completed"),
-            }
+        &CursorOptions {
+            batch_rows: 16,
+            ..Default::default()
         },
-        Ok(other) => panic!("expected Select cursor, got {:?}", other.kind()),
+    )
+    .unwrap() else {
+        panic!("expected Select cursor");
+    };
+    let first = cur
+        .next_batch()
+        .expect("first batch before cancellation")
+        .expect("at least one batch");
+    assert!(!first.is_empty());
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel_err = loop {
+        match cur.next_batch() {
+            Err(e) => break e,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("expected Cancelled error, cursor completed"),
+        }
     };
     assert!(
         matches!(cancel_err, Error::Cancelled),
         "expected Cancelled, got {cancel_err:?}"
     );
 
-    // 2. Tight memory budget refusal during optional-probe batch growth.
+    // 2. Tight memory budget refusal during optional-probe batch growth (without spill).
     let mem_err = match query_cursor(
         s.snapshot(),
         &q,
@@ -373,4 +383,208 @@ fn cursor_left_join_optional_probe_respects_cancellation_and_memory_budget() {
         }
         other => panic!("expected Memory BudgetExceeded, got {other:?}"),
     }
+}
+
+#[test]
+fn cursor_optional_probe_enforces_tight_budget_and_spills_during_filter_probes() {
+    // Regression (P1-4): optional-probe must keep a live OwnedCharge covering actual Vec
+    // capacities in the query memory ledger THROUGH `filter_probes`, so a hot probe key
+    // whose raw table + filter scratch exceeds `max_memory_bytes` either refuses (without
+    // spill) or falls back cleanly to a spilling hash LeftJoin (with spill enabled).
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:Hot rdfs:subClassOf ex:Root .\n",
+    );
+    // Give ex:Hot 1500 non-matching French labels (1500 * 2 * 8 = 24 KB raw columns,
+    // capacity = 2048 * 16 = 32 KB) plus 5 matching English labels, and 4000 noise labels
+    // so optional-probe is planned. The filter `FILTER(LANG(?label) = "en")` decodes the
+    // distinct labels on top of the live probe table charge.
+    for i in 0..1500 {
+        ttl.push_str(&format!(
+            "ex:Hot rdfs:label \"Etiquette longue numero {i:05} pour tester le budget\"@fr .\n"
+        ));
+    }
+    for i in 0..5 {
+        ttl.push_str(&format!("ex:Hot rdfs:label \"English {i}\"@en .\n"));
+    }
+    for i in 0..4000 {
+        ttl.push_str(&format!("ex:other{i:04} rdfs:label \"Other {i}\"@en .\n"));
+    }
+    load(&s, &ttl);
+
+    let q = format!(
+        "{P}SELECT ?sub ?label WHERE {{ \
+         ?sub rdfs:subClassOf+ ex:Root . \
+         OPTIONAL {{ ?sub rdfs:label ?label . FILTER(LANG(?label) = \"en\") }} \
+         }} ORDER BY ?sub ?label"
+    );
+    let (eager_rows, _) = run_mode(
+        &s,
+        "SELECT ?sub ?label WHERE { \
+         ?sub rdfs:subClassOf+ ex:Root . \
+         OPTIONAL { ?sub rdfs:label ?label . FILTER(LANG(?label) = \"en\") } \
+         } ORDER BY ?sub ?label",
+        ExecutionMode::Eager,
+        64,
+    );
+    assert_eq!(eager_rows.len(), 5);
+
+    // Tight budget (48 KB): enough for the raw 32 KB probe table capacity, too tight once
+    // `filter_probes` decodes the 1505 distinct label strings on top of the live charge!
+    // Without spill, must refuse with Memory BudgetExceeded.
+    let no_spill_err = match query_cursor(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            max_memory_bytes: Some(48 * 1024),
+            no_cache: true,
+            ..Default::default()
+        },
+        &CursorOptions {
+            batch_rows: 16,
+            ..Default::default()
+        },
+    ) {
+        Err(e) => e,
+        Ok(QueryExecution::Select(mut cur)) => loop {
+            match cur.next_batch() {
+                Err(e) => break e,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("expected Memory BudgetExceeded during filter_probes"),
+            }
+        },
+        Ok(other) => panic!("expected Select cursor, got {:?}", other.kind()),
+    };
+    assert!(
+        matches!(
+            no_spill_err,
+            Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded without spill, got {no_spill_err:?}"
+    );
+
+    // With spill enabled at the same tight budget (enough for spill buffers, tighter than
+    // in-memory optional-probe + filter_probes), must fall back cleanly and match eager.
+    let spill_dir = tempfile::tempdir().unwrap();
+    let spill = sparkles_core::spill::Spill::open(&sparkles_core::spill::SpillOptions {
+        dir: spill_dir.path().to_path_buf(),
+        max_bytes: 64 << 20,
+        query_bytes: 64 << 20,
+        min_free_bytes: 0,
+        encrypted: false,
+    })
+    .unwrap();
+    let cur = query_cursor(
+        s.snapshot(),
+        &q,
+        &QueryOptions {
+            max_memory_bytes: Some(96 * 1024),
+            spill: Some(spill.clone()),
+            no_cache: true,
+            ..Default::default()
+        },
+        &CursorOptions {
+            batch_rows: 16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let QueryExecution::Select(mut cur) = cur else {
+        panic!("expected Select cursor");
+    };
+    let mut got = Vec::new();
+    while let Some(batch) = cur.next_batch().unwrap() {
+        for i in 0..batch.len() {
+            let row = batch.row(i).unwrap();
+            got.push(
+                row.values()
+                    .iter()
+                    .map(|t| t.as_ref().map_or("UNDEF".to_string(), ToString::to_string))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            );
+        }
+    }
+    assert_eq!(got, eager_rows);
+    assert_eq!(spill.reserved_bytes(), 0);
+}
+
+#[test]
+fn topk_left_join_pushdown_skips_observable_secondary_sort_key() {
+    // Regression (P1-3): `push_topk_into_left_join` must not push TopK below `LeftJoin`
+    // when a secondary sort key contains an observable expression like `se:cacheRm(...)`.
+    use oxrdf::{Literal, Term};
+    use sparkles_core::sparql::svccache::{Parts, Rows, Slice, key};
+
+    let s = Store::in_memory(StoreOptions::default());
+    let snap0 = s.snapshot();
+    let cache_key = key("", "http://example.org/sparql", "?s ?p ?o .", &[]);
+    snap0.results.service.put(
+        cache_key.clone(),
+        Parts::of("", "http://example.org/sparql", "?s ?p ?o ."),
+        Slice::ALL,
+        Arc::new(Rows {
+            vars: vec!["x".into()],
+            rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+        }),
+    );
+    let entry_id = snap0
+        .results
+        .service
+        .list("")
+        .into_iter()
+        .next()
+        .expect("seeded service cache entry")
+        .id;
+    assert!(snap0.results.service.get(&cache_key, Slice::ALL).is_some());
+
+    // Subjects A..E under ex:Root; under DESC(?sub) LIMIT 2, ex:A is OUTSIDE top 2,
+    // so pushing TopK into the left side would drop ex:A before evaluating `se:cacheRm(?id)`.
+    let ttl = format!(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         ex:A rdfs:subClassOf ex:Root ; ex:cid {entry_id} .\n\
+         ex:B rdfs:subClassOf ex:Root ; ex:cid 999999 .\n\
+         ex:C rdfs:subClassOf ex:Root ; ex:cid 999999 .\n\
+         ex:D rdfs:subClassOf ex:Root ; ex:cid 999999 .\n\
+         ex:E rdfs:subClassOf ex:Root ; ex:cid 999999 .\n"
+    );
+    load(&s, &ttl);
+    let snap = s.snapshot();
+
+    let q = format!(
+        "{P}PREFIX se: <http://jena.apache.org/service-enhancer#> \
+         SELECT ?sub ?cid WHERE {{ \
+           ?sub rdfs:subClassOf+ ex:Root . \
+           OPTIONAL {{ ?sub ex:cid ?cid }} \
+         }} ORDER BY DESC(?sub) se:cacheRm(?cid) LIMIT 2"
+    );
+    let res = query(
+        snap.clone(),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            service_cache_mgmt: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.table().len(), 2);
+    // Verify no pushed TopK/OrderBy sits inside the LeftJoin's left child.
+    fn count_order_by(p: &PlanInfo) -> usize {
+        usize::from(matches!(p.operator.as_str(), "OrderBy" | "TopK"))
+            + p.children.iter().map(count_order_by).sum::<usize>()
+    }
+    assert_eq!(
+        count_order_by(res.plan()),
+        1,
+        "must not push TopK into LeftJoin when secondary sort key calls se:cacheRm: {:#?}",
+        res.plan()
+    );
+    assert!(
+        snap.results.service.get(&cache_key, Slice::ALL).is_none(),
+        "se:cacheRm(?cid) in secondary sort key must execute for rows outside top-k"
+    );
 }

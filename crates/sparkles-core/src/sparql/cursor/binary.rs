@@ -1058,10 +1058,10 @@ impl Binary {
             return Ok(self.spill.is_none());
         }
         let start = Instant::now();
-        let probed_table = {
+        let (probed_table, charge) = {
             let st = self.opt_probe.as_mut().expect("active optional probe");
             match st.plan.probe_keys(ctx, &keys, &mut st.stats) {
-                Ok(t) => t,
+                Ok(pair) => pair,
                 Err(error) if spills(ctx, &error) => {
                     drop(keys);
                     drop(key_charge);
@@ -1076,28 +1076,6 @@ impl Binary {
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         drop(keys);
         drop(key_charge);
-        let bytes = match super::capacity_bytes_checked(ctx, &probed_table) {
-            Ok(b) => b,
-            Err(error) if spills(ctx, &error) => {
-                drop(probed_table);
-                self.opt_probe = None;
-                self.set_probe(Some(probe_buf));
-                self.build(ctx, children, options)?;
-                return Ok(self.spill.is_none());
-            }
-            Err(error) => return Err(error),
-        };
-        let charge = match OwnedCharge::new(ctx, bytes) {
-            Ok(c) => c,
-            Err(error) if spills(ctx, &error) => {
-                drop(probed_table);
-                self.opt_probe = None;
-                self.set_probe(Some(probe_buf));
-                self.build(ctx, children, options)?;
-                return Ok(self.spill.is_none());
-            }
-            Err(error) => return Err(error),
-        };
         let matched = probed_table.len;
         let probed_buf = Buffer {
             table: probed_table,

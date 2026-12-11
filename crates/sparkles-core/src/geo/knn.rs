@@ -266,11 +266,13 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
                 if beyond_max {
                     return Ok(false);
                 }
-                // no row after this one is nearer than `bound`
+                // no row after this one is nearer than `bound` (allowing for geodesic vs
+                // spherical tiny-angle rounding)
                 let proven = best.len() >= need
-                    && best
-                        .peek()
-                        .is_some_and(|m| m.0 < bound / spec.metres_per_unit);
+                    && best.peek().is_some_and(|m| {
+                        bound > search::PRUNE_EPS_M
+                            && m.0 < (bound - search::PRUNE_EPS_M) / spec.metres_per_unit
+                    });
                 Ok(!proven)
             },
         )?;
@@ -1574,9 +1576,7 @@ fn spatial_knn_join_inner(
                             on_poll("tree", steps);
                             ctx.check()?;
                         }
-                        if let Some((lim, incl)) = spec.max_metres
-                            && (lb_m > lim || (!incl && lb_m >= lim && lb_m > 0.0))
-                        {
+                        if search::exceeds_max_metres(lb_m, spec.max_metres) {
                             break;
                         }
                         match top.cutoff() {
@@ -1652,9 +1652,7 @@ fn spatial_knn_join_inner(
                             let top_bytes = top.bytes_estimate();
                             for ch in tr.children(pos) {
                                 let clb = bound.of_box(tr.bbox(ch));
-                                if let Some((lim, incl)) = spec.max_metres
-                                    && (clb > lim || (!incl && clb >= lim && clb > 0.0))
-                                {
+                                if search::exceeds_max_metres(clb, spec.max_metres) {
                                     continue;
                                 }
                                 if let Some(cm) = cutoff_m

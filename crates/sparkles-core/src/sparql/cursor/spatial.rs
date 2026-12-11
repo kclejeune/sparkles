@@ -652,7 +652,10 @@ impl SpatialKnn {
                         crate::geo::search::exceeds_max_metres(st.current_bound, spec.max_metres)
                             || (st.best.len() >= need
                                 && st.best.peek().is_some_and(|m| {
-                                    m.0 < st.current_bound / spec.metres_per_unit
+                                    st.current_bound > crate::geo::search::PRUNE_EPS_M
+                                        && m.0
+                                            < (st.current_bound - crate::geo::search::PRUNE_EPS_M)
+                                                / spec.metres_per_unit
                                 }));
                     if proven {
                         Self::finalize(

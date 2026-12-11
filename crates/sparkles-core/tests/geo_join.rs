@@ -1445,3 +1445,128 @@ fn knn_max_radius_antimeridian_polar_projected_and_edge_scopes() {
     assert_eq!(fast.table().len(), 1);
     assert!(rows(&fast)[0].starts_with("big "));
 }
+
+#[test]
+fn knn_max_radius_zero_preserves_geodesic_tiny_separation_match() {
+    // Regression (P0-1): GeographicLib rounds POINT(0 0) vs POINT(1e-18 0) to 0.0 m
+    // while the spherical lower bound stays positive (> 0), so FILTER(?d <= 0) must
+    // apply a conservative outward rounding allowance and never prune the match.
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:tiny geo:asWKT \"POINT(1e-18 0)\"^^geo:wktLiteral .\n",
+    );
+    for i in 0..300 {
+        let lon = 1.0 + f64::from(i) * 0.05;
+        ttl.push_str(&format!(
+            "ex:far{i} geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    let q = "SELECT ?g ?d { ?g geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             FILTER(?d <= 0) } ORDER BY ?d LIMIT 10";
+    let fast = run(&snap, q, &opts(true));
+    let slow = run(&snap, q, &opts(false));
+    assert_eq!(rows(&fast), rows(&slow));
+    assert_eq!(fast.table().len(), 1);
+    assert!(rows(&fast)[0].starts_with("tiny "));
+    let knn = find(fast.plan(), "SpatialKnn").expect("radius-bounded SpatialKnn");
+    assert!(
+        knn.description.contains("<= 0m"),
+        "expected 0m bound in description: {}",
+        knn.description
+    );
+
+    // Streaming cursor path must agree with eager and spatial_knn=false.
+    let sparkles_core::sparql::QueryExecution::Select(mut cur) =
+        sparkles_core::sparql::query_cursor(
+            snap,
+            &format!("{P}{q}"),
+            &opts(true),
+            &sparkles_core::sparql::CursorOptions::default(),
+        )
+        .unwrap()
+    else {
+        panic!("expected Select cursor");
+    };
+    let mut cur_rows = 0usize;
+    while let Some(batch) = cur.next_batch().unwrap() {
+        cur_rows += batch.len();
+    }
+    assert_eq!(cur_rows, 1);
+}
+
+#[test]
+fn knn_does_not_prune_observable_cache_rm_in_template() {
+    // Regression (P1-3): KNN / radius pruning must not bypass observable side-effecting
+    // expressions such as `BIND(se:cacheRm(?id) AS ?removed)` in the template subtree.
+    use oxrdf::Literal;
+    use sparkles_core::sparql::svccache::{Parts, Rows, Slice, key};
+    use std::sync::Arc;
+
+    let s = Store::in_memory(StoreOptions::default());
+    let snap0 = s.snapshot();
+    let cache_key = key("", "http://example.org/sparql", "?s ?p ?o .", &[]);
+    snap0.results.service.put(
+        cache_key.clone(),
+        Parts::of("", "http://example.org/sparql", "?s ?p ?o ."),
+        Slice::ALL,
+        Arc::new(Rows {
+            vars: vec!["x".into()],
+            rows: vec![vec![Some(Term::Literal(Literal::from(1i64)))]],
+        }),
+    );
+    let entry_id = snap0
+        .results
+        .service
+        .list("")
+        .into_iter()
+        .next()
+        .expect("seeded service cache entry")
+        .id;
+    assert!(snap0.results.service.get(&cache_key, Slice::ALL).is_some());
+
+    // Place the target cache entry id on a geometry far outside the 500m filter so KNN
+    // radius pruning would have skipped evaluating `BIND(se:cacheRm(?id) AS ?removed)`.
+    let mut ttl = format!(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:near ex:cid 999999 ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:far_target ex:cid {entry_id} ; geo:asWKT \"POINT(5 5)\"^^geo:wktLiteral .\n"
+    );
+    for i in 0..200 {
+        let lon = 1.0 + f64::from(i) * 0.05;
+        ttl.push_str(&format!(
+            "ex:far{i} ex:cid 999999 ; geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    let q = "PREFIX se: <http://jena.apache.org/service-enhancer#> \
+             SELECT ?g ?d ?removed { \
+               ?g geo:asWKT ?w ; ex:cid ?id . \
+               BIND(se:cacheRm(?id) AS ?removed) \
+               BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+               FILTER(?d <= 500) \
+             } ORDER BY ?d LIMIT 10";
+    let mut qopts = opts(true);
+    qopts.service_cache_mgmt = true;
+    let res = run(&snap, q, &qopts);
+    assert!(
+        find(res.plan(), "SpatialKnn").is_none(),
+        "observable BIND(se:cacheRm(?id) ...) must not plan SpatialKnn: {:#?}",
+        res.plan()
+    );
+    assert_eq!(res.table().len(), 1);
+    assert!(
+        snap.results.service.get(&cache_key, Slice::ALL).is_none(),
+        "se:cacheRm(?id) side effect on far row must still run"
+    );
+}
