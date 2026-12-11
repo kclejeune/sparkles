@@ -4981,6 +4981,97 @@ fn partners_rf(ix: &Index, st: &State, t: Role, allow_uncarried: bool) -> Vec<(E
     out
 }
 
+/// Streams every successor term `e` with a role below `t` and its borrowed premise
+/// `(body, head, without)` directly to `cb` with zero intermediate heap allocation, billing
+/// raw scans to `meter`. Returns `Ok(true)` if finished, `Ok(false)` if `cb` returned
+/// `false`, or `Err(())` if `meter` stopped.
+#[allow(clippy::too_many_arguments)]
+fn for_each_partner_rf_metered<S: Sink>(
+    ix: &Index,
+    st: &State,
+    t: Role,
+    allow_uncarried: bool,
+    meter: &Meter,
+    out: &mut S,
+    mut cb: impl FnMut(Ex, &[Lit], &[Lit], Option<Lit>, &mut S) -> bool,
+) -> Result<bool, ()> {
+    let dx = dix(ix);
+    if !allow_uncarried && (t < dx.base && !dx.reaches(t) && !dx.counting || !dx.carries(t)) {
+        return Ok(true);
+    }
+    let is_unit_below = |e: Ex| -> bool {
+        t < dx.base
+            && st.subs.contains(&e)
+            && role_of(ix, e).is_some_and(|r| ix.roles.sub(r, t))
+            && into_nominal(ix, e).is_none()
+    };
+    if t < dx.base {
+        let below = dx.below.get(t as usize).map_or(&[][..], |v| v.as_slice());
+        if below.len() <= st.subs.len() {
+            for &e in below {
+                if !meter.read_mut(1, out) {
+                    return Err(());
+                }
+                if st.subs.contains(&e)
+                    && into_nominal(ix, e).is_none()
+                    && !cb(e, &[], &[], None, out)
+                {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for &e in &st.subs {
+                if !meter.read_mut(1, out) {
+                    return Err(());
+                }
+                if role_of(ix, e).is_some_and(|r| ix.roles.sub(r, t))
+                    && into_nominal(ix, e).is_none()
+                    && !cb(e, &[], &[], None, out)
+                {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    if let Some(d) = dl(st) {
+        for (&s, v) in &d.store.by_rl {
+            if !meter.read_mut(1, out) {
+                return Err(());
+            }
+            if !dx.sub(ix, s, t) {
+                continue;
+            }
+            for &i in v {
+                if !meter.read_mut(1, out) {
+                    return Err(());
+                }
+                if d.store.is_dead(i as usize) {
+                    continue;
+                }
+                let Some(max_opt) = d.store.max_of_metered(
+                    i,
+                    |n| meter.read_mut(n, out),
+                    |l| l.kind() == RL && l.atom() == s,
+                ) else {
+                    return Err(());
+                };
+                let Some(l) = max_opt else {
+                    continue;
+                };
+                let f = l.fun();
+                if is_unit_below(f) {
+                    continue;
+                }
+                let cl = &d.store.clauses[i as usize].c;
+                if !cb(f, cl.body(), cl.head(), Some(l), out) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether cautious, non-counting, unrooted virtual universal-over-Skolem premises are active
 /// for this run.
 #[inline]
@@ -5192,6 +5283,65 @@ fn virt_record_ineligible_holder<S: Sink>(
         return false;
     }
     true
+}
+
+/// Streams eager fallback conclusions `F(e, filler)` for an ineligible universal holder
+/// `(t, filler, prem)` over every live role premise below `t`, billing raw scans to the work
+/// meter and admitting every conclusion via [`Found::push_admitted`] with zero intermediate
+/// snapshot allocation.
+#[allow(clippy::too_many_arguments)]
+fn virt_materialize_ineligible_holder<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    t: Role,
+    filler: Ex,
+    prem: &Side,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> bool {
+    let meter = Meter::new(Bill::Work);
+    let res = for_each_partner_rf_metered(
+        ix,
+        st,
+        t,
+        false,
+        &meter,
+        guard,
+        |e, pb, ph, without, guard| {
+            let add = Lit::f(e, filler);
+            let Some(bytes) = side_parts_bytes(prem, pb, ph, without, Some(add)) else {
+                guard.speculative_overflow();
+                return false;
+            };
+            if !found.push_admitted(
+                bytes,
+                || merge_parts(prem, pb, ph, without, Some(add)),
+                guard,
+            ) {
+                return false;
+            }
+            guard
+                .dl()
+                .virt_stats
+                .materialized_f
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        },
+    );
+    match res {
+        Ok(true) => {
+            if !finish_virt_meter(meter, guard) {
+                mark_interrupted(st);
+                return false;
+            }
+            true
+        }
+        Ok(false) | Err(()) => {
+            let _ = finish_virt_meter(meter, guard);
+            mark_interrupted(st);
+            false
+        }
+    }
 }
 
 /// Records an ineligible role clause (`Λ ≠ ∅` or non-`X` body) so future eligible universal
@@ -5874,20 +6024,41 @@ fn for_each_partner_succ_virt_metered<S: Sink>(
     true
 }
 
-/// Returns the `j`-th need literal of `c` in non-counting `pred` without borrowing `c` across
-/// partner scans.
-#[inline]
-fn pred_need_at(c: &Clause, target_idx: usize, f: Ex, single_ry: Option<Role>) -> Lit {
-    let mut idx = 0usize;
-    for &l in c.body() {
-        if l.kind() == X {
-            if idx == target_idx {
-                return Lit::f(f, l.atom());
-            }
-            idx += 1;
+/// Visits each need `(need_idx, lit)` of clause `cid` in a single linear forward pass
+/// without holding a borrow of `guard.dl().table` across `cb`, billing each body literal
+/// read (and optional `single_ry`) to `meter`. Returns `false` if `meter` stops; otherwise
+/// `true` (even if `cb` stops early).
+#[allow(clippy::too_many_arguments)]
+fn for_each_virt_need_metered<S: Sink>(
+    cid: u32,
+    c_body_len: usize,
+    f: Ex,
+    single_ry: Option<Role>,
+    meter: &Meter,
+    guard: &mut Guard<'_, S>,
+    mut cb: impl FnMut(usize, Lit, &mut Guard<'_, S>) -> bool,
+) -> bool {
+    let mut j = 0usize;
+    for bi in 0..c_body_len {
+        if !meter.read_mut(1, guard) {
+            return false;
         }
+        let l = guard.dl().table.get(cid).body()[bi];
+        if l.kind() != X {
+            continue;
+        }
+        if !cb(j, Lit::f(f, l.atom()), guard) {
+            return true;
+        }
+        j += 1;
     }
-    Lit::rl(f, single_ry.expect("valid need index"))
+    if let Some(r) = single_ry {
+        if !meter.read_mut(1, guard) {
+            return false;
+        }
+        let _ = cb(j, Lit::rl(f, r), guard);
+    }
+    true
 }
 
 /// Finds the smallest existential restriction `e >= start_f` reaching successor `v`, billing
@@ -6068,6 +6239,12 @@ fn drain_virt_replay_step<S: Sink>(
                         let cids = d.virt.as_deref().unwrap().demands[&(v, b)].as_slice();
                         let limit = demand_len.min(cids.len());
                         for &cid in &cids[..limit] {
+                            if !meter.read_mut(1, found_guard) {
+                                drop(combined);
+                                found.set_extra_bytes(0);
+                                found_guard.release_to(found.held_bytes());
+                                return false;
+                            }
                             found_guard
                                 .dl()
                                 .virt_stats
@@ -12907,29 +13084,18 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
         if use_virt {
             if c != TOP && t < dx.base && dx.reaches(t) && dx.carries(t) {
                 if c == BOTTOM {
-                    if !virt_record_ineligible_holder(st, t, c, None, &mut found_guard) {
+                    if !virt_record_ineligible_holder(st, t, c, None, &mut found_guard)
+                        || !virt_materialize_ineligible_holder(
+                            ix,
+                            st,
+                            t,
+                            c,
+                            &unit,
+                            &mut found,
+                            &mut found_guard,
+                        )
+                    {
                         return;
-                    }
-                    for (e, prems) in partners_rf(ix, st, t, false) {
-                        let add = Lit::f(e, c);
-                        for p in prems {
-                            let Some(bytes) = side_parts_bytes(&p, &[], &[], None, Some(add))
-                            else {
-                                found_guard.speculative_overflow();
-                                mark_interrupted(st);
-                                return;
-                            };
-                            if !found.push_admitted(bytes, || with_exact(&p, add), &mut found_guard)
-                            {
-                                mark_interrupted(st);
-                                return;
-                            }
-                            found_guard
-                                .dl()
-                                .virt_stats
-                                .materialized_f
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
                     }
                 } else if !virt_on_holder(
                     ix,
@@ -17281,7 +17447,84 @@ fn pred<S: Sink>(
 
     // Pass 0 (zero allocations): validate clause, count `ground_len`, `head_len`, `need_len`,
     // and check whether `fixed` fits at least one body place.
-    let (ground_len, head_len, need_len, single_ry, c_head_len) = {
+    let virt = virt_univ_enabled(dx, guard);
+    let (ground_len, head_len, need_len, single_ry, c_body_len, c_head_len, first_fit_k) = if virt {
+        let pass0_meter = Meter::new(Bill::Work);
+        let (c_body_len, c_head_len) = {
+            let c = guard.dl().table.get(cid);
+            (c.body().len(), c.head().len())
+        };
+        let f_role = role_of(ix, f);
+        let mut x_count = 0usize;
+        let mut ry_count = 0usize;
+        let mut first_fit_k = None;
+        for bi in 0..c_body_len {
+            if !pass0_meter.read_mut(1, guard) {
+                let _ = finish_virt_meter(pass0_meter, guard);
+                return false;
+            }
+            let l = guard.dl().table.get(cid).body()[bi];
+            match l.kind() {
+                X => {
+                    if first_fit_k.is_none()
+                        && let Some((p, _)) = fixed
+                        && fits(Lit::f(f, l.atom()), p)
+                    {
+                        first_fit_k = Some(x_count);
+                    }
+                    x_count += 1;
+                }
+                RY => {
+                    ry_count += 1;
+                    if f_role.is_none_or(|r| !ix.roles.sub(r, l.atom())) {
+                        return finish_virt_meter(pass0_meter, guard);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let single_ry = if ry_count > 0 { f_role } else { None };
+        if first_fit_k.is_none()
+            && let Some((p, _)) = fixed
+            && let Some(r) = single_ry
+            && fits(Lit::rl(f, r), p)
+        {
+            first_fit_k = Some(x_count);
+        }
+        if fixed.is_some() && first_fit_k.is_none() {
+            return finish_virt_meter(pass0_meter, guard);
+        }
+        let need_len = x_count + usize::from(single_ry.is_some());
+        let mut head_len = 0usize;
+        for hi in 0..c_head_len {
+            if !pass0_meter.read_mut(1, guard) {
+                let _ = finish_virt_meter(pass0_meter, guard);
+                return false;
+            }
+            let (kind, is_xy) = {
+                let dl = guard.dl();
+                let l = dl.table.get(cid).head()[hi];
+                (l.kind(), l.kind() == XL && xy(&dl.lits, l))
+            };
+            match kind {
+                Y | RY => head_len += 1,
+                XL if is_xy => head_len += 1,
+                _ => return finish_virt_meter(pass0_meter, guard),
+            }
+        }
+        if !finish_virt_meter(pass0_meter, guard) {
+            return false;
+        }
+        (
+            0usize,
+            head_len,
+            need_len,
+            single_ry,
+            c_body_len,
+            c_head_len,
+            first_fit_k,
+        )
+    } else {
         let dl = guard.dl();
         let lits = &dl.lits;
         let c = dl.table.get(cid);
@@ -17318,29 +17561,37 @@ fn pred<S: Sink>(
             } else {
                 usize::from(single_ry.is_some())
             };
+        let mut first_fit_k = None;
         if let Some((p, _)) = fixed {
-            let mut any_fit = false;
+            let mut idx = 0usize;
             for &l in c.body() {
-                if l.kind() == X && fits(Lit::f(f, l.atom()), p) {
-                    any_fit = true;
-                    break;
+                if l.kind() == X {
+                    if fits(Lit::f(f, l.atom()), p) {
+                        first_fit_k = Some(idx);
+                        break;
+                    }
+                    idx += 1;
                 }
             }
-            if !any_fit {
+            if first_fit_k.is_none() {
                 if dx.counting {
+                    let mut idx = x_count;
                     for &l in c.body() {
-                        if l.kind() == RY && fits(Lit::rl(f, l.atom()), p) {
-                            any_fit = true;
-                            break;
+                        if l.kind() == RY {
+                            if fits(Lit::rl(f, l.atom()), p) {
+                                first_fit_k = Some(idx);
+                                break;
+                            }
+                            idx += 1;
                         }
                     }
                 } else if let Some(r) = single_ry
                     && fits(Lit::rl(f, r), p)
                 {
-                    any_fit = true;
+                    first_fit_k = Some(x_count);
                 }
             }
-            if !any_fit {
+            if first_fit_k.is_none() {
                 return true;
             }
         }
@@ -17389,7 +17640,15 @@ fn pred<S: Sink>(
                 _ => return true,
             }
         }
-        (ground_len, head_len, need_len, single_ry, c.head().len())
+        (
+            ground_len,
+            head_len,
+            need_len,
+            single_ry,
+            c.body().len(),
+            c.head().len(),
+            first_fit_k,
+        )
     };
 
     let Some(base_bytes) = side_exact_bytes(ground_len, head_len) else {
@@ -17446,7 +17705,6 @@ fn pred<S: Sink>(
                       found: &mut Found,
                       guard: &mut Guard<'_, S>|
      -> bool {
-        let virt = virt_univ_enabled(dx, guard);
         let virt_meter = Meter::new(Bill::Work);
         // Pred usually has only a few needs. Keep their counts from the admission
         // pass so exact-capacity allocation need not walk their postings again.
@@ -17462,77 +17720,84 @@ fn pred<S: Sink>(
             let mut overflow = false;
             let mut stopped = false;
             if virt {
-                for j in 0..need_len {
-                    let mut count = 0usize;
-                    let mut sides_bytes = 0usize;
-                    if let Some((k, side)) = fixed_place
-                        && j == k
-                    {
-                        count = 1;
-                        let Some(b) = side_exact_bytes(side.0.len(), side.1.len()) else {
-                            overflow = true;
-                            break;
-                        };
-                        sides_bytes = b;
-                    } else {
-                        let n = {
-                            let c = guard.dl().table.get(cid);
-                            pred_need_at(c, j, f, single_ry)
-                        };
-                        let mut acc = |b1: &[Lit],
-                                       b2: &[Lit],
-                                       ph: &[Lit],
-                                       without: Option<Lit>,
-                                       _: bool|
-                         -> bool {
-                            let Some(sb) = side_two_body_bytes(b1, b2, ph, without, None)
-                                .and_then(|b| sides_bytes.checked_add(b))
-                            else {
-                                overflow = true;
-                                return false;
-                            };
-                            let Some(nc) = count.checked_add(1) else {
-                                overflow = true;
-                                return false;
-                            };
-                            count = nc;
-                            sides_bytes = sb;
-                            true
-                        };
-                        if !for_each_partner_succ_virt_metered(
-                            ix,
-                            dx,
-                            st,
-                            n,
-                            &virt_meter,
-                            guard,
-                            &mut acc,
-                        ) && !overflow
+                if !for_each_virt_need_metered(
+                    cid,
+                    c_body_len,
+                    f,
+                    single_ry,
+                    &virt_meter,
+                    guard,
+                    |j, n, guard| {
+                        let mut count = 0usize;
+                        let mut sides_bytes = 0usize;
+                        if let Some((k, side)) = fixed_place
+                            && j == k
                         {
-                            stopped = true;
-                            break;
+                            count = 1;
+                            let Some(b) = side_exact_bytes(side.0.len(), side.1.len()) else {
+                                overflow = true;
+                                return false;
+                            };
+                            sides_bytes = b;
+                        } else {
+                            let mut acc = |b1: &[Lit],
+                                           b2: &[Lit],
+                                           ph: &[Lit],
+                                           without: Option<Lit>,
+                                           _: bool|
+                             -> bool {
+                                let Some(sb) = side_two_body_bytes(b1, b2, ph, without, None)
+                                    .and_then(|b| sides_bytes.checked_add(b))
+                                else {
+                                    overflow = true;
+                                    return false;
+                                };
+                                let Some(nc) = count.checked_add(1) else {
+                                    overflow = true;
+                                    return false;
+                                };
+                                count = nc;
+                                sides_bytes = sb;
+                                true
+                            };
+                            if !for_each_partner_succ_virt_metered(
+                                ix,
+                                dx,
+                                st,
+                                n,
+                                &virt_meter,
+                                guard,
+                                &mut acc,
+                            ) && !overflow
+                            {
+                                stopped = true;
+                                return false;
+                            }
+                            if overflow || stopped {
+                                return false;
+                            }
                         }
-                        if overflow || stopped {
-                            break;
+                        if count == 0 {
+                            empty_pos = true;
+                            return false;
                         }
-                    }
-                    if count == 0 {
-                        empty_pos = true;
-                        break;
-                    }
-                    if let Some(saved) = counts.get_mut(j) {
-                        *saved = count;
-                    }
-                    max_list_len = max_list_len.max(count);
-                    let Some(pos_bytes) = count
-                        .checked_mul(size_of::<Side>())
-                        .and_then(|b| b.checked_add(sides_bytes))
-                        .and_then(|b| lists_bytes.checked_add(b))
-                    else {
-                        overflow = true;
-                        break;
-                    };
-                    lists_bytes = pos_bytes;
+                        if let Some(saved) = counts.get_mut(j) {
+                            *saved = count;
+                        }
+                        max_list_len = max_list_len.max(count);
+                        let Some(pos_bytes) = count
+                            .checked_mul(size_of::<Side>())
+                            .and_then(|b| b.checked_add(sides_bytes))
+                            .and_then(|b| lists_bytes.checked_add(b))
+                        else {
+                            overflow = true;
+                            return false;
+                        };
+                        lists_bytes = pos_bytes;
+                        true
+                    },
+                ) {
+                    stopped = true;
                 }
             } else {
                 let c = guard.dl().table.get(cid);
@@ -17736,16 +18001,20 @@ fn pred<S: Sink>(
         let mut lists = Vec::with_capacity(need_len);
         let mut stopped = false;
         if virt {
-            for j in 0..need_len {
-                if let Some((k, side)) = fixed_place
-                    && j == k
-                {
-                    lists.push(vec![(side.0.clone(), side.1.clone())]);
-                } else {
-                    let n = {
-                        let c = guard.dl().table.get(cid);
-                        pred_need_at(c, j, f, single_ry)
-                    };
+            if !for_each_virt_need_metered(
+                cid,
+                c_body_len,
+                f,
+                single_ry,
+                &virt_meter,
+                guard,
+                |j, n, guard| {
+                    if let Some((k, side)) = fixed_place
+                        && j == k
+                    {
+                        lists.push(vec![(side.0.clone(), side.1.clone())]);
+                        return true;
+                    }
                     let count = counts.get(j).copied().unwrap_or_else(|| {
                         let mut count = 0usize;
                         if !for_each_partner_succ_virt_metered(
@@ -17765,7 +18034,7 @@ fn pred<S: Sink>(
                         count
                     });
                     if stopped {
-                        break;
+                        return false;
                     }
                     let mut v = Vec::with_capacity(count);
                     let mut virt_hits = 0usize;
@@ -17785,7 +18054,7 @@ fn pred<S: Sink>(
                         },
                     ) {
                         stopped = true;
-                        break;
+                        return false;
                     }
                     if virt_hits > 0 {
                         guard
@@ -17795,7 +18064,10 @@ fn pred<S: Sink>(
                             .fetch_add(virt_hits, Ordering::Relaxed);
                     }
                     lists.push(v);
-                }
+                    true
+                },
+            ) {
+                stopped = true;
             }
         } else {
             let c = guard.dl().table.get(cid);
@@ -17947,6 +18219,11 @@ fn pred<S: Sink>(
 
     match fixed {
         None => emit_place(None, found, guard),
+        Some((_, side)) if !dx.counting => emit_place(
+            Some((first_fit_k.expect("validated in pass 0"), side)),
+            found,
+            guard,
+        ),
         Some((p, side)) => {
             for k in 0..need_len {
                 let mut matches_k = false;
@@ -17965,9 +18242,6 @@ fn pred<S: Sink>(
                 }
                 if !emit_place(Some((k, side)), found, guard) {
                     return false;
-                }
-                if !dx.counting {
-                    break;
                 }
             }
             true
@@ -18832,41 +19106,22 @@ fn process<S: Sink>(
                                 ) {
                                     return;
                                 }
-                            } else {
-                                if !virt_record_ineligible_holder(
-                                    st,
-                                    t,
-                                    x,
-                                    Some((id, d)),
-                                    &mut found_guard,
-                                ) {
-                                    return;
-                                }
-                                for (e, qs) in partners_rf(ix, st, t, false) {
-                                    let add = Lit::f(e, x);
-                                    for q in qs {
-                                        let Some(bytes) =
-                                            side_parts_bytes(&prem, &q.0, &q.1, None, Some(add))
-                                        else {
-                                            found_guard.speculative_overflow();
-                                            mark_interrupted(st);
-                                            return;
-                                        };
-                                        if !found.push_admitted(
-                                            bytes,
-                                            || merge_with_exact(&prem, &q, add),
-                                            &mut found_guard,
-                                        ) {
-                                            mark_interrupted(st);
-                                            return;
-                                        }
-                                        found_guard
-                                            .dl()
-                                            .virt_stats
-                                            .materialized_f
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
+                            } else if !virt_record_ineligible_holder(
+                                st,
+                                t,
+                                x,
+                                Some((id, d)),
+                                &mut found_guard,
+                            ) || !virt_materialize_ineligible_holder(
+                                ix,
+                                st,
+                                t,
+                                x,
+                                &prem,
+                                &mut found,
+                                &mut found_guard,
+                            ) {
+                                return;
                             }
                         }
                     } else if !(rooted && x == TOP) {

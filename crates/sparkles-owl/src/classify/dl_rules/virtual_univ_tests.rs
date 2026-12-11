@@ -1498,3 +1498,488 @@ fn end_to_end_stress_parity_and_clause_reduction() {
         eager.stats.dl_stored
     );
 }
+
+/// Regression test for P1-1:
+/// 1. Wide-body `Pred` clause in virtual mode scans linearly and bills literal reads through
+///    the work meter, stopping cleanly under a tight work cap instead of doing unmetered
+///    quadratic work.
+/// 2. Late-holder replay over many role-rejected demands charges each visited demand ID to
+///    the work meter before calling `pred`, stopping mid-loop under a tight work cap.
+#[test]
+fn wide_body_pred_and_role_rejected_replay_respect_work_cap() {
+    // Part 1: wide-body Pred clause `A_0 ∧ ... ∧ A_{W-1} ∧ B -> ⊥` with all `A_k` satisfied
+    // via virtual universals `∀r.A_k` (so Pass 0, Pass 1, and Pass 2 all walk the wide body).
+    const W: usize = 300;
+    let mut it = Interner::new();
+    let r_prop = ObjectProperty::new("urn:test:r");
+    let r = it.role(RoleName::Object(r_prop.clone()));
+    let r_inv = it.role(RoleName::Inverse(r_prop));
+    let other_prop = ObjectProperty::new("urn:test:other_r");
+    let other_r = it.role(RoleName::Object(other_prop.clone()));
+    let other_r_inv = it.role(RoleName::Inverse(other_prop));
+
+    let me = it.class(&cls("P"));
+    let b = it.class(&cls("B"));
+    let u_b = it.node(Node::Forall(r, b));
+    let hg = it.class(&cls("HG"));
+    let g0 = it.class(&cls("G0"));
+    let f0 = it.class(&cls("F0"));
+    let e0 = it.node(Node::Exist(r, f0));
+    let h0 = it.fresh_class();
+
+    let mut atoms = Vec::with_capacity(W);
+    let mut u_atoms = Vec::with_capacity(W);
+    let mut ax = Axioms::default();
+    ax.subs.push((me, TOP));
+    ax.subs.push((hg, u_b));
+    ax.subs.push((g0, e0));
+    for k in 0..W {
+        let a = it.class(&cls(&format!("WideA{k}")));
+        let ua = it.node(Node::Forall(r, a));
+        ax.subs.push((me, ua));
+        atoms.push(a);
+        u_atoms.push(ua);
+    }
+    // Keep `other_r` registered in the index as an unrelated role.
+    let dummy_f = it.class(&cls("DummyF"));
+    let dummy_e = it.node(Node::Exist(other_r, dummy_f));
+    ax.subs.push((me, dummy_e));
+    let _ = (r_inv, other_r_inv);
+
+    let mut hyp_map = FxHashMap::default();
+    hyp_map.insert(e0, h0);
+    ax.dl = Some(Box::new(DlAx {
+        hyp: hyp_map,
+        counting: false,
+        order: false,
+        ..DlAx::default()
+    }));
+    let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+    // Build wide body `[X(A_0), ..., X(A_{W-1}), X(B)] -> ⊥`.
+    let mut wide_body: Vec<Lit> = atoms.iter().map(|&a| Lit::x(a)).collect();
+    wide_body.push(Lit::x(b));
+
+    let run = DlRun::new(false, Default::default());
+    let wide_cid = run.table.push(Clause::new(wide_body, Vec::new()));
+    let mut base_st = State {
+        init: true,
+        ..State::default()
+    };
+    let mut setup_out = VirtSink::new(&run);
+    for &ua in &u_atoms {
+        if base_st.subs.insert(ua) {
+            sub(&ix, me, &mut base_st, ua, &mut setup_out);
+        }
+    }
+    if base_st.subs.insert(u_b) {
+        sub(&ix, me, &mut base_st, u_b, &mut setup_out);
+    }
+    derive(
+        &ix,
+        &mut base_st,
+        (vec![Lit::x(g0)], vec![Lit::rl(e0, r)]),
+        &mut setup_out,
+    );
+    saturate_ctx(&ix, me, &mut base_st, &mut setup_out, 64);
+
+    // Unbounded run succeeds and derives `G0 -> ⊥` with zero stored `F(_, B)` clauses.
+    let mut st_full = base_st.clone();
+    let mut full_out = VirtSink::new(&run);
+    assert!(pred_c(&ix, me, &mut st_full, h0, wide_cid, &mut full_out));
+    saturate_ctx(&ix, me, &mut st_full, &mut full_out, 64);
+    assert!(!st_full.interrupted);
+    assert!(
+        full_out.work >= W / WORK_READS,
+        "wide-body Pred must bill linear literal reads to work meter (got work={})",
+        full_out.work
+    );
+    assert!(
+        non_f_semantic_state(&st_full)
+            .2
+            .contains(&(vec![Lit::x(g0)], Vec::new())),
+        "unbounded wide-body Pred must derive G0 -> bottom"
+    );
+    assert_eq!(count_stored_f_clauses(&st_full, b), 0);
+
+    // Tight work limit stops wide-body Pred cleanly and marks interrupted.
+    let mut st_cap = base_st.clone();
+    let mut cap_out = VirtSink::new(&run).with_work_limit(4);
+    let _ = pred_c(&ix, me, &mut st_cap, h0, wide_cid, &mut cap_out);
+    assert!(cap_out.stopped(), "tight work cap must stop wide-body Pred");
+    assert!(
+        st_cap.interrupted,
+        "stopped wide-body Pred must mark st.interrupted"
+    );
+    assert!(
+        dl(&st_cap).unwrap().store.interrupted,
+        "stopped wide-body Pred must mark store.interrupted"
+    );
+
+    // Part 2: late-holder replay over many role-rejected demands (`B(x) ∧ other_r(y, x) -> Y_k`).
+    // Every demand fails the `meets` role test for `e0` (whose role is `r`, not `other_r`),
+    // yet replay must still bill every visited demand ID and stop mid-loop under a work cap.
+    const M: usize = 2500;
+    let run_rej = DlRun::new(false, Default::default());
+    let mut st_rej = State {
+        init: true,
+        ..State::default()
+    };
+    let mut setup_rej = VirtSink::new(&run_rej);
+    derive(
+        &ix,
+        &mut st_rej,
+        (vec![Lit::x(g0)], vec![Lit::rl(e0, r)]),
+        &mut setup_rej,
+    );
+    saturate_ctx(&ix, me, &mut st_rej, &mut setup_rej, 32);
+
+    // Register M distinct demands on `(h0, b)` that all require unrelated role `other_r`.
+    for k in 0..M {
+        let head_lit = Lit::y(atoms[k % W]);
+        let extra_body = Lit::x(atoms[(k / W) % W]);
+        let cid = run_rej.table.push(Clause::new(
+            vec![Lit::x(b), extra_body, Lit::ry(other_r)],
+            vec![head_lit],
+        ));
+        let _ = pred_c(&ix, me, &mut st_rej, h0, cid, &mut setup_rej);
+    }
+    saturate_ctx(&ix, me, &mut st_rej, &mut setup_rej, 32);
+    assert_eq!(
+        dl(&st_rej).unwrap().virt.as_deref().unwrap().demands[&(h0, b)].len(),
+        M
+    );
+
+    // Late conditional holder `HG -> ∀r.B` arrives -> queues `VirtReplay::Holder` over M demands.
+    derive(
+        &ix,
+        &mut st_rej,
+        (vec![Lit::x(hg)], vec![Lit::x(u_b)]),
+        &mut setup_rej,
+    );
+    assert_eq!(flush(&ix, me, &mut st_rej, &mut setup_rej, 1), 1);
+    assert!(!dl(&st_rej).unwrap().is_idle());
+
+    let joins_before = run_rej.virt_univ_stats().demanded_joins;
+    let mut limited = VirtSink::new(&run_rej).with_work_limit(8);
+    let _ = flush(&ix, me, &mut st_rej, &mut limited, 64);
+    let joins_visited = run_rej.virt_univ_stats().demanded_joins - joins_before;
+
+    assert!(
+        limited.stopped(),
+        "tight work cap must stop role-rejected late-holder replay"
+    );
+    assert!(
+        limited.work > 8,
+        "role-rejected demands must bill work before calling pred (work={})",
+        limited.work
+    );
+    assert!(
+        joins_visited < M,
+        "replay must stop mid-loop instead of scanning all {M} role-rejected demands (visited={joins_visited})"
+    );
+    assert!(st_rej.interrupted);
+    assert!(dl(&st_rej).unwrap().store.interrupted);
+    assert!(!dl(&st_rej).unwrap().is_idle());
+}
+
+/// Regression test for P1-2: when an ineligible universal holder (`∀r.⊥` in `sub`, or a
+/// multi-head universal clause `HG -> ∀r.B ∨ Alt` in `process`) arrives after a wide fanout
+/// of edges in virtual mode, fallback materialization streams borrowed premises directly
+/// through `Found::push_admitted` and refuses under a tight memory budget before any
+/// unmetered snapshot allocation.
+#[test]
+fn wide_fanout_ineligible_holder_fallback_refuses_under_tight_budget() {
+    const N: usize = 1000;
+    let mut it = Interner::new();
+    let r_prop = ObjectProperty::new("urn:test:r");
+    let r = it.role(RoleName::Object(r_prop.clone()));
+    let _r_inv = it.role(RoleName::Inverse(r_prop));
+
+    let me = it.class(&cls("P"));
+    let b = it.class(&cls("B"));
+    let alt = it.class(&cls("Alt"));
+    let hg = it.class(&cls("HG"));
+    let u_bot = it.node(Node::Forall(r, BOTTOM));
+    let u_b = it.node(Node::Forall(r, b));
+
+    let mut guards = Vec::with_capacity(N);
+    let mut exists = Vec::with_capacity(N);
+    let mut hyp_map = FxHashMap::default();
+    let mut ax = Axioms::default();
+    ax.subs.push((me, TOP));
+    ax.subs.push((hg, u_bot));
+    ax.subs.push((hg, u_b));
+    ax.subs.push((me, alt));
+    for k in 0..N {
+        let g = it.class(&cls(&format!("G{k}")));
+        let f = it.class(&cls(&format!("F{k}")));
+        let e = it.node(Node::Exist(r, f));
+        let h = it.fresh_class();
+        hyp_map.insert(e, h);
+        ax.subs.push((g, e));
+        guards.push(g);
+        exists.push(e);
+    }
+    ax.dl = Some(Box::new(DlAx {
+        hyp: hyp_map,
+        counting: false,
+        order: false,
+        ..DlAx::default()
+    }));
+    let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+
+    // Populate N conditional edges (with virtual mode active so zero `F` clauses exist yet).
+    let setup_run = DlRun::new(false, Default::default());
+    let mut base_st = State {
+        init: true,
+        ..State::default()
+    };
+    let mut setup_out = VirtSink::new(&setup_run);
+    for k in 0..N {
+        derive(
+            &ix,
+            &mut base_st,
+            (vec![Lit::x(guards[k])], vec![Lit::rl(exists[k], r)]),
+            &mut setup_out,
+        );
+    }
+    saturate_ctx(&ix, me, &mut base_st, &mut setup_out, 2000);
+    assert!(!base_st.interrupted);
+
+    // Case A: `∀r.⊥` unit arrival (`sub`) under a budget large enough to record the
+    // ineligible holder, but far smaller than a 1000-element premise snapshot.
+    let run_bot = DlRun::new(false, Default::default());
+    let mut st_bot = base_st.clone();
+    let budget_bot = 256;
+    let mut tight_bot = VirtSink::new(&run_bot).with_mem_budget(budget_bot);
+    assert!(st_bot.subs.insert(u_bot));
+    sub(&ix, me, &mut st_bot, u_bot, &mut tight_bot);
+
+    assert!(tight_bot.stopped(), "tight budget must stop ∀r.⊥ fallback");
+    assert!(st_bot.interrupted);
+    assert!(dl(&st_bot).unwrap().store.interrupted);
+    assert_eq!(
+        dl(&st_bot)
+            .unwrap()
+            .virt
+            .as_deref()
+            .unwrap()
+            .ineligible_holders
+            .len(),
+        1,
+        "∀r.⊥ holder must have been recorded before streaming fallback hit budget"
+    );
+    let mat_bot = run_bot.virt_univ_stats().materialized_f;
+    assert!(
+        mat_bot < 16,
+        "streaming ∀r.⊥ fallback must stop after at most a few admitted conclusions, not all {N} (got {mat_bot})"
+    );
+    assert!(
+        tight_bot.mem_used <= budget_bot,
+        "memory usage {} must never exceed budget {}",
+        tight_bot.mem_used,
+        budget_bot
+    );
+
+    // Case B: multi-head ineligible holder `HG -> ∀r.B ∨ Alt` (`process`) under tight budget.
+    let run_multi = DlRun::new(false, Default::default());
+    let mut st_multi = base_st.clone();
+    let mut prep_multi = VirtSink::new(&run_multi);
+    derive(
+        &ix,
+        &mut st_multi,
+        (vec![Lit::x(hg)], vec![Lit::x(u_b), Lit::x(alt)]),
+        &mut prep_multi,
+    );
+    let budget_multi = 1024;
+    let mut tight_multi = VirtSink::new(&run_multi).with_mem_budget(budget_multi);
+    let _ = flush(&ix, me, &mut st_multi, &mut tight_multi, 1);
+
+    assert!(
+        tight_multi.stopped(),
+        "tight budget must stop multi-head ineligible holder fallback"
+    );
+    assert!(st_multi.interrupted);
+    assert!(dl(&st_multi).unwrap().store.interrupted);
+    assert_eq!(
+        dl(&st_multi)
+            .unwrap()
+            .virt
+            .as_deref()
+            .unwrap()
+            .ineligible_holders
+            .len(),
+        1,
+        "multi-head holder must have been recorded before streaming fallback hit budget"
+    );
+    let mat_multi = run_multi.virt_univ_stats().materialized_f;
+    assert!(
+        mat_multi > 0 && mat_multi < 32,
+        "streaming multi-head fallback must stop after at most a few admitted conclusions, not all {N} (got {mat_multi})"
+    );
+    assert!(
+        tight_multi.mem_used <= budget_multi,
+        "memory usage {} must never exceed budget {}",
+        tight_multi.mem_used,
+        budget_multi
+    );
+
+    // Unbounded control: verify both fallback paths complete and materialize all N conclusions.
+    let run_ok = DlRun::new(false, Default::default());
+    let mut st_ok = base_st.clone();
+    let mut ok_out = VirtSink::new(&run_ok);
+    assert!(st_ok.subs.insert(u_bot));
+    sub(&ix, me, &mut st_ok, u_bot, &mut ok_out);
+    assert!(!st_ok.interrupted);
+    assert_eq!(run_ok.virt_univ_stats().materialized_f, N);
+}
+
+/// Regression fixture for P2-3: places a virtual `Pred` demand on the ordinary EL successor
+/// `v1 = h.succ` BEFORE unit promotion of `e0` (covering both promotion from a prior
+/// conditional edge to a distinct hypothetical target `v2 != v1` and direct promotion with
+/// no prior conditional edge), and asserts both delivery of `Hyp(B)` to `v1` and replay of
+/// the prior `Pred` demand on promotion, with exact semantic parity against eager mode.
+#[test]
+fn unit_promotion_delivers_hyp_and_replays_prior_demand_on_ordinary_el_successor() {
+    let fx = DirectFixture::build(2, false, false);
+    let e0 = fx.exists[0];
+    let v1 = fx.unit_target(0);
+    let v2 = fx.hyp_target(0);
+    assert_ne!(
+        v1, v2,
+        "ordinary EL successor v1 and hypothetical target v2 must be distinct"
+    );
+
+    // Case 1: conditional holder `HG1 -> ∀r.B` + conditional edge `G0 -> rl(e0, r)` (to v2)
+    // + prior Pred demand on ordinary EL successor `v1` BEFORE unit promotion of `e0`.
+    let run_case1 = |virt: bool| -> (NonFState, usize, usize) {
+        with_virt_univ(virt, || {
+            let run = DlRun::new(false, Default::default());
+            let deny_cid = run.table.push(Clause::new(vec![Lit::x(fx.b)], Vec::new()));
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let mut out = VirtSink::new(&run);
+
+            // Conditional holder and conditional edge to v2 arrive first.
+            derive(
+                &fx.ix,
+                &mut st,
+                (vec![Lit::x(fx.h_guard)], vec![Lit::x(fx.u)]),
+                &mut out,
+            );
+            derive(
+                &fx.ix,
+                &mut st,
+                (vec![Lit::x(fx.guards[0])], vec![Lit::rl(e0, fx.r)]),
+                &mut out,
+            );
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+
+            assert!(
+                out.sent_hyps().contains(&(v2, fx.b)),
+                "conditional edge must deliver Hyp(B) to hypothetical target v2 (virt={virt})"
+            );
+            assert!(
+                !out.sent_hyps().contains(&(v1, fx.b)),
+                "Hyp(B) must not be delivered to ordinary EL successor v1 before promotion (virt={virt})"
+            );
+
+            // Place Pred demand directly on ordinary EL successor `v1` BEFORE promotion!
+            assert!(pred_c(&fx.ix, fx.me, &mut st, v1, deny_cid, &mut out));
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+            assert!(
+                !non_f_semantic_state(&st)
+                    .2
+                    .contains(&(vec![Lit::x(fx.h_guard)], Vec::new())),
+                "prior demand on v1 must not fire before e0 is promoted to a unit (virt={virt})"
+            );
+            assert!(
+                !out.sent_hyps().contains(&(v1, fx.b)),
+                "recording demand on v1 must not prematurely deliver Hyp(B) (virt={virt})"
+            );
+
+            // Promote `e0` to a unit existential restriction.
+            assert!(st.subs.insert(e0));
+            sub(&fx.ix, fx.me, &mut st, e0, &mut out);
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+
+            if virt {
+                assert!(
+                    out.sent_hyps().contains(&(v1, fx.b)),
+                    "virtual unit promotion must deliver Hyp(B) to ordinary EL successor v1"
+                );
+            }
+            assert!(
+                non_f_semantic_state(&st)
+                    .2
+                    .contains(&(vec![Lit::x(fx.h_guard)], Vec::new())),
+                "unit promotion must replay prior Pred demand on ordinary EL successor v1 (virt={virt})"
+            );
+            (
+                non_f_semantic_state(&st),
+                count_stored_f_clauses(&st, fx.b),
+                run.virt_univ_stats().demanded_joins,
+            )
+        })
+    };
+
+    let (v_state, v_f, v_joins) = run_case1(true);
+    let (e_state, _, _) = run_case1(false);
+    assert_eq!(v_state, e_state);
+    assert_eq!(v_f, 0);
+    assert!(
+        v_joins >= 1,
+        "virtual unit promotion must replay prior demand on ordinary EL successor v1"
+    );
+
+    // Case 2: unit holder `∀r.B` + prior Pred demand on ordinary EL successor `v1` with NO
+    // prior conditional edge, followed by unit promotion of `e0` -> delivers Hyp(B) to `v1`
+    // and replays prior demand to derive `bottom`.
+    let run_case2 = |virt: bool| -> (NonFState, usize, usize) {
+        with_virt_univ(virt, || {
+            let run = DlRun::new(false, Default::default());
+            let deny_cid = run.table.push(Clause::new(vec![Lit::x(fx.b)], Vec::new()));
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let mut out = VirtSink::new(&run);
+
+            assert!(st.subs.insert(fx.u));
+            sub(&fx.ix, fx.me, &mut st, fx.u, &mut out);
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+
+            assert!(pred_c(&fx.ix, fx.me, &mut st, v1, deny_cid, &mut out));
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+            assert!(!st.bottom);
+            assert!(!out.sent_hyps().contains(&(v1, fx.b)));
+
+            assert!(st.subs.insert(e0));
+            sub(&fx.ix, fx.me, &mut st, e0, &mut out);
+            saturate_ctx(&fx.ix, fx.me, &mut st, &mut out, 32);
+
+            assert!(
+                out.sent_hyps().contains(&(v1, fx.b)),
+                "direct unit promotion must deliver Hyp(B) to ordinary EL successor v1 (virt={virt})"
+            );
+            assert!(
+                st.bottom,
+                "direct unit promotion must replay prior Pred demand on v1 to derive bottom (virt={virt})"
+            );
+            (
+                non_f_semantic_state(&st),
+                count_stored_f_clauses(&st, fx.b),
+                run.virt_univ_stats().demanded_joins,
+            )
+        })
+    };
+
+    let (v_state2, v_f2, v_joins2) = run_case2(true);
+    let (e_state2, _, _) = run_case2(false);
+    assert_eq!(v_state2, e_state2);
+    assert_eq!(v_f2, 0);
+    assert!(v_joins2 >= 1);
+}
