@@ -3532,44 +3532,97 @@ impl Kb {
         for (idx, &(rr, ..)) in reg_chains.iter().enumerate() {
             chains_in_rank[rr].push(idx);
         }
-        // Collect roles that need an ε-NFA (only `wanted` chained roles + non-simple deps)
+        // Collect roles that need an ε-NFA (only `wanted` chained roles + non-simple deps),
+        // propagating to a fixed point across chains, subroles, and equivalences.
         let mut needed = wanted.to_vec();
-        for &rank in order.iter().rev() {
-            if !s.spend(1 + roles_in_rank[rank].len())? {
+        let mut sub_edges = 0usize;
+        for (r, &is_ns) in non_simple.iter().enumerate() {
+            if !s.spend(1)? {
                 return Ok(None);
             }
-            if !roles_in_rank[rank].iter().any(|&r| needed[r as usize]) {
-                continue;
+            if is_ns {
+                sub_edges = sub_edges.saturating_add(self.sup[r].len());
             }
-            for &ci in &chains_in_rank[rank] {
-                let &(_, _, ref sub, r) = &reg_chains[ci];
-                if !s.spend(1 + sub.len())? {
+        }
+        let bfs_bytes = roles
+            .saturating_mul(
+                size_of::<Vec<u32>>()
+                    + size_of::<Vec<usize>>()
+                    + size_of::<u32>()
+                    + 2 * size_of::<usize>(),
+            )
+            .saturating_add(sub_edges.saturating_mul(size_of::<u32>()))
+            .saturating_add(reg_chains.len().saturating_mul(size_of::<usize>()));
+        self.mem.need(bfs_bytes, s)?;
+        let mut sub_deg = vec![0usize; roles];
+        for (sub, &is_ns) in non_simple.iter().enumerate() {
+            if is_ns {
+                if !s.spend(1 + self.sup[sub].len())? {
                     return Ok(None);
                 }
-                if needed[r as usize] {
-                    for &w in sub {
-                        if non_simple[w as usize] {
-                            needed[w as usize] = true;
-                        }
-                    }
+                for &u in self.sup[sub].iter() {
+                    sub_deg[u as usize] += 1;
                 }
             }
-            for sub in 0..roles {
-                if !s.spend(1)? {
+        }
+        if !s.spend(1 + reg_chains.len())? {
+            return Ok(None);
+        }
+        let mut chain_deg = vec![0usize; roles];
+        for &(_, _, _, r) in &reg_chains {
+            chain_deg[r as usize] += 1;
+        }
+        let mut sub_of: Vec<Vec<u32>> = sub_deg.into_iter().map(Vec::with_capacity).collect();
+        for (sub, &is_ns) in non_simple.iter().enumerate() {
+            if is_ns {
+                if !s.spend(1 + self.sup[sub].len())? {
                     return Ok(None);
                 }
-                if non_simple[sub] {
-                    if !s.spend(self.sup[sub].len())? {
-                        return Ok(None);
-                    }
-                    for &u in self.sup[sub].iter() {
-                        if rank_of[u as usize / 2] == rank && needed[u as usize] {
-                            needed[sub] = true;
-                        }
+                for &u in self.sup[sub].iter() {
+                    sub_of[u as usize].push(sub as u32);
+                }
+            }
+        }
+        if !s.spend(1 + reg_chains.len())? {
+            return Ok(None);
+        }
+        let mut chains_by_rhs: Vec<Vec<usize>> =
+            chain_deg.into_iter().map(Vec::with_capacity).collect();
+        for (idx, &(_, _, _, r)) in reg_chains.iter().enumerate() {
+            chains_by_rhs[r as usize].push(idx);
+        }
+        let mut worklist: Vec<u32> = Vec::with_capacity(roles);
+        for (r, &is_needed) in needed.iter().enumerate() {
+            if is_needed {
+                worklist.push(r as u32);
+            }
+        }
+        while let Some(u) = worklist.pop() {
+            let uu = u as usize;
+            if !s.spend(1 + sub_of[uu].len() + chains_by_rhs[uu].len())? {
+                return Ok(None);
+            }
+            for &sub in &sub_of[uu] {
+                if non_simple[sub as usize] && !needed[sub as usize] {
+                    needed[sub as usize] = true;
+                    worklist.push(sub);
+                }
+            }
+            for &ci in &chains_by_rhs[uu] {
+                let (_, _, sub, _) = &reg_chains[ci];
+                if !s.spend(sub.len())? {
+                    return Ok(None);
+                }
+                for &w in sub {
+                    if non_simple[w as usize] && !needed[w as usize] {
+                        needed[w as usize] = true;
+                        worklist.push(w);
                     }
                 }
             }
         }
+        drop((sub_of, chains_by_rhs, worklist));
+        self.mem.release(bfs_bytes, s);
         // Build ε-NFAs in topological order of ranks
         let sub_auto_bytes = roles.saturating_mul(size_of::<Option<(usize, usize)>>());
         self.mem.need(sub_auto_bytes, s)?;
@@ -7508,36 +7561,44 @@ impl Search<'_, '_, '_> {
     /// unmatched parent-witnessed `Least` on `t`, no unpropagated inverse `All`/`AllNfa`/
     /// `IfSome` in `L(t) \ L(x)` looking back into `p = parent(x)`, and no `Most`/`IfSome`
     /// on `p` newly triggered by `L(t) \ L(x)`.
-    fn can_subset_block(&self, t: u32, x: u32) -> bool {
+    fn can_subset_block(&mut self, t: u32, x: u32) -> Result<bool, Stop> {
         if !self.st.nom_node.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let node = &self.st.nodes[x as usize];
-        let other = &self.st.nodes[t as usize];
-        if node.label.len() > other.label.len()
-            || node.self_roles.len() != other.self_roles.len()
-            || !node.links.is_empty()
-            || !other.links.is_empty()
-            || !node
-                .self_roles
-                .iter()
-                .zip(&other.self_roles)
-                .all(|(p, q)| p.0 == q.0)
-        {
-            return false;
-        }
-        let parent = node.parent;
-        let other_parent = other.parent;
+        let (xl_len, tl_len, parent, other_parent) = {
+            let node = &self.st.nodes[x as usize];
+            let other = &self.st.nodes[t as usize];
+            if node.label.len() > other.label.len()
+                || node.self_roles.len() != other.self_roles.len()
+                || !node.links.is_empty()
+                || !other.links.is_empty()
+                || !node
+                    .self_roles
+                    .iter()
+                    .zip(&other.self_roles)
+                    .all(|(p, q)| p.0 == q.0)
+            {
+                return Ok(false);
+            }
+            (
+                node.label.len(),
+                other.label.len(),
+                node.parent,
+                other.parent,
+            )
+        };
         // Two-pointer scan verifying `L(x) ⊆ L(t)` and checking all concepts of `L(t)`.
-        let xl = &node.label;
-        let tl = &other.label;
         let mut xi = 0usize;
         let mut ti = 0usize;
-        while ti < tl.len() {
-            let tc = tl[ti].0;
-            let in_x = if xi < xl.len() {
-                match xl[xi].0.cmp(&tc) {
-                    std::cmp::Ordering::Less => return false,
+        while ti < tl_len {
+            if ti.is_multiple_of(32) {
+                self.tick()?;
+                poll(self.s.limits)?;
+            }
+            let tc = self.st.nodes[t as usize].label[ti].0;
+            let in_x = if xi < xl_len {
+                match self.st.nodes[x as usize].label[xi].0.cmp(&tc) {
+                    std::cmp::Ordering::Less => return Ok(false),
                     std::cmp::Ordering::Equal => {
                         xi += 1;
                         true
@@ -7550,7 +7611,7 @@ impl Search<'_, '_, '_> {
             match self.kb.cons[tc as usize] {
                 Con::Most(_, s, _) => {
                     if self.edge_dep(x, inv(s)).is_some() {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 Con::Least(n, s, q)
@@ -7560,7 +7621,7 @@ impl Search<'_, '_, '_> {
                             || self.edge_dep(x, inv(s)).is_none()
                             || !self.has_or_disjoint(parent, q)) =>
                 {
-                    return false;
+                    return Ok(false);
                 }
                 Con::All(s, f) if !in_x => {
                     let start = self.kb.nfa_start[s as usize];
@@ -7571,11 +7632,11 @@ impl Search<'_, '_, '_> {
                             .get(&Con::AllNfa(start, f))
                             .is_some_and(|&cid| self.has(t, cid))
                         {
-                            return false;
+                            return Ok(false);
                         }
                     } else {
                         if self.edge_dep(x, inv(s)).is_some() && !self.has(parent, f) {
-                            return false;
+                            return Ok(false);
                         }
                         for &r_sub in self.kb.trans_sub[s as usize].iter() {
                             if self.edge_dep(x, inv(r_sub)).is_some()
@@ -7585,7 +7646,7 @@ impl Search<'_, '_, '_> {
                                     .get(&Con::All(r_sub, f))
                                     .is_some_and(|&cid| self.has(parent, cid))
                             {
-                                return false;
+                                return Ok(false);
                             }
                         }
                     }
@@ -7599,7 +7660,7 @@ impl Search<'_, '_, '_> {
                                 .get(&Con::AllNfa(q2, f))
                                 .is_some_and(|&cid| self.has(parent, cid))
                         {
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
@@ -7609,37 +7670,48 @@ impl Search<'_, '_, '_> {
                         && !self.has(t, rest)
                         && (target == TOP || self.has(parent, target)) =>
                 {
-                    return false;
+                    return Ok(false);
                 }
                 _ => {}
             }
             ti += 1;
         }
-        if xi < xl.len() {
-            return false;
+        if xi < xl_len {
+            return Ok(false);
         }
-        if tl.len() > xl.len() {
-            let pnode = &self.st.nodes[parent as usize];
-            for &(pc, _) in &pnode.label {
+        if tl_len > xl_len {
+            let p_label_len = self.st.nodes[parent as usize].label.len();
+            for idx in 0..p_label_len {
+                if idx.is_multiple_of(32) {
+                    self.tick()?;
+                    poll(self.s.limits)?;
+                }
+                let pc = self.st.nodes[parent as usize].label[idx].0;
                 if let Con::Most(_, r, q) = self.kb.cons[pc as usize]
                     && q != TOP
                     && self.edge_dep(x, r).is_some()
                     && self.has_or_disjoint(t, q)
                     && !self.has_or_disjoint(x, q)
                 {
-                    return false;
+                    return Ok(false);
                 }
             }
-            for &(r, target, rest, _) in &pnode.some_guards {
+            let p_guards_len = self.st.nodes[parent as usize].some_guards.len();
+            for idx in 0..p_guards_len {
+                if idx.is_multiple_of(32) {
+                    self.tick()?;
+                    poll(self.s.limits)?;
+                }
+                let (r, target, rest, _) = self.st.nodes[parent as usize].some_guards[idx];
                 if self.edge_dep(x, r).is_some()
                     && !self.has(parent, rest)
                     && (target == TOP || self.has(t, target))
                 {
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Ensures `self.blocked_cache` is up to date for all nodes `0..self.st.nodes.len()`.
@@ -7781,7 +7853,7 @@ impl Search<'_, '_, '_> {
                 }
                 for &t in &cands[..n_cands] {
                     self.tick()?;
-                    if self.can_subset_block(t, x) {
+                    if self.can_subset_block(t, x)? {
                         found = true;
                         break;
                     }
@@ -11345,9 +11417,10 @@ fn prune_pure_polarity<'a>(
         left: &mut usize,
         pos_c: &mut FxHashMap<&'b str, usize>,
         neg_c: &mut FxHashMap<&'b str, usize>,
-    ) -> bool {
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
         let Some(next) = left.checked_sub(1) else {
-            return false;
+            return Ok(false);
         };
         *left = next;
         match e {
@@ -11355,27 +11428,36 @@ fn prune_pure_polarity<'a>(
                 let iri = k.as_str();
                 if !is_builtin(iri) {
                     if both || pos {
-                        *pos_c.entry(iri).or_insert(0) += 1;
+                        *s.hash_map_entry(pos_c, iri)? += 1;
                     }
                     if both || !pos {
-                        *neg_c.entry(iri).or_insert(0) += 1;
+                        *s.hash_map_entry(neg_c, iri)? += 1;
                     }
                 }
-                true
+                Ok(true)
             }
-            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => cs
-                .iter()
-                .all(|c| walk_expr(c, pos, both, left, pos_c, neg_c)),
-            C::ObjectComplementOf(c) => walk_expr(c, !pos, both, left, pos_c, neg_c),
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if !walk_expr(c, pos, both, left, pos_c, neg_c, s)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            C::ObjectComplementOf(c) => walk_expr(c, !pos, both, left, pos_c, neg_c, s),
             C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
-                walk_expr(f, pos, both, left, pos_c, neg_c)
+                walk_expr(f, pos, both, left, pos_c, neg_c, s)
             }
-            C::ObjectMinCardinality(_, _, Some(f)) => walk_expr(f, pos, both, left, pos_c, neg_c),
-            C::ObjectMaxCardinality(_, _, Some(f)) => walk_expr(f, !pos, both, left, pos_c, neg_c),
+            C::ObjectMinCardinality(_, _, Some(f)) => {
+                walk_expr(f, pos, both, left, pos_c, neg_c, s)
+            }
+            C::ObjectMaxCardinality(_, _, Some(f)) => {
+                walk_expr(f, !pos, both, left, pos_c, neg_c, s)
+            }
             C::ObjectExactCardinality(_, _, Some(f)) => {
-                walk_expr(f, true, true, left, pos_c, neg_c)
+                walk_expr(f, true, true, left, pos_c, neg_c, s)
             }
-            _ => true,
+            _ => Ok(true),
         }
     }
 
@@ -11437,44 +11519,41 @@ fn prune_pure_polarity<'a>(
     let prune_mark = s.meter.mark();
     let res = (|| -> Result<Option<PrunedModule<'a>>, Error> {
         let mut pinned: FxHashSet<&str> = FxHashSet::default();
-        let mut pin_node = |n: u32| {
+        let mut pin_node = |n: u32| -> Result<(), Error> {
             if let Some(node) = low.nodes().get(n as usize) {
                 for c in &node.classes {
-                    pinned.insert(c.as_str());
+                    s.hash_set_insert(&mut pinned, c.as_str())?;
                 }
             }
+            Ok(())
         };
         for &x in queries.unsat_nodes {
-            pin_node(x);
+            pin_node(x)?;
         }
         for &d in queries.top_candidates {
-            pin_node(d);
+            pin_node(d)?;
         }
         for (x, ds) in queries.class_pairs {
-            pin_node(*x);
+            pin_node(*x)?;
             for &d in ds {
-                pin_node(d);
+                pin_node(d)?;
             }
         }
         for (_, ds) in queries.ind_pairs {
             for &d in ds {
-                pin_node(d);
+                pin_node(d)?;
             }
         }
 
-        s.grow(
-            module
-                .len()
-                .saturating_mul(size_of::<Item<'a>>() + size_of::<&'a K>()),
-        )?;
-        let mut active: Vec<Item<'a>> = Vec::with_capacity(module.len());
+        let mut active: Vec<Item<'a>> = Vec::new();
+        s.reserve(&mut active, module.len())?;
         let mut decls: Vec<&'a K> = Vec::new();
         for (idx, &ax) in module.iter().enumerate() {
-            if idx % 256 == 0 {
+            if idx.is_multiple_of(32) {
                 poll(s.limits)?;
             }
             match ax {
-                K::Declaration(_) => decls.push(ax),
+                K::Declaration(_) => s.push(&mut decls, ax)?,
                 K::EquivalentClasses(cs) if cs.len() == 2 => {
                     let mut it = cs.iter();
                     let a = it.next().unwrap();
@@ -11513,48 +11592,68 @@ fn prune_pure_polarity<'a>(
             pos_c.clear();
             neg_c.clear();
             for (idx, item) in items.iter().enumerate() {
-                if idx % 256 == 0 {
+                if idx.is_multiple_of(32) {
                     poll(s.limits)?;
                 }
                 let mut left = EXPR_NODES;
                 let ok = match item {
                     Item::Def(k, e, _) => {
                         let iri = k.as_str();
-                        *pos_c.entry(iri).or_insert(0) += 1;
-                        *neg_c.entry(iri).or_insert(0) += 1;
-                        walk_expr(e, true, true, &mut left, pos_c, neg_c)
+                        *s.hash_map_entry(pos_c, iri)? += 1;
+                        *s.hash_map_entry(neg_c, iri)? += 1;
+                        walk_expr(e, true, true, &mut left, pos_c, neg_c, s)?
                     }
                     Item::Sub(l, r) => {
-                        walk_expr(l, false, false, &mut left, pos_c, neg_c)
-                            && walk_expr(r, true, false, &mut left, pos_c, neg_c)
+                        walk_expr(l, false, false, &mut left, pos_c, neg_c, s)?
+                            && walk_expr(r, true, false, &mut left, pos_c, neg_c, s)?
                     }
                     Item::Orig(ax) => match ax {
                         K::SubClassOf(l, r) => {
-                            walk_expr(l, false, false, &mut left, pos_c, neg_c)
-                                && walk_expr(r, true, false, &mut left, pos_c, neg_c)
+                            walk_expr(l, false, false, &mut left, pos_c, neg_c, s)?
+                                && walk_expr(r, true, false, &mut left, pos_c, neg_c, s)?
                         }
-                        K::EquivalentClasses(cs) => cs
-                            .iter()
-                            .all(|c| walk_expr(c, true, true, &mut left, pos_c, neg_c)),
-                        K::DisjointClasses(cs) => cs
-                            .iter()
-                            .all(|c| walk_expr(c, false, false, &mut left, pos_c, neg_c)),
+                        K::EquivalentClasses(cs) => {
+                            let mut all = true;
+                            for c in cs {
+                                if !walk_expr(c, true, true, &mut left, pos_c, neg_c, s)? {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            all
+                        }
+                        K::DisjointClasses(cs) => {
+                            let mut all = true;
+                            for c in cs {
+                                if !walk_expr(c, false, false, &mut left, pos_c, neg_c, s)? {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            all
+                        }
                         K::DisjointUnion(a, cs) => {
                             let iri = a.as_str();
                             if !is_builtin(iri) {
-                                *pos_c.entry(iri).or_insert(0) += 1;
-                                *neg_c.entry(iri).or_insert(0) += 1;
+                                *s.hash_map_entry(pos_c, iri)? += 1;
+                                *s.hash_map_entry(neg_c, iri)? += 1;
                             }
-                            cs.iter()
-                                .all(|c| walk_expr(c, true, true, &mut left, pos_c, neg_c))
+                            let mut all = true;
+                            for c in cs {
+                                if !walk_expr(c, true, true, &mut left, pos_c, neg_c, s)? {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                            all
                         }
                         K::ObjectPropertyDomain(_, c)
                         | K::ObjectPropertyRange(_, c)
                         | K::DataPropertyDomain(_, c)
                         | K::ClassAssertion(c, _) => {
-                            walk_expr(c, true, false, &mut left, pos_c, neg_c)
+                            walk_expr(c, true, false, &mut left, pos_c, neg_c, s)?
                         }
-                        K::HasKey(c, ..) => walk_expr(c, true, true, &mut left, pos_c, neg_c),
+                        K::HasKey(c, ..) => walk_expr(c, true, true, &mut left, pos_c, neg_c, s)?,
                         _ => true,
                     },
                 };
@@ -11571,120 +11670,144 @@ fn prune_pure_polarity<'a>(
         // from a named conjunct of `E` via non-removed `Def` conjuncts and non-`Def` named
         // `SubClassOf` edges. Removing such redundant `SubClassOf(A, ...)` axioms preserves
         // the exact model set and unlocks polarity elimination of unused definitions.
-        fn collect_conjuncts<'b>(e: &'b C, out: &mut Vec<&'b C>, left: &mut usize) {
+        fn collect_conjuncts<'b>(
+            e: &'b C,
+            out: &mut Vec<&'b C>,
+            left: &mut usize,
+            s: &Scratch<'_>,
+        ) -> Result<(), Error> {
             let Some(next) = left.checked_sub(1) else {
-                return;
+                return Ok(());
             };
             *left = next;
             match e {
                 C::ObjectIntersectionOf(cs) => {
                     for c in cs {
-                        collect_conjuncts(c, out, left);
+                        collect_conjuncts(c, out, left, s)?;
                     }
                 }
-                other => out.push(other),
+                other => s.push(out, other)?,
             }
-        }
-        let mut def_conjuncts: FxHashMap<&'a str, Vec<&'a C>> = FxHashMap::default();
-        for (idx, item) in active.iter().enumerate() {
-            if idx % 256 == 0 {
-                poll(s.limits)?;
-            }
-            if let Item::Def(k, e, _) = item {
-                let mut left = EXPR_NODES;
-                let entry = def_conjuncts.entry(k.as_str()).or_default();
-                collect_conjuncts(e, entry, &mut left);
-            }
+            Ok(())
         }
         let mut any_changed = false;
-        if !def_conjuncts.is_empty() {
-            let before = active.len();
-            active.retain(|item| {
-                if let Item::Orig(K::SubClassOf(C::Class(a), rhs)) = item
-                    && let Some(conjs) = def_conjuncts.get(a.as_str())
-                    && conjs.contains(&rhs)
-                {
-                    return false;
-                }
-                true
-            });
-            if active.len() < before {
-                any_changed = true;
-            }
-            // Build non-removable named-class entailment edges:
-            //   - `X -> B` for every `Item::Def(X, E)` and named conjunct `B` of `E`
-            //   - `X -> Y` for every `SubClassOf(X, Y)` whose subject `X` has no `Def`
-            let mut safe_sup: FxHashMap<&'a str, Vec<&'a str>> = FxHashMap::default();
-            for (&a, conjs) in &def_conjuncts {
-                let dst = safe_sup.entry(a).or_default();
-                for &c in conjs {
-                    if let C::Class(b) = c
-                        && !is_builtin(b.as_str())
-                    {
-                        dst.push(b.as_str());
-                    }
-                }
-            }
-            let mut candidate_defs: FxHashSet<&'a str> = FxHashSet::default();
+        let pass0_mark = s.meter.mark();
+        let pass0_res = (|| -> Result<bool, Error> {
+            let mut changed = false;
+            let mut def_conjuncts: FxHashMap<&'a str, Vec<&'a C>> = FxHashMap::default();
             for (idx, item) in active.iter().enumerate() {
-                if idx % 256 == 0 {
+                if idx.is_multiple_of(32) {
                     poll(s.limits)?;
                 }
-                if let Item::Orig(K::SubClassOf(C::Class(x), C::Class(y))) = item
-                    && !is_builtin(x.as_str())
-                    && !is_builtin(y.as_str())
-                {
-                    if def_conjuncts.contains_key(x.as_str()) {
-                        candidate_defs.insert(x.as_str());
-                    } else {
-                        safe_sup.entry(x.as_str()).or_default().push(y.as_str());
-                    }
+                if let Item::Def(k, e, _) = item {
+                    let mut left = EXPR_NODES;
+                    let entry = s.hash_map_entry(&mut def_conjuncts, k.as_str())?;
+                    collect_conjuncts(e, entry, &mut left, s)?;
                 }
             }
-            if !candidate_defs.is_empty() {
-                let mut reach_of: FxHashMap<&'a str, FxHashSet<&'a str>> = FxHashMap::default();
-                let mut stack: Vec<&'a str> = Vec::new();
-                for (idx, &a) in candidate_defs.iter().enumerate() {
-                    if idx % 64 == 0 {
-                        poll(s.limits)?;
-                    }
-                    let mut seen: FxHashSet<&'a str> = FxHashSet::default();
-                    stack.clear();
-                    if let Some(conjs) = def_conjuncts.get(a) {
-                        for &c in conjs {
-                            if let C::Class(b) = c
-                                && !is_builtin(b.as_str())
-                                && seen.insert(b.as_str())
-                            {
-                                stack.push(b.as_str());
-                            }
-                        }
-                    }
-                    while let Some(u) = stack.pop() {
-                        if let Some(nexts) = safe_sup.get(u) {
-                            for &v in nexts {
-                                if seen.insert(v) {
-                                    stack.push(v);
-                                }
-                            }
-                        }
-                    }
-                    reach_of.insert(a, seen);
-                }
+            if !def_conjuncts.is_empty() {
                 let before = active.len();
                 active.retain(|item| {
-                    if let Item::Orig(K::SubClassOf(C::Class(a), C::Class(d))) = item
-                        && let Some(reach) = reach_of.get(a.as_str())
-                        && reach.contains(d.as_str())
+                    if let Item::Orig(K::SubClassOf(C::Class(a), rhs)) = item
+                        && let Some(conjs) = def_conjuncts.get(a.as_str())
+                        && conjs.contains(&rhs)
                     {
                         return false;
                     }
                     true
                 });
                 if active.len() < before {
-                    any_changed = true;
+                    changed = true;
+                }
+                // Build non-removable named-class entailment edges:
+                //   - `X -> B` for every `Item::Def(X, E)` and named conjunct `B` of `E`
+                //   - `X -> Y` for every `SubClassOf(X, Y)` whose subject `X` has no `Def`
+                let mut safe_sup: FxHashMap<&'a str, Vec<&'a str>> = FxHashMap::default();
+                for (idx, (&a, conjs)) in def_conjuncts.iter().enumerate() {
+                    if idx.is_multiple_of(32) {
+                        poll(s.limits)?;
+                    }
+                    let dst = s.hash_map_entry(&mut safe_sup, a)?;
+                    for &c in conjs {
+                        if let C::Class(b) = c
+                            && !is_builtin(b.as_str())
+                        {
+                            s.push(dst, b.as_str())?;
+                        }
+                    }
+                }
+                let mut candidate_defs: FxHashSet<&'a str> = FxHashSet::default();
+                for (idx, item) in active.iter().enumerate() {
+                    if idx.is_multiple_of(32) {
+                        poll(s.limits)?;
+                    }
+                    if let Item::Orig(K::SubClassOf(C::Class(x), C::Class(y))) = item
+                        && !is_builtin(x.as_str())
+                        && !is_builtin(y.as_str())
+                    {
+                        if def_conjuncts.contains_key(x.as_str()) {
+                            s.hash_set_insert(&mut candidate_defs, x.as_str())?;
+                        } else {
+                            let dst = s.hash_map_entry(&mut safe_sup, x.as_str())?;
+                            s.push(dst, y.as_str())?;
+                        }
+                    }
+                }
+                if !candidate_defs.is_empty() {
+                    let mut reach_of: FxHashMap<&'a str, FxHashSet<&'a str>> = FxHashMap::default();
+                    let mut stack: Vec<&'a str> = Vec::new();
+                    let mut dfs_steps = 0usize;
+                    for (idx, &a) in candidate_defs.iter().enumerate() {
+                        if idx.is_multiple_of(32) {
+                            poll(s.limits)?;
+                        }
+                        let mut seen: FxHashSet<&'a str> = FxHashSet::default();
+                        stack.clear();
+                        if let Some(conjs) = def_conjuncts.get(a) {
+                            for &c in conjs {
+                                if let C::Class(b) = c
+                                    && !is_builtin(b.as_str())
+                                    && s.hash_set_insert(&mut seen, b.as_str())?
+                                {
+                                    s.push(&mut stack, b.as_str())?;
+                                }
+                            }
+                        }
+                        while let Some(u) = stack.pop() {
+                            if dfs_steps.is_multiple_of(32) {
+                                poll(s.limits)?;
+                            }
+                            dfs_steps = dfs_steps.saturating_add(1);
+                            if let Some(nexts) = safe_sup.get(u) {
+                                for &v in nexts {
+                                    if s.hash_set_insert(&mut seen, v)? {
+                                        s.push(&mut stack, v)?;
+                                    }
+                                }
+                            }
+                        }
+                        s.hash_map_insert(&mut reach_of, a, seen)?;
+                    }
+                    let before = active.len();
+                    active.retain(|item| {
+                        if let Item::Orig(K::SubClassOf(C::Class(a), C::Class(d))) = item
+                            && let Some(reach) = reach_of.get(a.as_str())
+                            && reach.contains(d.as_str())
+                        {
+                            return false;
+                        }
+                        true
+                    });
+                    if active.len() < before {
+                        changed = true;
+                    }
                 }
             }
+            Ok(changed)
+        })();
+        s.meter.settle(pass0_mark, 0, 0);
+        if pass0_res? {
+            any_changed = true;
         }
 
         let mut pos_c: FxHashMap<&'a str, usize> = FxHashMap::default();
@@ -11742,8 +11865,13 @@ fn prune_pure_polarity<'a>(
             if !count_all(&active, &mut pos_c, &mut neg_c)? {
                 return Ok(None);
             }
-            let mut next_active: Vec<Item<'a>> = Vec::with_capacity(active.len());
-            for item in active {
+            let mut next_active: Vec<Item<'a>> = Vec::new();
+            s.reserve(&mut next_active, active.len())?;
+            let old_active_bytes = vec_bytes(&active);
+            for (idx, item) in active.into_iter().enumerate() {
+                if idx.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
                 match item {
                     Item::Def(k, e, orig) => {
                         let iri = k.as_str();
@@ -11795,6 +11923,7 @@ fn prune_pure_polarity<'a>(
                 }
             }
             active = next_active;
+            s.meter.free(old_active_bytes);
             if round_changed {
                 any_changed = true;
             } else {
@@ -11808,7 +11937,8 @@ fn prune_pure_polarity<'a>(
         if !count_all(&active, &mut pos_c, &mut neg_c)? {
             return Ok(None);
         }
-        let mut kept_refs: Vec<&'a K> = Vec::with_capacity(active.len() + decls.len());
+        let mut kept_refs: Vec<&'a K> = Vec::new();
+        s.reserve(&mut kept_refs, active.len() + decls.len())?;
         let mut owned_subs: Vec<K> = Vec::new();
         let mut owned_heap = 0usize;
         for item in active {
@@ -11869,12 +11999,19 @@ pub(super) fn settle_batch(
         None
     };
     let kb_opt = if let Some((refs, subs, pbytes)) = pruned {
-        let combined: Vec<&K> = refs.iter().copied().chain(subs.iter()).collect();
-        let r = Kb::read(&combined, s);
+        let mut combined: Vec<&K> = Vec::new();
+        let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
+            Ok(()) => {
+                combined.extend(refs.iter().copied().chain(subs.iter()));
+                Kb::read(&combined, s)
+            }
+            Err(e) => Err(e),
+        };
+        let combined_bytes = vec_bytes(&combined);
         drop(combined);
         drop(refs);
         drop(subs);
-        s.meter.free(pbytes);
+        s.meter.free(pbytes.saturating_add(combined_bytes));
         r?
     } else {
         Kb::read(module, s)?

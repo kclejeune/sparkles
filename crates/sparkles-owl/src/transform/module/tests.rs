@@ -523,3 +523,158 @@ fn star_module_refs_narrows_below_bottom_and_respects_stop_and_memory() {
         Err(Stopped::Caller)
     );
 }
+
+#[test]
+fn star_module_local_adj_memory_refusal_leaks_zero_bytes() {
+    use std::fmt::Write;
+    let mut body = String::from("SubClassOf(:Seed :C0) ");
+    for i in 0..200 {
+        write!(body, "SubClassOf(:C{i} :C{}) ", i + 1).unwrap();
+    }
+    let (k, _) = read(&body);
+    let kinds: Vec<&AxiomKind> = k.iter().collect();
+    let never = || false;
+    let open = Meter::new(None);
+    let mut loc = LocalityIndex::build(&kinds, &never, &open).unwrap();
+    let index_live = open.live();
+
+    let seed = ["http://e/#Seed"];
+    let mut full = loc
+        .star_module_iris(&seed, None, &never, &open)
+        .unwrap()
+        .unwrap();
+    let extract_peak = open.peak();
+    full.free(&open);
+    assert_eq!(open.live(), index_live);
+    assert!(extract_peak > index_live + 1024);
+
+    // Sweep caps between index_live and extract_peak so `local_adj` hash-table growth
+    // refuses mid-pass and must free all scratch bytes cleanly.
+    let mut refused = 0usize;
+    let delta = extract_peak - index_live;
+    for frac in [1, 2, 4, 8, 16] {
+        let cap = index_live + (delta * frac) / 20;
+        let admit = move |bytes: usize| bytes <= cap;
+        let meter = Meter::new_with_live(Some(&admit), index_live);
+        match loc.star_module_iris(&seed, None, &never, &meter) {
+            Err(Stopped::Memory) => {
+                refused += 1;
+                assert_eq!(
+                    meter.live(),
+                    index_live,
+                    "star_module_iris leaked local_adj bytes at cap {cap}"
+                );
+            }
+            Ok(Some(mut m)) => {
+                m.free(&meter);
+                assert_eq!(meter.live(), index_live);
+            }
+            Ok(None) => assert_eq!(meter.live(), index_live),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(
+        refused >= 2,
+        "expected local_adj caps to trigger memory refusal"
+    );
+    loc.free(&open);
+    assert_eq!(open.live(), 0);
+}
+
+#[test]
+fn locality_extraction_polls_every_32_steps_including_rejected_postings() {
+    use std::cell::Cell;
+    use std::fmt::Write;
+    let mut body = String::from("SubClassOf(:Seed :Hub) ");
+    for i in 0..96 {
+        write!(body, "SubClassOf(:Hub :Leaf{i}) ").unwrap();
+    }
+    let (k, _) = read(&body);
+    let kinds: Vec<&AxiomKind> = k.iter().collect();
+    let never = || false;
+    let meter = Meter::new(None);
+    let mut loc = LocalityIndex::build(&kinds, &never, &meter).unwrap();
+    let index_live = meter.live();
+
+    // Even with only 97 axioms (well below the old 4,096 cadence), polling every 32 steps
+    // triggers cancellation promptly and leaks zero bytes.
+    let polls = Cell::new(0usize);
+    let cancel_after_one = || {
+        let n = polls.get() + 1;
+        polls.set(n);
+        n >= 2
+    };
+    let res = loc.star_module_iris(&["http://e/#Seed"], None, &cancel_after_one, &meter);
+    assert!(
+        matches!(res, Err(Stopped::Caller)),
+        "expected cancellation at 32-step cadence"
+    );
+    assert!(polls.get() >= 2);
+    assert_eq!(meter.live(), index_live);
+
+    // Rejected postings (inactive axioms in a global posting list) also count toward the
+    // 32-step poll cadence: mark only axiom 0 active in a >16_384-entry slice so
+    // `use_local_adj` is false and `:Hub`'s 96 inactive postings are all rejected.
+    let big_active: Vec<u32> = vec![0; 16_385];
+    let hub_id = loc.ix.id("http://e/#Hub").unwrap();
+    let mut out_axioms = Vec::new();
+    let mut out_sig = Vec::new();
+
+    let mut count_polls = |seed_ids: &[u32]| {
+        let count = Cell::new(0usize);
+        let cb = || {
+            count.set(count.get() + 1);
+            false
+        };
+        let work = Work::new(100_000, &cb, &meter);
+        let ok = loc
+            .extract_pass(
+                Mode::Top,
+                seed_ids,
+                Some(&big_active),
+                &mut out_axioms,
+                &mut out_sig,
+                &work,
+            )
+            .unwrap();
+        assert!(ok);
+        count.get()
+    };
+    let baseline_polls = count_polls(&[]);
+    let with_rejected_polls = count_polls(&[hub_id]);
+    assert!(
+        with_rejected_polls >= baseline_polls + 3,
+        "96 rejected postings must add >= 3 polls at 32-step cadence (baseline={baseline_polls}, with_rejected={with_rejected_polls})"
+    );
+
+    // Cancelling right after `baseline_polls` must halt during the rejected-posting scan.
+    let rej_polls = Cell::new(0usize);
+    let cancel_in_rejected = || {
+        let n = rej_polls.get() + 1;
+        rej_polls.set(n);
+        n > baseline_polls
+    };
+    let work = Work::new(100_000, &cancel_in_rejected, &meter);
+    let pass_res = loc.extract_pass(
+        Mode::Top,
+        &[hub_id],
+        Some(&big_active),
+        &mut out_axioms,
+        &mut out_sig,
+        &work,
+    );
+    assert_eq!(pass_res, Err(Stopped::Caller));
+    assert_eq!(rej_polls.get(), baseline_polls + 1);
+    meter.free(
+        out_axioms
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(
+                out_sig
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            ),
+    );
+    loc.free(&meter);
+    assert_eq!(meter.live(), 0);
+}

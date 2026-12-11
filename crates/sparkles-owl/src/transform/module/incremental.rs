@@ -999,13 +999,7 @@ impl RetainedCoverage {
             }
         }
 
-        let work = Work {
-            done: Cell::new(0),
-            budget,
-            stop,
-            halted: Cell::new(None),
-            meter,
-        };
+        let work = Work::new(budget, stop, meter);
         let halted_err = |work: &Work<'_>| -> Result<Option<CoverageRefs<'c>>, Stopped> {
             match work.halted.get() {
                 Some(Halt::Stopped) => Err(Stopped::Caller),
@@ -1654,13 +1648,7 @@ impl RetainedCoverage {
         // unchanged. Bound both backward reachability and incremental re-extraction against
         // the remaining cold-work headroom `budget - base_cold_used`.
         let remaining_budget = budget.saturating_sub(base_cold_used);
-        let work = Work {
-            done: Cell::new(0),
-            budget: remaining_budget,
-            stop,
-            halted: Cell::new(None),
-            meter,
-        };
+        let work = Work::new(remaining_budget, stop, meter);
 
         touched_triggers.sort_unstable();
         touched_triggers.dedup();
@@ -1729,6 +1717,7 @@ impl RetainedCoverage {
         // the extensions below may use the headroom that the release gave back
         let work = Work {
             done: Cell::new(work.done.get()),
+            poll_ticks: Cell::new(work.poll_ticks.get()),
             budget: budget.saturating_sub(base_cold_used),
             stop,
             halted: Cell::new(work.halted.get()),

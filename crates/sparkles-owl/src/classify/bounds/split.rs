@@ -1497,239 +1497,333 @@ pub(super) fn max_union_group_size(heads: &[Head]) -> usize {
 /// a connected `group_id` OR linked by an unresolved lower-bound subsumption `lhs(child) ⊑ lhs(parent)`
 /// (where `lhs(child)` is not already below a single disjunct of `parent`) stay together so
 /// global rotation and poison bisection never split a child union from its parent union.
-pub(super) fn rotation_units(heads: &[Head], tax: &Taxonomy, rows: &Closure) -> Vec<Vec<usize>> {
-    let n = heads.len();
-    let bottom = rows.bottom as usize;
-    let union_clauses: Vec<usize> = (0..n)
-        .filter(|&c| {
-            heads[c].counted.is_none()
-                && (!heads[c].classes.is_empty() || !heads[c].exprs.is_empty())
-        })
-        .collect();
-    if union_clauses.is_empty() {
-        return Vec::new();
-    }
-    let mut parent: Vec<usize> = (0..n).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
+pub(super) fn rotation_units<'m>(
+    heads: &[Head],
+    tax: &Taxonomy,
+    rows: &Closure,
+    s: &Scratch<'m>,
+) -> Result<(Vec<Vec<usize>>, Held<'m>), Error> {
+    let mark = s.meter.mark();
+    let res = (|| -> Result<Vec<Vec<usize>>, Error> {
+        let n = heads.len();
+        let bottom = rows.bottom as usize;
+        let mut union_clauses: Vec<usize> = Vec::new();
+        for (c, head) in heads.iter().enumerate() {
+            if c.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            if head.counted.is_none() && (!head.classes.is_empty() || !head.exprs.is_empty()) {
+                s.push(&mut union_clauses, c)?;
+            }
         }
-        x
-    }
-    let merge = |p: &mut [usize], a: usize, b: usize| {
-        let ra = find(p, a);
-        let rb = find(p, b);
-        if ra != rb {
-            if ra < rb {
-                p[rb] = ra;
+        if union_clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut parent: Vec<usize> = Vec::new();
+        s.reserve(&mut parent, n)?;
+        parent.extend(0..n);
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        let merge = |p: &mut [usize], a: usize, b: usize| {
+            let ra = find(p, a);
+            let rb = find(p, b);
+            if ra != rb {
+                if ra < rb {
+                    p[rb] = ra;
+                } else {
+                    p[ra] = rb;
+                }
+            }
+        };
+        let mut by_gid: FxHashMap<usize, usize> = FxHashMap::default();
+        let mut lhs_node: Vec<Option<u32>> = Vec::new();
+        s.reserve(&mut lhs_node, n)?;
+        lhs_node.resize(n, None);
+        let mut disj_nodes: Vec<Vec<u32>> = Vec::new();
+        s.reserve(&mut disj_nodes, n)?;
+        disj_nodes.resize_with(n, Vec::new);
+        for (idx, &c) in union_clauses.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            if let Some(&prev) = by_gid.get(&heads[c].group_id) {
+                merge(&mut parent, prev, c);
             } else {
-                p[ra] = rb;
+                s.hash_map_insert(&mut by_gid, heads[c].group_id, c)?;
             }
-        }
-    };
-    let mut by_gid: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut lhs_node: Vec<Option<u32>> = vec![None; n];
-    let mut disj_nodes: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for &c in &union_clauses {
-        if let Some(&prev) = by_gid.get(&heads[c].group_id) {
-            merge(&mut parent, prev, c);
-        } else {
-            by_gid.insert(heads[c].group_id, c);
-        }
-        if heads[c].lhs.len() == 1
-            && let Some(ln) = tax.node_of(&heads[c].lhs[0])
-            && ln != bottom
-        {
-            lhs_node[c] = Some(ln as u32);
-        }
-        disj_nodes[c] = heads[c]
-            .classes
-            .iter()
-            .filter_map(|k| tax.node_of(k).filter(|&x| x != bottom).map(|x| x as u32))
-            .collect();
-    }
-    // Map each lower-bound node to union clauses whose single LHS is that node.
-    let mut by_lhs: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
-    for &c in &union_clauses {
-        if let Some(ln) = lhs_node[c] {
-            by_lhs.entry(ln).or_default().push(c);
-        }
-    }
-    for &c in &union_clauses {
-        let Some(cn) = lhs_node[c] else { continue };
-        for &anc in rows.above[cn as usize].iter() {
-            if anc == cn {
-                continue;
+            if heads[c].lhs.len() == 1
+                && let Some(ln) = tax.node_of(&heads[c].lhs[0])
+                && ln != bottom
+            {
+                lhs_node[c] = Some(ln as u32);
             }
-            let Some(p_clauses) = by_lhs.get(&anc) else {
-                continue;
-            };
-            for &pc in p_clauses {
-                let already_resolved = disj_nodes[pc]
-                    .iter()
-                    .any(|&dn| cn == dn || rows.has(cn, dn));
-                if !already_resolved {
-                    merge(&mut parent, pc, c);
+            for k in &heads[c].classes {
+                if let Some(x) = tax.node_of(k).filter(|&x| x != bottom) {
+                    s.push(&mut disj_nodes[c], x as u32)?;
                 }
             }
         }
+        // Map each lower-bound node to union clauses whose single LHS is that node.
+        let mut by_lhs: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for (idx, &c) in union_clauses.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            if let Some(ln) = lhs_node[c] {
+                let entry = s.hash_map_entry(&mut by_lhs, ln)?;
+                s.push(entry, c)?;
+            }
+        }
+        let mut steps = 0usize;
+        for &c in &union_clauses {
+            let Some(cn) = lhs_node[c] else { continue };
+            for &anc in rows.above[cn as usize].iter() {
+                if steps.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
+                steps = steps.saturating_add(1);
+                if anc == cn {
+                    continue;
+                }
+                let Some(p_clauses) = by_lhs.get(&anc) else {
+                    continue;
+                };
+                for &pc in p_clauses {
+                    let already_resolved = disj_nodes[pc]
+                        .iter()
+                        .any(|&dn| cn == dn || rows.has(cn, dn));
+                    if !already_resolved {
+                        merge(&mut parent, pc, c);
+                    }
+                }
+            }
+        }
+        let mut groups: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        for (idx, &c) in union_clauses.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            let root = find(&mut parent, c);
+            let entry = s.hash_map_entry(&mut groups, root)?;
+            s.push(entry, c)?;
+        }
+        let mut ordered: Vec<(usize, Vec<usize>)> = Vec::new();
+        s.reserve(&mut ordered, groups.len())?;
+        ordered.extend(groups);
+        ordered.sort_unstable_by_key(|(r, _)| *r);
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        s.reserve(&mut out, ordered.len())?;
+        for (_, group) in ordered {
+            out.push(group);
+        }
+        Ok(out)
+    })();
+    let kept = res.as_ref().map_or(0, |out| {
+        vec_bytes(out).saturating_add(out.iter().map(vec_bytes).sum::<usize>())
+    });
+    s.meter.settle(mark, 0, kept);
+    res.map(|out| (out, Held::from_bytes(s.meter, kept)))
+}
+
+#[derive(Clone, Copy)]
+enum RotChoice<'a> {
+    Class(&'a Class),
+    Expr(&'a C),
+}
+
+impl RotChoice<'_> {
+    fn to_expr(self) -> C {
+        match self {
+            RotChoice::Class(k) => C::Class(k.clone()),
+            RotChoice::Expr(e) => e.clone(),
+        }
     }
-    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &c in &union_clauses {
-        let root = find(&mut parent, c);
-        groups.entry(root).or_default().push(c);
-    }
-    groups.into_values().collect()
 }
 
 /// Returns the subset of `units` indices for which hierarchy-consistent rotation `rot`
 /// actually changes at least one union head's choice relative to `pick`.
-pub(super) fn changed_rotation_units(
+pub(super) fn changed_rotation_units<'m>(
     heads: &[Head],
     units: &[Vec<usize>],
     pick: usize,
     rot: usize,
     tax: &Taxonomy,
     rows: &Closure,
-) -> Vec<usize> {
-    let spec = RotSpec {
-        rot,
-        tax,
-        rows,
-        active: None,
-    };
-    let choices = compute_rot_choices(heads, spec);
-    units
-        .iter()
-        .enumerate()
-        .filter_map(|(u_idx, clauses)| {
+    s: &Scratch<'m>,
+) -> Result<(Vec<usize>, Held<'m>), Error> {
+    let mark = s.meter.mark();
+    let res = (|| -> Result<Vec<usize>, Error> {
+        let spec = RotSpec {
+            rot,
+            tax,
+            rows,
+            active: None,
+        };
+        let (choices, _choices_held) = compute_rot_choices(heads, spec, s)?;
+        let mut out = Vec::new();
+        for (u_idx, clauses) in units.iter().enumerate() {
+            if u_idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             let changed = clauses.iter().any(|&c| {
-                let Some(rot_c) = choices.get(c).and_then(|o| o.as_ref()) else {
+                let Some(rot_c) = choices.get(c).and_then(|o| *o) else {
                     return false;
                 };
-                let def_c = if !heads[c].classes.is_empty() && heads[c].exprs.is_empty() {
-                    heads[c].chosen(pick, None).map(|k| C::Class(k.clone()))
+                if !heads[c].classes.is_empty() && heads[c].exprs.is_empty() {
+                    let def_k = heads[c].chosen(pick, None);
+                    !matches!(rot_c, RotChoice::Class(rk) if def_k == Some(rk))
                 } else {
-                    heads[c].chosen_expr(pick, None).cloned()
-                };
-                def_c.as_ref() != Some(rot_c)
+                    let def_e = heads[c].chosen_expr(pick, None);
+                    !matches!(rot_c, RotChoice::Expr(re) if def_e == Some(re))
+                }
             });
-            changed.then_some(u_idx)
-        })
-        .collect()
+            if changed {
+                s.push(&mut out, u_idx)?;
+            }
+        }
+        Ok(out)
+    })();
+    let kept = res.as_ref().map_or(0, vec_bytes);
+    s.meter.settle(mark, 0, kept);
+    res.map(|out| (out, Held::from_bytes(s.meter, kept)))
 }
 
 /// Computes hierarchy-consistent rotated disjunct choices for all guarded union clauses
 /// permitted by `spec.active`, processing ancestor unions before descendant unions so
 /// hierarchical union families pick mutually compatible disjuncts even when IRI order differs.
-fn compute_rot_choices(heads: &[Head], spec: RotSpec<'_>) -> Vec<Option<C>> {
-    let n = heads.len();
-    let bottom = spec.rows.bottom as usize;
-    let mut out: Vec<Option<C>> = vec![None; n];
-    let mut order: Vec<(usize, usize, Option<u32>)> = Vec::new();
-    for (c, head) in heads.iter().enumerate() {
-        if head.counted.is_some()
-            || (head.classes.is_empty() && head.exprs.is_empty())
-            || spec
-                .active
-                .is_some_and(|m| !m.get(c).copied().unwrap_or(false))
-        {
-            continue;
+fn compute_rot_choices<'a, 'm>(
+    heads: &'a [Head],
+    spec: RotSpec<'_>,
+    s: &Scratch<'m>,
+) -> Result<(Vec<Option<RotChoice<'a>>>, Held<'m>), Error> {
+    let mark = s.meter.mark();
+    let res = (|| -> Result<Vec<Option<RotChoice<'a>>>, Error> {
+        let n = heads.len();
+        let bottom = spec.rows.bottom as usize;
+        let mut out: Vec<Option<RotChoice<'a>>> = Vec::new();
+        s.reserve(&mut out, n)?;
+        out.resize(n, None);
+        let mut order: Vec<(usize, usize, Option<u32>)> = Vec::new();
+        for (c, head) in heads.iter().enumerate() {
+            if c.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            if head.counted.is_some()
+                || (head.classes.is_empty() && head.exprs.is_empty())
+                || spec
+                    .active
+                    .is_some_and(|m| !m.get(c).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            let ln = if head.lhs.len() == 1 {
+                spec.tax
+                    .node_of(&head.lhs[0])
+                    .filter(|&x| x != bottom)
+                    .map(|x| x as u32)
+            } else {
+                None
+            };
+            let depth = ln.map_or(usize::MAX, |x| spec.rows.above[x as usize].len());
+            s.push(&mut order, (depth, c, ln))?;
         }
-        let ln = if head.lhs.len() == 1 {
-            spec.tax
-                .node_of(&head.lhs[0])
-                .filter(|&x| x != bottom)
-                .map(|x| x as u32)
-        } else {
-            None
-        };
-        let depth = ln.map_or(usize::MAX, |x| spec.rows.above[x as usize].len());
-        order.push((depth, c, ln));
-    }
-    order.sort_unstable();
-    let mut chosen_for_lhs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    for &(_, c, ln) in &order {
-        let head = &heads[c];
-        if !head.classes.is_empty() && head.exprs.is_empty() {
-            let mut chosen_cls: Option<&Class> = None;
-            if let Some(cn) = ln {
-                let mut constraints: Vec<u32> = Vec::new();
-                for &anc in spec.rows.above[cn as usize].iter() {
-                    if anc == cn {
-                        continue;
-                    }
-                    if let Some(anc_ds) = chosen_for_lhs.get(&anc) {
-                        for &ad in anc_ds {
-                            let mut hit = false;
-                            let mut miss = false;
-                            for k in &head.classes {
-                                if let Some(dn) = spec.tax.node_of(k).filter(|&x| x != bottom) {
-                                    let dn = dn as u32;
-                                    if dn == ad || spec.rows.has(dn, ad) {
-                                        hit = true;
-                                    } else {
-                                        miss = true;
+        order.sort_unstable();
+        let mut chosen_for_lhs: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut constraints: Vec<u32> = Vec::new();
+        for (idx, &(_, c, ln)) in order.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            let head = &heads[c];
+            if !head.classes.is_empty() && head.exprs.is_empty() {
+                let mut chosen_cls: Option<&Class> = None;
+                if let Some(cn) = ln {
+                    constraints.clear();
+                    for &anc in spec.rows.above[cn as usize].iter() {
+                        if anc == cn {
+                            continue;
+                        }
+                        if let Some(anc_ds) = chosen_for_lhs.get(&anc) {
+                            for &ad in anc_ds {
+                                let mut hit = false;
+                                let mut miss = false;
+                                for k in &head.classes {
+                                    if let Some(dn) = spec.tax.node_of(k).filter(|&x| x != bottom) {
+                                        let dn = dn as u32;
+                                        if dn == ad || spec.rows.has(dn, ad) {
+                                            hit = true;
+                                        } else {
+                                            miss = true;
+                                        }
                                     }
                                 }
+                                if hit && miss {
+                                    s.push(&mut constraints, ad)?;
+                                }
                             }
-                            if hit && miss {
-                                constraints.push(ad);
+                        }
+                    }
+                    if !constraints.is_empty() {
+                        let mut best_score = 0usize;
+                        let mut best_idx: Option<usize> = None;
+                        let mut best_rot_key = usize::MAX;
+                        for (i, k) in head.classes.iter().enumerate() {
+                            let score =
+                                spec.tax
+                                    .node_of(k)
+                                    .filter(|&x| x != bottom)
+                                    .map_or(0, |dn| {
+                                        let dn = dn as u32;
+                                        constraints
+                                            .iter()
+                                            .filter(|&&ad| dn == ad || spec.rows.has(dn, ad))
+                                            .count()
+                                    });
+                            let (place, size) = head
+                                .places
+                                .get(i)
+                                .copied()
+                                .unwrap_or((i, head.classes.len()));
+                            let size = size.max(1);
+                            let rot_key = (place + size - (spec.rot % size)) % size;
+                            if score > best_score || (score == best_score && rot_key < best_rot_key)
+                            {
+                                best_score = score;
+                                best_rot_key = rot_key;
+                                best_idx = Some(i);
                             }
+                        }
+                        if best_score > 0
+                            && let Some(i) = best_idx
+                        {
+                            chosen_cls = head.classes.get(i);
                         }
                     }
                 }
-                if !constraints.is_empty() {
-                    let mut best_score = 0usize;
-                    let mut best_idx: Option<usize> = None;
-                    let mut best_rot_key = usize::MAX;
-                    for (i, k) in head.classes.iter().enumerate() {
-                        let score = spec
-                            .tax
-                            .node_of(k)
-                            .filter(|&x| x != bottom)
-                            .map_or(0, |dn| {
-                                let dn = dn as u32;
-                                constraints
-                                    .iter()
-                                    .filter(|&&ad| dn == ad || spec.rows.has(dn, ad))
-                                    .count()
-                            });
-                        let (place, size) = head
-                            .places
-                            .get(i)
-                            .copied()
-                            .unwrap_or((i, head.classes.len()));
-                        let size = size.max(1);
-                        let rot_key = (place + size - (spec.rot % size)) % size;
-                        if score > best_score || (score == best_score && rot_key < best_rot_key) {
-                            best_score = score;
-                            best_rot_key = rot_key;
-                            best_idx = Some(i);
-                        }
-                    }
-                    if best_score > 0
-                        && let Some(i) = best_idx
+                let chosen_cls = chosen_cls.or_else(|| head.chosen_rot(spec.rot));
+                if let Some(k) = chosen_cls {
+                    if let Some(cn) = ln
+                        && let Some(dn) = spec.tax.node_of(k).filter(|&x| x != bottom)
                     {
-                        chosen_cls = head.classes.get(i);
+                        let entry = s.hash_map_entry(&mut chosen_for_lhs, cn)?;
+                        s.push(entry, dn as u32)?;
                     }
+                    out[c] = Some(RotChoice::Class(k));
                 }
+            } else if !head.exprs.is_empty() {
+                out[c] = head.chosen_expr_rot(spec.rot).map(RotChoice::Expr);
             }
-            let chosen_cls = chosen_cls.or_else(|| head.chosen_rot(spec.rot));
-            if let Some(k) = chosen_cls {
-                if let Some(cn) = ln
-                    && let Some(dn) = spec.tax.node_of(k).filter(|&x| x != bottom)
-                {
-                    chosen_for_lhs.entry(cn).or_default().push(dn as u32);
-                }
-                out[c] = Some(C::Class(k.clone()));
-            }
-        } else if !head.exprs.is_empty() {
-            out[c] = head.chosen_expr_rot(spec.rot).cloned();
         }
-    }
-    out
+        Ok(out)
+    })();
+    let kept = res.as_ref().map_or(0, vec_bytes);
+    s.meter.settle(mark, 0, kept);
+    res.map(|out| (out, Held::from_bytes(s.meter, kept)))
 }
 
 /// Lower-bound node IDs of classes that appear directly as a disjunct of a guarded union.
@@ -2076,20 +2170,23 @@ pub(super) fn parted(
         alt_zones.clear();
         alt_zones.resize(zone_count, false);
     }
-    let global_choices = global_rot.map(|spec| compute_rot_choices(heads, spec));
+    let global_choices = match global_rot {
+        Some(spec) => Some(compute_rot_choices(heads, spec, s)?),
+        None => None,
+    };
     let alt_rot_choices = match root_alt.as_ref() {
-        Some((RootAltPick::Rot(spec), _)) => Some(compute_rot_choices(heads, *spec)),
+        Some((RootAltPick::Rot(spec), _)) => Some(compute_rot_choices(heads, *spec, s)?),
         _ => None,
     };
     let pick_global_class = |c: usize| -> Option<C> {
-        if let Some(Some(expr)) = global_choices.as_ref().and_then(|v| v.get(c)) {
-            return Some(expr.clone());
+        if let Some(Some(choice)) = global_choices.as_ref().and_then(|(v, _)| v.get(c)) {
+            return Some(choice.to_expr());
         }
         heads[c].chosen(pick, shun).map(|k| C::Class(k.clone()))
     };
     let pick_global_expr = |c: usize| -> Option<C> {
-        if let Some(Some(expr)) = global_choices.as_ref().and_then(|v| v.get(c)) {
-            return Some(expr.clone());
+        if let Some(Some(choice)) = global_choices.as_ref().and_then(|(v, _)| v.get(c)) {
+            return Some(choice.to_expr());
         }
         heads[c].chosen_expr(pick, shun).cloned()
     };
@@ -2100,8 +2197,8 @@ pub(super) fn parted(
                 .map(|k| C::Class(k.clone())),
             RootAltPick::Rot(_) => alt_rot_choices
                 .as_ref()
-                .and_then(|v| v.get(c))
-                .and_then(|o| o.clone()),
+                .and_then(|(v, _)| v.get(c))
+                .and_then(|o| o.map(RotChoice::to_expr)),
         }
     };
     let pick_alt_expr = |c: usize, mode: RootAltPick<'_>| -> Option<C> {
@@ -2111,8 +2208,8 @@ pub(super) fn parted(
             }
             RootAltPick::Rot(_) => alt_rot_choices
                 .as_ref()
-                .and_then(|v| v.get(c))
-                .and_then(|o| o.clone()),
+                .and_then(|(v, _)| v.get(c))
+                .and_then(|o| o.map(RotChoice::to_expr)),
         }
     };
     // an inclusion under its guard, and under each span of its default guard

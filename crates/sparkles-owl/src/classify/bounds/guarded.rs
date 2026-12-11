@@ -1568,122 +1568,183 @@ fn makes(e: &C, pos: bool, left: &mut usize) -> bool {
 /// functionality or upper-bound cardinality constraints (functional / inverse-functional
 /// properties, properties appearing in positive at-most/exact restrictions, and all their
 /// sub-properties).
-pub(super) fn functional_existential_props<'a>(
+pub(super) fn functional_existential_props<'a, 'm>(
     axioms: impl Iterator<Item = &'a K>,
-    s: &Scratch<'_>,
-) -> Result<Option<BTreeSet<ObjectPropertyExpression>>, Error> {
-    let mut sub_edges: BTreeMap<ObjectPropertyExpression, Vec<ObjectPropertyExpression>> =
-        BTreeMap::new();
-    let mut seeds: Vec<ObjectPropertyExpression> = Vec::new();
-    let mut add_sub = |sub: ObjectPropertyExpression, sup: ObjectPropertyExpression| {
-        let sub_inv = sub.inverse();
-        let sup_inv = sup.inverse();
-        sub_edges.entry(sup).or_default().push(sub);
-        sub_edges.entry(sup_inv).or_default().push(sub_inv);
-    };
-    fn collect_max(e: &C, pos: bool, left: &mut usize, seeds: &mut Vec<ObjectPropertyExpression>) {
+    s: &Scratch<'m>,
+) -> Result<Option<(BTreeSet<ObjectPropertyExpression>, Held<'m>)>, Error> {
+    type PropRef<'a> = (&'a ObjectProperty, bool);
+    fn prop_ref(p: &ObjectPropertyExpression) -> PropRef<'_> {
+        match p {
+            ObjectPropertyExpression::Property(prop) => (prop, false),
+            ObjectPropertyExpression::InverseOf(prop) => (prop, true),
+        }
+    }
+    fn prop_inv(p: PropRef<'_>) -> PropRef<'_> {
+        (p.0, !p.1)
+    }
+    fn prop_owned(p: PropRef<'_>) -> ObjectPropertyExpression {
+        if p.1 {
+            ObjectPropertyExpression::InverseOf(p.0.clone())
+        } else {
+            ObjectPropertyExpression::Property(p.0.clone())
+        }
+    }
+    fn collect_max<'a>(
+        e: &'a C,
+        pos: bool,
+        left: &mut usize,
+        seeds: &mut Vec<PropRef<'a>>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
         let Some(next) = left.checked_sub(1) else {
-            return;
+            return Ok(());
         };
         *left = next;
         match e {
             C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
                 for c in cs {
-                    collect_max(c, pos, left, seeds);
+                    collect_max(c, pos, left, seeds, s)?;
                 }
             }
-            C::ObjectComplementOf(c) => collect_max(c, !pos, left, seeds),
+            C::ObjectComplementOf(c) => collect_max(c, !pos, left, seeds, s)?,
             C::ObjectSomeValuesFrom(_, f) | C::ObjectAllValuesFrom(_, f) => {
-                collect_max(f, pos, left, seeds);
+                collect_max(f, pos, left, seeds, s)?;
             }
-            C::ObjectMinCardinality(_, _, Some(f)) => collect_max(f, pos, left, seeds),
+            C::ObjectMinCardinality(_, _, Some(f)) => collect_max(f, pos, left, seeds, s)?,
             C::ObjectMaxCardinality(_, p, f) => {
                 if pos {
-                    seeds.push(p.clone());
+                    s.push(seeds, prop_ref(p))?;
                 }
                 if let Some(f) = f {
-                    collect_max(f, !pos, left, seeds);
+                    collect_max(f, !pos, left, seeds, s)?;
                 }
             }
             C::ObjectExactCardinality(_, p, f) => {
                 if pos {
-                    seeds.push(p.clone());
+                    s.push(seeds, prop_ref(p))?;
                 }
                 if let Some(f) = f {
-                    collect_max(f, true, left, seeds);
-                    collect_max(f, false, left, seeds);
+                    collect_max(f, true, left, seeds, s)?;
+                    collect_max(f, false, left, seeds, s)?;
                 }
             }
             _ => {}
         }
+        Ok(())
     }
-    for ax in axioms {
-        if !s.spend(1)? {
-            return Ok(None);
-        }
-        match ax {
-            K::FunctionalObjectProperty(p) => seeds.push(p.clone()),
-            K::InverseFunctionalObjectProperty(p) => seeds.push(p.inverse()),
-            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
-                add_sub(a.clone(), b.clone());
+
+    let mark = s.meter.mark();
+    let res = (|| -> Result<Option<(BTreeSet<ObjectPropertyExpression>, usize)>, Error> {
+        let mut sub_edges: FxHashMap<PropRef<'a>, Vec<PropRef<'a>>> = FxHashMap::default();
+        let mut seeds: Vec<PropRef<'a>> = Vec::new();
+        let mut eq_buf: Vec<PropRef<'a>> = Vec::new();
+        let add_sub = |sub_edges: &mut FxHashMap<PropRef<'a>, Vec<PropRef<'a>>>,
+                       sub: PropRef<'a>,
+                       sup: PropRef<'a>|
+         -> Result<(), Error> {
+            let sub_inv = prop_inv(sub);
+            let sup_inv = prop_inv(sup);
+            let entry = s.hash_map_entry(sub_edges, sup)?;
+            s.push(entry, sub)?;
+            let inv_entry = s.hash_map_entry(sub_edges, sup_inv)?;
+            s.push(inv_entry, sub_inv)?;
+            Ok(())
+        };
+        for ax in axioms {
+            if !s.spend(1)? {
+                return Ok(None);
             }
-            K::EquivalentObjectProperties(ps) => {
-                let list: Vec<&ObjectPropertyExpression> = ps.iter().collect();
-                for w in list.windows(2) {
-                    add_sub(w[0].clone(), w[1].clone());
-                    add_sub(w[1].clone(), w[0].clone());
+            match ax {
+                K::FunctionalObjectProperty(p) => s.push(&mut seeds, prop_ref(p))?,
+                K::InverseFunctionalObjectProperty(p) => {
+                    s.push(&mut seeds, prop_inv(prop_ref(p)))?
                 }
-                if list.len() > 2 {
-                    add_sub(list[list.len() - 1].clone(), list[0].clone());
-                    add_sub(list[0].clone(), list[list.len() - 1].clone());
+                K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
+                    add_sub(&mut sub_edges, prop_ref(a), prop_ref(b))?;
+                }
+                K::EquivalentObjectProperties(ps) => {
+                    eq_buf.clear();
+                    for p in ps.iter() {
+                        s.push(&mut eq_buf, prop_ref(p))?;
+                    }
+                    for w in eq_buf.windows(2) {
+                        add_sub(&mut sub_edges, w[0], w[1])?;
+                        add_sub(&mut sub_edges, w[1], w[0])?;
+                    }
+                    if eq_buf.len() > 2 {
+                        let last = eq_buf[eq_buf.len() - 1];
+                        let first = eq_buf[0];
+                        add_sub(&mut sub_edges, last, first)?;
+                        add_sub(&mut sub_edges, first, last)?;
+                    }
+                }
+                K::InverseObjectProperties(a, b) => {
+                    let ar = prop_ref(a);
+                    let bi = prop_inv(prop_ref(b));
+                    add_sub(&mut sub_edges, ar, bi)?;
+                    add_sub(&mut sub_edges, bi, ar)?;
+                }
+                K::SymmetricObjectProperty(p) => {
+                    let pr = prop_ref(p);
+                    add_sub(&mut sub_edges, pr, prop_inv(pr))?;
+                }
+                K::SubClassOf(l, r) => {
+                    let mut left = EXPR_NODES;
+                    collect_max(l, false, &mut left, &mut seeds, s)?;
+                    collect_max(r, true, &mut left, &mut seeds, s)?;
+                }
+                K::EquivalentClasses(cs) => {
+                    let mut left = EXPR_NODES;
+                    for c in cs {
+                        collect_max(c, false, &mut left, &mut seeds, s)?;
+                        collect_max(c, true, &mut left, &mut seeds, s)?;
+                    }
+                }
+                K::ClassAssertion(c, _)
+                | K::ObjectPropertyDomain(_, c)
+                | K::ObjectPropertyRange(_, c)
+                | K::DataPropertyDomain(_, c) => {
+                    let mut left = EXPR_NODES;
+                    collect_max(c, true, &mut left, &mut seeds, s)?;
+                }
+                _ => {}
+            }
+        }
+        let mut seen: FxHashSet<PropRef<'a>> = FxHashSet::default();
+        let mut out: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
+        let mut out_bytes = 0usize;
+        let mut stack = seeds;
+        while let Some(p) = stack.pop() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if s.hash_set_insert(&mut seen, p)? {
+                let prev_tree = dl_reduce::btree_set_bytes::<ObjectPropertyExpression>(out.len());
+                let next_tree =
+                    dl_reduce::btree_set_bytes::<ObjectPropertyExpression>(out.len() + 1);
+                let add = next_tree
+                    .saturating_sub(prev_tree)
+                    .saturating_add(p.0.as_str().len());
+                s.grow(add)?;
+                out_bytes = out_bytes.saturating_add(add);
+                out.insert(prop_owned(p));
+                if let Some(subs) = sub_edges.get(&p) {
+                    for &q in subs {
+                        if !seen.contains(&q) {
+                            s.push(&mut stack, q)?;
+                        }
+                    }
                 }
             }
-            K::InverseObjectProperties(a, b) => {
-                add_sub(a.clone(), b.inverse());
-                add_sub(b.inverse(), a.clone());
-            }
-            K::SymmetricObjectProperty(p) => {
-                add_sub(p.clone(), p.inverse());
-            }
-            K::SubClassOf(l, r) => {
-                let mut left = EXPR_NODES;
-                collect_max(l, false, &mut left, &mut seeds);
-                collect_max(r, true, &mut left, &mut seeds);
-            }
-            K::EquivalentClasses(cs) => {
-                let mut left = EXPR_NODES;
-                for c in cs {
-                    collect_max(c, false, &mut left, &mut seeds);
-                    collect_max(c, true, &mut left, &mut seeds);
-                }
-            }
-            K::ClassAssertion(c, _)
-            | K::ObjectPropertyDomain(_, c)
-            | K::ObjectPropertyRange(_, c)
-            | K::DataPropertyDomain(_, c) => {
-                let mut left = EXPR_NODES;
-                collect_max(c, true, &mut left, &mut seeds);
-            }
-            _ => {}
         }
-    }
-    let mut out: BTreeSet<ObjectPropertyExpression> = BTreeSet::new();
-    let mut stack = seeds;
-    while let Some(p) = stack.pop() {
-        if !s.spend(1)? {
-            return Ok(None);
-        }
-        if out.insert(p.clone())
-            && let Some(subs) = sub_edges.get(&p)
-        {
-            for q in subs {
-                if !out.contains(q) {
-                    stack.push(q.clone());
-                }
-            }
-        }
-    }
-    Ok(Some(out))
+        Ok(Some((out, out_bytes)))
+    })();
+    let kept = match &res {
+        Ok(Some((_, bytes))) => *bytes,
+        _ => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    res.map(|opt| opt.map(|(out, bytes)| (out, Held::from_bytes(s.meter, bytes))))
 }
 
 /// Takes the Horn axioms with an existential restriction that makes an element, and

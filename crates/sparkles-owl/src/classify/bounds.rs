@@ -158,6 +158,37 @@ impl Scratch<'_> {
     fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> Result<(), Error> {
         admit(self.meter.reserve(v, additional), self.limits)
     }
+
+    fn hash_set_insert<T: Eq + std::hash::Hash>(
+        &self,
+        set: &mut FxHashSet<T>,
+        val: T,
+    ) -> Result<bool, Error> {
+        match self.meter.hash_set_insert(set, val) {
+            Some(inserted) => Ok(inserted),
+            None => Err(admit(false, self.limits).unwrap_err()),
+        }
+    }
+
+    fn hash_map_entry<'b, Key: Eq + std::hash::Hash, V: Default>(
+        &self,
+        map: &'b mut FxHashMap<Key, V>,
+        key: Key,
+    ) -> Result<&'b mut V, Error> {
+        match self.meter.hash_map_entry(map, key) {
+            Some(v) => Ok(v),
+            None => Err(admit(false, self.limits).unwrap_err()),
+        }
+    }
+
+    fn hash_map_insert<Key: Eq + std::hash::Hash, V>(
+        &self,
+        map: &mut FxHashMap<Key, V>,
+        key: Key,
+        val: V,
+    ) -> Result<(), Error> {
+        admit(self.meter.hash_map_insert(map, key, val), self.limits)
+    }
 }
 
 fn closure_bytes(c: &Closure) -> usize {
@@ -807,6 +838,10 @@ impl<'m> Held<'m> {
         Self { meter, bytes: 0 }
     }
 
+    fn from_bytes(meter: &'m Meter<'m>, bytes: usize) -> Self {
+        Self { meter, bytes }
+    }
+
     fn grow(&mut self, bytes: usize, s: &Scratch<'_>) -> Result<(), Error> {
         s.grow(bytes)?;
         self.bytes = self.bytes.saturating_add(bytes);
@@ -1014,19 +1049,43 @@ impl<'m> SeenUppers<'m> {
     fn insert_if_new(&mut self, axioms: &[K], s: &Scratch<'_>) -> Result<bool, Error> {
         let mut h = FxHasher::default();
         axioms.len().hash(&mut h);
-        for ax in axioms {
+        for (idx, ax) in axioms.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             ax.hash(&mut h);
         }
         let key = h.finish();
-        if let Some(list) = self.buckets.get(&key)
-            && list.iter().any(|prev| prev.as_slice() == axioms)
-        {
-            return Ok(false);
+        if let Some(list) = self.buckets.get(&key) {
+            for prev in list {
+                if prev.len() == axioms.len() {
+                    let mut equal = true;
+                    for (idx, (a, b)) in prev.iter().zip(axioms.iter()).enumerate() {
+                        if idx.is_multiple_of(32) {
+                            poll(s.limits)?;
+                        }
+                        if a != b {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if equal {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let mut heap_bytes = 0usize;
+        for (idx, ax) in axioms.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
+            heap_bytes = heap_bytes.saturating_add(dl_reduce::axiom_retained_heap_bytes(ax));
         }
         let add_bytes = axioms
             .len()
             .saturating_mul(size_of::<K>())
-            .saturating_add(heap(axioms))
+            .saturating_add(heap_bytes)
             .saturating_add(size_of::<Vec<K>>() + 32);
         if self.entries < Self::MAX_ENTRIES
             && self.bytes.saturating_add(add_bytes) <= Self::MAX_BYTES
@@ -1073,27 +1132,43 @@ fn range_well_formed(r: &DataRange, left: &mut usize) -> bool {
     }
 }
 
-fn visit_dr_datatypes<'a>(r: &'a DataRange, f: &mut impl FnMut(&'a str)) {
+fn visit_dr_datatypes_polled<'a>(
+    r: &'a DataRange,
+    steps: &mut usize,
+    limits: &Limits,
+    f: &mut impl FnMut(&'a str) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if (*steps).is_multiple_of(32) {
+        poll(limits)?;
+    }
+    *steps = steps.saturating_add(1);
     match r {
-        DataRange::Datatype(d) => f(d.as_str()),
+        DataRange::Datatype(d) => f(d.as_str())?,
         DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
             for r in rs {
-                visit_dr_datatypes(r, f);
+                visit_dr_datatypes_polled(r, steps, limits, f)?;
             }
         }
-        DataRange::ComplementOf(r) => visit_dr_datatypes(r, f),
+        DataRange::ComplementOf(r) => visit_dr_datatypes_polled(r, steps, limits, f)?,
         DataRange::OneOf(ls) => {
-            for l in ls {
-                f(l.datatype());
+            for (idx, l) in ls.iter().enumerate() {
+                if idx.is_multiple_of(32) {
+                    poll(limits)?;
+                }
+                f(l.datatype())?;
             }
         }
         DataRange::DatatypeRestriction(d, fs) => {
-            f(d.as_str());
-            for fr in fs {
-                f(fr.value.datatype());
+            f(d.as_str())?;
+            for (idx, fr) in fs.iter().enumerate() {
+                if idx.is_multiple_of(32) {
+                    poll(limits)?;
+                }
+                f(fr.value.datatype())?;
             }
         }
     }
+    Ok(())
 }
 
 /// Identifies row indices of `DatatypeDefinition(dt, range)` axioms whose defined datatype
@@ -1107,12 +1182,12 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
         let mut defs: Vec<(usize, &str, &DataRange)> = Vec::new();
         let mut def_counts: FxHashMap<&str, usize> = FxHashMap::default();
         for (i, &ax) in rows.iter().enumerate() {
-            if i.is_multiple_of(RANGE_POLL_STEP) {
+            if i.is_multiple_of(32) {
                 poll(s.limits)?;
             }
             if let K::DatatypeDefinition(dt, range) = ax {
                 s.push(&mut defs, (i, dt.as_str(), range))?;
-                *def_counts.entry(dt.as_str()).or_insert(0) += 1;
+                *s.hash_map_entry(&mut def_counts, dt.as_str())? += 1;
             }
         }
         if defs.is_empty() {
@@ -1120,16 +1195,13 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
         }
         let mut used_elsewhere: FxHashSet<&str> = FxHashSet::default();
         let mut mark_used = |iri: &str| -> Result<(), Error> {
-            if let Some((&def_iri, _)) = def_counts.get_key_value(iri)
-                && used_elsewhere.insert(def_iri)
-            {
-                let add = size_of::<&str>() * 2;
-                s.grow(add)?;
+            if let Some((&def_iri, _)) = def_counts.get_key_value(iri) {
+                s.hash_set_insert(&mut used_elsewhere, def_iri)?;
             }
             Ok(())
         };
         for (i, &ax) in rows.iter().enumerate() {
-            if i.is_multiple_of(128) {
+            if i.is_multiple_of(32) {
                 poll(s.limits)?;
             }
             if !logical(ax) || matches!(ax, K::Declaration(_) | K::DatatypeDefinition(..)) {
@@ -1142,9 +1214,16 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
                 Ok::<(), Error>(())
             })?;
         }
-        let mut eliminated = vec![false; defs.len()];
-        let mut well_formed = vec![false; defs.len()];
+        let mut eliminated: Vec<bool> = Vec::new();
+        s.reserve(&mut eliminated, defs.len())?;
+        eliminated.resize(defs.len(), false);
+        let mut well_formed: Vec<bool> = Vec::new();
+        s.reserve(&mut well_formed, defs.len())?;
+        well_formed.resize(defs.len(), false);
         for (idx, &(_, dt, range)) in defs.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             let mut left = EXPR_NODES;
             well_formed[idx] = !crate::vocab::is_builtin_datatype(dt)
                 && def_counts.get(dt).copied().unwrap_or(0) == 1
@@ -1153,20 +1232,29 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
         }
         // Fixpoint: a definition whose RHS references another defined datatype keeps that
         // datatype live until the referencing definition is itself eliminated.
+        let mut rhs_used: FxHashSet<&str> = FxHashSet::default();
+        let mut dr_steps = 0usize;
         loop {
             poll(s.limits)?;
-            let mut rhs_used: FxHashSet<&str> = FxHashSet::default();
+            rhs_used.clear();
             for (idx, &(_, _, range)) in defs.iter().enumerate() {
+                if idx.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
                 if !eliminated[idx] {
-                    visit_dr_datatypes(range, &mut |d| {
+                    visit_dr_datatypes_polled(range, &mut dr_steps, s.limits, &mut |d| {
                         if def_counts.contains_key(d) {
-                            rhs_used.insert(d);
+                            s.hash_set_insert(&mut rhs_used, d)?;
                         }
-                    });
+                        Ok(())
+                    })?;
                 }
             }
             let mut changed = false;
             for (idx, &(_, dt, _)) in defs.iter().enumerate() {
+                if idx.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
                 if !eliminated[idx] && well_formed[idx] && !rhs_used.contains(dt) {
                     eliminated[idx] = true;
                     changed = true;
@@ -1178,8 +1266,11 @@ fn unused_datatype_definitions(rows: &[&K], s: &Scratch<'_>) -> Result<FxHashSet
         }
         let mut out = FxHashSet::default();
         for (idx, &(row_idx, _, _)) in defs.iter().enumerate() {
+            if idx.is_multiple_of(32) {
+                poll(s.limits)?;
+            }
             if eliminated[idx] {
-                out.insert(row_idx);
+                s.hash_set_insert(&mut out, row_idx)?;
             }
         }
         Ok(out)
@@ -2061,7 +2152,7 @@ impl Cap {
     /// Summary of remaining open obligations in `cap`:
     /// `(unsat_in_all_nodes, open_sat_nodes, total_extra_class_pairs, extra_types_len)`.
     fn open_work(&self, low: &Taxonomy, rows: &Closure) -> (usize, usize, usize, usize) {
-        if self.count == 0 {
+        if self.count == 0 || self.extras.is_empty() {
             return (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         }
         let mut unsat = 0usize;
@@ -2086,11 +2177,12 @@ impl Cap {
     }
 
     fn free(&mut self, meter: &Meter<'_>) {
+        self.extras = Vec::new();
+        self.extra_types = None;
+        self.count = 0;
         if self.bytes == 0 {
             return;
         }
-        self.extras = Vec::new();
-        self.extra_types = None;
         meter.free(self.bytes);
         self.bytes = 0;
     }
@@ -3301,7 +3393,7 @@ fn classify_inner(
             if !stalled_split && split::covers(&heads) && cap.count > 0 && !closed(cap) {
                 let words = low_tax.nodes().len().div_ceil(64);
                 let max_rot = split::max_union_group_size(&heads).clamp(2, 6);
-                let units = split::rotation_units(&heads, &low_tax, &low_rows);
+                let (units, _units_held) = split::rotation_units(&heads, &low_tax, &low_rows, &s)?;
                 // Phase 2A: Global hierarchy-consistent rotation across all non-poison union
                 // units simultaneously (`rot = 0..max_rot`, paired with `variant_pick = best_pick
                 // + rot` so nested unions inside existentials rotate in lockstep). If a rotation
@@ -3327,12 +3419,10 @@ fn classify_inner(
                         if stalled_split || closed(cap) {
                             break;
                         }
-                        let active: Vec<usize> = split::changed_rotation_units(
-                            &heads, &units, best_pick, rot, &low_tax, &low_rows,
-                        )
-                        .into_iter()
-                        .filter(|&u| !poison_unit[u])
-                        .collect();
+                        let (mut active, _active_held) = split::changed_rotation_units(
+                            &heads, &units, best_pick, rot, &low_tax, &low_rows, &s,
+                        )?;
+                        active.retain(|&u| !poison_unit[u]);
                         if active.is_empty() {
                             continue;
                         }
@@ -3856,7 +3946,7 @@ fn classify_inner(
                         &mut clauses,
                         &mut plain,
                         assign,
-                        func_props.as_ref(),
+                        func_props.as_ref().map(|(set, _)| set),
                         &s,
                     )?;
                     if elected.is_none() {
@@ -4580,9 +4670,8 @@ fn classify_inner(
     // The rows that a run of Tier D on the module of the classes left gives them, or
     // `None` when the module does not settle them.
     let settle = |open: &[u32],
-                  cap: &mut Cap,
+                  cap: &Cap,
                   allow_full: bool,
-                  free_cap: bool,
                   runs: &mut usize,
                   settled: &mut usize,
                   tableau: &mut usize|
@@ -4794,12 +4883,6 @@ fn classify_inner(
             meter.free(vec_bytes(&logical_rows) + vec_bytes(&star_seed));
             drop(logical_rows);
             drop(star_seed);
-        }
-        // Only free `cap` before settling when it holds substantial memory; otherwise keep
-        // `cap.extras` so the SROIQ(D) tableau tests only upper-bound-surviving candidates.
-        const CAP_KEEP_BYTES: usize = 16 * 1024 * 1024;
-        if free_cap && cap.bytes > CAP_KEEP_BYTES {
-            cap.free(&meter);
         }
         let Some(module) = module else {
             return Ok(None);
@@ -6053,9 +6136,8 @@ fn classify_inner(
         if (!large_ontology || open.len() <= 64)
             && let Some(rows) = settle(
                 &open,
-                &mut cap,
+                &cap,
                 round >= rounds.len(),
-                !guardable || round >= rounds.len(),
                 &mut effort.runs,
                 &mut effort.settled,
                 &mut effort.tableau,

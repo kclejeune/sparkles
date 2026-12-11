@@ -127,13 +127,7 @@ fn bottom_module_iter_refs<'a, 's>(
             Halt::Stopped => Stopped::Caller,
             _ => Stopped::Memory,
         })?;
-        let work = Work {
-            done: Cell::new(0),
-            budget: given.len().saturating_mul(128),
-            stop,
-            halted: Cell::new(None),
-            meter,
-        };
+        let work = Work::new(given.len().saturating_mul(128), stop, meter);
         let mut x = Extraction::new(&ix, Mode::Bottom, None, &work);
         let mut ids = Vec::new();
         for iri in seed_iris.clone() {
@@ -284,13 +278,7 @@ impl<'a> LocalityIndex<'a> {
             }
             decls.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-            let work = Work {
-                done: Cell::new(0),
-                budget: given.len().saturating_mul(64).max(16_384),
-                stop,
-                halted: Cell::new(None),
-                meter,
-            };
+            let work = Work::new(given.len().saturating_mul(64).max(16_384), stop, meter);
             let collect_empty = |mode: Mode| -> Result<(Vec<u32>, Vec<u32>), Stopped> {
                 let mut x = Extraction::new(&ix, mode, None, &work);
                 x.extend(&[], &mut |_| Step::Go, &mut |_| Step::Go);
@@ -416,10 +404,18 @@ impl<'a> LocalityIndex<'a> {
         };
         let st = self.next_stamp();
         let mut queue: Vec<u32> = Vec::new();
+        // Local mini-adjacency when `active` is a small subset, avoiding scans of
+        // high-degree global posting lists for top-level classes.
+        let mut local_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut local_adj_bytes = 0usize;
+        let use_local_adj = active.is_some_and(|cur| cur.len() <= 16_384);
 
         let res = (|| -> Result<bool, Stopped> {
             if let Some(cur) = active {
                 for &j in cur {
+                    if !work.poll_step() {
+                        return Ok(false);
+                    }
                     self.active_stamp[j as usize] = active_st;
                 }
             } else {
@@ -449,12 +445,6 @@ impl<'a> LocalityIndex<'a> {
                 }
             }
 
-            // Local mini-adjacency when `active` is a small subset, avoiding scans of
-            // high-degree global posting lists for top-level classes.
-            let mut local_adj: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-            let mut local_adj_bytes = 0usize;
-            let use_local_adj = active.is_some_and(|cur| cur.len() <= 16_384);
-
             let check_and_take = |j: u32,
                                   ix: &Index<'a>,
                                   sig_stamp: &mut [u32],
@@ -465,7 +455,7 @@ impl<'a> LocalityIndex<'a> {
              -> bool {
                 let ju = j as usize;
                 if mod_stamp[ju] == st {
-                    return true;
+                    return work.poll_step();
                 }
                 if !work.step() {
                     return false;
@@ -512,24 +502,27 @@ impl<'a> LocalityIndex<'a> {
                             return Ok(false);
                         }
                         for &e in &self.ix.sigs[j as usize] {
-                            let entry = local_adj.entry(e).or_default();
-                            let old = entry.capacity().saturating_mul(size_of::<u32>());
-                            if !work.push(entry, j) {
+                            if !work.poll_step() {
                                 return Ok(false);
                             }
-                            let new = entry.capacity().saturating_mul(size_of::<u32>());
+                            let before = work.meter.mark();
+                            let entry = work.hash_map_entry(&mut local_adj, e);
+                            let after_map = work.meter.mark();
                             local_adj_bytes =
-                                local_adj_bytes.saturating_add(new.saturating_sub(old));
+                                local_adj_bytes.saturating_add(after_map.saturating_sub(before));
+                            let Some(entry) = entry else {
+                                return Ok(false);
+                            };
+                            let before_vec = work.meter.mark();
+                            let pushed = work.push(entry, j);
+                            let after_vec = work.meter.mark();
+                            local_adj_bytes = local_adj_bytes
+                                .saturating_add(after_vec.saturating_sub(before_vec));
+                            if !pushed {
+                                return Ok(false);
+                            }
                         }
                     }
-                    let table_bytes = crate::classify::hash_table_size(
-                        local_adj.len(),
-                        size_of::<(u32, Vec<u32>)>(),
-                    );
-                    if !work.grow(table_bytes) {
-                        return Ok(false);
-                    }
-                    local_adj_bytes = local_adj_bytes.saturating_add(table_bytes);
                 }
                 for &j in cur {
                     if !check_and_take(
@@ -541,7 +534,6 @@ impl<'a> LocalityIndex<'a> {
                         out_sig,
                         &mut queue,
                     ) {
-                        work.meter.free(local_adj_bytes);
                         return Ok(false);
                     }
                 }
@@ -560,7 +552,6 @@ impl<'a> LocalityIndex<'a> {
                                 out_sig,
                                 &mut queue,
                             ) {
-                                work.meter.free(local_adj_bytes);
                                 return Ok(false);
                             }
                         }
@@ -572,6 +563,9 @@ impl<'a> LocalityIndex<'a> {
                     };
                     for &j in list {
                         if active.is_some() && self.active_stamp[j as usize] != active_st {
+                            if !work.poll_step() {
+                                return Ok(false);
+                            }
                             continue;
                         }
                         if !check_and_take(
@@ -583,15 +577,15 @@ impl<'a> LocalityIndex<'a> {
                             out_sig,
                             &mut queue,
                         ) {
-                            work.meter.free(local_adj_bytes);
                             return Ok(false);
                         }
                     }
                 }
             }
-            work.meter.free(local_adj_bytes);
             Ok(true)
         })();
+        drop(local_adj);
+        work.meter.free(local_adj_bytes);
         work.meter
             .free(queue.capacity().saturating_mul(size_of::<u32>()));
         match work.halted.get() {
@@ -676,13 +670,11 @@ impl<'a> LocalityIndex<'a> {
     ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
         let mark = meter.mark();
         let result = (|| -> Result<Option<ExtractedModule<'a>>, Stopped> {
-            let work = Work {
-                done: Cell::new(0),
-                budget: self.ix.axioms.len().saturating_mul(256).max(65_536),
+            let work = Work::new(
+                self.ix.axioms.len().saturating_mul(256).max(65_536),
                 stop,
-                halted: Cell::new(None),
                 meter,
-            };
+            );
             let mut ids = Vec::new();
             for &iri in seed_iris {
                 if let Some(id) = self.ix.id(iri)
@@ -777,13 +769,11 @@ impl<'a> LocalityIndex<'a> {
     ) -> Result<Option<ExtractedModule<'a>>, Stopped> {
         let mark = meter.mark();
         let result = (|| -> Result<Option<ExtractedModule<'a>>, Stopped> {
-            let work = Work {
-                done: Cell::new(0),
-                budget: self.ix.axioms.len().saturating_mul(128).max(65_536),
+            let work = Work::new(
+                self.ix.axioms.len().saturating_mul(128).max(65_536),
                 stop,
-                halted: Cell::new(None),
                 meter,
-            };
+            );
             let mut ids = Vec::new();
             for &iri in seed_iris {
                 if let Some(id) = self.ix.id(iri)
@@ -880,13 +870,7 @@ pub(crate) fn source_modules<'a>(
     meter: &Meter<'_>,
 ) -> Result<Option<Vec<&'a AxiomKind>>, Stopped> {
     let mark = meter.mark();
-    let work = Work {
-        done: Cell::new(0),
-        budget: bounds.work,
-        stop,
-        halted: Cell::new(None),
-        meter,
-    };
+    let work = Work::new(bounds.work, stop, meter);
     let result = (|| {
         let ix = Index::build(rows, Some(meter), stop).map_err(|h| match h {
             Halt::Stopped => Stopped::Caller,
@@ -1043,7 +1027,7 @@ pub(crate) enum Stopped {
 }
 
 /// How often an extraction asks its caller whether to stop, in axioms it looks at.
-const POLL_EVERY: usize = 4096;
+const POLL_EVERY: usize = 32;
 
 /// The memory that the modules' pass holds, in estimated bytes: its index, its
 /// extractions, its sets of axioms and its lists of classes. The pass asks `admit` before
@@ -1132,12 +1116,96 @@ impl<'m> Meter<'m> {
 
     /// Admits a buffer of `old` bytes that moves to one of `new` bytes, both held while it
     /// moves.
-    fn regrow(&self, old: usize, new: usize) -> bool {
+    pub(crate) fn regrow(&self, old: usize, new: usize) -> bool {
         if !self.reach(self.live.get().saturating_add(new)) {
             return false;
         }
         self.live
             .set(self.live.get().saturating_sub(old).saturating_add(new));
+        true
+    }
+
+    /// Inserts `val` into `set`, admitting hash-table backing slots and reallocation overlap
+    /// before growing. Returns `None` on refusal without mutating `set`.
+    pub(crate) fn hash_set_insert<T: Eq + std::hash::Hash>(
+        &self,
+        set: &mut FxHashSet<T>,
+        val: T,
+    ) -> Option<bool> {
+        if set.contains(&val) {
+            return Some(false);
+        }
+        let entry = size_of::<T>();
+        if set.len() == set.capacity() {
+            let cap = set.capacity();
+            let old = crate::classify::hash_table_size(cap, entry);
+            let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            if !self.regrow(old, new) {
+                return None;
+            }
+            set.reserve(1);
+            let actual = crate::classify::hash_table_size(set.capacity(), entry);
+            if actual < new {
+                self.free(new - actual);
+            } else if actual > new && !self.grow(actual - new) {
+                return None;
+            }
+        }
+        Some(set.insert(val))
+    }
+
+    /// Returns a mutable reference to `map[key]`, inserting `V::default()` if absent and
+    /// admitting hash-table backing slots and reallocation overlap before growing. Returns
+    /// `None` on refusal without inserting `key`.
+    pub(crate) fn hash_map_entry<'a, K: Eq + std::hash::Hash, V: Default>(
+        &self,
+        map: &'a mut FxHashMap<K, V>,
+        key: K,
+    ) -> Option<&'a mut V> {
+        if !map.contains_key(&key) && map.len() == map.capacity() {
+            let entry = size_of::<(K, V)>();
+            let cap = map.capacity();
+            let old = crate::classify::hash_table_size(cap, entry);
+            let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            if !self.regrow(old, new) {
+                return None;
+            }
+            map.reserve(1);
+            let actual = crate::classify::hash_table_size(map.capacity(), entry);
+            if actual < new {
+                self.free(new - actual);
+            } else if actual > new && !self.grow(actual - new) {
+                return None;
+            }
+        }
+        Some(map.entry(key).or_default())
+    }
+
+    /// Inserts `(key, val)` into `map`, admitting hash-table backing slots and reallocation
+    /// overlap before growing. Returns `false` on refusal without inserting `key`.
+    pub(crate) fn hash_map_insert<K: Eq + std::hash::Hash, V>(
+        &self,
+        map: &mut FxHashMap<K, V>,
+        key: K,
+        val: V,
+    ) -> bool {
+        if !map.contains_key(&key) && map.len() == map.capacity() {
+            let entry = size_of::<(K, V)>();
+            let cap = map.capacity();
+            let old = crate::classify::hash_table_size(cap, entry);
+            let new = crate::classify::next_hash_table_bytes(cap, entry).unwrap_or(usize::MAX);
+            if !self.regrow(old, new) {
+                return false;
+            }
+            map.reserve(1);
+            let actual = crate::classify::hash_table_size(map.capacity(), entry);
+            if actual < new {
+                self.free(new - actual);
+            } else if actual > new && !self.grow(actual - new) {
+                return false;
+            }
+        }
+        map.insert(key, val);
         true
     }
 
@@ -1384,13 +1452,7 @@ fn coverage_pass<'c>(
         }
     }
     let ix = ix;
-    let work = Work {
-        done: std::cell::Cell::new(0),
-        budget,
-        stop,
-        halted: std::cell::Cell::new(None),
-        meter,
-    };
+    let work = Work::new(budget, stop, meter);
     #[cfg(test)]
     let _done = RecordDone(&work);
     // the answer when the consistency is not known: every class incomplete
@@ -1602,13 +1664,25 @@ enum Halt {
 /// caller's stop and the meter of its memory, which every extraction of the pass shares.
 struct Work<'s> {
     done: std::cell::Cell<usize>,
+    poll_ticks: std::cell::Cell<usize>,
     budget: usize,
     stop: &'s dyn Fn() -> bool,
     halted: std::cell::Cell<Option<Halt>>,
     meter: &'s Meter<'s>,
 }
 
-impl Work<'_> {
+impl<'s> Work<'s> {
+    fn new(budget: usize, stop: &'s dyn Fn() -> bool, meter: &'s Meter<'s>) -> Self {
+        Self {
+            done: std::cell::Cell::new(0),
+            poll_ticks: std::cell::Cell::new(0),
+            budget,
+            stop,
+            halted: std::cell::Cell::new(None),
+            meter,
+        }
+    }
+
     /// Admits `bytes` more through the meter; false halts the pass.
     fn grow(&self, bytes: usize) -> bool {
         self.metered(self.meter.grow(bytes))
@@ -1618,11 +1692,38 @@ impl Work<'_> {
         self.metered(self.meter.push(v, x))
     }
 
+    fn hash_map_entry<'a, K: Eq + std::hash::Hash, V: Default>(
+        &self,
+        map: &'a mut FxHashMap<K, V>,
+        key: K,
+    ) -> Option<&'a mut V> {
+        let out = self.meter.hash_map_entry(map, key);
+        if out.is_none() {
+            self.halted.set(Some(Halt::Memory));
+        }
+        out
+    }
+
     fn metered(&self, admitted: bool) -> bool {
         if !admitted {
             self.halted.set(Some(Halt::Memory));
         }
         admitted
+    }
+
+    /// Counts one visited or rejected posting toward the cooperative poll cadence; false
+    /// when the pass halts.
+    fn poll_step(&self) -> bool {
+        if self.halted.get().is_some() {
+            return false;
+        }
+        let p = self.poll_ticks.get().saturating_add(1);
+        self.poll_ticks.set(p);
+        if p.is_multiple_of(POLL_EVERY) && (self.stop)() {
+            self.halted.set(Some(Halt::Stopped));
+            return false;
+        }
+        true
     }
 
     /// Counts one axiom looked at; false when the pass halts.
@@ -1636,11 +1737,7 @@ impl Work<'_> {
             self.halted.set(Some(Halt::Budget));
             return false;
         }
-        if n.is_multiple_of(POLL_EVERY) && (self.stop)() {
-            self.halted.set(Some(Halt::Stopped));
-            return false;
-        }
-        true
+        self.poll_step()
     }
 }
 
@@ -2189,11 +2286,14 @@ impl<'i> Extraction<'i> {
         queue: &mut Vec<u32>,
     ) -> bool {
         let skip = self.include.is_some_and(|m| !m[j]) || self.in_module(j);
-        if let Some(w) = self.work
-            && (!skip || self.count_postings)
-            && !w.step()
-        {
-            return false;
+        if let Some(w) = self.work {
+            if !skip || self.count_postings {
+                if !w.step() {
+                    return false;
+                }
+            } else if !w.poll_step() {
+                return false;
+            }
         }
         if skip {
             return true;

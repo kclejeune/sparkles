@@ -226,6 +226,27 @@ fn transitive_subproperty_under_chain_component_propagates() {
 }
 
 #[test]
+fn nested_role_chain_through_equivalent_role_propagates() {
+    let body = "
+        SubObjectPropertyOf(ObjectPropertyChain(:u :v) :q)
+        SubObjectPropertyOf(ObjectPropertyChain(:q :t) :s)
+        EquivalentObjectProperties(:r :s)
+        SubClassOf(:A ObjectAllValuesFrom(:r :B))
+        SubClassOf(:A ObjectSomeValuesFrom(:u ObjectSomeValuesFrom(:v ObjectSomeValuesFrom(:t :C))))
+        DisjointClasses(:B :C)
+    ";
+    assert_eq!(satisfiable(body, "A"), Some(false));
+    let body_entail = "
+        SubObjectPropertyOf(ObjectPropertyChain(:u :v) :q)
+        SubObjectPropertyOf(ObjectPropertyChain(:q :t) :s)
+        EquivalentObjectProperties(:r :s)
+        SubClassOf(:A ObjectSomeValuesFrom(:u ObjectSomeValuesFrom(:v ObjectSomeValuesFrom(:t :C))))
+        SubClassOf(ObjectSomeValuesFrom(:r :C) :E)
+    ";
+    assert_eq!(entails(body_entail, "A", "E"), Some(true));
+}
+
+#[test]
 fn build_nfas_respects_memory_and_work_limits() {
     use std::fmt::Write;
     let mut plain_body = String::new();
@@ -1764,19 +1785,136 @@ fn failed_model_harvest_does_not_leak_search_reservation() {
 }
 
 #[test]
-fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let body = "
-        SubClassOf(:A ObjectUnionOf(:U1 :U2))
-        SubClassOf(:U1 :Target1)
-        SubClassOf(:U2 :Target1)
-        SubClassOf(:B ObjectUnionOf(:V1 :V2))
-        SubClassOf(:V1 :Target2)
-        SubClassOf(:V2 :Target2)
-        SubClassOf(:C :D)
-    ";
-    let axioms = ontology(body);
+fn prune_pure_polarity_memory_refusal_leaks_zero_bytes() {
+    use std::fmt::Write;
+    let mut body = String::from(
+        "SubClassOf(:A ObjectUnionOf(:U1 :U2))
+         SubClassOf(:U1 :Target)
+         SubClassOf(:U2 :Target) ",
+    );
+    // Build >= 64 rows with chained definitions so Pass 0 (`def_conjuncts`, `safe_sup`,
+    // `reach_of`, `seen`, `stack`) and polarity counting grow hash tables and vectors.
+    for i in 0..80 {
+        write!(
+            body,
+            "EquivalentClasses(:Def{i} ObjectIntersectionOf(:Mid{i} :Tag{i}))
+             SubClassOf(:Mid{i} :Mid{})
+             SubClassOf(:Def{i} :Mid{}) ",
+            i + 1,
+            i + 1
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
     let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let low = sat
+        .classify(&rows[..3], None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let a_n = low.node_of(&class("A")).unwrap() as u32;
+    let t_n = low.node_of(&class("Target")).unwrap() as u32;
+    let pairs = [(a_n, vec![t_n])];
+    let bq = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+
+    // Measure peak bytes for an unconstrained prune.
+    let open = Meter::new(None);
+    let s_open = Scratch {
+        meter: &open,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let pruned = prune_pure_polarity(&rows, &bq, &low, &s_open)
+        .unwrap()
+        .expect("expected pure-polarity pruning to shrink module");
+    open.free(pruned.2);
+    assert_eq!(open.live(), 0);
+    let peak = open.peak();
+    assert!(peak > 4096, "expected substantial peak bytes, got {peak}");
+
+    // Sweep tight caps below `peak` and confirm clean refusal with zero scratch leak.
+    let mut refused = 0usize;
+    for cap in [
+        64,
+        256,
+        1024,
+        peak / 4,
+        peak / 2,
+        (peak * 3) / 4,
+        peak.saturating_sub(1),
+    ] {
+        let admit = move |bytes: usize| bytes <= cap;
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        match prune_pure_polarity(&rows, &bq, &low, &s) {
+            Err(Error::Memory { .. }) => {
+                refused += 1;
+                assert_eq!(
+                    meter.live(),
+                    0,
+                    "prune_pure_polarity leaked scratch bytes at cap {cap}"
+                );
+            }
+            Ok(Some((_, _, kept))) => {
+                meter.free(kept);
+                assert_eq!(meter.live(), 0);
+            }
+            Ok(None) => assert_eq!(meter.live(), 0),
+            Err(other) => panic!("unexpected error at cap {cap}: {other:?}"),
+        }
+    }
+    assert!(
+        refused >= 4,
+        "expected tight caps to trigger memory refusal"
+    );
+}
+
+#[test]
+fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let mut body = String::from(
+        "SubClassOf(:A ObjectUnionOf(:U1 :U2))
+         SubClassOf(:U1 :Target1)
+         SubClassOf(:U2 :Target1)
+         SubClassOf(:B ObjectUnionOf(:V1 :V2))
+         SubClassOf(:V1 :Target2)
+         SubClassOf(:V2 :Target2)
+         SubClassOf(:C :D) ",
+    );
+    // Pad past the 64-row threshold with redundant definitions so `settle_batch` enters
+    // `prune_pure_polarity` (Pass 0 + polarity loop) before building the tableau KB.
+    for i in 0..32 {
+        write!(
+            body,
+            "EquivalentClasses(:DeadDef{i} ObjectIntersectionOf(:Mid{i} :Tag{i}))
+             SubClassOf(:DeadDef{i} :Mid{i})
+             SubClassOf(:Mid{i} :Mid{}) ",
+            i + 1
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    assert!(
+        rows.len() >= 64,
+        "expected >= 64 rows to exercise pure-polarity pruning, got {}",
+        rows.len()
+    );
     let decls_only = "
         Declaration(Class(:A))
         Declaration(Class(:B))
@@ -1811,27 +1949,6 @@ fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
     let b_n = low.node_of(&class("B")).unwrap() as u32;
     let t1_n = low.node_of(&class("Target1")).unwrap() as u32;
     let t2_n = low.node_of(&class("Target2")).unwrap() as u32;
-
-    let polls = Arc::new(AtomicUsize::new(0));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let p_cl = Arc::clone(&polls);
-    let c_cl = Arc::clone(&cancel);
-    let limits = Limits {
-        cancelled: Some(Arc::new(move || {
-            let n = p_cl.fetch_add(1, Ordering::Relaxed);
-            if n >= 1 {
-                c_cl.store(true, Ordering::Relaxed);
-            }
-            c_cl.load(Ordering::Relaxed)
-        })),
-        ..Limits::default()
-    };
-    let meter = Meter::new(None);
-    let s = Scratch {
-        meter: &meter,
-        limits: &limits,
-        work: Cell::new(0),
-    };
     let pairs = [(a_n, vec![t1_n]), (b_n, vec![t2_n])];
     let bq = BatchQueries {
         top_candidates: &[],
@@ -1840,17 +1957,69 @@ fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
         ind_pairs: &[],
         is_bottom_module: false,
     };
-    let mut work = BATCH_WORK;
-    let res = settle_batch(&rows, &bq, &low, &closed, &[], &mut work, &s);
+
+    // First verify unconstrained pruning fires and count how many polls pruning performs.
+    let prune_polls = Arc::new(AtomicUsize::new(0));
+    let pp = Arc::clone(&prune_polls);
+    let count_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            pp.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
+    let open_meter = Meter::new(None);
+    let open_s = Scratch {
+        meter: &open_meter,
+        limits: &count_limits,
+        work: Cell::new(0),
+    };
+    let pruned = prune_pure_polarity(&rows, &bq, &low, &open_s)
+        .unwrap()
+        .expect("expected >= 64-row module to prune");
+    open_meter.free(pruned.2);
+    assert_eq!(open_meter.live(), 0);
+    let polls_during_prune = prune_polls.load(Ordering::Relaxed);
     assert!(
-        matches!(res, Err(Error::Cancelled)),
-        "expected Error::Cancelled mid-batch"
+        polls_during_prune >= 4,
+        "expected multiple 32-step polls inside prune_pure_polarity, got {polls_during_prune}"
     );
-    assert_eq!(
-        meter.live(),
-        0,
-        "cancellation mid-batch must leak zero meter bytes"
-    );
+
+    // Cancel both inside `prune_pure_polarity` (trigger = 1) and after pruning during
+    // `batch_of` (trigger = polls_during_prune + 1), verifying zero meter leak on both.
+    for trigger in [1, polls_during_prune + 1] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p_cl = Arc::clone(&polls);
+        let c_cl = Arc::clone(&cancel);
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || {
+                let n = p_cl.fetch_add(1, Ordering::Relaxed);
+                if n >= trigger {
+                    c_cl.store(true, Ordering::Relaxed);
+                }
+                c_cl.load(Ordering::Relaxed)
+            })),
+            ..Limits::default()
+        };
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut work = BATCH_WORK;
+        let res = settle_batch(&rows, &bq, &low, &closed, &[], &mut work, &s);
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Error::Cancelled at trigger {trigger}"
+        );
+        assert_eq!(
+            meter.live(),
+            0,
+            "cancellation at trigger {trigger} must leak zero meter bytes"
+        );
+    }
 }
 
 #[test]

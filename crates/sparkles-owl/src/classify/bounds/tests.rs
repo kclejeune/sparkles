@@ -3580,3 +3580,304 @@ fn root_alt_cyclic_rotation_closes_overlapping_unions_without_poison() {
     assert!(!b.taxonomy.is_subclass(&class("U234"), &class("U12")));
     assert_eq!(lines(&b.taxonomy), lines(&dl.taxonomy));
 }
+
+#[test]
+fn single_module_settle_decline_falls_back_to_batched_without_panic() {
+    use std::fmt::Write;
+    // Build a large ontology (> FULL_MODULE_CAP = 3500) with two open disjunctive classes
+    // whose combined module exceeds FULL_MODULE_CAP so single-module `settle` declines and
+    // falls back to `cap.open_work` + `settle_batched`.
+    let mut body = String::from(
+        "SubClassOf(:A ObjectUnionOf(:U1 :U2))
+         SubClassOf(:U1 :T1)
+         SubClassOf(:U2 :T1)
+         SubClassOf(:B ObjectUnionOf(:V1 :V2))
+         SubClassOf(:V1 :T2)
+         SubClassOf(:V2 :T2)
+         SubClassOf(:B :K0) ",
+    );
+    for i in 0..3510 {
+        write!(body, "SubClassOf(:K{i} :K{}) ", i + 1).unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let out = sat
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                dl_work: Some(1),
+                bounds: true,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    assert!(out.complete && out.consistent);
+    assert!(out.taxonomy.is_subclass(&class("A"), &class("T1")));
+    assert!(out.taxonomy.is_subclass(&class("B"), &class("T2")));
+
+    // Directly verify `Cap::free` leaves `open_work` safe to call without panicking.
+    let small = ontology("SubClassOf(:A :B)");
+    let small_rows: Vec<_> = small.iter().map(|a| &a.kind).collect();
+    let mut sat_s = Saturation::new();
+    let tax = sat_s
+        .classify(&small_rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let closed = closure(&tax, false, &s).unwrap().unwrap();
+    let before_live = meter.live();
+    let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
+    cap.count = 1;
+    cap.free(&meter);
+    assert_eq!(cap.count, 0);
+    assert_eq!(
+        cap.open_work(&tax, &closed),
+        (usize::MAX, usize::MAX, usize::MAX, usize::MAX)
+    );
+    assert_eq!(meter.live(), before_live);
+}
+
+#[test]
+fn rotation_units_and_changed_units_memory_refusal_leaks_zero_bytes() {
+    use std::fmt::Write;
+    let mut body = String::new();
+    for i in 0..40 {
+        write!(
+            body,
+            "SubClassOf(:P{i} ObjectUnionOf(:D{i}a :D{i}b :D{i}c))
+             SubClassOf(:C{i} :P{i})
+             SubClassOf(:C{i} ObjectUnionOf(:E{i}a :E{i}b))
+             SubClassOf(:E{i}a :D{i}a)
+             SubClassOf(:E{i}b :D{i}b) "
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let tax = sat
+        .classify(&rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let setup_meter = Meter::new(None);
+    let setup_s = Scratch {
+        meter: &setup_meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let closed = closure(&tax, false, &setup_s).unwrap().unwrap();
+    let heads = split::heads(&rows, true, true, &setup_s).unwrap().unwrap();
+    assert!(!heads.is_empty());
+
+    let open = Meter::new(None);
+    let s_open = Scratch {
+        meter: &open,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let (units, units_held) = split::rotation_units(&heads, &tax, &closed, &s_open).unwrap();
+    assert!(!units.is_empty());
+    let rot_peak = open.peak();
+    let (changed, changed_held) =
+        split::changed_rotation_units(&heads, &units, 0, 1, &tax, &closed, &s_open).unwrap();
+    let _ = changed;
+    let changed_peak = open.peak();
+    drop(changed_held);
+    drop(units_held);
+    assert_eq!(open.live(), 0);
+    assert!(rot_peak > 1024);
+
+    let mut refused_units = 0usize;
+    for cap in [64, 256, rot_peak / 2, rot_peak.saturating_sub(1)] {
+        let admit = move |bytes: usize| bytes <= cap;
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        match split::rotation_units(&heads, &tax, &closed, &s) {
+            Err(Error::Memory { .. }) => {
+                refused_units += 1;
+                assert_eq!(meter.live(), 0, "rotation_units leaked at cap {cap}");
+            }
+            Ok((_, held)) => {
+                drop(held);
+                assert_eq!(meter.live(), 0);
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(refused_units >= 2);
+
+    let mut refused_changed = 0usize;
+    for cap in [64, 256, changed_peak / 2, changed_peak.saturating_sub(1)] {
+        let admit = move |bytes: usize| bytes <= cap;
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        match split::changed_rotation_units(&heads, &units, 0, 1, &tax, &closed, &s) {
+            Err(Error::Memory { .. }) => {
+                refused_changed += 1;
+                assert_eq!(
+                    meter.live(),
+                    0,
+                    "changed_rotation_units leaked at cap {cap}"
+                );
+            }
+            Ok((_, held)) => {
+                drop(held);
+                assert_eq!(meter.live(), 0);
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(refused_changed >= 2);
+}
+
+#[test]
+fn functional_existential_props_memory_refusal_leaks_zero_bytes() {
+    use std::fmt::Write;
+    let mut body = String::from("FunctionalObjectProperty(:p0) ");
+    for i in 0..80 {
+        write!(
+            body,
+            "SubObjectPropertyOf(:p{} :p{i})
+             EquivalentObjectProperties(:p{i} :q{i}) ",
+            i + 1
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+
+    let open = Meter::new(None);
+    let s_open = Scratch {
+        meter: &open,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let (props, held) = guarded::functional_existential_props(rows.iter().copied(), &s_open)
+        .unwrap()
+        .unwrap();
+    assert!(props.len() >= 80);
+    let peak = open.peak();
+    drop(held);
+    assert_eq!(open.live(), 0);
+    assert!(peak > 1024);
+
+    let mut refused = 0usize;
+    for cap in [64, 256, peak / 4, peak / 2, peak.saturating_sub(1)] {
+        let admit = move |bytes: usize| bytes <= cap;
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        match guarded::functional_existential_props(rows.iter().copied(), &s) {
+            Err(Error::Memory { .. }) => {
+                refused += 1;
+                assert_eq!(
+                    meter.live(),
+                    0,
+                    "functional_existential_props leaked at cap {cap}"
+                );
+            }
+            Ok(Some((_, h))) => {
+                drop(h);
+                assert_eq!(meter.live(), 0);
+            }
+            Ok(None) => assert_eq!(meter.live(), 0),
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(refused >= 3);
+}
+
+#[test]
+fn seen_uppers_and_unused_datatypes_poll_every_32_steps() {
+    use std::fmt::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // SeenUppers::insert_if_new must poll every 32 axioms while hashing/comparing.
+    let mut body = String::new();
+    for i in 0..100 {
+        write!(body, "SubClassOf(:C{i} :D{i}) ").unwrap();
+    }
+    let axioms = ontology(&body);
+    let kinds: Vec<K> = axioms.into_iter().map(|a| a.kind).collect();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p_cl = Arc::clone(&polls);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || p_cl.fetch_add(1, Ordering::Relaxed) >= 2)),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut seen = SeenUppers::new(&meter);
+    let res = seen.insert_if_new(&kinds, &s);
+    assert!(
+        matches!(res, Err(Error::Cancelled)),
+        "expected 32-step cancellation inside SeenUppers::insert_if_new, got {res:?}"
+    );
+    drop(seen);
+    assert_eq!(meter.live(), 0);
+
+    // unused_datatype_definitions must poll every 32 definitions/RHS expressions.
+    let mut dt_body = String::new();
+    for i in 0..80 {
+        write!(
+            dt_body,
+            "DatatypeDefinition(:dt{i} <http://www.w3.org/2001/XMLSchema#integer>) "
+        )
+        .unwrap();
+    }
+    let dt_axioms = ontology(&dt_body);
+    let dt_rows: Vec<&K> = dt_axioms.iter().map(|a| &a.kind).collect();
+    let dt_polls = Arc::new(AtomicUsize::new(0));
+    let dp = Arc::clone(&dt_polls);
+    let dt_limits = Limits {
+        cancelled: Some(Arc::new(move || dp.fetch_add(1, Ordering::Relaxed) >= 3)),
+        ..Limits::default()
+    };
+    let dt_meter = Meter::new(None);
+    let dt_s = Scratch {
+        meter: &dt_meter,
+        limits: &dt_limits,
+        work: Cell::new(0),
+    };
+    let dt_res = unused_datatype_definitions(&dt_rows, &dt_s);
+    assert!(
+        matches!(dt_res, Err(Error::Cancelled)),
+        "expected 32-step cancellation inside unused_datatype_definitions, got {dt_res:?}"
+    );
+    assert_eq!(dt_meter.live(), 0);
+}
