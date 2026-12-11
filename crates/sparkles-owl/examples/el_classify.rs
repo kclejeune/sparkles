@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--task classification|consistency|realization] [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -205,6 +205,7 @@ fn main() {
     let mut owned = false;
     let mut expansion = Expansion::Cautious;
     let mut max_memory = None;
+    let mut horn_memory = None;
     let mut dl_work: Option<usize> = None;
     let mut coverage_work: Option<usize> = None;
     let mut coverage = true;
@@ -245,6 +246,13 @@ fn main() {
                         .expect("--max-memory BYTES"),
                 );
             }
+            "--horn-memory" => {
+                horn_memory = Some(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--horn-memory BYTES"),
+                );
+            }
             "--dl-work" => dl_work = args.next().and_then(|v| v.parse().ok()),
             "--no-coverage" => coverage = false,
             "--coverage-work" => coverage_work = args.next().and_then(|v| v.parse().ok()),
@@ -262,7 +270,7 @@ fn main() {
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
+            "usage: el_classify [--task classification|consistency|realization] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--horn-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--realization FILE] [--output FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
@@ -341,6 +349,7 @@ fn main() {
         el_only,
         expansion,
         max_memory,
+        horn_memory,
         dl_work,
         coverage,
         coverage_work,

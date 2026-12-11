@@ -828,6 +828,12 @@ pub struct Limits {
     /// the estimated bytes the classifier's index and contexts may hold, and with them the
     /// state of the modules' pass of an admitted run ([`AdmittedClassification::cover`])
     pub max_memory: Option<usize>,
+    /// the estimated bytes a Horn saturation attempt may hold before it stops and retries
+    /// with deferred states or falls back to OWL 2 EL. `None` uses the automatic default
+    /// `max(1 GiB, 64 * allowance_base)`. Always intersected with
+    /// [`max_memory`](Limits::max_memory) when both are set; leaves Tier D's allowance
+    /// independent.
+    pub horn_memory: Option<usize>,
     /// polled during the run: true stops it as cancelled
     pub cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     /// told each growth of the estimated memory, in bytes: false stops the run as over
@@ -1069,6 +1075,7 @@ impl Default for Limits {
             threads: 0,
             deadline: None,
             max_memory: None,
+            horn_memory: None,
             cancelled: None,
             charge: None,
             partial: false,
@@ -17002,10 +17009,21 @@ impl Saturation {
                 + ax.logical_bytes()
                 + roots.len() * 4
                 + self.ctx.len() * std::mem::size_of::<OnceLock<Box<saturate::Ctx>>>();
-            let own = HORN_MEMORY_FLOOR.max(allowance_base.saturating_mul(HORN_MEMORY_FACTOR));
             #[cfg(test)]
-            LAST_ALLOWANCE.with(|c| c.set((base, allowance_base, own)));
-            Some(limits.max_memory.map_or(own, |m| m.min(own)))
+            let (floor, factor) = HORN_MEMORY_DEFAULT_OVERRIDE
+                .with(|c| c.get())
+                .unwrap_or((HORN_MEMORY_FLOOR, HORN_MEMORY_FACTOR));
+            #[cfg(not(test))]
+            let (floor, factor) = (HORN_MEMORY_FLOOR, HORN_MEMORY_FACTOR);
+            let own = floor.max(allowance_base.saturating_mul(factor));
+            let cap = if horn && !disj {
+                limits.horn_memory.unwrap_or(own)
+            } else {
+                own
+            };
+            #[cfg(test)]
+            LAST_ALLOWANCE.with(|c| c.set((base, allowance_base, cap)));
+            Some(limits.max_memory.map_or(cap, |m| m.min(cap)))
         } else {
             limits.max_memory
         };
@@ -17053,7 +17071,7 @@ impl Saturation {
         } else {
             base
         };
-        let pre_cap = if adaptive_bytes > 0 {
+        let pre_cap = if adaptive_bytes > 0 || (horn && !disj && limits.horn_memory.is_some()) {
             max_memory
         } else {
             limits.max_memory
@@ -26687,9 +26705,13 @@ thread_local! {
     /// Bytes that a test adds to the estimate of item 1231's scan, so that it can reach
     /// the memory budget and the pool's refusal.
     static SCAN_EXTRA: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `(base, allowance_base, own)` observed by the last Horn/Tier D run on this thread.
+    /// `(base, allowance_base, cap)` observed by the last Horn/Tier D run on this thread.
     pub(super) static LAST_ALLOWANCE: std::cell::Cell<(usize, usize, usize)> =
         const { std::cell::Cell::new((0, 0, 0)) };
+    /// Optional test override `(floor, factor)` for the automatic Horn/Tier D default
+    /// allowance `own = floor.max(allowance_base * factor)`.
+    static HORN_MEMORY_DEFAULT_OVERRIDE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
     /// Snapshots captured immediately after `saturate_counted` for each tracked rooted
     /// attempt in the last top-level classification on this thread.
     pub(super) static LAST_ADAPTIVE_ATTEMPTS: std::cell::RefCell<Vec<AdaptiveSnapshot>> =
@@ -37022,6 +37044,7 @@ Ontology(
             let pool = charged.clone();
             let limits = Limits {
                 max_memory: None,
+                horn_memory: None,
                 charge: Some(Arc::new(move |bytes| {
                     let previous = pool.load(Ordering::Relaxed);
                     if previous.saturating_add(bytes) > pool_cap {
@@ -43365,6 +43388,190 @@ Ontology(
         let mut kg = Classifier::of(&global_axioms);
         let out_g = kg.classify(&Limits::default()).unwrap();
         assert_eq!(out_g.stats.outside_el.global, 1);
+    }
+
+    #[test]
+    fn horn_memory_limit_policy_intersection_pool_and_retry_peak() {
+        // Build a Horn ontology that allocates moderate saturation memory (several hundred KiB)
+        // via transitive universals across a chain of classes.
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/hmem#>)
+Ontology(
+  TransitiveObjectProperty(:p)
+  InverseObjectProperties(:p :pi)
+",
+        );
+        for i in 0..80 {
+            ofn.push_str(&format!(
+                "  SubClassOf(:C{i} ObjectSomeValuesFrom(:p :C{}))\n\
+                 SubClassOf(:C{i} ObjectAllValuesFrom(:p :T{i}))\n\
+                 SubClassOf(:C{i} ObjectAllValuesFrom(:pi :U{i}))\n",
+                i + 1
+            ));
+        }
+        ofn.push_str(")\n");
+        let axioms = crate::ofn_read::parse(&ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+
+        // 1. Automatic default (`horn_memory: None`) computes `own = max(1 GiB, 64 * allowance_base)`.
+        let base_limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let mut sat_default = Saturation::new();
+        let out_default = sat_default.classify(&kinds, None, &base_limits).unwrap();
+        assert_eq!(out_default.stats.tier, Tier::Horn);
+        assert!(!out_default.stats.horn_over_budget);
+        assert!(!out_default.stats.horn_deferred);
+        let (base_used, allowance_base, cap_default) = LAST_ALLOWANCE.with(|c| c.get());
+        let expected_own = HORN_MEMORY_FLOOR.max(allowance_base.saturating_mul(HORN_MEMORY_FACTOR));
+        assert_eq!(cap_default, expected_own);
+        let full_peak = out_default.stats.peak_memory;
+        assert!(
+            full_peak > base_used + 4096,
+            "fixture must allocate measurable saturation memory (base={base_used}, peak={full_peak})"
+        );
+
+        // 2. Explicit `horn_memory` below `own` (and below `full_peak`) stops Horn, triggers
+        // fallback (`horn_over_budget`), and preserves retry peak accounting.
+        let tight_cap = base_used.saturating_add((full_peak - base_used) / 4);
+        let mut sat_below = Saturation::new();
+        let out_below = sat_below
+            .classify(
+                &kinds,
+                None,
+                &Limits {
+                    horn_memory: Some(tight_cap),
+                    ..base_limits.clone()
+                },
+            )
+            .unwrap();
+        assert!(
+            out_below.stats.horn_over_budget || out_below.stats.horn_deferred,
+            "tight horn_memory={tight_cap} below peak={full_peak} must stop eager Horn"
+        );
+        assert!(
+            out_below.stats.peak_memory >= tight_cap,
+            "retry peak ({}) must retain the Horn attempt high-water mark (>= {tight_cap})",
+            out_below.stats.peak_memory
+        );
+
+        // 3. Explicit `horn_memory` ABOVE `own` (with lowered test default `own = tight_cap`)
+        // actually admits allocation past `own` and completes Horn without fallback.
+        with_horn_memory_default(tight_cap, 1, || {
+            // Confirm lowered `own` alone stops Horn.
+            let mut sat_low_own = Saturation::new();
+            let out_low_own = sat_low_own.classify(&kinds, None, &base_limits).unwrap();
+            assert!(
+                out_low_own.stats.horn_over_budget || out_low_own.stats.horn_deferred,
+                "lowered automatic own={tight_cap} must stop eager Horn"
+            );
+
+            // Explicit `horn_memory` above `own` admits past `own` and succeeds.
+            let generous = full_peak.saturating_mul(4);
+            let mut sat_above = Saturation::new();
+            let out_above = sat_above
+                .classify(
+                    &kinds,
+                    None,
+                    &Limits {
+                        horn_memory: Some(generous),
+                        ..base_limits.clone()
+                    },
+                )
+                .unwrap();
+            assert!(!out_above.stats.horn_over_budget);
+            assert!(!out_above.stats.horn_deferred);
+            assert!(
+                out_above.stats.peak_memory > tight_cap,
+                "explicit horn_memory={generous} must actually admit allocation past own={tight_cap} (peak={})",
+                out_above.stats.peak_memory
+            );
+            assert_eq!(out_above.taxonomy, out_default.taxonomy);
+
+            // 4. Intersection with lower `max_memory`: even with generous `horn_memory`,
+            // `max_memory: Some(tight_cap)` caps Horn at `tight_cap`.
+            let mut sat_inter = Saturation::new();
+            let res_inter = sat_inter.classify(
+                &kinds,
+                None,
+                &Limits {
+                    horn_memory: Some(generous),
+                    max_memory: Some(tight_cap),
+                    ..base_limits.clone()
+                },
+            );
+            match res_inter {
+                Ok(out_inter) => {
+                    assert!(
+                        out_inter.stats.horn_over_budget || out_inter.stats.horn_deferred,
+                        "lower max_memory must override higher horn_memory"
+                    );
+                }
+                Err(Error::Memory { .. }) => {}
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+
+            // 5. Pool `charge` callback refusal stops Horn even when `horn_memory` is generous.
+            let granted = std::sync::Arc::new(AtomicUsize::new(0));
+            let granted_cb = granted.clone();
+            let mut sat_pool = Saturation::new();
+            let res_pool = sat_pool.classify(
+                &kinds,
+                None,
+                &Limits {
+                    horn_memory: Some(generous),
+                    charge: Some(std::sync::Arc::new(move |delta| {
+                        let prev = granted_cb.fetch_add(delta, Ordering::AcqRel);
+                        prev.saturating_add(delta) <= tight_cap
+                    })),
+                    ..base_limits.clone()
+                },
+            );
+            match res_pool {
+                Ok(out_pool) => {
+                    assert!(
+                        out_pool.stats.horn_over_budget || out_pool.stats.horn_deferred,
+                        "pool refusal must stop eager Horn even under generous horn_memory"
+                    );
+                }
+                Err(Error::Memory { .. }) => {}
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        });
+
+        // 6. Tier D's allowance stays independent of `Limits::horn_memory`.
+        let dl_axioms = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/hmem#>)
+Ontology(
+  SubClassOf(:A ObjectUnionOf(:B :C))
+  SubClassOf(:B :D)
+  SubClassOf(:C :D)
+)",
+        )
+        .unwrap()
+        .axioms;
+        let dl_kinds: Vec<&AxiomKind> = dl_axioms.iter().map(|a| &a.kind).collect();
+        let mut sat_dl = Saturation::new();
+        let out_dl = sat_dl
+            .classify(
+                &dl_kinds,
+                None,
+                &Limits {
+                    threads: 1,
+                    horn_memory: Some(1),
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out_dl.stats.tier, Tier::Disjunctive);
+        assert!(out_dl.complete);
+        let (_, dl_allowance_base, dl_cap) = LAST_ALLOWANCE.with(|c| c.get());
+        assert_eq!(
+            dl_cap,
+            HORN_MEMORY_FLOOR.max(dl_allowance_base.saturating_mul(HORN_MEMORY_FACTOR)),
+            "Tier D allowance must remain independent of Limits::horn_memory"
+        );
     }
 }
 
