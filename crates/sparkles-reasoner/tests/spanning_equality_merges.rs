@@ -894,6 +894,177 @@ fn value_equal_literal_bucket_matches_all_pairs_under_guarded_transitivity() {
     );
 }
 
+/// P1-2 regression (r2): non-transitive XPath numeric promotion (`xsd:float` /
+/// `xsd:double` against high-precision `xsd:integer` / `xsd:decimal`) must match
+/// ordinary all-pairs evaluation exactly in every arrival order, including when a
+/// float/double arrives after a 3-anchor integer triangle and collides with all 3 anchors.
+#[test]
+fn non_transitive_numeric_literal_bucket_matches_all_pairs() {
+    let rules = "\
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://ex.org/> .
+[seed-late: (?h ex:lateFp ?v) -> (?h ex:fp ?v)]
+[fp: (?p rdf:type owl:FunctionalProperty), (?x ?p ?y1), (?x ?p ?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+[obs: (?x owl:sameAs ?y), (?a ex:holds ?x), (?b ex:holds ?y) -> (?a ex:matched ?b)]
+";
+    let profile = Profile::Rules(rules.to_string());
+    let matched = ex_iri("matched");
+
+    // Helper: run all-pairs explicit baseline vs spanning (uncompressed & compressed) and
+    // assert identical closures, plus verify required positive/negative observer pairs.
+    let assert_parity = |label: &str,
+                         ttl: &str,
+                         must_match: &[(&str, &str)],
+                         must_not_match: &[(&str, &str)]| {
+        let s = store(ttl);
+        let (explicit, _) = infer(s.snapshot(), &profile, &opts_explicit()).unwrap();
+        let (no_uf, _) = infer(s.snapshot(), &profile, &opts_operators_no_uf()).unwrap();
+        let (with_uf, _) = infer(s.snapshot(), &profile, &opts_compressed()).unwrap();
+
+        let set_explicit: BTreeSet<String> = explicit.iter().map(ToString::to_string).collect();
+        let set_no_uf: BTreeSet<String> = no_uf.iter().map(ToString::to_string).collect();
+        let set_with_uf: BTreeSet<String> = with_uf.iter().map(ToString::to_string).collect();
+
+        assert_eq!(
+            set_no_uf, set_explicit,
+            "{label}: spanning uncompressed closure diverged from all-pairs baseline"
+        );
+        assert_eq!(
+            set_with_uf, set_explicit,
+            "{label}: spanning compressed closure diverged from all-pairs baseline"
+        );
+
+        let has_pair = |a: &str, b: &str| {
+            no_uf.iter().any(|t| {
+                t.subject == ex_iri(a).into() && t.predicate == matched && t.object == ex_term(b)
+            })
+        };
+        for &(a, b) in must_match {
+            assert!(
+                has_pair(a, b),
+                "{label}: missing expected cross-value pair ({a}, {b})"
+            );
+        }
+        for &(a, b) in must_not_match {
+            assert!(
+                !has_pair(a, b),
+                "{label}: unexpected same-value pair ({a}, {b})"
+            );
+        }
+    };
+
+    // 1a. Sol's exact counterexample with float forced LAST (integers in base tier,
+    //     `"33554432"^^xsd:float` derived into derived tier via `ex:lateFp`).
+    assert_parity(
+        "sol-f32-float-last",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"33554432\"^^xsd:integer , \"33554433\"^^xsd:integer , \"33554434\"^^xsd:integer , \"33554436\"^^xsd:integer .\n\
+         ex:hub ex:lateFp \"33554432\"^^xsd:float .\n\
+         ex:t32 ex:holds \"33554432\"^^xsd:integer .\n\
+         ex:t33 ex:holds \"33554433\"^^xsd:integer .\n\
+         ex:t34 ex:holds \"33554434\"^^xsd:integer .\n\
+         ex:t36 ex:holds \"33554436\"^^xsd:integer .\n\
+         ex:tf  ex:holds \"33554432\"^^xsd:float .\n",
+        &[
+            ("tf", "t36"),
+            ("t36", "tf"),
+            ("t32", "t33"),
+            ("t32", "t34"),
+            ("t32", "t36"),
+        ],
+        &[
+            ("tf", "t32"),
+            ("t32", "tf"),
+            ("tf", "t33"),
+            ("t33", "tf"),
+            ("tf", "t34"),
+            ("t34", "tf"),
+        ],
+    );
+
+    // 1b. Reversed order: float forced FIRST (in base tier), 4 integers derived later.
+    assert_parity(
+        "sol-f32-float-first",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"33554432\"^^xsd:float .\n\
+         ex:hub ex:lateFp \"33554436\"^^xsd:integer , \"33554434\"^^xsd:integer , \"33554433\"^^xsd:integer , \"33554432\"^^xsd:integer .\n\
+         ex:t32 ex:holds \"33554432\"^^xsd:integer .\n\
+         ex:t33 ex:holds \"33554433\"^^xsd:integer .\n\
+         ex:t34 ex:holds \"33554434\"^^xsd:integer .\n\
+         ex:t36 ex:holds \"33554436\"^^xsd:integer .\n\
+         ex:tf  ex:holds \"33554432\"^^xsd:float .\n",
+        &[("tf", "t36"), ("t36", "tf")],
+        &[("tf", "t32"), ("tf", "t33"), ("tf", "t34")],
+    );
+
+    // 2. 54-bit integers + xsd:double (`2^54 = 18014398509481984`, ULP = 4 in IEEE-754 f64),
+    //    both double-last and double-first.
+    assert_parity(
+        "double-54bit-last",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"18014398509481984\"^^xsd:integer , \"18014398509481985\"^^xsd:integer , \"18014398509481986\"^^xsd:integer , \"18014398509481988\"^^xsd:integer .\n\
+         ex:hub ex:lateFp \"18014398509481984\"^^xsd:double .\n\
+         ex:d0 ex:holds \"18014398509481984\"^^xsd:integer .\n\
+         ex:d1 ex:holds \"18014398509481985\"^^xsd:integer .\n\
+         ex:d2 ex:holds \"18014398509481986\"^^xsd:integer .\n\
+         ex:d4 ex:holds \"18014398509481988\"^^xsd:integer .\n\
+         ex:dbl ex:holds \"18014398509481984\"^^xsd:double .\n",
+        &[("dbl", "d4"), ("d4", "dbl"), ("d0", "d4")],
+        &[("dbl", "d0"), ("dbl", "d1"), ("dbl", "d2")],
+    );
+    assert_parity(
+        "double-54bit-first",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"18014398509481984\"^^xsd:double .\n\
+         ex:hub ex:lateFp \"18014398509481988\"^^xsd:integer , \"18014398509481986\"^^xsd:integer , \"18014398509481985\"^^xsd:integer , \"18014398509481984\"^^xsd:integer .\n\
+         ex:d0 ex:holds \"18014398509481984\"^^xsd:integer .\n\
+         ex:d4 ex:holds \"18014398509481988\"^^xsd:integer .\n\
+         ex:dbl ex:holds \"18014398509481984\"^^xsd:double .\n",
+        &[("dbl", "d4"), ("d4", "dbl")],
+        &[("dbl", "d0")],
+    );
+
+    // 3. Two-float-bucket non-transitivity (`f1` collides with 2 of 3 integer anchors,
+    //    `f2` collides with the 3rd -> `(f1, f2)` has zero common neighbors).
+    assert_parity(
+        "two-float-bucket",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"33554432\"^^xsd:integer , \"33554433\"^^xsd:integer , \"33554436\"^^xsd:integer .\n\
+         ex:hub ex:lateFp \"33554432\"^^xsd:float , \"33554436\"^^xsd:float .\n\
+         ex:f1 ex:holds \"33554432\"^^xsd:float .\n\
+         ex:f2 ex:holds \"33554436\"^^xsd:float .\n\
+         ex:i32 ex:holds \"33554432\"^^xsd:integer .\n\
+         ex:i36 ex:holds \"33554436\"^^xsd:integer .\n",
+        &[("f1", "f2"), ("f2", "f1"), ("f1", "i36"), ("f2", "i32")],
+        &[("f1", "i32"), ("f2", "i36")],
+    );
+
+    // 4. xsd:decimal + xsd:float + xsd:double (`"0.1"^^xsd:decimal` equals both
+    //    `"0.1"^^xsd:float` and `"0.1"^^xsd:double`, which differ from each other).
+    assert_parity(
+        "decimal-float-double",
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"0.1\"^^xsd:float , \"0.1\"^^xsd:double , \"0.2\"^^xsd:decimal .\n\
+         ex:hub ex:lateFp \"0.1\"^^xsd:decimal , \"0.2\"^^xsd:float .\n\
+         ex:f01 ex:holds \"0.1\"^^xsd:float .\n\
+         ex:g01 ex:holds \"0.1\"^^xsd:double .\n\
+         ex:d01 ex:holds \"0.1\"^^xsd:decimal .\n\
+         ex:d02 ex:holds \"0.2\"^^xsd:decimal .\n\
+         ex:f02 ex:holds \"0.2\"^^xsd:float .\n",
+        &[
+            ("f01", "g01"),
+            ("g01", "f01"),
+            ("d01", "f02"),
+            ("f02", "d01"),
+            ("d01", "d02"),
+        ],
+        &[("d01", "f01"), ("d01", "g01"), ("d02", "f02")],
+    );
+}
+
 /// P1-3 regression: a cardinality rule with conflicting `equal(?n, 1)` and `equal(?n, 2)`
 /// is unsatisfiable and must NOT be matched or invent `owl:sameAs`.
 #[test]

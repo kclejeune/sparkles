@@ -25,6 +25,7 @@ use oxrdf::Term;
 use oxrdf::vocab::{rdf, rdfs};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use sparkles_core::sparql::value::Value;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1115,23 +1116,53 @@ fn holds_triple(g: &Graph, memo: &mut BaseMemo<'_>, t: &Triple, de: u32) -> anyh
 
 // ====================================================== BucketAnchor & Emitter ===
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumKind {
+    NonNumeric,
+    Exact,
+    Float,
+}
+
+fn literal_num_kind(terms: &Terms, id: u64) -> NumKind {
+    match terms.value(id) {
+        Some(
+            Value::Integer(_) | Value::BigInteger(_) | Value::Decimal(_) | Value::BigDecimal(_),
+        ) => NumKind::Exact,
+        Some(Value::Float(_) | Value::Double(_)) => NumKind::Float,
+        _ => NumKind::NonNumeric,
+    }
+}
+
 /// Extra state attached to a [`BucketAnchor`] only when the anchor term itself is a
 /// literal (possible only for rules without `notLiteral` on generalized RDF graphs).
 ///
-/// Under `eq-sym` + `notEqual`-guarded `eq-trans`, a 2-value-class bipartite literal
-/// bucket (such as `{"1"^^xsd:integer, "01"^^xsd:integer, "2"^^xsd:integer,
-/// "02"^^xsd:integer}`) derives zero additional edges from transitivity because every
-/// 2-hop path starts and ends in the same value class. We therefore keep `same_first`
-/// and `same_alt` while only two value classes have been seen and emit every cross-value
-/// pair directly; as soon as a third pairwise value-distinct anchor (`third`) or any
-/// non-literal arrives, transitivity closes the full cross-value clique from O(1) edges
-/// per member and the colliding buffers are released.
+/// Under `eq-sym` + `notEqual`-guarded `eq-trans`:
+/// - A 2-value-class bipartite literal bucket (such as `{"1"^^xsd:integer,
+///   "01"^^xsd:integer, "2"^^xsd:integer, "02"^^xsd:integer}`) derives zero additional
+///   edges from transitivity because every 2-hop path starts and ends in the same value
+///   class. We therefore keep `same_first` and `same_alt` while only two value classes
+///   have been seen and emit every cross-value pair directly.
+/// - Once a third pairwise value-distinct anchor (`third`) arrives and `same_value` is
+///   transitive on the bucket, transitivity closes the full cross-value clique from O(1)
+///   edges per member.
+/// - XPath numeric promotion (`num_cmp`) makes `same_value` non-transitive only when a
+///   bucket mixes exact numerics (`xsd:integer`/`xsd:decimal`, including derived/big
+///   variants) with IEEE floats/doubles (`xsd:float`/`xsd:double`) and has neither a
+///   non-literal nor a 3-anchor triangle of non-numeric literals (`non_numeric_triangle`).
+///   While a numeric literal has entered a literal-only bucket without
+///   `non_numeric_triangle`, `members` retains seen members during Phase 2; if the
+///   opposite numeric family arrives, the bucket switches to direct `all_pairs` emission
+///   for the new and all subsequent arrivals so no cross-value edge is ever missed.
 struct LiteralAnchor {
     alt: Option<u64>,
     third: Option<u64>,
+    non_numeric_triangle: bool,
+    has_exact: bool,
+    has_float: bool,
+    all_pairs: bool,
     same_first: Vec<u64>,
     same_alt: Vec<u64>,
-    unconnected: Vec<u64>,
+    members: Vec<u64>,
 }
 
 /// Spanning-star anchor for one equality bucket. Holds 16 bytes on the common non-literal
@@ -1150,12 +1181,17 @@ impl BucketAnchor {
     ) -> Result<Self, BudgetFailure> {
         let lit = if !not_literal && terms.kind(y) == Kind::Literal {
             work_held.try_grow(size_of::<LiteralAnchor>())?;
+            let nk = literal_num_kind(terms, y);
             Some(Box::new(LiteralAnchor {
                 alt: None,
                 third: None,
+                non_numeric_triangle: false,
+                has_exact: nk == NumKind::Exact,
+                has_float: nk == NumKind::Float,
+                all_pairs: false,
                 same_first: Vec::new(),
                 same_alt: Vec::new(),
-                unconnected: Vec::new(),
+                members: Vec::new(),
             }))
         } else {
             None
@@ -1165,7 +1201,8 @@ impl BucketAnchor {
 
     /// Feed a candidate member `y` into this bucket, emitting grounded spanning edges
     /// sufficient for `eq-sym` + `eq-trans` (including `notEqual`-guarded transitivity
-    /// over value-equal literal buckets) to derive the exact all-pairs closure.
+    /// over value-equal and non-transitive numeric literal buckets) to derive the exact
+    /// all-pairs closure.
     fn feed(
         &mut self,
         y: u64,
@@ -1183,101 +1220,52 @@ impl BucketAnchor {
         // past literal is reachable from `y` via 1-2 hops with non-literal endpoint `y`
         // (which `notEqual` never blocks), and every future member connects directly to `y`.
         if emitter.terms.kind(y) != Kind::Literal {
-            if !emitter.emit_edge(self.first, y)? {
-                return Ok(false);
-            }
             let lit = self.lit.take().expect("checked above");
             let mut ok = true;
-            if lit.alt.is_none() {
-                for &d in &lit.same_first {
+            if lit.all_pairs {
+                // In mixed-numeric `all_pairs` mode a prior literal may be `same_value`
+                // with every other prior literal and thus have zero edges; connect `y`
+                // directly to every recorded member (which includes `self.first`).
+                for &m in &lit.members {
                     poll.tick()?;
-                    if !emitter.emit_edge(y, d)? {
+                    if !emitter.emit_edge(y, m)? {
                         ok = false;
                         break;
                     }
                 }
-            }
-            if ok {
-                for &u in &lit.unconnected {
-                    poll.tick()?;
-                    if !emitter.emit_edge(y, u)? {
-                        ok = false;
-                        break;
+            } else {
+                ok = emitter.emit_edge(self.first, y)?;
+                if ok && lit.alt.is_none() {
+                    for &d in &lit.same_first {
+                        poll.tick()?;
+                        if !emitter.emit_edge(y, d)? {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
             let LiteralAnchor {
                 same_first,
                 same_alt,
-                unconnected,
+                members,
                 ..
             } = *lit;
             drop_charged_vec(same_first, emitter.work_held);
             drop_charged_vec(same_alt, emitter.work_held);
-            drop_charged_vec(unconnected, emitter.work_held);
+            drop_charged_vec(members, emitter.work_held);
             emitter.work_held.shrink(size_of::<LiteralAnchor>());
             self.first = y;
             return Ok(ok);
         }
 
-        // Connect any previously unconnected non-transitive literals that differ in value from `y`.
-        if !lit.unconnected.is_empty() {
-            for &u in &lit.unconnected {
-                poll.tick()?;
-                if !same_value(emitter.terms, u, y) && !emitter.emit_edge(u, y)? {
-                    return Ok(false);
-                }
-            }
-        }
-
-        // Phase 0: only one value class seen so far (`alt == None`).
-        let Some(alt) = lit.alt else {
-            if !same_value(emitter.terms, self.first, y) {
-                if !emitter.emit_edge(self.first, y)? {
-                    return Ok(false);
-                }
-                lit.alt = Some(y);
-                let mut i = 0;
-                while i < lit.same_first.len() {
-                    poll.tick()?;
-                    let d = lit.same_first[i];
-                    if !same_value(emitter.terms, y, d) {
-                        if !emitter.emit_edge(y, d)? {
-                            return Ok(false);
-                        }
-                        i += 1;
-                    } else {
-                        // Rare non-transitive float/int literal equal to both `first` and `y`.
-                        lit.same_first.swap_remove(i);
-                        push_charged(&mut lit.unconnected, emitter.work_held, d)?;
-                    }
-                }
-                return Ok(true);
-            }
-            let mut dup = false;
-            for &d in &lit.same_first {
-                poll.tick()?;
-                if d == y {
-                    dup = true;
-                } else if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
-                    return Ok(false);
-                }
-            }
-            if !dup {
-                push_charged(&mut lit.same_first, emitter.work_held, y)?;
-            }
-            return Ok(true);
-        };
-
-        if y == alt {
-            return Ok(true);
-        }
-
-        // Phase 2: 3+ pairwise value-distinct anchors (`first`, `alt`, `third`) already form
-        // a triangle under `eq-sym` + `notEqual`-guarded `eq-trans`, so one edge per new
-        // literal suffices to recover every cross-value pair.
-        if let Some(third) = lit.third {
-            if y == third {
+        // Fast path: 3 pairwise value-distinct non-numeric anchors form a universal
+        // triangle even if mixed exact/float numerics arrive later, because every numeric
+        // literal is `!same_value` with all three anchors.
+        if lit.non_numeric_triangle {
+            let alt = lit.alt.expect("non-numeric triangle has alt");
+            let third = lit.third.expect("non-numeric triangle has third");
+            if y == alt || y == third {
                 return Ok(true);
             }
             if !same_value(emitter.terms, self.first, y) {
@@ -1289,17 +1277,118 @@ impl BucketAnchor {
             if !same_value(emitter.terms, third, y) {
                 return emitter.emit_edge(third, y);
             }
-            let mut dup = false;
-            for &u in &lit.unconnected {
+            return Ok(true);
+        }
+
+        // Direct all-pairs mode (active only for literal-only buckets that mixed exact
+        // and float/double numerics without a non-numeric triangle).
+        if lit.all_pairs {
+            for &m in &lit.members {
                 poll.tick()?;
-                if u == y {
-                    dup = true;
-                    break;
+                if m == y {
+                    return Ok(true);
                 }
             }
-            if !dup {
-                push_charged(&mut lit.unconnected, emitter.work_held, y)?;
+            for &m in &lit.members {
+                poll.tick()?;
+                if !same_value(emitter.terms, m, y) && !emitter.emit_edge(m, y)? {
+                    return Ok(false);
+                }
             }
+            push_charged(&mut lit.members, emitter.work_held, y)?;
+            return Ok(true);
+        }
+
+        // Track numeric family presence; mixing exact numerics (`xsd:integer`/`xsd:decimal`)
+        // with IEEE floats/doubles (`xsd:float`/`xsd:double`) makes XPath `same_value`
+        // non-transitive, so transition this bucket into exact per-bucket `all_pairs` mode.
+        match literal_num_kind(emitter.terms, y) {
+            NumKind::Exact => lit.has_exact = true,
+            NumKind::Float => lit.has_float = true,
+            NumKind::NonNumeric => {}
+        }
+        if lit.has_exact && lit.has_float {
+            if lit.third.is_none() {
+                lit.members = std::mem::take(&mut lit.same_first);
+                push_charged(&mut lit.members, emitter.work_held, self.first)?;
+                if let Some(alt) = lit.alt {
+                    push_charged(&mut lit.members, emitter.work_held, alt)?;
+                }
+                for &e in &lit.same_alt {
+                    poll.tick()?;
+                    push_charged(&mut lit.members, emitter.work_held, e)?;
+                }
+                drop_charged_vec(std::mem::take(&mut lit.same_alt), emitter.work_held);
+            } else {
+                lit.members.sort_unstable();
+                lit.members.dedup();
+            }
+            lit.all_pairs = true;
+            // All cross-value pairs strictly among prior `lit.members` were already closed
+            // under transitive `same_value` before the opposite numeric family arrived;
+            // emit every cross-value edge between `y` and prior members directly now.
+            for &m in &lit.members {
+                poll.tick()?;
+                if !same_value(emitter.terms, m, y) && !emitter.emit_edge(m, y)? {
+                    return Ok(false);
+                }
+            }
+            push_charged(&mut lit.members, emitter.work_held, y)?;
+            return Ok(true);
+        }
+
+        // From here on `!(lit.has_exact && lit.has_float)`, so `same_value` is strictly
+        // transitive across all members seen so far (including `y`).
+
+        // Phase 0: only one value class seen so far (`alt == None`).
+        let Some(alt) = lit.alt else {
+            if !same_value(emitter.terms, self.first, y) {
+                if !emitter.emit_edge(self.first, y)? {
+                    return Ok(false);
+                }
+                lit.alt = Some(y);
+                for &d in &lit.same_first {
+                    poll.tick()?;
+                    if !same_value(emitter.terms, y, d) && !emitter.emit_edge(y, d)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            for &d in &lit.same_first {
+                poll.tick()?;
+                if d == y {
+                    return Ok(true);
+                }
+            }
+            push_charged(&mut lit.same_first, emitter.work_held, y)?;
+            return Ok(true);
+        };
+
+        if y == alt {
+            return Ok(true);
+        }
+
+        // Phase 2 (transitive, numeric-capable): 3+ pairwise value-distinct anchors form
+        // a triangle, so one edge per new literal closes every cross-value pair while
+        // `lit.members` retains prior members in case the opposite numeric family arrives.
+        if let Some(third) = lit.third {
+            if y == third {
+                return Ok(true);
+            }
+            let ok = if !same_value(emitter.terms, self.first, y) {
+                emitter.emit_edge(self.first, y)?
+            } else if !same_value(emitter.terms, alt, y) {
+                emitter.emit_edge(alt, y)?
+            } else if !same_value(emitter.terms, third, y) {
+                emitter.emit_edge(third, y)?
+            } else {
+                true
+            };
+            if !ok {
+                return Ok(false);
+            }
+            push_charged(&mut lit.members, emitter.work_held, y)?;
             return Ok(true);
         }
 
@@ -1311,10 +1400,21 @@ impl BucketAnchor {
                 return Ok(false);
             }
             lit.third = Some(y);
-            let sf = std::mem::take(&mut lit.same_first);
-            let sa = std::mem::take(&mut lit.same_alt);
-            drop_charged_vec(sf, emitter.work_held);
-            drop_charged_vec(sa, emitter.work_held);
+            if !lit.has_exact && !lit.has_float {
+                lit.non_numeric_triangle = true;
+                drop_charged_vec(std::mem::take(&mut lit.same_first), emitter.work_held);
+                drop_charged_vec(std::mem::take(&mut lit.same_alt), emitter.work_held);
+            } else {
+                lit.members = std::mem::take(&mut lit.same_first);
+                push_charged(&mut lit.members, emitter.work_held, self.first)?;
+                push_charged(&mut lit.members, emitter.work_held, alt)?;
+                push_charged(&mut lit.members, emitter.work_held, y)?;
+                for &e in &lit.same_alt {
+                    poll.tick()?;
+                    push_charged(&mut lit.members, emitter.work_held, e)?;
+                }
+                drop_charged_vec(std::mem::take(&mut lit.same_alt), emitter.work_held);
+            }
             return Ok(true);
         }
         if sv1 && !sv2 {
@@ -1330,12 +1430,6 @@ impl BucketAnchor {
             for &e in &lit.same_alt {
                 poll.tick()?;
                 if !same_value(emitter.terms, y, e) && !emitter.emit_edge(y, e)? {
-                    return Ok(false);
-                }
-            }
-            for &d in &lit.same_first {
-                poll.tick()?;
-                if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
                     return Ok(false);
                 }
             }
@@ -1358,39 +1452,10 @@ impl BucketAnchor {
                     return Ok(false);
                 }
             }
-            for &e in &lit.same_alt {
-                poll.tick()?;
-                if !same_value(emitter.terms, e, y) && !emitter.emit_edge(e, y)? {
-                    return Ok(false);
-                }
-            }
             push_charged(&mut lit.same_alt, emitter.work_held, y)?;
             return Ok(true);
         }
-        // Rare non-transitive literal (`sv1 && sv2`).
-        for &d in &lit.same_first {
-            poll.tick()?;
-            if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
-                return Ok(false);
-            }
-        }
-        for &e in &lit.same_alt {
-            poll.tick()?;
-            if !same_value(emitter.terms, e, y) && !emitter.emit_edge(e, y)? {
-                return Ok(false);
-            }
-        }
-        let mut dup = false;
-        for &u in &lit.unconnected {
-            poll.tick()?;
-            if u == y {
-                dup = true;
-                break;
-            }
-        }
-        if !dup {
-            push_charged(&mut lit.unconnected, emitter.work_held, y)?;
-        }
+        // Unreachable under transitive `same_value` because `!same_value(first, alt)`.
         Ok(true)
     }
 }
@@ -4105,6 +4170,176 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bucket_anchor_handles_non_transitive_numeric_literals_in_every_order() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let g = Graph::default();
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+        let typed = |lex: &str, dt| {
+            terms
+                .id_for(&Term::Literal(Literal::new_typed_literal(lex, dt)))
+                .unwrap()
+        };
+        let lang = |lex: &str, tag: &str| {
+            terms
+                .id_for(&Term::Literal(
+                    Literal::new_language_tagged_literal(lex, tag).unwrap(),
+                ))
+                .unwrap()
+        };
+        let simple = |lex: &str| {
+            terms
+                .id_for(&Term::Literal(Literal::new_simple_literal(lex)))
+                .unwrap()
+        };
+        let iri = |s: &str| {
+            terms
+                .id_for(&Term::NamedNode(NamedNode::new_unchecked(s)))
+                .unwrap()
+        };
+
+        // Helper: feed `seq` into a fresh BucketAnchor, close under `eq-sym` +
+        // `notEqual`-guarded `eq-trans`, and assert exact parity against `!same_value`.
+        let check_exact_closure = |label: &str, seq: &[u64]| -> usize {
+            let mut out = Vec::new();
+            let mut out_held = Held::new(&budget);
+            let mut seen = FxHashSet::default();
+            let mut work_held = Held::new(&budget);
+            let mut poll = Poll::new(None, None, None);
+            {
+                let mut emitter = Emitter {
+                    g: &g,
+                    terms: &terms,
+                    same_as,
+                    max_out: 10_000,
+                    out: &mut out,
+                    out_held: &mut out_held,
+                    seen: &mut seen,
+                    work_held: &mut work_held,
+                };
+                let mut anchor = None;
+                for &v in seq {
+                    assert!(
+                        feed_single_bucket(&mut anchor, v, false, &mut emitter, &mut poll).unwrap()
+                    );
+                }
+            }
+            let mut closed: FxHashSet<(u64, u64)> = FxHashSet::default();
+            for t in &out {
+                assert!(
+                    !same_value(&terms, t[0], t[2]),
+                    "{label}: illegal same-value edge emitted ({}, {})",
+                    t[0],
+                    t[2]
+                );
+                closed.insert((t[0], t[2]));
+                closed.insert((t[2], t[0]));
+            }
+            loop {
+                let cur: Vec<(u64, u64)> = closed.iter().copied().collect();
+                let mut added = false;
+                for &(x, y) in &cur {
+                    for &(y2, z) in &cur {
+                        if y == y2 && !same_value(&terms, x, z) && closed.insert((x, z)) {
+                            added = true;
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            for &a in seq {
+                for &b in seq {
+                    assert_eq!(
+                        closed.contains(&(a, b)),
+                        !same_value(&terms, a, b),
+                        "{label}: closure mismatch for ({a}, {b})"
+                    );
+                }
+            }
+            out.len()
+        };
+
+        // 1. Sol's exact P1-2 counterexample: 4 integers where the first 3 all round to
+        //    `33554432.0f32`, plus `"33554432"^^xsd:float` arriving at every position.
+        let i32 = typed("33554432", xsd::INTEGER);
+        let i33 = typed("33554433", xsd::INTEGER);
+        let i34 = typed("33554434", xsd::INTEGER);
+        let i36 = typed("33554436", xsd::INTEGER);
+        let f32_32 = typed("33554432", xsd::FLOAT);
+        let f32_36 = typed("33554436", xsd::FLOAT);
+        assert!(same_value(&terms, f32_32, i32));
+        assert!(same_value(&terms, f32_32, i33));
+        assert!(same_value(&terms, f32_32, i34));
+        assert!(!same_value(&terms, f32_32, i36));
+
+        for (label, seq) in [
+            ("sol-float-last", [i32, i33, i34, i36, f32_32]),
+            ("sol-float-first", [f32_32, i36, i34, i33, i32]),
+            ("sol-float-after-1", [i32, f32_32, i33, i34, i36]),
+            ("sol-float-after-2", [i32, i33, f32_32, i34, i36]),
+            ("sol-float-after-3", [i32, i33, i34, f32_32, i36]),
+        ] {
+            check_exact_closure(label, &seq);
+        }
+
+        // 2. Two-float-bucket non-transitivity where neither float enters `unconnected`:
+        //    `(f32_32, f32_36)` has zero common neighbors in the target graph.
+        check_exact_closure("two-float-fwd", &[i32, i33, i36, f32_32, f32_36]);
+        check_exact_closure("two-float-rev", &[f32_36, f32_32, i36, i33, i32]);
+
+        // 3. 54-bit integers + xsd:double (ULP = 4 at 2^54 = 18014398509481984).
+        let d0 = typed("18014398509481984", xsd::INTEGER);
+        let d1 = typed("18014398509481985", xsd::INTEGER);
+        let d2 = typed("18014398509481986", xsd::INTEGER);
+        let d4 = typed("18014398509481988", xsd::INTEGER);
+        let dbl0 = typed("18014398509481984", xsd::DOUBLE);
+        assert!(same_value(&terms, dbl0, d0));
+        assert!(same_value(&terms, dbl0, d1));
+        assert!(same_value(&terms, dbl0, d2));
+        assert!(!same_value(&terms, dbl0, d4));
+        check_exact_closure("double54-last", &[d0, d1, d2, d4, dbl0]);
+        check_exact_closure("double54-first", &[dbl0, d4, d2, d1, d0]);
+
+        // 4. xsd:decimal + xsd:float + xsd:double (0.1dec equals both 0.1f and 0.1d while 0.1f != 0.1d).
+        let f01 = typed("0.1", xsd::FLOAT);
+        let g01 = typed("0.1", xsd::DOUBLE);
+        let dec01 = typed("0.1", xsd::DECIMAL);
+        let dec02 = typed("0.2", xsd::DECIMAL);
+        let f02 = typed("0.2", xsd::FLOAT);
+        assert!(same_value(&terms, dec01, f01));
+        assert!(same_value(&terms, dec01, g01));
+        assert!(!same_value(&terms, f01, g01));
+        check_exact_closure("dec-flt-dbl-fwd", &[f01, g01, dec02, dec01, f02]);
+        check_exact_closure("dec-flt-dbl-rev", &[f02, dec01, dec02, g01, f01]);
+
+        // 5. Non-numeric colliding literals + mixed exact/float numerics.
+        let hi_lo = lang("hello", "en");
+        let hi_up = lang("hello", "EN");
+        assert!(same_value(&terms, hi_lo, hi_up));
+        check_exact_closure("lang-plus-mixed-fwd", &[hi_lo, i32, i33, hi_up, f32_32]);
+        check_exact_closure("lang-plus-mixed-rev", &[f32_32, hi_up, i33, i32, hi_lo]);
+
+        // 6. Three pairwise distinct non-numeric anchors stay O(k) even when mixed numerics follow.
+        let s_a = simple("a");
+        let s_b = simple("b");
+        let s_c = simple("c");
+        let edges = check_exact_closure(
+            "non-numeric-triangle-stays-linear",
+            &[s_a, s_b, s_c, i32, i33, i34, i36, f32_32],
+        );
+        assert_eq!(edges, 7, "non-numeric triangle must emit exactly k-1 edges");
+
+        // 7. Mixed numeric bucket promoted later by a non-literal connects even zero-edge floats.
+        let node_a = iri("http://ex.org/a");
+        check_exact_closure("mixed-then-iri", &[i32, i33, f32_32, node_a, i36]);
     }
 
     #[test]
