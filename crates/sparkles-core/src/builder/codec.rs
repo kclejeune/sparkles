@@ -13,7 +13,23 @@
 
 use crate::error::{Error, Result};
 
-/// A compressor that keeps its context from one block to the next.
+#[cfg(all(test, feature = "zstd"))]
+thread_local! {
+    static LIVE_ENCODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIVE_DECODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_ENCODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEAK_DECODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    static CODEC: std::cell::RefCell<Option<BlockCodec>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(feature = "zstd")]
+    static DECODER: std::cell::RefCell<Option<BlockDecoder>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A compressor that keeps its context from one block to the next and frees it on drop.
 pub(super) struct BlockCodec {
     #[cfg(feature = "zstd")]
     z: zstd::bulk::Compressor<'static>,
@@ -21,10 +37,21 @@ pub(super) struct BlockCodec {
 
 impl BlockCodec {
     pub(super) fn new() -> Result<BlockCodec> {
-        Ok(BlockCodec {
+        let codec = BlockCodec {
             #[cfg(feature = "zstd")]
             z: zstd::bulk::Compressor::new(1)?,
-        })
+        };
+        #[cfg(all(test, feature = "zstd"))]
+        let _ = LIVE_ENCODERS.try_with(|live| {
+            let now = live.get() + 1;
+            live.set(now);
+            let _ = PEAK_ENCODERS.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+        Ok(codec)
     }
 
     pub(super) fn compress(&mut self, raw: &[u8]) -> Result<Vec<u8>> {
@@ -35,12 +62,79 @@ impl BlockCodec {
     }
 }
 
-/// Compress `raw` with the codec of the calling thread.
-pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
-    thread_local! {
-        static CODEC: std::cell::RefCell<Option<BlockCodec>> =
-            const { std::cell::RefCell::new(None) };
+#[cfg(all(test, feature = "zstd"))]
+impl Drop for BlockCodec {
+    fn drop(&mut self) {
+        let _ = LIVE_ENCODERS.try_with(|live| live.set(live.get().saturating_sub(1)));
     }
+}
+
+/// A decompressor that keeps its context from one block to the next and frees it on drop.
+pub(super) struct BlockDecoder {
+    #[cfg(feature = "zstd")]
+    z: zstd::bulk::Decompressor<'static>,
+}
+
+impl BlockDecoder {
+    pub(super) fn new() -> Result<BlockDecoder> {
+        let decoder = BlockDecoder {
+            #[cfg(feature = "zstd")]
+            z: zstd::bulk::Decompressor::new()?,
+        };
+        #[cfg(all(test, feature = "zstd"))]
+        let _ = LIVE_DECODERS.try_with(|live| {
+            let now = live.get() + 1;
+            live.set(now);
+            let _ = PEAK_DECODERS.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+        Ok(decoder)
+    }
+
+    pub(super) fn decompress(
+        &mut self,
+        comp: &[u8],
+        len: usize,
+        out: &mut Vec<u8>,
+        what: &str,
+    ) -> Result<()> {
+        let bad = |e: &dyn std::fmt::Display| Error::Corrupt(format!("{what} block: {e}"));
+        out.clear();
+        #[cfg(feature = "zstd")]
+        {
+            out.reserve(len);
+            self.z
+                .decompress_to_buffer(comp, out)
+                .map_err(|e| bad(&e))?;
+        }
+        #[cfg(not(feature = "zstd"))]
+        {
+            out.resize(len, 0);
+            let n = lz4_flex::block::decompress_into(comp, out).map_err(|e| bad(&e))?;
+            out.truncate(n);
+        }
+        if out.len() != len {
+            return Err(bad(&format!("{} bytes instead of {len}", out.len())));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "zstd"))]
+impl Drop for BlockDecoder {
+    fn drop(&mut self) {
+        let _ = LIVE_DECODERS.try_with(|live| live.set(live.get().saturating_sub(1)));
+    }
+}
+
+/// Compress `raw` with the cached codec of the calling thread.
+///
+/// Bounded spill and compaction paths use scoped [`BlockCodec`] instances directly so C
+/// compression contexts are freed before budget charges are reduced or released.
+pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     match CODEC.try_with(|cell| {
         let mut guard = cell.borrow_mut();
         match guard.as_mut() {
@@ -66,14 +160,15 @@ pub(super) fn max_compressed_size(raw_len: usize) -> usize {
     }
 }
 
-/// Conservative upper bound on the heap working set allocated internally by the active
-/// block encoder on one thread (excluding caller-owned input and output buffers).
+/// Conservative upper bound on the heap working set allocated internally by one active
+/// block encoder (excluding caller-owned input and output buffers).
 ///
 /// - Without `zstd`, `lz4_flex::block::compress` allocates a heap hash search table of
 ///   8 KiB (`HashTable4KU16`) for inputs under 64 KiB or 16 KiB (`HashTable4K`) for larger
 ///   inputs.
-/// - With `zstd`, each thread retains one level-1 `zstd::bulk::Compressor` (`ZSTD_CCtx`)
-///   sized for single-shot blocks up to `RUN_BLOCK * 10` bytes.
+/// - With `zstd`, each [`BlockCodec`] retains one level-1 `zstd::bulk::Compressor`
+///   (`ZSTD_CCtx`) sized for single-shot blocks up to `RUN_BLOCK * 10` bytes and frees it
+///   on drop.
 pub(super) const fn encoder_working_set_bytes() -> usize {
     #[cfg(feature = "zstd")]
     {
@@ -88,12 +183,13 @@ pub(super) const fn encoder_working_set_bytes() -> usize {
     }
 }
 
-/// Conservative upper bound on the heap working set allocated internally by the active
-/// block decoder on one thread (excluding caller-owned input and output buffers).
+/// Conservative upper bound on the heap working set allocated internally by one active
+/// block decoder (excluding caller-owned input and output buffers).
 ///
 /// - Without `zstd`, `lz4_flex::block::decompress_into` decodes directly into the caller's
 ///   output buffer with zero heap allocation.
-/// - With `zstd`, each thread retains one `zstd::bulk::Decompressor` (`ZSTD_DCtx`).
+/// - With `zstd`, each [`BlockDecoder`] retains one `zstd::bulk::Decompressor` (`ZSTD_DCtx`)
+///   and frees it on drop.
 pub(super) const fn decoder_working_set_bytes() -> usize {
     #[cfg(feature = "zstd")]
     {
@@ -107,47 +203,70 @@ pub(super) const fn decoder_working_set_bytes() -> usize {
     }
 }
 
-/// Decompress a block of `len` bytes into `out`. Each thread keeps one zstd context.
-/// `what` names the file in an error.
+/// Decompress a block of `len` bytes into `out` using the cached decoder of the calling
+/// thread. `what` names the file in an error.
+///
+/// Bounded merge and replay paths use a scoped [`BlockDecoder`] shared across their cursors
+/// so C decompression contexts are freed before budget charges are released.
 pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str) -> Result<()> {
-    let bad = |e: &dyn std::fmt::Display| Error::Corrupt(format!("{what} block: {e}"));
-    out.clear();
     #[cfg(feature = "zstd")]
     {
-        thread_local! {
-            static DECODER: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
-                const { std::cell::RefCell::new(None) };
-        }
-        out.reserve(len);
-        let mut run = |d: &mut zstd::bulk::Decompressor<'static>| -> Result<()> {
-            d.decompress_to_buffer(comp, out).map_err(|e| bad(&e))?;
-            Ok(())
-        };
         match DECODER.try_with(|cell| {
             let mut guard = cell.borrow_mut();
             let d = match guard.as_mut() {
                 Some(d) => d,
-                None => guard.insert(zstd::bulk::Decompressor::new()?),
+                None => guard.insert(BlockDecoder::new()?),
             };
-            run(d)
+            d.decompress(comp, len, out, what)
         }) {
-            Ok(res) => res?,
+            Ok(res) => res,
             Err(_) => {
-                let mut d = zstd::bulk::Decompressor::new()?;
-                run(&mut d)?;
+                let mut d = BlockDecoder::new()?;
+                d.decompress(comp, len, out, what)
             }
         }
     }
     #[cfg(not(feature = "zstd"))]
     {
-        out.resize(len, 0);
-        let n = lz4_flex::block::decompress_into(comp, out).map_err(|e| bad(&e))?;
-        out.truncate(n);
+        let mut d = BlockDecoder::new()?;
+        d.decompress(comp, len, out, what)
     }
-    if out.len() != len {
-        return Err(bad(&format!("{} bytes instead of {len}", out.len())));
-    }
-    Ok(())
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn live_thread_encoders() -> usize {
+    LIVE_ENCODERS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn live_thread_decoders() -> usize {
+    LIVE_DECODERS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn reset_thread_peak_codecs() {
+    PEAK_ENCODERS.with(|p| p.set(LIVE_ENCODERS.with(std::cell::Cell::get)));
+    PEAK_DECODERS.with(|p| p.set(LIVE_DECODERS.with(std::cell::Cell::get)));
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn peak_thread_encoders() -> usize {
+    PEAK_ENCODERS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn peak_thread_decoders() -> usize {
+    PEAK_DECODERS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn thread_local_encoder_live() -> bool {
+    CODEC.with(|cell| cell.borrow().is_some())
+}
+
+#[cfg(all(test, feature = "zstd"))]
+pub(super) fn thread_local_decoder_live() -> bool {
+    DECODER.with(|cell| cell.borrow().is_some())
 }
 
 #[cfg(test)]
@@ -193,5 +312,56 @@ mod tests {
                 decoder_working_set_bytes()
             );
         }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn scoped_zstd_codec_and_decoder_release_contexts_on_drop_without_populating_tls() {
+        // Run on a fresh thread so no prior test in this binary has populated TLS.
+        std::thread::spawn(|| {
+            assert_eq!(live_thread_encoders(), 0);
+            assert_eq!(live_thread_decoders(), 0);
+            assert!(!thread_local_encoder_live());
+            assert!(!thread_local_decoder_live());
+
+            let raw: Vec<u8> = (0..64 * 1024)
+                .map(|i| ((i * 19 + 7) & 0xff) as u8)
+                .collect();
+            let comp = {
+                let mut enc = BlockCodec::new().unwrap();
+                assert_eq!(live_thread_encoders(), 1);
+                assert!(!thread_local_encoder_live());
+                enc.compress(&raw).unwrap()
+            };
+            assert_eq!(
+                live_thread_encoders(),
+                0,
+                "scoped BlockCodec must drop its ZSTD_CCtx immediately"
+            );
+            assert!(
+                !thread_local_encoder_live(),
+                "scoped BlockCodec must not populate TLS CODEC"
+            );
+
+            let mut out = Vec::new();
+            {
+                let mut dec = BlockDecoder::new().unwrap();
+                assert_eq!(live_thread_decoders(), 1);
+                assert!(!thread_local_decoder_live());
+                dec.decompress(&comp, raw.len(), &mut out, "test").unwrap();
+            }
+            assert_eq!(out, raw);
+            assert_eq!(
+                live_thread_decoders(),
+                0,
+                "scoped BlockDecoder must drop its ZSTD_DCtx immediately"
+            );
+            assert!(
+                !thread_local_decoder_live(),
+                "scoped BlockDecoder must not populate TLS DECODER"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

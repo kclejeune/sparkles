@@ -943,23 +943,45 @@ impl SortedQuadRuns {
 
 struct DedupMerge {
     cursors: Vec<Cursor>,
+    /// Single scoped block decoder shared by every inline cursor in this merge so
+    /// zstd's C decompression context is bounded to one instance and freed on
+    /// exhaustion, error, or drop.
+    decoder: Option<codec::BlockDecoder>,
     heap: BinaryHeap<Reverse<(Key, usize)>>,
     failed: bool,
 }
 
 impl DedupMerge {
     fn new(mut cursors: Vec<Cursor>) -> Result<Self> {
+        if cursors.is_empty() {
+            return Ok(Self {
+                cursors,
+                decoder: None,
+                heap: BinaryHeap::new(),
+                failed: false,
+            });
+        }
+        let mut decoder = codec::BlockDecoder::new()?;
         let mut heap = BinaryHeap::new();
         if cursors.len() > 1 {
             heap.reserve(cursors.len());
             for (i, c) in cursors.iter_mut().enumerate() {
-                if let Some(k) = c.next()? {
+                if let Some(k) = c.next_with_decoder(&mut decoder)? {
                     heap.push(Reverse((k, i)));
                 }
+            }
+            if heap.is_empty() {
+                return Ok(Self {
+                    cursors,
+                    decoder: None,
+                    heap,
+                    failed: false,
+                });
             }
         }
         Ok(Self {
             cursors,
+            decoder: Some(decoder),
             heap,
             failed: false,
         })
@@ -967,33 +989,40 @@ impl DedupMerge {
 
     #[inline]
     fn next_key(&mut self) -> Result<Option<Key>> {
-        if self.failed {
+        if self.failed || self.cursors.is_empty() {
             return Ok(None);
         }
-        if self.cursors.is_empty() {
+        let Some(decoder) = self.decoder.as_mut() else {
             return Ok(None);
-        }
+        };
         if self.cursors.len() == 1 {
-            return match self.cursors[0].next() {
-                Ok(v) => Ok(v),
+            return match self.cursors[0].next_with_decoder(decoder) {
+                Ok(Some(v)) => Ok(Some(v)),
+                Ok(None) => {
+                    self.decoder = None;
+                    Ok(None)
+                }
                 Err(e) => {
                     self.failed = true;
+                    self.decoder = None;
                     Err(e)
                 }
             };
         }
         let k = {
             let Some(mut top) = self.heap.peek_mut() else {
+                self.decoder = None;
                 return Ok(None);
             };
             let Reverse((k, i)) = *top;
-            match self.cursors[i].next() {
+            match self.cursors[i].next_with_decoder(decoder) {
                 Ok(Some(n)) => *top = Reverse((n, i)),
                 Ok(None) => {
                     PeekMut::pop(top);
                 }
                 Err(e) => {
                     self.failed = true;
+                    self.decoder = None;
                     return Err(e);
                 }
             }
@@ -1005,16 +1034,20 @@ impl DedupMerge {
                 break;
             }
             let j = next_top.0.1;
-            match self.cursors[j].next() {
+            match self.cursors[j].next_with_decoder(decoder) {
                 Ok(Some(n)) => *next_top = Reverse((n, j)),
                 Ok(None) => {
                     PeekMut::pop(next_top);
                 }
                 Err(e) => {
                     self.failed = true;
+                    self.decoder = None;
                     return Err(e);
                 }
             }
+        }
+        if self.heap.is_empty() {
+            self.decoder = None;
         }
         Ok(Some(k))
     }
@@ -1442,5 +1475,87 @@ mod tests {
             runs.replay_working_set_bytes(),
             replay_working_set_bytes(16, runs.run_count(), 4096)
         );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn spooler_and_runs_replay_release_zstd_contexts_within_budget_bounds() {
+        std::thread::spawn(|| {
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+            assert!(!codec::thread_local_decoder_live());
+            codec::reset_thread_peak_codecs();
+
+            let parent = tempfile::tempdir().unwrap();
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+                max_run_quads: 16,
+                max_block_rows: 8,
+                max_merge_fan_in: 4,
+                merge_io_buf_bytes: 4096,
+                max_disk_bytes: None,
+                temp_dir: Some(parent.path().to_path_buf()),
+            });
+            // Push enough quads to trigger multiple spills and a 4-way level compaction,
+            // leaving >1 run in the finalized `SortedQuadRuns`.
+            for i in 0..160i64 {
+                spooler.push(make_quad(3, i, 1, i * 5)).unwrap();
+            }
+            let runs = spooler.finish().unwrap();
+            assert!(runs.is_spilled());
+            assert!(runs.run_count() >= 2);
+            assert!(
+                codec::peak_thread_encoders() <= 1,
+                "spill and compaction must never hold more than one zstd encoder, saw {}",
+                codec::peak_thread_encoders()
+            );
+            assert!(
+                codec::peak_thread_decoders() <= 1,
+                "4-way compaction must share one zstd decoder across all cursors, saw {}",
+                codec::peak_thread_decoders()
+            );
+            // After `finish()`, neither encoder nor decoder context may remain live.
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+            assert!(!codec::thread_local_decoder_live());
+
+            // Partial replay: holds exactly one decoder while active across all runs,
+            // and releases it immediately on early drop.
+            {
+                let mut iter = runs.iter_keys().unwrap();
+                assert_eq!(codec::live_thread_encoders(), 0);
+                assert_eq!(codec::live_thread_decoders(), 1);
+                assert!(iter.next().transpose().unwrap().is_some());
+                assert_eq!(codec::live_thread_decoders(), 1);
+                assert!(!codec::thread_local_decoder_live());
+            }
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_decoder_live());
+
+            // Full replay: releases the decoder as soon as the stream reaches EOF, even
+            // before the iterator itself is dropped.
+            {
+                let mut iter = runs.iter_keys().unwrap();
+                assert_eq!(codec::live_thread_decoders(), 1);
+                let mut count = 0usize;
+                for item in &mut iter {
+                    item.unwrap();
+                    count += 1;
+                }
+                assert_eq!(count, 160);
+                assert_eq!(
+                    codec::live_thread_decoders(),
+                    0,
+                    "exhausted replay iterator must release its zstd decoder immediately"
+                );
+            }
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+            assert!(!codec::thread_local_decoder_live());
+        })
+        .join()
+        .unwrap();
     }
 }

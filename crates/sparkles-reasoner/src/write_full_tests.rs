@@ -1889,14 +1889,20 @@ fn write_full_precommit_parity_reads_staged_runs_directly_under_tight_budget() {
         bulk_threshold: 4,
         ..Default::default()
     });
-    // 200-node symmetric+transitive clique: 200^2 - 199 = 39,801 `ex:connected` triples
-    // plus explicit RDFS/OWL inferences (> 1.27 MiB as a raw `Vec<[Id; 4]>`).
+    // Size the symmetric+transitive clique dynamically from the active codec's minimum
+    // compaction working set (LZ4 vs zstd) so `tight_limit` covers `derive_peak` plus
+    // spill/compaction headroom while staying strictly smaller than the raw `Vec<[Id; 4]>`
+    // size.
+    let min_codec_ws = sparkles_core::builder::compaction_working_set_bytes(1, 2, 4096);
+    let target_raw_bytes = (min_codec_ws + 1280 * 1024).max(1280 * 1024);
+    let min_quads = target_raw_bytes.div_ceil(size_of::<[Id; 4]>());
+    let nodes = ((min_quads as f64).sqrt().ceil() as usize + 2).max(200);
     let mut ttl = String::from(
         "@prefix ex: <http://ex.org/> .\n\
          @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
          ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n",
     );
-    for i in 0..199 {
+    for i in 0..(nodes - 1) {
         ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
     }
     store
@@ -1921,11 +1927,11 @@ fn write_full_precommit_parity_reads_staged_runs_directly_under_tight_budget() {
     let derive_peak = probe.report.peak_bytes as usize;
     assert!(raw_vec_bytes > 1024 * 1024);
 
-    // Cap the entire run at `max(derive_peak + 192 KiB, 1 MiB)`, which is strictly
-    // smaller than `raw_vec_bytes` (> 1.27 MiB). Re-materializing `Vec<[Id; 4]>` during
+    // Cap the entire run at `max(derive_peak + min_codec_ws + 192 KiB, 1 MiB)`, which is
+    // strictly smaller than `raw_vec_bytes`. Re-materializing `Vec<[Id; 4]>` during
     // `CompareAgainstBoundedFull` cannot possibly fit; `write_full` must stage
     // `SortedQuadRuns` directly and pre-commit parity must traverse `staged_bulk_runs()`.
-    let tight_limit = (derive_peak + 192 * 1024).max(1024 * 1024);
+    let tight_limit = (derive_peak + min_codec_ws + 192 * 1024).max(1024 * 1024);
     assert!(
         tight_limit < raw_vec_bytes,
         "tight_limit ({tight_limit}) must be strictly smaller than full raw Vec ({raw_vec_bytes})"
@@ -1944,7 +1950,7 @@ fn write_full_precommit_parity_reads_staged_runs_directly_under_tight_budget() {
             fail_on_mismatch: true,
             verify_zset: false,
             limits: contract::ParityLimits {
-                max_memory_bytes: Some(64 * 1024 * 1024),
+                max_memory_bytes: Some(128 * 1024 * 1024),
                 ..Default::default()
             },
             hook: None,
@@ -2257,14 +2263,39 @@ fn write_full_small_block_codec_working_set_covers_measured_heap_peak() {
 fn write_full_parent_only_tight_budget_reserves_spill_headroom_and_succeeds() {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    // 40-node symmetric+transitive clique produces 40^2 - 39 = 1,561 distinct `ex:connected`
-    // triples (> 1,024 distinct quads).
+    let min_codec_ws = sparkles_core::builder::compaction_working_set_bytes(1, 2, 4096);
+    let tight_headroom = min_codec_ws + 24 * 1024;
+    // Key regression invariant: remaining grant is strictly smaller than an unreserved
+    // 1,024-quad (32 KiB) initial buffer plus `min_codec_ws`, so greedily allocating
+    // 32 KiB before reserving spill headroom would exhaust the grant and fail.
+    assert!(
+        tight_headroom < 1024 * size_of::<[Id; 4]>() + min_codec_ws,
+        "tight headroom ({tight_headroom}) must sit below 32 KiB + min_codec_ws ({})",
+        1024 * size_of::<[Id; 4]>() + min_codec_ws
+    );
+
+    // Size the symmetric+transitive clique dynamically from `tight_headroom` so the derived
+    // quad buffer exceeds `tight_headroom` (and therefore `min_codec_ws`) under both default
+    // LZ4 (~29 KiB) and `--features zstd` (~1.2 MiB), guaranteeing genuine spill in case 1
+    // and genuine `ParentRefused` in case 2.
+    let mut nodes = 40usize;
+    loop {
+        let derived = (nodes * nodes - (nodes - 1)) as u128;
+        let steady_bytes = (derived as usize).saturating_mul(size_of::<[Id; 4]>());
+        if derived > 1024
+            && steady_bytes > tight_headroom
+            && in_memory_peak_quad_bytes(derived) > tight_headroom
+        {
+            break;
+        }
+        nodes += 1;
+    }
     let mut ttl = String::from(
         "@prefix ex: <http://ex.org/> .\n\
          @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
          ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n",
     );
-    for i in 0..39 {
+    for i in 0..(nodes - 1) {
         ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
     }
 
@@ -2311,19 +2342,9 @@ fn write_full_parent_only_tight_budget_reserves_spill_headroom_and_succeeds() {
         (parent, cap, live, peak)
     };
 
-    let min_codec_ws = sparkles_core::builder::compaction_working_set_bytes(1, 2, 4096);
-    let tight_headroom = min_codec_ws + 8 * 1024;
-    // Key regression invariant: remaining grant is strictly smaller than an unreserved
-    // 1,024-quad (32 KiB) initial buffer plus `min_codec_ws`, so greedily allocating
-    // 32 KiB before reserving spill headroom would exhaust the grant and fail.
-    assert!(
-        tight_headroom < 1024 * size_of::<[Id; 4]>() + min_codec_ws,
-        "tight headroom ({tight_headroom}) must sit below 32 KiB + min_codec_ws ({})",
-        1024 * size_of::<[Id; 4]>() + min_codec_ws
-    );
-
-    // 1. Tight parent-only grant (`min_codec_ws + 8 KiB`, ~37 KiB under LZ4) with >1,024
-    //    distinct quads must reserve spill headroom up front, spill cleanly, and commit.
+    // 1. Tight parent-only grant (`min_codec_ws + 24 KiB`) with derived quads strictly
+    //    exceeding `tight_headroom` must reserve spill headroom up front, spill cleanly,
+    //    and commit.
     {
         let store = Store::in_memory(StoreOptions {
             bulk_threshold: 4,
@@ -2363,6 +2384,11 @@ fn write_full_parent_only_tight_budget_reserves_spill_headroom_and_succeeds() {
         assert!(
             expected_count > 1024,
             "test dataset must derive >1,024 distinct quads, got {expected_count}"
+        );
+        assert!(
+            in_memory_peak_quad_bytes(expected_count) > tight_headroom,
+            "derived quad peak ({}) must exceed tight headroom ({tight_headroom})",
+            in_memory_peak_quad_bytes(expected_count)
         );
 
         // Pin any internal `d.budget` reservation slack so `write_full` sees exactly

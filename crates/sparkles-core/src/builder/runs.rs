@@ -48,10 +48,21 @@ pub(super) fn write_run_bounded(
     let mut w = BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?);
     let block_rows = block_rows.clamp(1, RUN_BLOCK);
     let mut n = 0u64;
-    let mut raw = Vec::new();
-    let mut cols: [Vec<u8>; 4] = Default::default();
-    for chunk in keys.chunks(block_rows) {
-        n = write_encoded_block(&mut w, chunk, n, disk_budget, &mut raw, &mut cols)?;
+    if !keys.is_empty() {
+        let mut codec = codec::BlockCodec::new()?;
+        let mut raw = Vec::new();
+        let mut cols: [Vec<u8>; 4] = Default::default();
+        for chunk in keys.chunks(block_rows) {
+            n = write_encoded_block(
+                &mut w,
+                chunk,
+                n,
+                disk_budget,
+                &mut codec,
+                &mut raw,
+                &mut cols,
+            )?;
+        }
     }
     w.flush()?;
     Ok(n)
@@ -126,9 +137,11 @@ fn write_blocks(
 }
 
 /// Streams sorted keys into a run file one block (at most `block_rows <= RUN_BLOCK` keys)
-/// at a time with strictly bounded memory.
+/// at a time with strictly bounded memory, owning its scoped block encoder so codec
+/// working sets are freed as soon as the writer is finished or dropped.
 pub(super) struct RunWriter {
     w: BufWriter<File>,
+    codec: codec::BlockCodec,
     block: Vec<Key>,
     block_rows: usize,
     raw: Vec<u8>,
@@ -147,6 +160,7 @@ impl RunWriter {
     ) -> Result<Self> {
         Ok(Self {
             w: BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?),
+            codec: codec::BlockCodec::new()?,
             block: Vec::new(),
             block_rows: block_rows.clamp(1, RUN_BLOCK),
             raw: Vec::new(),
@@ -185,6 +199,7 @@ impl RunWriter {
             &self.block,
             self.bytes,
             self.disk_budget,
+            &mut self.codec,
             &mut self.raw,
             &mut self.cols,
         )?;
@@ -207,13 +222,14 @@ fn write_encoded_block(
     rows: &[Key],
     already_written: u64,
     disk_budget: Option<(u64, u64)>,
+    codec: &mut codec::BlockCodec,
     raw: &mut Vec<u8>,
     cols: &mut [Vec<u8>; 4],
 ) -> Result<u64> {
     for (c, out) in cols.iter_mut().enumerate() {
         raw.clear();
         encode_deltas(rows.iter().map(|k| k[c]), raw);
-        let comp = codec::compress(raw)?;
+        let comp = codec.compress(raw)?;
         out.clear();
         let need = 4 + comp.len();
         if out.capacity() < need {
@@ -317,7 +333,13 @@ fn encode_block(rows: &[Key]) -> Result<Vec<u8>> {
 
 /// Decode one column of `rows` values from `bytes` into the column `c` of `keys`, with
 /// `raw` as a buffer. The index's decoder writes the values into the keys in place.
-fn decode_column(bytes: &[u8], c: usize, keys: &mut [Key], raw: &mut Vec<u8>) -> Result<()> {
+fn decode_column_with(
+    bytes: &[u8],
+    c: usize,
+    keys: &mut [Key],
+    raw: &mut Vec<u8>,
+    decompress: impl FnOnce(&[u8], usize, &mut Vec<u8>, &str) -> Result<()>,
+) -> Result<()> {
     let bad = || Error::Corrupt("run block column".into());
     let (len, comp) = bytes.split_first_chunk::<4>().ok_or_else(bad)?;
     let len = u32::from_le_bytes(*len) as usize;
@@ -329,11 +351,16 @@ fn decode_column(bytes: &[u8], c: usize, keys: &mut [Key], raw: &mut Vec<u8>) ->
     if raw.capacity() < len {
         raw.reserve_exact(len);
     }
-    codec::decompress(comp, len, raw, "run")?;
+    decompress(comp, len, raw, "run")?;
     let rows = keys.len();
     // the column's values sit 4 apart in the flattened keys, from position c
     let out = keys.as_flattened_mut().get_mut(c..).ok_or_else(bad)?;
     decode_varints_strided::<4>(raw, out, rows).map_err(|_| bad())
+}
+
+#[cfg(test)]
+fn decode_column(bytes: &[u8], c: usize, keys: &mut [Key], raw: &mut Vec<u8>) -> Result<()> {
+    decode_column_with(bytes, c, keys, raw, codec::decompress)
 }
 
 /// Reads a run file block by block.
@@ -371,9 +398,13 @@ impl RunReader {
         })
     }
 
-    /// Decode the next block's keys into `keys`, reusing its allocation. Returns `false`
-    /// at the end of the file.
-    pub(super) fn next_block_into(&mut self, keys: &mut Vec<Key>) -> Result<bool> {
+    /// Decode the next block's keys into `keys`, reusing its allocation, with `decompress`
+    /// handling block decompression. Returns `false` at the end of the file.
+    fn next_block_into_with(
+        &mut self,
+        keys: &mut Vec<Key>,
+        mut decompress: impl FnMut(&[u8], usize, &mut Vec<u8>, &str) -> Result<()>,
+    ) -> Result<bool> {
         if self.r.fill_buf()?.is_empty() {
             keys.clear();
             if let Some(expected) = self.expected_len
@@ -429,16 +460,47 @@ impl RunReader {
             }
             self.buf.resize(col_len, 0);
             self.r.read_exact(&mut self.buf)?;
-            decode_column(&self.buf, c, keys, &mut self.raw)?;
+            decode_column_with(&self.buf, c, keys, &mut self.raw, &mut decompress)?;
         }
         self.decoded = next_decoded;
         Ok(true)
+    }
+
+    /// Decode the next block's keys into `keys`, reusing its allocation. Returns `false`
+    /// at the end of the file.
+    pub(super) fn next_block_into(&mut self, keys: &mut Vec<Key>) -> Result<bool> {
+        self.next_block_into_with(keys, codec::decompress)
+    }
+
+    /// Decode the next block's keys into `keys` using the caller-owned `decoder`, avoiding
+    /// thread-local codec retention. Returns `false` at the end of the file.
+    pub(super) fn next_block_into_with_decoder(
+        &mut self,
+        keys: &mut Vec<Key>,
+        decoder: &mut codec::BlockDecoder,
+    ) -> Result<bool> {
+        self.next_block_into_with(keys, |comp, len, raw, what| {
+            decoder.decompress(comp, len, raw, what)
+        })
     }
 
     /// The next block's keys, `None` at the end of the file.
     pub(super) fn next_block(&mut self) -> Result<Option<Vec<Key>>> {
         let mut keys = Vec::new();
         if self.next_block_into(&mut keys)? {
+            Ok(Some(keys))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The next block's keys decoded via `decoder`, `None` at the end of the file.
+    pub(super) fn next_block_with_decoder(
+        &mut self,
+        decoder: &mut codec::BlockDecoder,
+    ) -> Result<Option<Vec<Key>>> {
+        let mut keys = Vec::new();
+        if self.next_block_into_with_decoder(&mut keys, decoder)? {
             Ok(Some(keys))
         } else {
             Ok(None)
@@ -498,8 +560,15 @@ impl Cursor {
                     return;
                 }
             };
+            let mut decoder = match codec::BlockDecoder::new() {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
             loop {
-                match r.next_block() {
+                match r.next_block_with_decoder(&mut decoder) {
                     Ok(Some(b)) => {
                         // the merge stopped early (an error elsewhere)
                         if tx.send(Ok(b)).is_err() {
@@ -521,11 +590,28 @@ impl Cursor {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn next(&mut self) -> Result<Option<Key>> {
+        self.next_inner(None)
+    }
+
+    #[inline]
+    pub(super) fn next_with_decoder(
+        &mut self,
+        decoder: &mut codec::BlockDecoder,
+    ) -> Result<Option<Key>> {
+        self.next_inner(Some(decoder))
+    }
+
+    #[inline]
+    fn next_inner(&mut self, mut decoder: Option<&mut codec::BlockDecoder>) -> Result<Option<Key>> {
         while self.pos == self.block.len() {
             let has_block = match &mut self.src {
-                Source::Inline(r) => r.next_block_into(&mut self.block)?,
+                Source::Inline(r) => match decoder.as_deref_mut() {
+                    Some(dec) => r.next_block_into_with_decoder(&mut self.block, dec)?,
+                    None => r.next_block_into(&mut self.block)?,
+                },
                 Source::Thread(rx) => match rx.recv() {
                     Ok(b) => {
                         self.block = b?;
@@ -550,22 +636,27 @@ impl Cursor {
 
 /// Merge sorted runs, calling `out` for every key in order (repeats included).
 pub(super) fn merge(cursors: &mut [Cursor], mut out: impl FnMut(Key) -> Result<()>) -> Result<()> {
+    let mut decoder = cursors
+        .iter()
+        .any(|c| matches!(c.src, Source::Inline(_)))
+        .then(codec::BlockDecoder::new)
+        .transpose()?;
     if let [c] = cursors {
-        while let Some(k) = c.next()? {
+        while let Some(k) = c.next_inner(decoder.as_mut())? {
             out(k)?;
         }
         return Ok(());
     }
     let mut heap = BinaryHeap::with_capacity(cursors.len());
     for (i, c) in cursors.iter_mut().enumerate() {
-        if let Some(k) = c.next()? {
+        if let Some(k) = c.next_inner(decoder.as_mut())? {
             heap.push(Reverse((k, i)));
         }
     }
     while let Some(mut top) = heap.peek_mut() {
         let Reverse((k, i)) = *top;
         out(k)?;
-        match cursors[i].next()? {
+        match cursors[i].next_inner(decoder.as_mut())? {
             // replacing the top sifts it down once, where a pop and a push sift twice
             Some(n) => *top = Reverse((n, i)),
             None => {
@@ -981,6 +1072,67 @@ mod tests {
 
         let writer_ws = run_writer_working_set_bytes(block_rows, io_buf);
         assert_eq!(writer_ws, io_buf + block_rows * size_of::<Key>() + scratch);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn bounded_run_writer_and_scoped_decoder_release_zstd_contexts_on_drop() {
+        std::thread::spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let sample = keys(256, 17);
+
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+            assert!(!codec::thread_local_decoder_live());
+
+            // 1. `write_run_bounded` drops its encoder before returning.
+            let p1 = dir.path().join("bounded.bin");
+            write_run_bounded(&p1, &sample, 4096, 64, None).unwrap();
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+
+            // 2. `RunWriter` holds one encoder while live and releases it on finish or drop.
+            let p2 = dir.path().join("writer.bin");
+            {
+                let mut w = RunWriter::create(&p2, 4096, 64, None).unwrap();
+                assert_eq!(codec::live_thread_encoders(), 1);
+                for &k in &sample {
+                    w.push(k).unwrap();
+                }
+                w.finish().unwrap();
+            }
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+
+            let p3 = dir.path().join("writer-dropped.bin");
+            {
+                let mut w = RunWriter::create(&p3, 4096, 64, None).unwrap();
+                assert_eq!(codec::live_thread_encoders(), 1);
+                w.push(sample[0]).unwrap();
+                // Drop without calling `finish()`.
+            }
+            assert_eq!(codec::live_thread_encoders(), 0);
+            assert!(!codec::thread_local_encoder_live());
+
+            // 3. `Cursor::next_with_decoder` uses only the caller's scoped `BlockDecoder`.
+            let mut got = Vec::new();
+            {
+                let mut dec = codec::BlockDecoder::new().unwrap();
+                assert_eq!(codec::live_thread_decoders(), 1);
+                let mut cur =
+                    Cursor::inline_with_bounds(&p2, 4096, 64, Some(sample.len() as u64)).unwrap();
+                while let Some(k) = cur.next_with_decoder(&mut dec).unwrap() {
+                    got.push(k);
+                }
+                assert!(!codec::thread_local_decoder_live());
+            }
+            assert_eq!(got, sample);
+            assert_eq!(codec::live_thread_decoders(), 0);
+            assert!(!codec::thread_local_decoder_live());
+        })
+        .join()
+        .unwrap();
     }
 
     /// A measurement of the delta coding of run blocks and index columns, not a check.

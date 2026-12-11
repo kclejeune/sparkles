@@ -4998,7 +4998,6 @@ fn write_full_inner(
     let (mut run_opts, run_opts_fixed) = write_full_run_options(&d.budget, exact_upper);
     let mut max_run_quads = run_opts.max_run_quads.max(1);
 
-    let mut spooler = SortedQuadSpooler::new(run_opts.clone());
     let mut held = Held::new(&d.budget);
     // Under a parent-only budget (`memory_parent` set, `max_memory` unset), reserve the
     // minimum spill codec working set up front whenever the output might not fit purely in
@@ -5015,6 +5014,9 @@ fn write_full_inner(
     } else {
         None
     };
+    // Declared after `held` and `spill_reserve` so any early exit drops the spooler (and
+    // its buffer / temporary run files) before releasing budget charges.
+    let mut spooler = SortedQuadSpooler::new(run_opts.clone());
     let mut buf_cap = 0usize;
     let mut spill_charged = false;
     let mut admitted_codec_ws = 0usize;
@@ -5252,9 +5254,10 @@ fn write_full_inner(
         .finish_checked(check_core_cancel)
         .map_err(map_write_error)?;
 
-    // Reconcile `held` with the finalized `SortedQuadRuns` replay working set: spilled
-    // runs have released the sort buffer and retain every open cursor's full decode,
-    // codec scratch, and I/O working set; in-memory runs retain their key buffer.
+    // Reconcile `held` with the finalized `SortedQuadRuns` replay working set: `spooler`
+    // has been consumed and all scoped spill/compaction encoders and decoders have already
+    // been dropped, so spilled runs retain only the replay working set (open cursors plus
+    // one scoped decoder during iteration) and in-memory runs retain their key buffer.
     let retained_bytes = runs.replay_working_set_bytes();
     let cur_held = held.bytes();
     if cur_held > retained_bytes {
