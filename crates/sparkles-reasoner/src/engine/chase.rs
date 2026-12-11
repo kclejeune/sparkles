@@ -22,7 +22,7 @@ use super::{
     implicit_fact_delta, index_needs, list_delta, plan_iteration_with, run_from, shares, split_at,
 };
 use crate::ChaseMode;
-use crate::budget::{BudgetFailure, table_bytes, table_grown};
+use crate::budget::{Budget, BudgetFailure, table_bytes, table_grown};
 use crate::builtins::HeadAction;
 use crate::facts::{BaseCursor, Memo};
 use crate::graph::{Graph, Triple};
@@ -35,8 +35,8 @@ use smallvec::SmallVec;
 use sparkles_core::id::{Id, Tag};
 use std::cmp::Ordering as CmpOrdering;
 use std::mem::size_of;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 type FrontierTuple = SmallVec<[u64; 4]>;
 
@@ -555,7 +555,7 @@ fn collect_frontiers(
     drop(part_vecs_held);
 
     // Sort deterministically across 1, 4, and 16 threads, then deduplicate.
-    frontiers.sort_unstable_by(|a, b| cmp_frontier(terms, a, b));
+    sort_frontiers(&mut frontiers, terms, &limits.budget).map_err(memory)?;
     let before_dedup = frontiers.len();
     frontiers.dedup();
     let dropped = before_dedup - frontiers.len();
@@ -565,13 +565,38 @@ fn collect_frontiers(
     Ok((frontiers, held))
 }
 
+struct CmpSlice<'t> {
+    a: &'t [u8],
+    b: &'t [u8],
+    pos: usize,
+}
+
 enum CmpTask<'t> {
     Term(u64, u64),
-    Slice {
-        a: &'t [u8],
-        b: &'t [u8],
-        pos: usize,
-    },
+    Slice(CmpSlice<'t>),
+}
+
+struct CmpScratch<'t> {
+    stack: Vec<CmpSlice<'t>>,
+    held: Held,
+}
+
+impl<'t> CmpScratch<'t> {
+    fn new(budget: &Arc<Budget>) -> Self {
+        Self {
+            stack: Vec::new(),
+            held: Held::new(budget),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, slice: CmpSlice<'t>) -> Result<(), BudgetFailure> {
+        if self.stack.len() == self.stack.capacity() {
+            reserve_vec_charged(&mut self.stack, &mut self.held, 1)?;
+        }
+        self.stack.push(slice);
+        Ok(())
+    }
 }
 
 fn local_rank(t: Option<&LocalTerm>) -> u8 {
@@ -586,19 +611,25 @@ fn local_rank(t: Option<&LocalTerm>) -> u8 {
 }
 
 /// Canonical, thread-count-independent comparator over term IDs using an explicit
-/// iterative stack (no arbitrary recursion depth cutoff). Terms form an append-only DAG,
-/// so every nested local reference has a strictly smaller local payload and termination is
-/// guaranteed.
-fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
+/// iterative continuation stack charged to `Budget` via `scratch` (no arbitrary
+/// recursion depth cutoff and no unbudgeted heap spills). Terms form an append-only
+/// DAG, so every nested local reference has a strictly smaller local payload and
+/// termination is guaranteed.
+fn cmp_term_id<'t>(
+    terms: &'t Terms,
+    a: u64,
+    b: u64,
+    scratch: &mut CmpScratch<'t>,
+) -> Result<CmpOrdering, BudgetFailure> {
     if a == b {
-        return CmpOrdering::Equal;
+        return Ok(CmpOrdering::Equal);
     }
     let la = Id(a).tag() == Tag::Local;
     let lb = Id(b).tag() == Tag::Local;
     match (la, lb) {
-        (false, false) => return a.cmp(&b),
-        (false, true) => return CmpOrdering::Less,
-        (true, false) => return CmpOrdering::Greater,
+        (false, false) => return Ok(a.cmp(&b)),
+        (false, true) => return Ok(CmpOrdering::Less),
+        (true, false) => return Ok(CmpOrdering::Greater),
         (true, true) => {}
     }
 
@@ -612,143 +643,207 @@ fn cmp_term_id(terms: &Terms, a: u64, b: u64) -> CmpOrdering {
         }
     };
 
-    let mut stack: SmallVec<[CmpTask<'_>; 32]> = SmallVec::new();
-    stack.push(CmpTask::Term(a, b));
+    scratch.stack.clear();
+    let mut current = CmpTask::Term(a, b);
 
-    while let Some(task) = stack.pop() {
-        match task {
+    'outer: loop {
+        match current {
             CmpTask::Term(x, y) => {
-                if x == y {
-                    continue;
-                }
-                let lx = Id(x).tag() == Tag::Local;
-                let ly = Id(y).tag() == Tag::Local;
-                match (lx, ly) {
-                    (false, false) => return x.cmp(&y),
-                    (false, true) => return CmpOrdering::Less,
-                    (true, false) => return CmpOrdering::Greater,
-                    (true, true) => {}
-                }
-                let tx = terms.local_ref(x);
-                let ty = terms.local_ref(y);
-                let rank_ord = local_rank(tx).cmp(&local_rank(ty));
-                if rank_ord != CmpOrdering::Equal {
-                    return rank_ord;
-                }
-                match (tx, ty) {
-                    (Some(LocalTerm::Key(kx)), Some(LocalTerm::Key(ky)))
-                    | (Some(LocalTerm::RuleBNode(kx)), Some(LocalTerm::RuleBNode(ky))) => {
-                        let ord = kx.cmp(ky);
-                        if ord != CmpOrdering::Equal {
-                            return ord;
-                        }
+                if x != y {
+                    let lx = Id(x).tag() == Tag::Local;
+                    let ly = Id(y).tag() == Tag::Local;
+                    match (lx, ly) {
+                        (false, false) => return Ok(x.cmp(&y)),
+                        (false, true) => return Ok(CmpOrdering::Less),
+                        (true, false) => return Ok(CmpOrdering::Greater),
+                        (true, true) => {}
                     }
-                    (Some(LocalTerm::KeyedBNode(kx)), Some(LocalTerm::KeyedBNode(ky))) => {
-                        let (kind_x, kind_y) = (kind_of(kx), kind_of(ky));
-                        if kind_x != kind_y {
-                            return kind_x.cmp(&kind_y);
-                        }
-                        match kind_x {
-                            0 => stack.push(CmpTask::Slice {
-                                a: &kx[SKOLEM_BNODE.len()..],
-                                b: &ky[SKOLEM_BNODE.len()..],
-                                pos: 0,
-                            }),
-                            1 => {
-                                let rx = &kx[CHASE_NULL.len()..];
-                                let ry = &ky[CHASE_NULL.len()..];
-                                if rx.len() >= 16 && ry.len() >= 16 {
-                                    let rule_x = u64::from_le_bytes(rx[0..8].try_into().unwrap());
-                                    let rule_y = u64::from_le_bytes(ry[0..8].try_into().unwrap());
-                                    let ex_x = u64::from_le_bytes(rx[8..16].try_into().unwrap());
-                                    let ex_y = u64::from_le_bytes(ry[8..16].try_into().unwrap());
-                                    let hdr_ord = (rule_x, ex_x).cmp(&(rule_y, ex_y));
-                                    if hdr_ord != CmpOrdering::Equal {
-                                        return hdr_ord;
-                                    }
-                                    stack.push(CmpTask::Slice {
-                                        a: &rx[16..],
-                                        b: &ry[16..],
-                                        pos: 0,
-                                    });
-                                } else {
-                                    let ord = kx.cmp(ky);
-                                    if ord != CmpOrdering::Equal {
-                                        return ord;
-                                    }
-                                }
-                            }
-                            _ => {
-                                let ord = kx.cmp(ky);
-                                if ord != CmpOrdering::Equal {
-                                    return ord;
-                                }
-                            }
-                        }
+                    let tx = terms.local_ref(x);
+                    let ty = terms.local_ref(y);
+                    let rank_ord = local_rank(tx).cmp(&local_rank(ty));
+                    if rank_ord != CmpOrdering::Equal {
+                        return Ok(rank_ord);
                     }
-                    (Some(LocalTerm::Tail(kx)), Some(LocalTerm::Tail(ky))) => {
-                        if let (Some(rx), Some(ry)) = (kx.strip_prefix(TAIL), ky.strip_prefix(TAIL))
-                            && rx.len() >= 8
-                            && ry.len() >= 8
-                        {
-                            stack.push(CmpTask::Slice {
-                                a: rx,
-                                b: ry,
-                                pos: 0,
-                            });
-                        } else {
+                    match (tx, ty) {
+                        (Some(LocalTerm::Key(kx)), Some(LocalTerm::Key(ky)))
+                        | (Some(LocalTerm::RuleBNode(kx)), Some(LocalTerm::RuleBNode(ky))) => {
                             let ord = kx.cmp(ky);
                             if ord != CmpOrdering::Equal {
-                                return ord;
+                                return Ok(ord);
                             }
                         }
+                        (Some(LocalTerm::KeyedBNode(kx)), Some(LocalTerm::KeyedBNode(ky))) => {
+                            let (kind_x, kind_y) = (kind_of(kx), kind_of(ky));
+                            if kind_x != kind_y {
+                                return Ok(kind_x.cmp(&kind_y));
+                            }
+                            match kind_x {
+                                0 => {
+                                    current = CmpTask::Slice(CmpSlice {
+                                        a: &kx[SKOLEM_BNODE.len()..],
+                                        b: &ky[SKOLEM_BNODE.len()..],
+                                        pos: 0,
+                                    });
+                                    continue 'outer;
+                                }
+                                1 => {
+                                    let rx = &kx[CHASE_NULL.len()..];
+                                    let ry = &ky[CHASE_NULL.len()..];
+                                    if rx.len() >= 16 && ry.len() >= 16 {
+                                        let rule_x =
+                                            u64::from_le_bytes(rx[0..8].try_into().unwrap());
+                                        let rule_y =
+                                            u64::from_le_bytes(ry[0..8].try_into().unwrap());
+                                        let ex_x =
+                                            u64::from_le_bytes(rx[8..16].try_into().unwrap());
+                                        let ex_y =
+                                            u64::from_le_bytes(ry[8..16].try_into().unwrap());
+                                        let hdr_ord = (rule_x, ex_x).cmp(&(rule_y, ex_y));
+                                        if hdr_ord != CmpOrdering::Equal {
+                                            return Ok(hdr_ord);
+                                        }
+                                        current = CmpTask::Slice(CmpSlice {
+                                            a: &rx[16..],
+                                            b: &ry[16..],
+                                            pos: 0,
+                                        });
+                                        continue 'outer;
+                                    }
+                                    let ord = kx.cmp(ky);
+                                    if ord != CmpOrdering::Equal {
+                                        return Ok(ord);
+                                    }
+                                }
+                                _ => {
+                                    let ord = kx.cmp(ky);
+                                    if ord != CmpOrdering::Equal {
+                                        return Ok(ord);
+                                    }
+                                }
+                            }
+                        }
+                        (Some(LocalTerm::Tail(kx)), Some(LocalTerm::Tail(ky))) => {
+                            if let (Some(rx), Some(ry)) =
+                                (kx.strip_prefix(TAIL), ky.strip_prefix(TAIL))
+                                && rx.len() >= 8
+                                && ry.len() >= 8
+                            {
+                                current = CmpTask::Slice(CmpSlice {
+                                    a: rx,
+                                    b: ry,
+                                    pos: 0,
+                                });
+                                continue 'outer;
+                            }
+                            let ord = kx.cmp(ky);
+                            if ord != CmpOrdering::Equal {
+                                return Ok(ord);
+                            }
+                        }
+                        _ => return Ok(x.cmp(&y)),
                     }
-                    _ => return x.cmp(&y),
                 }
             }
-            CmpTask::Slice {
+            CmpTask::Slice(CmpSlice {
                 a: sa,
                 b: sb,
                 mut pos,
-            } => {
+            }) => {
                 let (wa, ta) = sa.as_chunks::<8>();
                 let (wb, tb) = sb.as_chunks::<8>();
                 let min_len = wa.len().min(wb.len());
-                let mut pushed = false;
                 while pos < min_len {
                     let xa = u64::from_le_bytes(wa[pos]);
                     let xb = u64::from_le_bytes(wb[pos]);
                     pos += 1;
                     if xa != xb {
                         if pos < wa.len() || pos < wb.len() || !ta.is_empty() || !tb.is_empty() {
-                            stack.push(CmpTask::Slice { a: sa, b: sb, pos });
+                            scratch.push(CmpSlice { a: sa, b: sb, pos })?;
                         }
-                        stack.push(CmpTask::Term(xa, xb));
-                        pushed = true;
-                        break;
+                        current = CmpTask::Term(xa, xb);
+                        continue 'outer;
                     }
                 }
-                if !pushed {
-                    let ord = wa.len().cmp(&wb.len()).then_with(|| ta.cmp(tb));
-                    if ord != CmpOrdering::Equal {
-                        return ord;
-                    }
+                let ord = wa.len().cmp(&wb.len()).then_with(|| ta.cmp(tb));
+                if ord != CmpOrdering::Equal {
+                    return Ok(ord);
                 }
             }
         }
+        match scratch.stack.pop() {
+            Some(next) => current = CmpTask::Slice(next),
+            None => return Ok(CmpOrdering::Equal),
+        }
     }
-    CmpOrdering::Equal
 }
 
 #[inline]
-fn cmp_frontier(terms: &Terms, a: &[u64], b: &[u64]) -> CmpOrdering {
+fn cmp_frontier<'t>(
+    terms: &'t Terms,
+    a: &[u64],
+    b: &[u64],
+    scratch: &mut CmpScratch<'t>,
+) -> Result<CmpOrdering, BudgetFailure> {
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let ord = cmp_term_id(terms, x, y);
+        let ord = cmp_term_id(terms, x, y, scratch)?;
         if ord != CmpOrdering::Equal {
-            return ord;
+            return Ok(ord);
         }
     }
-    a.len().cmp(&b.len())
+    Ok(a.len().cmp(&b.len()))
+}
+
+/// Sort `frontiers` in place using [`cmp_frontier`] and a reusable, budget-charged
+/// [`CmpScratch`]. Releases the scratch `Held` immediately when sorting finishes or
+/// fails on budget admission.
+fn sort_frontiers(
+    frontiers: &mut [FrontierTuple],
+    terms: &Terms,
+    budget: &Arc<Budget>,
+) -> Result<(), BudgetFailure> {
+    let n = frontiers.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut scratch = CmpScratch::new(budget);
+    for start in (0..n / 2).rev() {
+        sift_down(frontiers, start, n, terms, &mut scratch)?;
+    }
+    for end in (1..n).rev() {
+        frontiers.swap(0, end);
+        sift_down(frontiers, 0, end, terms, &mut scratch)?;
+    }
+    drop(scratch);
+    Ok(())
+}
+
+fn sift_down<'t>(
+    frontiers: &mut [FrontierTuple],
+    mut root: usize,
+    end: usize,
+    terms: &'t Terms,
+    scratch: &mut CmpScratch<'t>,
+) -> Result<(), BudgetFailure> {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            return Ok(());
+        }
+        let mut child = left;
+        let right = left + 1;
+        if right < end
+            && cmp_frontier(terms, &frontiers[child], &frontiers[right], scratch)?
+                == CmpOrdering::Less
+        {
+            child = right;
+        }
+        if cmp_frontier(terms, &frontiers[root], &frontiers[child], scratch)? == CmpOrdering::Less {
+            frontiers.swap(root, child);
+            root = child;
+        } else {
+            return Ok(());
+        }
+    }
 }
 
 /// Filter `frontiers` to those for which NO single assignment to `cr.exists`
@@ -2231,13 +2326,12 @@ fn emit_and_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::budget::{Budget, WorkingWarnings};
+    use crate::budget::WorkingWarnings;
     use crate::engine::frontend;
     use crate::facts::Base;
     use crate::parser::parse_rules;
     use oxrdf::{NamedNode, Term};
     use sparkles_core::store::{Store, StoreOptions};
-    use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
     static WITNESS_METER_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2646,10 +2740,19 @@ mod tests {
             lo_unary > hi_unary,
             "local IDs must be reversed relative to root order"
         );
-        assert_eq!(cmp_term_id(&terms, lo_unary, hi_unary), CmpOrdering::Less);
+        let mut scratch = CmpScratch::new(&budget);
         assert_eq!(
-            cmp_term_id(&terms, hi_unary, lo_unary),
+            cmp_term_id(&terms, lo_unary, hi_unary, &mut scratch).unwrap(),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            cmp_term_id(&terms, hi_unary, lo_unary, &mut scratch).unwrap(),
             CmpOrdering::Greater
+        );
+        assert_eq!(
+            scratch.stack.capacity(),
+            0,
+            "unary chains must stay tail-recursive with zero heap scratch"
         );
 
         // Multi-arg (binary) 35-stage chain exercising stack push/pop beyond 32 frames.
@@ -2662,8 +2765,132 @@ mod tests {
             lo_bin = terms.try_skolem(&[lo_bin, tag.0]).unwrap();
         }
         assert!(lo_bin > hi_bin);
-        assert_eq!(cmp_term_id(&terms, lo_bin, hi_bin), CmpOrdering::Less);
-        assert_eq!(cmp_term_id(&terms, hi_bin, lo_bin), CmpOrdering::Greater);
+        assert_eq!(
+            cmp_term_id(&terms, lo_bin, hi_bin, &mut scratch).unwrap(),
+            CmpOrdering::Less
+        );
+        assert_eq!(
+            cmp_term_id(&terms, hi_bin, lo_bin, &mut scratch).unwrap(),
+            CmpOrdering::Greater
+        );
+        drop(scratch);
+    }
+
+    /// P1 regression (r3): `sort_frontiers` must pre-admit comparator continuation stack
+    /// growth through `Budget`/`Held` on deep binary `makeSkolem` chains (>32 levels) and
+    /// return `BudgetFailure` cleanly when the stack exceeds `max_memory`, releasing the
+    /// scratch `Held` immediately on both failure and success.
+    #[test]
+    fn sort_frontiers_budgets_deep_35_stage_binary_makeskolem_stack() {
+        const STAGES: usize = 35;
+
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write();
+        let a0 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/a",
+            )))
+            .unwrap();
+        let b0 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/b",
+            )))
+            .unwrap();
+        let c0 = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/c",
+            )))
+            .unwrap();
+        let tag = txn
+            .intern(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/shared",
+            )))
+            .unwrap();
+        txn.commit().unwrap();
+        let mut roots = [a0.0, b0.0, c0.0];
+        roots.sort_unstable();
+        let [lo_root, mid_root, hi_root] = roots;
+
+        let setup_budget = Budget::new(Some(16 << 20));
+        let terms = Terms::new_in(store.snapshot(), &setup_budget).unwrap();
+
+        // Build 35-stage binary chains in reverse root order so raw local IDs disagree
+        // with canonical order and every comparison traverses all 35 stages.
+        let build_chain = |root: u64| {
+            let mut cur = root;
+            for _ in 0..STAGES {
+                cur = terms.try_skolem(&[cur, tag.0]).unwrap();
+            }
+            cur
+        };
+        let hi_bin = build_chain(hi_root);
+        let mid_bin = build_chain(mid_root);
+        let lo_bin = build_chain(lo_root);
+        assert!(lo_bin > mid_bin && mid_bin > hi_bin);
+
+        // Stack grows 0 -> 8 -> 16 -> 32 -> 64 (`CmpSlice` entries). Growing 16 -> 32
+        // transiently needs (16 + 32) = 48 entries; growing 32 -> 64 transiently needs
+        // (32 + 64) = 96 entries. Cap `max_memory` at 48 entries so 32-entry growth
+        // succeeds, while crossing 32 levels into 64 entries fails pre-admission BEFORE
+        // allocating the 64-entry buffer.
+        let elem = size_of::<CmpSlice<'_>>();
+        let tight_limit = 48 * elem;
+        let tight_budget = Budget::new(Some(tight_limit));
+        let mut tight_frontiers: Vec<FrontierTuple> = vec![
+            smallvec::smallvec![lo_bin],
+            smallvec::smallvec![hi_bin],
+            smallvec::smallvec![mid_bin],
+        ];
+        let (res, peak_heap) = crate::alloc_probe::peak_of(|| {
+            sort_frontiers(&mut tight_frontiers, &terms, &tight_budget)
+        });
+        let err = res.expect_err("35-stage binary chain comparator stack must exceed tight budget");
+        let err_any: anyhow::Error = err.into();
+        assert!(
+            BudgetFailure::from_anyhow(&err_any).is_some(),
+            "expected BudgetFailure, got {err_any:#}"
+        );
+        assert_eq!(
+            tight_budget.used(),
+            0,
+            "scratch Held must be released immediately after BudgetFailure"
+        );
+        assert!(
+            peak_heap <= tight_limit,
+            "comparator must not allocate beyond max_memory: peak_heap={peak_heap} > tight_limit={tight_limit}"
+        );
+
+        // With room for the 32 -> 64 growth peak (96 entries), sorting succeeds, orders
+        // deterministically, charges the budget during sort, and releases scratch `Held`
+        // immediately after sorting.
+        let ample_limit = 96 * elem;
+        let ample_budget = Budget::new(Some(ample_limit));
+        let mut frontiers: Vec<FrontierTuple> = vec![
+            smallvec::smallvec![hi_bin],
+            smallvec::smallvec![lo_bin],
+            smallvec::smallvec![mid_bin],
+            smallvec::smallvec![hi_bin],
+        ];
+        sort_frontiers(&mut frontiers, &terms, &ample_budget)
+            .expect("ample budget must sort 35-stage binary makeSkolem frontiers");
+        let expected: Vec<FrontierTuple> = vec![
+            smallvec::smallvec![lo_bin],
+            smallvec::smallvec![mid_bin],
+            smallvec::smallvec![hi_bin],
+            smallvec::smallvec![hi_bin],
+        ];
+        assert_eq!(frontiers, expected);
+        assert_eq!(
+            ample_budget.used(),
+            0,
+            "scratch Held must be released immediately after sorting"
+        );
+        assert!(
+            ample_budget.peak() >= 64 * elem,
+            "expected comparator stack peak >= {}, got {}",
+            64 * elem,
+            ample_budget.peak()
+        );
     }
 
     /// P1-4 regression: on the parallel witness path, a budget or read failure must be
