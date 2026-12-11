@@ -16,7 +16,7 @@ use super::dtcheck::range::{Ranges as DtRanges, Rid};
 use crate::model::*;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 mod patch;
 pub(super) use patch::{AdditiveDelta, Edit, Miss, Patched};
@@ -2119,63 +2119,73 @@ impl CompIndex {
             admit(counts_bytes, true)?;
             let mut counts = vec![0u32; n_decl];
             let mut total = 0usize;
-            for &(old_rs, new_rs) in joint_right {
-                tick(1)?;
-                let rs = if pick_old { old_rs } else { new_rs };
-                if rs == 0 {
-                    continue;
-                }
-                for &ri in comp.right_sig_ops(rs) {
+            let count_res = (|| -> Result<(usize, usize), E> {
+                for &(old_rs, new_rs) in joint_right {
                     tick(1)?;
-                    let c = &mut counts[ri as usize];
-                    *c = checked_add_u32(*c, 1, overflow)?;
-                    total = checked_add_usize(total, 1, overflow)?;
+                    let rs = if pick_old { old_rs } else { new_rs };
+                    if rs == 0 {
+                        continue;
+                    }
+                    for &ri in comp.right_sig_ops(rs) {
+                        tick(1)?;
+                        let c = &mut counts[ri as usize];
+                        *c = checked_add_u32(*c, 1, overflow)?;
+                        total = checked_add_usize(total, 1, overflow)?;
+                    }
                 }
-            }
-            let offs_bytes = checked_mul_usize(n_decl + 1, size_of::<u32>(), overflow)?;
-            let vals_bytes = checked_mul_usize(total, size_of::<u32>(), overflow)?;
+                let offs_bytes = checked_mul_usize(n_decl + 1, size_of::<u32>(), overflow)?;
+                let vals_bytes = checked_mul_usize(total, size_of::<u32>(), overflow)?;
+                let cursor_bytes = counts_bytes;
+                let csr_bytes = checked_add_usize(offs_bytes, vals_bytes, overflow)?;
+                let peak_add = checked_add_usize(csr_bytes, cursor_bytes, overflow)?;
+                Ok((csr_bytes, peak_add))
+            })();
+            let (csr_bytes, peak_add) = match count_res {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(counts);
+                    let _ = admit(counts_bytes, false);
+                    return Err(e);
+                }
+            };
             let cursor_bytes = counts_bytes;
-            let csr_bytes = checked_add_usize(offs_bytes, vals_bytes, overflow)?;
-            let peak_add = checked_add_usize(csr_bytes, cursor_bytes, overflow)?;
             if let Err(e) = admit(peak_add, true) {
                 drop(counts);
                 let _ = admit(counts_bytes, false);
                 return Err(e);
             }
-            let offs = match build_csr_offs(&counts, overflow) {
-                Ok(v) => v,
+            let fill_res = (|| -> Result<(Vec<u32>, Vec<u32>), E> {
+                let offs = build_csr_offs(&counts, overflow)?;
+                let mut vals = vec![0u32; total];
+                let mut cursor = offs[..n_decl].to_vec();
+                for (jr, &(old_rs, new_rs)) in joint_right.iter().enumerate() {
+                    tick(1)?;
+                    let rs = if pick_old { old_rs } else { new_rs };
+                    if rs == 0 {
+                        continue;
+                    }
+                    let jr_u32 = checked_u32_len(jr, overflow)?;
+                    for &ri in comp.right_sig_ops(rs) {
+                        tick(1)?;
+                        let pos = &mut cursor[ri as usize];
+                        vals[*pos as usize] = jr_u32;
+                        *pos += 1;
+                    }
+                }
+                Ok((offs, vals))
+            })();
+            match fill_res {
+                Ok((offs, vals)) => {
+                    drop(counts);
+                    let _ = admit(counts_bytes.saturating_add(cursor_bytes), false);
+                    Ok((offs, vals, csr_bytes))
+                }
                 Err(e) => {
                     drop(counts);
                     let _ = admit(counts_bytes.saturating_add(peak_add), false);
-                    return Err(e);
-                }
-            };
-            let mut vals = vec![0u32; total];
-            let mut cursor = offs[..n_decl].to_vec();
-            for (jr, &(old_rs, new_rs)) in joint_right.iter().enumerate() {
-                tick(1)?;
-                let rs = if pick_old { old_rs } else { new_rs };
-                if rs == 0 {
-                    continue;
-                }
-                let jr_u32 = match checked_u32_len(jr, overflow) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        drop((counts, cursor, offs, vals));
-                        let _ = admit(counts_bytes.saturating_add(peak_add), false);
-                        return Err(e);
-                    }
-                };
-                for &ri in comp.right_sig_ops(rs) {
-                    tick(1)?;
-                    let pos = &mut cursor[ri as usize];
-                    vals[*pos as usize] = jr_u32;
-                    *pos += 1;
+                    Err(e)
                 }
             }
-            drop((counts, cursor));
-            let _ = admit(counts_bytes.saturating_add(cursor_bytes), false);
-            Ok((offs, vals, csr_bytes))
         };
 
         let (old_r_offs, old_r_jrs, old_bytes) = build_right_map(old, true, admit, tick, overflow)?;
@@ -3376,6 +3386,7 @@ impl Roles {
 
     /// Resolves the minimal targets that chains compose `(r1, r2)` into, borrowing a stored
     /// row slice on singleton matches and reusing `scratch` on multi-row matches.
+    #[cfg(test)]
     #[inline]
     pub fn comp_with<'a>(&'a self, r1: Role, r2: Role, scratch: &'a mut CompScratch) -> &'a [Role] {
         self.comp_with_fallible(
@@ -3555,12 +3566,13 @@ impl Roles {
                 // Build a compact CSR inverting left_sig_ops: declared left operand -> realizable
                 // left signature IDs, pre-admitting all buffers before allocation.
                 let num_ls = self.comp.num_left_sigs();
+                let num_ls_u32 = u32::try_from(num_ls).map_err(|_| overflow())?;
                 let n_decl = self.comp.decl_left.len();
                 let counts_bytes = checked_mul_usize(n_decl, size_of::<u32>(), overflow)?;
                 admit(counts_bytes, true)?;
                 let mut counts = vec![0u32; n_decl];
                 let mut total_entries = 0usize;
-                for ls in 1..num_ls as u32 {
+                for ls in 1..num_ls_u32 {
                     tick(1)?;
                     for &li in self.comp.left_sig_ops(ls) {
                         tick(1)?;
@@ -3587,7 +3599,7 @@ impl Roles {
                 let decl_left_offs = build_csr_offs(&counts, overflow)?;
                 let mut decl_left_sigs = vec![0u32; total_entries];
                 let mut cursor = decl_left_offs[..n_decl].to_vec();
-                for ls in 1..num_ls as u32 {
+                for ls in 1..num_ls_u32 {
                     tick(1)?;
                     for &li in self.comp.left_sig_ops(ls) {
                         tick(1)?;
@@ -5342,7 +5354,7 @@ impl Index {
     }
 
     /// Whether a later run may compare this index with its own
-    /// ([`Index::same_tables`]): it has no individuals, universal roles, keys, or top
+    /// ([`Index::same_tables_with_budget`]): it has no individuals, universal roles, keys, or top
     /// data property, with which that comparison fails. Data restrictions (both the EL
     /// lattice, including functional data properties, and Item 972's datatype checker)
     /// are comparable across runs (roadmap item 753).
@@ -5364,30 +5376,45 @@ impl Index {
     /// ([`DlIx::keyed_by_expressions`](super::dl_rules::DlIx)).
     /// Roles that `old` lacks may be new here, since a kept context holds no link by
     /// them.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn same_tables(&self, old: &Index) -> bool {
         self.same_tables_with_stop(old, &|| false).unwrap_or(false)
     }
 
     /// Cooperative polling variant of [`Index::same_tables`]; returns `None` when `stop`
     /// signals cancellation or deadline expiry.
+    #[cfg(test)]
     pub fn same_tables_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
-        self.same_tables_inner(old, false, stop)
+        self.same_tables_with_budget(old, false, &mut |_, _| Ok::<(), ()>(()), &mut || (), stop)
+            .ok()
+            .flatten()
     }
 
     /// Like [`Index::same_tables_with_stop`], for OWL 2 EL and Horn runs that track
     /// individuals, keys, merges, universal roles, and conditional worlds incrementally
     /// (roadmap items 664 and 753).
+    #[cfg(test)]
     pub fn same_tables_el_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
-        self.same_tables_inner(old, true, stop)
+        self.same_tables_with_budget(old, true, &mut |_, _| Ok::<(), ()>(()), &mut || (), stop)
+            .ok()
+            .flatten()
     }
 
-    fn same_tables_inner(
+    /// Cooperative polling and memory-admitted unkeyed-table comparison across two indexes.
+    ///
+    /// Returns `Ok(Some(true))` when all unkeyed tables match, `Ok(Some(false))` when they
+    /// differ, `Ok(None)` when `stop` signals cancellation or deadline expiry, and `Err(e)`
+    /// when `admit` refuses temporary buffer growth or `overflow` triggers. All temporary
+    /// buffers admitted during the comparison are released through `admit(..., false)` before
+    /// returning.
+    pub fn same_tables_with_budget<E>(
         &self,
         old: &Index,
         el_individuals: bool,
+        admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+        overflow: &mut impl FnMut() -> E,
         stop: &dyn Fn() -> bool,
-    ) -> Option<bool> {
+    ) -> Result<Option<bool>, E> {
         let (a, b) = (&old.roles, &self.roles);
         let n = a.sup.len();
         if b.sup.len() < n
@@ -5405,7 +5432,7 @@ impl Index {
             || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
             || old.dt.is_some() != self.dt.is_some()
         {
-            return Some(false);
+            return Ok(Some(false));
         }
         if el_individuals {
             if old.dl.is_some()
@@ -5415,7 +5442,7 @@ impl Index {
                 || (old.tops[1].is_some() && old.tops[1] != self.tops[1])
                 || (self.dt.is_some() && self.tops[1].is_some())
             {
-                return Some(false);
+                return Ok(Some(false));
             }
         } else if super::saturate::plain(old) != super::saturate::plain(self)
             || !old.universal.is_empty()
@@ -5429,24 +5456,30 @@ impl Index {
             || old.tops != self.tops
             || self.tops[1].is_some()
         {
-            return Some(false);
+            return Ok(Some(false));
         }
         match (&old.dl, &self.dl) {
             (None, None) => {}
             (Some(da), Some(db)) => {
-                if !db.same_tables_with_stop(da, stop)? {
-                    return Some(false);
+                let Some(same) = db.same_tables_with_stop(da, stop) else {
+                    return Ok(None);
+                };
+                if !same {
+                    return Ok(Some(false));
                 }
             }
-            _ => return Some(false),
+            _ => return Ok(Some(false)),
         }
         let mut ticks = 0usize;
         for (sa, sb) in a.sup.iter().zip(&b.sup[..n]) {
             if tick_changed(&mut ticks, stop) {
-                return None;
+                return Ok(None);
             }
-            if !slice_eq_poll(sa, sb, &mut ticks, stop)? {
-                return Some(false);
+            let Some(eq) = slice_eq_poll(sa, sb, &mut ticks, stop) else {
+                return Ok(None);
+            };
+            if !eq {
+                return Ok(Some(false));
             }
         }
         // Fast path: identical normalized declarations and already-verified equal `sup[0..n]`
@@ -5455,117 +5488,157 @@ impl Index {
         if same_decl {
             for (ra, rb) in a.comp.rows.iter().zip(&b.comp.rows) {
                 if tick_changed(&mut ticks, stop) {
-                    return None;
+                    return Ok(None);
                 }
-                if ra.left != rb.left
-                    || ra.right != rb.right
-                    || !slice_eq_poll(&ra.targets, &rb.targets, &mut ticks, stop)?
-                {
+                let Some(targets_eq) = slice_eq_poll(&ra.targets, &rb.targets, &mut ticks, stop)
+                else {
+                    return Ok(None);
+                };
+                if ra.left != rb.left || ra.right != rb.right || !targets_eq {
                     same_decl = false;
                     break;
                 }
             }
         }
         if !same_decl {
+            enum SameErr<E> {
+                Stopped,
+                Budget(E),
+            }
             // Group old role IDs by joint `(old_sig, new_sig)` and compare resolved slices only
             // for signature pairs reachable through sparse rows in either index, never relying on
             // signature numbering or cache state.
             let mut joint_left: Vec<(u32, u32)> = Vec::new();
             let mut joint_right: Vec<(u32, u32)> = Vec::new();
-            for r in 0..n as Role {
-                if tick_changed(&mut ticks, stop) {
-                    return None;
-                }
-                let lp = (a.comp.left_sig_of(r), b.comp.left_sig_of(r));
-                if lp != (0, 0) {
-                    joint_left.push(lp);
-                }
-                let rp = (a.comp.right_sig_of(r), b.comp.right_sig_of(r));
-                if rp != (0, 0) {
-                    joint_right.push(rp);
-                }
-            }
-            joint_left.sort_unstable();
-            joint_left.dedup();
-            joint_right.sort_unstable();
-            joint_right.dedup();
             let mut sa = CompScratch::default();
             let mut sb = CompScratch::default();
             let ticks_cell = Cell::new(ticks);
-            let mut tick_stop = |w: usize| -> Result<(), ()> {
+            let admit_cell = RefCell::new(&mut *admit);
+            let overflow_cell = RefCell::new(&mut *overflow);
+            let mut admit_cb = |bytes: usize, grow: bool| -> Result<(), SameErr<E>> {
+                (admit_cell.borrow_mut())(bytes, grow).map_err(SameErr::Budget)
+            };
+            let mut tick_stop = |w: usize| -> Result<(), SameErr<E>> {
                 let before = ticks_cell.get();
                 let after = before.saturating_add(w);
                 ticks_cell.set(after);
-                if before / POLL_WORK != after / POLL_WORK && stop() {
-                    return Err(());
+                if before / POLL_CHANGED != after / POLL_CHANGED && stop() {
+                    return Err(SameErr::Stopped);
                 }
                 Ok(())
             };
-            let equal = match CompIndex::for_each_sparse_joint_pair(
-                &a.comp,
-                &b.comp,
-                &joint_left,
-                &joint_right,
-                &mut |_, _| Ok::<(), ()>(()),
-                &mut tick_stop,
-                &mut || (),
-                |jl, jr| {
-                    let (als, bls) = joint_left[jl];
-                    let (ars, brs) = joint_right[jr];
-                    let va = a.comp_by_sig_fallible(
-                        als,
-                        ars,
-                        &mut sa,
-                        |_, _| Ok(()),
-                        |w| {
-                            let before = ticks_cell.get();
-                            let after = before.saturating_add(w);
-                            ticks_cell.set(after);
-                            if before / POLL_WORK != after / POLL_WORK && stop() {
-                                return Err(());
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    let vb = b.comp_by_sig_fallible(
-                        bls,
-                        brs,
-                        &mut sb,
-                        |_, _| Ok(()),
-                        |w| {
-                            let before = ticks_cell.get();
-                            let after = before.saturating_add(w);
-                            ticks_cell.set(after);
-                            if before / POLL_WORK != after / POLL_WORK && stop() {
-                                return Err(());
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    let mut t = ticks_cell.get();
-                    let eq = slice_eq_poll(va, vb, &mut t, stop).ok_or(())?;
-                    ticks_cell.set(t);
-                    Ok(eq)
-                },
-            ) {
+            let mut overflow_cb = || SameErr::Budget((overflow_cell.borrow_mut())());
+            let cmp_res = (|| -> Result<bool, SameErr<E>> {
+                for r in 0..n as Role {
+                    tick_stop(1)?;
+                    let lp = (a.comp.left_sig_of(r), b.comp.left_sig_of(r));
+                    if lp != (0, 0) {
+                        reserve_vec_with(&mut joint_left, 1, &mut admit_cb)?;
+                        joint_left.push(lp);
+                    }
+                    let rp = (a.comp.right_sig_of(r), b.comp.right_sig_of(r));
+                    if rp != (0, 0) {
+                        reserve_vec_with(&mut joint_right, 1, &mut admit_cb)?;
+                        joint_right.push(rp);
+                    }
+                }
+                super::dl_rules::sort_polled(&mut joint_left, &mut tick_stop)?;
+                joint_left.dedup();
+                super::dl_rules::sort_polled(&mut joint_right, &mut tick_stop)?;
+                joint_right.dedup();
+                CompIndex::for_each_sparse_joint_pair(
+                    &a.comp,
+                    &b.comp,
+                    &joint_left,
+                    &joint_right,
+                    &mut |bytes, grow| {
+                        (admit_cell.borrow_mut())(bytes, grow).map_err(SameErr::Budget)
+                    },
+                    &mut tick_stop,
+                    &mut overflow_cb,
+                    |jl, jr| {
+                        let (als, bls) = joint_left[jl];
+                        let (ars, brs) = joint_right[jr];
+                        let va = a.comp_by_sig_fallible(
+                            als,
+                            ars,
+                            &mut sa,
+                            |bytes, grow| {
+                                (admit_cell.borrow_mut())(bytes, grow).map_err(SameErr::Budget)
+                            },
+                            |w| {
+                                let before = ticks_cell.get();
+                                let after = before.saturating_add(w);
+                                ticks_cell.set(after);
+                                if before / POLL_CHANGED != after / POLL_CHANGED && stop() {
+                                    return Err(SameErr::Stopped);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        let vb = b.comp_by_sig_fallible(
+                            bls,
+                            brs,
+                            &mut sb,
+                            |bytes, grow| {
+                                (admit_cell.borrow_mut())(bytes, grow).map_err(SameErr::Budget)
+                            },
+                            |w| {
+                                let before = ticks_cell.get();
+                                let after = before.saturating_add(w);
+                                ticks_cell.set(after);
+                                if before / POLL_CHANGED != after / POLL_CHANGED && stop() {
+                                    return Err(SameErr::Stopped);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        let mut t = ticks_cell.get() % POLL_CHANGED;
+                        let eq = slice_eq_poll(va, vb, &mut t, stop).ok_or(SameErr::Stopped)?;
+                        ticks_cell.set(t);
+                        Ok(eq)
+                    },
+                )
+            })();
+            let temp_bytes = super::vec_bytes(&joint_left)
+                .saturating_add(super::vec_bytes(&joint_right))
+                .saturating_add(sa.bytes())
+                .saturating_add(sb.bytes());
+            drop((joint_left, joint_right, sa, sb));
+            if temp_bytes > 0 {
+                let _ = (admit_cell.borrow_mut())(temp_bytes, false);
+            }
+            ticks = ticks_cell.get() % POLL_CHANGED;
+            let equal = match cmp_res {
                 Ok(eq) => eq,
-                Err(()) => return None,
+                Err(SameErr::Stopped) => return Ok(None),
+                Err(SameErr::Budget(e)) => return Err(e),
             };
-            ticks = ticks_cell.get();
             if !equal {
-                return Some(false);
+                return Ok(Some(false));
             }
         }
-        if !slice_eq_poll(&a.right, &b.right[..a.right.len()], &mut ticks, stop)?
-            || !slice_eq_poll(&a.left, &b.left[..a.left.len()], &mut ticks, stop)?
-            || !slice_eq_poll(&a.reflexive, &b.reflexive, &mut ticks, stop)?
-            || !slice_eq_poll(&a.range, &b.range[..a.range.len()], &mut ticks, stop)?
-        {
-            return Some(false);
+        let Some(right_eq) = slice_eq_poll(&a.right, &b.right[..a.right.len()], &mut ticks, stop)
+        else {
+            return Ok(None);
+        };
+        let Some(left_eq) = slice_eq_poll(&a.left, &b.left[..a.left.len()], &mut ticks, stop)
+        else {
+            return Ok(None);
+        };
+        let Some(refl_eq) = slice_eq_poll(&a.reflexive, &b.reflexive, &mut ticks, stop) else {
+            return Ok(None);
+        };
+        let Some(range_eq) = slice_eq_poll(&a.range, &b.range[..a.range.len()], &mut ticks, stop)
+        else {
+            return Ok(None);
+        };
+        if !right_eq || !left_eq || !refl_eq || !range_eq {
+            return Ok(Some(false));
         }
         for (va, vb) in a.data_range.iter().zip(&b.data_range[..a.data_range.len()]) {
             if tick_changed(&mut ticks, stop) {
-                return None;
+                return Ok(None);
             }
             let same = match (va, vb) {
                 (None, None) => true,
@@ -5573,44 +5646,67 @@ impl Index {
                 _ => false,
             };
             if !same {
-                return Some(false);
+                return Ok(Some(false));
             }
         }
         for (fa, fb) in a.functional.iter().zip(&b.functional[..a.functional.len()]) {
             if tick_changed(&mut ticks, stop) {
-                return None;
+                return Ok(None);
             }
-            if !slice_eq_poll(fa, fb, &mut ticks, stop)? {
-                return Some(false);
+            let Some(eq) = slice_eq_poll(fa, fb, &mut ticks, stop) else {
+                return Ok(None);
+            };
+            if !eq {
+                return Ok(Some(false));
             }
         }
-        if !slice_eq_poll(&a.empty, &b.empty[..a.empty.len()], &mut ticks, stop)?
-            || !slice_eq_poll(&a.linear, &b.linear[..a.linear.len()], &mut ticks, stop)?
-            || !slice_eq_poll(&a.inv, &b.inv[..a.inv.len()], &mut ticks, stop)?
-            || !a.clash.same_groups_with_stop(&b.clash, &mut ticks, stop)?
-            || !slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop)?
-        {
-            return Some(false);
+        let Some(empty_eq) = slice_eq_poll(&a.empty, &b.empty[..a.empty.len()], &mut ticks, stop)
+        else {
+            return Ok(None);
+        };
+        let Some(linear_eq) =
+            slice_eq_poll(&a.linear, &b.linear[..a.linear.len()], &mut ticks, stop)
+        else {
+            return Ok(None);
+        };
+        let Some(inv_eq) = slice_eq_poll(&a.inv, &b.inv[..a.inv.len()], &mut ticks, stop) else {
+            return Ok(None);
+        };
+        let Some(clash_eq) = a.clash.same_groups_with_stop(&b.clash, &mut ticks, stop) else {
+            return Ok(None);
+        };
+        let Some(selfs_eq) = slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop) else {
+            return Ok(None);
+        };
+        if !empty_eq || !linear_eq || !inv_eq || !clash_eq || !selfs_eq {
+            return Ok(Some(false));
         }
         if let (Some(ha), Some(hb)) = (&old.horn, &self.horn) {
-            if !slice_eq_poll(&ha.top_atmost, &hb.top_atmost, &mut ticks, stop)? {
-                return Some(false);
+            let Some(top_eq) = slice_eq_poll(&ha.top_atmost, &hb.top_atmost, &mut ticks, stop)
+            else {
+                return Ok(None);
+            };
+            if !top_eq {
+                return Ok(Some(false));
             }
             for r in 0..n as Role {
                 if tick_changed(&mut ticks, stop) {
-                    return None;
+                    return Ok(None);
                 }
                 if ha.counts_back(r) != hb.counts_back(r) {
-                    return Some(false);
+                    return Ok(Some(false));
                 }
             }
         }
-        if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt)
-            && !b_dt.modes_compatible_with_stop(a_dt, n, stop)?
-        {
-            return Some(false);
+        if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt) {
+            let Some(compat) = b_dt.modes_compatible_with_stop(a_dt, n, stop) else {
+                return Ok(None);
+            };
+            if !compat {
+                return Ok(Some(false));
+            }
         }
-        Some(true)
+        Ok(Some(true))
     }
 
     fn disjoint_set_count<E>(&self, poll: &impl Fn() -> Result<(), E>) -> Result<usize, E> {
@@ -8573,7 +8669,45 @@ fn horn_index(
     dead.sort_unstable();
     dead.dedup();
     dead.shrink_to_fit();
-    let uncounted = uncounted_roles(&ix.roles, counts, !most.is_empty(), stop)?;
+    let uncounted = {
+        let mut unc_guard = it.ranges.budget.as_ref().map(|bg| bg.scratch_guard());
+        let mut unc_live = 0usize;
+        let mut unc_admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            if grow {
+                let next = unc_live
+                    .checked_add(bytes)
+                    .ok_or(Halt::Memory(usize::MAX))?;
+                if limit.is_some_and(|l| next > l) {
+                    return Err(Halt::Memory(next));
+                }
+                if let Some(g) = unc_guard.as_mut() {
+                    g.grow(bytes).map_err(dt_fires_halt)?;
+                }
+                unc_live = next;
+            } else {
+                let drop_bytes = bytes.min(unc_live);
+                unc_live -= drop_bytes;
+                if let Some(g) = unc_guard.as_mut() {
+                    g.release(drop_bytes);
+                }
+            }
+            Ok(())
+        };
+        let tick = index_tick(assembly, stop);
+        let mut unc_tick = |w: usize| tick(w);
+        let res = uncounted_roles_with(
+            &ix.roles,
+            counts,
+            !most.is_empty(),
+            &mut unc_admit,
+            &mut unc_tick,
+        );
+        drop(unc_guard);
+        res?
+    };
     Ok(super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
@@ -8595,25 +8729,17 @@ fn horn_index(
 /// restrictions, which `any` says, no role counts. The scan reads the superrole lists and
 /// the composition table, which can grow with the square of the roles, and polls `stop`
 /// every [`POLL_WORK`] steps.
-fn uncounted_roles(
+fn uncounted_roles_with<E>(
     roles: &Roles,
     counts: impl Fn(Role) -> bool,
     any: bool,
-    stop: &dyn Fn() -> bool,
-) -> Result<Vec<bool>, Halt> {
+    admit: &mut impl FnMut(usize, bool) -> Result<(), E>,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Vec<bool>, E> {
     let n = roles.sup.len().max(roles.inv.len());
     if !any {
         return Ok(vec![true; n]);
     }
-    let mut work = 0usize;
-    let mut tick = |w: usize| -> Result<(), Halt> {
-        let before = work;
-        work += w;
-        if before / POLL_WORK != work / POLL_WORK && stop() {
-            return Err(Halt::Stopped);
-        }
-        Ok(())
-    };
     let mut v = Vec::with_capacity(n);
     for r in 0..n as Role {
         let counted = match roles.inv(r) {
@@ -8633,18 +8759,63 @@ fn uncounted_roles(
     let counts_back = |t: Role| !v.get(t as usize).copied().unwrap_or(false);
     let mut scratch = CompScratch::default();
     let has_proj = roles.comp.has_projections();
+    let mut empty = false;
+    let mut err = None;
     for row in roles.comp.rows() {
         let results = if has_proj {
-            roles.comp_with(row.left, row.right, &mut scratch)
+            match roles.comp_with_fallible(
+                row.left,
+                row.right,
+                &mut scratch,
+                &mut *admit,
+                &mut *tick,
+            ) {
+                Ok(ts) => ts,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
         } else {
             row.targets.as_slice()
         };
-        tick(1 + results.len())?;
+        if let Err(e) = tick(1 + results.len()) {
+            err = Some(e);
+            break;
+        }
         if results.iter().any(|&t| counts_back(t)) {
-            return Ok(Vec::new());
+            empty = true;
+            break;
         }
     }
-    Ok(v)
+    let scratch_bytes = scratch.bytes();
+    drop(scratch);
+    if scratch_bytes > 0 {
+        let _ = admit(scratch_bytes, false);
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(if empty { Vec::new() } else { v })
+}
+
+#[cfg(test)]
+fn uncounted_roles(
+    roles: &Roles,
+    counts: impl Fn(Role) -> bool,
+    any: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<bool>, Halt> {
+    let mut work = 0usize;
+    let mut tick = |w: usize| -> Result<(), Halt> {
+        let before = work;
+        work = work.saturating_add(w);
+        if before / POLL_WORK != work / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    };
+    uncounted_roles_with(roles, counts, any, &mut |_, _| Ok(()), &mut tick)
 }
 
 /// For each role, whether a role of `v` is under it, the roles of `v` included. The table
@@ -8723,25 +8894,75 @@ fn select_chains<E>(
     tick: &mut impl FnMut(usize) -> Result<(), E>,
     polled_sort: bool,
 ) -> Result<Selection, E> {
-    let mut chains: Vec<(Vec<Role>, Role)> = Vec::with_capacity(2 * told.len());
+    // Pre-pass `told` to compute exact outer + inner bytes of cloned and mirrored chains
+    // before allocating.
+    let mut chain_count = 0usize;
+    let mut chain_ops_bytes = 0usize;
     for (ops, t) in told {
         tick(1 + ops.len())?;
-        chains.push((ops.clone(), *t));
-        let mirror: Option<Vec<Role>> = ops.iter().rev().map(|&o| roles.inv(o)).collect();
-        if let (Some(m), Some(i)) = (mirror, roles.inv(*t)) {
-            chains.push((m, i));
+        chain_count = checked_add_usize(chain_count, 1, overflow)?;
+        let op_bytes = checked_mul_usize(ops.len(), size_of::<Role>(), overflow)?;
+        chain_ops_bytes = checked_add_usize(chain_ops_bytes, op_bytes, overflow)?;
+        if roles.inv(*t).is_some() && ops.iter().all(|&o| roles.inv(o).is_some()) {
+            chain_count = checked_add_usize(chain_count, 1, overflow)?;
+            chain_ops_bytes = checked_add_usize(chain_ops_bytes, op_bytes, overflow)?;
         }
     }
-    if polled_sort {
-        super::dl_rules::sort_polled(&mut chains, tick)?;
-    } else {
-        tick(chains.len())?;
-        chains.sort();
+    let chains_vec_bytes =
+        checked_mul_usize(chain_count, size_of::<(Vec<Role>, Role)>(), overflow)?;
+    let chains_bytes = checked_add_usize(chains_vec_bytes, chain_ops_bytes, overflow)?;
+    if chains_bytes > 0 {
+        admit(chains_bytes, true)?;
     }
-    chains.dedup();
-    let letter_closed =
-        |s2: Role, tick: &mut dyn FnMut(usize) -> Result<(), E>| -> Result<bool, E> {
-            for (ops, z) in &chains {
+
+    let mut chains: Vec<(Vec<Role>, Role)> = Vec::with_capacity(chain_count);
+    let mut picked_mask: Vec<u64> = Vec::new();
+    let mut seed_mask: Vec<u64> = Vec::new();
+    let mut masks_bytes = 0usize;
+    let mut need: Vec<Role> = Vec::new();
+    let mut composed: Vec<Role> = Vec::new();
+    let mut selected_binary: Vec<(Role, Role, Role)> = Vec::new();
+    let mut sel_bin_bytes = 0usize;
+
+    let phase_res = (|| -> Result<(), E> {
+        for (ops, t) in told {
+            tick(1 + ops.len())?;
+            let mut copy = Vec::with_capacity(ops.len());
+            copy.extend_from_slice(ops);
+            chains.push((copy, *t));
+            if let Some(i) = roles.inv(*t)
+                && ops.iter().all(|&o| roles.inv(o).is_some())
+            {
+                let mut m = Vec::with_capacity(ops.len());
+                for &o in ops.iter().rev() {
+                    m.push(roles.inv(o).expect("checked invertible"));
+                }
+                chains.push((m, i));
+            }
+        }
+        if polled_sort {
+            super::dl_rules::sort_polled(&mut chains, tick)?;
+        } else {
+            tick(chains.len())?;
+            chains.sort();
+        }
+        chains.dedup();
+
+        let mask_words = chains.len().div_ceil(64);
+        let single_mask_bytes = checked_mul_usize(mask_words, size_of::<u64>(), overflow)?;
+        let total_masks_bytes = checked_mul_usize(single_mask_bytes, 2, overflow)?;
+        if total_masks_bytes > 0 {
+            admit(total_masks_bytes, true)?;
+            masks_bytes = total_masks_bytes;
+        }
+        picked_mask = vec![0u64; mask_words];
+        seed_mask = vec![0u64; mask_words];
+
+        let letter_closed = |chains: &[(Vec<Role>, Role)],
+                             s2: Role,
+                             tick: &mut dyn FnMut(usize) -> Result<(), E>|
+         -> Result<bool, E> {
+            for (ops, z) in chains {
                 tick(1)?;
                 if roles.sub(*z, s2) {
                     for &o in ops {
@@ -8754,60 +8975,88 @@ fn select_chains<E>(
             }
             Ok(true)
         };
-    // the chains of a seed's closure
-    let closure =
-        |t: Role, tick: &mut dyn FnMut(usize) -> Result<(), E>| -> Result<Option<Vec<usize>>, E> {
-            let mut need = vec![t];
-            let mut picked: Vec<usize> = Vec::new();
+
+        for &t in seeds {
+            tick(1)?;
+            need.clear();
+            reserve_vec_with(&mut need, 1, admit)?;
+            need.push(t);
+            seed_mask.fill(0);
+            let mut all_binary = true;
             loop {
                 let mut grew = false;
                 for (k, (ops, v)) in chains.iter().enumerate() {
-                    tick(1)?;
-                    if picked.contains(&k) || !need.iter().any(|&u| roles.sub(*v, u)) {
+                    tick(1 + need.len())?;
+                    let bit = 1u64 << (k & 63);
+                    if (seed_mask[k >> 6] & bit) != 0 || !need.iter().any(|&u| roles.sub(*v, u)) {
                         continue;
                     }
                     let [s1, s2] = ops[..] else {
-                        return Ok(None);
+                        all_binary = false;
+                        break;
                     };
-                    picked.push(k);
+                    seed_mask[k >> 6] |= bit;
                     grew = true;
-                    let direct = roles.sub(*v, s1) && letter_closed(s2, tick)?;
+                    let direct = roles.sub(*v, s1) && letter_closed(&chains, s2, tick)?;
                     for o in [Some(s1), (!direct).then_some(s2)].into_iter().flatten() {
                         if !need.contains(&o) {
+                            reserve_vec_with(&mut need, 1, admit)?;
                             need.push(o);
                         }
                     }
                 }
-                if !grew {
+                if !all_binary || !grew {
                     break;
                 }
             }
-            Ok(Some(picked))
-        };
-    let mut composed: Vec<Role> = Vec::new();
-    let mut picked: Vec<usize> = Vec::new();
-    for &t in seeds {
-        tick(1)?;
-        if let Some(ks) = closure(t, tick)? {
-            composed.push(t);
-            picked.extend(ks);
+            if all_binary {
+                reserve_vec_with(&mut composed, 1, admit)?;
+                composed.push(t);
+                tick(mask_words)?;
+                for (dst, &src) in picked_mask.iter_mut().zip(&seed_mask) {
+                    *dst |= src;
+                }
+            }
         }
+
+        let picked_count: usize = picked_mask.iter().map(|w| w.count_ones() as usize).sum();
+        let bin_bytes = checked_mul_usize(picked_count, size_of::<(Role, Role, Role)>(), overflow)?;
+        if bin_bytes > 0 {
+            admit(bin_bytes, true)?;
+            sel_bin_bytes = bin_bytes;
+        }
+        selected_binary = Vec::with_capacity(picked_count);
+        for (wi, &word) in picked_mask.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let k = (wi << 6) + bit;
+                tick(1)?;
+                let (ops, v) = &chains[k];
+                selected_binary.push((ops[0], ops[1], *v));
+            }
+        }
+        Ok(())
+    })();
+
+    let temp_phase_bytes = chains_bytes
+        .saturating_add(masks_bytes)
+        .saturating_add(super::vec_bytes(&need));
+    drop((chains, picked_mask, seed_mask, need));
+    if temp_phase_bytes > 0 {
+        let _ = admit(temp_phase_bytes, false);
     }
-    if polled_sort {
-        super::dl_rules::sort_polled(&mut picked, tick)?;
-    } else {
-        tick(picked.len())?;
-        picked.sort_unstable();
+    if let Err(e) = phase_res {
+        let composed_bytes = super::vec_bytes(&composed);
+        drop((selected_binary, composed));
+        let err_release = sel_bin_bytes.saturating_add(composed_bytes);
+        if err_release > 0 {
+            let _ = admit(err_release, false);
+        }
+        return Err(e);
     }
-    picked.dedup();
-    let sel_bin_bytes = checked_mul_usize(picked.len(), size_of::<(Role, Role, Role)>(), overflow)?;
-    admit(sel_bin_bytes, true)?;
-    let mut selected_binary: Vec<(Role, Role, Role)> = Vec::with_capacity(picked.len());
-    for &k in &picked {
-        tick(1)?;
-        let (ops, v) = &chains[k];
-        selected_binary.push((ops[0], ops[1], *v));
-    }
+
     let build_res = CompIndex::build(
         &roles.sup,
         &selected_binary,
@@ -8818,8 +9067,20 @@ fn select_chains<E>(
         polled_sort,
     );
     drop(selected_binary);
-    let _ = admit(sel_bin_bytes, false);
-    let (comp, left, right) = build_res?;
+    if sel_bin_bytes > 0 {
+        let _ = admit(sel_bin_bytes, false);
+    }
+    let (comp, left, right) = match build_res {
+        Ok(built) => built,
+        Err(e) => {
+            let composed_bytes = super::vec_bytes(&composed);
+            drop(composed);
+            if composed_bytes > 0 {
+                let _ = admit(composed_bytes, false);
+            }
+            return Err(e);
+        }
+    };
     composed.sort_unstable();
     Ok(Selection {
         composed,
@@ -12992,5 +13253,514 @@ mod comp_factoring_tests {
             checked_add_usize(usize::MAX, 1, &mut || "overflow"),
             Err("overflow")
         );
+    }
+
+    #[test]
+    fn uncounted_roles_comp_refusal_and_cancellation() {
+        // Roles 0..8 are declared left operands, 8..16 are declared right operands,
+        // 16..24 are targets (none counted), 24 is under 0..8 and 25 is under 8..16,
+        // and we declare row (24, 25) -> 16 plus (i, 8+i) -> 16+i so resolving row (24, 25)
+        // in `uncounted_roles_with` hits multi-row overlap and grows `CompScratch`.
+        let mut sup: Vec<Vec<Role>> = (0..26 as Role).map(|r| vec![r]).collect();
+        sup[24] = (0..8 as Role).chain(std::iter::once(24)).collect();
+        sup[25] = (8..16 as Role).chain(std::iter::once(25)).collect();
+        let mut binary = Vec::new();
+        for i in 0..8 as Role {
+            binary.push((i, 8 + i, 16 + i));
+        }
+        binary.push((24, 25, 16));
+        let (comp, left, right) = CompIndex::build(
+            &sup,
+            &binary,
+            &mut |_, _| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut || (),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let mut inv = vec![NO_ROLE; 26];
+        inv[0] = 1;
+        inv[1] = 0;
+        let roles = Roles {
+            sup,
+            inv,
+            comp,
+            left,
+            right,
+            empty: vec![false; 26],
+            ..Roles::default()
+        };
+
+        // 1. Normal completion releases all CompScratch bytes (`live == 0`).
+        let mut live = 0usize;
+        let mut peak = 0usize;
+        let mut total_ticks = 0usize;
+        let table = uncounted_roles_with(
+            &roles,
+            |s| s == 1,
+            true,
+            &mut |bytes, grow| {
+                if grow {
+                    live = live.saturating_add(bytes);
+                    peak = peak.max(live);
+                } else {
+                    live = live.saturating_sub(bytes);
+                }
+                Ok::<(), Halt>(())
+            },
+            &mut |w| {
+                total_ticks += w;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(table.len(), 26);
+        assert!(!table[0], "role 0 whose inverse 1 is counted must count");
+        assert!(
+            peak > 0,
+            "multi-row resolution in uncounted_roles_with must admit CompScratch"
+        );
+        assert_eq!(live, 0, "uncounted_roles_with must release scratch on Ok");
+
+        // 2. Memory refusal inside `comp_with_fallible` propagates Halt::Memory and releases scratch.
+        for fail_at in 1..=2 {
+            let mut live = 0usize;
+            let mut grants = 0usize;
+            let res = uncounted_roles_with(
+                &roles,
+                |s| s == 1,
+                true,
+                &mut |bytes, grow| {
+                    if grow && bytes > 0 {
+                        grants += 1;
+                        if grants >= fail_at {
+                            return Err(Halt::Memory(live.saturating_add(bytes)));
+                        }
+                        live = live.saturating_add(bytes);
+                    } else if !grow {
+                        live = live.saturating_sub(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(res, Err(Halt::Memory(_))),
+                "refusal on growth #{fail_at} must propagate Halt::Memory"
+            );
+            assert_eq!(
+                live, 0,
+                "uncounted_roles_with must release prior scratch on Err(Memory)"
+            );
+        }
+
+        // 3. Cancellation inside `comp_with_fallible` propagates Halt::Stopped and releases scratch.
+        assert!(total_ticks > 32);
+        for stop_at in [total_ticks / 2, total_ticks - 1] {
+            let mut live = 0usize;
+            let mut seen = 0usize;
+            let res = uncounted_roles_with(
+                &roles,
+                |s| s == 1,
+                true,
+                &mut |bytes, grow| {
+                    if grow {
+                        live = live.saturating_add(bytes);
+                    } else {
+                        live = live.saturating_sub(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |w| {
+                    seen += w;
+                    if seen >= stop_at {
+                        Err(Halt::Stopped)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(
+                res,
+                Err(Halt::Stopped),
+                "cancellation at tick {stop_at}/{total_ticks} must propagate Halt::Stopped"
+            );
+            assert_eq!(
+                live, 0,
+                "uncounted_roles_with must release scratch on Err(Stopped)"
+            );
+        }
+
+        // 4. End-to-end Horn ontology with AtMost1 + multi-row chains propagates Error::Cancelled
+        //    on cooperative stop.
+        let mut body = String::from(
+            "Prefix(:=<http://ex.org/>)\nOntology(\n\
+             SubClassOf(:A ObjectMaxCardinality(1 :counted owl:Thing))\n\
+             InverseObjectProperties(:counted :counted_inv)\n",
+        );
+        for i in 0..12 {
+            body.push_str(&format!(
+                "SubObjectPropertyOf(:l_sub :l{i})\n\
+                 SubObjectPropertyOf(:r_sub :r{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:l{i} :r{i}) :t{i})\n"
+            ));
+        }
+        body.push_str("SubObjectPropertyOf(ObjectPropertyChain(:l_sub :r_sub) :t0)\n)");
+        let doc = ofn_read::parse(&body).unwrap();
+        let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = super::super::Saturation::new();
+        let res = sat.classify(
+            &kinds,
+            None,
+            &Limits {
+                cancelled: Some(std::sync::Arc::new(|| true)),
+                ..Limits::default()
+            },
+        );
+        assert!(matches!(res, Err(super::super::Error::Cancelled)));
+    }
+
+    #[test]
+    fn select_chains_pre_admits_all_buffers_dedups_and_releases_under_tight_budget() {
+        // Build a role hierarchy with 64 binary chains plus 32 seeds that all share the same
+        // 64-chain closure. Bitmask deduplication keeps `picked` O(chains / 8) instead of
+        // O(seeds * chains), pre-admits all temporary buffers, and releases them on exit.
+        let n_chains = 64usize;
+        let n_seeds = 32usize;
+        // Roles:
+        // 0..2*n_chains: pairs (2*i, 2*i+1) of mutually inverse chain roles, chained so
+        //   r_{i+1} ∘ r_{i+1} ⊑ r_i (Wait: use distinct operands so closure walks all chains).
+        // Let chain i be: r_{i+1} ∘ s_i ⊑ r_i for i in 0..n_chains.
+        // Seeds are n_seeds subroles of r_0 (all pulling the entire 64-chain closure).
+        let base_r = 0 as Role;
+        let base_s = (n_chains + 1) as Role;
+        let base_seed = base_s + n_chains as Role;
+        let total_roles = base_seed as usize + n_seeds;
+        // Make every role its own inverse (symmetric) so mirrors are also created & deduped.
+        let inv: Vec<Role> = (0..total_roles as Role).collect();
+        let mut edges = Vec::new();
+        for sd in 0..n_seeds as Role {
+            // Seed `base_seed + sd` is a superrole of `r_0` so `roles.sub(r_0, seed)` is true!
+            edges.push((base_r, base_seed + sd));
+        }
+        let sup = sup_closure(total_roles, &edges);
+        let mut told_chains = Vec::with_capacity(n_chains);
+        for i in 0..n_chains as Role {
+            told_chains.push((vec![base_r + i + 1, base_s + i], base_r + i));
+        }
+        let seeds: Vec<Role> = (0..n_seeds as Role).map(|sd| base_seed + sd).collect();
+        let roles = Roles {
+            sup,
+            inv,
+            empty: vec![false; total_roles],
+            ..Roles::default()
+        };
+
+        // 1. Unbounded run: verify exact release of all temporary buffers and bounded peak.
+        let mut live = 0usize;
+        let mut peak = 0usize;
+        let mut grants = 0usize;
+        let mut total_ticks = 0usize;
+        let sel = select_chains(
+            &roles,
+            &told_chains,
+            &seeds,
+            &mut |bytes, grow| {
+                if grow && bytes > 0 {
+                    grants += 1;
+                    live = live.saturating_add(bytes);
+                    peak = peak.max(live);
+                } else if !grow {
+                    live = live.saturating_sub(bytes);
+                }
+                Ok::<(), &'static str>(())
+            },
+            &mut |_| Ok(()),
+            &mut || "overflow",
+            &mut |w| {
+                total_ticks += w;
+                Ok(())
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(sel.composed.len(), n_seeds);
+        assert_eq!(sel.comp.rows().len(), n_chains * 2);
+        let retained = sel
+            .comp
+            .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap()
+            .saturating_add(sel.left.capacity())
+            .saturating_add(sel.right.capacity())
+            .saturating_add(super::super::vec_bytes(&sel.composed));
+        assert_eq!(
+            live, retained,
+            "select_chains must release all temporary buffers (chains, masks, need, selected_binary)"
+        );
+        // Without deduplication, `picked` would have pushed 32 * 128 = 4096 usizes (~32 KiB)
+        // on top of `chains`; with bitmask deduplication peak stays strictly bounded.
+        assert!(
+            grants >= 5,
+            "expected multiple pre-admission grants, got {grants}"
+        );
+
+        // 2. Tight-budget refusal at every grant point returns Err("oom") and leaks 0 bytes.
+        for fail_at in 1..=grants.min(12) {
+            let mut live = 0usize;
+            let mut seen_grants = 0usize;
+            let res = select_chains(
+                &roles,
+                &told_chains,
+                &seeds,
+                &mut |bytes, grow| {
+                    if grow && bytes > 0 {
+                        seen_grants += 1;
+                        if seen_grants >= fail_at {
+                            return Err("oom");
+                        }
+                        live = live.saturating_add(bytes);
+                    } else if !grow {
+                        live = live.saturating_sub(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+                &mut || "overflow",
+                &mut |_| Ok(()),
+                true,
+            );
+            assert!(
+                matches!(res, Err("oom")),
+                "refusal at grant #{fail_at} must propagate Err(\"oom\")"
+            );
+            assert_eq!(
+                live, 0,
+                "select_chains must release all temporary buffers on refusal at grant #{fail_at}"
+            );
+        }
+
+        // 3. Cancellation mid-select_chains returns Err("cancel") and releases all buffers.
+        for stop_at in [1, total_ticks / 4, total_ticks / 2] {
+            let mut live = 0usize;
+            let mut ticks = 0usize;
+            let res = select_chains(
+                &roles,
+                &told_chains,
+                &seeds,
+                &mut |bytes, grow| {
+                    if grow {
+                        live = live.saturating_add(bytes);
+                    } else {
+                        live = live.saturating_sub(bytes);
+                    }
+                    Ok(())
+                },
+                &mut |_| Ok(()),
+                &mut || "overflow",
+                &mut |w| {
+                    ticks += w;
+                    if ticks >= stop_at {
+                        Err("cancel")
+                    } else {
+                        Ok(())
+                    }
+                },
+                true,
+            );
+            assert!(
+                matches!(res, Err("cancel")),
+                "cancellation at tick {stop_at}/{total_ticks} must propagate Err(\"cancel\")"
+            );
+            assert_eq!(
+                live, 0,
+                "select_chains must release all buffers on cancellation at tick {stop_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_tables_with_budget_admits_csr_and_scratch_and_recovers_incrementally() {
+        // Construct two Horn indexes whose `comp.rows` differ (`same_decl == false`) and whose
+        // sparse comparison resolves multi-row superrole overlaps so both reverse CSR buffers
+        // and `CompScratch` buffers must be admitted. Every `:t{i}` and `:t_new` sits under
+        // `:t_top`, which seeds `select_chains` so all 64+1 chains stay in `roles.comp`.
+        let mut base = String::from(
+            "Prefix(:=<http://ex.org/>)\nOntology(\n\
+             SubClassOf(:A ObjectAllValuesFrom(:guard :B))\n\
+             SubClassOf(ObjectSomeValuesFrom(:t_top :X) :Y)\n\
+             SubObjectPropertyOf(:t_new :t_top)\n",
+        );
+        for i in 0..64 {
+            base.push_str(&format!(
+                "SubObjectPropertyOf(:l_sub :l{i})\n\
+                 SubObjectPropertyOf(:r_sub :r{i})\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:l{i} :r{i}) :t{i})\n\
+                 SubObjectPropertyOf(:t{i} :t_top)\n"
+            ));
+        }
+        let mut old_src = base.clone();
+        old_src.push(')');
+        let mut same_src = base.clone();
+        // Redundant chain `l_sub ∘ r_sub ⊑ t_top`: changes `comp.rows` (`same_decl == false`)
+        // while keeping every minimal composition slice identical (`same_tables == Some(true)`).
+        same_src.push_str("SubObjectPropertyOf(ObjectPropertyChain(:l_sub :r_sub) :t_top)\n)");
+        let mut diff_src = base;
+        diff_src.push_str("SubObjectPropertyOf(ObjectPropertyChain(:l_sub :r_sub) :t_new)\n)");
+
+        let old_doc = ofn_read::parse(&old_src).unwrap();
+        let same_doc = ofn_read::parse(&same_src).unwrap();
+        let diff_doc = ofn_read::parse(&diff_src).unwrap();
+
+        let build_on = |it: &mut Interner, axioms: &[crate::model::Axiom]| {
+            let mut ax = Axioms::default();
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+            let mut outside: Vec<&AxiomKind> = Vec::new();
+            for &k in &kinds {
+                if normalize(k, it, &mut ax).is_some() {
+                    outside.push(k);
+                }
+            }
+            super::super::horn::normalize(&outside, it, &mut ax, None, &|| false).unwrap();
+            Index::build(&ax, it, None, &|| false).unwrap()
+        };
+
+        let mut it = Interner::new();
+        let old_ix = build_on(&mut it, &old_doc.axioms);
+        let same_ix = build_on(&mut it, &same_doc.axioms);
+        let diff_ix = build_on(&mut it, &diff_doc.axioms);
+
+        // 1. Unbounded `same_tables_with_budget` succeeds, admits >0 bytes, and releases all to 0.
+        let mut live = 0usize;
+        let mut peak = 0usize;
+        let mut grants = 0usize;
+        let res = same_ix.same_tables_with_budget(
+            &old_ix,
+            false,
+            &mut |bytes, grow| {
+                if grow && bytes > 0 {
+                    grants += 1;
+                    live = live.saturating_add(bytes);
+                    peak = peak.max(live);
+                } else if !grow {
+                    live = live.saturating_sub(bytes);
+                }
+                Ok::<(), &'static str>(())
+            },
+            &mut || "overflow",
+            &|| false,
+        );
+        assert_eq!(res, Ok(Some(true)));
+        assert!(
+            peak > 0 && grants >= 4,
+            "expected CSR + scratch admission grants"
+        );
+        assert_eq!(
+            live, 0,
+            "same_tables_with_budget must release all scratch on Ok(Some(true))"
+        );
+
+        let mut diff_live = 0usize;
+        let diff_res = diff_ix.same_tables_with_budget(
+            &old_ix,
+            false,
+            &mut |bytes, grow| {
+                if grow {
+                    diff_live = diff_live.saturating_add(bytes);
+                } else {
+                    diff_live = diff_live.saturating_sub(bytes);
+                }
+                Ok::<(), &'static str>(())
+            },
+            &mut || "overflow",
+            &|| false,
+        );
+        assert_eq!(diff_res, Ok(Some(false)));
+        assert_eq!(
+            diff_live, 0,
+            "same_tables_with_budget must release all scratch on Ok(Some(false))"
+        );
+
+        // 2. Tight-budget refusal at every grant point returns Err("oom") and leaks 0 bytes.
+        for fail_at in 1..=grants {
+            let mut live = 0usize;
+            let mut seen = 0usize;
+            let res = same_ix.same_tables_with_budget(
+                &old_ix,
+                false,
+                &mut |bytes, grow| {
+                    if grow && bytes > 0 {
+                        seen += 1;
+                        if seen >= fail_at {
+                            return Err("oom");
+                        }
+                        live = live.saturating_add(bytes);
+                    } else if !grow {
+                        live = live.saturating_sub(bytes);
+                    }
+                    Ok(())
+                },
+                &mut || "overflow",
+                &|| false,
+            );
+            assert_eq!(
+                res,
+                Err("oom"),
+                "budget refusal at grant #{fail_at}/{grants} must return Err(\"oom\")"
+            );
+            assert_eq!(
+                live, 0,
+                "same_tables_with_budget must release all scratch on Err at grant #{fail_at}"
+            );
+        }
+
+        // 3. Cooperative stop returns Ok(None) (distinct from Err) and leaks 0 bytes.
+        let mut stop_live = 0usize;
+        let stop_res = same_ix.same_tables_with_budget(
+            &old_ix,
+            false,
+            &mut |bytes, grow| {
+                if grow {
+                    stop_live = stop_live.saturating_add(bytes);
+                } else {
+                    stop_live = stop_live.saturating_sub(bytes);
+                }
+                Ok::<(), &'static str>(())
+            },
+            &mut || "overflow",
+            &|| true,
+        );
+        assert_eq!(stop_res, Ok(None));
+        assert_eq!(
+            stop_live, 0,
+            "same_tables_with_budget must release scratch on Ok(None)"
+        );
+
+        // 4. End-to-end incremental Horn classification through `mod.rs:15679`:
+        //    under a tight budget, `Saturation::classify` cleanly handles budget refusal
+        //    during `same_tables_with_budget` by restarting fresh (or returning Error::Memory),
+        //    and always agrees with a fresh classification when it succeeds.
+        let old_refs: Vec<&AxiomKind> = old_doc.axioms.iter().map(|a| &a.kind).collect();
+        let same_refs: Vec<&AxiomKind> = same_doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut fresh = super::super::Saturation::new();
+        let fresh_out = fresh
+            .classify(&same_refs, None, &Limits::default())
+            .unwrap();
+        let mut sat = super::super::Saturation::new();
+        let base_out = sat.classify(&old_refs, None, &Limits::default()).unwrap();
+        let tight_cap = base_out.stats.peak_memory.saturating_add(peak / 2);
+        let inc_res = sat.classify(
+            &same_refs,
+            None,
+            &Limits {
+                max_memory: Some(tight_cap),
+                ..Limits::default()
+            },
+        );
+        match inc_res {
+            Ok(out) => assert_eq!(out.taxonomy, fresh_out.taxonomy),
+            Err(super::super::Error::Memory { .. }) => {}
+            Err(other) => panic!("unexpected error under tight budget: {other:?}"),
+        }
     }
 }

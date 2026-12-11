@@ -15686,20 +15686,80 @@ impl Saturation {
                     }
                     stop
                 };
-                let same = if el_indiv_reuse {
-                    ix.same_tables_el_with_stop(old, &stop_tbl)
-                } else {
-                    ix.same_tables_with_stop(old, &stop_tbl)
+                let mut tbl_budget: Option<diff_el::DiffBudget<'_>> = None;
+                let mut admit_tbl = |bytes: usize, grow: bool| -> Result<(), Error> {
+                    if bytes == 0 {
+                        return Ok(());
+                    }
+                    let budget = match tbl_budget.as_mut() {
+                        Some(b) => b,
+                        None => {
+                            let mut since_poll = 0usize;
+                            let mut tick = |work: usize| -> Result<(), Error> {
+                                since_poll = since_poll.saturating_add(work);
+                                if since_poll >= POLL_INVALIDATE {
+                                    poll(limits)?;
+                                    since_poll = 0;
+                                }
+                                Ok(())
+                            };
+                            let ix_bytes = self.index_bytes_poll(&ix, &mut tick)?;
+                            let ax_bytes = ax.bytes_poll(&mut tick)?;
+                            let retained_norm_bytes =
+                                self.retained_norm.as_ref().map_or(0, |r| r.bytes());
+                            let tbl_live = ix_bytes
+                                .saturating_add(ax_bytes)
+                                .saturating_add(held_bytes)
+                                .saturating_add(kept_bytes)
+                                .saturating_add(premises_bytes)
+                                .saturating_add(old_bytes.saturating_sub(retained_norm_bytes))
+                                .saturating_add(patch_ix_bytes)
+                                .saturating_add(excluded_copy_bytes(&self.excluded));
+                            tbl_budget.insert(diff_el::DiffBudget::new(
+                                limits,
+                                tbl_live,
+                                normalized_peak,
+                            ))
+                        }
+                    };
+                    if grow {
+                        budget.add_scratch(bytes)
+                    } else {
+                        budget.free_scratch(bytes);
+                        Ok(())
+                    }
                 };
+                let mem_limit = limits.max_memory.unwrap_or(usize::MAX);
+                let mut overflow_tbl = || Error::Memory {
+                    limit: mem_limit,
+                    used: usize::MAX,
+                };
+                let same = ix.same_tables_with_budget(
+                    old,
+                    el_indiv_reuse,
+                    &mut admit_tbl,
+                    &mut overflow_tbl,
+                    &stop_tbl,
+                );
+                if let Some(budget) = tbl_budget {
+                    normalized_peak = normalized_peak.max(budget.peak());
+                    self.accepted_peak = self.accepted_peak.max(normalized_peak);
+                }
                 match same {
-                    Some(true) => true,
-                    Some(false) => {
+                    Ok(Some(true)) => true,
+                    Ok(Some(false)) => {
                         return Ok(ControlFlow::Break(LateRestart::Incompatible {
                             normalized_peak: normalized_peak.max(outside_peak),
                         }));
                     }
-                    None => {
+                    Ok(None) => {
                         return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                    }
+                    Err(e) => {
+                        if partial && matches!(e, Error::Memory { .. }) {
+                            self.partial_over = true;
+                        }
+                        return Err(e);
                     }
                 }
             }
