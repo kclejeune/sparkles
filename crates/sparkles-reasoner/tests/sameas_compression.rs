@@ -946,10 +946,11 @@ fn max_inferred_on_expand_derived_and_cache_cap_on_base_expansion() {
 /// rematerialization and large extracted equality edge batches before allocation.
 #[test]
 fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
-    // 1. Repeated materialization with substantial overlap: `write_full` uses a zero-allocation
-    //    linear merge-scan against `Perm::Gspo` instead of materializing `old` + `old_set` +
-    //    `new_set`, so the second write stays within the first write's peak while still
-    //    enforcing `max_memory` in the inferred-graph write phase.
+    // 1. Repeated materialization with substantial overlap: `write_full` streams into a
+    //    bounded `SortedQuadSpooler` and `WriteTxn::replace_graph_runs`, so the second write
+    //    stays within the first write's peak, and a cap between inference-only peak and
+    //    unbounded in-memory staging either succeeds within `tight_cap` by spilling bounded
+    //    sorted runs or refuses cleanly with `MemoryLimitExceeded` (never exceeding `tight_cap`).
     let mut ttl = String::from("ex:n0 ex:p ex:v .\n");
     for i in 0..89 {
         ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
@@ -975,16 +976,28 @@ fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
         max_memory: Some(tight_cap),
         ..opts_compressed()
     };
-    let err = materialize(&s, &Profile::OwlRl, &tight)
-        .expect_err("cap between inference and write staging must refuse rematerialization");
-    assert!(
-        err.downcast_ref::<MemoryLimitExceeded>().is_some(),
-        "expected MemoryLimitExceeded, got {err:#}"
-    );
-    assert!(
-        err.to_string().contains("writing the inferred graph"),
-        "expected write-phase refusal, got: {err:#}"
-    );
+    match materialize(&s, &Profile::OwlRl, &tight) {
+        Ok(r_tight) => {
+            assert!(
+                r_tight.peak_bytes as usize <= tight_cap,
+                "bounded spilled rematerialization peak ({}) must stay within tight cap ({tight_cap})",
+                r_tight.peak_bytes
+            );
+            assert_eq!(r_tight.inferred, r2.inferred);
+            assert_eq!(r_tight.inferred_added, 0);
+            assert_eq!(r_tight.inferred_removed, 0);
+        }
+        Err(err) => {
+            assert!(
+                err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+                "expected MemoryLimitExceeded, got {err:#}"
+            );
+            assert!(
+                err.to_string().contains("writing the inferred graph"),
+                "expected write-phase refusal, got: {err:#}"
+            );
+        }
+    }
 
     // 2. Large dynamically derived equality edge batch (`prp-fp` on 300 values generates
     //    300 * 299 = 89,700 candidate edges -> > 2.1 MiB in candidate outputs + > 1.4 MiB

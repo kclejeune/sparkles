@@ -78,9 +78,13 @@ use budget::{Budget, Held, WorkingWarnings};
 use incremental::Fallback;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_core::builder::{
+    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
+    SortedQuadRuns, SortedQuadSpooler,
+};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
-use sparkles_core::store::{Chunk, Snapshot, Store};
+use sparkles_core::store::{GraphReplacePath, Snapshot, Store};
 use std::fmt;
 use std::mem::size_of;
 use std::str::FromStr;
@@ -3194,7 +3198,7 @@ fn materialize_admitted(
             }
             let w = match prepared {
                 Some(p) => apply_changes_of(&mut txn, &snap, &d.terms, p)?,
-                None => write_full(&mut txn, &snap, &d, opts, None)?,
+                None => write_full(&mut txn, &snap, &d, opts, None, capture_parity)?,
             };
             laps.lap("write");
             Ok((d, groups, state, method, changes, warnings, w))
@@ -3416,12 +3420,17 @@ fn materialize_admitted(
     warnings.extend_borrowed(&inspected)?;
     let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
     let mut generalized_held = Held::new(&d.budget);
+    let precommit_parity = controls
+        .parity
+        .as_ref()
+        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
     let w = write_full(
         &mut txn,
         &snap,
         &d,
         opts,
         Some((&mut generalized, &mut generalized_held)),
+        precommit_parity,
     )?;
     laps.lap("write");
     if w.generalized > 0 {
@@ -4076,8 +4085,21 @@ pub(crate) struct Written {
     /// decoded signed triple deltas for an incremental write, captured for pre-commit
     /// parity and post-commit generation-change Z-set translation, with its charge
     change_triples: Option<(Vec<(Triple, i64)>, Held)>,
-    /// budget guard keeping bulk-staged quads charged until `txn.commit_with_snapshot()` finishes
+    /// budget guard keeping bulk-staged quads or sorted runs charged until
+    /// `txn.commit_with_snapshot()` finishes
     staging_held: Option<Held>,
+}
+
+/// Captured spooling metrics for deterministic unit tests of [`write_full`].
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TestWriteFullSpoolStats {
+    pub(crate) spilled: bool,
+    pub(crate) run_count: usize,
+    pub(crate) disk_bytes: u64,
+    pub(crate) peak_disk_bytes: u64,
+    pub(crate) temp_dir_path: Option<std::path::PathBuf>,
+    pub(crate) replace_path: Option<GraphReplacePath>,
 }
 
 /// Fault modes for post-translation published Z-set ID validation tests.
@@ -4096,6 +4118,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_POST_TRANSLATION_ZSET_FAULT: std::cell::Cell<Option<TestPostTranslationZSetFault>> =
         const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static TEST_WRITE_FULL_RUN_OPTIONS: std::cell::RefCell<Option<QuadRunOptions>> =
+        const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static TEST_WRITE_FULL_SPOOL_STATS: std::cell::RefCell<Option<TestWriteFullSpoolStats>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_write_full_run_options(opts: Option<QuadRunOptions>) {
+    TEST_WRITE_FULL_RUN_OPTIONS.with(|slot| {
+        *slot.borrow_mut() = opts;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_take_write_full_spool_stats() -> Option<TestWriteFullSpoolStats> {
+    TEST_WRITE_FULL_SPOOL_STATS.with(|slot| slot.borrow_mut().take())
 }
 
 /// Install a thread-local callback invoked immediately after `commit_with_snapshot()` and
@@ -4318,11 +4358,12 @@ fn finish(
     let (warnings, parity) = match checked {
         Ok(ok) => ok,
         Err(e) => {
-            // a shacl-af run interned the terms its rules computed: nothing commits them
-            if !done.rule_groups.is_empty()
+            // Roll back any terms interned during the uncommitted run so failed runs
+            // never leave orphan IRIs or blank-node ids in the delta vocabulary.
+            if (!done.rule_groups.is_empty() || done.method == Method::Full)
                 && let Err(r) = txn.discard_terms()
             {
-                tracing::error!("a failed shacl-af run could not remove its terms: {r}");
+                tracing::error!("a failed reasoning run could not remove its terms: {r}");
             }
             return Err(e);
         }
@@ -4584,29 +4625,99 @@ fn store_ids(
     Ok(ids)
 }
 
-/// Replace the inferred graph with the valid derived triples of a full run.
+/// Compute bounded [`QuadRunOptions`] for [`write_full`] from the remaining budget.
+fn write_full_run_options(budget: &Budget, exact_upper: Option<u128>) -> QuadRunOptions {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_WRITE_FULL_RUN_OPTIONS.with(|slot| slot.borrow().clone()) {
+        return overridden;
+    }
+    const QUAD_BYTES: usize = size_of::<[Id; 4]>();
+    let avail = budget.available();
+    let max_merge_fan_in = (avail / (2 * 1024 * 1024)).clamp(2, DEFAULT_MAX_MERGE_FAN_IN);
+    let merge_io_buf_bytes =
+        (avail / (max_merge_fan_in * 8)).clamp(4096, DEFAULT_MERGE_IO_BUF_BYTES);
+    let max_run_bytes = (avail / 4).min(DEFAULT_MAX_RUN_QUADS.saturating_mul(QUAD_BYTES));
+    let mut max_run_quads = (max_run_bytes / QUAD_BYTES).max(1);
+    // Avoid over-allocating the initial 1024-quad spool buffer (32 KiB) on small
+    // graphs whose upper bound is already known, while keeping +1 headroom so the
+    // spooler stays purely in memory when all quads fit.
+    if let Some(upper) = exact_upper
+        && let Ok(u) = usize::try_from(upper)
+    {
+        max_run_quads = max_run_quads.min(u.saturating_add(1));
+    }
+    QuadRunOptions {
+        max_run_quads,
+        max_merge_fan_in,
+        merge_io_buf_bytes,
+        max_disk_bytes: None,
+        temp_dir: None,
+    }
+}
+
+/// Translate core storage errors from spooling or graph replacement into reasoner errors,
+/// preserving the `"reasoning cancelled"` message expected by callers.
+fn map_write_error(err: sparkles_core::Error) -> anyhow::Error {
+    match err {
+        sparkles_core::Error::Cancelled => anyhow::anyhow!("reasoning cancelled"),
+        other => other.into(),
+    }
+}
+
+/// Replace the inferred graph with the valid derived triples of a full run using bounded
+/// memory via [`SortedQuadSpooler`] and [`WriteTxn::replace_graph_runs`](sparkles_core::store::WriteTxn::replace_graph_runs).
 fn write_full(
     txn: &mut sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
     d: &Derivation,
     opts: &ReasonOptions,
-    mut generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
+    generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
+    precommit_parity: bool,
 ) -> anyhow::Result<Written> {
+    let res = write_full_inner(txn, snap, d, opts, generalized_out, precommit_parity);
+    if res.is_err()
+        && let Err(r) = txn.discard_terms()
+    {
+        tracing::error!("a failed full materialization could not remove its terms: {r}");
+    }
+    res
+}
+
+fn write_full_inner(
+    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    snap: &Snapshot,
+    d: &Derivation,
+    opts: &ReasonOptions,
+    mut generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
+    precommit_parity: bool,
+) -> anyhow::Result<Written> {
+    const QUAD_BYTES: usize = size_of::<[Id; 4]>();
     let mut w = Written::default();
     let compressed_non_empty =
         d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components();
-    let needs_dedup = d.terms.has_local_blank_nodes();
-    // existing inferred graph
     let old_graph = snap.lookup_iri(INFERRED_GRAPH);
-    let old_count = match old_graph {
-        Some(g) => snap.count(Perm::Gspo, &[g.0])? as usize,
-        None => 0,
-    };
 
-    // Stream valid derived triples directly into a single `[Id; 4]` staging buffer charged
-    // to `d.budget`, avoiding separate `old` / `new_triples` / `new_set` / `old_set` copies.
-    let quad = size_of::<[Id; 4]>();
-    if compressed_non_empty {
+    let is_cancelled = || {
+        opts.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    let check_core_cancel = || -> sparkles_core::Result<()> {
+        if is_cancelled() {
+            Err(sparkles_core::Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    if is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
+
+    // Preflight exact derived counts for compressed graphs (`owl:sameAs` union-find or
+    // compact symmetric+transitive equivalence components) so `max_inferred` rejects
+    // immediately without spooling or interning `INFERRED_GRAPH`. Total output size need
+    // not fit in RAM because `SortedQuadSpooler` spills sorted runs within `d.budget`.
+    let exact_upper: Option<u128> = if compressed_non_empty {
         let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
         if counts.raw > opts.max_inferred as u128 {
             return Err(InferredLimitExceeded {
@@ -4615,33 +4726,37 @@ fn write_full(
             }
             .into());
         }
-        let Some(min_bytes) =
-            predicate_components::checked_vec_layout_bytes(counts.valid_rdf, quad)
-        else {
-            anyhow::bail!(
-                "inferred quad staging buffer layout overflow for {} triples",
-                counts.valid_rdf
-            );
-        };
-        d.budget
-            .check_fit_after(0, min_bytes)
-            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    }
-    let n = if compressed_non_empty {
-        0
+        Some(counts.valid_rdf)
     } else {
-        d.closure_len()
+        Some(d.graph.derived_len() as u128)
     };
-    let mut held = Held::try_new(&d.budget, n * quad)
-        .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-    let mut new_quads: Vec<[Id; 4]> = Vec::with_capacity(n);
+
+    let run_opts = write_full_run_options(&d.budget, exact_upper);
+    let max_run_quads = run_opts.max_run_quads.max(1);
+    let max_merge_fan_in = run_opts.max_merge_fan_in.max(2);
+    let merge_io_buf_bytes = run_opts.merge_io_buf_bytes.max(4096);
+    // Bounded I/O buffer overhead for spilling and k-way merging (`max_merge_fan_in`
+    // readers plus one run writer), charged once before the first spill.
+    let spill_io_bytes = max_merge_fan_in
+        .saturating_add(1)
+        .saturating_mul(merge_io_buf_bytes);
+
+    let mut spooler = SortedQuadSpooler::new(run_opts);
+    let mut held = Held::new(&d.budget);
+    let mut buf_cap = 0usize;
+    let mut spill_charged = false;
+    let mut target_graph = old_graph;
     let mut streamed = 0usize;
+
+    // Stream both explicit derived triples and implicitly represented equivalence
+    // components (`owl:sameAs` union-find + compact symmetric+transitive components)
+    // directly into the bounded spooler without materializing `Vec<[Id; 4]>`.
     d.stream_derived(opts.cancel.as_deref(), |t| {
         streamed += 1;
         if streamed > opts.max_inferred {
             return Err(InferredLimitExceeded {
                 limit: opts.max_inferred,
-                context: " (expanding owl:sameAs equivalence classes)".into(),
+                context: " (expanding compressed equivalence classes)".into(),
             }
             .into());
         }
@@ -4672,228 +4787,158 @@ fn write_full(
             }
             return Ok(true);
         }
-        let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
-        if new_quads.len() == new_quads.capacity() {
-            let old_cap = new_quads.capacity();
-            let next = (old_cap * 2).max(64);
-            held.try_grow(next * quad)
-                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
-            new_quads.reserve_exact(next - new_quads.len());
-            held.shrink(old_cap * quad);
+        let cur_len = spooler.buffered_quads();
+        let mut old_buf_bytes = 0usize;
+        if cur_len >= buf_cap {
+            let next_cap = buf_cap.saturating_mul(2).max(1024).min(max_run_quads);
+            if next_cap > buf_cap {
+                old_buf_bytes = buf_cap
+                    .checked_mul(QUAD_BYTES)
+                    .ok_or_else(|| d.budget.overflow())?;
+                let new_bytes = next_cap
+                    .checked_mul(QUAD_BYTES)
+                    .ok_or_else(|| d.budget.overflow())?;
+                // Pre-admit old + new buffer bytes transiently so reallocation peak is
+                // charged before `SortedQuadSpooler::push_checked` grows its buffer.
+                held.try_grow(new_bytes)
+                    .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+                buf_cap = next_cap;
+            }
         }
-        new_quads.push([ids[0], ids[1], ids[2], Id(0)]);
+        if !spill_charged && cur_len.saturating_add(1) >= max_run_quads {
+            held.try_grow(spill_io_bytes)
+                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+            spill_charged = true;
+        }
+        let g = match target_graph {
+            Some(g) => g,
+            None => {
+                let g = txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?;
+                target_graph = Some(g);
+                g
+            }
+        };
+        let ids = store_ids(txn, &d.terms, &mut w.stored, &t)?;
+        spooler
+            .push_checked([ids[0], ids[1], ids[2], g], check_core_cancel)
+            .map_err(map_write_error)?;
+        if old_buf_bytes > 0 {
+            held.shrink(old_buf_bytes);
+        }
         Ok(true)
     })?;
 
-    let is_cancelled = || {
-        opts.cancel
-            .as_ref()
-            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-    };
     if is_cancelled() {
         anyhow::bail!("reasoning cancelled");
     }
 
-    // Sort and deduplicate in-place (O(1) extra memory) when either local blank nodes can
-    // collide with existing rule blank-node constants or an existing inferred graph must be
-    // merge-scanned against `Perm::Gspo`.
-    if old_count > 0 || needs_dedup {
-        new_quads.sort_unstable_by_key(|q| [q[0].0, q[1].0, q[2].0]);
-        new_quads.dedup_by(|a, b| a[0] == b[0] && a[1] == b[1] && a[2] == b[2]);
-    }
-
-    if old_count == 0 {
-        if !new_quads.is_empty() {
-            let g = match old_graph {
-                Some(g) => g,
-                None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
-            };
-            for q in &mut new_quads {
-                q[3] = g;
-            }
-            w.added = new_quads.len() as u64;
-            w.inferred = w.added;
-            // large batches transfer ownership directly into the bulk rebuild buffer
-            let staged_before = txn.staged_bulk_quads().len();
-            txn.insert_bulk(new_quads)?;
-            if txn.staged_bulk_quads().len() > staged_before {
-                w.staging_held = Some(held);
-                return Ok(w);
-            }
-        }
+    // If `INFERRED_GRAPH` did not exist before and nothing valid was derived, leave the
+    // vocabulary untouched (do not intern an unused `INFERRED_GRAPH` IRI).
+    let Some(g) = target_graph else {
+        drop(spooler);
         drop(held);
         return Ok(w);
-    }
-
-    // Non-empty existing inferred graph: `Perm::Gspo` streams existing triples in strictly
-    // ascending `(s, p, o)` order. First run a zero-allocation count-only merge-scan so we
-    // choose bulk replacement vs exact WAL delta from the actual diff size (`added + removed`).
-    let g = old_graph.expect("old_count > 0 implies inferred graph exists");
-    let mut new_idx = 0usize;
-    let mut overlap = 0usize;
-    let mut scanned = 0usize;
-    let mut since_check = 0usize;
-    let mut cancelled = false;
-    let mut count_old = |old_t: [Id; 3]| -> bool {
-        let old_k = [old_t[0].0, old_t[1].0, old_t[2].0];
-        while new_idx < new_quads.len() {
-            since_check += 1;
-            if since_check >= 16_384 {
-                since_check = 0;
-                if is_cancelled() {
-                    cancelled = true;
-                    return false;
-                }
-            }
-            let nq = new_quads[new_idx];
-            let new_k = [nq[0].0, nq[1].0, nq[2].0];
-            if new_k < old_k {
-                new_idx += 1;
-            } else {
-                break;
-            }
-        }
-        since_check += 1;
-        if since_check >= 16_384 {
-            since_check = 0;
-            if is_cancelled() {
-                cancelled = true;
-                return false;
-            }
-        }
-        if new_idx < new_quads.len() {
-            let nq = new_quads[new_idx];
-            let new_k = [nq[0].0, nq[1].0, nq[2].0];
-            if new_k == old_k {
-                overlap += 1;
-                new_idx += 1;
-            }
-        }
-        true
     };
-    snap.scan(Perm::Gspo, &[g.0], |c| {
-        match c {
-            Chunk::Block(b, s, e) => {
-                for i in s..e {
-                    scanned += 1;
-                    if !count_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])]) {
-                        return Ok(false);
-                    }
-                }
-            }
-            Chunk::Row(k) => {
-                scanned += 1;
-                if !count_old([Id(k[1]), Id(k[2]), Id(k[3])]) {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    })?;
-    if cancelled || is_cancelled() {
-        anyhow::bail!("reasoning cancelled");
+
+    let runs = spooler
+        .finish_checked(check_core_cancel)
+        .map_err(map_write_error)?;
+
+    // Reconcile `held` with the finalized `SortedQuadRuns` footprint: spilled runs have
+    // already released the sort buffer and need only bounded k-way merge I/O buffers;
+    // in-memory runs retain `buf_cap * QUAD_BYTES`.
+    let retained_bytes = if runs.is_spilled() {
+        runs.run_count()
+            .saturating_add(1)
+            .saturating_mul(merge_io_buf_bytes)
+    } else {
+        buf_cap.saturating_mul(QUAD_BYTES)
+    };
+    let cur_held = held.bytes();
+    if cur_held > retained_bytes {
+        held.shrink(cur_held - retained_bytes);
     }
 
-    w.removed = (scanned - overlap) as u64;
-    w.added = (new_quads.len() - overlap) as u64;
-    w.inferred = new_quads.len() as u64;
-    let diff_count = (w.added + w.removed) as usize;
-    if diff_count == 0 {
-        drop(held);
-        return Ok(w);
-    }
+    #[cfg(test)]
+    let mut stats = TestWriteFullSpoolStats {
+        spilled: runs.is_spilled(),
+        run_count: runs.run_count(),
+        disk_bytes: runs.disk_bytes(),
+        peak_disk_bytes: runs.peak_disk_bytes(),
+        temp_dir_path: runs.temp_dir_path().map(std::path::Path::to_path_buf),
+        replace_path: None,
+    };
 
-    // Only rebuild the generation when the actual diff exceeds `bulk_threshold`; small
-    // deltas on a large inferred graph take the exact WAL path and preserve detailed changes.
-    if txn.will_bulk_replace(diff_count, 0) {
-        for q in &mut new_quads {
-            q[3] = g;
-        }
-        // Wholesale graph replacement in the generation rebuild: drops `g` from the base
-        // scan and transfers ownership of `new_quads` directly into the bulk staging buffer.
-        txn.replace_graph_bulk(g, new_quads)?;
-        if txn.staged_bulk_drop_graphs().contains(&g) {
-            w.staging_held = Some(held);
-        } else {
+    // Pre-commit parity verification (`ParityMode::CompareAgainstBoundedFull`) inspects
+    // `txn.view()` + `txn.staged_bulk_quads()` before commit; when active and a non-empty
+    // replacement would stage `bulk_runs`, materialize the bounded runs into
+    // `replace_graph_bulk` so pre-commit parity observes every staged quad.
+    if precommit_parity && !runs.is_empty() {
+        let diff = snap
+            .diff_graph_runs_checked(g, &runs, check_core_cancel)
+            .map_err(map_write_error)?;
+        let diff_count =
+            usize::try_from(diff.added.saturating_add(diff.removed)).unwrap_or(usize::MAX);
+        if diff_count > 0 && txn.will_bulk_replace(diff_count, 0) {
+            let new_len = usize::try_from(diff.new_count)
+                .map_err(|_| anyhow::anyhow!("inferred quad staging count overflow"))?;
+            let vec_bytes = new_len
+                .checked_mul(QUAD_BYTES)
+                .ok_or_else(|| d.budget.overflow())?;
+            let mut vec_held = Held::try_new(&d.budget, vec_bytes)
+                .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+            let mut quads = Vec::with_capacity(new_len);
+            let mut since_check = 0usize;
+            for item in runs.iter().map_err(map_write_error)? {
+                since_check += 1;
+                if since_check >= 16_384 {
+                    since_check = 0;
+                    check_core_cancel().map_err(map_write_error)?;
+                }
+                quads.push(item.map_err(map_write_error)?);
+            }
+            drop(runs);
             drop(held);
+            txn.replace_graph_bulk(g, quads).map_err(map_write_error)?;
+            w.added = diff.added;
+            w.removed = diff.removed;
+            w.inferred = diff.new_count;
+            if txn.staged_bulk_drop_graphs().contains(&g) {
+                w.staging_held = Some(vec_held);
+            } else {
+                vec_held.shrink(vec_held.bytes());
+            }
+            #[cfg(test)]
+            {
+                stats.replace_path = Some(GraphReplacePath::BulkRebuild);
+                TEST_WRITE_FULL_SPOOL_STATS.with(|slot| *slot.borrow_mut() = Some(stats));
+            }
+            return Ok(w);
         }
-        return Ok(w);
     }
 
-    // Exact WAL delta path: stream `txn.delete` and `txn.insert` for only the differing quads.
-    let mut new_idx = 0usize;
-    let mut since_check = 0usize;
-    let mut cancelled = false;
-    let mut apply_old = |old_t: [Id; 3]| -> sparkles_core::Result<bool> {
-        let old_k = [old_t[0].0, old_t[1].0, old_t[2].0];
-        while new_idx < new_quads.len() {
-            since_check += 1;
-            if since_check >= 16_384 {
-                since_check = 0;
-                if is_cancelled() {
-                    cancelled = true;
-                    return Ok(false);
-                }
-            }
-            let nq = new_quads[new_idx];
-            let new_k = [nq[0].0, nq[1].0, nq[2].0];
-            if new_k < old_k {
-                txn.insert([nq[0], nq[1], nq[2], g])?;
-                new_idx += 1;
-            } else {
-                break;
-            }
-        }
-        since_check += 1;
-        if since_check >= 16_384 {
-            since_check = 0;
-            if is_cancelled() {
-                cancelled = true;
-                return Ok(false);
-            }
-        }
-        if new_idx < new_quads.len() {
-            let nq = new_quads[new_idx];
-            let new_k = [nq[0].0, nq[1].0, nq[2].0];
-            if new_k == old_k {
-                new_idx += 1;
-                return Ok(true);
-            }
-        }
-        txn.delete([old_t[0], old_t[1], old_t[2], g])?;
-        Ok(true)
-    };
-    snap.scan(Perm::Gspo, &[g.0], |c| {
-        match c {
-            Chunk::Block(b, s, e) => {
-                for i in s..e {
-                    if !apply_old([Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i])])? {
-                        return Ok(false);
-                    }
-                }
-            }
-            Chunk::Row(k) => {
-                if !apply_old([Id(k[1]), Id(k[2]), Id(k[3])])? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    })?;
-    if cancelled {
-        anyhow::bail!("reasoning cancelled");
+    let outcome = txn.replace_graph_runs(g, runs).map_err(map_write_error)?;
+    tracing::trace!(
+        inferred = outcome.new_count,
+        added = outcome.added,
+        removed = outcome.removed,
+        has_local_bnodes = d.terms.has_local_blank_nodes(),
+        path = ?outcome.path,
+        "replaced inferred graph via bounded sorted runs"
+    );
+    w.added = outcome.added;
+    w.removed = outcome.removed;
+    w.inferred = outcome.new_count;
+    #[cfg(test)]
+    {
+        stats.replace_path = Some(outcome.path);
+        TEST_WRITE_FULL_SPOOL_STATS.with(|slot| *slot.borrow_mut() = Some(stats));
     }
-    for nq in &new_quads[new_idx..] {
-        since_check += 1;
-        if since_check >= 16_384 {
-            since_check = 0;
-            if is_cancelled() {
-                anyhow::bail!("reasoning cancelled");
-            }
-        }
-        txn.insert([nq[0], nq[1], nq[2], g])?;
+    if outcome.path == GraphReplacePath::BulkRebuild && txn.has_staged_bulk_runs() {
+        w.staging_held = Some(held);
+    } else {
+        drop(held);
     }
-    drop(held);
     Ok(w)
 }
 
@@ -5610,15 +5655,9 @@ pub fn clear_prepared<T>(store: &Store, prepare: impl FnOnce() -> T) -> anyhow::
     let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
         return Ok((0, prepared));
     };
-    let keys = snap.scan_keys(Perm::Gspo, &[g.0])?;
-    let mut n = 0;
-    for k in &keys {
-        if txn.delete(Perm::Gspo.to_quad(k))? {
-            n += 1;
-        }
-    }
+    let outcome = txn.replace_graph_runs(g, SortedQuadRuns::empty())?;
     txn.commit()?;
-    Ok((n, prepared))
+    Ok((outcome.removed, prepared))
 }
 
 /// How many facts of the closure of `snap`'s default graph DRed would delete first if

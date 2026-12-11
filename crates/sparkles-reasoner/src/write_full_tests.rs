@@ -2,7 +2,7 @@
 use super::*;
 use oxrdf::{Literal, NamedNode, Term};
 use sparkles_core::io::{RdfFormat, Source};
-use sparkles_core::store::{Store, StoreOptions};
+use sparkles_core::store::{Chunk, Store, StoreOptions};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -1015,4 +1015,583 @@ fn write_full_cancellation_propagates_to_commit_rebuild() {
         0,
         "cancelled bulk rebuild must not publish quads"
     );
+}
+
+struct SpoolOptionsGuard;
+
+impl SpoolOptionsGuard {
+    fn set(opts: QuadRunOptions) -> Self {
+        let _ = test_take_write_full_spool_stats();
+        test_set_write_full_run_options(Some(opts));
+        Self
+    }
+}
+
+impl Drop for SpoolOptionsGuard {
+    fn drop(&mut self) {
+        test_set_write_full_run_options(None);
+        let _ = test_take_write_full_spool_stats();
+    }
+}
+
+fn graph_triples(store: &Store, graph_iri: &str) -> BTreeSet<(String, String, String)> {
+    let snap = store.snapshot();
+    let Some(g) = snap.lookup_iri(graph_iri) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    snap.scan(Perm::Gspo, &[g.0], |c| {
+        let mut record = |s: Id, p: Id, o: Id| {
+            out.insert((
+                snap.term(s).unwrap().to_string(),
+                snap.term(p).unwrap().to_string(),
+                snap.term(o).unwrap().to_string(),
+            ));
+        };
+        match c {
+            Chunk::Block(b, s, e) => {
+                for i in s..e {
+                    record(Id(b.cols[1][i]), Id(b.cols[2][i]), Id(b.cols[3][i]));
+                }
+            }
+            Chunk::Row(k) => record(Id(k[1]), Id(k[2]), Id(k[3])),
+        }
+        Ok(true)
+    })
+    .unwrap();
+    out
+}
+
+fn infer_triple_strings(store: &Store, profile: &Profile) -> BTreeSet<(String, String, String)> {
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+    let (derived, _) = infer(store.snapshot(), profile, &opts).unwrap();
+    derived
+        .into_iter()
+        .map(|t| {
+            (
+                t.subject.to_string(),
+                t.predicate.to_string(),
+                t.object.to_string(),
+            )
+        })
+        .collect()
+}
+
+fn dir_entries(path: &std::path::Path) -> usize {
+    std::fs::read_dir(path).unwrap().count()
+}
+
+#[test]
+fn write_full_spilled_runs_parity_explicit_and_sym_trans_components_repeated_empty_and_multigraph()
+{
+    let spill_dir = tempfile::tempdir().unwrap();
+    let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+        max_run_quads: 8,
+        max_merge_fan_in: 2,
+        merge_io_buf_bytes: 4096,
+        max_disk_bytes: None,
+        temp_dir: Some(spill_dir.path().to_path_buf()),
+    });
+
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 4,
+        ..Default::default()
+    });
+    let keep_graph = "urn:keep-graph";
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         ex:connected a owl:SymmetricProperty, owl:TransitiveProperty ;\n\
+             rdfs:domain ex:Node ;\n\
+             rdfs:range ex:Node .\n\
+         ex:Node rdfs:subClassOf ex:Entity .\n\
+         ex:Sub rdfs:subClassOf ex:Sup .\n\
+         ex:solo a ex:Sub .\n\
+         ex:sa1 owl:sameAs ex:sa2 .\n\
+         ex:sa1 ex:label ex:val .\n",
+    );
+    for i in 0..7 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+    for i in 10..13 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+    store
+        .load(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    store
+        .load(&[Source::from_bytes(
+            b"<http://ex.org/otherS> <http://ex.org/otherP> <http://ex.org/otherO> .\n\
+              <http://ex.org/otherS2> <http://ex.org/otherP2> \"isolated\" ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            Some(NamedNode::new_unchecked(keep_graph)),
+        )])
+        .unwrap();
+    let keep_baseline = graph_triples(&store, keep_graph);
+    assert_eq!(keep_baseline.len(), 2);
+
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    // Confirm compact symmetric+transitive components are active on this input.
+    let closed = infer_compressed(store.snapshot(), &Profile::OwlRl, &opts).unwrap();
+    assert!(
+        closed
+            .compact_component_predicates()
+            .contains(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/connected"
+            ))),
+        "expected ex:connected to run in compact symmetric+transitive mode"
+    );
+
+    // 1. Initial spilled materialization (`BulkRebuild`) matches in-memory `infer` exactly.
+    let expected1 = infer_triple_strings(&store, &Profile::OwlRl);
+    let r1 = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+    let stats1 = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(
+        stats1.spilled,
+        "expected spilled runs under max_run_quads=8"
+    );
+    assert!(stats1.run_count >= 1);
+    assert!(stats1.disk_bytes > 0);
+    assert!(stats1.peak_disk_bytes >= stats1.disk_bytes);
+    let temp_dir1 = stats1
+        .temp_dir_path
+        .as_ref()
+        .expect("spilled runs must record their private temp dir");
+    assert!(
+        !temp_dir1.exists(),
+        "spilled temporary run directory {temp_dir1:?} must be deleted after commit"
+    );
+    assert_eq!(stats1.replace_path, Some(GraphReplacePath::BulkRebuild));
+    assert_eq!(
+        dir_entries(spill_dir.path()),
+        0,
+        "spilled temporary run directory must be cleaned up after commit"
+    );
+    assert_eq!(r1.inferred as usize, expected1.len());
+    assert_eq!(r1.inferred_added as usize, expected1.len());
+    assert_eq!(r1.inferred_removed, 0);
+    assert_eq!(inferred_triples(&store), expected1);
+    assert_eq!(
+        graph_triples(&store, keep_graph),
+        keep_baseline,
+        "unrelated named graph must remain untouched"
+    );
+
+    // 2. Unchanged re-materialization takes `NoOp` with zero commit and cleans up temp dir.
+    let gen_before_noop = store.snapshot().generation.uid;
+    let r_noop = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+    let stats_noop = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats_noop.spilled);
+    assert_eq!(stats_noop.replace_path, Some(GraphReplacePath::NoOp));
+    assert_eq!(r_noop.inferred as usize, expected1.len());
+    assert_eq!(r_noop.inferred_added, 0);
+    assert_eq!(r_noop.inferred_removed, 0);
+    assert!(!r_noop.receipt.as_ref().unwrap().committed);
+    assert_eq!(store.snapshot().generation.uid, gen_before_noop);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+
+    // 3. Repeated replacement bridging the two symmetric+transitive components.
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .\nex:n7 ex:connected ex:n10 .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let expected2 = infer_triple_strings(&store, &Profile::OwlRl);
+    assert!(expected2.len() > expected1.len());
+    let r2 = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+    let stats2 = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats2.spilled);
+    assert_eq!(stats2.replace_path, Some(GraphReplacePath::BulkRebuild));
+    assert_eq!(r2.inferred as usize, expected2.len());
+    assert!(r2.inferred_added > 0);
+    assert_eq!(inferred_triples(&store), expected2);
+    assert_eq!(graph_triples(&store, keep_graph), keep_baseline);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+
+    // 4. Small-delta replacement (`WalDelta`) while runs are spilled on disk.
+    //    Add one explicit `ex:solo2 a ex:Sub` (derives 1 new triple `ex:solo2 a ex:Sup`,
+    //    plus `owl:Thing`/`rdfs:Resource` if any — keep below `bulk_threshold = 4`).
+    {
+        let wal_store = Store::in_memory(StoreOptions {
+            bulk_threshold: 500,
+            ..Default::default()
+        });
+        wal_store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\n\
+                  @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                  ex:p a owl:SymmetricProperty, owl:TransitiveProperty .\n\
+                  ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:d . ex:d ex:p ex:e ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let exp_w1 = infer_triple_strings(&wal_store, &Profile::OwlRl);
+        let rw1 = materialize(&wal_store, &Profile::OwlRl, &opts).unwrap();
+        let sw1 = test_take_write_full_spool_stats().expect("spool stats recorded");
+        assert!(sw1.spilled);
+        assert_eq!(sw1.replace_path, Some(GraphReplacePath::WalDelta));
+        assert_eq!(rw1.inferred as usize, exp_w1.len());
+        assert_eq!(inferred_triples(&wal_store), exp_w1);
+
+        wal_store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\nex:e ex:p ex:f .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let exp_w2 = infer_triple_strings(&wal_store, &Profile::OwlRl);
+        let rw2 = materialize(&wal_store, &Profile::OwlRl, &opts).unwrap();
+        let sw2 = test_take_write_full_spool_stats().expect("spool stats recorded");
+        assert!(sw2.spilled);
+        assert_eq!(sw2.replace_path, Some(GraphReplacePath::WalDelta));
+        assert_eq!(rw2.inferred as usize, exp_w2.len());
+        assert_eq!(inferred_triples(&wal_store), exp_w2);
+        assert_eq!(dir_entries(spill_dir.path()), 0);
+    }
+
+    // 5. Empty default graph: OwlRl shrinks to axiomatic triples (matching `infer`), and
+    //    RdfsSimple (no axiomatic triples) performs a true 0-triple empty replacement while
+    //    preserving `keep_graph`.
+    {
+        let snap = store.snapshot();
+        let keys = snap.scan_keys(Perm::Gspo, &[Id::DEFAULT_GRAPH.0]).unwrap();
+        let mut txn = store.write();
+        for k in keys {
+            txn.delete(Perm::Gspo.to_quad(&k)).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let expected_axioms = infer_triple_strings(&store, &Profile::OwlRl);
+    let r_axioms = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+    let _stats_axioms = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert_eq!(r_axioms.inferred as usize, expected_axioms.len());
+    assert!(r_axioms.inferred_removed > 0);
+    assert_eq!(inferred_triples(&store), expected_axioms);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+
+    let r_empty = materialize(&store, &Profile::RdfsSimple, &opts).unwrap();
+    let stats_empty = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(!stats_empty.spilled);
+    assert_eq!(r_empty.inferred, 0);
+    assert_eq!(r_empty.inferred_added, 0);
+    assert_eq!(r_empty.inferred_removed as usize, expected_axioms.len());
+    assert_eq!(inferred_count_raw(&store), 0);
+    assert_eq!(
+        graph_triples(&store, keep_graph),
+        keep_baseline,
+        "empty replacement of inferred graph must not affect other named graphs"
+    );
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+
+    // 6. Repopulate after empty replacement and verify exact parity again.
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .\n\
+              @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+              ex:connected a owl:SymmetricProperty, owl:TransitiveProperty .\n\
+              ex:x0 ex:connected ex:x1 . ex:x1 ex:connected ex:x2 . ex:x2 ex:connected ex:x3 . ex:x3 ex:connected ex:x4 ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let expected3 = infer_triple_strings(&store, &Profile::OwlRl);
+    let r3 = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+    let stats3 = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats3.spilled);
+    assert_eq!(r3.inferred as usize, expected3.len());
+    assert_eq!(r3.inferred_added as usize, expected3.len());
+    assert_eq!(r3.inferred_removed, 0);
+    assert_eq!(inferred_triples(&store), expected3);
+    assert_eq!(graph_triples(&store, keep_graph), keep_baseline);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+}
+
+#[test]
+fn write_full_spilled_local_bnode_collision_deduplicates_across_runs() {
+    let spill_dir = tempfile::tempdir().unwrap();
+    let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+        max_run_quads: 2,
+        max_merge_fan_in: 2,
+        merge_io_buf_bytes: 4096,
+        max_disk_bytes: None,
+        temp_dir: Some(spill_dir.path().to_path_buf()),
+    });
+
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:o1> .\n<urn:a> <urn:p> <urn:o2> .\n<urn:a> <urn:p> <urn:o3> ."
+                .to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    // `_:b0` parses to store bnode 0 while `makeSkolem` for `<urn:a>` also translates to
+    // store bnode 0; with `max_run_quads = 2`, duplicates land in separate spilled runs
+    // and must be deduplicated cleanly by `SortedQuadRuns`.
+    let rules = Profile::Rules(
+        "[collide: (?s <urn:p> ?o), makeSkolem(?b, ?s) -> (_:b0 <urn:q> ?o), (?b <urn:q> ?o)]"
+            .into(),
+    );
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+    let report = materialize(&store, &rules, &opts).unwrap();
+    let stats = test_take_write_full_spool_stats().expect("spool stats recorded");
+    assert!(stats.spilled);
+    assert_eq!(report.inferred, 3);
+    assert_eq!(report.inferred_added, 3);
+    assert_eq!(report.inferred_removed, 0);
+    assert_eq!(inferred_count_raw(&store), 3);
+    assert_eq!(inferred_triples(&store).len(), 3);
+    assert_eq!(dir_entries(spill_dir.path()), 0);
+}
+
+#[test]
+fn write_full_spilled_cancellation_disk_budget_and_memory_budget_rollback() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let spill_dir = tempfile::tempdir().unwrap();
+    let live = Arc::new(AtomicU64::new(0));
+    let live_res = live.clone();
+    let live_rel = live.clone();
+    let domain = sparkles_budget::MemoryDomain::new();
+    let parent = domain.parent(
+        move |bytes| {
+            live_res.fetch_add(bytes, Ordering::AcqRel);
+            Ok(())
+        },
+        move |bytes| {
+            live_rel.fetch_sub(bytes, Ordering::AcqRel);
+        },
+    );
+
+    let sym_ttl = b"@prefix ex: <http://ex.org/> .\n\
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+        ex:p a owl:SymmetricProperty, owl:TransitiveProperty .\n\
+        ex:n0 ex:p ex:n1 . ex:n1 ex:p ex:n2 . ex:n2 ex:p ex:n3 . ex:n3 ex:p ex:n4 . ex:n4 ex:p ex:n5 .";
+
+    // 1. Mid-pipeline cancellation fired right as `write_full` begins leaves an empty
+    //    store completely untouched (no orphan `INFERRED_GRAPH` IRI, zero leaked credit).
+    {
+        let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+            max_run_quads: 4,
+            max_merge_fan_in: 2,
+            merge_io_buf_bytes: 4096,
+            max_disk_bytes: None,
+            temp_dir: Some(spill_dir.path().to_path_buf()),
+        });
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                sym_ttl.to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_write = cancel.clone();
+        let opts = ReasonOptions {
+            threads: Some(1),
+            cancel: Some(cancel),
+            memory_parent: Some(parent.clone()),
+            progress: Some(Arc::new(move |_f, msg| {
+                if msg == "writing inferred graph" {
+                    cancel_on_write.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..Default::default()
+        };
+        let err = materialize(&store, &Profile::OwlRl, &opts)
+            .expect_err("cancellation at write_full entry must fail");
+        assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(
+            store.snapshot().lookup_iri(INFERRED_GRAPH).is_none(),
+            "cancelled empty-store write_full must not leak INFERRED_GRAPH into dvocab"
+        );
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        assert_eq!(dir_entries(spill_dir.path()), 0);
+    }
+
+    // 2. Disk spill budget refusal (`max_disk_bytes = Some(1)`) on empty store rolls back
+    //    `INFERRED_GRAPH`, temp files, and work-pool credit cleanly.
+    {
+        let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+            max_run_quads: 4,
+            max_merge_fan_in: 2,
+            merge_io_buf_bytes: 4096,
+            max_disk_bytes: Some(1),
+            temp_dir: Some(spill_dir.path().to_path_buf()),
+        });
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                sym_ttl.to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let opts = ReasonOptions {
+            threads: Some(1),
+            memory_parent: Some(parent.clone()),
+            ..Default::default()
+        };
+        let err = materialize(&store, &Profile::OwlRl, &opts)
+            .expect_err("max_disk_bytes=1 spill must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == sparkles_core::BudgetKind::Spill
+            ),
+            "expected Spill BudgetExceeded, got {err:#}"
+        );
+        assert_eq!(inferred_count_raw(&store), 0);
+        assert!(
+            store.snapshot().lookup_iri(INFERRED_GRAPH).is_none(),
+            "failed spill must discard newly interned INFERRED_GRAPH IRI"
+        );
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        assert_eq!(dir_entries(spill_dir.path()), 0);
+    }
+
+    // 3. Pre-existing non-empty inferred graph: disk spill refusal, parent memory refusal,
+    //    and `clear()` via bounded `replace_graph_runs(Empty)`.
+    {
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        });
+        store
+            .load(&[Source::from_bytes(
+                sym_ttl.to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let opts = ReasonOptions {
+            threads: Some(1),
+            memory_parent: Some(parent.clone()),
+            ..Default::default()
+        };
+        let r1 = materialize(&store, &Profile::OwlRl, &opts).unwrap();
+        assert!(r1.inferred > 20);
+        assert_eq!(live.load(Ordering::Acquire), 0);
+        let baseline = inferred_triples(&store);
+        let baseline_commit = store.snapshot().commit;
+
+        // Add another edge so re-materialization would expand the component.
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\nex:n5 ex:p ex:n6 .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let commit_after_load = store.snapshot().commit;
+        assert!(commit_after_load > baseline_commit);
+
+        // 3a. Disk spill refusal leaves pre-existing inferred graph intact.
+        {
+            let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+                max_run_quads: 4,
+                max_merge_fan_in: 2,
+                merge_io_buf_bytes: 4096,
+                max_disk_bytes: Some(1),
+                temp_dir: Some(spill_dir.path().to_path_buf()),
+            });
+            let _err = materialize(&store, &Profile::OwlRl, &opts)
+                .expect_err("disk spill refusal on non-empty replacement must fail");
+            assert_eq!(inferred_triples(&store), baseline);
+            assert_eq!(store.snapshot().commit, commit_after_load);
+            assert_eq!(live.load(Ordering::Acquire), 0);
+            assert_eq!(dir_entries(spill_dir.path()), 0);
+        }
+
+        // 3b. Parent work-pool refusal during `write_full` spill admission leaves store intact.
+        {
+            let cap_live = Arc::new(AtomicU64::new(0));
+            let cap_res = cap_live.clone();
+            let cap_rel = cap_live.clone();
+            // Cap the parent pool tightly enough that forcing a large `merge_io_buf_bytes`
+            // spill charge fails inside `write_full` while `derive` succeeds.
+            let cap_bytes = 2 * 1024 * 1024;
+            let cap_domain = sparkles_budget::MemoryDomain::new();
+            let cap_parent = cap_domain.parent(
+                move |bytes| {
+                    let prev = cap_res.fetch_add(bytes, Ordering::AcqRel);
+                    if prev.saturating_add(bytes) > cap_bytes {
+                        cap_res.fetch_sub(bytes, Ordering::AcqRel);
+                        return Err(sparkles_budget::ParentRefused::Limit {
+                            limit: cap_bytes,
+                            requested: prev.saturating_add(bytes),
+                            scope: sparkles_budget::Scope::Work,
+                        });
+                    }
+                    Ok(())
+                },
+                move |bytes| {
+                    cap_rel.fetch_sub(bytes, Ordering::AcqRel);
+                },
+            );
+            let _guard = SpoolOptionsGuard::set(QuadRunOptions {
+                max_run_quads: 4,
+                max_merge_fan_in: 2,
+                merge_io_buf_bytes: 1024 * 1024, // 3 MiB spill charge > 2 MiB parent cap
+                max_disk_bytes: None,
+                temp_dir: Some(spill_dir.path().to_path_buf()),
+            });
+            let cap_opts = ReasonOptions {
+                threads: Some(1),
+                memory_parent: Some(cap_parent),
+                ..Default::default()
+            };
+            let err = materialize(&store, &Profile::OwlRl, &cap_opts)
+                .expect_err("parent work-pool refusal during write_full spill must fail");
+            assert!(
+                err.downcast_ref::<sparkles_budget::ParentRefused>()
+                    .is_some(),
+                "expected ParentRefused, got {err:#}"
+            );
+            assert_eq!(inferred_triples(&store), baseline);
+            assert_eq!(store.snapshot().commit, commit_after_load);
+            assert_eq!(cap_live.load(Ordering::Acquire), 0);
+            assert_eq!(dir_entries(spill_dir.path()), 0);
+        }
+
+        // 3c. `clear(&store)` removes all inferred triples via bounded `replace_graph_runs(Empty)`.
+        let removed = clear(&store).unwrap();
+        assert_eq!(removed as usize, baseline.len());
+        assert_eq!(inferred_count_raw(&store), 0);
+    }
 }

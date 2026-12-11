@@ -909,3 +909,331 @@ fn triple_terms_never_become_subjects() {
     let mut buf = Vec::new();
     assert_eq!(s.dump_nquads(&mut buf).unwrap(), s.snapshot().len());
 }
+
+#[test]
+fn bounded_write_full_sym_trans_clique_fits_tight_memory_budget_and_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let store_opts = StoreOptions {
+        bulk_threshold: 256,
+        ..StoreOptions::default()
+    };
+    let other_graph = "http://ex.org/isolated";
+
+    // Build a 400-node symmetric+transitive clique: 400^2 - 399 = 159,601 derived
+    // `ex:connected` triples (> 5.12 MiB as raw `[Id; 4]` quads) plus explicit RDFS/OWL
+    // derivations. Under a 4 MiB memory budget, in-memory `Vec<[Id; 4]>` materialization
+    // would exceed RAM, while bounded `SortedQuadSpooler` + `replace_graph_runs` spills
+    // sorted runs and commits cleanly within the 4 MiB ceiling.
+    let mut ttl = String::from(
+        "ex:connected a owl:SymmetricProperty, owl:TransitiveProperty ;\n\
+             rdfs:domain ex:Node ;\n\
+             rdfs:range ex:Node .\n\
+         ex:Node rdfs:subClassOf ex:Entity .\n",
+    );
+    for i in 0..399 {
+        ttl.push_str(&format!("ex:n{i} ex:connected ex:n{} .\n", i + 1));
+    }
+
+    let tight_limit = 4 * 1024 * 1024;
+    let tight_opts = ReasonOptions {
+        max_memory: Some(tight_limit),
+        max_inferred: usize::MAX,
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    let expected_count;
+    {
+        let s = Store::open(&root, store_opts.clone()).unwrap();
+        s.load(&[Source::from_bytes(
+            format!("{PREFIXES}{ttl}").into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        s.load(&[Source::from_bytes(
+            b"<http://ex.org/keepS> <http://ex.org/keepP> <http://ex.org/keepO> .".to_vec(),
+            RdfFormat::Turtle,
+            Some(oxrdf::NamedNode::new_unchecked(other_graph)),
+        )])
+        .unwrap();
+
+        let closed =
+            sparkles_reasoner::infer_compressed(s.snapshot(), &Profile::OwlRl, &tight_opts)
+                .expect("compact saturation of 400-node clique must fit in 4 MiB");
+        expected_count = closed.exact_derived_count().unwrap();
+        assert!(expected_count >= 159_601);
+
+        let r1 = materialize(&s, &Profile::OwlRl, &tight_opts)
+            .expect("bounded streaming write_full must materialize 400-node clique in 4 MiB");
+        assert!(
+            r1.peak_bytes as usize <= tight_limit,
+            "peak_bytes {} exceeded 4 MiB ceiling {tight_limit}",
+            r1.peak_bytes
+        );
+        assert_eq!(r1.inferred as u128, expected_count);
+        assert_eq!(r1.inferred_added as u128, expected_count);
+        assert_eq!(r1.inferred_removed, 0);
+
+        let snap = s.snapshot();
+        let inf_g = snap.lookup_iri(INFERRED_GRAPH).unwrap();
+        assert_eq!(
+            snap.count(sparkles_core::index::Perm::Gspo, &[inf_g.0])
+                .unwrap() as u128,
+            expected_count
+        );
+        assert!(ask(&s, "ex:n0 ex:connected ex:n399"));
+        assert!(ask(&s, "ex:n399 ex:connected ex:n0"));
+        assert!(ask(&s, "ex:n200 a ex:Entity"));
+
+        // Unchanged re-materialization under the same 4 MiB budget is a NoOp.
+        let r_noop = materialize(&s, &Profile::OwlRl, &tight_opts).unwrap();
+        assert_eq!(r_noop.inferred as u128, expected_count);
+        assert_eq!(r_noop.inferred_added, 0);
+        assert_eq!(r_noop.inferred_removed, 0);
+        assert!(!r_noop.receipt.as_ref().unwrap().committed);
+    }
+
+    // Reopen persistent store: verify durability, named-graph isolation, and bounded clear.
+    let reopened = Store::open(&root, store_opts).unwrap();
+    let snap = reopened.snapshot();
+    let inf_g = snap.lookup_iri(INFERRED_GRAPH).unwrap();
+    assert_eq!(
+        snap.count(sparkles_core::index::Perm::Gspo, &[inf_g.0])
+            .unwrap() as u128,
+        expected_count
+    );
+    let other_g = snap.lookup_iri(other_graph).unwrap();
+    assert_eq!(
+        snap.count(sparkles_core::index::Perm::Gspo, &[other_g.0])
+            .unwrap(),
+        1
+    );
+    assert!(ask(&reopened, "ex:n0 ex:connected ex:n399"));
+
+    let removed = clear(&reopened).unwrap();
+    assert_eq!(removed as u128, expected_count);
+    assert_eq!(
+        reopened
+            .snapshot()
+            .count(sparkles_core::index::Perm::Gspo, &[inf_g.0])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        reopened
+            .snapshot()
+            .count(sparkles_core::index::Perm::Gspo, &[other_g.0])
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn bounded_write_full_parity_repeated_empty_and_error_rollback() {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::Ordering;
+
+    let inferred_set = |s: &Store| -> BTreeSet<(String, String, String)> {
+        let snap = s.snapshot();
+        let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
+            return BTreeSet::new();
+        };
+        let mut out = BTreeSet::new();
+        snap.scan(sparkles_core::index::Perm::Gspo, &[g.0], |c| {
+            let mut rec =
+                |s: sparkles_core::id::Id, p: sparkles_core::id::Id, o: sparkles_core::id::Id| {
+                    out.insert((
+                        snap.term(s).unwrap().to_string(),
+                        snap.term(p).unwrap().to_string(),
+                        snap.term(o).unwrap().to_string(),
+                    ));
+                };
+            match c {
+                sparkles_core::store::Chunk::Block(b, st, en) => {
+                    for i in st..en {
+                        rec(
+                            sparkles_core::id::Id(b.cols[1][i]),
+                            sparkles_core::id::Id(b.cols[2][i]),
+                            sparkles_core::id::Id(b.cols[3][i]),
+                        );
+                    }
+                }
+                sparkles_core::store::Chunk::Row(k) => rec(
+                    sparkles_core::id::Id(k[1]),
+                    sparkles_core::id::Id(k[2]),
+                    sparkles_core::id::Id(k[3]),
+                ),
+            }
+            Ok(true)
+        })
+        .unwrap();
+        out
+    };
+
+    let infer_set = |s: &Store| -> BTreeSet<(String, String, String)> {
+        let (triples, _) = sparkles_reasoner::infer(
+            s.snapshot(),
+            &Profile::OwlRl,
+            &ReasonOptions {
+                threads: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        triples
+            .into_iter()
+            .map(|t| {
+                (
+                    t.subject.to_string(),
+                    t.predicate.to_string(),
+                    t.object.to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let s = Store::in_memory(StoreOptions {
+        bulk_threshold: 8,
+        ..Default::default()
+    });
+    let other_graph = "http://ex.org/other-graph";
+    s.load(&[Source::from_bytes(
+        format!(
+            "{PREFIXES}\
+             ex:link a owl:SymmetricProperty, owl:TransitiveProperty ;\n\
+                 rdfs:domain ex:Member .\n\
+             ex:Member rdfs:subClassOf ex:Agent .\n\
+             ex:a0 ex:link ex:a1 . ex:a1 ex:link ex:a2 . ex:a2 ex:link ex:a3 .\n\
+             ex:b0 ex:link ex:b1 . ex:b1 ex:link ex:b2 .\n\
+             ex:x owl:sameAs ex:y . ex:x ex:tag ex:v ."
+        )
+        .into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    s.load(&[Source::from_bytes(
+        b"<http://ex.org/gS> <http://ex.org/gP> <http://ex.org/gO> .".to_vec(),
+        RdfFormat::Turtle,
+        Some(oxrdf::NamedNode::new_unchecked(other_graph)),
+    )])
+    .unwrap();
+
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..Default::default()
+    };
+
+    // 1. Initial materialization matches in-memory `infer` exactly.
+    let exp1 = infer_set(&s);
+    let r1 = materialize(&s, &Profile::OwlRl, &opts).unwrap();
+    assert_eq!(r1.inferred as usize, exp1.len());
+    assert_eq!(inferred_set(&s), exp1);
+
+    // 2. Repeated replacement after bridging the two components matches `infer` exactly.
+    s.load(&[Source::from_bytes(
+        format!("{PREFIXES}ex:a3 ex:link ex:b0 .").into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let exp2 = infer_set(&s);
+    assert!(exp2.len() > exp1.len());
+    let r2 = materialize(&s, &Profile::OwlRl, &opts).unwrap();
+    assert_eq!(r2.inferred as usize, exp2.len());
+    assert_eq!(inferred_set(&s), exp2);
+
+    // 3. Cancellation right as `write_full` starts leaves store untouched.
+    s.load(&[Source::from_bytes(
+        format!("{PREFIXES}ex:b2 ex:link ex:b3 .").into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_hook = cancel.clone();
+    let err = materialize(
+        &s,
+        &Profile::OwlRl,
+        &ReasonOptions {
+            threads: Some(1),
+            cancel: Some(cancel),
+            progress: Some(Arc::new(move |_, msg| {
+                if msg == "writing inferred graph" {
+                    cancel_hook.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..Default::default()
+        },
+    )
+    .expect_err("cancelled write_full must fail");
+    assert!(err.to_string().contains("reasoning cancelled"), "{err:#}");
+    assert_eq!(inferred_set(&s), exp2);
+
+    // 4. `max_inferred` refusal leaves store untouched.
+    let err = materialize(
+        &s,
+        &Profile::OwlRl,
+        &ReasonOptions {
+            threads: Some(1),
+            max_inferred: 5,
+            ..Default::default()
+        },
+    )
+    .expect_err("max_inferred refusal must fail");
+    assert!(
+        err.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>()
+            .is_some(),
+        "{err:#}"
+    );
+    assert_eq!(inferred_set(&s), exp2);
+
+    // 5. Tight `max_memory` refusal leaves store untouched.
+    let err = materialize(
+        &s,
+        &Profile::OwlRl,
+        &ReasonOptions {
+            threads: Some(1),
+            max_memory: Some(1),
+            ..Default::default()
+        },
+    )
+    .expect_err("tight memory refusal must fail");
+    assert!(
+        err.downcast_ref::<sparkles_reasoner::MemoryLimitExceeded>()
+            .is_some(),
+        "{err:#}"
+    );
+    assert_eq!(inferred_set(&s), exp2);
+
+    // 6. Empty replacement (`RdfsSimple` has no axiomatic triples) clears `INFERRED_GRAPH`
+    //    while preserving `other_graph`.
+    {
+        let snap = s.snapshot();
+        let keys = snap
+            .scan_keys(
+                sparkles_core::index::Perm::Gspo,
+                &[sparkles_core::id::Id::DEFAULT_GRAPH.0],
+            )
+            .unwrap();
+        let mut txn = s.write();
+        for k in keys {
+            txn.delete(sparkles_core::index::Perm::Gspo.to_quad(&k))
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let r_empty = materialize(&s, &Profile::RdfsSimple, &opts).unwrap();
+    assert_eq!(r_empty.inferred, 0);
+    assert_eq!(r_empty.inferred_removed as usize, exp2.len());
+    assert!(inferred_set(&s).is_empty());
+    let snap = s.snapshot();
+    let other_g = snap.lookup_iri(other_graph).unwrap();
+    assert_eq!(
+        snap.count(sparkles_core::index::Perm::Gspo, &[other_g.0])
+            .unwrap(),
+        1
+    );
+}
