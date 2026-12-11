@@ -235,7 +235,16 @@ pub struct ReasonOptions {
     /// candidates and caches of rule evaluation, the previous closure of an incremental
     /// run with its maintenance state, the buffers that write the inferred graph and the
     /// closure kept for the next run. Each is charged before it grows. The store's block
-    /// cache is not counted. `None` sets no limit.
+    /// cache is not counted.
+    ///
+    /// When `None`, behavior depends on [`memory_parent`](Self::memory_parent) and the
+    /// environment. If `memory_parent` is `Some`, no separate local ceiling is added and
+    /// the parent budget governs. If both are `None` and `SPARKLES_REASONER_MAX_MEMORY`
+    /// parses as a `usize`, a positive value sets that local limit in bytes and `0` opts
+    /// out of any local ceiling. Otherwise Sparkles applies an automatic local ceiling
+    /// estimated as 70% of total process memory capacity (the minimum of Linux cgroup v2
+    /// `memory.max` and `/proc/meminfo` `MemTotal`, not live free RAM), and falls back to
+    /// no local limit when capacity cannot be read.
     pub max_memory: Option<usize>,
     /// Parent memory handle that the run's budget reserves from in chunks (`None`: unpooled).
     pub memory_parent: Option<ParentHandle>,
@@ -523,7 +532,7 @@ fn derive(
     graphs: &[Id],
     opts: &ReasonOptions,
 ) -> anyhow::Result<Derivation> {
-    let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
     derive_with_budget(exec, snap, profile, extras, graphs, opts, budget)
 }
 
@@ -2762,7 +2771,7 @@ fn materialize_admitted(
     prepare: impl FnOnce(&Resolved, &[String], &mut PreparationMemory<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<contract::MaterializeOutcome> {
     let mut laps = Laps::new(t0);
-    let staging = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let staging = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
     let inc_for_lock = if matches!(
         controls.mode,
         contract::MaintenanceMode::PinnedFullRecompute
@@ -3580,7 +3589,7 @@ fn maintain_shacl_af(
     let (kept, backup, admitted) = if strict {
         // the copy is admitted to the run's budget before it is made, and the run takes
         // the charge over; the copy shares the parsed shapes
-        let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+        let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
         let held = match Held::try_new(&budget, taken.kept().copy_bytes()) {
             Ok(h) => h,
             Err(e) => {
@@ -4748,7 +4757,7 @@ fn update_closure(
         .into());
     }
     let budget = raw.as_ref().map_or_else(
-        |_| Budget::with_parent(opts.max_memory, opts.memory_parent.clone()),
+        |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
         maintain::RawChanges::budget,
     );
     let (rules, blocker) = incremental_rules(profile, extras, digest, snap, &budget)?;

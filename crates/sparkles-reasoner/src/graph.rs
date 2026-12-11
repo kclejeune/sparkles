@@ -595,6 +595,38 @@ impl Graph {
         SHARDS * (size_of::<HashTable<u32>>() + size_of::<FxHashSet<Triple>>())
     }
 
+    /// Unused step credit currently retained inside `self.held`.
+    #[inline]
+    pub(crate) fn held_credit(&self) -> usize {
+        self.held.credit()
+    }
+
+    /// Strict lower bound on additional retained derived-tier heap bytes required to
+    /// commit `missing` brand-new triples beyond already-charged spare row and
+    /// triple-index shard capacity (ignoring temporary scratch released before commit).
+    pub(crate) fn min_retained_growth_bytes(&self, missing: usize) -> usize {
+        if missing == 0 {
+            return 0;
+        }
+        let spare_rows = self.tier.capacity().saturating_sub(self.tier.count());
+        let extra_rows = missing.saturating_sub(spare_rows);
+        let row_bytes = extra_rows.saturating_mul(ROW);
+
+        let spare_index: usize = self
+            .index
+            .iter()
+            .map(|tbl| {
+                shard_phys_cap(tbl)
+                    .max(tbl.capacity())
+                    .saturating_sub(tbl.len())
+            })
+            .sum();
+        let extra_index = missing.saturating_sub(spare_index);
+        let index_bytes = extra_index.saturating_mul(size_of::<u32>());
+
+        row_bytes.saturating_add(index_bytes)
+    }
+
     /// Make room for at least `want` more facts, in the columns and in each shard of
     /// the triple index, when there is less than `min` room. Growing them later copies the
     /// facts and rehashes the index while a run waits, so a closure kept for small runs
@@ -1134,6 +1166,230 @@ impl Graph {
         let n = self.merge_charged(vec![out], out_held, false)?;
         self.try_settle()?;
         Ok(n)
+    }
+
+    /// Fast path of [`merge_unindexed`](Self::merge_unindexed) for a batch whose triples
+    /// are already guaranteed distinct from each other and absent from both the base tier
+    /// and the derived tier (such as the missing pairs emitted by a closure operator).
+    ///
+    /// Skips hash-table batch deduplication and base-tier probing, charging only the tier
+    /// row growth, triple-index shard growth, and (for parallel batches) 4-byte shard row
+    /// IDs before allocating.
+    pub fn append_unique_unindexed(
+        &mut self,
+        out: Vec<Triple>,
+        out_held: Held,
+    ) -> anyhow::Result<usize> {
+        let new = out.len();
+        if new == 0 {
+            drop(out_held);
+            return Ok(0);
+        }
+        let start = self.tier.count();
+        let first_id = self.len();
+        let remaining_ids = (u32::MAX - first_id) as usize;
+        if new > remaining_ids {
+            drop(out_held);
+            anyhow::bail!(
+                "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                first_id,
+                new
+            );
+        }
+        let budget = self.held.budget().clone();
+        let mut commit_held = Held::new(&budget);
+        let mut scratch_held = Held::new(&budget);
+        let shard_counts = if new >= PAR_MIN {
+            out.par_chunks(16_384)
+                .fold(
+                    || [0usize; SHARDS],
+                    |mut counts, chunk| {
+                        for t in chunk {
+                            counts[shard3(t)] += 1;
+                        }
+                        counts
+                    },
+                )
+                .reduce(
+                    || [0usize; SHARDS],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            *x += y;
+                        }
+                        a
+                    },
+                )
+        } else {
+            let mut counts = [0usize; SHARDS];
+            for t in &out {
+                counts[shard3(t)] += 1;
+            }
+            counts
+        };
+        let cap = self.tier.capacity();
+        let end_count = start.checked_add(new).ok_or_else(|| budget.overflow())?;
+        let next = if end_count > cap {
+            end_count.max(cap.saturating_mul(2))
+        } else {
+            cap
+        };
+        let mut commit_grow = if next > cap {
+            next.checked_mul(ROW).ok_or_else(|| budget.overflow())?
+        } else {
+            0
+        };
+        for (tbl, &cnt) in self.index.iter().zip(&shard_counts) {
+            if cnt > 0 {
+                commit_grow = commit_grow
+                    .checked_add(shard_reserve_charge(tbl, cnt))
+                    .ok_or_else(|| budget.overflow())?;
+            }
+        }
+        // Pre-admit any relation-table growth in `self.tier` before mutating graph state.
+        let p0 = out[0][1];
+        let rel_grow = if out.iter().all(|t| t[1] == p0) {
+            self.tier.rel_growth(p0).0
+        } else {
+            let mut new_preds: FxHashSet<u64> = FxHashSet::default();
+            let mut first_new: Option<u64> = None;
+            for t in &out {
+                let p = t[1];
+                if self.tier.rel(p).is_none() && !new_preds.contains(&p) {
+                    if new_preds.len() == new_preds.capacity() {
+                        let before = new_preds.capacity();
+                        let want = (before * 2).max(16);
+                        let new_b = table_bytes(want, size_of::<u64>());
+                        let old_b = table_bytes(before, size_of::<u64>());
+                        scratch_held.try_grow(new_b)?;
+                        new_preds.reserve(want - new_preds.len());
+                        let actual_b = table_bytes(new_preds.capacity(), size_of::<u64>());
+                        if actual_b > new_b {
+                            scratch_held.try_grow(actual_b - new_b)?;
+                        }
+                        scratch_held.shrink(old_b);
+                    }
+                    new_preds.insert(p);
+                    if first_new.is_none() {
+                        first_new = Some(p);
+                    }
+                }
+            }
+            let k = new_preds.len();
+            drop(new_preds);
+            scratch_held.shrink(scratch_held.bytes());
+            match k {
+                0 => 0,
+                1 => self.tier.rel_growth(first_new.expect("one new pred")).0,
+                _ => {
+                    let n1 = self
+                        .tier
+                        .predicate_count()
+                        .checked_add(k)
+                        .ok_or_else(|| budget.overflow())?;
+                    let vec_cap = n1
+                        .checked_next_power_of_two()
+                        .ok_or_else(|| budget.overflow())?
+                        .max(4);
+                    let vec_bytes = vec_cap
+                        .checked_mul(size_of::<crate::tier::Rel>() + size_of::<u64>())
+                        .and_then(|b| b.checked_mul(2))
+                        .ok_or_else(|| budget.overflow())?;
+                    let map_bytes = table_bytes(table_capacity(n1), size_of::<(u64, u32)>())
+                        .checked_mul(2)
+                        .ok_or_else(|| budget.overflow())?;
+                    vec_bytes
+                        .checked_add(map_bytes)
+                        .ok_or_else(|| budget.overflow())?
+                        .max(self.tier.rel_growth(first_new.expect("first new pred")).0)
+                }
+            }
+        };
+        commit_grow = commit_grow
+            .checked_add(rel_grow)
+            .ok_or_else(|| budget.overflow())?;
+        let scratch_grow = if new >= PAR_MIN {
+            new.checked_mul(size_of::<u32>())
+                .and_then(|b| b.checked_add(SHARDS * size_of::<Vec<u32>>()))
+                .ok_or_else(|| budget.overflow())?
+        } else {
+            0
+        };
+        commit_held.try_grow(commit_grow)?;
+        scratch_held.try_grow(scratch_grow)?;
+        // All fallible memory admission is complete; graph mutations below are infallible.
+        if next > cap {
+            self.tier.reserve_exact(next - start);
+        }
+        for &t in &out {
+            self.tier.push(t);
+        }
+        drop(out);
+        drop(out_held);
+        if new < PAR_MIN {
+            let tier = &self.tier;
+            for (tbl, &cnt) in self.index.iter_mut().zip(&shard_counts) {
+                if cnt > 0 {
+                    tbl.reserve(cnt, |&x| hash3(&tier.triple(x)));
+                }
+            }
+            for i in 0..new as u32 {
+                let r = first_id + i;
+                let t = tier.triple(r);
+                let h = hash3(&t);
+                let tbl = &mut self.index[shard3(&t)];
+                debug_assert!(
+                    tbl.find(h, |&x| tier.eq(x, &t)).is_none(),
+                    "append_unique_unindexed received duplicate derived triple"
+                );
+                tbl.insert_unique(h, r, |&x| hash3(&tier.triple(x)));
+            }
+        } else {
+            let mut by_shard: Vec<Vec<u32>> = shard_counts
+                .iter()
+                .map(|&c| Vec::with_capacity(c))
+                .collect();
+            for i in 0..new as u32 {
+                let r = first_id + i;
+                let t = self.tier.triple(r);
+                by_shard[shard3(&t)].push(r);
+            }
+            let tier = &self.tier;
+            self.index
+                .par_iter_mut()
+                .zip(by_shard.par_iter())
+                .for_each(|(tbl, ids)| {
+                    if ids.is_empty() {
+                        return;
+                    }
+                    let hasher = |&r: &u32| hash3(&tier.triple(r));
+                    tbl.reserve(ids.len(), hasher);
+                    for &r in ids {
+                        let t = tier.triple(r);
+                        let h = hash3(&t);
+                        debug_assert!(
+                            tbl.find(h, |&x| tier.eq(x, &t)).is_none(),
+                            "append_unique_unindexed received duplicate derived triple"
+                        );
+                        tbl.insert_unique(h, r, hasher);
+                    }
+                });
+            drop(by_shard);
+        }
+        self.live += new;
+        self.pending = Some(self.pending.map_or(start, |p| p.min(start)));
+        // Transfer retained credit directly into `self.held` before releasing scratch,
+        // then settle downward so no concurrent consumer can steal credit mid-commit.
+        self.held.absorb(commit_held);
+        drop(scratch_held);
+        let now = self.heap_bytes();
+        debug_assert!(
+            self.held.bytes() >= now,
+            "append_unique_unindexed under-admitted: held={} < heap={}",
+            self.held.bytes(),
+            now
+        );
+        self.held.shrink(self.held.bytes().saturating_sub(now));
+        Ok(new)
     }
 
     /// Sort the facts [`merge_unindexed`](Self::merge_unindexed) appended into their
@@ -2234,3 +2490,105 @@ impl ListProbe {
 #[cfg(test)]
 #[path = "graph_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod append_unique_tests {
+    use super::*;
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// Verifies that `append_unique_unindexed` transfers retained credit directly from
+    /// pre-admitted work to `self.held` before releasing scratch (no credit dip that a
+    /// concurrent parent consumer could steal), and leaves graph state untouched on
+    /// pre-admission failure.
+    #[test]
+    fn append_unique_unindexed_transfers_credit_atomically_without_dip() {
+        for count in [500usize, PAR_MIN + 40_000] {
+            let cap_bytes = 64u64 << 20;
+            let in_use = Arc::new(AtomicU64::new(0));
+            let steal_on_release = Arc::new(AtomicBool::new(false));
+            let stolen = Arc::new(AtomicBool::new(false));
+            let takes_after_steal = Arc::new(AtomicU64::new(0));
+
+            let take_in_use = in_use.clone();
+            let take_stolen = stolen.clone();
+            let take_after = takes_after_steal.clone();
+            let give_in_use = in_use.clone();
+            let give_arm = steal_on_release.clone();
+            let give_stolen = stolen.clone();
+
+            let parent = MemoryDomain::unpooled().parent(
+                move |bytes| {
+                    if take_stolen.load(Ordering::SeqCst) {
+                        take_after.fetch_add(1, Ordering::SeqCst);
+                        return Err(ParentRefused::Limit {
+                            limit: cap_bytes,
+                            requested: cap_bytes.saturating_add(bytes),
+                            scope: Scope::Work,
+                        });
+                    }
+                    let prev = take_in_use.fetch_add(bytes, Ordering::SeqCst);
+                    if prev.saturating_add(bytes) > cap_bytes {
+                        take_in_use.fetch_sub(bytes, Ordering::SeqCst);
+                        return Err(ParentRefused::Limit {
+                            limit: cap_bytes,
+                            requested: prev.saturating_add(bytes),
+                            scope: Scope::Work,
+                        });
+                    }
+                    Ok(())
+                },
+                move |bytes| {
+                    give_in_use.fetch_sub(bytes, Ordering::SeqCst);
+                    if give_arm.load(Ordering::SeqCst) {
+                        // Simulate a concurrent consumer instantly taking all released
+                        // parent credit so any re-acquisition attempt must fail.
+                        give_stolen.store(true, Ordering::SeqCst);
+                    }
+                },
+            );
+
+            let budget = Budget::with_parent(None, Some(parent));
+            let mut g = Graph::try_with_capacity(0, &budget).unwrap();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count as u64 {
+                out.push([i + 1, 7, i + 2]);
+            }
+            let out_held = Held::try_new(&budget, out.capacity() * size_of::<Triple>()).unwrap();
+
+            // Arm the concurrent-steal trigger right before `append_unique_unindexed`.
+            // Dropping `out_held` / `scratch_held` will trigger parent release for the
+            // large batch, and no subsequent `take` may occur during commit/settle.
+            steal_on_release.store(true, Ordering::SeqCst);
+            let added = g
+                .append_unique_unindexed(out, out_held)
+                .expect("atomic credit transfer must not re-acquire after release");
+            assert_eq!(added, count);
+            assert_eq!(
+                takes_after_steal.load(Ordering::SeqCst),
+                0,
+                "count={count}: append_unique_unindexed dipped and re-acquired parent credit"
+            );
+            assert_eq!(g.held.bytes(), g.heap_bytes());
+            assert_eq!(g.len() as usize, count);
+            assert_eq!(g.live(), count);
+            drop(g);
+            assert_eq!(budget.used(), 0);
+        }
+
+        // Pre-admission failure must leave graph state completely untouched.
+        let tight = Budget::new(Some(Graph::fixed_heap_bytes() + 1024));
+        let mut g = Graph::try_with_capacity(0, &tight).unwrap();
+        let before_heap = g.heap_bytes();
+        let out: Vec<Triple> = (0..100u64).map(|i| [i + 1, 9, i + 2]).collect();
+        let out_held = Held::new(&tight);
+        let err = g
+            .append_unique_unindexed(out, out_held)
+            .expect_err("tight budget must refuse before mutating graph");
+        assert!(err.is::<crate::budget::MemoryExceeded>(), "{err:#}");
+        assert_eq!(g.len(), 0);
+        assert_eq!(g.live(), 0);
+        assert_eq!(g.heap_bytes(), before_heap);
+        assert!(g.pending.is_none());
+    }
+}

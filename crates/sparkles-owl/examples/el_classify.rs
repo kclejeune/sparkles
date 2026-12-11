@@ -292,7 +292,19 @@ fn main() {
         || head.trim_start().starts_with("Ontology(");
     let (axioms, header): (Vec<Axiom>, sparkles_owl::Header) = if functional {
         let text = String::from_utf8(bytes).expect("UTF-8");
-        let doc = ofn_read::parse(&text).unwrap_or_else(|e| panic!("{input}: {e}"));
+        let parse_threads = if threads == 0 {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        } else {
+            threads
+        };
+        let doc = if ofn_out.is_some() {
+            ofn_read::parse_parallel(&text, parse_threads)
+        } else {
+            ofn_read::parse_logical_parallel(&text, parse_threads)
+        }
+        .unwrap_or_else(|e| panic!("{input}: {e}"));
         rules = doc.rules;
         (doc.axioms, doc.header)
     } else {

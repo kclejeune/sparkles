@@ -67,14 +67,55 @@ pub struct Options {
     pub skip_rules: bool,
 }
 
+/// Extended options for [`parse_with_options`] and [`parse_parallel_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseOptions {
+    /// pass over SWRL rules and count them in [`Document::rules`] instead of parsing them
+    /// into [`AxiomKind::DlSafeRule`] axioms
+    pub skip_rules: bool,
+    /// pass over ontology-level and axiom-level `Annotation(...)` blocks, annotation axioms
+    /// (`AnnotationAssertion`, `SubAnnotationPropertyOf`, `AnnotationPropertyDomain`,
+    /// `AnnotationPropertyRange`), and `Declaration(AnnotationProperty(...))` using a
+    /// borrowed zero-allocation lexer and grammar validator, without allocating AST strings
+    /// or nodes, while enforcing the exact W3C OFN grammar and annotation nesting depth
+    /// (`MAX_NESTING`)
+    pub skip_annotations: bool,
+}
+
+impl From<Options> for ParseOptions {
+    fn from(o: Options) -> Self {
+        ParseOptions {
+            skip_rules: o.skip_rules,
+            skip_annotations: false,
+        }
+    }
+}
+
 /// Read a whole document.
 pub fn parse(text: &str) -> Result<Document, ParseError> {
-    parse_with(text, Options::default())
+    parse_with_options(text, ParseOptions::default())
+}
+
+/// Read a whole document, skipping all annotations and annotation axioms without allocating
+/// AST strings or nodes for them.
+pub fn parse_logical(text: &str) -> Result<Document, ParseError> {
+    parse_with_options(
+        text,
+        ParseOptions {
+            skip_annotations: true,
+            ..ParseOptions::default()
+        },
+    )
 }
 
 /// Read a whole document with `options`.
 pub fn parse_with(text: &str, options: Options) -> Result<Document, ParseError> {
-    let mut r = Reader::new(text)?.with(options);
+    parse_with_options(text, options.into())
+}
+
+/// Read a whole document with extended `options`.
+pub fn parse_with_options(text: &str, options: ParseOptions) -> Result<Document, ParseError> {
+    let mut r = Reader::new_with_options(text, options)?;
     let mut axioms = Vec::new();
     for ax in r.by_ref() {
         axioms.push(ax?);
@@ -101,7 +142,20 @@ const PARALLEL_MIN_CHUNK: usize = if cfg!(test) { 64 } else { 256 * 1024 };
 /// string, which is an error. Whenever a chunk fails, the document is read again by
 /// [`parse`], whose answer or error is returned, so a cut never changes the answer.
 pub fn parse_parallel(text: &str, threads: usize) -> Result<Document, ParseError> {
-    parse_parallel_with(text, threads, Options::default())
+    parse_parallel_with_options(text, threads, ParseOptions::default())
+}
+
+/// [`parse_parallel`] skipping all annotations and annotation axioms, with the answer of
+/// [`parse_logical`].
+pub fn parse_logical_parallel(text: &str, threads: usize) -> Result<Document, ParseError> {
+    parse_parallel_with_options(
+        text,
+        threads,
+        ParseOptions {
+            skip_annotations: true,
+            ..ParseOptions::default()
+        },
+    )
 }
 
 /// [`parse_parallel`] with `options`.
@@ -110,20 +164,29 @@ pub fn parse_parallel_with(
     threads: usize,
     options: Options,
 ) -> Result<Document, ParseError> {
+    parse_parallel_with_options(text, threads, options.into())
+}
+
+/// [`parse_parallel`] with extended `options`.
+pub fn parse_parallel_with_options(
+    text: &str,
+    threads: usize,
+    options: ParseOptions,
+) -> Result<Document, ParseError> {
     match chunked(text, threads, options) {
         Some(d) => Ok(d),
-        None => parse_with(text, options),
+        None => parse_with_options(text, options),
     }
 }
 
 /// The document read in chunks on up to `threads` threads, or `None` when it has fewer
 /// than two chunks or a chunk fails.
-fn chunked(text: &str, threads: usize, options: Options) -> Option<Document> {
+fn chunked(text: &str, threads: usize, options: ParseOptions) -> Option<Document> {
     let chunks = threads.min(text.len() / PARALLEL_MIN_CHUNK);
     if chunks <= 1 {
         return None;
     }
-    let mut r = Reader::new(text).ok()?.with(options);
+    let mut r = Reader::new_with_options(text, options).ok()?;
     // the start of the first axiom, which the preamble may have read ahead
     let body = match &r.peeked {
         Some((_, at)) => *at,
@@ -263,7 +326,7 @@ impl<'a> Reader<'a> {
             header: Header::default(),
             depth: 0,
             done: false,
-            options: Options::default(),
+            options: ParseOptions::default(),
             rules: 0,
             byte_budget: None,
             bytes_used: 0,
@@ -322,9 +385,483 @@ impl Tok<'_> {
     }
 }
 
+/// A zero-allocation borrowed token used while validating and skipping annotations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BorrowTok<'a> {
+    Open,
+    Close,
+    Equals,
+    Carets,
+    Full(&'a str),
+    Name(&'a str),
+    RawStr(&'a str),
+    Lang(&'a str),
+    Node(&'a str),
+    Int(&'a str),
+    End,
+}
+
+impl BorrowTok<'_> {
+    fn describe(self) -> String {
+        match self {
+            BorrowTok::Open => "'('".into(),
+            BorrowTok::Close => "')'".into(),
+            BorrowTok::Equals => "'='".into(),
+            BorrowTok::Carets => "'^^'".into(),
+            BorrowTok::Full(i) => format!("<{i}>"),
+            BorrowTok::Name(n) => format!("'{n}'"),
+            BorrowTok::RawStr(_) => "a quoted string".into(),
+            BorrowTok::Lang(l) => format!("'@{l}'"),
+            BorrowTok::Node(n) => format!("'_:{n}'"),
+            BorrowTok::Int(n) => format!("'{n}'"),
+            BorrowTok::End => "the end of the document".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnotationAxiomKind {
+    Assertion,
+    SubProperty,
+    Domain,
+    Range,
+}
+
 /// The characters that end a prefixed name, a keyword or a number.
 fn ends_name(c: char) -> bool {
     c.is_whitespace() || "()=\"<>^#@".contains(c)
+}
+
+/// Advance `i` past a name/keyword/number/blank-node-label token using byte scanning on ASCII.
+#[inline]
+fn scan_name_end(text: &str, mut i: usize) -> usize {
+    let b = text.as_bytes();
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x80 {
+            if c.is_ascii_whitespace()
+                || c == 0x0B
+                || matches!(
+                    c,
+                    b'(' | b')' | b'=' | b'"' | b'<' | b'>' | b'^' | b'#' | b'@'
+                )
+            {
+                break;
+            }
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap_or('x');
+            if ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    i
+}
+
+/// Borrowed zero-allocation grammar validator for skipped OFN annotation constructs.
+struct SkipParser<'r, 'a> {
+    reader: &'r mut Reader<'a>,
+    peeked: Option<(BorrowTok<'a>, usize)>,
+    iri_scratch: String,
+}
+
+impl<'r, 'a> SkipParser<'r, 'a> {
+    #[inline]
+    fn new(reader: &'r mut Reader<'a>) -> Self {
+        debug_assert!(reader.peeked.is_none());
+        Self {
+            reader,
+            peeked: None,
+            iri_scratch: String::new(),
+        }
+    }
+
+    fn lex(&mut self) -> Result<(BorrowTok<'a>, usize), ParseError> {
+        self.reader.skip_space();
+        let start = self.reader.pos;
+        let text = self.reader.text;
+        let b = text.as_bytes();
+        let len = b.len();
+        if start >= len {
+            return Ok((BorrowTok::End, start));
+        }
+        let tok = match b[start] {
+            b'(' => {
+                self.reader.pos = start + 1;
+                BorrowTok::Open
+            }
+            b')' => {
+                self.reader.pos = start + 1;
+                BorrowTok::Close
+            }
+            b'=' => {
+                self.reader.pos = start + 1;
+                BorrowTok::Equals
+            }
+            b'^' => {
+                if b.get(start + 1) != Some(&b'^') {
+                    return Err(self.reader.error_at(start, "'^' is not followed by '^'"));
+                }
+                self.reader.pos = start + 2;
+                BorrowTok::Carets
+            }
+            b'<' => {
+                let mut i = start + 1;
+                while i < len {
+                    match b[i] {
+                        b'>' => {
+                            self.reader.pos = i + 1;
+                            return Ok((BorrowTok::Full(&text[start + 1..i]), start));
+                        }
+                        b'<' | b' ' | b'\t' | b'\r' | b'\n' | 0x0B | 0x0C => {
+                            let bad = b[i] as char;
+                            return Err(self.reader.error_at(
+                                start,
+                                format!(
+                                    "an IRI holds the character {bad:?}, or is not closed with '>'"
+                                ),
+                            ));
+                        }
+                        c if c >= 0x80 => {
+                            let ch = text[i..].chars().next().unwrap_or('x');
+                            if ch.is_whitespace() {
+                                return Err(self.reader.error_at(
+                                    start,
+                                    format!(
+                                        "an IRI holds the character {ch:?}, or is not closed with '>'"
+                                    ),
+                                ));
+                            }
+                            i += ch.len_utf8();
+                        }
+                        _ => i += 1,
+                    }
+                }
+                return Err(self.reader.error_at(start, "an IRI is not closed with '>'"));
+            }
+            b'"' => {
+                let mut i = start + 1;
+                while i < len {
+                    match b[i] {
+                        b'"' => {
+                            self.reader.pos = i + 1;
+                            return Ok((BorrowTok::RawStr(&text[start + 1..i]), start));
+                        }
+                        b'\\' => {
+                            i += 1;
+                            if i >= len {
+                                return Err(self.reader.error_at(start, "a string is not closed"));
+                            }
+                            match b[i] {
+                                b'"' | b'\\' => i += 1,
+                                _ => {
+                                    let c = text[i..].chars().next().unwrap_or('?');
+                                    return Err(self.reader.error_at(
+                                        i,
+                                        format!(
+                                            "'\\{c}' is not an escape of the syntax, which escapes only '\"' and '\\'"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+                return Err(self.reader.error_at(start, "a string is not closed"));
+            }
+            b'@' => {
+                let mut i = start + 1;
+                while i < len && (b[i].is_ascii_alphanumeric() || b[i] == b'-') {
+                    i += 1;
+                }
+                if i == start + 1 {
+                    return Err(self
+                        .reader
+                        .error_at(start, "'@' is not followed by a language tag"));
+                }
+                self.reader.pos = i;
+                BorrowTok::Lang(&text[start + 1..i])
+            }
+            b'_' if b.get(start + 1) == Some(&b':') => {
+                let end = scan_name_end(text, start + 2);
+                if end == start + 2 {
+                    return Err(self
+                        .reader
+                        .error_at(start, "'_:' is not followed by a label"));
+                }
+                self.reader.pos = end;
+                BorrowTok::Node(&text[start + 2..end])
+            }
+            _ => {
+                let end = scan_name_end(text, start);
+                if end == start {
+                    let ch = text[start..].chars().next().unwrap_or('?');
+                    return Err(self
+                        .reader
+                        .error_at(start, format!("unexpected character {ch:?}")));
+                }
+                self.reader.pos = end;
+                let word = &text[start..end];
+                if word.bytes().all(|c| c.is_ascii_digit()) {
+                    BorrowTok::Int(word)
+                } else {
+                    BorrowTok::Name(word)
+                }
+            }
+        };
+        Ok((tok, start))
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Result<BorrowTok<'a>, ParseError> {
+        if self.peeked.is_none() {
+            self.peeked = Some(self.lex()?);
+        }
+        Ok(self.peeked.expect("a token read ahead").0)
+    }
+
+    #[inline]
+    fn take(&mut self) -> Result<BorrowTok<'a>, ParseError> {
+        let (t, at) = match self.peeked.take() {
+            Some(x) => x,
+            None => self.lex()?,
+        };
+        self.reader.last = at;
+        Ok(t)
+    }
+
+    #[inline]
+    fn expect_open(&mut self) -> Result<(), ParseError> {
+        match self.take()? {
+            BorrowTok::Open => Ok(()),
+            t => Err(self
+                .reader
+                .error(format!("expected '(', found {}", t.describe()))),
+        }
+    }
+
+    #[inline]
+    fn expect_close(&mut self) -> Result<(), ParseError> {
+        match self.take()? {
+            BorrowTok::Close => Ok(()),
+            t => Err(self
+                .reader
+                .error(format!("expected ')', found {}", t.describe()))),
+        }
+    }
+
+    fn validate_full_iri(&self, s: &str) -> Result<bool, ParseError> {
+        oxiri::Iri::parse(s).map_err(|e| self.reader.error(format!("invalid IRI <{s}>: {e}")))?;
+        Ok(s == vocab::RDF_PLAIN_LITERAL)
+    }
+
+    fn validate_prefixed_name(&mut self, name: &str) -> Result<bool, ParseError> {
+        let Some((prefix, local)) = name.split_once(':') else {
+            return Err(self
+                .reader
+                .error(format!("expected an IRI, found the keyword '{name}'")));
+        };
+        let Some(ns) = self.reader.lookup_prefix(prefix) else {
+            return Err(self
+                .reader
+                .error(format!("the prefix '{prefix}:' is not declared")));
+        };
+        // Fast zero-alloc path: `ns` is already a validated IRI ending with `/` or `#`,
+        // and appending ASCII `iunreserved` characters always stays a valid RFC 3987 IRI.
+        if (ns.ends_with('/') || ns.ends_with('#'))
+            && local
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            let is_plain = ns.len() + local.len() == vocab::RDF_PLAIN_LITERAL.len()
+                && vocab::RDF_PLAIN_LITERAL.starts_with(ns)
+                && vocab::RDF_PLAIN_LITERAL.ends_with(local);
+            return Ok(is_plain);
+        }
+        // Slow path: unescape PN_LOCAL_ESC into a stack buffer (falling back to String only
+        // for very long IRIs) and validate with `oxiri::Iri::parse`.
+        if ns.len() + local.len() <= 512 {
+            let mut buf = [0u8; 512];
+            let mut len = ns.len();
+            buf[..len].copy_from_slice(ns.as_bytes());
+            let mut chars = local.chars();
+            while let Some(c) = chars.next() {
+                let ch = if c == '\\' {
+                    match chars.next() {
+                        Some(escaped) => escaped,
+                        None => return Err(self.reader.error("a local name ends with '\\'")),
+                    }
+                } else {
+                    c
+                };
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc).as_bytes();
+                buf[len..len + s.len()].copy_from_slice(s);
+                len += s.len();
+            }
+            let expanded = std::str::from_utf8(&buf[..len]).expect("valid UTF-8");
+            oxiri::Iri::parse(expanded)
+                .map_err(|e| self.reader.error(format!("invalid IRI <{expanded}>: {e}")))?;
+            Ok(expanded == vocab::RDF_PLAIN_LITERAL)
+        } else {
+            self.iri_scratch.clear();
+            self.iri_scratch.push_str(ns);
+            let mut chars = local.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    match chars.next() {
+                        Some(escaped) => self.iri_scratch.push(escaped),
+                        None => return Err(self.reader.error("a local name ends with '\\'")),
+                    }
+                } else {
+                    self.iri_scratch.push(c);
+                }
+            }
+            oxiri::Iri::parse(self.iri_scratch.as_str()).map_err(|e| {
+                self.reader
+                    .error(format!("invalid IRI <{}>: {e}", self.iri_scratch))
+            })?;
+            Ok(self.iri_scratch == vocab::RDF_PLAIN_LITERAL)
+        }
+    }
+
+    #[inline]
+    fn skip_iri(&mut self) -> Result<bool, ParseError> {
+        match self.take()? {
+            BorrowTok::Full(s) => self.validate_full_iri(s),
+            BorrowTok::Name(n) => self.validate_prefixed_name(n),
+            t => Err(self
+                .reader
+                .error(format!("expected an IRI, found {}", t.describe()))),
+        }
+    }
+
+    fn validate_lang(&self, lang: &str) -> Result<(), ParseError> {
+        let b = lang.as_bytes();
+        let fast_ok = match b.iter().position(|&c| c == b'-') {
+            None => (2..=3).contains(&b.len()) && b.iter().all(u8::is_ascii_alphabetic),
+            Some(dash) => {
+                let primary = &b[..dash];
+                let region = &b[dash + 1..];
+                (2..=3).contains(&primary.len())
+                    && primary.iter().all(u8::is_ascii_alphabetic)
+                    && ((region.len() == 2 && region.iter().all(u8::is_ascii_alphabetic))
+                        || (region.len() == 3 && region.iter().all(u8::is_ascii_digit)))
+            }
+        };
+        if fast_ok {
+            return Ok(());
+        }
+        oxilangtag::LanguageTag::parse(lang)
+            .map(|_| ())
+            .map_err(|e| {
+                self.reader
+                    .error(format!("invalid language tag '{lang}': {e}"))
+            })
+    }
+
+    fn skip_literal_tail(&mut self, raw: &str) -> Result<(), ParseError> {
+        match self.peek()? {
+            BorrowTok::Carets => {
+                self.take()?;
+                let is_plain = self.skip_iri()?;
+                if is_plain {
+                    let Some((_, lang)) = raw.rsplit_once('@') else {
+                        return Err(self.reader.error(
+                            "an rdf:PlainLiteral's lexical form ends with '@' and its language tag",
+                        ));
+                    };
+                    if !lang.is_empty() {
+                        self.validate_lang(lang)?;
+                    }
+                }
+            }
+            BorrowTok::Lang(_) => {
+                let BorrowTok::Lang(l) = self.take()? else {
+                    unreachable!()
+                };
+                self.validate_lang(l)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_annotation_subject(&mut self) -> Result<(), ParseError> {
+        if matches!(self.peek()?, BorrowTok::Node(_)) {
+            self.take()?;
+            return Ok(());
+        }
+        self.skip_iri().map(|_| ())
+    }
+
+    #[inline]
+    fn skip_annotation_value(&mut self) -> Result<(), ParseError> {
+        match self.peek()? {
+            BorrowTok::Node(_) => {
+                self.take()?;
+                Ok(())
+            }
+            BorrowTok::RawStr(_) => {
+                let BorrowTok::RawStr(raw) = self.take()? else {
+                    unreachable!()
+                };
+                self.skip_literal_tail(raw)
+            }
+            _ => self.skip_iri().map(|_| ()),
+        }
+    }
+
+    fn skip_annotations(&mut self) -> Result<(), ParseError> {
+        while matches!(self.peek()?, BorrowTok::Name("Annotation")) {
+            self.take()?;
+            self.expect_open()?;
+            self.skip_annotation_body()?;
+        }
+        Ok(())
+    }
+
+    fn skip_annotation_body(&mut self) -> Result<(), ParseError> {
+        self.reader.nesting()?;
+        self.skip_annotations()?;
+        self.skip_iri()?;
+        self.skip_annotation_value()?;
+        self.expect_close()?;
+        self.reader.depth -= 1;
+        Ok(())
+    }
+
+    fn skip_annotation_axiom_body(&mut self, kind: AnnotationAxiomKind) -> Result<(), ParseError> {
+        self.skip_annotations()?;
+        match kind {
+            AnnotationAxiomKind::Assertion => {
+                self.skip_iri()?;
+                self.skip_annotation_subject()?;
+                self.skip_annotation_value()?;
+            }
+            AnnotationAxiomKind::SubProperty
+            | AnnotationAxiomKind::Domain
+            | AnnotationAxiomKind::Range => {
+                self.skip_iri()?;
+                self.skip_iri()?;
+            }
+        }
+        self.expect_close()?;
+        debug_assert!(self.peeked.is_none());
+        Ok(())
+    }
+
+    fn skip_declaration_annotation_property(&mut self) -> Result<(), ParseError> {
+        self.skip_iri()?;
+        self.expect_close()?;
+        self.expect_close()?;
+        debug_assert!(self.peeked.is_none());
+        Ok(())
+    }
 }
 
 /// A reader of one ontology document.
@@ -343,7 +880,7 @@ pub struct Reader<'a> {
     header: Header,
     depth: usize,
     done: bool,
-    options: Options,
+    options: ParseOptions,
     /// the SWRL rules passed over
     rules: usize,
     /// optional cumulative byte budget for resolved IRIs during single-axiom parsing
@@ -356,6 +893,16 @@ pub struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// Read the prefix declarations and the ontology header, up to the first axiom.
     pub fn new(text: &'a str) -> Result<Reader<'a>, ParseError> {
+        Self::new_with_options(text, ParseOptions::default())
+    }
+
+    /// Read the prefix declarations and the ontology header with `options`, up to the first
+    /// axiom. When `options.skip_annotations` is set, ontology-level `Annotation(...)` blocks
+    /// are skipped in place without allocating AST nodes.
+    pub fn new_with_options(
+        text: &'a str,
+        options: ParseOptions,
+    ) -> Result<Reader<'a>, ParseError> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut r = Reader {
             text,
@@ -368,7 +915,7 @@ impl<'a> Reader<'a> {
             header: Header::default(),
             depth: 0,
             done: false,
-            options: Options::default(),
+            options,
             rules: 0,
             byte_budget: None,
             bytes_used: 0,
@@ -381,6 +928,12 @@ impl<'a> Reader<'a> {
 
     /// The reader with `options` for the axioms after the header.
     pub fn with(mut self, options: Options) -> Reader<'a> {
+        self.options = options.into();
+        self
+    }
+
+    /// The reader with extended `options` for the axioms after the header.
+    pub fn with_options(mut self, options: ParseOptions) -> Reader<'a> {
         self.options = options;
         self
     }
@@ -415,6 +968,9 @@ impl<'a> Reader<'a> {
             return Some((out, c.rules));
         }
         loop {
+            if c.options.skip_annotations && c.try_fast_skip_annotation_axiom().ok()? {
+                continue;
+            }
             match c.peek().ok()? {
                 Tok::End => return Some((out, c.rules)),
                 Tok::Close => return None,
@@ -424,7 +980,9 @@ impl<'a> Reader<'a> {
             if c.skip_rule().ok()? {
                 continue;
             }
-            out.push(c.axiom().ok()?);
+            if let Some(ax) = c.axiom_or_skip().ok()? {
+                out.push(ax);
+            }
         }
     }
 
@@ -826,8 +1384,12 @@ impl<'a> Reader<'a> {
             self.header.imports.insert(i);
         }
         while self.at_keyword("Annotation")? {
-            let a = self.annotation()?;
-            self.header.annotations.insert(a);
+            if self.options.skip_annotations {
+                self.skip_annotation_block()?;
+            } else {
+                let a = self.annotation()?;
+                self.header.annotations.insert(a);
+            }
         }
         Ok(())
     }
@@ -1360,17 +1922,90 @@ impl<'a> Reader<'a> {
         Ok(AnnotationSubject::Iri(self.iri()?))
     }
 
+    /// Fast byte-level check and zero-allocation grammar-validating skip for an annotation
+    /// axiom at the current position when `self.peeked` is empty. Handles the common case
+    /// where the keyword is immediately followed by `(`. Whitespace between keyword and `(`
+    /// falls through to [`axiom_or_skip`].
+    fn try_fast_skip_annotation_axiom(&mut self) -> Result<bool, ParseError> {
+        if self.peeked.is_some() {
+            return Ok(false);
+        }
+        self.skip_space();
+        let rest = &self.text.as_bytes()[self.pos..];
+        const PREFIXES: [(&[u8], AnnotationAxiomKind); 4] = [
+            (b"AnnotationAssertion(", AnnotationAxiomKind::Assertion),
+            (
+                b"SubAnnotationPropertyOf(",
+                AnnotationAxiomKind::SubProperty,
+            ),
+            (b"AnnotationPropertyDomain(", AnnotationAxiomKind::Domain),
+            (b"AnnotationPropertyRange(", AnnotationAxiomKind::Range),
+        ];
+        for (pfx, kind) in PREFIXES {
+            if rest.starts_with(pfx) {
+                self.depth = 0;
+                self.last = self.pos + pfx.len() - 1;
+                self.pos += pfx.len();
+                SkipParser::new(self).skip_annotation_axiom_body(kind)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Skip an `Annotation(...)` block using the borrowed grammar validator without
+    /// allocating AST nodes or strings.
+    fn skip_annotation_block(&mut self) -> Result<(), ParseError> {
+        self.take()?; // Annotation
+        self.open()?;
+        let mut parser = SkipParser::new(self);
+        parser.skip_annotation_body()?;
+        debug_assert!(parser.peeked.is_none());
+        Ok(())
+    }
+
     fn axiom(&mut self) -> Result<Axiom, ParseError> {
+        self.axiom_or_skip()?
+            .ok_or_else(|| self.error("expected a logical axiom"))
+    }
+
+    /// Parse one axiom, or return `Ok(None)` when `self.options.skip_annotations` skips an
+    /// annotation axiom or `Declaration(AnnotationProperty(...))` in place.
+    fn axiom_or_skip(&mut self) -> Result<Option<Axiom>, ParseError> {
         use AxiomKind as K;
         let start = match &self.peeked {
             Some((_, at)) => *at,
             None => self.pos,
         };
         let k = self.keyword()?;
-        let annotations = self.annotations()?;
+        if self.options.skip_annotations {
+            let skip_kind = match k {
+                "AnnotationAssertion" => Some(AnnotationAxiomKind::Assertion),
+                "SubAnnotationPropertyOf" => Some(AnnotationAxiomKind::SubProperty),
+                "AnnotationPropertyDomain" => Some(AnnotationAxiomKind::Domain),
+                "AnnotationPropertyRange" => Some(AnnotationAxiomKind::Range),
+                _ => None,
+            };
+            if let Some(kind) = skip_kind {
+                SkipParser::new(self).skip_annotation_axiom_body(kind)?;
+                return Ok(None);
+            }
+        }
+        let annotations = if self.options.skip_annotations {
+            while self.at_keyword("Annotation")? {
+                self.skip_annotation_block()?;
+            }
+            BTreeSet::new()
+        } else {
+            self.annotations()?
+        };
         let kind = match k {
             "Declaration" => {
                 let kw = self.keyword()?;
+                if self.options.skip_annotations && kw == "AnnotationProperty" {
+                    SkipParser::new(self).skip_declaration_annotation_property()?;
+                    return Ok(None);
+                }
                 let Some(kind) = EntityKind::parse(kw) else {
                     return Err(self.error(format!("'{kw}' is not an entity kind")));
                 };
@@ -1522,7 +2157,7 @@ impl<'a> Reader<'a> {
         self.close()?;
         let ax = Axiom { kind, annotations };
         crate::validate::axiom(&ax).map_err(|e| self.error_at(start, e.0))?;
-        Ok(ax)
+        Ok(Some(ax))
     }
 
     fn swrl_iarg(&mut self) -> Result<SwrlIArg, ParseError> {
@@ -1595,29 +2230,34 @@ impl<'a> Reader<'a> {
     /// The next axiom, or `None` at the ontology's closing parenthesis.
     fn next_axiom(&mut self) -> Result<Option<Axiom>, ParseError> {
         loop {
-            self.depth = 0;
-            if !self.skip_rule()? {
-                break;
+            if self.options.skip_annotations && self.try_fast_skip_annotation_axiom()? {
+                continue;
             }
-        }
-        if self.at_close()? {
-            self.take()?;
-            match self.take()? {
-                Tok::End => return Ok(None),
-                t => {
-                    return Err(self.error(format!(
-                        "expected the end of the document after the ontology, found {}",
-                        t.describe()
-                    )));
+            self.depth = 0;
+            if self.skip_rule()? {
+                continue;
+            }
+            if self.at_close()? {
+                self.take()?;
+                match self.take()? {
+                    Tok::End => return Ok(None),
+                    t => {
+                        return Err(self.error(format!(
+                            "expected the end of the document after the ontology, found {}",
+                            t.describe()
+                        )));
+                    }
                 }
             }
+            if let Tok::End = self.peek()? {
+                self.take()?;
+                return Err(self.error("the ontology is not closed with ')'"));
+            }
+            self.depth = 0;
+            if let Some(ax) = self.axiom_or_skip()? {
+                return Ok(Some(ax));
+            }
         }
-        if let Tok::End = self.peek()? {
-            self.take()?;
-            return Err(self.error("the ontology is not closed with ')'"));
-        }
-        self.depth = 0;
-        self.axiom().map(Some)
     }
 }
 
@@ -1694,7 +2334,7 @@ mod tests {
         let want = parse(&d).unwrap();
         for threads in [2, 8] {
             assert_eq!(
-                chunked(&d, threads, Options::default()),
+                chunked(&d, threads, ParseOptions::default()),
                 Some(want.clone()),
                 "{threads}"
             );
@@ -1702,7 +2342,7 @@ mod tests {
         // a cut inside such a string fails its chunk, and the sequential read answers
         let d = document(600);
         let want = parse(&d).unwrap();
-        assert!((2..40).any(|threads| chunked(&d, threads, Options::default()).is_none()));
+        assert!((2..40).any(|threads| chunked(&d, threads, ParseOptions::default()).is_none()));
         assert_eq!(parse_parallel(&d, 8).unwrap(), want);
     }
 
@@ -1743,12 +2383,12 @@ mod tests {
         let d = format!("Prefix(:=<http://ex.org/>)\nOntology(\n{big})\n");
         let want = parse_with(&d, skip).unwrap();
         assert_eq!(want.rules, 3000);
-        let got = chunked(&d, 4, skip).expect("the chunks answer");
+        let got = chunked(&d, 4, skip.into()).expect("the chunks answer");
         assert_eq!(got, want);
         let want_parsed = parse(&d).unwrap();
         assert_eq!(want_parsed.axioms.len(), 6000);
         assert_eq!(want_parsed.rules, 0);
-        let got_parsed = chunked(&d, 4, Options::default()).expect("the chunks parse rules");
+        let got_parsed = chunked(&d, 4, ParseOptions::default()).expect("the chunks parse rules");
         assert_eq!(got_parsed, want_parsed);
         // rules one after another are passed over in a loop, not a call for each
         let many: String = (0..50_000).map(|_| format!("{rule}\n")).collect();
@@ -2035,5 +2675,245 @@ DLSafeRule(Annotation(rdfs:label "r1") Body(ClassAtom(:A Variable(:x)) DataRange
         s.push_str(") :A :B))\n");
         let err = parse(&s).unwrap_err();
         assert!(err.message.contains("nest"), "{err}");
+    }
+
+    #[test]
+    fn parse_logical_matches_parse_without_annotations() {
+        let mut doc_text = String::from(
+            "Prefix(:=<http://ex.org/>)\n\
+             Prefix(ex:=<http://ex.org/x#>)\n\
+             Ontology(<http://ex.org/o> <http://ex.org/o/v1>\n\
+             Import(<http://ex.org/i>)\n\
+             Annotation(Annotation(rdfs:comment \"meta (nested) \\\"q\\\"\") rdfs:label \"ontology\"@en-US)\n\
+             Annotation(rdfs:seeAlso <http://ex.org/(iri-with-parens)>)\n\
+             Declaration(AnnotationProperty(:ap1))\n\
+             Declaration(Annotation(rdfs:label \"ap2\") AnnotationProperty(:ap2))\n\
+             Declaration(Annotation(rdfs:label \"cls\") Class(:C))\n\
+             Declaration(ObjectProperty(:r))\n\
+             Declaration(DataProperty(:dp))\n\
+             Declaration(NamedIndividual(:i))\n\
+             Declaration(Datatype(:dt))\n\
+             SubAnnotationPropertyOf(:ap1 :ap2)\n\
+             SubAnnotationPropertyOf (Annotation(:ap1 \"x\") :ap1 :ap2)\n\
+             AnnotationPropertyDomain(:ap1 :C)\n\
+             AnnotationPropertyRange(:ap1 xsd:string)\n\
+             AnnotationAssertion(Annotation(:ap2 \"nested\"^^xsd:string) :ap1 :C \"line1\n\
+             SubClassOf(:Fake :NotAnAxiom)\n\
+             line2 \\\"quoted\\\" \\\\slash\"@en)\n\
+             AnnotationAssertion (:ap1 _:b1 <http://ex.org/(paren-val)> # comment with ) and \"\n\
+             )\n\
+             AnnotationAssertion(:ap1 :C \"plain@en\"^^rdf:PlainLiteral)\n\
+             AnnotationAssertion(:ap1 :C \"plain@\"^^rdf:PlainLiteral)\n\
+             AnnotationAssertion(:ap1 :C \"zh\"@zh-Hans)\n\
+             AnnotationAssertion(:ap\\-escaped :C \"ok\")\n\
+             SubClassOf(Annotation(rdfs:label \"a\") Annotation(Annotation(:ap1 \"b\") :ap2 \"c\") :C ex:D)\n\
+             ClassAssertion(Annotation(rdfs:comment \"ca\") :C :i)\n\
+             DLSafeRule(Annotation(rdfs:label \"rule\") Body(ClassAtom(:C Variable(:x))) Head(ClassAtom(ex:D Variable(:x))))\n",
+        );
+        for i in 0..80 {
+            doc_text.push_str(&format!(
+                "AnnotationAssertion(:ap1 :C{i} \"val ({i}) \\\"x\\\"\")\n\
+                 SubClassOf(Annotation(:ap1 \"s{i}\") :C{i} :D{i})\n"
+            ));
+        }
+        doc_text.push_str(")\n");
+
+        let full = parse(&doc_text).expect("full parse");
+        assert_eq!(full.header.annotations.len(), 2);
+
+        let mut want_axioms: Vec<Axiom> = full
+            .axioms
+            .iter()
+            .filter(|ax| {
+                !matches!(
+                    ax.kind,
+                    AxiomKind::AnnotationAssertion(..)
+                        | AxiomKind::SubAnnotationPropertyOf(..)
+                        | AxiomKind::AnnotationPropertyDomain(..)
+                        | AxiomKind::AnnotationPropertyRange(..)
+                        | AxiomKind::Declaration(Entity::AnnotationProperty(..))
+                )
+            })
+            .cloned()
+            .collect();
+        for ax in &mut want_axioms {
+            ax.annotations.clear();
+        }
+        let mut want_header = full.header.clone();
+        want_header.annotations.clear();
+
+        let logical = parse_logical(&doc_text).expect("logical parse");
+        assert_eq!(logical.prefixes, full.prefixes);
+        assert_eq!(logical.header, want_header);
+        assert_eq!(logical.axioms, want_axioms);
+        assert_eq!(logical.rules, 0);
+
+        for threads in [1, 2, 3, 8] {
+            let par = parse_logical_parallel(&doc_text, threads).expect("parallel logical parse");
+            assert_eq!(par, logical, "threads={threads}");
+        }
+
+        // With single-line annotations, parallel chunked path succeeds directly without fallback.
+        let single_line =
+            doc_text.replace("line1\nSubClassOf(:Fake :NotAnAxiom)\nline2", "line1 line2");
+        let want_sl = parse_logical(&single_line).expect("single-line logical");
+        assert_eq!(
+            chunked(
+                &single_line,
+                4,
+                ParseOptions {
+                    skip_annotations: true,
+                    ..ParseOptions::default()
+                }
+            ),
+            Some(want_sl)
+        );
+    }
+
+    #[test]
+    fn parse_logical_rejects_malformed_and_deeply_nested_annotations() {
+        let bad_cases = [
+            // unclosed AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"\n)",
+            // unclosed string literal inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"unterminated))\n",
+            // invalid escape inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"bad\\nescape\"))\n",
+            // unclosed IRI inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C <http://ex.org/unclosed))\n",
+            // whitespace inside IRI in AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C <http://ex.org/a b>))\n",
+            // single caret inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"^xsd:string))\n",
+            // empty language tag inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"@ ))\n",
+            // unclosed axiom-level Annotation
+            "Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(Annotation(:ap \"v\" :A :B))\n",
+            // unclosed ontology-level Annotation
+            "Prefix(:=<http://ex.org/>)\nOntology(Annotation(:ap \"v\" SubClassOf(:A :B))\n",
+            // extra token inside Declaration(AnnotationProperty(...))
+            "Prefix(:=<http://ex.org/>)\nOntology(Declaration(AnnotationProperty(:ap) :extra))\n",
+            // nested logical axiom inside Annotation(...)
+            "Ontology(SubClassOf(Annotation(SubClassOf(owl:Thing owl:Nothing)) owl:Thing owl:Nothing))\n",
+            // nested logical axiom inside ontology-level Annotation(...)
+            "Ontology(Annotation(SubClassOf(owl:Thing owl:Nothing)))\n",
+            // nested logical axiom inside Declaration's Annotation(...)
+            "Prefix(:=<http://ex.org/>)\nOntology(Declaration(Annotation(SubClassOf(owl:Thing owl:Nothing)) AnnotationProperty(:ap)))\n",
+            // empty Declaration(AnnotationProperty())
+            "Ontology(Declaration(AnnotationProperty()))\n",
+            // extra argument inside Declaration(AnnotationProperty(:a :b))
+            "Prefix(:=<http://ex.org/>)\nOntology(Declaration(AnnotationProperty(:a :b)))\n",
+            // blank node inside Declaration(AnnotationProperty(_:b))
+            "Ontology(Declaration(AnnotationProperty(_:b)))\n",
+            // literal inside Declaration(AnnotationProperty("x"))
+            "Ontology(Declaration(AnnotationProperty(\"x\")))\n",
+            // undeclared prefix inside Declaration(AnnotationProperty(nope:p))
+            "Ontology(Declaration(AnnotationProperty(nope:p)))\n",
+            // dangling ^^ inside AnnotationAssertion
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"^^))\n",
+            // dangling ^^ inside axiom Annotation
+            "Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(Annotation(:ap \"v\"^^) :A :B))\n",
+            // empty _: blank node label in subject
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap _: \"v\"))\n",
+            // empty _: blank node label in value
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C _:))\n",
+            // undeclared prefix in AnnotationAssertion property, subject, value, and datatype
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(nope:ap :C \"v\"))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap nope:C \"v\"))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C nope:V))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"^^nope:dt))\n",
+            // undeclared prefix in SubAnnotationPropertyOf, Domain, Range
+            "Prefix(:=<http://ex.org/>)\nOntology(SubAnnotationPropertyOf(nope:a :b))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyDomain(:a nope:b))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyRange(:a nope:b))\n",
+            // wrong arity in annotation axioms and Annotation(...)
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\" :extra))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(SubAnnotationPropertyOf(:ap1))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(SubAnnotationPropertyOf(:ap1 :ap2 :ap3))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyDomain(:ap1))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyDomain(:ap1 :C :extra))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyRange(:ap1))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyRange(:ap1 xsd:string :extra))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(Annotation(:ap) :A :B))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(SubClassOf(Annotation(:ap \"v\" :extra) :A :B))\n",
+            // invalid token kinds in annotation positions
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(_:b :C \"v\"))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap \"lit\" \"v\"))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C 42))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyDomain(:ap _:b))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationPropertyRange(:ap \"lit\"))\n",
+            // invalid IRI syntax (no scheme), invalid language tag, both ^^ and @, invalid rdf:PlainLiteral
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C <not-an-iri>))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"@en-))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"@123))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"^^xsd:string@en))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"v\"@en^^xsd:string))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"missing-at\"^^rdf:PlainLiteral))\n",
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap :C \"bad@123\"^^rdf:PlainLiteral))\n",
+            // trailing backslash in prefixed local name
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion(:ap\\ :C \"v\"))\n",
+            // space between keyword and '(' with invalid body
+            "Prefix(:=<http://ex.org/>)\nOntology(AnnotationAssertion (:ap :C \"v\"^^))\n",
+        ];
+        for (idx, case) in bad_cases.iter().enumerate() {
+            assert!(
+                parse(case).is_err(),
+                "case {idx} should fail under parse: {case}"
+            );
+            assert!(
+                parse_logical(case).is_err(),
+                "case {idx} should fail under parse_logical: {case}"
+            );
+            assert!(
+                parse_logical_parallel(case, 4).is_err(),
+                "case {idx} should fail under parse_logical_parallel: {case}"
+            );
+        }
+
+        // Exact MAX_NESTING depth in axiom-level Annotation is accepted.
+        let make_nested = |depth: usize, wrap_aa: bool| {
+            let mut s = String::from("Prefix(:=<http://ex.org/>)\nOntology(");
+            if wrap_aa {
+                s.push_str("AnnotationAssertion(");
+            } else {
+                s.push_str("SubClassOf(");
+            }
+            for _ in 0..depth {
+                s.push_str("Annotation(");
+            }
+            s.push_str(":ap \"v\"");
+            for _ in 1..depth {
+                s.push_str(") :ap \"v\"");
+            }
+            if wrap_aa {
+                s.push_str(") :ap :A \"v\"))\n");
+            } else {
+                s.push_str(") :A :B))\n");
+            }
+            s
+        };
+
+        assert!(parse_logical(&make_nested(crate::MAX_NESTING, false)).is_ok());
+        assert!(parse_logical(&make_nested(crate::MAX_NESTING, true)).is_ok());
+
+        let err_ax = parse_logical(&make_nested(crate::MAX_NESTING + 1, false)).unwrap_err();
+        assert!(err_ax.message.contains("nest"), "{err_ax}");
+
+        let err_aa = parse_logical(&make_nested(crate::MAX_NESTING + 1, true)).unwrap_err();
+        assert!(err_aa.message.contains("nest"), "{err_aa}");
+
+        // Ontology-level nested annotation past MAX_NESTING is also rejected.
+        let mut ont_deep = String::from("Prefix(:=<http://ex.org/>)\nOntology(");
+        for _ in 0..(crate::MAX_NESTING + 1) {
+            ont_deep.push_str("Annotation(");
+        }
+        ont_deep.push_str(":ap \"v\"");
+        for _ in 1..(crate::MAX_NESTING + 1) {
+            ont_deep.push_str(") :ap \"v\"");
+        }
+        ont_deep.push_str("))\n");
+        let err_ont = parse_logical(&ont_deep).unwrap_err();
+        assert!(err_ont.message.contains("nest"), "{err_ont}");
     }
 }

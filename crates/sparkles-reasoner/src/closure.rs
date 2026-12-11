@@ -125,12 +125,16 @@ struct Sink<'g> {
     total: usize,
     room: usize,
     batch: usize,
+    /// every triple emitted to this sink is guaranteed distinct and absent from both base
+    /// and derived tiers, so flushes can take `Graph::append_unique_unindexed`
+    disjoint: bool,
     /// merges done, for the log
     merges: usize,
 }
 
 impl<'g> Sink<'g> {
     fn new(g: &'g mut Graph, budget: &Arc<Budget>, total: usize, room: usize) -> Sink<'g> {
+        let disjoint = !g.has_equiv();
         Sink {
             held: Held::new(budget),
             g,
@@ -138,6 +142,7 @@ impl<'g> Sink<'g> {
             total,
             room,
             batch: batch(),
+            disjoint,
             merges: 0,
         }
     }
@@ -209,7 +214,11 @@ impl<'g> Sink<'g> {
             tier_bytes = self.g.heap_bytes(),
             "closure operator outputs before their merge"
         );
-        self.g.merge_unindexed(out, held)?;
+        if self.disjoint {
+            self.g.append_unique_unindexed(out, held)?;
+        } else {
+            self.g.merge_unindexed(out, held)?;
+        }
         self.merges += 1;
         Ok(())
     }
@@ -412,6 +421,10 @@ struct Op {
     /// in a demand program, `rdf:first` and `rdf:rest`, which the operator never closes:
     /// a guarded operator that meets either gives its rule back
     lists: Option<[u64; 2]>,
+    /// optional guarded symmetric rule paired with a plain non-irreflexive guarded
+    /// transitive operator (`prp-symp` with `prp-trp`): `(guard_p, guard_o, not_literal_y,
+    /// sym_rule_idx)`
+    guarded_sym: Option<(u64, u64, bool, usize)>,
 }
 
 /// Which way an adorned copy reads its relation from the values asked for.
@@ -488,6 +501,18 @@ pub(crate) struct Stepped {
     pub refresh: Vec<usize>,
 }
 
+/// Symmetric-closure status for one `(guarded_sym_rule_idx, predicate)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SymState {
+    /// `predicate` was symmetrically and transitively closed through row `hi` by the
+    /// equivalence operator, so the guarded symmetric rule may skip `predicate` through `hi`.
+    Closed(u32),
+    /// `predicate` carries a literal under a `notLiteral(?y)` guard and fell back to
+    /// directed transitive closure. The ordinary symmetric rule handles `predicate`, and
+    /// `op.marks` re-runs closure only when `predicate` gains new edges (or resets).
+    DirectedFallback,
+}
+
 /// The closure operators of a program.
 #[derive(Debug)]
 pub(crate) struct Closures {
@@ -498,6 +523,14 @@ pub(crate) struct Closures {
     lists: Option<[u64; 2]>,
     stats: Stats,
     ledger: Ledger,
+    /// `(sym_rule_idx, predicate)` -> symmetric-closure certificate or directed-fallback
+    /// marker, charged exclusively to `sym_closed_held`.
+    sym_closed: FxHashMap<(usize, u64), SymState>,
+    sym_closed_held: Option<Held>,
+    /// Reusable per-iteration map from guarded symmetric rule index to predicates skipped
+    /// through the current delta end, charged to `sym_skip_held`.
+    sym_skip: FxHashMap<usize, FxHashSet<u64>>,
+    sym_skip_held: Option<Held>,
 }
 
 /// What the run's operators know of each relation they close, which spares them walks
@@ -918,6 +951,15 @@ impl Closures {
             .enumerate()
             .filter_map(|(i, r)| symmetric(r).map(|(c, _)| (i, c)))
             .collect();
+        let guarded_syms: Vec<(usize, u64, u64, bool)> = if magic.is_none() {
+            rules
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| guarded_symmetric(r).map(|(gp, go, nl)| (i, gp, go, nl)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // the adorned copies of symmetric rules that bind neither end, which pair with a
         // copy of a transitive rule over the same relation and magic fact (item 521)
         let seeded_syms: Vec<SeededSym> = match magic {
@@ -957,7 +999,15 @@ impl Closures {
                 seeded,
                 conds,
                 lists: magic.map(|_| list_ids),
+                guarded_sym: None,
             };
+            if op.seeded.is_none()
+                && !op.irreflexive
+                && matches!(over, Over::Guarded(..))
+                && let Some(&(si, gp, go, nl)) = guarded_syms.first()
+            {
+                op.guarded_sym = Some((gp, go, nl, si));
+            }
             if op.seeded.is_none()
                 && let Over::Fixed(c) = over
                 && let Some(&(si, _)) = syms.iter().find(|s| s.1 == c)
@@ -992,7 +1042,38 @@ impl Closures {
             lists,
             stats: Stats::default(),
             ledger: Ledger::default(),
+            sym_closed: FxHashMap::default(),
+            sym_closed_held: None,
+            sym_skip: FxHashMap::default(),
+            sym_skip_held: None,
         }))
+    }
+
+    /// Refresh and return the reusable, budget-charged map from guarded-symmetric rule
+    /// index to predicates already symmetrically closed through row `de` by paired
+    /// symmetric+transitive equivalence closure.
+    pub(crate) fn refresh_sym_skip(
+        &mut self,
+        de: u32,
+        budget: &Arc<Budget>,
+    ) -> Result<&FxHashMap<usize, FxHashSet<u64>>, BudgetFailure> {
+        for set in self.sym_skip.values_mut() {
+            set.clear();
+        }
+        if self.sym_closed.is_empty() {
+            return Ok(&self.sym_skip);
+        }
+        let held = self.sym_skip_held.get_or_insert_with(|| Held::new(budget));
+        for (&(ri, q), &state) in &self.sym_closed {
+            if let SymState::Closed(hi) = state
+                && hi >= de
+            {
+                reserve_map_one(&mut self.sym_skip, &ri, held)?;
+                let set = self.sym_skip.entry(ri).or_default();
+                insert_set_one(set, q, held)?;
+            }
+        }
+        Ok(&self.sym_skip)
     }
 
     /// Whether rule `ri` is evaluated by an operator now.
@@ -1018,6 +1099,7 @@ impl Closures {
                 }
             }
         }
+        self.sym_closed.retain(|&(_, q), _| !preds.contains(&q));
     }
 
     /// Disable any closure operator whose rules are handled by `owl:sameAs` Union-Find
@@ -1113,6 +1195,8 @@ impl Closures {
             }
             let before = g.len();
             let mut done: Vec<u64> = Vec::new();
+            let mut sym_done: Vec<(usize, u64, bool)> = Vec::new();
+            let mut sym_done_held = Held::new(budget);
             let mut total = 0usize;
             // in a demand program an operator never closes `rdf:first` or `rdf:rest`: a
             // guarded one whose guard admits either gives its rule back, so that joins
@@ -1135,6 +1219,8 @@ impl Closures {
                         &self.ledger,
                         budget,
                         cancel,
+                        op.shape,
+                        false,
                     )?
                     else {
                         continue;
@@ -1150,6 +1236,20 @@ impl Closures {
                     break;
                 }
                 poll.tick(1)?;
+                let sym_match = op.guarded_sym.and_then(|(sgp, sgo, not_lit_y, sym_ri)| {
+                    let mut memo = Memo::default();
+                    g.holds_before(&mut memo, &[q, sgp, sgo], now)
+                        .then_some((not_lit_y, sym_ri))
+                });
+                let prev_sym =
+                    sym_match.and_then(|(_, sym_ri)| self.sym_closed.get(&(sym_ri, q)).copied());
+                let (build_shape, force_full, allow_equiv) = match (sym_match, prev_sym) {
+                    (Some(_), None) => (Shape::Equivalence, true, true),
+                    (Some(_), Some(SymState::Closed(_))) => (Shape::Equivalence, false, true),
+                    (Some(_), Some(SymState::DirectedFallback)) | (None, _) => {
+                        (op.shape, false, false)
+                    }
+                };
                 let Some((local, again)) = op.local(
                     g,
                     q,
@@ -1159,6 +1259,8 @@ impl Closures {
                     &self.ledger,
                     budget,
                     cancel,
+                    build_shape,
+                    force_full,
                 )?
                 else {
                     continue;
@@ -1171,9 +1273,23 @@ impl Closures {
                 } else {
                     local.emit.iter().filter(|&&e| e).count()
                 };
+                let use_guarded_equiv = if allow_equiv {
+                    sym_match.and_then(|(not_lit_y, sym_ri)| {
+                        let safe = !not_lit_y
+                            || !local.ids.iter().any(|&id| terms.kind(id) == Kind::Literal);
+                        safe.then_some(sym_ri)
+                    })
+                } else {
+                    None
+                };
+                let effective_shape = if use_guarded_equiv.is_some() {
+                    Shape::Equivalence
+                } else {
+                    op.shape
+                };
                 let rows0 = g.len();
                 let mut sink = Sink::new(g, budget, total, max_out);
-                let closed = match op.shape {
+                let closed = match effective_shape {
                     Shape::Transitive => {
                         if op.irreflexive && local.literal_subject(terms) {
                             Ok(false)
@@ -1215,17 +1331,27 @@ impl Closures {
                 if g.len() == rows0 {
                     idle += 1;
                 }
-                if op.shape == Shape::Transitive {
-                    self.ledger.merge(q, rows0, g.len(), budget)?;
-                    // a copy that binds no end closes the whole relation of its edges
-                    if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
-                        self.ledger.close(q, now, op.irreflexive, budget)?;
-                    }
-                } else if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
-                    // the classes of the whole relation are cliques now, its pairs those
-                    // it emitted included, so a transitive operator over it has nothing
-                    // to add until another edge arrives
+                if let Some(sym_ri) = use_guarded_equiv {
+                    push_moved(&mut sym_done, (sym_ri, q, true), &mut sym_done_held)?;
                     self.ledger.close(q, g.len(), op.irreflexive, budget)?;
+                } else {
+                    if let Some((_, sym_ri)) = sym_match
+                        && prev_sym != Some(SymState::DirectedFallback)
+                    {
+                        push_moved(&mut sym_done, (sym_ri, q, false), &mut sym_done_held)?;
+                    }
+                    if op.shape == Shape::Transitive {
+                        self.ledger.merge(q, rows0, g.len(), budget)?;
+                        // a copy that binds no end closes the whole relation of its edges
+                        if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
+                            self.ledger.close(q, now, op.irreflexive, budget)?;
+                        }
+                    } else if op.seeded.as_ref().is_some_and(|s| s.end.is_none()) {
+                        // the classes of the whole relation are cliques now, its pairs those
+                        // it emitted included, so a transitive operator over it has nothing
+                        // to add until another edge arrives
+                        self.ledger.close(q, g.len(), op.irreflexive, budget)?;
+                    }
                 }
                 done.push(q);
             }
@@ -1290,6 +1416,19 @@ impl Closures {
             for q in done {
                 op.marks.insert(q, after);
             }
+            for (sym_ri, q, closed) in sym_done {
+                let state = if closed {
+                    SymState::Closed(after)
+                } else {
+                    SymState::DirectedFallback
+                };
+                let sym_held = self
+                    .sym_closed_held
+                    .get_or_insert_with(|| Held::new(budget));
+                reserve_map_rehash(&mut self.sym_closed, &(sym_ri, q), sym_held)?;
+                self.sym_closed.insert((sym_ri, q), state);
+            }
+            drop(sym_done_held);
             if let Some(s) = op.seeded.as_mut() {
                 s.mm = Some(now);
             }
@@ -1511,6 +1650,8 @@ impl Op {
         ledger: &Ledger,
         budget: &Arc<Budget>,
         cancel: Option<&AtomicBool>,
+        shape: Shape,
+        force_full: bool,
     ) -> anyhow::Result<Option<(Local, bool)>> {
         if !self.conds.is_empty() {
             let mut memo = Memo::default();
@@ -1519,21 +1660,24 @@ impl Op {
             }
         }
         // a transitive operator has nothing to add to a relation closed as a whole
-        if self.shape == Shape::Transitive && ledger.holds(g, q, self.irreflexive, now) {
+        if shape == Shape::Transitive && ledger.holds(g, q, self.irreflexive, now) {
             return Ok(None);
         }
         let fresh = |mark: u32| ledger.edges(g, q, mark, now) > 0;
         let (Some(s), Some(f)) = (&self.seeded, seeds) else {
-            let mark = match self.marks.get(&q) {
-                Some(&m) => m,
-                None => self.initial(g, q, start),
+            let mark = if force_full {
+                0
+            } else {
+                match self.marks.get(&q) {
+                    Some(&m) => m,
+                    None => self.initial(g, q, start),
+                }
             };
             if !fresh(mark) {
                 return Ok(None);
             }
             let again = self.marks.contains_key(&q);
-            return Local::build(g, q, mark, now, self.shape, budget, cancel)
-                .map(|l| Some((l, again)));
+            return Local::build(g, q, mark, now, shape, budget, cancel).map(|l| Some((l, again)));
         };
         let mine = f.of(q, s.p_at.is_some());
         if mine.is_empty() {
@@ -2095,6 +2239,51 @@ impl Local {
                 }
             }
             set.sort_unstable();
+            // Fail fast before materializing a component whose missing closure pairs cannot
+            // fit in the run's triple room, u32 row address space, or finite local memory
+            // budget (accounting for spare graph capacity and reclaimable scratch).
+            let mut missing_c = 0usize;
+            for &x in mine {
+                if !self.emits(x) {
+                    continue;
+                }
+                let have = self.out(x);
+                let skip_self = irreflexive
+                    && !sink.g.equiv_plural(self.ids[x as usize])
+                    && set.binary_search(&x).is_ok();
+                let have_self = skip_self && have.binary_search(&x).is_ok();
+                let want = set.len() - usize::from(skip_self);
+                let already = have.len() - usize::from(have_self);
+                missing_c = missing_c
+                    .checked_add(want.saturating_sub(already))
+                    .ok_or(Overflow)?;
+            }
+            if sink
+                .total
+                .checked_add(missing_c)
+                .is_none_or(|total| total > sink.room)
+            {
+                return Err(Overflow.into());
+            }
+            let pending_missing = sink.out.len().checked_add(missing_c).ok_or(Overflow)?;
+            let remaining_rows = (u32::MAX - sink.g.len()) as usize;
+            if pending_missing > remaining_rows {
+                anyhow::bail!(
+                    "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                    sink.g.len(),
+                    pending_missing
+                );
+            }
+            let needed = sink.g.min_retained_growth_bytes(pending_missing);
+            let reclaimable = self
+                ._held
+                .reserved()
+                .saturating_add(work.reserved())
+                .saturating_add(sink.held.reserved())
+                .saturating_add(sink.g.held_credit());
+            sink.budget()
+                .check_fit_after(reclaimable, needed)
+                .map_err(|e| e.with_context(" (closing a transitive relation)".into()))?;
             for &x in mine {
                 if !self.emits(x) {
                     continue;
@@ -2219,7 +2408,7 @@ impl Local {
         let n = self.ids.len();
         let mut poll = Poll::new(cancel);
         // parent, roots, moff, members and fill
-        let _work = Held::try_new(sink.budget(), (n * 5 + 1) * size_of::<u32>())?;
+        let work = Held::try_new(sink.budget(), (n * 5 + 1) * size_of::<u32>())?;
         let mut parent: Vec<u32> = (0..n as u32).collect();
         fn find(parent: &mut [u32], mut x: u32) -> u32 {
             while parent[x as usize] != x {
@@ -2279,6 +2468,53 @@ impl Local {
                 }
             }
         }
+        // Fail fast before emitting any pairs when the exact missing closure exceeds
+        // the inferred-triple room, u32 row address space, or additional retained memory
+        // beyond spare graph capacity (excluding temporary scratch dropped before commit).
+        let mut missing_pairs = 0usize;
+        for class in classes.clone() {
+            let want = class.len() - usize::from(irreflexive);
+            for &x in class {
+                if !self.emits(x) {
+                    continue;
+                }
+                let have = self.out(x);
+                let have_in_want = if irreflexive && have.binary_search(&x).is_ok() {
+                    have.len() - 1
+                } else {
+                    have.len()
+                };
+                missing_pairs = missing_pairs
+                    .checked_add(want.saturating_sub(have_in_want))
+                    .ok_or(Overflow)?;
+            }
+        }
+        if sink
+            .total
+            .checked_add(missing_pairs)
+            .is_none_or(|total| total > sink.room)
+        {
+            return Err(Overflow.into());
+        }
+        let pending_missing = sink.out.len().checked_add(missing_pairs).ok_or(Overflow)?;
+        let remaining_rows = (u32::MAX - sink.g.len()) as usize;
+        if pending_missing > remaining_rows {
+            anyhow::bail!(
+                "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                sink.g.len(),
+                pending_missing
+            );
+        }
+        let needed = sink.g.min_retained_growth_bytes(pending_missing);
+        let reclaimable = self
+            ._held
+            .reserved()
+            .saturating_add(work.reserved())
+            .saturating_add(sink.held.reserved())
+            .saturating_add(sink.g.held_credit());
+        sink.budget()
+            .check_fit_after(reclaimable, needed)
+            .map_err(|e| e.with_context(" (closing a symmetric transitive relation)".into()))?;
         for class in classes {
             poll.tick(1)?;
             // members are in ascending local order, as the adjacency is

@@ -355,3 +355,395 @@ fn base_graphs_growth_after_tombstone_removals_charges_full_tables() {
     drop(held_exact);
     assert_eq!(exact_budget.used(), 0);
 }
+
+/// Guarded symmetric+transitive closure (`prp-symp` + `prp-trp`) produces the exact same
+/// inferred triple set as naive join evaluation (`closure_operators: false`) — 0 missing
+/// triples and 0 extra triples — across mixed symmetric-only, transitive-only, and
+/// symmetric+transitive properties, including literal objects, edges arriving after the
+/// first symmetry certificate, late-derived symmetry, and late-arriving literal edges.
+#[test]
+fn guarded_symmetric_transitive_closure_matches_naive_exactly() {
+    use crate::{Profile, ReasonOptions, infer};
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::collections::BTreeSet;
+
+    let ttl = r#"
+@prefix ex: <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+ex:knows a owl:SymmetricProperty, owl:TransitiveProperty .
+ex:litSymTrp a owl:SymmetricProperty, owl:TransitiveProperty .
+ex:lateLit a owl:SymmetricProperty, owl:TransitiveProperty .
+ex:collab a owl:SymmetricProperty .
+ex:partOf a owl:TransitiveProperty .
+ex:subKnows rdfs:subPropertyOf ex:knows .
+ex:subSubKnows rdfs:subPropertyOf ex:subKnows .
+ex:subLateLit rdfs:subPropertyOf ex:lateLit .
+ex:MySym rdfs:subClassOf owl:SymmetricProperty .
+ex:lateSym a ex:MySym, owl:TransitiveProperty .
+
+# Component 1 (chain of 7 nodes; n6 arrives via subKnows and n7 arrives even later via
+# subSubKnows after ex:knows already received its first symmetry certificate)
+ex:n1 ex:knows ex:n2 .
+ex:n2 ex:knows ex:n3 .
+ex:n3 ex:knows ex:n4 .
+ex:n5 ex:knows ex:n4 .
+ex:n6 ex:subKnows ex:n5 .
+ex:n7 ex:subSubKnows ex:n6 .
+
+# Component 2 (2 nodes)
+ex:a ex:knows ex:b .
+
+# Component 3 (isolated self-loop)
+ex:solo ex:knows ex:solo .
+
+# Symmetric+transitive property with a literal object: prp-symp has notLiteral(?y),
+# so the literal must never become a subject.
+ex:x1 ex:litSymTrp ex:x2 .
+ex:x2 ex:litSymTrp "plain" .
+
+# Symmetric+transitive property that starts literal-free (receives a symmetry certificate)
+# and later receives a literal edge via subPropertyOf.
+ex:ll1 ex:lateLit ex:ll2 .
+ex:ll2 ex:subLateLit "late" .
+
+# Transitive property whose owl:SymmetricProperty type is derived in a later iteration.
+ex:ls1 ex:lateSym ex:ls2 .
+ex:ls2 ex:lateSym ex:ls3 .
+
+# Symmetric-only property (must still be closed by prp-symp)
+ex:c1 ex:collab ex:c2 .
+ex:c2 ex:collab ex:c3 .
+
+# Transitive-only property (must NOT become symmetric)
+ex:p1 ex:partOf ex:p2 .
+ex:p2 ex:partOf ex:p3 .
+"#;
+
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            ttl.as_bytes().to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+
+    // Hold `same_as_compression` fixed across both arms so the differential test
+    // isolates `closure_operators`.
+    let run = |closures: bool| -> BTreeSet<String> {
+        let (triples, _) = infer(
+            store.snapshot(),
+            &Profile::OwlRl,
+            &ReasonOptions {
+                closure_operators: closures,
+                same_as_compression: false,
+                threads: Some(2),
+                ..ReasonOptions::default()
+            },
+        )
+        .unwrap();
+        triples
+            .into_iter()
+            .map(|t| format!("{} {} {}", t.subject, t.predicate, t.object))
+            .collect()
+    };
+
+    let want = run(false);
+    let got = run(true);
+    let missing: Vec<_> = want.difference(&got).take(10).collect();
+    let extra: Vec<_> = got.difference(&want).take(10).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "closure mismatch: missing={missing:?}, extra={extra:?}"
+    );
+
+    // Verify all 7*7 = 49 pairs in component 1 exist (as base or inferred):
+    // Component 1: 49 - 4 base = 45; Component 2: 4 - 1 base = 3; Component 3: 1 - 1 base = 0.
+    let knows_inferred = got
+        .iter()
+        .filter(|s| {
+            s.split_whitespace()
+                .nth(1)
+                .is_some_and(|p| p == "<http://ex.org/knows>")
+        })
+        .count();
+    assert_eq!(knows_inferred, 48);
+    // Late-arriving node n7 must connect symmetrically to n1.
+    assert!(got.contains("<http://ex.org/n1> <http://ex.org/knows> <http://ex.org/n7>"));
+    assert!(got.contains("<http://ex.org/n7> <http://ex.org/knows> <http://ex.org/n1>"));
+    // Late-derived symmetry on ex:lateSym must close all 3*3 = 9 pairs.
+    assert!(got.contains("<http://ex.org/ls3> <http://ex.org/lateSym> <http://ex.org/ls1>"));
+    // Late-arriving literal on ex:lateLit derives ll1->late without making "late" a subject.
+    assert!(got.contains("<http://ex.org/ll1> <http://ex.org/lateLit> \"late\""));
+    assert!(
+        !got.iter()
+            .any(|s| s.starts_with("\"late\" <http://ex.org/lateLit>"))
+    );
+    // Transitive-only ex:partOf must derive p1->p3 but NOT p2->p1.
+    assert!(got.contains("<http://ex.org/p1> <http://ex.org/partOf> <http://ex.org/p3>"));
+    assert!(!got.contains("<http://ex.org/p2> <http://ex.org/partOf> <http://ex.org/p1>"));
+    // Symmetric-only ex:collab must derive c2->c1 and c3->c2 but NOT c1->c3.
+    assert!(got.contains("<http://ex.org/c2> <http://ex.org/collab> <http://ex.org/c1>"));
+    assert!(!got.contains("<http://ex.org/c1> <http://ex.org/collab> <http://ex.org/c3>"));
+    // Literal object must never become subject, while x1->plain IS derived via transitivity.
+    assert!(got.contains("<http://ex.org/x1> <http://ex.org/litSymTrp> \"plain\""));
+    assert!(
+        !got.iter()
+            .any(|s| s.starts_with("\"plain\" <http://ex.org/litSymTrp>"))
+    );
+}
+
+/// A 1-pair closure batch that fits in existing spare row/shard capacity succeeds with
+/// tight headroom (24 bytes for the single buffered triple, strictly below the old
+/// 32-byte preflight) instead of being falsely rejected by memory preflight.
+#[test]
+fn tight_headroom_one_pair_batch_succeeds_in_spare_capacity() {
+    use crate::terms::Terms;
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let q = 7u64;
+
+    // Transitive: 1 -> 2, 2 -> 3 => 1 missing pair (1, q, 3).
+    {
+        let mut g = Graph::with_capacity(64);
+        g.add_batch([[1, q, 2], [2, q, 3]]);
+        // Small limit so `Budget::step == 0` and accounting is byte-exact, with ample
+        // setup room for `Local::scan`'s builder; a ballast then trims headroom right
+        // before `transitive` to `work_bytes + 24` so the preflight sees exactly 24 B.
+        let budget = Budget::new(Some(g.heap_bytes() + 4096));
+        g.set_budget(&budget).unwrap();
+        let mut poll = Poll::new(None);
+        let local = Local::scan(&g, q, g.len(), &budget, &mut poll).unwrap();
+        let n = local.ids.len();
+        let ncomp = 3usize;
+        let work_bytes = n * 4 * size_of::<u32>()
+            + ncomp * (4 * size_of::<u32>() + size_of::<usize>() + size_of::<Vec<u32>>());
+        let ballast_bytes = budget
+            .available()
+            .checked_sub(work_bytes + size_of::<Triple>())
+            .expect("setup budget covers work + 24 B");
+        let _ballast = Held::try_new(&budget, ballast_bytes).unwrap();
+        assert_eq!(budget.available(), work_bytes + size_of::<Triple>());
+
+        let mut sink = Sink::new(&mut g, &budget, 0, 1);
+        local
+            .transitive(q, false, &mut sink, None)
+            .expect("1-pair transitive batch in spare capacity must fit with 24 B headroom");
+        drop(local);
+        assert_eq!(sink.finish().expect("finish fits after scratch drop"), 1);
+        assert!(g.position(&[1, q, 3]).is_some());
+    }
+
+    // Equivalence: 1 -> 2, 1 -> 1, 2 -> 2 => 1 missing pair (2, q, 1).
+    {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let mut g = Graph::with_capacity(64);
+        g.add_batch([[1, q, 2], [1, q, 1], [2, q, 2]]);
+        let budget = Budget::new(Some(g.heap_bytes() + 4096));
+        g.set_budget(&budget).unwrap();
+        let mut poll = Poll::new(None);
+        let local = Local::scan(&g, q, g.len(), &budget, &mut poll).unwrap();
+        let n = local.ids.len();
+        let work_bytes = (n * 5 + 1) * size_of::<u32>();
+        let ballast_bytes = budget
+            .available()
+            .checked_sub(work_bytes + size_of::<Triple>())
+            .expect("setup budget covers work + 24 B");
+        let _ballast = Held::try_new(&budget, ballast_bytes).unwrap();
+        assert_eq!(budget.available(), work_bytes + size_of::<Triple>());
+
+        let mut sink = Sink::new(&mut g, &budget, 0, 1);
+        let ok = local
+            .equivalence(q, false, &terms, &mut sink, None)
+            .expect("1-pair equivalence batch in spare capacity must fit with 24 B headroom");
+        assert!(ok);
+        drop(local);
+        assert_eq!(sink.finish().expect("finish fits after scratch drop"), 1);
+        assert!(g.position(&[2, q, 1]).is_some());
+    }
+}
+
+/// A literal-bearing symmetric+transitive predicate that falls back to directed
+/// transitive closure must not be rescanned on subsequent unrelated rounds, and must
+/// still re-evaluate when it gains a new edge.
+#[test]
+fn literal_bearing_symmetric_transitive_predicate_not_rescanned_on_unrelated_rounds() {
+    use crate::budget::WorkingWarnings;
+    use crate::engine::compile;
+    use crate::parser::parse_rules;
+    use crate::terms::Terms;
+    use oxrdf::{Literal as RdfLiteral, NamedNode, Term};
+    use sparkles_core::store::{Store, StoreOptions};
+
+    let store = Store::in_memory(StoreOptions::default());
+    let budget = Budget::unlimited();
+    let terms = Terms::new_in(store.snapshot(), &budget).unwrap();
+    let rules_src = "
+        [prp-trp: (?p rdf:type owl:TransitiveProperty), (?x ?p ?y), (?y ?p ?z) -> (?x ?p ?z)]
+        [prp-symp: (?p rdf:type owl:SymmetricProperty), (?x ?p ?y), notLiteral(?y) -> (?y ?p ?x)]
+    ";
+    let parsed = parse_rules(rules_src).unwrap();
+    let mut warnings = WorkingWarnings::new(&budget);
+    let rules = compile(&parsed, &terms, &mut warnings).unwrap();
+    let mut closures = Closures::detect(&rules, &terms, None, None)
+        .unwrap()
+        .expect("prp-trp operator detected");
+
+    let id = |iri: &str| {
+        terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+            .unwrap()
+    };
+    let rdf_type = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let owl_sym = id("http://www.w3.org/2002/07/owl#SymmetricProperty");
+    let owl_trp = id("http://www.w3.org/2002/07/owl#TransitiveProperty");
+    let q = id("http://ex.org/litSymTrp");
+    let other = id("http://ex.org/other");
+    let x0 = id("http://ex.org/x0");
+    let x1 = id("http://ex.org/x1");
+    let x2 = id("http://ex.org/x2");
+    let u1 = id("http://ex.org/u1");
+    let u2 = id("http://ex.org/u2");
+    let lit = terms
+        .id_for(&Term::Literal(RdfLiteral::new_simple_literal("plain")))
+        .unwrap();
+
+    let mut g = Graph::try_with_capacity(0, &budget).unwrap();
+    g.add_batch([
+        [q, rdf_type, owl_sym],
+        [q, rdf_type, owl_trp],
+        [x1, q, x2],
+        [x2, q, lit],
+    ]);
+
+    // Round 1: walks `q` once, falls back to directed transitive, derives x1 -> "plain".
+    let s1 = closures
+        .step(
+            &mut g,
+            &terms,
+            &budget,
+            None,
+            (usize::MAX, usize::MAX),
+            &rules,
+        )
+        .unwrap();
+    assert_eq!(s1.added, 1);
+    assert!(g.position(&[x1, q, lit]).is_some());
+    assert!(g.position(&[lit, q, x2]).is_none());
+    let walks_after_round_1 = closures.stats().walks;
+    assert_eq!(walks_after_round_1, 1);
+
+    // Round 2: an unrelated triple arrives; `q` must NOT be rescanned.
+    g.add_batch([[u1, other, u2]]);
+    let s2 = closures
+        .step(
+            &mut g,
+            &terms,
+            &budget,
+            None,
+            (usize::MAX, usize::MAX),
+            &rules,
+        )
+        .unwrap();
+    assert_eq!(s2.added, 0);
+    assert_eq!(
+        closures.stats().walks,
+        walks_after_round_1,
+        "unchanged literal-bearing predicate must not be rescanned on unrelated rounds"
+    );
+
+    // Round 3: `q` gains a new edge x0 -> x1; `q` re-evaluates and derives x0 -> x2 and x0 -> "plain".
+    g.add_batch([[x0, q, x1]]);
+    let s3 = closures
+        .step(
+            &mut g,
+            &terms,
+            &budget,
+            None,
+            (usize::MAX, usize::MAX),
+            &rules,
+        )
+        .unwrap();
+    assert_eq!(s3.added, 2);
+    assert_eq!(closures.stats().walks, walks_after_round_1 + 1);
+    assert!(g.position(&[x0, q, x2]).is_some());
+    assert!(g.position(&[x0, q, lit]).is_some());
+}
+
+/// Quadratic symmetric+transitive closure fails cleanly with `MemoryLimitExceeded`
+/// instead of allocating unboundedly when the closure exceeds `max_memory`.
+#[test]
+fn quadratic_symmetric_transitive_closure_respects_memory_cap() {
+    use crate::{MemoryLimitExceeded, Profile, ReasonOptions, infer};
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    use std::fmt::Write as _;
+
+    // 400-node chain on a symmetric+transitive property -> 160,000 closure pairs
+    // (>= 5.12 MiB minimum derived-tier storage).
+    let mut nt = String::from(
+        "<http://ex.org/knows> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#SymmetricProperty> .\n\
+         <http://ex.org/knows> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#TransitiveProperty> .\n",
+    );
+    for i in 0..399 {
+        writeln!(
+            nt,
+            "<http://ex.org/p{i}> <http://ex.org/knows> <http://ex.org/p{}> .",
+            i + 1
+        )
+        .unwrap();
+    }
+
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            nt.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+
+    // Tight 2 MiB budget must return MemoryLimitExceeded cleanly.
+    let err = infer(
+        store.snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions {
+            max_memory: Some(2 << 20),
+            max_inferred: usize::MAX,
+            threads: Some(2),
+            ..ReasonOptions::default()
+        },
+    )
+    .expect_err("2 MiB cap must refuse 160k-triple symmetric+transitive closure");
+    assert!(
+        err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "expected MemoryLimitExceeded, got: {err:#}"
+    );
+
+    // Ample 256 MiB budget succeeds and produces all 400*400 - 399 = 159,601 inferred knows pairs.
+    let (triples, report) = infer(
+        store.snapshot(),
+        &Profile::OwlRl,
+        &ReasonOptions {
+            max_memory: Some(256 << 20),
+            max_inferred: usize::MAX,
+            threads: Some(2),
+            ..ReasonOptions::default()
+        },
+    )
+    .expect("256 MiB cap must admit 160k-triple closure");
+    assert!(
+        report.peak_bytes <= (256 << 20),
+        "peak_bytes {} exceeded 256 MiB cap",
+        report.peak_bytes
+    );
+    let knows_count = triples
+        .iter()
+        .filter(|t| t.predicate.as_str() == "http://ex.org/knows")
+        .count();
+    assert_eq!(knows_count, 400 * 400 - 399);
+}

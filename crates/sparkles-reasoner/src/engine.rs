@@ -1162,6 +1162,9 @@ pub(crate) struct Eval<'a> {
     /// last non-`sameAs` head triple processed in [`Mode::New`]: already known in `g` or
     /// already in `seen`, so an identical consecutive head is a no-op
     last_head: Option<Triple>,
+    /// predicates already symmetrically closed through `end` for this guarded symmetric
+    /// rule, whose variable-predicate edge scans can be skipped
+    skip_sym: Option<&'a FxHashSet<u64>>,
 }
 
 /// Lookups in the base tier with at most this many facts are remembered by the step that
@@ -1225,6 +1228,7 @@ impl<'a> Eval<'a> {
             ahead_known: 0,
             ahead_eligible: 0,
             last_head: None,
+            skip_sym: None,
             g,
             terms,
             rule,
@@ -1578,6 +1582,13 @@ impl<'a> Eval<'a> {
             Step::Atom { atom, lo, hi } => {
                 let a = &self.rule.atoms[atom];
                 let (s, p, o) = (self.opt(a.s, b), self.opt(a.p, b), self.opt(a.o, b));
+                if first.is_none()
+                    && matches!(a.p, Slot::Var(_))
+                    && let Some(pred) = p
+                    && self.skip_sym.is_some_and(|skip| skip.contains(&pred))
+                {
+                    return;
+                }
                 match first {
                     Some(First::Rows(c)) => self.rows(k, atom, b, c),
                     Some(First::Base(r)) => self.base_facts(k, atom, b, Some(&r), [s, p, o]),
@@ -2474,6 +2485,7 @@ fn split_at<'g>(
     abort: &AtomicBool,
     limits: &Limits,
     items_wanted: usize,
+    skip_sym: Option<&FxHashSet<u64>>,
 ) -> anyhow::Result<Option<(Vec<Item<'g>>, Held)>> {
     let per = r.nvars * 8 + 2 * size_of::<Vec<u64>>();
     type Part = anyhow::Result<Option<(Vec<Vec<u64>>, Held)>>;
@@ -2491,6 +2503,7 @@ fn split_at<'g>(
             &limits.budget,
         );
         ev.set_deadline(limits.deadline);
+        ev.skip_sym = skip_sym;
         ev.collect_at = Some((d, MAX_SPLIT_BINDINGS));
         let mut b: smallvec::SmallVec<[u64; 16]> = smallvec::smallvec![0u64; r.nvars];
         ev.run(0, &mut b, f.clone());
@@ -2557,7 +2570,20 @@ fn split_at<'g>(
         });
         Ok(())
     };
+    let skip_var = steps.get(d).and_then(|step| match step {
+        Step::Atom { atom, .. } => match r.atoms[*atom].p {
+            Slot::Var(v) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    });
     for b in bindings {
+        if let (Some(skip), Some(pv)) = (skip_sym, skip_var)
+            && skip.contains(&b[pv])
+        {
+            held.shrink(per);
+            continue;
+        }
         if !many_at(g, r, steps, d, &b) {
             push(&mut batch, &mut held, b)?;
             if batch.len() >= per_item {
@@ -3270,9 +3296,18 @@ pub(crate) fn run_from_with_dirty(
         let split_min = rayon::current_num_threads().max(1) * 4;
         let columnar_joins = limits.closures && boundary.is_none();
         let list_head_skip = Some([terms.rdf_first, terms.rdf_rest]);
+        let sym_skip = match closures.as_mut() {
+            Some(c) => Some(
+                c.refresh_sym_skip(de, &limits.budget)
+                    .map_err(|e| memory(e, iteration))?,
+            ),
+            None => None,
+        };
         for (ri, p) in &tasks {
             let r = &rules[*ri];
+            let rule_sym_skip = sym_skip.and_then(|m| m.get(ri)).filter(|s| !s.is_empty());
             if columnar_joins
+                && rule_sym_skip.is_none()
                 && let Some(spec) =
                     crate::tier::join::BinaryJoinSpec::detect(gr, r, p, list_head_skip)
             {
@@ -3325,12 +3360,23 @@ pub(crate) fn run_from_with_dirty(
                 // split moves on to later atoms while it gives too few items
                 let mut best = None;
                 for _ in 0..MAX_SPLIT_DEPTH {
-                    let split =
-                        split_at(gr, terms, r, p, *ri, d, &first, &abort, limits, split_min)
-                            .map_err(|e| match BudgetFailure::from_anyhow(&e) {
-                                Some(m) => memory(m, iteration),
-                                None => e,
-                            })?;
+                    let split = split_at(
+                        gr,
+                        terms,
+                        r,
+                        p,
+                        *ri,
+                        d,
+                        &first,
+                        &abort,
+                        limits,
+                        split_min,
+                        rule_sym_skip,
+                    )
+                    .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                        Some(m) => memory(m, iteration),
+                        None => e,
+                    })?;
                     let Some((items, held)) = split else {
                         break;
                     };
@@ -3440,6 +3486,7 @@ pub(crate) fn run_from_with_dirty(
                         &limits.budget,
                     );
                     ev.set_deadline(limits.deadline);
+                    ev.skip_sym = sym_skip.and_then(|m| m.get(&ri)).filter(|s| !s.is_empty());
                     // Facts are immutable until the merge, so this is the same
                     // replay classification used for planning and work splitting.
                     // a replay for list cells fires every instance it finds, since a list

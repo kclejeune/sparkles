@@ -383,7 +383,7 @@ pub(crate) fn derive_for_cache(
         s.dvocab_len = u64::MAX;
         Arc::new(s)
     };
-    let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let mut g = graph::Graph::with_base_in(base.clone(), &budget)?;
     let terms = Terms::new_in(snap.clone(), &budget)?;
@@ -1367,7 +1367,7 @@ pub(crate) fn maintain_bounded(
     opts: &ReasonOptions,
     bounds: DeletionBounds,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
-    let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
     if let Some(f) = check(&kept, &snap, cfg, graphs, changes, opts, &budget)? {
         return Ok(Err(f));
     }
@@ -1426,7 +1426,7 @@ pub(crate) fn maintain_checked(
             (budget, held)
         }
         None => {
-            let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+            let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
             let held = Held::try_new(&budget, kept.heap_bytes())?;
             (budget, held)
         }
