@@ -138,6 +138,9 @@ pub(crate) struct Graph {
     hides: bool,
     /// Union-Find equivalence classes for `owl:sameAs` canonical compression, when active
     equiv: Option<crate::equiv::EquivTable>,
+    /// Compact union-find equivalence components for admitted symmetric+transitive
+    /// OWL-RL object properties, when active.
+    components: Option<crate::predicate_components::PredicateComponents>,
     /// the graph's heap, charged to the run's budget. Returned only after every owned
     /// graph payload above has been destroyed.
     held: Held,
@@ -155,6 +158,7 @@ impl Default for Graph {
             relations: false,
             hides: false,
             equiv: None,
+            components: None,
             base: None,
             tier: Tier::new(0),
             index: shards(),
@@ -201,6 +205,32 @@ impl Graph {
 
     pub(crate) fn take_equiv(&mut self) -> Option<crate::equiv::EquivTable> {
         self.equiv.take()
+    }
+
+    /// Attach or detach compact symmetric+transitive predicate components.
+    pub(crate) fn set_components(
+        &mut self,
+        components: Option<crate::predicate_components::PredicateComponents>,
+    ) {
+        self.components = components;
+    }
+
+    #[inline]
+    pub(crate) fn components(&self) -> Option<&crate::predicate_components::PredicateComponents> {
+        self.components.as_ref()
+    }
+
+    pub(crate) fn take_components(
+        &mut self,
+    ) -> Option<crate::predicate_components::PredicateComponents> {
+        self.components.take()
+    }
+
+    #[inline]
+    pub(crate) fn has_active_components(&self) -> bool {
+        self.components
+            .as_ref()
+            .is_some_and(crate::predicate_components::PredicateComponents::has_active)
     }
 
     #[inline]
@@ -694,6 +724,7 @@ impl Graph {
             relations: false,
             hides: false,
             equiv: None,
+            components: None,
             held,
             #[cfg(test)]
             list_probe: ListProbe::default(),
@@ -1665,15 +1696,31 @@ impl Graph {
                 bits[p / 64] |= 1 << (p % 64);
             }
         }
+        let first_id = self.len();
+        let remaining_ids = (u32::MAX - first_id) as usize;
         let mut before = Vec::with_capacity(words);
         let mut n = 0u32;
         for w in &bits {
             before.push(n);
-            n += w.count_ones();
+            let Some(next_n) = n.checked_add(w.count_ones()) else {
+                drop(outs_held);
+                anyhow::bail!(
+                    "derived tier row id space exhausted: {} + batch exceeds u32::MAX",
+                    first_id
+                );
+            };
+            n = next_n;
         }
         let new = n as usize;
+        if new > remaining_ids {
+            drop(outs_held);
+            anyhow::bail!(
+                "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                first_id,
+                new
+            );
+        }
         let start = self.tier.count();
-        let first_id = self.len();
         // the grown columns and index tables, while the old ones are alive; the columns
         // double at least, as `add_rows` grows them, since the operators merge a closure
         // in batches
@@ -1790,13 +1837,20 @@ impl Graph {
             .copied()
     }
 
+    /// Whether a triple is a fact of either tier, propagating base-tier read errors.
+    pub fn try_contains(&self, t: &Triple) -> anyhow::Result<bool> {
+        if self.position(t).is_some() {
+            return Ok(true);
+        }
+        match self.base.as_ref() {
+            Some(b) => b.contains(t),
+            None => Ok(false),
+        }
+    }
+
     /// Whether a triple is a fact of either tier.
     pub fn contains(&self, t: &Triple) -> bool {
-        self.position(t).is_some()
-            || self
-                .base
-                .as_ref()
-                .is_some_and(|b| b.contains(t).unwrap_or(false))
+        self.try_contains(t).unwrap_or(false)
     }
 
     /// Whether a triple is known: a derived fact, or one a merge found in the base
@@ -2061,15 +2115,15 @@ impl Graph {
         })
     }
 
-    /// Whether `t` is a live fact among ids `< hi`. A fact present in the derived tier at
-    /// row `>= hi` (such as a newly inserted explicit row appended at `start` during
-    /// incremental saturation) did not hold before `hi` even when the new snapshot's base
-    /// tier already holds it.
-    pub fn holds_before(&self, memo: &mut Memo, t: &Triple, hi: u32) -> bool {
+    /// Whether `t` is a live fact among ids `< hi`, propagating base-tier read errors.
+    /// A fact present in the derived tier at row `>= hi` (such as a newly inserted
+    /// explicit row appended at `start` during incremental saturation) did not hold before
+    /// `hi` even when the new snapshot's base tier already holds it.
+    pub fn try_holds_before(&self, memo: &mut Memo, t: &Triple, hi: u32) -> anyhow::Result<bool> {
         let ct;
         let t = if let Some(eq) = &self.equiv {
             if t[1] == eq.same_as_id() {
-                return eq.same_as(t[0], t[2]) && (!eq.irreflexive() || t[0] != t[2]);
+                return Ok(eq.same_as(t[0], t[2]) && (!eq.irreflexive() || t[0] != t[2]));
             }
             ct = eq.canonical(*t);
             &ct
@@ -2077,16 +2131,19 @@ impl Graph {
             t
         };
         match self.position(t) {
-            Some(r) => r < hi,
+            Some(r) => Ok(r < hi),
             None => {
-                self.reads_base(0, hi)
-                    && self
-                        .base
-                        .as_ref()
-                        .is_some_and(|b| b.contains_with(memo, t).unwrap_or(false))
+                if self.reads_base(0, hi)
+                    && let Some(b) = self.base.as_ref()
+                {
+                    b.contains_with(memo, t)
+                } else {
+                    Ok(false)
+                }
             }
         }
     }
+
 
     /// The objects of `(s p ?)` among ids `< hi`, the base tier's first and the derived
     /// ones in id order, so that the earliest derived value comes first whatever order

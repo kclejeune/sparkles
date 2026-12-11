@@ -33,6 +33,66 @@ pub struct InferCommandArgs {
 pub enum InferCmd {
     /// Materialize inferences, optionally checking for inconsistencies afterward
     Run(InferRunArgs),
+    /// Compute derived counts or stream derived N-Triples without writing to the database
+    Export(InferExportArgs),
+}
+
+#[derive(clap::Args)]
+pub struct InferExportArgs {
+    #[arg(long, required = true)]
+    pub loc: PathBuf,
+    /// rdfs (the default), rdfs-simple or owl-rl
+    #[arg(long)]
+    pub profile: Option<String>,
+    #[arg(long)]
+    pub rules: Option<PathBuf>,
+    /// Add a built-in vocabulary's axioms to the rules: geosparql (repeatable)
+    #[arg(long = "vocab", value_name = "NAME")]
+    pub vocab: Vec<String>,
+    /// Also include geo:hasDefaultGeometry for features with exactly one
+    /// geo:hasGeometry
+    #[arg(long)]
+    pub geo_default_geometry: bool,
+    /// A graph whose triples the rules read: `default` or a graph IRI (repeatable;
+    /// default: the default graph). Without input options, a run reads the graphs
+    /// the recorded status names
+    #[arg(long = "data-graph", value_name = "GRAPH")]
+    pub data_graphs: Vec<String>,
+    /// A graph that holds the ontology, read like the data graphs (repeatable)
+    #[arg(long = "ontology-graph", value_name = "GRAPH")]
+    pub ontology_graphs: Vec<String>,
+    /// What to do with owl:imports: `none` or `dataset` (follow them to graphs of the
+    /// database, the default)
+    #[arg(long, value_name = "MODE")]
+    pub imports: Option<String>,
+    /// A Jena location-mapping file (lm:name/lm:altName, lm:prefix/lm:altPrefix) for
+    /// the imports
+    #[arg(long, value_name = "FILE")]
+    pub location_mapping: Option<PathBuf>,
+    /// Threads that the run evaluates rules on (default: all cores)
+    #[arg(long, value_name = "N")]
+    pub threads: Option<usize>,
+    /// The derived triples the run may produce before it fails (0: no limit)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
+    pub max_inferred: usize,
+    /// text or json (for --count-only)
+    #[arg(long, default_value = "text")]
+    pub format: String,
+    /// Run full saturation and report the exact derived triple count without expanding
+    /// quadratic equivalence cliques or writing to the database
+    #[arg(long, conflicts_with = "output", required_unless_present = "output")]
+    pub count_only: bool,
+    /// Stream derived N-Triples to FILE or `-` for stdout without writing to the
+    /// database. Regular files are written atomically via a sibling temporary file and
+    /// renamed; non-regular paths such as FIFOs, `/dev/null`, and devices are streamed
+    /// directly
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        conflicts_with = "count_only",
+        required_unless_present = "count_only"
+    )]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -79,6 +139,46 @@ pub struct InferArgs {
     /// The depth of the trees, with --why (at most 64); deeper nodes are cut
     #[arg(long, value_name = "N", default_value_t = 32)]
     pub max_depth: u32,
+    /// Run full saturation and report the exact derived triple count without expanding
+    /// quadratic equivalence cliques or writing to the database
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "clear",
+            "status",
+            "diff",
+            "query_default",
+            "why",
+            "why_not",
+            "check",
+            "full",
+            "refresh_imports",
+            "export",
+        ]
+    )]
+    pub count_only: bool,
+    /// Stream derived N-Triples to FILE or `-` for stdout without writing to the
+    /// database. Regular files are written atomically via a sibling temporary file and
+    /// renamed; non-regular paths such as FIFOs, `/dev/null`, and devices are streamed
+    /// directly
+    #[arg(
+        long,
+        visible_alias = "output",
+        value_name = "FILE|-",
+        conflicts_with_all = [
+            "clear",
+            "status",
+            "diff",
+            "query_default",
+            "why",
+            "why_not",
+            "check",
+            "full",
+            "refresh_imports",
+            "count_only",
+        ]
+    )]
+    pub export: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -185,9 +285,15 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         source,
         max_trees,
         max_depth,
+        count_only,
+        export,
     } = args;
+    if let Some(InferCmd::Export(export_args)) = cmd {
+        return export_cli(export_args, opts);
+    }
     let (explicit_run, run) = match cmd {
         Some(InferCmd::Run(args)) => (true, args),
+        Some(InferCmd::Export(_)) => unreachable!("handled above"),
         None => (false, run),
     };
     let InferRunArgs {
@@ -217,6 +323,27 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         outbound,
     } = run;
     let loc = loc.context("--loc is required")?;
+    if count_only || export.is_some() {
+        return export_cli(
+            InferExportArgs {
+                loc,
+                profile,
+                rules,
+                vocab,
+                geo_default_geometry,
+                data_graphs,
+                ontology_graphs,
+                imports,
+                location_mapping,
+                threads,
+                max_inferred,
+                format,
+                count_only,
+                output: export,
+            },
+            opts,
+        );
+    }
     use sparkles_reasoner::diagnostics::{self, Closure, DiagnoseOptions};
     if let Some(range) = diff {
         return entailment_diff_cli(
@@ -901,6 +1028,273 @@ fn entailment_diff_cli(
     Ok(())
 }
 
+#[cfg(feature = "reasoning")]
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+#[cfg(feature = "reasoning")]
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+#[cfg(feature = "reasoning")]
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(feature = "reasoning")]
+fn create_sibling_temp(target: &std::path::Path) -> Result<(PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".sparkles-infer-export-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating temporary file {}", tmp.display()));
+            }
+        }
+    }
+    bail!(
+        "could not allocate temporary export file beside {}",
+        target.display()
+    )
+}
+
+#[cfg(feature = "reasoning")]
+fn term_display(t: &oxrdf::Term) -> String {
+    match t {
+        oxrdf::Term::NamedNode(n) => n.as_str().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Read-only `sparkles infer export` / `--count-only` / `--export FILE|-`: runs full
+/// saturation with compact symmetric+transitive components without writing to the store,
+/// reports exact derived counts in `O(N)` RAM, or streams N-Triples directly. Regular file
+/// outputs are written atomically via a sibling temporary file and renamed; non-regular
+/// paths such as FIFOs, `/dev/null`, and devices are streamed directly.
+#[cfg(feature = "reasoning")]
+fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let t_total = Instant::now();
+    let InferExportArgs {
+        loc,
+        profile,
+        rules,
+        vocab,
+        geo_default_geometry,
+        data_graphs,
+        ontology_graphs,
+        imports,
+        location_mapping,
+        threads,
+        max_inferred,
+        format,
+        count_only,
+        output,
+    } = args;
+
+    if !count_only && output.is_none() {
+        bail!("either --count-only or --output FILE|- is required");
+    }
+    if count_only && !matches!(format.as_str(), "text" | "json") {
+        bail!("unknown format '{format}' for --count-only (expected text or json)");
+    }
+    let extras = sparkles_reasoner::Extras::parse(&vocab, geo_default_geometry)?;
+    extras.validate()?;
+    if !loc.join("CURRENT").exists() {
+        bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
+    }
+    let profile = match rules {
+        Some(f) => sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
+        None => {
+            let p = profile.as_deref().unwrap_or("rdfs");
+            p.parse()
+                .map_err(|_| anyhow::anyhow!("unknown profile '{p}'"))?
+        }
+    };
+    let previous = state::read_reasoning_file(&loc);
+    let inputs = match cli_inputs(
+        &data_graphs,
+        &ontology_graphs,
+        imports.as_deref(),
+        location_mapping.as_deref(),
+    )? {
+        Some(i) => i,
+        None => match &previous {
+            Some(p) => p.run_inputs()?,
+            None => Default::default(),
+        },
+    };
+    inputs.validate()?;
+    if inputs.imports == sparkles_reasoner::ImportMode::Fetch {
+        bail!("read-only infer export cannot use --imports fetch; use --imports dataset or none");
+    }
+
+    let db = branch::open_query_db(&loc, opts)?;
+    let snap = db.snapshot();
+    let max_inferred_limit = no_limit_if_zero(max_inferred);
+    let t_reason = Instant::now();
+    let closed = sparkles_reasoner::infer_compressed_with(
+        snap,
+        &profile,
+        &extras,
+        &sparkles_reasoner::ReasonOptions {
+            inputs,
+            threads,
+            max_inferred: max_inferred_limit,
+            ..Default::default()
+        },
+    )?;
+    let reason_ms = t_reason.elapsed().as_millis() as u64;
+    let counts = closed.exact_derived_counts()?;
+    if counts.raw > max_inferred_limit as u128 {
+        return Err(sparkles_reasoner::InferredLimitExceeded {
+            limit: max_inferred_limit,
+            context: " (exporting derived triples)".into(),
+        }
+        .into());
+    }
+
+    let compact_preds: Vec<String> = closed
+        .compact_component_predicates()
+        .iter()
+        .map(term_display)
+        .collect();
+    let compact_components = closed.compact_component_count();
+    let compact_members = closed.compact_member_count();
+    let same_as_classes = closed.equiv_class_count();
+    let same_as_members = closed.equiv_member_count();
+    let report = closed.report();
+
+    if count_only {
+        let total_ms = t_total.elapsed().as_millis() as u64;
+        if format == "json" {
+            let inferred_json = match u64::try_from(counts.valid_rdf) {
+                Ok(n) => serde_json::json!(n),
+                Err(_) => serde_json::json!(counts.valid_rdf.to_string()),
+            };
+            let raw_json = match u64::try_from(counts.raw) {
+                Ok(n) => serde_json::json!(n),
+                Err(_) => serde_json::json!(counts.raw.to_string()),
+            };
+            let j = serde_json::json!({
+                "profile": report.profile,
+                "inferred": inferred_json,
+                "rawInferred": raw_json,
+                "canonicalInferred": closed.canonical_derived_len(),
+                "rules": report.rules,
+                "iterations": report.iterations,
+                "reasonMs": reason_ms,
+                "totalMs": total_ms,
+                "peakBytes": report.peak_bytes,
+                "compactPredicates": compact_preds,
+                "compactComponents": compact_components,
+                "compactMembers": compact_members,
+                "sameAsClasses": same_as_classes,
+                "sameAsMembers": same_as_members,
+            });
+            println!("{}", serde_json::to_string_pretty(&j)?);
+        } else {
+            println!("inferred            {}", counts.valid_rdf);
+            println!("canonical_inferred  {}", closed.canonical_derived_len());
+            println!("rules               {}", report.rules);
+            println!("iterations          {}", report.iterations);
+            println!("reason_ms           {reason_ms}");
+            println!("total_ms            {total_ms}");
+            println!("peak_bytes          {}", report.peak_bytes);
+            if !compact_preds.is_empty() {
+                println!("compact_predicates  {}", compact_preds.join(", "));
+                println!("compact_components  {compact_components}");
+                println!("compact_members     {compact_members}");
+            }
+            if same_as_classes > 0 {
+                println!("same_as_classes     {same_as_classes}");
+                println!("same_as_members     {same_as_members}");
+            }
+        }
+        return Ok(());
+    }
+
+    let target = output.expect("checked above");
+    let emitted = if target.as_os_str() == "-" {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let n = closed.write_derived_ntriples(&mut lock)?;
+        lock.flush()?;
+        n
+    } else {
+        let direct_special = match std::fs::metadata(&target) {
+            Ok(meta) => !meta.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspecting export target {}", target.display()));
+            }
+        };
+        if direct_special {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .with_context(|| format!("opening {}", target.display()))?;
+            let n = closed.write_derived_ntriples(&mut file)?;
+            file.flush()?;
+            n
+        } else {
+            let (tmp_path, mut tmp_file) = create_sibling_temp(&target)?;
+            let mut guard = TempFileGuard::new(tmp_path.clone());
+            let n = closed.write_derived_ntriples(&mut tmp_file)?;
+            tmp_file.flush()?;
+            drop(tmp_file);
+            std::fs::rename(&tmp_path, &target).with_context(|| {
+                format!("renaming {} to {}", tmp_path.display(), target.display())
+            })?;
+            guard.disarm();
+            n
+        }
+    };
+    let total_ms = t_total.elapsed().as_millis() as u64;
+    eprintln!(
+        "{emitted} inferred triples exported ({} rules, reason {} ms, total {} ms, peak {} bytes{})",
+        report.rules,
+        reason_ms,
+        total_ms,
+        report.peak_bytes,
+        if compact_preds.is_empty() {
+            String::new()
+        } else {
+            format!("; compact: {}", compact_preds.join(", "))
+        }
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod infer_cli_tests {
     use super::*;
@@ -961,9 +1355,78 @@ mod infer_cli_tests {
                 assert_eq!(run.checks, ["disjoint-classes", "same-different"]);
                 assert_eq!(run.closure, "none");
 
+                let export_count = Cli::try_parse_from([
+                    "sparkles",
+                    "infer",
+                    "export",
+                    "--loc",
+                    "db",
+                    "--profile",
+                    "owl-rl",
+                    "--count-only",
+                    "--format",
+                    "json",
+                    "--max-inferred",
+                    "0",
+                ])
+                .unwrap();
+                let Cmd::Infer(InferCommandArgs {
+                    cmd: Some(InferCmd::Export(exp)),
+                    ..
+                }) = export_count.cmd
+                else {
+                    panic!("expected export subcommand");
+                };
+                assert_eq!(exp.loc, PathBuf::from("db"));
+                assert_eq!(exp.profile.as_deref(), Some("owl-rl"));
+                assert!(exp.count_only);
+                assert!(exp.output.is_none());
+                assert_eq!(exp.max_inferred, 0);
+
+                let flag_export = Cli::try_parse_from([
+                    "sparkles",
+                    "infer",
+                    "--loc",
+                    "db",
+                    "--profile",
+                    "owl-rl",
+                    "--export",
+                    "-",
+                ])
+                .unwrap();
+                let Cmd::Infer(InferCommandArgs { cmd: None, args }) = flag_export.cmd else {
+                    panic!("expected flag-based export");
+                };
+                assert_eq!(args.export, Some(PathBuf::from("-")));
+                assert!(!args.count_only);
+
                 for (args, expected) in [
                     (&["infer"][..], ErrorKind::MissingRequiredArgument),
                     (&["infer", "run"][..], ErrorKind::MissingRequiredArgument),
+                    (
+                        &["infer", "export", "--loc", "db"][..],
+                        ErrorKind::MissingRequiredArgument,
+                    ),
+                    (
+                        &[
+                            "infer",
+                            "export",
+                            "--loc",
+                            "db",
+                            "--count-only",
+                            "--output",
+                            "out.nt",
+                        ][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--count-only", "--export", "out.nt"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--count-only", "--full"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
                     (
                         &["infer", "run", "--loc", "db", "--justify"][..],
                         ErrorKind::MissingRequiredArgument,
@@ -992,5 +1455,315 @@ mod infer_cli_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn export_cli_count_only_streaming_and_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let ttl = r#"
+@prefix ex: <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:sameTown a owl:SymmetricProperty, owl:TransitiveProperty ;
+    rdfs:domain ex:Person .
+ex:a ex:sameTown ex:b .
+ex:b ex:sameTown ex:c .
+ex:c ex:sameTown ex:d .
+"#;
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                ttl.as_bytes().to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let head_before = store.head_commit().seq;
+        drop(store);
+
+        // 1. --count-only succeeds and writes nothing to the store.
+        export_cli(
+            InferExportArgs {
+                loc: db.clone(),
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: 0,
+                format: "json".into(),
+                count_only: true,
+                output: None,
+            },
+            StoreOptions::default(),
+        )
+        .unwrap();
+
+        // 2. Streaming N-Triples export to file writes atomically and matches exact count.
+        let out_file = dir.path().join("derived.nt");
+        export_cli(
+            InferExportArgs {
+                loc: db.clone(),
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: 0,
+                format: "text".into(),
+                count_only: false,
+                output: Some(out_file.clone()),
+            },
+            StoreOptions::default(),
+        )
+        .unwrap();
+        let exported = std::fs::read_to_string(&out_file).unwrap();
+        let exported_lines: Vec<&str> = exported.lines().collect();
+        // Verify valid N-Triples parse cleanly and match `infer`.
+        let parsed: Vec<oxrdf::Triple> =
+            oxrdfio::RdfParser::from_format(sparkles::io::RdfFormat::NTriples)
+                .for_reader(exported.as_bytes())
+                .map(|r| r.map(|q| oxrdf::Triple::new(q.subject, q.predicate, q.object)))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(parsed.len(), exported_lines.len());
+
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        assert_eq!(
+            store.head_commit().seq,
+            head_before,
+            "export must be read-only"
+        );
+        let (expected, _) = sparkles_reasoner::infer(
+            store.snapshot(),
+            &sparkles_reasoner::Profile::OwlRl,
+            &sparkles_reasoner::ReasonOptions {
+                threads: Some(1),
+                closure_operators: false,
+                same_as_compression: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut got_set: Vec<String> = parsed.iter().map(ToString::to_string).collect();
+        got_set.sort();
+        let mut exp_set: Vec<String> = expected.iter().map(ToString::to_string).collect();
+        exp_set.sort();
+        assert_eq!(got_set, exp_set);
+        let exact = expected.len();
+        drop(store);
+
+        // 3. Preflight --max-inferred fails BEFORE creating output file on exact - 1.
+        let blocked_file = dir.path().join("should_not_exist.nt");
+        let err = export_cli(
+            InferExportArgs {
+                loc: db.clone(),
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: exact - 1,
+                format: "text".into(),
+                count_only: false,
+                output: Some(blocked_file.clone()),
+            },
+            StoreOptions::default(),
+        )
+        .expect_err("exact - 1 must fail preflight");
+        assert!(
+            err.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>()
+                .is_some(),
+            "expected InferredLimitExceeded, got {err:#}"
+        );
+        assert!(
+            !blocked_file.exists(),
+            "output file must not be created when max-inferred preflight fails"
+        );
+        // No leftover temp sibling files.
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".sparkles-infer-export-")
+            })
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
+
+        // 4. Exact --max-inferred succeeds.
+        let exact_file = dir.path().join("exact.nt");
+        export_cli(
+            InferExportArgs {
+                loc: db.clone(),
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: exact,
+                format: "text".into(),
+                count_only: false,
+                output: Some(exact_file.clone()),
+            },
+            StoreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&exact_file).unwrap(), exported);
+
+        // 5. Special non-regular path (`/dev/null`) streams directly without temp+rename.
+        #[cfg(unix)]
+        {
+            export_cli(
+                InferExportArgs {
+                    loc: db.clone(),
+                    profile: Some("owl-rl".into()),
+                    rules: None,
+                    vocab: Vec::new(),
+                    geo_default_geometry: false,
+                    data_graphs: Vec::new(),
+                    ontology_graphs: Vec::new(),
+                    imports: None,
+                    location_mapping: None,
+                    threads: Some(1),
+                    max_inferred: exact,
+                    format: "text".into(),
+                    count_only: false,
+                    output: Some(PathBuf::from("/dev/null")),
+                },
+                StoreOptions::default(),
+            )
+            .expect("streaming export to /dev/null must succeed");
+
+            // 6. Metadata error other than NotFound (parent is a regular file -> NotADirectory)
+            //    must be propagated instead of swallowed.
+            let bad_target = exact_file.join("child.nt");
+            let err = export_cli(
+                InferExportArgs {
+                    loc: db,
+                    profile: Some("owl-rl".into()),
+                    rules: None,
+                    vocab: Vec::new(),
+                    geo_default_geometry: false,
+                    data_graphs: Vec::new(),
+                    ontology_graphs: Vec::new(),
+                    imports: None,
+                    location_mapping: None,
+                    threads: Some(1),
+                    max_inferred: exact,
+                    format: "text".into(),
+                    count_only: false,
+                    output: Some(bad_target),
+                },
+                StoreOptions::default(),
+            )
+            .expect_err("non-NotFound metadata error must propagate");
+            assert!(
+                err.to_string().contains("inspecting export target"),
+                "expected metadata inspection error, got {err:#}"
+            );
+        }
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn export_cli_large_sameas_chain_count_only_and_max_inferred_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sameas_db");
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n",
+        );
+        for i in 0..5_000 {
+            ttl.push_str(&format!("ex:a{i} owl:sameAs ex:a{} .\n", i + 1));
+        }
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                ttl.into_bytes(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        let t0 = std::time::Instant::now();
+        export_cli(
+            InferExportArgs {
+                loc: db.clone(),
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: 0,
+                format: "json".into(),
+                count_only: true,
+                output: None,
+            },
+            StoreOptions::default(),
+        )
+        .expect("--count-only on 5,000-alias sameAs chain must succeed");
+        assert!(
+            t0.elapsed().as_secs() < 15,
+            "--count-only took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let blocked = dir.path().join("blocked.nt");
+        let t1 = std::time::Instant::now();
+        let err = export_cli(
+            InferExportArgs {
+                loc: db,
+                profile: Some("owl-rl".into()),
+                rules: None,
+                vocab: Vec::new(),
+                geo_default_geometry: false,
+                data_graphs: Vec::new(),
+                ontology_graphs: Vec::new(),
+                imports: None,
+                location_mapping: None,
+                threads: Some(1),
+                max_inferred: 1_000,
+                format: "text".into(),
+                count_only: false,
+                output: Some(blocked.clone()),
+            },
+            StoreOptions::default(),
+        )
+        .expect_err("--max-inferred 1000 must reject 25M sameAs closure");
+        assert!(
+            err.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>()
+                .is_some(),
+            "expected InferredLimitExceeded, got {err:#}"
+        );
+        assert!(
+            t1.elapsed().as_secs() < 15,
+            "--max-inferred 1000 rejection took too long: {:?}",
+            t1.elapsed()
+        );
+        assert!(!blocked.exists());
     }
 }

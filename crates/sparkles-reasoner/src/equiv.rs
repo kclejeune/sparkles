@@ -370,13 +370,6 @@ impl EquivTable {
         self.members(x).map_or(1, |m| m.len())
     }
 
-    /// Sorted list of all plural class roots, for deterministic iteration.
-    pub(crate) fn sorted_roots(&self) -> Vec<u64> {
-        let mut roots: Vec<u64> = self.classes.keys().copied().collect();
-        roots.sort_unstable();
-        roots
-    }
-
     /// Budget-charged sorted list of all plural class roots.
     pub(crate) fn try_sorted_roots(
         &self,
@@ -1405,42 +1398,98 @@ impl SameAsSchemaGuard {
 // ====================================================== streaming expansion ===
 
 #[inline]
-fn base_contains(
+fn try_base_contains(
     base: Option<&crate::facts::Base>,
     memo: &mut crate::facts::Memo,
     t: &Triple,
-) -> bool {
+) -> anyhow::Result<bool> {
     let Some(b) = base else {
-        return false;
+        return Ok(false);
     };
     if t.iter()
         .any(|&x| sparkles_core::id::Id(x).tag() == sparkles_core::id::Tag::Local)
     {
-        return false;
+        return Ok(false);
     }
-    b.contains_with(memo, t).unwrap_or(false)
+    b.contains_with(memo, t)
 }
 
-/// Stream every derived triple (excluding asserted base facts and internal declared
-/// relation rows) from `g`, expanding `owl:sameAs` equivalence classes on the fly with
+/// Decode `t` via [`Terms::term_admitted`] and append it to `out`, charging both vector
+/// capacity growth and decoded `Term` bytes to `out_held` before allocation.
+///
+/// Returns `Ok(true)` if a valid RDF triple was decoded and appended, or `Ok(false)` if
+/// `t` is not a valid RDF triple or could not be decoded.
+pub(crate) fn push_decoded_triple_charged(
+    terms: &Terms,
+    budget: &Arc<Budget>,
+    out: &mut Vec<oxrdf::Triple>,
+    out_held: &mut Held,
+    t: Triple,
+) -> anyhow::Result<bool> {
+    let (Some(s), mut s_held) = terms.term_admitted(t[0], budget)? else {
+        return Ok(false);
+    };
+    let (Some(Term::NamedNode(p)), mut p_held) = terms.term_admitted(t[1], budget)? else {
+        return Ok(false);
+    };
+    let (Some(o), mut o_held) = terms.term_admitted(t[2], budget)? else {
+        return Ok(false);
+    };
+    let s = match s {
+        Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+        Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+        Term::Literal(_) | Term::Triple(_) => return Ok(false),
+    };
+    let triple = oxrdf::Triple::new(s, p, o);
+    if out.len() == out.capacity() {
+        let old = out.capacity();
+        let new = (old * 2).max(4);
+        let new_bytes = new
+            .checked_mul(size_of::<oxrdf::Triple>())
+            .ok_or_else(|| budget.overflow())?;
+        out_held.try_grow(new_bytes)?;
+        out.reserve_exact(new - out.len());
+        let actual = out
+            .capacity()
+            .checked_mul(size_of::<oxrdf::Triple>())
+            .ok_or_else(|| budget.overflow())?;
+        if actual > new_bytes {
+            out_held.try_grow(actual - new_bytes)?;
+        }
+        out_held.shrink(old * size_of::<oxrdf::Triple>());
+    }
+    let target = crate::contract::triple_approx_bytes(&triple);
+    let before = out_held.bytes();
+    out_held.try_merge(&mut s_held)?;
+    out_held.try_merge(&mut p_held)?;
+    out_held.try_merge(&mut o_held)?;
+    let merged = out_held.bytes() - before;
+    if target > merged {
+        out_held.try_grow(target - merged)?;
+    } else if merged > target {
+        out_held.shrink(merged - target);
+    }
+    out.push(triple);
+    Ok(true)
+}
+
+/// Stream every non-component derived triple (excluding asserted base facts, internal
+/// declared relation rows, and predicates owned by compact symmetric+transitive
+/// components) from `g`, expanding `owl:sameAs` equivalence classes on the fly with
 /// `O(1)` extra memory and zero deduplication hash tables.
 ///
-/// Disjointness guarantee: because equivalence classes partition the term universe,
-/// distinct canonical triples `(cs, cp, co)` expand to pairwise-disjoint Cartesian
-/// products `[cs] x [cp] x [co]`, and distinct equivalence classes expand to
-/// pairwise-disjoint `owl:sameAs` cliques.
-///
-/// The callback returns `Ok(true)` to continue or `Ok(false)` to stop early.
-/// Returns the number of emitted derived triples.
-pub(crate) fn stream_derived_ids(
+/// Returns `(emitted_count, completed_without_early_stop)`.
+pub(crate) fn stream_non_component_derived_ids(
     g: &crate::graph::Graph,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut sink: impl FnMut(Triple) -> anyhow::Result<bool>,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, bool)> {
     let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
     if is_cancelled() {
         anyhow::bail!("reasoning cancelled");
     }
+    let comps = g.components().filter(|c| !c.is_empty());
+    let owned_by_comp = |p: u64| comps.is_some_and(|c| c.owns_predicate(p));
     let mut count = 0u64;
     let mut ticks = 0usize;
     let mut check_cancel = || -> anyhow::Result<()> {
@@ -1452,20 +1501,22 @@ pub(crate) fn stream_derived_ids(
     };
 
     let Some(eq) = g.equiv().filter(|e| !e.is_empty()) else {
+        let mut stopped = false;
         for t in g.live_facts() {
             check_cancel()?;
-            if crate::ir::lower::is_key(t[1]) {
+            if crate::ir::lower::is_key(t[1]) || owned_by_comp(t[1]) {
                 continue;
             }
             count += 1;
             if !sink(t)? {
+                stopped = true;
                 break;
             }
         }
         if is_cancelled() {
             anyhow::bail!("reasoning cancelled");
         }
-        return Ok(count);
+        return Ok((count, !stopped));
     };
 
     let same_as = eq.same_as_id();
@@ -1473,11 +1524,11 @@ pub(crate) fn stream_derived_ids(
     let mut memo = crate::facts::Memo::default();
     let mut stopped = false;
 
-    // Stream 1: live canonical derived triples in `g` (non-`sameAs`, non-relation).
+    // Stream 1: live canonical derived triples in `g` (non-`sameAs`, non-relation, non-component).
     for t in g.live_facts() {
         check_cancel()?;
         let [cs, cp, co] = t;
-        if crate::ir::lower::is_key(cp) || cp == same_as {
+        if crate::ir::lower::is_key(cp) || cp == same_as || owned_by_comp(cp) {
             continue;
         }
         let ss = eq.members(cs).unwrap_or(std::slice::from_ref(&cs));
@@ -1496,7 +1547,7 @@ pub(crate) fn stream_derived_ids(
                 for &o in os {
                     check_cancel()?;
                     let cand = [s, p, o];
-                    if cand != t && base_contains(base, &mut memo, &cand) {
+                    if cand != t && try_base_contains(base, &mut memo, &cand)? {
                         continue;
                     }
                     count += 1;
@@ -1528,7 +1579,7 @@ pub(crate) fn stream_derived_ids(
                     for &o in os {
                         check_cancel()?;
                         let cand = [s, p, o];
-                        if cand == t || base_contains(Some(b), &mut memo, &cand) {
+                        if cand == t || try_base_contains(Some(b), &mut memo, &cand)? {
                             continue;
                         }
                         count += 1;
@@ -1555,15 +1606,15 @@ pub(crate) fn stream_derived_ids(
             ];
             for (s, p, o, pass) in scans {
                 let mut err: Option<anyhow::Error> = None;
-                let mut scan_ticks = 0usize;
-                b.for_each_with(&mut scan_memo, s, p, o, |t| {
-                    scan_ticks += 1;
-                    if scan_ticks & 0x3FF == 0 && is_cancelled() {
-                        err = Some(anyhow::anyhow!("reasoning cancelled"));
-                        return false;
+                let mut meter = |_| -> anyhow::Result<()> {
+                    if is_cancelled() {
+                        anyhow::bail!("reasoning cancelled");
                     }
+                    Ok(())
+                };
+                b.for_each_with_metered(&mut scan_memo, s, p, o, &mut meter, |t| {
                     let [cs, cp, co] = t;
-                    if cp == same_as {
+                    if cp == same_as || owned_by_comp(cp) {
                         return true;
                     }
                     let keep = match pass {
@@ -1616,7 +1667,7 @@ pub(crate) fn stream_derived_ids(
                     }
                     check_cancel()?;
                     let cand = [x, same_as, y];
-                    if base_contains(base, &mut memo, &cand) {
+                    if try_base_contains(base, &mut memo, &cand)? {
                         continue;
                     }
                     count += 1;
@@ -1633,11 +1684,12 @@ pub(crate) fn stream_derived_ids(
             for x in extra_selfs {
                 check_cancel()?;
                 let cand = [x, same_as, x];
-                if base_contains(base, &mut memo, &cand) {
+                if try_base_contains(base, &mut memo, &cand)? {
                     continue;
                 }
                 count += 1;
                 if !sink(cand)? {
+                    stopped = true;
                     break;
                 }
             }
@@ -1650,16 +1702,438 @@ pub(crate) fn stream_derived_ids(
     if is_cancelled() {
         anyhow::bail!("reasoning cancelled");
     }
+    Ok((count, !stopped))
+}
+
+/// Stream every derived triple (excluding asserted base facts and internal declared
+/// relation rows) from `g`, expanding `owl:sameAs` equivalence classes and compact
+/// symmetric+transitive predicate components on the fly with bounded memory and zero
+/// per-pair deduplication hash tables.
+///
+/// The callback returns `Ok(true)` to continue or `Ok(false)` to stop early.
+/// Returns the number of emitted derived triples.
+pub(crate) fn stream_derived_ids(
+    g: &crate::graph::Graph,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut sink: impl FnMut(Triple) -> anyhow::Result<bool>,
+) -> anyhow::Result<u64> {
+    let (mut count, completed) = stream_non_component_derived_ids(g, cancel, &mut sink)?;
+    if completed
+        && let Some(comps) = g.components()
+        && !comps.is_empty()
+    {
+        let (preds, _preds_held) = comps.try_admitted_predicates(g.budget())?;
+        for p in preds {
+            let Some(comp) = comps.get(p) else {
+                continue;
+            };
+            let (n, cont) = comp.stream_derived_ids(g.base(), g.budget(), cancel, &mut sink)?;
+            count = count.saturating_add(n);
+            if !cont {
+                break;
+            }
+        }
+    }
     Ok(count)
 }
 
-/// Fast lower-cost estimate of expanded derived facts from live canonical rows and
-/// equivalence classes. Note that canonical base rows touching plural roots can expand
-/// additional derived facts beyond this bound; cache admission enforces the exact cap
-/// during streaming collection.
+#[derive(Clone, Copy, Debug)]
+struct ClassCounts {
+    total: u128,
+    valid_s: u128,
+    valid_p: u128,
+    valid_o: u128,
+    valid_so: u128,
+}
+
+/// Compute exact raw and valid-RDF derived triple counts in checked `u128` without
+/// enumerating `owl:sameAs` cliques or expanding compact symmetric+transitive predicate
+/// components.
+pub(crate) fn exact_derived_counts(
+    g: &crate::graph::Graph,
+    terms: &Terms,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<crate::predicate_components::DerivedCounts> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
+    let comps = g.components().filter(|c| !c.is_empty());
+    let owned_by_comp = |p: u64| comps.is_some_and(|c| c.owns_predicate(p));
+
+    let (mut raw, mut valid_rdf) = if let Some(eq) = g.equiv().filter(|e| !e.is_empty()) {
+        let same_as = eq.same_as_id();
+        let irr = eq.irreflexive();
+        let base = g.base();
+        let mut ticks = 0usize;
+        let mut check_cancel = || -> anyhow::Result<()> {
+            ticks += 1;
+            if ticks & 0xFFF == 0 && is_cancelled() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            Ok(())
+        };
+
+        // Precompute per-plural-class member counts by RDF position validity once in O(|plural|).
+        let class_cap = crate::budget::table_capacity(eq.classes.len());
+        let cc_bytes = table_bytes(class_cap, size_of::<(u64, ClassCounts)>());
+        let _cc_held = Held::try_new(g.budget(), cc_bytes)?;
+        let mut class_counts: FxHashMap<u64, ClassCounts> =
+            FxHashMap::with_capacity_and_hasher(eq.classes.len(), Default::default());
+        for (&r, members) in &eq.classes {
+            let mut valid_s = 0u128;
+            let mut valid_p = 0u128;
+            let mut valid_o = 0u128;
+            let mut valid_so = 0u128;
+            for &m in members {
+                check_cancel()?;
+                let k = terms.kind(m);
+                let vs = matches!(k, Kind::Iri | Kind::BNode);
+                let vp = k == Kind::Iri;
+                let vo = k != Kind::Other;
+                if vs {
+                    valid_s += 1;
+                }
+                if vp {
+                    valid_p += 1;
+                }
+                if vo {
+                    valid_o += 1;
+                }
+                if vs && vo {
+                    valid_so += 1;
+                }
+            }
+            class_counts.insert(
+                r,
+                ClassCounts {
+                    total: members.len() as u128,
+                    valid_s,
+                    valid_p,
+                    valid_o,
+                    valid_so,
+                },
+            );
+        }
+
+        let term_counts = |x: u64| -> ClassCounts {
+            if let Some(&c) = class_counts.get(&x) {
+                return c;
+            }
+            let k = terms.kind(x);
+            let vs = u128::from(matches!(k, Kind::Iri | Kind::BNode));
+            let vp = u128::from(k == Kind::Iri);
+            let vo = u128::from(k != Kind::Other);
+            let vso = u128::from(matches!(k, Kind::Iri | Kind::BNode) && k != Kind::Other);
+            ClassCounts {
+                total: 1,
+                valid_s: vs,
+                valid_p: vp,
+                valid_o: vo,
+                valid_so: vso,
+            }
+        };
+
+        let add_product =
+            |add_raw: &mut u128, add_valid: &mut u128, ct: Triple| -> anyhow::Result<()> {
+                let cs = term_counts(ct[0]);
+                let cp = term_counts(ct[1]);
+                let co = term_counts(ct[2]);
+                let raw_p = cs
+                    .total
+                    .checked_mul(cp.total)
+                    .and_then(|n| n.checked_mul(co.total))
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                let valid_p = cs
+                    .valid_s
+                    .checked_mul(cp.valid_p)
+                    .and_then(|n| n.checked_mul(co.valid_o))
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                *add_raw = add_raw
+                    .checked_add(raw_p)
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                *add_valid = add_valid
+                    .checked_add(valid_p)
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                Ok(())
+            };
+
+        let mut add_raw = 0u128;
+        let mut add_valid = 0u128;
+        let mut sub_raw = 0u128;
+        let mut sub_valid = 0u128;
+
+        // Stream 1: arithmetic Cartesian product over live canonical derived triples.
+        for t in g.live_facts() {
+            check_cancel()?;
+            let cp = t[1];
+            if crate::ir::lower::is_key(cp) || cp == same_as || owned_by_comp(cp) {
+                continue;
+            }
+            add_product(&mut add_raw, &mut add_valid, t)?;
+        }
+
+        // Stream 3 (plural classes): arithmetic clique totals Σ k*(k-1) or Σ k^2.
+        let same_as_valid_p = terms.kind(same_as) == Kind::Iri;
+        for c in class_counts.values() {
+            check_cancel()?;
+            let raw_pairs = if irr {
+                c.total.checked_mul(c.total.saturating_sub(1))
+            } else {
+                c.total.checked_mul(c.total)
+            }
+            .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            let valid_pairs = if !same_as_valid_p {
+                0
+            } else if irr {
+                c.valid_s
+                    .checked_mul(c.valid_o)
+                    .and_then(|n| n.checked_sub(c.valid_so))
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?
+            } else {
+                c.valid_s
+                    .checked_mul(c.valid_o)
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?
+            };
+            add_raw = add_raw
+                .checked_add(raw_pairs)
+                .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            add_valid = add_valid
+                .checked_add(valid_pairs)
+                .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+        }
+
+        // Stream 2 additions + base subtractions for Streams 1, 2, and 3 plural classes,
+        // scanning distinct base assertions once (linear scan when plural membership is large,
+        // or tie-broken per-member scan when the store is much larger than plural membership).
+        if !class_counts.is_empty()
+            && let Some(b) = base
+        {
+            let mut scan_memo = crate::facts::Memo::default();
+            let mut probe_memo = crate::facts::Memo::default();
+            let mut meter = |_| -> anyhow::Result<()> {
+                if is_cancelled() {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            };
+            let handle_same_as_base =
+                |b_t: Triple, sub_raw: &mut u128, sub_valid: &mut u128| -> anyhow::Result<()> {
+                    let [x, _, y] = b_t;
+                    if eq.is_plural(x) && eq.rep(x) == eq.rep(y) && !(irr && x == y) {
+                        *sub_raw = sub_raw
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                        if terms.valid(&b_t) {
+                            *sub_valid = sub_valid
+                                .checked_add(1)
+                                .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                        }
+                    }
+                    Ok(())
+                };
+            let mut handle_non_same_as_base = |b_t: Triple,
+                                               add_raw: &mut u128,
+                                               add_valid: &mut u128,
+                                               sub_raw: &mut u128,
+                                               sub_valid: &mut u128|
+             -> anyhow::Result<()> {
+                let ct = eq.canonical(b_t);
+                if ct[1] == same_as || owned_by_comp(ct[1]) {
+                    return Ok(());
+                }
+                let subtract = if b_t == ct && g.position(&ct).is_none() {
+                    add_product(add_raw, add_valid, ct)?;
+                    true
+                } else if g.position(&ct).is_some() {
+                    b_t != ct
+                } else {
+                    try_base_contains(Some(b), &mut probe_memo, &ct)?
+                };
+                if subtract {
+                    *sub_raw = sub_raw
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                    if terms.valid(&b_t) {
+                        *sub_valid = sub_valid
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+                    }
+                }
+                Ok(())
+            };
+
+            if eq.member_count().saturating_mul(8) >= b.len() as usize {
+                let mut err: Option<anyhow::Error> = None;
+                b.for_each_with_metered(&mut scan_memo, None, None, None, &mut meter, |b_t| {
+                    let res = if b_t[1] == same_as {
+                        handle_same_as_base(b_t, &mut sub_raw, &mut sub_valid)
+                    } else if !owned_by_comp(b_t[1])
+                        && (eq.is_plural(b_t[0]) || eq.is_plural(b_t[1]) || eq.is_plural(b_t[2]))
+                    {
+                        handle_non_same_as_base(
+                            b_t,
+                            &mut add_raw,
+                            &mut add_valid,
+                            &mut sub_raw,
+                            &mut sub_valid,
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = res {
+                        err = Some(e);
+                        return false;
+                    }
+                    true
+                })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            } else {
+                let mut err: Option<anyhow::Error> = None;
+                b.for_each_with_metered(
+                    &mut scan_memo,
+                    None,
+                    Some(same_as),
+                    None,
+                    &mut meter,
+                    |b_t| {
+                        if let Err(e) = handle_same_as_base(b_t, &mut sub_raw, &mut sub_valid) {
+                            err = Some(e);
+                            return false;
+                        }
+                        true
+                    },
+                )?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                for members in eq.classes.values() {
+                    for &m in members {
+                        if is_cancelled() {
+                            anyhow::bail!("reasoning cancelled");
+                        }
+                        let scans = [
+                            (Some(m), None, None, 0u8),
+                            (None, Some(m), None, 1u8),
+                            (None, None, Some(m), 2u8),
+                        ];
+                        for (s, p, o, pass) in scans {
+                            b.for_each_with_metered(&mut scan_memo, s, p, o, &mut meter, |b_t| {
+                                if b_t[1] == same_as || owned_by_comp(b_t[1]) {
+                                    return true;
+                                }
+                                let keep = match pass {
+                                    0 => true,
+                                    1 => !eq.is_plural(b_t[0]),
+                                    _ => !eq.is_plural(b_t[0]) && !eq.is_plural(b_t[1]),
+                                };
+                                if !keep {
+                                    return true;
+                                }
+                                if let Err(e) = handle_non_same_as_base(
+                                    b_t,
+                                    &mut add_raw,
+                                    &mut add_valid,
+                                    &mut sub_raw,
+                                    &mut sub_valid,
+                                ) {
+                                    err = Some(e);
+                                    return false;
+                                }
+                                true
+                            })?;
+                            if let Some(e) = err {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+            b.add_scans(scan_memo.scans + probe_memo.scans);
+        }
+
+        // Stream 3 (rule-derived diagonal self-pairs, O(N)).
+        let (extra_selfs, _selfs_held) = eq.try_extra_derived_selfs(g.budget(), &is_cancelled)?;
+        let mut self_memo = crate::facts::Memo::default();
+        for x in extra_selfs {
+            check_cancel()?;
+            let cand = [x, same_as, x];
+            if try_base_contains(base, &mut self_memo, &cand)? {
+                continue;
+            }
+            add_raw = add_raw
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            if terms.valid(&cand) {
+                add_valid = add_valid
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            }
+        }
+        if let Some(b) = base {
+            b.add_scans(self_memo.scans);
+        }
+
+        let raw = add_raw
+            .checked_sub(sub_raw)
+            .ok_or_else(|| anyhow::anyhow!("derived count underflow"))?;
+        let valid_rdf = add_valid
+            .checked_sub(sub_valid)
+            .ok_or_else(|| anyhow::anyhow!("valid derived count underflow"))?;
+        (raw, valid_rdf)
+    } else {
+        let mut raw = 0u128;
+        let mut valid_rdf = 0u128;
+        let mut ticks = 0usize;
+        for t in g.live_facts() {
+            ticks += 1;
+            if ticks & 0xFFF == 0 && is_cancelled() {
+                anyhow::bail!("reasoning cancelled");
+            }
+            if crate::ir::lower::is_key(t[1]) || owned_by_comp(t[1]) {
+                continue;
+            }
+            raw = raw
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            if terms.valid(&t) {
+                valid_rdf = valid_rdf
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+            }
+        }
+        (raw, valid_rdf)
+    };
+
+    if let Some(comps) = comps {
+        let comp_count = comps.exact_derived_count()?;
+        // Strict ingress guard guarantees every component pair is valid RDF.
+        raw = raw
+            .checked_add(comp_count)
+            .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+        valid_rdf = valid_rdf
+            .checked_add(comp_count)
+            .ok_or_else(|| anyhow::anyhow!("derived count overflow"))?;
+    }
+    if is_cancelled() {
+        anyhow::bail!("reasoning cancelled");
+    }
+    Ok(crate::predicate_components::DerivedCounts { raw, valid_rdf })
+}
+
+/// Fast lower-cost estimate of expanded derived facts from live canonical rows,
+/// equivalence classes, and compact predicate components. Note that canonical base rows
+/// touching plural roots can expand additional derived facts beyond this bound; cache
+/// admission enforces the exact cap during streaming collection.
 pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
+    let comp_add: usize = g
+        .components()
+        .and_then(|c| c.exact_derived_count().ok())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let Some(eq) = g.equiv().filter(|e| !e.is_empty()) else {
-        return g.live();
+        return g.live().saturating_add(comp_add);
     };
     let mut total: usize = 0;
     for t in g.live_facts() {
@@ -1686,7 +2160,7 @@ pub(crate) fn derived_count_upper_bound(g: &crate::graph::Graph) -> usize {
     for &r in &eq.derived_self_classes {
         total = total.saturating_add(eq.class_size(r));
     }
-    total
+    total.saturating_add(comp_add)
 }
 
 // ====================================================== CompressedClosure ====
@@ -1730,6 +2204,8 @@ pub struct CompressedClosure {
     pub(crate) same_as_id: u64,
     pub(crate) max_inferred: usize,
     pub(crate) cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Cached exact derived counts so preflight + export never scan twice.
+    pub(crate) cached_counts: std::sync::OnceLock<crate::predicate_components::DerivedCounts>,
     /// Declared last so all graph/term allocations drop before budget credit returns.
     pub(crate) _budget: Arc<Budget>,
 }
@@ -1764,6 +2240,80 @@ impl CompressedClosure {
     /// Whether Union-Find `owl:sameAs` compression was active for this closure.
     pub fn is_compressed(&self) -> bool {
         self.graph.has_equiv()
+    }
+
+    /// Whether compact symmetric+transitive predicate components were active for at least
+    /// one predicate in this closure.
+    pub fn has_compact_components(&self) -> bool {
+        self.graph.components().is_some_and(|c| !c.is_empty())
+    }
+
+    /// Number of active compact symmetric+transitive components across all admitted predicates.
+    pub fn compact_component_count(&self) -> usize {
+        self.graph.components().map_or(
+            0,
+            crate::predicate_components::PredicateComponents::active_component_count,
+        )
+    }
+
+    /// Total number of active member resources across all admitted compact predicates.
+    pub fn compact_member_count(&self) -> usize {
+        self.graph.components().map_or(
+            0,
+            crate::predicate_components::PredicateComponents::active_member_count,
+        )
+    }
+
+    /// Predicates that took the compact symmetric+transitive component path, in sorted ID order.
+    pub fn compact_component_predicates(&self) -> Vec<Term> {
+        let Some(comps) = self.graph.components() else {
+            return Vec::new();
+        };
+        comps
+            .admitted_predicates()
+            .into_iter()
+            .filter_map(|p| self.terms.term(p))
+            .collect()
+    }
+
+    /// Symmetric+transitive candidate predicates that fell back to ordinary evaluation,
+    /// paired with the reason each predicate fell back.
+    pub fn compact_fallback_predicates(&self) -> Vec<(Term, &'static str)> {
+        let Some(comps) = self.graph.components() else {
+            return Vec::new();
+        };
+        comps
+            .fallback_predicates()
+            .iter()
+            .filter_map(|&(p, reason)| self.terms.term(p).map(|t| (t, reason)))
+            .collect()
+    }
+
+    /// Exact raw and valid-RDF derived triple counts in checked `u128` without expanding
+    /// `owl:sameAs` cliques or compact symmetric+transitive predicate components. Cached
+    /// on first successful call so subsequent preflight/export checks avoid recounting.
+    pub fn exact_derived_counts(
+        &self,
+    ) -> anyhow::Result<crate::predicate_components::DerivedCounts> {
+        if self
+            .cancel
+            .as_deref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            anyhow::bail!("reasoning cancelled");
+        }
+        if let Some(&counts) = self.cached_counts.get() {
+            return Ok(counts);
+        }
+        let counts = exact_derived_counts(&self.graph, &self.terms, self.cancel.as_deref())?;
+        let _ = self.cached_counts.set(counts);
+        Ok(counts)
+    }
+
+    /// Exact count of valid RDF derived triples (`Σ |C|^2 - distinct asserted p triples`
+    /// plus ordinary derived triples excluding component-owned predicates) in checked `u128`.
+    pub fn exact_derived_count(&self) -> anyhow::Result<u128> {
+        Ok(self.exact_derived_counts()?.valid_rdf)
     }
 
     fn lookup_existing_id(&self, term: &Term) -> Option<u64> {
@@ -1832,18 +2382,24 @@ impl CompressedClosure {
             return Ok(false);
         };
         if p == self.same_as_id {
-            return Ok(if let Some(eq) = self.graph.equiv() {
-                eq.has_same_as_triple(s, o)
+            return if let Some(eq) = self.graph.equiv() {
+                Ok(eq.has_same_as_triple(s, o))
             } else {
-                self.graph.contains(&[s, self.same_as_id, o])
-            });
+                self.graph.try_contains(&[s, self.same_as_id, o])
+            };
+        }
+        if let Some(comps) = self.graph.components()
+            && comps.owns_predicate(p)
+        {
+            return Ok(comps.contains(p, s, o));
         }
         let canon = self.graph.equiv_canonical([s, p, o]);
-        Ok(self.graph.contains(&canon))
+        self.graph.try_contains(&canon)
     }
 
     /// Query all entailed triples (asserted and derived) matching `(s, p, o)` via
-    /// canonical rewriting and lazy equivalence-class expansion of unbound positions.
+    /// canonical rewriting and lazy equivalence-class / compact-component expansion of
+    /// unbound positions, charging vector growth and decoded terms to the closure's budget.
     pub fn query_pattern(
         &self,
         s: Option<&Term>,
@@ -1851,6 +2407,25 @@ impl CompressedClosure {
         o: Option<&Term>,
     ) -> anyhow::Result<Vec<oxrdf::Triple>> {
         let mut out = Vec::new();
+        let mut out_held = Held::new(&self._budget);
+        self.query_pattern_into(s, p, o, &mut out, &mut out_held)?;
+        drop(out_held);
+        Ok(out)
+    }
+
+    fn query_pattern_into(
+        &self,
+        s: Option<&Term>,
+        p: Option<&Term>,
+        o: Option<&Term>,
+        out: &mut Vec<oxrdf::Triple>,
+        out_held: &mut Held,
+    ) -> anyhow::Result<()> {
+        let cancel = self.cancel.as_deref();
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if is_cancelled() {
+            anyhow::bail!("reasoning cancelled");
+        }
         let resolve = |opt: Option<&Term>| -> Option<Option<u64>> {
             match opt {
                 None => Some(None),
@@ -1858,34 +2433,117 @@ impl CompressedClosure {
             }
         };
         let (Some(sid), Some(pid), Some(oid)) = (resolve(s), resolve(p), resolve(o)) else {
-            return Ok(out);
+            return Ok(());
         };
-        let push_decoded = |out: &mut Vec<oxrdf::Triple>, [si, pi, oi]: Triple| {
-            let (Some(st), Some(Term::NamedNode(pt)), Some(ot)) = (
-                self.terms.term(si),
-                self.terms.term(pi),
-                self.terms.term(oi),
-            ) else {
-                return;
+        let push_decoded =
+            |out: &mut Vec<oxrdf::Triple>, out_held: &mut Held, t: Triple| -> anyhow::Result<()> {
+                let _ = push_decoded_triple_charged(&self.terms, &self._budget, out, out_held, t)?;
+                Ok(())
             };
-            let subj = match st {
-                Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                _ => return,
-            };
-            out.push(oxrdf::Triple::new(subj, pt, ot));
+
+        let comps = self.graph.components().filter(|c| !c.is_empty());
+        let emit_comp_matches = |out: &mut Vec<oxrdf::Triple>,
+                                 out_held: &mut Held,
+                                 p_id: u64,
+                                 comp: &crate::predicate_components::PredicateComponent|
+         -> anyhow::Result<()> {
+            let mut members: Vec<u64> = Vec::new();
+            let mut members_held = Held::new(&self._budget);
+            let mut ticks = 0usize;
+            match (sid, oid) {
+                (Some(x), Some(y)) => {
+                    if comp.contains(x, y) {
+                        push_decoded(out, out_held, [x, p_id, y])?;
+                    }
+                }
+                (Some(x), None) => {
+                    if comp.members(x, &mut members, &mut members_held, cancel)? {
+                        for &y in &members {
+                            ticks += 1;
+                            if ticks & 0x3FF == 0 && is_cancelled() {
+                                anyhow::bail!("reasoning cancelled");
+                            }
+                            push_decoded(out, out_held, [x, p_id, y])?;
+                        }
+                    }
+                }
+                (None, Some(y)) => {
+                    if comp.members(y, &mut members, &mut members_held, cancel)? {
+                        for &x in &members {
+                            ticks += 1;
+                            if ticks & 0x3FF == 0 && is_cancelled() {
+                                anyhow::bail!("reasoning cancelled");
+                            }
+                            push_decoded(out, out_held, [x, p_id, y])?;
+                        }
+                    }
+                }
+                (None, None) => {
+                    let (roots, _roots_held) =
+                        comp.collect_sorted_active_roots(&self._budget, cancel)?;
+                    for root in roots {
+                        comp.collect_sorted_component(
+                            root,
+                            &mut members,
+                            &mut members_held,
+                            cancel,
+                        )?;
+                        for &x in &members {
+                            for &y in &members {
+                                ticks += 1;
+                                if ticks & 0x3FF == 0 && is_cancelled() {
+                                    anyhow::bail!("reasoning cancelled");
+                                }
+                                push_decoded(out, out_held, [x, p_id, y])?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
         };
 
+        // Fast path when predicate is bound to a compact symmetric+transitive predicate.
+        if let (Some(p_id), Some(comps)) = (pid, comps)
+            && let Some(comp) = comps.get(p_id)
+        {
+            emit_comp_matches(out, out_held, p_id, comp)?;
+            return Ok(());
+        }
+
+        let owned_by_comp = |pred: u64| comps.is_some_and(|c| c.owns_predicate(pred));
+
         let Some(eq) = self.graph.equiv() else {
-            // Uncompressed fallback path: query base + derived directly.
+            // Uncompressed fallback path: query base + derived directly (excluding compact preds).
             let mut seen: FxHashSet<Triple> = FxHashSet::default();
+            let mut seen_held = Held::new(&self._budget);
             if let Some(base) = self.graph.base() {
+                let mut err: Option<anyhow::Error> = None;
                 base.for_each(sid, pid, oid, |t| {
-                    if seen.insert(t) {
-                        push_decoded(&mut out, t);
+                    if !owned_by_comp(t[1]) {
+                        match crate::predicate_components::set_insert_charged(
+                            &mut seen,
+                            t,
+                            &mut seen_held,
+                        ) {
+                            Ok(true) => {
+                                if let Err(e) = push_decoded(out, out_held, t) {
+                                    err = Some(e);
+                                    return false;
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                err = Some(e.into());
+                                return false;
+                            }
+                        }
                     }
                     true
                 })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
             }
             for r in self
                 .graph
@@ -1896,18 +2554,34 @@ impl CompressedClosure {
                     continue;
                 }
                 let t = self.graph.triple(r);
-                if crate::ir::lower::is_key(t[1]) {
+                if crate::ir::lower::is_key(t[1]) || owned_by_comp(t[1]) {
                     continue;
                 }
                 if sid.is_none_or(|x| x == t[0])
                     && pid.is_none_or(|x| x == t[1])
                     && oid.is_none_or(|x| x == t[2])
-                    && seen.insert(t)
+                    && crate::predicate_components::set_insert_charged(
+                        &mut seen,
+                        t,
+                        &mut seen_held,
+                    )?
                 {
-                    push_decoded(&mut out, t);
+                    push_decoded(out, out_held, t)?;
                 }
             }
-            return Ok(out);
+            drop(seen);
+            drop(seen_held);
+            if pid.is_none()
+                && let Some(comps) = comps
+            {
+                let (preds, _preds_held) = comps.try_admitted_predicates(&self._budget)?;
+                for p_id in preds {
+                    if let Some(comp) = comps.get(p_id) {
+                        emit_comp_matches(out, out_held, p_id, comp)?;
+                    }
+                }
+            }
+            return Ok(());
         };
 
         // Special fast path when predicate is bound to `owl:sameAs`.
@@ -1915,63 +2589,77 @@ impl CompressedClosure {
             match (sid, oid) {
                 (Some(x), Some(y)) => {
                     if eq.has_same_as_triple(x, y) {
-                        push_decoded(&mut out, [x, self.same_as_id, y]);
+                        push_decoded(out, out_held, [x, self.same_as_id, y])?;
                     }
                 }
                 (Some(x), None) => {
                     if let Some(ms) = eq.members(x) {
                         for &y in ms {
                             if y != x || eq.has_self_triple(x) {
-                                push_decoded(&mut out, [x, self.same_as_id, y]);
+                                push_decoded(out, out_held, [x, self.same_as_id, y])?;
                             }
                         }
                     } else if eq.has_self_triple(x) {
-                        push_decoded(&mut out, [x, self.same_as_id, x]);
+                        push_decoded(out, out_held, [x, self.same_as_id, x])?;
                     }
                 }
                 (None, Some(y)) => {
                     if let Some(ms) = eq.members(y) {
                         for &x in ms {
                             if x != y || eq.has_self_triple(y) {
-                                push_decoded(&mut out, [x, self.same_as_id, y]);
+                                push_decoded(out, out_held, [x, self.same_as_id, y])?;
                             }
                         }
                     } else if eq.has_self_triple(y) {
-                        push_decoded(&mut out, [y, self.same_as_id, y]);
+                        push_decoded(out, out_held, [y, self.same_as_id, y])?;
                     }
                 }
                 (None, None) => {
-                    for r in eq.sorted_roots() {
+                    let (roots, _roots_held) = eq.try_sorted_roots(&self._budget)?;
+                    for r in roots {
                         if let Some(ms) = eq.members(r) {
                             for &x in ms {
                                 for &y in ms {
                                     if x != y {
-                                        push_decoded(&mut out, [x, self.same_as_id, y]);
+                                        push_decoded(out, out_held, [x, self.same_as_id, y])?;
                                     }
                                 }
                             }
                         }
                     }
                     for x in eq.all_self_triples() {
-                        push_decoded(&mut out, [x, self.same_as_id, x]);
+                        push_decoded(out, out_held, [x, self.same_as_id, x])?;
                     }
                 }
             }
-            return Ok(out);
+            return Ok(());
         }
 
-        // Canonical lookup for non-`sameAs` (or unbound predicate) patterns.
+        // Canonical lookup for non-`sameAs`, non-component (or unbound predicate) patterns.
         let cs = sid.map(|x| eq.rep(x));
         let cp = pid.map(|x| eq.rep(x));
         let co = oid.map(|x| eq.rep(x));
         let mut canon_hits: FxHashSet<Triple> = FxHashSet::default();
+        let mut canon_held = Held::new(&self._budget);
         if let Some(base) = self.graph.base() {
+            let mut err: Option<anyhow::Error> = None;
             base.for_each(cs, cp, co, |t| {
-                if self.graph.base_triple_visible(&t) {
-                    canon_hits.insert(t);
+                if !owned_by_comp(t[1])
+                    && self.graph.base_triple_visible(&t)
+                    && let Err(e) = crate::predicate_components::set_insert_charged(
+                        &mut canon_hits,
+                        t,
+                        &mut canon_held,
+                    )
+                {
+                    err = Some(e.into());
+                    return false;
                 }
                 true
             })?;
+            if let Some(e) = err {
+                return Err(e);
+            }
         }
         for r in self
             .graph
@@ -1982,14 +2670,18 @@ impl CompressedClosure {
                 continue;
             }
             let t = self.graph.triple(r);
-            if crate::ir::lower::is_key(t[1]) || t[1] == self.same_as_id {
+            if crate::ir::lower::is_key(t[1]) || t[1] == self.same_as_id || owned_by_comp(t[1]) {
                 continue;
             }
             if cs.is_none_or(|x| x == t[0])
                 && cp.is_none_or(|x| x == t[1])
                 && co.is_none_or(|x| x == t[2])
             {
-                canon_hits.insert(t);
+                crate::predicate_components::set_insert_charged(
+                    &mut canon_hits,
+                    t,
+                    &mut canon_held,
+                )?;
             }
         }
         for [ms, mp, mo] in canon_hits {
@@ -2008,17 +2700,26 @@ impl CompressedClosure {
             for &x in s_slice {
                 for &y in p_slice {
                     for &z in o_slice {
-                        push_decoded(&mut out, [x, y, z]);
+                        push_decoded(out, out_held, [x, y, z])?;
                     }
                 }
             }
         }
-        // If predicate was unbound, also include matching `owl:sameAs` pairs.
+        drop(canon_held);
+        // If predicate was unbound, also include matching `owl:sameAs` and compact component pairs.
         if pid.is_none() {
             let same_term = Term::NamedNode(oxrdf::NamedNode::new_unchecked(OWL_SAME_AS));
-            out.extend(self.query_pattern(s, Some(&same_term), o)?);
+            self.query_pattern_into(s, Some(&same_term), o, out, out_held)?;
+            if let Some(comps) = comps {
+                let (preds, _preds_held) = comps.try_admitted_predicates(&self._budget)?;
+                for p_id in preds {
+                    if let Some(comp) = comps.get(p_id) {
+                        emit_comp_matches(out, out_held, p_id, comp)?;
+                    }
+                }
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Detect `owl:sameAs` inconsistencies (`eq-diff1`, `eq-diff2`, `eq-diff3`) in `O(N)`
@@ -2041,13 +2742,14 @@ impl CompressedClosure {
         let rdf_type = self.lookup_existing_id(&Term::NamedNode(rdf::TYPE.into_owned()));
 
         let rep = |x: u64| self.graph.equiv_rep(x);
-        let same_ids = |a: u64, b: u64| {
+        let same_ids = |a: u64, b: u64| -> anyhow::Result<bool> {
             if let Some(eq) = self.graph.equiv() {
-                eq.same_as(a, b)
+                Ok(eq.same_as(a, b))
+            } else if a == b {
+                Ok(true)
             } else {
-                a == b
-                    || self.graph.contains(&[a, self.same_as_id, b])
-                    || self.graph.contains(&[b, self.same_as_id, a])
+                Ok(self.graph.try_contains(&[a, self.same_as_id, b])?
+                    || self.graph.try_contains(&[b, self.same_as_id, a])?)
             }
         };
 
@@ -2055,15 +2757,26 @@ impl CompressedClosure {
         if let Some(df) = diff_from {
             let mut seen: FxHashSet<(u64, u64)> = FxHashSet::default();
             if let Some(base) = self.graph.base() {
-                base.for_each(None, Some(df), None, |t| {
-                    if same_ids(t[0], t[2])
-                        && seen.insert((rep(t[0]), rep(t[2])))
-                        && let (Some(x), Some(y)) = (self.terms.term(t[0]), self.terms.term(t[2]))
-                    {
-                        conflicts.push(SameAsConflict::DifferentFrom { x, y });
+                let mut err: Option<anyhow::Error> = None;
+                base.for_each(None, Some(df), None, |t| match same_ids(t[0], t[2]) {
+                    Ok(true) => {
+                        if seen.insert((rep(t[0]), rep(t[2])))
+                            && let (Some(x), Some(y)) =
+                                (self.terms.term(t[0]), self.terms.term(t[2]))
+                        {
+                            conflicts.push(SameAsConflict::DifferentFrom { x, y });
+                        }
+                        true
                     }
-                    true
+                    Ok(false) => true,
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
                 })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
             }
             for r in self
                 .graph
@@ -2075,7 +2788,7 @@ impl CompressedClosure {
                 }
                 let t = self.graph.triple(r);
                 if t[1] == df
-                    && same_ids(t[0], t[2])
+                    && same_ids(t[0], t[2])?
                     && seen.insert((rep(t[0]), rep(t[2])))
                     && let (Some(x), Some(y)) = (self.terms.term(t[0]), self.terms.term(t[2]))
                 {
@@ -2277,11 +2990,15 @@ impl CompressedClosure {
             if !self.terms.valid(&t) {
                 return Ok(true);
             }
-            let (Some(s), Some(Term::NamedNode(p)), Some(o)) = (
-                self.terms.term(t[0]),
-                self.terms.term(t[1]),
-                self.terms.term(t[2]),
-            ) else {
+            let (Some(s), _s_held) = self.terms.term_admitted(t[0], &self._budget)? else {
+                return Ok(true);
+            };
+            let (Some(Term::NamedNode(p)), _p_held) =
+                self.terms.term_admitted(t[1], &self._budget)?
+            else {
+                return Ok(true);
+            };
+            let (Some(o), _o_held) = self.terms.term_admitted(t[2], &self._budget)? else {
                 return Ok(true);
             };
             let s = match s {
@@ -2295,43 +3012,128 @@ impl CompressedClosure {
         Ok(emitted)
     }
 
+    /// Stream every valid RDF derived triple as N-Triples directly into `writer` with
+    /// bounded memory, preflighting `max_inferred` before emitting the first byte and
+    /// caching escaped lexical encodings of compact component members under budget.
+    pub fn write_derived_ntriples<W: std::io::Write>(&self, writer: W) -> anyhow::Result<u64> {
+        const EXPORT_BUF_BYTES: usize = 256 * 1024;
+        let counts = self.exact_derived_counts()?;
+        if counts.raw > self.max_inferred as u128 {
+            return Err(crate::InferredLimitExceeded {
+                limit: self.max_inferred,
+                context: " (exporting derived triples)".into(),
+            }
+            .into());
+        }
+        let _buf_held = Held::try_new(&self._budget, EXPORT_BUF_BYTES)?;
+        let mut buf = std::io::BufWriter::with_capacity(EXPORT_BUF_BYTES, writer);
+        let mut emitted = 0u64;
+        {
+            let mut ser = oxttl::NTriplesSerializer::new().for_writer(&mut buf);
+            stream_non_component_derived_ids(&self.graph, self.cancel.as_deref(), |t| {
+                if !self.terms.valid(&t) {
+                    return Ok(true);
+                }
+                let (Some(s), _s_held) = self.terms.term_admitted(t[0], &self._budget)? else {
+                    return Ok(true);
+                };
+                let (Some(Term::NamedNode(p)), _p_held) =
+                    self.terms.term_admitted(t[1], &self._budget)?
+                else {
+                    return Ok(true);
+                };
+                let (Some(o), _o_held) = self.terms.term_admitted(t[2], &self._budget)? else {
+                    return Ok(true);
+                };
+                let s = match s {
+                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                    Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+                    Term::Literal(_) | Term::Triple(_) => return Ok(true),
+                };
+                ser.serialize_triple(oxrdf::TripleRef::new(s.as_ref(), p.as_ref(), o.as_ref()))?;
+                emitted += 1;
+                Ok(true)
+            })?;
+        }
+        if let Some(comps) = self.graph.components()
+            && !comps.is_empty()
+        {
+            let (preds, _preds_held) = comps.try_admitted_predicates(&self._budget)?;
+            for p in preds {
+                let Some(comp) = comps.get(p) else {
+                    continue;
+                };
+                let n = comp.write_derived_ntriples(
+                    self.graph.base(),
+                    &self.terms,
+                    &self._budget,
+                    self.cancel.as_deref(),
+                    &mut buf,
+                )?;
+                emitted = emitted.saturating_add(n);
+            }
+        }
+        std::io::Write::flush(&mut buf)?;
+        drop(buf);
+        drop(_buf_held);
+        Ok(emitted)
+    }
+
     /// Materialize all valid RDF derived triples into a `Vec<Triple>`, enforcing the
-    /// [`crate::ReasonOptions::max_inferred`] cap and cancellation flag captured at
-    /// [`crate::infer_compressed`] time.
+    /// [`crate::ReasonOptions::max_inferred`] cap, memory budget preflight, charged vector
+    /// and term decoding, and cancellation flag captured at [`crate::infer_compressed`] time.
     ///
-    /// For huge `owl:sameAs` cliques, prefer [`entails`](Self::entails),
-    /// [`query_pattern`](Self::query_pattern), [`check_sameas_inconsistencies`](Self::check_sameas_inconsistencies),
+    /// For huge `owl:sameAs` or symmetric+transitive cliques, prefer [`entails`](Self::entails),
+    /// [`query_pattern`](Self::query_pattern), [`exact_derived_count`](Self::exact_derived_count),
+    /// [`write_derived_ntriples`](Self::write_derived_ntriples),
+    /// [`check_sameas_inconsistencies`](Self::check_sameas_inconsistencies),
     /// or [`stream_derived`](Self::stream_derived).
     pub fn expand_derived(&self) -> anyhow::Result<Vec<oxrdf::Triple>> {
+        let counts = self.exact_derived_counts()?;
+        if counts.raw > self.max_inferred as u128 {
+            return Err(crate::InferredLimitExceeded {
+                limit: self.max_inferred,
+                context: " (expanding compressed equivalence classes)".into(),
+            }
+            .into());
+        }
+        let Some(min_bytes) = crate::predicate_components::checked_vec_layout_bytes(
+            counts.valid_rdf,
+            size_of::<oxrdf::Triple>(),
+        ) else {
+            anyhow::bail!(
+                "derived triple vector layout overflow for {} triples",
+                counts.valid_rdf
+            );
+        };
+        self._budget
+            .check_fit_after(0, min_bytes)
+            .map_err(|e| e.with_context(" (expanding compressed closure)".into()))?;
         let mut out = Vec::new();
+        let mut out_held = Held::new(&self._budget);
         let mut raw_seen = 0usize;
         stream_derived_ids(&self.graph, self.cancel.as_deref(), |t| {
             raw_seen += 1;
             if raw_seen > self.max_inferred {
                 return Err(crate::InferredLimitExceeded {
                     limit: self.max_inferred,
-                    context: " (expanding owl:sameAs equivalence classes)".into(),
+                    context: " (expanding compressed equivalence classes)".into(),
                 }
                 .into());
             }
             if !self.terms.valid(&t) {
                 return Ok(true);
             }
-            let (Some(s), Some(Term::NamedNode(p)), Some(o)) = (
-                self.terms.term(t[0]),
-                self.terms.term(t[1]),
-                self.terms.term(t[2]),
-            ) else {
-                return Ok(true);
-            };
-            let s = match s {
-                Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                Term::Literal(_) | Term::Triple(_) => return Ok(true),
-            };
-            out.push(oxrdf::Triple::new(s, p, o));
+            let _ = push_decoded_triple_charged(
+                &self.terms,
+                &self._budget,
+                &mut out,
+                &mut out_held,
+                t,
+            )?;
             Ok(true)
         })?;
+        drop(out_held);
         Ok(out)
     }
 }

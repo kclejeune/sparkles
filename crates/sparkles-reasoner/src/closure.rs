@@ -1049,18 +1049,20 @@ impl Closures {
         }))
     }
 
-    /// Refresh and return the reusable, budget-charged map from guarded-symmetric rule
-    /// index to predicates already symmetrically closed through row `de` by paired
-    /// symmetric+transitive equivalence closure.
+    /// Refresh and return the reusable, budget-charged map from rule index to predicates
+    /// skipped through row `de` by paired symmetric+transitive equivalence closure or owned
+    /// by compact symmetric+transitive predicate components.
     pub(crate) fn refresh_sym_skip(
         &mut self,
         de: u32,
+        components: Option<&crate::predicate_components::PredicateComponents>,
         budget: &Arc<Budget>,
     ) -> Result<&FxHashMap<usize, FxHashSet<u64>>, BudgetFailure> {
         for set in self.sym_skip.values_mut() {
             set.clear();
         }
-        if self.sym_closed.is_empty() {
+        let has_comps = components.is_some_and(|c| !c.is_empty());
+        if self.sym_closed.is_empty() && !has_comps {
             return Ok(&self.sym_skip);
         }
         let held = self.sym_skip_held.get_or_insert_with(|| Held::new(budget));
@@ -1071,6 +1073,18 @@ impl Closures {
                 reserve_map_one(&mut self.sym_skip, &ri, held)?;
                 let set = self.sym_skip.entry(ri).or_default();
                 insert_set_one(set, q, held)?;
+            }
+        }
+        if let Some(comps) = components
+            && !comps.is_empty()
+        {
+            let (admitted, _admitted_held) = comps.try_admitted_predicates(budget)?;
+            for &ri in comps.skip_rules() {
+                reserve_map_one(&mut self.sym_skip, &ri, held)?;
+                let set = self.sym_skip.entry(ri).or_default();
+                for &q in &admitted {
+                    insert_set_one(set, q, held)?;
+                }
             }
         }
         Ok(&self.sym_skip)
@@ -1236,11 +1250,19 @@ impl Closures {
                     break;
                 }
                 poll.tick(1)?;
-                let sym_match = op.guarded_sym.and_then(|(sgp, sgo, not_lit_y, sym_ri)| {
-                    let mut memo = Memo::default();
-                    g.holds_before(&mut memo, &[q, sgp, sgo], now)
-                        .then_some((not_lit_y, sym_ri))
-                });
+                if matches!(op.over, Over::Guarded(..))
+                    && g.components().is_some_and(|c| c.owns_predicate(q))
+                {
+                    continue;
+                }
+                let sym_match = match op.guarded_sym {
+                    Some((sgp, sgo, not_lit_y, sym_ri)) => {
+                        let mut memo = Memo::default();
+                        g.try_holds_before(&mut memo, &[q, sgp, sgo], now)?
+                            .then_some((not_lit_y, sym_ri))
+                    }
+                    None => None,
+                };
                 let prev_sym =
                     sym_match.and_then(|(_, sym_ri)| self.sym_closed.get(&(sym_ri, q)).copied());
                 let (build_shape, force_full, allow_equiv) = match (sym_match, prev_sym) {
@@ -1612,24 +1634,26 @@ impl Op {
     /// The mark of a predicate the operator has not closed in this run: the facts
     /// before `start` are closed under the rules, the guard and the constant atoms of an
     /// adorned copy included.
-    fn initial(&self, g: &Graph, q: u64, start: Option<u32>) -> u32 {
+    fn initial(&self, g: &Graph, q: u64, start: Option<u32>) -> anyhow::Result<u32> {
         let Some(st) = start else {
-            return 0;
+            return Ok(0);
         };
         let mut memo = Memo::default();
-        if !self.conds.iter().all(|c| g.holds_before(&mut memo, c, st)) {
-            return 0;
+        for c in &self.conds {
+            if !g.try_holds_before(&mut memo, c, st)? {
+                return Ok(0);
+            }
         }
-        match self.over {
+        Ok(match self.over {
             Over::Fixed(_) => st,
             Over::Guarded(gp, go) => {
-                if g.holds_before(&mut memo, &[q, gp, go], st) {
+                if g.try_holds_before(&mut memo, &[q, gp, go], st)? {
                     st
                 } else {
                     0
                 }
             }
-        }
+        })
     }
 
     /// The graph of predicate `q` that the operator closes in this step, or `None` when
@@ -1655,8 +1679,10 @@ impl Op {
     ) -> anyhow::Result<Option<(Local, bool)>> {
         if !self.conds.is_empty() {
             let mut memo = Memo::default();
-            if !self.conds.iter().all(|c| g.holds_before(&mut memo, c, now)) {
-                return Ok(None);
+            for c in &self.conds {
+                if !g.try_holds_before(&mut memo, c, now)? {
+                    return Ok(None);
+                }
             }
         }
         // a transitive operator has nothing to add to a relation closed as a whole
@@ -1670,7 +1696,7 @@ impl Op {
             } else {
                 match self.marks.get(&q) {
                     Some(&m) => m,
-                    None => self.initial(g, q, start),
+                    None => self.initial(g, q, start)?,
                 }
             };
             if !fresh(mark) {
@@ -1689,7 +1715,7 @@ impl Op {
                 let mark = match self.marks.get(&q) {
                     Some(&m) => m,
                     None if start.is_some_and(|st| mine.iter().any(|r| r.1 < st)) => {
-                        self.initial(g, q, start)
+                        self.initial(g, q, start)?
                     }
                     None => 0,
                 };
@@ -1702,7 +1728,7 @@ impl Op {
             Some((_, dir)) => {
                 let mark = match self.marks.get(&q) {
                     Some(&m) => m,
-                    None => self.initial(g, q, start),
+                    None => self.initial(g, q, start)?,
                 };
                 let mm = s.mm.or(start).unwrap_or(0);
                 let all = fresh(mark);

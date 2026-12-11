@@ -43,6 +43,7 @@ mod lookups;
 mod maintain;
 pub mod parser;
 mod pool;
+mod predicate_components;
 pub mod qlrewrite;
 pub mod query;
 mod reuse;
@@ -68,6 +69,7 @@ pub use parser::{
     BuiltinCall, Clause, Direction, Node, RelationAtom, Rule, RuleParseError, TriplePattern,
     owl_program, parse_rules, rules_text, uses_program,
 };
+pub use predicate_components::DerivedCounts;
 pub use sparkles_budget::ParentHandle;
 
 use anyhow::Context as _;
@@ -266,6 +268,14 @@ pub struct ReasonOptions {
     /// and measurements.
     #[doc(hidden)]
     pub same_as_compression: bool,
+    /// Keep eligible OWL 2 RL symmetric+transitive object properties as compact
+    /// union-find equivalence components rather than materializing quadratic cliques in
+    /// the derived tier. `true` by default (active only on the built-in OWL-RL profile
+    /// when [`closure_operators`](Self::closure_operators) is `true` and no custom rules,
+    /// extras, demand, or witnesses are active). `false` falls back to explicit Wave C
+    /// equivalence closure, for differential tests and measurements.
+    #[doc(hidden)]
+    pub compact_sym_trans: bool,
     /// Order the bodies of rules with three or more atoms from sampled bindings where
     /// the sample makes an order at least twice as cheap as the greedy planner's
     /// (spec F23, roadmap item 939). `true` by default. `false` keeps the greedy
@@ -311,6 +321,7 @@ impl Default for ReasonOptions {
             pool: None,
             closure_operators: true,
             same_as_compression: true,
+            compact_sym_trans: true,
             sampled_planning: true,
             witnesses: None,
             inferred_change: false,
@@ -333,6 +344,7 @@ impl fmt::Debug for ReasonOptions {
             .field("pool", &self.pool.as_ref().map(|p| p.threads()))
             .field("closure_operators", &self.closure_operators)
             .field("same_as_compression", &self.same_as_compression)
+            .field("compact_sym_trans", &self.compact_sym_trans)
             .field("sampled_planning", &self.sampled_planning)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
@@ -630,10 +642,23 @@ fn derive_here(
         relations: crate::engine::RelationRows::Bounded,
     };
     let mut same_as_compression = opts.same_as_compression && limits.closures;
+    let mut compact_sym_trans = matches!(profile, Profile::OwlRl)
+        && extras.is_empty()
+        && limits.closures
+        && opts.compact_sym_trans
+        && opts.analysis.is_none()
+        && opts.witnesses.is_none();
+    let mut disabled_compact_preds: FxHashSet<u64> = FxHashSet::default();
+    let mut compact_fallbacks: Vec<(u64, &'static str)> = Vec::new();
+    let mut compact_restart_held = Held::new(&budget);
     progress(opts, 0.1, "reasoning");
     let out = loop {
         let origin = engine::Origin {
             same_as_compression: Some(same_as_compression),
+            compact_sym_trans: compact_sym_trans.then_some(engine::CompactSymTrans {
+                disabled: &disabled_compact_preds,
+                prior_fallbacks: &compact_fallbacks,
+            }),
             ..engine::Origin::default()
         };
         match engine::run_from(&mut g, &compiled, &terms, &limits, None, None, origin) {
@@ -644,6 +669,7 @@ fn derive_here(
                 tracing::debug!("{e}");
                 limits.closures = false;
                 same_as_compression = false;
+                compact_sym_trans = false;
                 drop(g);
                 g = graph::Graph::with_base_in(base.clone(), &budget)?;
                 if relations {
@@ -665,9 +691,43 @@ fn derive_here(
                     g.try_add_batch(d.0.iter().copied())?;
                 }
             }
+            Err(e)
+                if compact_sym_trans
+                    && e.is::<predicate_components::RestartPredicateComponent>() =>
+            {
+                let restart = e
+                    .downcast_ref::<predicate_components::RestartPredicateComponent>()
+                    .expect("checked type");
+                tracing::debug!("{restart}");
+                if predicate_components::set_insert_charged(
+                    &mut disabled_compact_preds,
+                    restart.predicate,
+                    &mut compact_restart_held,
+                )? {
+                    predicate_components::push_charged(
+                        &mut compact_fallbacks,
+                        (restart.predicate, restart.reason),
+                        &mut compact_restart_held,
+                    )?;
+                } else {
+                    // Defensive bound against any unexpected repeat restart on the same predicate.
+                    compact_sym_trans = false;
+                }
+                drop(g);
+                g = graph::Graph::with_base_in(base.clone(), &budget)?;
+                if relations {
+                    g.set_relations();
+                }
+                if let Some(d) = &defaults {
+                    g.try_add_batch(d.0.iter().copied())?;
+                }
+            }
             r => break r?,
         }
     };
+    drop(disabled_compact_preds);
+    drop(compact_fallbacks);
+    drop(compact_restart_held);
     budget.check_peak()?;
     let rules = compiled.len();
     let relation_part = match compiled {
@@ -2058,9 +2118,14 @@ impl Derivation {
         self.terms.valid(t)
     }
 
+    /// Exact raw and valid-RDF derived counts without expanding compact components.
+    fn exact_derived_counts(&self, cancel: Option<&AtomicBool>) -> anyhow::Result<DerivedCounts> {
+        equiv::exact_derived_counts(&self.graph, &self.terms, cancel)
+    }
+
     /// Upper bound on the number of derived facts (expanded when compressed).
     fn closure_len(&self) -> usize {
-        if self.graph.equiv().is_some_and(|e| !e.is_empty()) {
+        if self.graph.equiv().is_some_and(|e| !e.is_empty()) || self.graph.has_active_components() {
             equiv::derived_count_upper_bound(&self.graph)
         } else {
             self.graph.derived_len()
@@ -2111,7 +2176,45 @@ impl Derivation {
         let Some(base) = graph.base_arc() else {
             anyhow::bail!("a derivation without a base tier");
         };
-        if graph.equiv().is_some_and(|e| !e.is_empty()) {
+        if graph.equiv().is_some_and(|e| !e.is_empty()) || graph.has_active_components() {
+            let counts = equiv::exact_derived_counts(&graph, &terms, cancel)?;
+            if let Some(limit) = max_inferred
+                && counts.raw > limit as u128
+            {
+                return Err(InferredLimitExceeded {
+                    limit,
+                    context: " (expanding compressed equivalence classes)".into(),
+                }
+                .into());
+            }
+            if let Some(cap) = cache_limit
+                && counts.raw > cap as u128
+            {
+                return Ok(None);
+            }
+            let offset = base.len().max(1);
+            let max_derived_rows = u32::MAX as u128 - offset as u128;
+            let expanded_bytes =
+                predicate_components::checked_vec_layout_bytes(counts.raw, size_of::<[u64; 3]>());
+            if counts.raw > max_derived_rows || expanded_bytes.is_none() {
+                if cache_limit.is_some() {
+                    return Ok(None);
+                }
+                if counts.raw > max_derived_rows {
+                    anyhow::bail!(
+                        "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                        offset,
+                        counts.raw
+                    );
+                }
+                anyhow::bail!(
+                    "derived closure staging buffer layout overflow for {} triples",
+                    counts.raw
+                );
+            }
+            budget
+                .check_fit_after(0, expanded_bytes.expect("checked above"))
+                .map_err(|e| e.with_context(" (expanding compressed closure)".into()))?;
             let mut expanded: Vec<[u64; 3]> = Vec::new();
             let mut exp_held = Held::new(&budget);
             let mut over_cache = false;
@@ -2122,7 +2225,7 @@ impl Derivation {
                 {
                     return Err(InferredLimitExceeded {
                         limit,
-                        context: " (expanding owl:sameAs equivalence classes)".into(),
+                        context: " (expanding compressed equivalence classes)".into(),
                     }
                     .into());
                 }
@@ -2184,6 +2287,7 @@ impl Derivation {
                 return Ok(None);
             }
             graph.take_equiv();
+            graph.take_components();
         }
         let mut c = incremental::Closure::new(graph, terms)?;
         if let Some((d, _held)) = defaults {
@@ -4445,7 +4549,8 @@ fn write_full(
     mut generalized_out: Option<(&mut FxHashSet<[u64; 3]>, &mut Held)>,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
-    let compressed_non_empty = d.graph.equiv().is_some_and(|e| !e.is_empty());
+    let compressed_non_empty =
+        d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components();
     let needs_dedup = d.terms.has_local_blank_nodes();
     // existing inferred graph
     let old_graph = snap.lookup_iri(INFERRED_GRAPH);
@@ -4457,6 +4562,27 @@ fn write_full(
     // Stream valid derived triples directly into a single `[Id; 4]` staging buffer charged
     // to `d.budget`, avoiding separate `old` / `new_triples` / `new_set` / `old_set` copies.
     let quad = size_of::<[Id; 4]>();
+    if compressed_non_empty {
+        let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
+        if counts.raw > opts.max_inferred as u128 {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding compressed equivalence classes)".into(),
+            }
+            .into());
+        }
+        let Some(min_bytes) =
+            predicate_components::checked_vec_layout_bytes(counts.valid_rdf, quad)
+        else {
+            anyhow::bail!(
+                "inferred quad staging buffer layout overflow for {} triples",
+                counts.valid_rdf
+            );
+        };
+        d.budget
+            .check_fit_after(0, min_bytes)
+            .map_err(|e| e.with_context(" (writing the inferred graph)".into()))?;
+    }
     let n = if compressed_non_empty {
         0
     } else {
@@ -5544,6 +5670,27 @@ pub(crate) fn infer_with_exec(
     let resolved = inputs::resolve(&snap, &opts.inputs);
     let ids = resolved.ids(&snap);
     let d = derive(exec, snap, profile, extras, &ids, opts)?;
+    if d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components() {
+        let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
+        if counts.raw > opts.max_inferred as u128 {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding compressed equivalence classes)".into(),
+            }
+            .into());
+        }
+        let Some(min_bytes) =
+            predicate_components::checked_vec_layout_bytes(counts.valid_rdf, size_of::<Triple>())
+        else {
+            anyhow::bail!(
+                "derived triple vector layout overflow for {} triples",
+                counts.valid_rdf
+            );
+        };
+        d.budget
+            .check_fit_after(0, min_bytes)
+            .map_err(|e| e.with_context(" (collecting derived triples)".into()))?;
+    }
     let mut out = Vec::new();
     let mut out_held = Held::new(&d.budget);
     let mut streamed = 0usize;
@@ -5559,40 +5706,8 @@ pub(crate) fn infer_with_exec(
         if !d.valid(&t) {
             return Ok(true);
         }
-        let (Some(s), mut s_held) = d.terms.term_admitted(t[0], &d.budget)? else {
-            return Ok(true);
-        };
-        let (Some(Term::NamedNode(p)), mut p_held) = d.terms.term_admitted(t[1], &d.budget)? else {
-            return Ok(true);
-        };
-        let (Some(o), mut o_held) = d.terms.term_admitted(t[2], &d.budget)? else {
-            return Ok(true);
-        };
-        let s = match s {
-            Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-            Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-            Term::Literal(_) | Term::Triple(_) => return Ok(true),
-        };
-        let triple = Triple::new(s, p, o);
-        if out.len() == out.capacity() {
-            let old = out.capacity();
-            let new = (old * 2).max(4);
-            out_held.try_grow(new * size_of::<Triple>())?;
-            out.reserve_exact(new - out.len());
-            out_held.shrink(old * size_of::<Triple>());
-        }
-        let target = contract::triple_approx_bytes(&triple);
-        let before = out_held.bytes();
-        out_held.try_merge(&mut s_held)?;
-        out_held.try_merge(&mut p_held)?;
-        out_held.try_merge(&mut o_held)?;
-        let merged = out_held.bytes() - before;
-        if target > merged {
-            out_held.try_grow(target - merged)?;
-        } else if merged > target {
-            out_held.shrink(merged - target);
-        }
-        out.push(triple);
+        let _ =
+            equiv::push_decoded_triple_charged(&d.terms, &d.budget, &mut out, &mut out_held, t)?;
         Ok(true)
     })?;
     d.budget.check_peak()?;
@@ -5649,6 +5764,27 @@ pub(crate) fn infer_set_with_exec(
     let resolved = inputs::resolve(&snap, &opts.inputs);
     let ids = resolved.ids(&snap);
     let d = derive_with_budget(exec, snap, profile, extras, &ids, opts, budget.clone())?;
+    if d.graph.equiv().is_some_and(|e| !e.is_empty()) || d.graph.has_active_components() {
+        let counts = d.exact_derived_counts(opts.cancel.as_deref())?;
+        if counts.raw > opts.max_inferred as u128 {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: " (expanding compressed equivalence classes)".into(),
+            }
+            .into());
+        }
+        let Some(min_bytes) =
+            predicate_components::checked_set_layout_bytes(counts.valid_rdf, size_of::<Triple>())
+        else {
+            anyhow::bail!(
+                "derived triple set layout overflow for {} triples",
+                counts.valid_rdf
+            );
+        };
+        budget
+            .check_fit_after(0, min_bytes)
+            .map_err(|e| e.with_context(" (collecting derived triples)".into()))?;
+    }
     let mut out = std::collections::HashSet::new();
     let mut set_held = Held::new(budget);
     let mut streamed = 0usize;
@@ -5814,6 +5950,7 @@ pub fn infer_compressed_with(
             same_as_id,
             max_inferred: opts.max_inferred,
             cancel: opts.cancel.clone(),
+            cached_counts: std::sync::OnceLock::new(),
             _budget: d.budget,
         })
     })
@@ -9411,6 +9548,65 @@ mod default_geometry_changes_tests {
                 assert_eq!(budget.used(), 0);
             }
         }
+    }
+
+    #[test]
+    fn explicit_graph_conversion_refuses_or_declines_past_u32_row_space() {
+        let store = Store::in_memory(Default::default());
+        let snap = store.snapshot();
+        let make_oversized_derivation = || {
+            let budget = Budget::unlimited();
+            let terms = Terms::new_in(snap.clone(), &budget).unwrap();
+            let base = Arc::new(facts::Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap());
+            let mut graph = graph::Graph::with_base_in(base, &budget).unwrap();
+            let same_as = terms
+                .id_for(&Term::NamedNode(NamedNode::new_unchecked(
+                    equiv::OWL_SAME_AS,
+                )))
+                .unwrap();
+            // 65,600 aliases -> 65,600 * 65,599 = 4,303,294,400 > u32::MAX derived rows,
+            // constructed in O(N) without materializing quadratic pairs.
+            let mut eq =
+                equiv::EquivTable::new(same_as, true, FxHashSet::default(), &budget).unwrap();
+            for i in 1..65_600u64 {
+                eq.union(1_000_000, 1_000_000 + i).unwrap();
+            }
+            graph.set_equiv(Some(eq));
+            let warnings = WorkingWarnings::new(&budget);
+            Derivation {
+                graph,
+                terms,
+                rules: 0,
+                iterations: 0,
+                warnings,
+                budget,
+                defaults: None,
+                base_scans: 0,
+                threads: 1,
+                relation_part: None,
+            }
+        };
+
+        // 1. Required explicit closure refuses cleanly BEFORE allocating staging buffers
+        //    even under an unlimited memory budget.
+        let err = match make_oversized_derivation().into_closure(None, None) {
+            Ok(_) => panic!("explicit closure exceeding u32 row space must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("row id space exhausted"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Optional bounded caching declines cleanly (`Ok(None)`) BEFORE allocating
+        //    even when `cache_limit == usize::MAX` and the memory budget is unlimited.
+        let cached = make_oversized_derivation()
+            .into_closure_bounded(usize::MAX, None)
+            .expect("optional cache conversion must decline cleanly instead of failing");
+        assert!(
+            cached.is_none(),
+            "optional caching must decline when derived count exceeds u32 row space"
+        );
     }
 }
 

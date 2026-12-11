@@ -1453,7 +1453,15 @@ impl<'a> Eval<'a> {
     /// Whether `t` is among the visible facts.
     pub fn holds(&mut self, t: &Triple) -> bool {
         let g = self.g;
-        g.holds_before(&mut self.bmemo, t, self.end)
+        match g.try_holds_before(&mut self.bmemo, t, self.end) {
+            Ok(yes) => yes,
+            Err(e) => {
+                self.err.get_or_insert(e);
+                self.stop = true;
+                self.abort.store(true, Ordering::Relaxed);
+                false
+            }
+        }
     }
 
     /// Whether a visible fact matches the pattern.
@@ -3013,6 +3021,7 @@ pub(crate) fn run_program(
                     iterations,
                     lists,
                     same_as_compression: None,
+                    compact_sym_trans: None,
                 };
                 iterations = run_from(g, rules, terms, limits, None, None, origin)?.iterations;
             }
@@ -3037,13 +3046,21 @@ pub(crate) fn run_observed(
     run_from(g, rules, terms, limits, start, boundary, Origin::default())
 }
 
+/// Explicit capability enabling compact symmetric+transitive equivalence components
+/// for built-in OWL-RL runs, carrying predicates disabled by earlier fallback restarts.
+#[derive(Clone, Copy)]
+pub(crate) struct CompactSymTrans<'a> {
+    pub disabled: &'a FxHashSet<u64>,
+    pub prior_fallbacks: &'a [(u64, &'static str)],
+}
+
 /// Where a run of rules stands in a run of a program by strata (item 839's plan, §1.8):
 /// the length of the graph before the program's first stratum, which the limit of
 /// inferred facts counts from, and the iterations its lower strata took, which the limit
 /// of iterations counts with. With `lists`, the ids of `rdf:first` and `rdf:rest`, rules
 /// that read lists are replayed when list cells arrive ([`plan_iteration_with`]).
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Origin {
+pub(crate) struct Origin<'a> {
     pub base_len: Option<u32>,
     pub iterations: usize,
     pub lists: Option<(u64, u64)>,
@@ -3052,6 +3069,10 @@ pub(crate) struct Origin {
     /// `Graph` without expanding `EquivTable` or catching `RestartSameAs`; high-level
     /// entry points (`derive_here`) pass `Some(...)` explicitly.
     pub same_as_compression: Option<bool>,
+    /// Explicit capability enabling compact symmetric+transitive predicate components
+    /// (only passed from `derive_here` for built-in OWL-RL with `closure_operators` on
+    /// and no custom rules/extras/demand/witnesses).
+    pub compact_sym_trans: Option<CompactSymTrans<'a>>,
 }
 
 /// Whether the candidates of an iteration hold more than `left` facts that `g` does not,
@@ -3096,7 +3117,7 @@ pub(crate) fn run_from(
     limits: &Limits,
     start: Option<u32>,
     boundary: Option<&mut dyn FnMut(u32)>,
-    origin: Origin,
+    origin: Origin<'_>,
 ) -> anyhow::Result<Outcome> {
     run_from_with_dirty(g, rules, terms, limits, start, boundary, origin, None)
 }
@@ -3109,7 +3130,7 @@ pub(crate) fn run_from_with_dirty(
     limits: &Limits,
     start: Option<u32>,
     mut boundary: Option<&mut dyn FnMut(u32)>,
-    origin: Origin,
+    origin: Origin<'_>,
     mut dirty_preds: Option<(FxHashSet<u64>, Held)>,
 ) -> anyhow::Result<Outcome> {
     let here = g.len();
@@ -3155,6 +3176,32 @@ pub(crate) fn run_from_with_dirty(
         }
         de = g.len();
     }
+    let use_compact_sym_trans = origin.compact_sym_trans.is_some()
+        && limits.closures
+        && closures.is_some()
+        && boundary.is_none()
+        && start.is_none()
+        && limits.magic.is_none();
+    let mut compact_comps =
+        if let (true, Some(cfg)) = (use_compact_sym_trans, origin.compact_sym_trans) {
+            let comps = crate::predicate_components::PredicateComponents::setup(
+                g,
+                rules,
+                terms,
+                cfg.disabled,
+                cfg.prior_fallbacks,
+                &limits.budget,
+                limits.cancel.as_deref(),
+            )
+            .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m, 0),
+                None => e,
+            })?;
+            de = g.len();
+            Some(comps)
+        } else {
+            None
+        };
     if let Some((dirty, dirty_held)) = dirty_preds.take() {
         if let Some(c) = closures.as_mut()
             && !dirty.is_empty()
@@ -3298,7 +3345,7 @@ pub(crate) fn run_from_with_dirty(
         let list_head_skip = Some([terms.rdf_first, terms.rdf_rest]);
         let sym_skip = match closures.as_mut() {
             Some(c) => Some(
-                c.refresh_sym_skip(de, &limits.budget)
+                c.refresh_sym_skip(de, compact_comps.as_ref(), &limits.budget)
                     .map_err(|e| memory(e, iteration))?,
             ),
             None => None,
@@ -3655,12 +3702,34 @@ pub(crate) fn run_from_with_dirty(
         } else {
             (SameAsBatch::default(), Held::new(&limits.budget))
         };
+        let (comp_batch, comp_held) = if let Some(comps) = &compact_comps {
+            comps
+                .extract_head_events(
+                    &mut results,
+                    g,
+                    terms,
+                    &limits.budget,
+                    limits.cancel.as_deref(),
+                )
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                    None => e,
+                })?
+        } else {
+            (
+                crate::predicate_components::ComponentBatch::default(),
+                Held::new(&limits.budget),
+            )
+        };
         let outs: Vec<Vec<Triple>> = results.drain(..).map(|(_, out)| out).collect();
         g.merge(outs, outs_held)
             .map_err(|e| match BudgetFailure::from_anyhow(&e) {
                 Some(m) => memory(m.with_context(overflow.clone()), iteration),
                 None => e,
             })?;
+        if let Some(comps) = &compact_comps {
+            comps.check_same_as_edges(&same_as_batch.edges)?;
+        }
         let mut same_as_refresh: Vec<usize> = Vec::new();
         if let Some((plan, _)) = &mut same_as_state {
             apply_same_as_edges(
@@ -3680,6 +3749,22 @@ pub(crate) fn run_from_with_dirty(
         }
         drop(same_as_batch);
         drop(same_as_held);
+        if let Some(comps) = compact_comps.as_mut() {
+            comps
+                .ingest_validate_and_discover(
+                    g,
+                    &comp_batch,
+                    terms,
+                    &limits.budget,
+                    limits.cancel.as_deref(),
+                )
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                    None => e,
+                })?;
+        }
+        drop(comp_batch);
+        drop(comp_held);
         if let Some(note) = boundary.as_mut() {
             note(g.len());
         }
@@ -3687,19 +3772,22 @@ pub(crate) fn run_from_with_dirty(
         if let Some(c) = closures.as_mut() {
             let t_close = std::time::Instant::now();
             let closed = g.len();
-            let stepped = c
-                .step(
-                    g,
-                    terms,
-                    &limits.budget,
-                    limits.cancel.as_deref(),
-                    (max_out, limits.max_inferred),
-                    rules,
-                )
-                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
-                    Some(m) => memory(m, iteration),
-                    None => e,
-                })?;
+            if let Some(comps) = compact_comps.take() {
+                g.set_components(Some(comps));
+            }
+            let stepped_res = c.step(
+                g,
+                terms,
+                &limits.budget,
+                limits.cancel.as_deref(),
+                (max_out, limits.max_inferred),
+                rules,
+            );
+            compact_comps = g.take_components();
+            let stepped = stepped_res.map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                Some(m) => memory(m, iteration),
+                None => e,
+            })?;
             new += stepped.added as u32;
             refresh = stepped.refresh;
             tracing::debug!(
@@ -3711,6 +3799,21 @@ pub(crate) fn run_from_with_dirty(
                 tier_bytes = g.heap_bytes(),
                 "closure operators"
             );
+        }
+        if let Some(comps) = compact_comps.as_mut() {
+            comps
+                .validate_and_discover_rows(g, terms, &limits.budget, limits.cancel.as_deref())
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                    None => e,
+                })?;
+            let comp_added = comps
+                .step_rules(g, terms, &limits.budget, limits.cancel.as_deref())
+                .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+                    Some(m) => memory(m.with_context(overflow.clone()), iteration),
+                    None => e,
+                })?;
+            new += comp_added;
         }
         if !same_as_refresh.is_empty() {
             for ri in same_as_refresh {
@@ -3760,7 +3863,12 @@ pub(crate) fn run_from_with_dirty(
             .budget
             .check()
             .map_err(|e| memory(e.with_context(overflow.clone()), iteration - 1))?;
-        if new == 0 && refresh.is_empty() {
+        if new == 0
+            && refresh.is_empty()
+            && !compact_comps
+                .as_ref()
+                .is_some_and(crate::predicate_components::PredicateComponents::has_pending_work)
+        {
             break;
         }
         ds = de;
@@ -3772,6 +3880,10 @@ pub(crate) fn run_from_with_dirty(
     g.set_compaction_floor(u32::MAX);
     if let Some(eq) = g.equiv_mut() {
         eq.sort_all_classes();
+    }
+    if let Some(comps) = compact_comps {
+        comps.verify_final_eligibility(g, terms, limits.cancel.as_deref())?;
+        g.set_components(Some(comps));
     }
     tracing::debug!(
         derived = g.len() - base_len,
@@ -4121,8 +4233,8 @@ fn apply_same_as_edges(
                 if ticks & 0x3FF == 0 && limits.stopped() {
                     return Err(limits.stop_error());
                 }
-                if g.holds_before(&mut memo, &[r, u.guard_p, u.guard_o], now)
-                    && !g.holds_before(&mut memo, &[r, u.head_p, r], now)
+                if g.try_holds_before(&mut memo, &[r, u.guard_p, u.guard_o], now)?
+                    && !g.try_holds_before(&mut memo, &[r, u.head_p, r], now)?
                 {
                     push_charged(&mut derived, &mut derived_held, [r, u.head_p, r])?;
                 }

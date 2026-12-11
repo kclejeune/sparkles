@@ -1767,6 +1767,7 @@ impl<'a> Program for TierProgram<'a> {
                     iterations: 0,
                     lists: None,
                     same_as_compression: None,
+                    compact_sym_trans: None,
                 },
                 dirty_preds.take(),
             );
@@ -4356,6 +4357,7 @@ fn revive_overdeleted(
                 iterations: *iterations,
                 lists: None,
                 same_as_compression: None,
+                compact_sym_trans: None,
             },
         ) {
             Ok(o) => o,
