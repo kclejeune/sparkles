@@ -173,6 +173,8 @@
     query?: string;
     /** The `at=` selector the query ran with, for revision-pinned reasoning comparisons. */
     at?: string;
+    /** The row limit (`send`) the query ran with, for pinned reasoning comparisons. */
+    limit?: number;
     /** The text of an **Explain** outcome. */
     explainQuery?: string;
     /** Whether **Explain why** is open on a failed query. */
@@ -470,10 +472,12 @@
 
   async function compareAgainstOff() {
     const o = outcome;
-    if (!o?.result || !o.query || kind === 'UPDATE' || comparingReasoning) return;
+    if (!o?.result || !o.query || o.limit == null || kind === 'UPDATE' || comparingReasoning)
+      return;
     const tabId = active.id;
     const compareTarget = onBranch(o.ds, o.branch);
     const text = o.query;
+    const pinnedLimit = o.limit;
     const pinnedAt =
       o.result.meta?.commit != null
         ? `commit:${o.result.meta.commit}`
@@ -484,7 +488,7 @@
     const t0 = performance.now();
     try {
       const res = await api.query(compareTarget, text, {
-        send: limit,
+        send: pinnedLimit,
         reasoning: false,
         at: pinnedAt,
       });
@@ -497,6 +501,7 @@
             branch: o.branch,
             revision: snapshotRevisionOf(res, pinnedAt),
             queryText: text,
+            limit: pinnedLimit,
           },
           false,
           undefined,
@@ -513,13 +518,15 @@
 
   const activeComparison = $derived.by(() => {
     const o = outcome;
-    if (!o?.result || o.view === 'explain' || !o.query || o.reasoning === false) return null;
+    if (!o?.result || o.view === 'explain' || !o.query || o.limit == null || o.reasoning === false)
+      return null;
     return lookupReasoningComparison(reasoningSnapshots, {
       tabId: activeId,
       dataset: o.ds,
       branch: o.branch,
       revision: snapshotRevisionOf(o.result, o.at),
       queryText: o.query,
+      limit: o.limit,
     });
   });
 
@@ -1750,10 +1757,11 @@
     const prevView = outcomes[tabId]?.view;
     const prevKind = outcomes[tabId]?.result?.queryType;
     const started = performance.now();
-    // the mode and profile are read once, so a choice changed while the query runs does
+    // the mode, profile and row limit are read once, so a choice changed while the query runs does
     // not change what its result says it ran with
     const reasoning = reasoningFor(dsName);
     const reasoningProfile = profileFor(reasoning);
+    const runLimit = limit;
     outcomes[tabId] = {
       status: 'running',
       ds: dsName,
@@ -1801,7 +1809,7 @@
         );
       } else {
         const opts = {
-          send: limit,
+          send: runLimit,
           reasoning,
           reasoningProfile,
           at,
@@ -1858,6 +1866,7 @@
           reasoningProfile,
           query: stored ? undefined : text,
           at,
+          limit: runLimit,
         };
         lastShown[tabId] = outcomes[tabId];
         if (!stored) {
@@ -1868,6 +1877,7 @@
               branch: dsBranch,
               revision: snapshotRevisionOf(result, at),
               queryText: text,
+              limit: runLimit,
             },
             reasoning,
             reasoningProfile,

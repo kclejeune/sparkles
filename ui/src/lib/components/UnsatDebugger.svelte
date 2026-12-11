@@ -78,8 +78,8 @@
     {#if report.clustered === false}
       <div class="section">
         <p class="faint small unclustered-note">
-          Root-cause clustering requires the full asserted hierarchy for these classes. Expand the
-          asserted tree to separate root causes from propagated subclasses.
+          {report.unclusteredReason ??
+            'Root-cause clustering requires the full asserted hierarchy for these classes. Expand the asserted tree to separate root causes from propagated subclasses.'}
         </p>
         <ul class="root-list" data-testid="unsat-unclustered-list">
           {#each (report.unclustered ?? []).slice(0, 100) as iri (iri)}

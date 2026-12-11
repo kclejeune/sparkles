@@ -171,10 +171,12 @@ export type DownstreamUnsatEntry = {
 
 export type UnsatClusterReport = {
   total: number;
-  /** False when asserted parent coverage was incomplete so root-cause clustering was withheld. */
+  /** False when asserted parent coverage was incomplete or materialized shortcuts prevented root-cause clustering. */
   clustered?: boolean;
   /** Flat list of unsatisfiable classes when `clustered === false`. */
   unclustered?: string[];
+  /** Optional explanation displayed when `clustered === false`. */
+  unclusteredReason?: string;
   roots: RootUnsatEntry[];
   downstream: DownstreamUnsatEntry[];
   /** Fast lookup from any unsatisfiable class IRI to its role. */
@@ -372,9 +374,23 @@ export function clusterUnsatisfiableClasses(
  * Uses the server's `evidence.path` (`[c, p1, ..., root, owl:Nothing]`, see
  * `diagnostics.rs::path_to_nothing`) so propagated classes are grouped under their actual
  * root cause rather than every finding appearing as an independent root.
+ *
+ * When materialized inferences are active, `diagnostics.rs::path_to_nothing` can emit direct
+ * 2-node `[C, owl:Nothing]` shortcuts even for asserted `Child ⊑ Root ⊑ owl:Nothing`. In that
+ * case (or when multiple 2-node `[C, owl:Nothing]` paths appear without asserted-only
+ * confirmation), root-cause clustering is withheld (`clustered: false`) with an explicit note
+ * rather than falsely claiming independent roots.
  */
 export function clusterDiagnosticUnsatFindings(
-  findings: readonly Pick<DiagnosticFinding, 'check' | 'focus' | 'evidence'>[],
+  findings: readonly (Pick<DiagnosticFinding, 'check' | 'focus' | 'evidence'> &
+    Partial<Pick<DiagnosticFinding, 'basis'>>)[],
+  options?: {
+    /**
+     * Whether the diagnostics report included materialized inferences
+     * (`report.scope.inferences.included`).
+     */
+    inferencesIncluded?: boolean;
+  },
 ): UnsatClusterReport {
   const unsatFindings = findings.filter((f) => f.check === 'unsatisfiable-class');
   if (!unsatFindings.length) {
@@ -390,6 +406,9 @@ export function clusterDiagnosticUnsatFindings(
 
   const unsatIris = new Set<string>();
   const parentHints = new Map<string, Set<string>>();
+  let shortPathFindings = 0;
+  let missingPathFindings = 0;
+  let anyUsesInferences = false;
 
   const addParent = (child: string, parent: string) => {
     if (!child || !parent || child === parent) return;
@@ -405,12 +424,14 @@ export function clusterDiagnosticUnsatFindings(
   const toTerms = (v: Term | Term[] | undefined): Term[] => (!v ? [] : Array.isArray(v) ? v : [v]);
 
   for (const f of unsatFindings) {
+    if (f.basis === 'uses-inferences') anyUsesInferences = true;
     if (f.focus.type === 'uri' && f.focus.value !== OWL_NOTHING) {
       unsatIris.add(f.focus.value);
     }
     const pathTerms = toTerms(f.evidence.path);
     if (pathTerms.length >= 2) {
       // Server emits `path` as `[c, p1, p2, ..., root, owl:Nothing]` along rdfs:subClassOf.
+      let addedEdge = false;
       for (let i = 0; i < pathTerms.length; i++) {
         const cur = pathTerms[i];
         if (cur.type === 'uri' && cur.value !== OWL_NOTHING) {
@@ -419,27 +440,156 @@ export function clusterDiagnosticUnsatFindings(
         if (i + 1 < pathTerms.length) {
           const next = pathTerms[i + 1];
           if (cur.type === 'uri' && next.type === 'uri') {
+            if (
+              cur.value !== next.value &&
+              cur.value !== OWL_NOTHING &&
+              next.value !== OWL_NOTHING
+            ) {
+              addedEdge = true;
+            }
             addParent(cur.value, next.value);
           }
         }
       }
+      if (!addedEdge) shortPathFindings++;
       continue;
     }
     // Fallback for custom evidence keys naming superclasses/parents when `path` is absent.
-    if (f.focus.type !== 'uri') continue;
-    for (const [k, v] of Object.entries(f.evidence)) {
-      if (!/super|parent|class/i.test(k)) continue;
-      for (const t of toTerms(v)) {
-        if (t.type === 'uri') addParent(f.focus.value, t.value);
+    let addedFallback = false;
+    if (f.focus.type === 'uri') {
+      for (const [k, v] of Object.entries(f.evidence)) {
+        if (!/super|parent|class/i.test(k)) continue;
+        for (const t of toTerms(v)) {
+          if (
+            t.type === 'uri' &&
+            t.value !== f.focus.value &&
+            t.value !== OWL_NOTHING &&
+            f.focus.value !== OWL_NOTHING
+          ) {
+            addedFallback = true;
+          }
+          if (t.type === 'uri') addParent(f.focus.value, t.value);
+        }
       }
     }
+    if (!addedFallback) missingPathFindings++;
+  }
+
+  const unique = [...unsatIris].sort();
+  if (!unique.length) {
+    return {
+      total: 0,
+      clustered: true,
+      roots: [],
+      downstream: [],
+      roleOf: new Map(),
+      causesOf: new Map(),
+    };
+  }
+
+  const materializedActive = options?.inferencesIncluded === true || anyUsesInferences;
+  const unverifiedShortcuts =
+    options?.inferencesIncluded !== false && shortPathFindings + missingPathFindings >= 2;
+  const missingAssertedPaths = missingPathFindings > 0 && unique.length > 1;
+
+  if (materializedActive || unverifiedShortcuts || missingAssertedPaths) {
+    const unclusteredReason = materializedActive
+      ? 'Root-cause clustering is withheld when materialized inferences are included because direct rdfs:subClassOf shortcuts to owl:Nothing can hide asserted subclass chains. Re-run checks without inferences to inspect asserted chains.'
+      : 'Root-cause clustering is withheld because direct [class, owl:Nothing] paths without asserted-only subclass edges cannot verify independent root causes.';
+    return {
+      total: unique.length,
+      clustered: false,
+      unclustered: unique,
+      unclusteredReason,
+      roots: [],
+      downstream: [],
+      roleOf: new Map(),
+      causesOf: new Map(),
+    };
   }
 
   const parentMap = new Map<string, string[]>();
   for (const [child, parents] of parentHints) {
     parentMap.set(child, [...parents].sort());
   }
-  return clusterUnsatisfiableClasses([...unsatIris], parentMap);
+  return clusterUnsatisfiableClasses(unique, parentMap);
+}
+
+/**
+ * Snapshot of a lazy asserted `LevelTree` used to compute partial asserted hierarchy coverage.
+ */
+export type AssertedLevelSnapshot = {
+  levels: Readonly<Record<string, readonly string[]>>;
+  counts: Readonly<Record<string, number>>;
+  clipped: Readonly<Record<string, number>>;
+};
+
+export type AssertedClassCoverage = {
+  parents: Map<string, string[]>;
+  loadedParents: Set<string>;
+  knownChildren: Set<string>;
+  /**
+   * Always `false`: a root traversal from the browse endpoint can omit disconnected cycles or
+   * return only ontology-declared roots, so it never proves dataset-wide asserted coverage.
+   */
+  complete: false;
+};
+
+/**
+ * Collect asserted parent edges and loaded-subtree coverage from a lazy Class `LevelTree`.
+ * Unseen nodes/edges are never marked dataset-complete (`complete` is always `false`) so
+ * omitted cycles or undeclared classes stay `'unknown'` instead of falsely `+inferred` or
+ * falsely promoted to root causes.
+ */
+export function collectAssertedLevelCoverage(
+  lv: AssertedLevelSnapshot | null | undefined,
+  frame?: { iri: string; superClasses: readonly string[] } | null,
+): AssertedClassCoverage {
+  if (!lv) {
+    return {
+      parents: new Map<string, string[]>(),
+      loadedParents: new Set<string>(),
+      knownChildren: new Set<string>(),
+      complete: false,
+    };
+  }
+  const childMap = new Map<string, string[]>();
+  const loadedParents = new Set<string>();
+  const roots = [...(lv.levels[''] ?? [])];
+  const seen = new Set<string>();
+  const visit = (id: string) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    const count = lv.counts[id];
+    const isLoaded = id in lv.levels;
+    const isClipped = id in lv.clipped;
+    if ((isLoaded || count === 0) && !isClipped) {
+      loadedParents.add(id);
+    }
+    if (isLoaded) {
+      const kids = lv.levels[id] ?? [];
+      if (kids.length) {
+        childMap.set(id, [...kids]);
+        for (const k of kids) visit(k);
+      }
+    }
+  };
+  for (const r of roots) visit(r);
+  for (const [id, kids] of Object.entries(lv.levels)) {
+    if (!id) continue;
+    if (!(id in lv.clipped)) loadedParents.add(id);
+    if (kids.length && !childMap.has(id)) childMap.set(id, [...kids]);
+  }
+  const parents = parentsFromChildrenMap(roots, childMap);
+  const knownChildren = new Set<string>();
+  if (frame?.iri) {
+    const merged = [...new Set([...(parents.get(frame.iri) ?? []), ...frame.superClasses])].sort();
+    if (merged.length || !parents.has(frame.iri)) {
+      parents.set(frame.iri, merged);
+    }
+    knownChildren.add(frame.iri);
+  }
+  return { parents, loadedParents, knownChildren, complete: false };
 }
 
 // --- Asserted / Inferred / Diff Hierarchy Merger --------------------------------------
@@ -886,14 +1036,42 @@ function countUnionsInSse(src: string): number {
       continue;
     }
     if (ch === '<') {
-      // Skip IRI token `<...>`
+      // Only scan `<...>` as an IRI token when `<` is followed by a valid IRI start character
+      // and closes with `>` without crossing whitespace, newlines, or nested delimiters.
+      // Comparison operators such as `(< ?x 5)` and `(<= ?x 5)` stay ordinary tokens.
       afterOpenParen = false;
-      i++;
-      while (i < n && src[i] !== '>') {
-        if (src[i] === '\\' && i + 1 < n) i += 2;
-        else i++;
+      const next = i + 1 < n ? src[i + 1] : '';
+      const invalidStart =
+        !next ||
+        next <= ' ' ||
+        next === '=' ||
+        next === '(' ||
+        next === ')' ||
+        next === '<' ||
+        next === '"' ||
+        next === "'";
+      if (!invalidStart) {
+        let j = i + 1;
+        let validIri = false;
+        while (j < n) {
+          const c = src[j];
+          if (c === '>') {
+            validIri = true;
+            j++;
+            break;
+          }
+          if (c <= ' ' || c === '<' || c === '"' || c === "'") {
+            break;
+          }
+          if (c === '\\' && j + 1 < n) j += 2;
+          else j++;
+        }
+        if (validIri) {
+          i = j;
+          continue;
+        }
       }
-      if (i < n) i++;
+      i += next === '=' ? 2 : 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -1108,6 +1286,8 @@ export type ReasoningSnapshotScope = {
   /** Commit number or `at` revision selector identifying the exact data revision read. */
   revision: string;
   queryText: string;
+  /** Row limit (`send`) used for the query so different caps are never compared. */
+  limit: number;
 };
 
 export type ReasoningSnapshotEntry = {
@@ -1123,6 +1303,7 @@ export function reasoningSnapshotKey(scope: ReasoningSnapshotScope): string {
     scope.branch ?? '',
     scope.revision,
     scope.queryText,
+    scope.limit,
   ]);
 }
 

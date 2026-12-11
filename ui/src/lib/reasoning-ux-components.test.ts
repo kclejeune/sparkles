@@ -60,6 +60,28 @@ describe('Reasoning UX Wave 1 components (SSR)', () => {
     expect(body).not.toContain('data-testid="unsat-root-count"');
     expect(body).toContain('Expand the');
     expect(body).toContain('ex:BadA');
+
+    // Custom unclusteredReason (e.g. materialized diagnostics shortcuts) is rendered verbatim.
+    const { body: matBody } = render(UnsatDebugger, {
+      props: {
+        report: {
+          total: 2,
+          clustered: false,
+          unclustered: [`${EX}Child`, `${EX}Root`],
+          unclusteredReason:
+            'Root-cause clustering is withheld when materialized inferences are included.',
+          roots: [],
+          downstream: [],
+          roleOf: new Map(),
+          causesOf: new Map(),
+        },
+        prefixes: { ex: EX },
+        onopen: () => {},
+        onjustify: () => {},
+      },
+    });
+    expect(matBody).toContain('withheld when materialized inferences are included');
+    expect(matBody).not.toContain('Expand the asserted tree');
   });
 
   it('renders WhyDrawer for triple derivations, unsatisfiable classes, and owl:sameAs clusters', () => {

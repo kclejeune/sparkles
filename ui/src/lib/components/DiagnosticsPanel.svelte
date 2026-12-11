@@ -137,9 +137,13 @@
   const openIri = (iri: string) => goto(explore(iri));
 
   // Cluster unsatisfiable-class findings into Root vs Propagated using the server's `path` evidence.
+  // When materialized inferences are included, `path_to_nothing` can emit direct 2-node shortcuts
+  // to `owl:Nothing`, so root-cause clustering is withheld rather than claiming unverified roots.
   const unsatReport = $derived.by(() => {
     if (!report) return null;
-    const clustered = clusterDiagnosticUnsatFindings(report.findings);
+    const clustered = clusterDiagnosticUnsatFindings(report.findings, {
+      inferencesIncluded: report.scope.inferences.included,
+    });
     return clustered.total > 0 ? clustered : null;
   });
 </script>
@@ -239,13 +243,17 @@
             commit: report!.commit,
             profile: report!.scope.inferences.included ? undefined : 'asserted',
             title:
-              role === 'root'
-                ? 'Root unsatisfiable class justification'
-                : 'Propagated unsatisfiable class justification',
+              unsatReport?.clustered === false
+                ? 'Unsatisfiable class justification'
+                : role === 'root'
+                  ? 'Root unsatisfiable class justification'
+                  : 'Propagated unsatisfiable class justification',
             subtitle:
-              role === 'root'
-                ? 'Root cause — resolving these axioms may fix downstream classes'
-                : 'Downstream class inheriting unsatisfiability',
+              unsatReport?.clustered === false
+                ? 'Minimal support axioms explaining why this class is unsatisfiable'
+                : role === 'root'
+                  ? 'Root cause — resolving these axioms may fix downstream classes'
+                  : 'Downstream class inheriting unsatisfiability',
             finding,
           };
         }}

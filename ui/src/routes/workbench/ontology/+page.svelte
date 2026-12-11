@@ -24,9 +24,9 @@
   import {
     buildClassJustificationInputs,
     classJustificationScopeNotice,
+    collectAssertedLevelCoverage,
     diffNodeBadge,
     mergeHierarchyDiff,
-    parentsFromChildrenMap,
     RDFS_SUBCLASS_OF,
     type HierarchyViewMode,
   } from '$lib/reasoning-ux';
@@ -879,74 +879,29 @@
     return (inferred.tree.parents.get(n) ?? []).flatMap((p) => inferred.classesOf.get(p) ?? []);
   };
   // Build asserted parent map and loaded-subtree coverage from the lazy Class LevelTree.
-  // Unloaded/clipped subtrees stay uncompared rather than falsely flagging asserted edges as inferred.
+  // A root traversal never proves dataset-wide asserted coverage because the browse endpoint
+  // can omit disconnected cycles or return only ontology-declared roots, so `assertedComplete`
+  // stays `false` and unseen nodes/edges stay `'unknown'` instead of being falsely marked
+  // `+inferred` or falsely promoted to root causes.
   const assertedClassInfo = $derived.by(() => {
     const lv = level;
     if (!lv || kindTab !== 'Class') {
-      return {
-        parents: new Map<string, string[]>(),
-        loadedParents: new Set<string>(),
-        knownChildren: new Set<string>(),
-        complete: false,
-      };
+      return collectAssertedLevelCoverage(null);
     }
-    const rootsLoaded = '' in lv.levels;
-    const rootsClipped = '' in lv.clipped;
-    const childMap = new Map<string, string[]>();
-    const loadedParents = new Set<string>();
-    let complete = rootsLoaded && !rootsClipped;
-    const roots = lv.roots();
-    const seen = new Set<string>();
-    const visit = (id: string) => {
-      if (seen.has(id)) return;
-      seen.add(id);
-      const count = lv.counts[id] ?? 0;
-      const isLoaded = id in lv.levels;
-      const isClipped = id in lv.clipped;
-      if ((isLoaded || count === 0) && !isClipped) {
-        loadedParents.add(id);
-      } else {
-        complete = false;
-      }
-      if (isLoaded) {
-        const kids = lv.children(id);
-        if (kids.length) {
-          childMap.set(id, kids);
-          for (const k of kids) visit(k);
-        }
-      }
-    };
-    for (const r of roots) visit(r);
-    for (const [id, kids] of Object.entries(lv.levels)) {
-      if (!id) continue;
-      if (!(id in lv.clipped)) loadedParents.add(id);
-      else complete = false;
-      if (kids.length && !childMap.has(id)) childMap.set(id, kids);
-    }
-    const parents = parentsFromChildrenMap(roots, childMap);
-    const knownChildren = new Set<string>();
-    // When the selected class frame is loaded at the current commit, its asserted direct
-    // superclasses are also completely known from its frame axioms.
-    if (frameFor && frameCommit === summary?.commit) {
-      const frameSupers: string[] = [];
-      for (const { axiom } of frameItems) {
-        if (
-          axiom.type === 'SubClassOf' &&
-          axiom.subClass === frameFor &&
-          typeof axiom.superClass === 'string'
-        ) {
-          frameSupers.push(axiom.superClass);
-        }
-      }
-      if (frameSupers.length || !parents.has(frameFor)) {
-        parents.set(
-          frameFor,
-          [...new Set([...(parents.get(frameFor) ?? []), ...frameSupers])].sort(),
-        );
-      }
-      knownChildren.add(frameFor);
-    }
-    return { parents, loadedParents, knownChildren, complete };
+    const frame =
+      frameFor && frameCommit === summary?.commit
+        ? {
+            iri: frameFor,
+            superClasses: frameItems.flatMap(({ axiom }) =>
+              axiom.type === 'SubClassOf' &&
+              axiom.subClass === frameFor &&
+              typeof axiom.superClass === 'string'
+                ? [axiom.superClass]
+                : [],
+            ),
+          }
+        : null;
+    return collectAssertedLevelCoverage(lv, frame);
   });
   // Known disjoint partner classes for the currently loaded entity frame.
   const knownDisjoints = $derived.by(() => {
@@ -972,7 +927,7 @@
           assertedParents: assertedClassInfo.parents,
           assertedChildrenLoaded: assertedClassInfo.loadedParents,
           assertedParentsKnown: assertedClassInfo.knownChildren,
-          assertedComplete: assertedClassInfo.complete,
+          assertedComplete: false,
           classification,
           disjoints: knownDisjoints,
         })

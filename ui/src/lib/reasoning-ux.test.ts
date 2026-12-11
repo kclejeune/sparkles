@@ -6,6 +6,7 @@ import {
   classificationCompleteness,
   clusterDiagnosticUnsatFindings,
   clusterUnsatisfiableClasses,
+  collectAssertedLevelCoverage,
   compareReasoningRuns,
   countUnionsInAlgebra,
   diffNodeBadge,
@@ -187,6 +188,66 @@ describe('clusterDiagnosticUnsatFindings (P1-3 path evidence)', () => {
 
     expect(report.roots.map((r) => r.iri)).toEqual([`${EX}RootBad`]);
     expect(report.downstream.map((d) => d.iri)).toEqual([`${EX}LeafBad`]);
+  });
+
+  it('withholds clustering for 2-node [Child, owl:Nothing] + [Root, owl:Nothing] shortcuts under materialized diagnostics (P1-3b)', () => {
+    const shortcutFindings = [
+      {
+        check: 'unsatisfiable-class',
+        focus: { type: 'uri' as const, value: `${EX}Child` },
+        basis: 'uses-inferences' as const,
+        evidence: {
+          path: [
+            { type: 'uri' as const, value: `${EX}Child` },
+            { type: 'uri' as const, value: OWL_NOTHING },
+          ],
+        },
+      },
+      {
+        check: 'unsatisfiable-class',
+        focus: { type: 'uri' as const, value: `${EX}Root` },
+        basis: 'uses-inferences' as const,
+        evidence: {
+          path: [
+            { type: 'uri' as const, value: `${EX}Root` },
+            { type: 'uri' as const, value: OWL_NOTHING },
+          ],
+        },
+      },
+    ];
+
+    const withFlag = clusterDiagnosticUnsatFindings(shortcutFindings, {
+      inferencesIncluded: true,
+    });
+    expect(withFlag.clustered).toBe(false);
+    expect(withFlag.total).toBe(2);
+    expect(withFlag.roots).toEqual([]);
+    expect(withFlag.downstream).toEqual([]);
+    expect(withFlag.unclustered).toEqual([`${EX}Child`, `${EX}Root`]);
+    expect(withFlag.unclusteredReason).toContain('materialized inferences');
+
+    // Even when `options` is omitted, `basis: 'uses-inferences'` still withholds clustering.
+    const inferredBasis = clusterDiagnosticUnsatFindings(shortcutFindings);
+    expect(inferredBasis.clustered).toBe(false);
+    expect(inferredBasis.roots).toEqual([]);
+    expect(inferredBasis.unclustered).toEqual([`${EX}Child`, `${EX}Root`]);
+
+    // Unverified 2-node shortcuts without `inferencesIncluded: false` also withhold clustering.
+    const unknownScope = clusterDiagnosticUnsatFindings(
+      shortcutFindings.map(({ basis: _basis, ...rest }) => rest),
+    );
+    expect(unknownScope.clustered).toBe(false);
+    expect(unknownScope.roots).toEqual([]);
+    expect(unknownScope.unclustered).toEqual([`${EX}Child`, `${EX}Root`]);
+
+    // Explicitly asserted-only diagnostics (`inferencesIncluded: false`, `basis: 'asserted'`)
+    // may still report genuinely direct asserted roots.
+    const assertedOnly = clusterDiagnosticUnsatFindings(
+      shortcutFindings.map((f) => ({ ...f, basis: 'asserted' as const })),
+      { inferencesIncluded: false },
+    );
+    expect(assertedOnly.clustered).toBe(true);
+    expect(assertedOnly.roots.map((r) => r.iri)).toEqual([`${EX}Child`, `${EX}Root`]);
   });
 });
 
@@ -406,6 +467,75 @@ describe('mergeHierarchyDiff', () => {
     }
     expect(reachable).toEqual(new Set([`${EX}A`, `${EX}B`, `${EX}C`, `${EX}0ChildOfB`]));
   });
+
+  it('never marks a root traversal as dataset-complete so unseen cycles stay unknown and unclustered (P1-3a)', () => {
+    // Full unclipped root traversal from the browse endpoint: only `VisibleRoot` (0 children)
+    // is returned, while a disconnected cycle `CycA <-> CycB` and unseen unsatisfiable classes
+    // exist in the dataset and appear in OWL classification.
+    const cov = collectAssertedLevelCoverage({
+      levels: { '': [`${EX}VisibleRoot`], [`${EX}VisibleRoot`]: [] },
+      counts: { [`${EX}VisibleRoot`]: 0 },
+      clipped: {},
+    });
+
+    expect(cov.complete).toBe(false);
+    expect(cov.loadedParents.has(`${EX}VisibleRoot`)).toBe(true);
+    expect(cov.loadedParents.has(`${EX}CycA`)).toBe(false);
+
+    const merged = mergeHierarchyDiff({
+      mode: 'diff',
+      assertedParents: cov.parents,
+      assertedChildrenLoaded: cov.loadedParents,
+      assertedParentsKnown: cov.knownChildren,
+      assertedComplete: cov.complete,
+      classification: {
+        nodes: [
+          { node: 0, classes: [OWL_THING], parents: [], parentClasses: [], children: 2 },
+          {
+            node: 1,
+            classes: [`${EX}VisibleRoot`],
+            parents: [0],
+            parentClasses: [OWL_THING],
+            children: 1,
+          },
+          {
+            node: 2,
+            classes: [`${EX}NewChild`],
+            parents: [1],
+            parentClasses: [`${EX}VisibleRoot`],
+            children: 0,
+          },
+          {
+            node: 3,
+            classes: [`${EX}CycA`],
+            parents: [0],
+            parentClasses: [OWL_THING],
+            children: 1,
+          },
+          {
+            node: 4,
+            classes: [`${EX}CycB`],
+            parents: [3],
+            parentClasses: [`${EX}CycA`],
+            children: 0,
+          },
+        ],
+        unsatisfiable: [`${EX}HiddenRoot`, `${EX}HiddenChild`],
+        incomplete: [],
+      },
+    });
+
+    // Loaded parent (`VisibleRoot`) still accurately marks its new inferred child.
+    expect(merged.edgeOrigin.get(edgeKey(`${EX}VisibleRoot`, `${EX}NewChild`))).toBe('inferred');
+    // Unseen parent (`CycA`) stays `'unknown'` rather than falsely `+inferred`.
+    expect(merged.edgeOrigin.get(edgeKey(`${EX}CycA`, `${EX}CycB`))).toBe('unknown');
+    expect(merged.meta.get(`${EX}CycB`)?.newParents).toEqual([]);
+    expect(merged.meta.get(`${EX}CycB`)?.uncomparedParents).toEqual([`${EX}CycA`]);
+    // Unseen unsatisfiable classes stay unclustered rather than falsely promoted to roots.
+    expect(merged.unsatReport.clustered).toBe(false);
+    expect(merged.unsatReport.roots).toEqual([]);
+    expect(merged.unsatReport.unclustered).toEqual([`${EX}HiddenChild`, `${EX}HiddenRoot`]);
+  });
 });
 
 describe('extractQlRewriteInfo', () => {
@@ -529,6 +659,37 @@ describe('extractQlRewriteInfo', () => {
       }),
     ).toBe(1);
   });
+
+  it('does not treat SSE < and <= comparison operators as IRI openers before (union ...) (P1-6)', () => {
+    const ltSse =
+      '(join (filter (< ?x 5) (union (bgp (triple ?x <http://example.org/a> ?o)) (bgp (triple ?x <http://example.org/b> ?o)))) (filter (> ?y 1) (bgp (triple ?y ex:p ?z))))';
+    expect(countUnionsInAlgebra(ltSse)).toBe(1);
+
+    const lteSse =
+      '(filter (<= ?x 5) (union (union (bgp (triple ?x ex:a ?o)) (bgp (triple ?x <http://example.org/union> ?o))) (bgp (triple ?x ex:c ?o))))';
+    expect(countUnionsInAlgebra(lteSse)).toBe(2);
+
+    const qlInfo = extractQlRewriteInfo({
+      explain: {
+        algebra: lteSse,
+        plan: {
+          operator: 'Rewrite',
+          description: 'OWL 2 QL UCQ rewriting',
+          columns: ['x', 'o'],
+          sortedOn: [],
+          estimatedRows: 10,
+          estimatedCost: 1,
+          actualRows: 10,
+          timeMs: 1.2,
+          cached: false,
+          children: [],
+        },
+      },
+      profile: 'owl-ql',
+    });
+    expect(qlInfo.unionCount).toBe(2);
+    expect(qlInfo.totalBranches).toBe(3);
+  });
 });
 
 describe('compareReasoningRuns and snapshot keying (P1-7)', () => {
@@ -543,13 +704,14 @@ describe('compareReasoningRuns and snapshot keying (P1-7)', () => {
     expect(cmp.latencyRatio).toBe(2);
   });
 
-  it('keys snapshots by (tabId, dataset, branch, revision, queryText) so data changes are never misattributed to reasoning', () => {
+  it('keys snapshots by (tabId, dataset, branch, revision, queryText, limit) so data or limit changes are never misattributed to reasoning', () => {
     const baseScope = {
       tabId: 'tab-1',
       dataset: 'uni',
       branch: null,
       revision: 'commit:10',
       queryText: 'SELECT ?s WHERE { ?s a ex:Student }',
+      limit: 1_000,
     };
     let store: Record<string, ReasoningSnapshotEntry> = {};
     store = upsertReasoningSnapshot(store, baseScope, true, {
@@ -571,14 +733,20 @@ describe('compareReasoningRuns and snapshot keying (P1-7)', () => {
     const same = lookupReasoningComparison(store, baseScope);
     expect(same?.rowDelta).toBe(8);
 
-    // Different dataset, branch, commit/revision, queryText, or tabId must NOT match
+    // Different dataset, branch, commit/revision, queryText, limit, or tabId must NOT match
     expect(lookupReasoningComparison(store, { ...baseScope, dataset: 'other' })).toBeNull();
     expect(lookupReasoningComparison(store, { ...baseScope, branch: 'dev' })).toBeNull();
     expect(lookupReasoningComparison(store, { ...baseScope, revision: 'commit:11' })).toBeNull();
     expect(
       lookupReasoningComparison(store, { ...baseScope, queryText: 'SELECT ?s WHERE { ?s ?p ?o }' }),
     ).toBeNull();
+    expect(lookupReasoningComparison(store, { ...baseScope, limit: 10_000 })).toBeNull();
     expect(lookupReasoningComparison(store, { ...baseScope, tabId: 'tab-2' })).toBeNull();
+
+    // Distinct row limits produce distinct snapshot keys (prevents false +900 rows delta).
+    expect(reasoningSnapshotKey({ ...baseScope, limit: 1_000 })).not.toBe(
+      reasoningSnapshotKey({ ...baseScope, limit: 10_000 }),
+    );
 
     // Recording a reasoned run at commit:11 clears the stale commit:10 Off baseline
     const nextScope = { ...baseScope, revision: 'commit:11' };
