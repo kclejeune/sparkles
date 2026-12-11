@@ -936,10 +936,13 @@ pub(super) fn key_merges_with_budget<'a>(
 /// optional pre-admitted dependency witnesses and their tracked byte cost.
 pub(super) type KeyMergesTracked<'a> = (KeyMerges<'a>, Option<(Vec<KeyMergeDep>, usize)>);
 
-/// Control signal returned by `key_matches_with_deps` callbacks.
+/// Control signal returned by `key_matches` and `key_matches_with_deps` verifier callbacks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EmitControl {
-    Continue,
+    /// Pair did not satisfy all key properties.
+    NoMatch,
+    /// Pair matched and was emitted (or already seen); unite endpoints in the forest DSU.
+    Matched,
     /// `KeyMergeDep` admission hit the budget while an optional posting index was live;
     /// drop the posting index and retry this key on the dense member-pair path before
     /// ever clearing `KeyMergeDep` tracking.
@@ -1057,7 +1060,7 @@ pub(super) fn key_merges_with_deps<'a>(
                 |a, b, real_slice, ctx_slice, posting_live| {
                     if !tracking || seen_pairs.contains(&(a, b)) {
                         pairs.push((a, b))?;
-                        return Ok(EmitControl::Continue);
+                        return Ok(EmitControl::Matched);
                     }
                     let old_cap = deps.capacity();
                     let vec_grow = if deps.len() == old_cap {
@@ -1103,7 +1106,7 @@ pub(super) fn key_merges_with_deps<'a>(
                             seen_pairs = FxHashSet::default();
                             seen_debit.retire_now();
                             tracking = false;
-                            return Ok(EmitControl::Continue);
+                            return Ok(EmitControl::Matched);
                         }
                         super::OptionalAdmit::Stopped => return Err(Halt::Stopped),
                     }
@@ -1120,7 +1123,7 @@ pub(super) fn key_merges_with_deps<'a>(
                         seen_pairs = FxHashSet::default();
                         seen_debit.retire_now();
                         tracking = false;
-                        return Ok(EmitControl::Continue);
+                        return Ok(EmitControl::Matched);
                     }
                     // Reallocation succeeded and freed the old `deps` backing buffer; retire
                     // the transient overlap and commit the retained vector-capacity charge
@@ -1167,7 +1170,7 @@ pub(super) fn key_merges_with_deps<'a>(
                         seen_pairs = FxHashSet::default();
                         seen_debit.retire_now();
                         tracking = false;
-                        return Ok(EmitControl::Continue);
+                        return Ok(EmitControl::Matched);
                     }
                     pairs.push((a, b))?;
                     seen_pairs.insert((a, b));
@@ -1187,7 +1190,7 @@ pub(super) fn key_merges_with_deps<'a>(
                         ctx_deps,
                     });
                     deps_debit.add(step_debit.disarm());
-                    Ok(EmitControl::Continue)
+                    Ok(EmitControl::Matched)
                 },
             )?;
             if completed {
@@ -1195,12 +1198,17 @@ pub(super) fn key_merges_with_deps<'a>(
             }
             // Optional posting was dropped; roll back this key's partial pair/dep
             // additions and retry without posting so `KeyMergeDep` gets full headroom.
+            // Rebuild `seen_pairs` from surviving `deps` via `clear()` so rollback leaves
+            // no hashbrown tombstones that could trigger an unmetered rehash on retry.
             pairs.rows.truncate(pairs_mark);
             for d in deps.drain(deps_mark..) {
-                seen_pairs.remove(&(d.a, d.b));
                 let freed_payload = d.bytes().saturating_sub(std::mem::size_of::<KeyMergeDep>());
                 drop(d);
                 deps_debit.retire_partial(freed_payload);
+            }
+            seen_pairs.clear();
+            for d in &deps {
+                seen_pairs.insert((d.a, d.b));
             }
             allow_posting = false;
         }
@@ -1315,8 +1323,8 @@ const POSTING_MIN_MEMBERS: usize = 32;
 const DENSE_BUCKET_THRESHOLD: usize = 128;
 
 /// Maximum number of non-universal key properties probed when searching for a
-/// non-dense posting index.
-const MAX_POSTING_PROBES: usize = 4;
+/// non-dense posting index on a multivalued multi-column key.
+const MAX_POSTING_PROBES: usize = 8;
 
 /// Cancellation polling stride inside posting density scans.
 const POSTING_POLL_STRIDE: usize = 4_096;
@@ -1332,6 +1340,7 @@ mod key_match_test_hooks {
         pub dense_fallback: usize,
         pub budget_fallback: usize,
         pub dep_retry_without_posting: usize,
+        pub bucket_early_exits: usize,
     }
 
     thread_local! {
@@ -1385,6 +1394,15 @@ mod key_match_test_hooks {
         STATS.with(|cell| {
             if let Some(mut s) = cell.get() {
                 s.dep_retry_without_posting = s.dep_retry_without_posting.saturating_add(1);
+                cell.set(Some(s));
+            }
+        });
+    }
+
+    pub(super) fn record_bucket_early_exit() {
+        STATS.with(|cell| {
+            if let Some(mut s) = cell.get() {
+                s.bucket_early_exits = s.bucket_early_exits.saturating_add(1);
                 cell.set(Some(s));
             }
         });
@@ -1464,11 +1482,12 @@ impl<'b, 'a> PostingStorage<'b, 'a> {
 }
 
 /// In-place, zero-allocation heapsort that polls `bound` every `POSTING_POLL_STRIDE`
-/// sift steps and returns `Err(Halt::Stopped)` immediately upon cancellation without
-/// ever violating a comparator's total-order contract.
-fn fallible_heapsort_by<T>(
+/// sift steps and supports fallible comparators (for wide-key cancellation polls),
+/// returning `Err(Halt::Stopped)` immediately upon cancellation without ever violating
+/// a comparator's total-order contract.
+fn fallible_heapsort_try_by<T>(
     slice: &mut [T],
-    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    mut cmp: impl FnMut(&T, &T) -> Result<std::cmp::Ordering, Halt>,
     bound: &(dyn Fn(isize) -> bool + Sync),
 ) -> Result<(), Halt> {
     let len = slice.len();
@@ -1487,11 +1506,11 @@ fn fallible_heapsort_by<T>(
                 break;
             }
             let mut largest = root;
-            if cmp(&slice[left], &slice[largest]) == std::cmp::Ordering::Greater {
+            if cmp(&slice[left], &slice[largest])? == std::cmp::Ordering::Greater {
                 largest = left;
             }
             let right = left + 1;
-            if right < end && cmp(&slice[right], &slice[largest]) == std::cmp::Ordering::Greater {
+            if right < end && cmp(&slice[right], &slice[largest])? == std::cmp::Ordering::Greater {
                 largest = right;
             }
             if largest == root {
@@ -1510,6 +1529,17 @@ fn fallible_heapsort_by<T>(
         sift_down(slice, 0, end)?;
     }
     key_poll(bound)
+}
+
+/// In-place, zero-allocation heapsort that polls `bound` every `POSTING_POLL_STRIDE`
+/// sift steps and returns `Err(Halt::Stopped)` immediately upon cancellation without
+/// ever violating a comparator's total-order contract.
+fn fallible_heapsort_by<T>(
+    slice: &mut [T],
+    mut cmp: impl FnMut(&T, &T) -> std::cmp::Ordering,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<(), Halt> {
+    fallible_heapsort_try_by(slice, |a, b| Ok(cmp(a, b)), bound)
 }
 
 /// Sorts `slice` in place using `sort_unstable_by` for small slices (`<= POSTING_POLL_STRIDE`)
@@ -1570,28 +1600,328 @@ fn has_earlier_shared_value<Row, V: Ord + ?Sized>(
     Ok(false)
 }
 
-/// Generates candidate member pairs `(a, b)` (with `a < b`, not yet merged) that may
-/// satisfy `key`, feeding each pair into `visit` for full `HasKey` verification.
+/// Mandatory per-key disjoint-set forest over `0..members.len()` backed by [`KeyStorage`].
+/// Negative entries store `-component_size` at roots; non-negative entries store the
+/// parent index.
+struct KeyDsu<'a> {
+    parent: KeyStorage<'a, i32>,
+    components: usize,
+}
+
+impl<'a> KeyDsu<'a> {
+    fn new(len: usize, live: usize, reporter: Reporter<'a>) -> Result<Self, Halt> {
+        if len > i32::MAX as usize {
+            return Err(Halt::Memory(usize::MAX));
+        }
+        let mut parent = KeyStorage::with_live(len, 0, live, reporter)?;
+        parent.rows.resize(len, -1);
+        Ok(Self {
+            parent,
+            components: len,
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.parent._scratch.bytes
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent.rows[x] >= 0 {
+            let p = self.parent.rows[x] as usize;
+            if self.parent.rows[p] >= 0 {
+                self.parent.rows[x] = self.parent.rows[p];
+            }
+            x = p;
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.parent.rows[ra] > self.parent.rows[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent.rows[ra] += self.parent.rows[rb];
+        self.parent.rows[rb] = ra as i32;
+        self.components -= 1;
+        true
+    }
+
+    /// Seeds already-equivalent members from `sources` (sorted by `(context, alias)`).
+    /// When `context` is itself a member `a`, every `(a, alias)` in `sources` comes from
+    /// `st_a.noms()` and thus already satisfies `st_a.subs.contains(&alias)` in the stable
+    /// view.
+    fn seed_from_sources(
+        &mut self,
+        members: &[Ex],
+        sources: &[(Ex, Ex)],
+        bound: &(dyn Fn(isize) -> bool + Sync),
+    ) -> Result<(), Halt> {
+        let mut idx = 0usize;
+        while idx < sources.len() {
+            key_poll(bound)?;
+            let ctx = sources[idx].0;
+            let mut end = idx + 1;
+            while end < sources.len() && sources[end].0 == ctx {
+                end += 1;
+                if (end - idx).is_multiple_of(POSTING_POLL_STRIDE) {
+                    key_poll(bound)?;
+                }
+            }
+            if end - idx >= 2
+                && let Ok(owner_idx) = members.binary_search(&ctx)
+            {
+                for &(_, alias) in &sources[idx..end] {
+                    key_poll(bound)?;
+                    if alias != ctx
+                        && let Ok(alias_idx) = members.binary_search(&alias)
+                    {
+                        self.union(owner_idx, alias_idx);
+                    }
+                }
+            }
+            idx = end;
+        }
+        Ok(())
+    }
+}
+
+fn already_merged(view: &dyn View, a: Ex, b: Ex) -> bool {
+    let mut merged = false;
+    view.with(a, &mut |st, _| merged = st.subs.contains(&b));
+    merged
+}
+
+fn is_distinct_non_universal(ix: &Index, roles: &[Role], idx: usize) -> bool {
+    let p = roles[idx];
+    !ix.is_universal(p) && !roles[..idx].contains(&p)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleValuedStatus {
+    /// Missing at least one non-universal key column; cannot match any other member.
+    MissingColumn,
+    /// Exactly one distinct value on every non-universal key column.
+    SingleValued,
+    /// At least one value on every column, and two or more distinct values on at least one.
+    MultiValued,
+}
+
+fn member_single_valued_status<ObjRow, DataRow>(
+    ix: &Index,
+    key: &super::index::Key,
+    a_objects: &[ObjRow],
+    a_data: &[DataRow],
+    obj_fields: impl Fn(&ObjRow) -> (Ex, Role, &Ex) + Copy,
+    data_fields: impl Fn(&DataRow) -> (Ex, Role, &Value) + Copy,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+) -> Result<SingleValuedStatus, Halt> {
+    let mut any_multi = false;
+    for idx in 0..key.objects.len() {
+        key_poll(bound)?;
+        if !is_distinct_non_universal(ix, &key.objects, idx) {
+            continue;
+        }
+        let p = key.objects[idx];
+        let mut first: Option<&Ex> = None;
+        for row in a_objects {
+            key_poll(bound)?;
+            let (_, r, v) = obj_fields(row);
+            if !ix.roles.sub(r, p) {
+                continue;
+            }
+            match first {
+                None => first = Some(v),
+                Some(fv) if fv != v => {
+                    any_multi = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        if first.is_none() {
+            return Ok(SingleValuedStatus::MissingColumn);
+        }
+    }
+    for idx in 0..key.data.len() {
+        key_poll(bound)?;
+        if !is_distinct_non_universal(ix, &key.data, idx) {
+            continue;
+        }
+        let p = key.data[idx];
+        let mut first: Option<&Value> = None;
+        for row in a_data {
+            key_poll(bound)?;
+            let (_, r, v) = data_fields(row);
+            if !ix.roles.sub(r, p) {
+                continue;
+            }
+            match first {
+                None => first = Some(v),
+                Some(fv) if fv != v => {
+                    any_multi = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        if first.is_none() {
+            return Ok(SingleValuedStatus::MissingColumn);
+        }
+    }
+    Ok(if any_multi {
+        SingleValuedStatus::MultiValued
+    } else {
+        SingleValuedStatus::SingleValued
+    })
+}
+
+/// Spans every identical-value bucket of a 1-column key directly (`b - 1` edges per
+/// bucket) using an optional sorted [`PostingStorage`] and the per-key [`KeyDsu`].
 ///
-/// Builds a sorted optional posting index over one selective non-universal key property
-/// (probing up to `MAX_POSTING_PROBES` properties in ascending record-count order) so
-/// sparse keys avoid O(N^2) enumeration. Falls back cleanly to the dense member-pair loop
-/// when membership is small, all key properties are universal, every probed property has a
-/// bucket exceeding `DENSE_BUCKET_THRESHOLD` or total bucket-pair work reaching
-/// `dense_pairs / 2`, or optional posting admission is unavailable/refused under budget.
-///
-/// Returns `Ok(true)` when the key completed, or `Ok(false)` when `visit` returned
-/// [`EmitControl::RetryWithoutPosting`] (after dropping the live posting index).
+/// Returns `Ok(None)` if the optional posting could not be admitted (caller falls back to
+/// dense matching), `Ok(Some(true))` on completion, or `Ok(Some(false))` when the caller
+/// requested [`EmitControl::RetryWithoutPosting`].
 #[allow(clippy::too_many_arguments)]
-fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
+fn span_one_column_posting<'b, 'a, Row, V: Ord + ?Sized>(
+    ix: &Index,
+    view: &dyn View,
+    prop: Role,
+    members: &[Ex],
+    rows: &[Row],
+    fields: impl Fn(&Row) -> (Ex, Role, &V) + Copy,
+    dsu: &mut KeyDsu<'_>,
+    held: usize,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+    mut emit_edge: impl FnMut(Ex, Ex, usize, usize) -> Result<EmitControl, Halt>,
+) -> Result<Option<bool>, Halt> {
+    if rows.len() > u32::MAX as usize {
+        return Ok(None);
+    }
+    let mut prop_count = 0usize;
+    for row in rows {
+        key_poll(bound)?;
+        if ix.roles.sub(fields(row).1, prop) {
+            prop_count = prop_count.saturating_add(1);
+        }
+    }
+    let Some(mut posting) = PostingStorage::try_new(prop_count, held, budget, parallel)? else {
+        return Ok(None);
+    };
+    for (idx, row) in rows.iter().enumerate() {
+        key_poll(bound)?;
+        if ix.roles.sub(fields(row).1, prop) {
+            posting.push(idx as u32)?;
+        }
+    }
+    sort_posting_by(
+        &mut posting.rows,
+        |&a, &b| {
+            let (oa, _, va) = fields(&rows[a as usize]);
+            let (ob, _, vb) = fields(&rows[b as usize]);
+            va.cmp(vb).then_with(|| oa.cmp(&ob))
+        },
+        bound,
+    )?;
+    if !posting.rows.is_empty() {
+        let mut write = 1usize;
+        for read in 1..posting.rows.len() {
+            if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+            let (op, _, vp) = fields(&rows[posting.rows[write - 1] as usize]);
+            let (oc, _, vc) = fields(&rows[posting.rows[read] as usize]);
+            if vp != vc || op != oc {
+                posting.rows[write] = posting.rows[read];
+                write += 1;
+            }
+        }
+        posting.rows.truncate(write);
+    }
+    #[cfg(test)]
+    key_match_test_hooks::record_posting_used();
+    let mut run_start = 0usize;
+    while run_start < posting.rows.len() && dsu.components > 1 {
+        key_poll(bound)?;
+        let bucket_val = fields(&rows[posting.rows[run_start] as usize]).2;
+        let mut run_end = run_start + 1;
+        while run_end < posting.rows.len()
+            && fields(&rows[posting.rows[run_end] as usize]).2 == bucket_val
+        {
+            run_end += 1;
+            if (run_end - run_start).is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        if run_end - run_start >= 2 {
+            let anchor_row = posting.rows[run_start] as usize;
+            let anchor = fields(&rows[anchor_row]).0;
+            let anchor_idx = members
+                .binary_search(&anchor)
+                .map_err(|_| Halt::Memory(usize::MAX))?;
+            for &b_row_u32 in &posting.rows[(run_start + 1)..run_end] {
+                key_poll(bound)?;
+                let b_row = b_row_u32 as usize;
+                let b = fields(&rows[b_row]).0;
+                let b_idx = members
+                    .binary_search(&b)
+                    .map_err(|_| Halt::Memory(usize::MAX))?;
+                if dsu.find(anchor_idx) == dsu.find(b_idx) {
+                    continue;
+                }
+                if already_merged(view, anchor, b) {
+                    dsu.union(anchor_idx, b_idx);
+                    if dsu.components <= 1 {
+                        break;
+                    }
+                    continue;
+                }
+                debug_assert!(anchor < b);
+                #[cfg(test)]
+                key_match_test_hooks::record_pair_check();
+                match emit_edge(anchor, b, anchor_row, b_row)? {
+                    EmitControl::RetryWithoutPosting => {
+                        drop(posting);
+                        return Ok(Some(false));
+                    }
+                    EmitControl::Matched => {
+                        dsu.union(anchor_idx, b_idx);
+                        if dsu.components <= 1 {
+                            break;
+                        }
+                    }
+                    EmitControl::NoMatch => {}
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(Some(true))
+}
+
+/// Groups a single-valued multi-column key by its complete value tuple using optional
+/// [`PostingStorage`] buffers and spans each identical-tuple bucket directly (`b - 1`
+/// edges, 0 pair checks on unique tuples).
+#[allow(clippy::too_many_arguments)]
+fn span_single_valued_tuples<'b, 'a, ObjRow, DataRow>(
     ix: &Index,
     view: &dyn View,
     key: &super::index::Key,
+    non_univ_obj: usize,
+    non_univ_data: usize,
+    participating_count: usize,
     members: &[Ex],
     objects: &[ObjRow],
     data: &[DataRow],
     obj_fields: impl Fn(&ObjRow) -> (Ex, Role, &Ex) + Copy,
     data_fields: impl Fn(&DataRow) -> (Ex, Role, &Value) + Copy,
+    dsu: &mut KeyDsu<'_>,
     held: usize,
     budget: Option<&'b super::WorldBudget<'a>>,
     parallel: bool,
@@ -1605,14 +1935,442 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
         &[DataRow],
         bool,
     ) -> Result<EmitControl, Halt>,
-) -> Result<bool, Halt> {
-    let mut has_non_universal = false;
-    for &p in &key.objects {
+) -> Result<Option<bool>, Halt> {
+    if members.len() > u32::MAX as usize
+        || objects.len() > u32::MAX as usize
+        || data.len() > u32::MAX as usize
+    {
+        return Ok(None);
+    }
+    let Some(stride) = non_univ_obj
+        .checked_add(non_univ_data)
+        .and_then(|cols| cols.checked_add(1))
+    else {
+        return Ok(None);
+    };
+    let Some(tuple_len) = participating_count.checked_mul(stride) else {
+        return Ok(None);
+    };
+    let Some(mut order) = PostingStorage::try_new(participating_count, held, budget, parallel)?
+    else {
+        return Ok(None);
+    };
+    let order_bytes = participating_count
+        .checked_mul(std::mem::size_of::<u32>())
+        .and_then(|b| held.checked_add(b))
+        .unwrap_or(usize::MAX);
+    let Some(mut tuples) = PostingStorage::try_new(tuple_len, order_bytes, budget, parallel)?
+    else {
+        drop(order);
+        return Ok(None);
+    };
+    let (mut obj_cursor, mut data_cursor) = (0usize, 0usize);
+    let mut slot = 0u32;
+    for (mi, &a) in members.iter().enumerate() {
         key_poll(bound)?;
-        if ix.is_universal(p) {
+        let mut obj_steps = 0usize;
+        while obj_cursor < objects.len() && obj_fields(&objects[obj_cursor]).0 < a {
+            obj_cursor += 1;
+            obj_steps += 1;
+            if obj_steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        let obj_start = obj_cursor;
+        while obj_cursor < objects.len() && obj_fields(&objects[obj_cursor]).0 == a {
+            obj_cursor += 1;
+            obj_steps += 1;
+            if obj_steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        let mut data_steps = 0usize;
+        while data_cursor < data.len() && data_fields(&data[data_cursor]).0 < a {
+            data_cursor += 1;
+            data_steps += 1;
+            if data_steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        let data_start = data_cursor;
+        while data_cursor < data.len() && data_fields(&data[data_cursor]).0 == a {
+            data_cursor += 1;
+            data_steps += 1;
+            if data_steps.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        let a_objects = &objects[obj_start..obj_cursor];
+        let a_data = &data[data_start..data_cursor];
+        if member_single_valued_status(ix, key, a_objects, a_data, obj_fields, data_fields, bound)?
+            != SingleValuedStatus::SingleValued
+        {
             continue;
         }
-        has_non_universal = true;
+        order.push(slot)?;
+        slot += 1;
+        tuples.push(mi as u32)?;
+        for idx in 0..key.objects.len() {
+            key_poll(bound)?;
+            if !is_distinct_non_universal(ix, &key.objects, idx) {
+                continue;
+            }
+            let p = key.objects[idx];
+            let local = a_objects
+                .iter()
+                .position(|row| ix.roles.sub(obj_fields(row).1, p))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            tuples.push((obj_start + local) as u32)?;
+        }
+        for idx in 0..key.data.len() {
+            key_poll(bound)?;
+            if !is_distinct_non_universal(ix, &key.data, idx) {
+                continue;
+            }
+            let p = key.data[idx];
+            let local = a_data
+                .iter()
+                .position(|row| ix.roles.sub(data_fields(row).1, p))
+                .ok_or(Halt::Memory(usize::MAX))?;
+            tuples.push((data_start + local) as u32)?;
+        }
+    }
+    let tuple_rows = &tuples.rows;
+    fallible_heapsort_try_by(
+        &mut order.rows,
+        |&sa, &sb| {
+            let ba = (sa as usize) * stride;
+            let bb = (sb as usize) * stride;
+            for c in 0..non_univ_obj {
+                if c.is_multiple_of(POSTING_POLL_STRIDE) {
+                    key_poll(bound)?;
+                }
+                let va = obj_fields(&objects[tuple_rows[ba + 1 + c] as usize]).2;
+                let vb = obj_fields(&objects[tuple_rows[bb + 1 + c] as usize]).2;
+                let ord = va.cmp(vb);
+                if ord != std::cmp::Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            for c in 0..non_univ_data {
+                if c.is_multiple_of(POSTING_POLL_STRIDE) {
+                    key_poll(bound)?;
+                }
+                let va = data_fields(&data[tuple_rows[ba + 1 + non_univ_obj + c] as usize]).2;
+                let vb = data_fields(&data[tuple_rows[bb + 1 + non_univ_obj + c] as usize]).2;
+                let ord = va.cmp(vb);
+                if ord != std::cmp::Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            Ok(tuple_rows[ba].cmp(&tuple_rows[bb]))
+        },
+        bound,
+    )?;
+    let same_tuple = |sa: u32, sb: u32| -> Result<bool, Halt> {
+        let ba = (sa as usize) * stride;
+        let bb = (sb as usize) * stride;
+        for c in 0..non_univ_obj {
+            if c.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+            let va = obj_fields(&objects[tuple_rows[ba + 1 + c] as usize]).2;
+            let vb = obj_fields(&objects[tuple_rows[bb + 1 + c] as usize]).2;
+            if va != vb {
+                return Ok(false);
+            }
+        }
+        for c in 0..non_univ_data {
+            if c.is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+            let va = data_fields(&data[tuple_rows[ba + 1 + non_univ_obj + c] as usize]).2;
+            let vb = data_fields(&data[tuple_rows[bb + 1 + non_univ_obj + c] as usize]).2;
+            if va != vb {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    #[cfg(test)]
+    key_match_test_hooks::record_posting_used();
+    let mut run_start = 0usize;
+    while run_start < order.rows.len() && dsu.components > 1 {
+        key_poll(bound)?;
+        let anchor_slot = order.rows[run_start];
+        let mut run_end = run_start + 1;
+        while run_end < order.rows.len() && same_tuple(anchor_slot, order.rows[run_end])? {
+            run_end += 1;
+            if (run_end - run_start).is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        if run_end - run_start >= 2 {
+            let anchor_idx = tuple_rows[(anchor_slot as usize) * stride] as usize;
+            let anchor = members[anchor_idx];
+            let mut anchor_slices: Option<(&[ObjRow], &[DataRow])> = None;
+            for &b_slot in &order.rows[(run_start + 1)..run_end] {
+                key_poll(bound)?;
+                let b_idx = tuple_rows[(b_slot as usize) * stride] as usize;
+                if dsu.find(anchor_idx) == dsu.find(b_idx) {
+                    continue;
+                }
+                let b = members[b_idx];
+                if already_merged(view, anchor, b) {
+                    dsu.union(anchor_idx, b_idx);
+                    if dsu.components <= 1 {
+                        break;
+                    }
+                    continue;
+                }
+                debug_assert!(anchor < b);
+                let (a_objects, a_data) = *anchor_slices.get_or_insert_with(|| {
+                    (
+                        owned(objects, anchor, |r| obj_fields(r).0),
+                        owned(data, anchor, |r| data_fields(r).0),
+                    )
+                });
+                let b_objects = owned(objects, b, |r| obj_fields(r).0);
+                let b_data = owned(data, b, |r| data_fields(r).0);
+                #[cfg(test)]
+                key_match_test_hooks::record_pair_check();
+                match visit(anchor, b, a_objects, a_data, b_objects, b_data, true)? {
+                    EmitControl::RetryWithoutPosting => {
+                        drop(tuples);
+                        drop(order);
+                        return Ok(Some(false));
+                    }
+                    EmitControl::Matched => {
+                        dsu.union(anchor_idx, b_idx);
+                        if dsu.components <= 1 {
+                            break;
+                        }
+                    }
+                    EmitControl::NoMatch => {}
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(Some(true))
+}
+
+/// Streams candidates from an accepted selective posting for a multivalued multi-column
+/// key, skipping pairs already connected in `dsu` before verification and stopping each
+/// bucket once all of its owners share one provisional DSU component.
+#[allow(clippy::too_many_arguments)]
+fn scan_multivalued_posting_column<'b, 'a, Row, V: Ord + ?Sized, ObjRow, DataRow>(
+    ix: &Index,
+    view: &dyn View,
+    prop: Role,
+    posting: PostingStorage<'b, 'a>,
+    members: &[Ex],
+    prop_rows: &[Row],
+    prop_fields: impl Fn(&Row) -> (Ex, Role, &V) + Copy,
+    objects: &[ObjRow],
+    data: &[DataRow],
+    obj_fields: impl Fn(&ObjRow) -> (Ex, Role, &Ex) + Copy,
+    data_fields: impl Fn(&DataRow) -> (Ex, Role, &Value) + Copy,
+    owner_prop_rows: impl for<'s> Fn(&'s [ObjRow], &'s [DataRow]) -> &'s [Row] + Copy,
+    dsu: &mut KeyDsu<'_>,
+    held_with_posting: usize,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+    mut visit: impl FnMut(
+        Ex,
+        Ex,
+        &[ObjRow],
+        &[DataRow],
+        &[ObjRow],
+        &[DataRow],
+        bool,
+    ) -> Result<EmitControl, Halt>,
+) -> Result<bool, Halt> {
+    let mut seen_epoch =
+        PostingStorage::try_new(members.len(), held_with_posting, budget, parallel)?;
+    if let Some(ref mut se) = seen_epoch {
+        se.rows.resize(members.len(), 0);
+    }
+    let mut epoch = 0u32;
+    #[cfg(test)]
+    key_match_test_hooks::record_posting_used();
+    let mut run_start = 0usize;
+    while run_start < posting.rows.len() && dsu.components > 1 {
+        key_poll(bound)?;
+        let bucket_val = prop_fields(&prop_rows[posting.rows[run_start] as usize]).2;
+        let mut run_end = run_start + 1;
+        while run_end < posting.rows.len()
+            && prop_fields(&prop_rows[posting.rows[run_end] as usize]).2 == bucket_val
+        {
+            run_end += 1;
+            if (run_end - run_start).is_multiple_of(POSTING_POLL_STRIDE) {
+                key_poll(bound)?;
+            }
+        }
+        if run_end - run_start >= 2 {
+            let mut bucket_comps = if let Some(ref mut se) = seen_epoch {
+                if epoch == u32::MAX {
+                    se.rows.fill(0);
+                    epoch = 1;
+                } else {
+                    epoch += 1;
+                }
+                let mut comps = 0usize;
+                for &row_u32 in &posting.rows[run_start..run_end] {
+                    key_poll(bound)?;
+                    let owner = prop_fields(&prop_rows[row_u32 as usize]).0;
+                    let idx = members
+                        .binary_search(&owner)
+                        .map_err(|_| Halt::Memory(usize::MAX))?;
+                    let root = dsu.find(idx);
+                    if se.rows[root] != epoch {
+                        se.rows[root] = epoch;
+                        comps += 1;
+                    }
+                }
+                comps
+            } else {
+                usize::MAX
+            };
+            if bucket_comps <= 1 {
+                #[cfg(test)]
+                key_match_test_hooks::record_bucket_early_exit();
+                run_start = run_end;
+                continue;
+            }
+            for i in run_start..run_end {
+                if bucket_comps <= 1 || dsu.components <= 1 {
+                    #[cfg(test)]
+                    key_match_test_hooks::record_bucket_early_exit();
+                    break;
+                }
+                let a = prop_fields(&prop_rows[posting.rows[i] as usize]).0;
+                let a_idx = members
+                    .binary_search(&a)
+                    .map_err(|_| Halt::Memory(usize::MAX))?;
+                let mut a_slices: Option<(&[ObjRow], &[DataRow])> = None;
+                for j in (i + 1)..run_end {
+                    key_poll(bound)?;
+                    let b = prop_fields(&prop_rows[posting.rows[j] as usize]).0;
+                    let b_idx = members
+                        .binary_search(&b)
+                        .map_err(|_| Halt::Memory(usize::MAX))?;
+                    if dsu.find(a_idx) == dsu.find(b_idx) {
+                        continue;
+                    }
+                    if already_merged(view, a, b) {
+                        if dsu.union(a_idx, b_idx) {
+                            bucket_comps = bucket_comps.saturating_sub(1);
+                        }
+                        if bucket_comps <= 1 || dsu.components <= 1 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (a_objects, a_data) = *a_slices.get_or_insert_with(|| {
+                        (
+                            owned(objects, a, |r| obj_fields(r).0),
+                            owned(data, a, |r| data_fields(r).0),
+                        )
+                    });
+                    let b_objects = owned(objects, b, |r| obj_fields(r).0);
+                    let b_data = owned(data, b, |r| data_fields(r).0);
+                    if has_earlier_shared_value(
+                        ix,
+                        prop,
+                        bucket_val,
+                        owner_prop_rows(a_objects, a_data),
+                        owner_prop_rows(b_objects, b_data),
+                        |r| {
+                            let (_, role, val) = prop_fields(r);
+                            (role, val)
+                        },
+                        bound,
+                    )? {
+                        continue;
+                    }
+                    debug_assert!(a < b);
+                    #[cfg(test)]
+                    key_match_test_hooks::record_pair_check();
+                    match visit(a, b, a_objects, a_data, b_objects, b_data, true)? {
+                        EmitControl::RetryWithoutPosting => {
+                            drop(seen_epoch);
+                            drop(posting);
+                            return Ok(false);
+                        }
+                        EmitControl::Matched => {
+                            if dsu.union(a_idx, b_idx) {
+                                bucket_comps = bucket_comps.saturating_sub(1);
+                            }
+                            if bucket_comps <= 1 || dsu.components <= 1 {
+                                break;
+                            }
+                        }
+                        EmitControl::NoMatch => {}
+                    }
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    Ok(true)
+}
+
+/// Generates a spanning forest of member edges `(a, b)` (with `a < b`, not yet merged)
+/// that satisfy `key`, feeding each edge into `visit` for full `HasKey` verification and
+/// witness extraction.
+///
+/// Selects the linear spanning strategy for the key's shape:
+/// - **All-universal key:** spans the member set directly (`m - 1` edges).
+/// - **1-column key:** spans each identical-value posting bucket directly (`b - 1` edges).
+/// - **Single-valued multi-column key:** groups by complete value tuple and spans each
+///   identical-tuple bucket directly (`b - 1` edges, 0 pair checks on unique tuples).
+/// - **Multivalued multi-column key:** streams candidates from a selective posting, skips
+///   already-connected endpoints via the temporary DSU before verification, and stops each
+///   bucket once all of its owners share one provisional DSU component.
+/// - **Fallback (small membership, callback path, tight/parallel budget, or all-dense
+///   multivalued):** scans member pairs with the same temporary DSU so at most `m - 1`
+///   spanning edges are emitted.
+///
+/// Returns `Ok(true)` when the key completed, or `Ok(false)` when `visit` returned
+/// [`EmitControl::RetryWithoutPosting`] (after dropping any live optional posting).
+#[allow(clippy::too_many_arguments)]
+fn for_each_key_forest_edge<'r, 'b, 'a, ObjRow, DataRow>(
+    ix: &Index,
+    view: &dyn View,
+    key: &super::index::Key,
+    members: &[Ex],
+    sources: &[(Ex, Ex)],
+    objects: &[ObjRow],
+    data: &[DataRow],
+    obj_fields: impl Fn(&ObjRow) -> (Ex, Role, &Ex) + Copy,
+    data_fields: impl Fn(&DataRow) -> (Ex, Role, &Value) + Copy,
+    held: usize,
+    reporter: Reporter<'r>,
+    budget: Option<&'b super::WorldBudget<'a>>,
+    parallel: bool,
+    bound: &(dyn Fn(isize) -> bool + Sync),
+    mut visit: impl FnMut(
+        Ex,
+        Ex,
+        &[ObjRow],
+        &[DataRow],
+        &[ObjRow],
+        &[DataRow],
+        bool,
+    ) -> Result<EmitControl, Halt>,
+) -> Result<bool, Halt> {
+    let mut non_univ_obj = 0usize;
+    let mut single_prop: Option<KeyProp> = None;
+    for idx in 0..key.objects.len() {
+        key_poll(bound)?;
+        if !is_distinct_non_universal(ix, &key.objects, idx) {
+            continue;
+        }
+        let p = key.objects[idx];
+        non_univ_obj += 1;
+        single_prop = Some(KeyProp::Object(p));
         let mut count = 0usize;
         for row in objects {
             key_poll(bound)?;
@@ -1627,12 +2385,15 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
             return Ok(true);
         }
     }
-    for &p in &key.data {
+    let mut non_univ_data = 0usize;
+    for idx in 0..key.data.len() {
         key_poll(bound)?;
-        if ix.is_universal(p) {
+        if !is_distinct_non_universal(ix, &key.data, idx) {
             continue;
         }
-        has_non_universal = true;
+        let p = key.data[idx];
+        non_univ_data += 1;
+        single_prop = Some(KeyProp::Data(p));
         let mut count = 0usize;
         for row in data {
             key_poll(bound)?;
@@ -1647,345 +2408,20 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
             return Ok(true);
         }
     }
+    let non_univ_total = non_univ_obj + non_univ_data;
 
-    if has_non_universal && budget.is_some() && members.len() >= POSTING_MIN_MEMBERS {
-        let dense_pairs = members
-            .len()
-            .saturating_mul(members.len().saturating_sub(1))
-            / 2;
-        let max_total_bucket_pairs = dense_pairs / 2;
-        let mut tried_mask = 0u64;
-        for _ in 0..MAX_POSTING_PROBES {
-            key_poll(bound)?;
-            let mut best: Option<(usize, KeyProp, usize)> = None;
-            let mut slot = 0usize;
-            for &p in &key.objects {
-                if slot >= 64 {
-                    break;
-                }
-                let bit = 1u64 << slot;
-                slot += 1;
-                if ix.is_universal(p) || (tried_mask & bit) != 0 {
-                    continue;
-                }
-                let mut count = 0usize;
-                for row in objects {
-                    key_poll(bound)?;
-                    if ix.roles.sub(obj_fields(row).1, p) {
-                        count = count.saturating_add(1);
-                    }
-                }
-                if best.is_none_or(|(_, _, best_count)| count < best_count) {
-                    best = Some((slot - 1, KeyProp::Object(p), count));
-                }
-            }
-            for &p in &key.data {
-                if slot >= 64 {
-                    break;
-                }
-                let bit = 1u64 << slot;
-                slot += 1;
-                if ix.is_universal(p) || (tried_mask & bit) != 0 {
-                    continue;
-                }
-                let mut count = 0usize;
-                for row in data {
-                    key_poll(bound)?;
-                    if ix.roles.sub(data_fields(row).1, p) {
-                        count = count.saturating_add(1);
-                    }
-                }
-                if best.is_none_or(|(_, _, best_count)| count < best_count) {
-                    best = Some((slot - 1, KeyProp::Data(p), count));
-                }
-            }
-            let Some((best_slot, prop, prop_count)) = best else {
-                break;
-            };
-            tried_mask |= 1u64 << best_slot;
-            let max_rows = match prop {
-                KeyProp::Object(_) => objects.len(),
-                KeyProp::Data(_) => data.len(),
-            };
-            if max_rows > u32::MAX as usize {
-                break;
-            }
-            let Some(mut posting) = PostingStorage::try_new(prop_count, held, budget, parallel)?
-            else {
-                break;
-            };
-            match prop {
-                KeyProp::Object(p) => {
-                    for (idx, row) in objects.iter().enumerate() {
-                        key_poll(bound)?;
-                        if ix.roles.sub(obj_fields(row).1, p) {
-                            posting.push(idx as u32)?;
-                        }
-                    }
-                    sort_posting_by(
-                        &mut posting.rows,
-                        |&a, &b| {
-                            let (oa, _, va) = obj_fields(&objects[a as usize]);
-                            let (ob, _, vb) = obj_fields(&objects[b as usize]);
-                            va.cmp(vb).then_with(|| oa.cmp(&ob))
-                        },
-                        bound,
-                    )?;
-                    if !posting.rows.is_empty() {
-                        let mut write = 1usize;
-                        for read in 1..posting.rows.len() {
-                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
-                                key_poll(bound)?;
-                            }
-                            let (op, _, vp) =
-                                obj_fields(&objects[posting.rows[write - 1] as usize]);
-                            let (oc, _, vc) = obj_fields(&objects[posting.rows[read] as usize]);
-                            if vp != vc || op != oc {
-                                posting.rows[write] = posting.rows[read];
-                                write += 1;
-                            }
-                        }
-                        posting.rows.truncate(write);
-                    }
-                    let mut dense = false;
-                    let mut total_bucket_pairs = 0usize;
-                    let mut scanned = 0usize;
-                    let mut run_start = 0usize;
-                    while run_start < posting.rows.len() {
-                        key_poll(bound)?;
-                        let v = obj_fields(&objects[posting.rows[run_start] as usize]).2;
-                        let mut run_end = run_start + 1;
-                        while run_end < posting.rows.len()
-                            && obj_fields(&objects[posting.rows[run_end] as usize]).2 == v
-                        {
-                            run_end += 1;
-                            scanned += 1;
-                            if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
-                                key_poll(bound)?;
-                            }
-                            if run_end - run_start > DENSE_BUCKET_THRESHOLD {
-                                dense = true;
-                                break;
-                            }
-                        }
-                        if dense {
-                            break;
-                        }
-                        let run_len = run_end - run_start;
-                        let bucket_pairs = run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
-                        total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
-                        if total_bucket_pairs >= max_total_bucket_pairs {
-                            dense = true;
-                            break;
-                        }
-                        run_start = run_end;
-                    }
-                    if dense {
-                        drop(posting);
-                        continue;
-                    }
-                    #[cfg(test)]
-                    key_match_test_hooks::record_posting_used();
-                    let mut run_start = 0usize;
-                    while run_start < posting.rows.len() {
-                        key_poll(bound)?;
-                        let bucket_val = obj_fields(&objects[posting.rows[run_start] as usize]).2;
-                        let mut run_end = run_start + 1;
-                        while run_end < posting.rows.len()
-                            && obj_fields(&objects[posting.rows[run_end] as usize]).2 == bucket_val
-                        {
-                            run_end += 1;
-                        }
-                        if run_end - run_start >= 2 {
-                            for i in run_start..run_end {
-                                let a = obj_fields(&objects[posting.rows[i] as usize]).0;
-                                let a_objects = owned(objects, a, |r| obj_fields(r).0);
-                                let a_data = owned(data, a, |r| data_fields(r).0);
-                                for j in (i + 1)..run_end {
-                                    key_poll(bound)?;
-                                    let b = obj_fields(&objects[posting.rows[j] as usize]).0;
-                                    let mut already_merged = false;
-                                    view.with(a, &mut |st, _| {
-                                        already_merged = st.subs.contains(&b)
-                                    });
-                                    if already_merged {
-                                        continue;
-                                    }
-                                    let b_objects = owned(objects, b, |r| obj_fields(r).0);
-                                    let b_data = owned(data, b, |r| data_fields(r).0);
-                                    if has_earlier_shared_value(
-                                        ix,
-                                        p,
-                                        bucket_val,
-                                        a_objects,
-                                        b_objects,
-                                        |r| {
-                                            let (_, role, val) = obj_fields(r);
-                                            (role, val)
-                                        },
-                                        bound,
-                                    )? {
-                                        continue;
-                                    }
-                                    #[cfg(test)]
-                                    key_match_test_hooks::record_pair_check();
-                                    if visit(a, b, a_objects, a_data, b_objects, b_data, true)?
-                                        == EmitControl::RetryWithoutPosting
-                                    {
-                                        drop(posting);
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                        }
-                        run_start = run_end;
-                    }
-                    return Ok(true);
-                }
-                KeyProp::Data(p) => {
-                    for (idx, row) in data.iter().enumerate() {
-                        key_poll(bound)?;
-                        if ix.roles.sub(data_fields(row).1, p) {
-                            posting.push(idx as u32)?;
-                        }
-                    }
-                    sort_posting_by(
-                        &mut posting.rows,
-                        |&a, &b| {
-                            let (oa, _, va) = data_fields(&data[a as usize]);
-                            let (ob, _, vb) = data_fields(&data[b as usize]);
-                            va.cmp(vb).then_with(|| oa.cmp(&ob))
-                        },
-                        bound,
-                    )?;
-                    if !posting.rows.is_empty() {
-                        let mut write = 1usize;
-                        for read in 1..posting.rows.len() {
-                            if read.is_multiple_of(POSTING_POLL_STRIDE) {
-                                key_poll(bound)?;
-                            }
-                            let (op, _, vp) = data_fields(&data[posting.rows[write - 1] as usize]);
-                            let (oc, _, vc) = data_fields(&data[posting.rows[read] as usize]);
-                            if vp != vc || op != oc {
-                                posting.rows[write] = posting.rows[read];
-                                write += 1;
-                            }
-                        }
-                        posting.rows.truncate(write);
-                    }
-                    let mut dense = false;
-                    let mut total_bucket_pairs = 0usize;
-                    let mut scanned = 0usize;
-                    let mut run_start = 0usize;
-                    while run_start < posting.rows.len() {
-                        key_poll(bound)?;
-                        let v = data_fields(&data[posting.rows[run_start] as usize]).2;
-                        let mut run_end = run_start + 1;
-                        while run_end < posting.rows.len()
-                            && data_fields(&data[posting.rows[run_end] as usize]).2 == v
-                        {
-                            run_end += 1;
-                            scanned += 1;
-                            if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
-                                key_poll(bound)?;
-                            }
-                            if run_end - run_start > DENSE_BUCKET_THRESHOLD {
-                                dense = true;
-                                break;
-                            }
-                        }
-                        if dense {
-                            break;
-                        }
-                        let run_len = run_end - run_start;
-                        let bucket_pairs = run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
-                        total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
-                        if total_bucket_pairs >= max_total_bucket_pairs {
-                            dense = true;
-                            break;
-                        }
-                        run_start = run_end;
-                    }
-                    if dense {
-                        drop(posting);
-                        continue;
-                    }
-                    #[cfg(test)]
-                    key_match_test_hooks::record_posting_used();
-                    let mut run_start = 0usize;
-                    while run_start < posting.rows.len() {
-                        key_poll(bound)?;
-                        let bucket_val = data_fields(&data[posting.rows[run_start] as usize]).2;
-                        let mut run_end = run_start + 1;
-                        while run_end < posting.rows.len()
-                            && data_fields(&data[posting.rows[run_end] as usize]).2 == bucket_val
-                        {
-                            run_end += 1;
-                        }
-                        if run_end - run_start >= 2 {
-                            for i in run_start..run_end {
-                                let a = data_fields(&data[posting.rows[i] as usize]).0;
-                                let a_objects = owned(objects, a, |r| obj_fields(r).0);
-                                let a_data = owned(data, a, |r| data_fields(r).0);
-                                for j in (i + 1)..run_end {
-                                    key_poll(bound)?;
-                                    let b = data_fields(&data[posting.rows[j] as usize]).0;
-                                    let mut already_merged = false;
-                                    view.with(a, &mut |st, _| {
-                                        already_merged = st.subs.contains(&b)
-                                    });
-                                    if already_merged {
-                                        continue;
-                                    }
-                                    let b_objects = owned(objects, b, |r| obj_fields(r).0);
-                                    let b_data = owned(data, b, |r| data_fields(r).0);
-                                    if has_earlier_shared_value(
-                                        ix,
-                                        p,
-                                        bucket_val,
-                                        a_data,
-                                        b_data,
-                                        |r| {
-                                            let (_, role, val) = data_fields(r);
-                                            (role, val)
-                                        },
-                                        bound,
-                                    )? {
-                                        continue;
-                                    }
-                                    #[cfg(test)]
-                                    key_match_test_hooks::record_pair_check();
-                                    if visit(a, b, a_objects, a_data, b_objects, b_data, true)?
-                                        == EmitControl::RetryWithoutPosting
-                                    {
-                                        drop(posting);
-                                        return Ok(false);
-                                    }
-                                }
-                            }
-                        }
-                        run_start = run_end;
-                    }
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    #[cfg(test)]
-    key_match_test_hooks::record_dense_fallback();
-    for (position, &a) in members.iter().enumerate() {
-        let (a_objects, a_data) = (
-            owned(objects, a, |r| obj_fields(r).0),
-            owned(data, a, |r| data_fields(r).0),
-        );
-        for &b in &members[position + 1..] {
-            key_poll(bound)?;
-            let mut already_merged = false;
-            view.with(a, &mut |st, _| already_merged = st.subs.contains(&b));
-            if already_merged {
-                continue;
-            }
+    // Two-member fast path: at most one candidate pair exists, so skip DSU allocation to
+    // keep minimal mandatory owner counts intact.
+    if members.len() == 2 {
+        #[cfg(test)]
+        key_match_test_hooks::record_dense_fallback();
+        let (a, b) = (members[0], members[1]);
+        key_poll(bound)?;
+        if !already_merged(view, a, b) {
+            let (a_objects, a_data) = (
+                owned(objects, a, |r| obj_fields(r).0),
+                owned(data, a, |r| data_fields(r).0),
+            );
             let (b_objects, b_data) = (
                 owned(objects, b, |r| obj_fields(r).0),
                 owned(data, b, |r| data_fields(r).0),
@@ -1993,6 +2429,510 @@ fn for_each_key_candidate_pair<'b, 'a, ObjRow, DataRow>(
             #[cfg(test)]
             key_match_test_hooks::record_pair_check();
             let _ = visit(a, b, a_objects, a_data, b_objects, b_data, false)?;
+        }
+        return Ok(true);
+    }
+
+    let mut dsu = KeyDsu::new(members.len(), held, reporter)?;
+    dsu.seed_from_sources(members, sources, bound)?;
+    if dsu.components <= 1 {
+        return Ok(true);
+    }
+    let held_with_dsu = key_live(&[held, dsu.bytes()])?;
+
+    // Case 1: All-universal key — span the member set directly (`m - 1` edges).
+    if non_univ_total == 0 {
+        let anchor = members[0];
+        for (j, &b) in members.iter().enumerate().skip(1) {
+            key_poll(bound)?;
+            if dsu.find(0) == dsu.find(j) {
+                continue;
+            }
+            if already_merged(view, anchor, b) {
+                dsu.union(0, j);
+                if dsu.components <= 1 {
+                    break;
+                }
+                continue;
+            }
+            #[cfg(test)]
+            key_match_test_hooks::record_pair_check();
+            match visit(anchor, b, &[], &[], &[], &[], false)? {
+                EmitControl::Matched => {
+                    dsu.union(0, j);
+                    if dsu.components <= 1 {
+                        break;
+                    }
+                }
+                EmitControl::NoMatch => {}
+                EmitControl::RetryWithoutPosting => unreachable!(),
+            }
+        }
+        return Ok(true);
+    }
+
+    // Case 2: 1-column key — span each identical-value posting bucket directly (`b - 1`).
+    if non_univ_total == 1
+        && budget.is_some()
+        && members.len() >= POSTING_MIN_MEMBERS
+        && let Some(prop) = single_prop
+    {
+        let res = match prop {
+            KeyProp::Object(p) => span_one_column_posting(
+                ix,
+                view,
+                p,
+                members,
+                objects,
+                obj_fields,
+                &mut dsu,
+                held_with_dsu,
+                budget,
+                parallel,
+                bound,
+                |a, b, a_row, b_row| {
+                    visit(
+                        a,
+                        b,
+                        &objects[a_row..a_row + 1],
+                        &[],
+                        &objects[b_row..b_row + 1],
+                        &[],
+                        true,
+                    )
+                },
+            )?,
+            KeyProp::Data(p) => span_one_column_posting(
+                ix,
+                view,
+                p,
+                members,
+                data,
+                data_fields,
+                &mut dsu,
+                held_with_dsu,
+                budget,
+                parallel,
+                bound,
+                |a, b, a_row, b_row| {
+                    visit(
+                        a,
+                        b,
+                        &[],
+                        &data[a_row..a_row + 1],
+                        &[],
+                        &data[b_row..b_row + 1],
+                        true,
+                    )
+                },
+            )?,
+        };
+        if let Some(done) = res {
+            return Ok(done);
+        }
+    }
+
+    // Case 3 & Case 4: Multi-column keys (`non_univ_total >= 2`).
+    if non_univ_total >= 2 {
+        let mut single_valued = true;
+        let mut participating_count = 0usize;
+        let (mut obj_cursor, mut data_cursor) = (0usize, 0usize);
+        for &a in members {
+            key_poll(bound)?;
+            while obj_cursor < objects.len() && obj_fields(&objects[obj_cursor]).0 < a {
+                obj_cursor += 1;
+            }
+            let obj_start = obj_cursor;
+            while obj_cursor < objects.len() && obj_fields(&objects[obj_cursor]).0 == a {
+                obj_cursor += 1;
+            }
+            while data_cursor < data.len() && data_fields(&data[data_cursor]).0 < a {
+                data_cursor += 1;
+            }
+            let data_start = data_cursor;
+            while data_cursor < data.len() && data_fields(&data[data_cursor]).0 == a {
+                data_cursor += 1;
+            }
+            match member_single_valued_status(
+                ix,
+                key,
+                &objects[obj_start..obj_cursor],
+                &data[data_start..data_cursor],
+                obj_fields,
+                data_fields,
+                bound,
+            )? {
+                SingleValuedStatus::MissingColumn => {}
+                SingleValuedStatus::SingleValued => {
+                    participating_count += 1;
+                }
+                SingleValuedStatus::MultiValued => {
+                    single_valued = false;
+                    break;
+                }
+            }
+        }
+        if single_valued && participating_count < 2 {
+            return Ok(true);
+        }
+        if single_valued
+            && budget.is_some()
+            && members.len() >= POSTING_MIN_MEMBERS
+            && let Some(done) = span_single_valued_tuples(
+                ix,
+                view,
+                key,
+                non_univ_obj,
+                non_univ_data,
+                participating_count,
+                members,
+                objects,
+                data,
+                obj_fields,
+                data_fields,
+                &mut dsu,
+                held_with_dsu,
+                budget,
+                parallel,
+                bound,
+                &mut visit,
+            )?
+        {
+            return Ok(done);
+        }
+
+        // Case 4: Multivalued multi-column (or single-valued tuple buffer refused under
+        // tight budget) — probe up to `MAX_POSTING_PROBES` properties for a non-dense
+        // selective posting, streaming candidates through DSU + bucket-component stop.
+        if budget.is_some() && members.len() >= POSTING_MIN_MEMBERS {
+            let dense_pairs = members
+                .len()
+                .saturating_mul(members.len().saturating_sub(1))
+                / 2;
+            let max_total_bucket_pairs = dense_pairs / 2;
+            let mut tried_mask = 0u64;
+            for probe in 0..MAX_POSTING_PROBES {
+                key_poll(bound)?;
+                let mut best: Option<(usize, KeyProp, usize)> = None;
+                let mut last_untried: Option<(usize, KeyProp, usize)> = None;
+                let mut slot = 0usize;
+                for idx in 0..key.objects.len() {
+                    if slot >= 64 {
+                        break;
+                    }
+                    if !is_distinct_non_universal(ix, &key.objects, idx) {
+                        continue;
+                    }
+                    let bit = 1u64 << slot;
+                    slot += 1;
+                    if (tried_mask & bit) != 0 {
+                        continue;
+                    }
+                    let p = key.objects[idx];
+                    let mut count = 0usize;
+                    for row in objects {
+                        key_poll(bound)?;
+                        if ix.roles.sub(obj_fields(row).1, p) {
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    let cand = (slot - 1, KeyProp::Object(p), count);
+                    if best.is_none_or(|(_, _, best_count)| count < best_count) {
+                        best = Some(cand);
+                    }
+                    last_untried = Some(cand);
+                }
+                for idx in 0..key.data.len() {
+                    if slot >= 64 {
+                        break;
+                    }
+                    if !is_distinct_non_universal(ix, &key.data, idx) {
+                        continue;
+                    }
+                    let bit = 1u64 << slot;
+                    slot += 1;
+                    if (tried_mask & bit) != 0 {
+                        continue;
+                    }
+                    let p = key.data[idx];
+                    let mut count = 0usize;
+                    for row in data {
+                        key_poll(bound)?;
+                        if ix.roles.sub(data_fields(row).1, p) {
+                            count = count.saturating_add(1);
+                        }
+                    }
+                    let cand = (slot - 1, KeyProp::Data(p), count);
+                    if best.is_none_or(|(_, _, best_count)| count < best_count) {
+                        best = Some(cand);
+                    }
+                    last_untried = Some(cand);
+                }
+                // On the final probe of a very wide key, prefer the final untried column
+                // so a unique tail column after many dense prefix columns is still probed.
+                let chosen =
+                    if probe + 1 == MAX_POSTING_PROBES && non_univ_total > MAX_POSTING_PROBES {
+                        last_untried.or(best)
+                    } else {
+                        best
+                    };
+                let Some((best_slot, prop, prop_count)) = chosen else {
+                    break;
+                };
+                tried_mask |= 1u64 << best_slot;
+                let max_rows = match prop {
+                    KeyProp::Object(_) => objects.len(),
+                    KeyProp::Data(_) => data.len(),
+                };
+                if max_rows > u32::MAX as usize {
+                    break;
+                }
+                let Some(mut posting) =
+                    PostingStorage::try_new(prop_count, held_with_dsu, budget, parallel)?
+                else {
+                    break;
+                };
+                let posting_bytes = prop_count
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .and_then(|b| held_with_dsu.checked_add(b))
+                    .unwrap_or(usize::MAX);
+                match prop {
+                    KeyProp::Object(p) => {
+                        for (idx, row) in objects.iter().enumerate() {
+                            key_poll(bound)?;
+                            if ix.roles.sub(obj_fields(row).1, p) {
+                                posting.push(idx as u32)?;
+                            }
+                        }
+                        sort_posting_by(
+                            &mut posting.rows,
+                            |&a, &b| {
+                                let (oa, _, va) = obj_fields(&objects[a as usize]);
+                                let (ob, _, vb) = obj_fields(&objects[b as usize]);
+                                va.cmp(vb).then_with(|| oa.cmp(&ob))
+                            },
+                            bound,
+                        )?;
+                        if !posting.rows.is_empty() {
+                            let mut write = 1usize;
+                            for read in 1..posting.rows.len() {
+                                if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                    key_poll(bound)?;
+                                }
+                                let (op, _, vp) =
+                                    obj_fields(&objects[posting.rows[write - 1] as usize]);
+                                let (oc, _, vc) = obj_fields(&objects[posting.rows[read] as usize]);
+                                if vp != vc || op != oc {
+                                    posting.rows[write] = posting.rows[read];
+                                    write += 1;
+                                }
+                            }
+                            posting.rows.truncate(write);
+                        }
+                        let mut dense = false;
+                        let mut total_bucket_pairs = 0usize;
+                        let mut scanned = 0usize;
+                        let mut run_start = 0usize;
+                        while run_start < posting.rows.len() {
+                            key_poll(bound)?;
+                            let v = obj_fields(&objects[posting.rows[run_start] as usize]).2;
+                            let mut run_end = run_start + 1;
+                            while run_end < posting.rows.len()
+                                && obj_fields(&objects[posting.rows[run_end] as usize]).2 == v
+                            {
+                                run_end += 1;
+                                scanned += 1;
+                                if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
+                                    key_poll(bound)?;
+                                }
+                                if run_end - run_start > DENSE_BUCKET_THRESHOLD {
+                                    dense = true;
+                                    break;
+                                }
+                            }
+                            if dense {
+                                break;
+                            }
+                            let run_len = run_end - run_start;
+                            let bucket_pairs =
+                                run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
+                            total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
+                            if total_bucket_pairs >= max_total_bucket_pairs {
+                                dense = true;
+                                break;
+                            }
+                            run_start = run_end;
+                        }
+                        if dense {
+                            drop(posting);
+                            continue;
+                        }
+                        return scan_multivalued_posting_column(
+                            ix,
+                            view,
+                            p,
+                            posting,
+                            members,
+                            objects,
+                            obj_fields,
+                            objects,
+                            data,
+                            obj_fields,
+                            data_fields,
+                            |o, _| o,
+                            &mut dsu,
+                            posting_bytes,
+                            budget,
+                            parallel,
+                            bound,
+                            visit,
+                        );
+                    }
+                    KeyProp::Data(p) => {
+                        for (idx, row) in data.iter().enumerate() {
+                            key_poll(bound)?;
+                            if ix.roles.sub(data_fields(row).1, p) {
+                                posting.push(idx as u32)?;
+                            }
+                        }
+                        sort_posting_by(
+                            &mut posting.rows,
+                            |&a, &b| {
+                                let (oa, _, va) = data_fields(&data[a as usize]);
+                                let (ob, _, vb) = data_fields(&data[b as usize]);
+                                va.cmp(vb).then_with(|| oa.cmp(&ob))
+                            },
+                            bound,
+                        )?;
+                        if !posting.rows.is_empty() {
+                            let mut write = 1usize;
+                            for read in 1..posting.rows.len() {
+                                if read.is_multiple_of(POSTING_POLL_STRIDE) {
+                                    key_poll(bound)?;
+                                }
+                                let (op, _, vp) =
+                                    data_fields(&data[posting.rows[write - 1] as usize]);
+                                let (oc, _, vc) = data_fields(&data[posting.rows[read] as usize]);
+                                if vp != vc || op != oc {
+                                    posting.rows[write] = posting.rows[read];
+                                    write += 1;
+                                }
+                            }
+                            posting.rows.truncate(write);
+                        }
+                        let mut dense = false;
+                        let mut total_bucket_pairs = 0usize;
+                        let mut scanned = 0usize;
+                        let mut run_start = 0usize;
+                        while run_start < posting.rows.len() {
+                            key_poll(bound)?;
+                            let v = data_fields(&data[posting.rows[run_start] as usize]).2;
+                            let mut run_end = run_start + 1;
+                            while run_end < posting.rows.len()
+                                && data_fields(&data[posting.rows[run_end] as usize]).2 == v
+                            {
+                                run_end += 1;
+                                scanned += 1;
+                                if scanned.is_multiple_of(POSTING_POLL_STRIDE) {
+                                    key_poll(bound)?;
+                                }
+                                if run_end - run_start > DENSE_BUCKET_THRESHOLD {
+                                    dense = true;
+                                    break;
+                                }
+                            }
+                            if dense {
+                                break;
+                            }
+                            let run_len = run_end - run_start;
+                            let bucket_pairs =
+                                run_len.saturating_mul(run_len.saturating_sub(1)) / 2;
+                            total_bucket_pairs = total_bucket_pairs.saturating_add(bucket_pairs);
+                            if total_bucket_pairs >= max_total_bucket_pairs {
+                                dense = true;
+                                break;
+                            }
+                            run_start = run_end;
+                        }
+                        if dense {
+                            drop(posting);
+                            continue;
+                        }
+                        return scan_multivalued_posting_column(
+                            ix,
+                            view,
+                            p,
+                            posting,
+                            members,
+                            data,
+                            data_fields,
+                            objects,
+                            data,
+                            obj_fields,
+                            data_fields,
+                            |_, d| d,
+                            &mut dsu,
+                            posting_bytes,
+                            budget,
+                            parallel,
+                            bound,
+                            visit,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: dense member-pair scan pruned by the temporary DSU so at most `m - 1`
+    // spanning edges are emitted even without an optional posting index.
+    #[cfg(test)]
+    key_match_test_hooks::record_dense_fallback();
+    for i in 0..members.len() {
+        if dsu.components <= 1 {
+            break;
+        }
+        let a = members[i];
+        let (a_objects, a_data) = (
+            owned(objects, a, |r| obj_fields(r).0),
+            owned(data, a, |r| data_fields(r).0),
+        );
+        if (non_univ_obj > 0 && a_objects.is_empty()) || (non_univ_data > 0 && a_data.is_empty()) {
+            continue;
+        }
+        for (j, &b) in members.iter().enumerate().skip(i + 1) {
+            key_poll(bound)?;
+            if dsu.find(i) == dsu.find(j) {
+                continue;
+            }
+            if already_merged(view, a, b) {
+                dsu.union(i, j);
+                if dsu.components <= 1 {
+                    break;
+                }
+                continue;
+            }
+            let (b_objects, b_data) = (
+                owned(objects, b, |r| obj_fields(r).0),
+                owned(data, b, |r| data_fields(r).0),
+            );
+            if (non_univ_obj > 0 && b_objects.is_empty())
+                || (non_univ_data > 0 && b_data.is_empty())
+            {
+                continue;
+            }
+            #[cfg(test)]
+            key_match_test_hooks::record_pair_check();
+            match visit(a, b, a_objects, a_data, b_objects, b_data, false)? {
+                EmitControl::Matched => {
+                    dsu.union(i, j);
+                    if dsu.components <= 1 {
+                        break;
+                    }
+                }
+                EmitControl::NoMatch => {}
+                EmitControl::RetryWithoutPosting => unreachable!(),
+            }
         }
     }
     Ok(true)
@@ -2074,16 +3014,18 @@ fn key_matches_with_deps<'r, 'b, 'a>(
     data.rows
         .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
     let held_all = key_live(&[held, objects._scratch.bytes, data._scratch.bytes])?;
-    for_each_key_candidate_pair(
+    for_each_key_forest_edge(
         ix,
         view,
         key,
         &members.rows,
+        &sources.rows,
         &objects.rows,
         &data.rows,
         |row| (row.0, row.1, &row.2),
         |row| (row.0, row.1, &row.2),
         held_all,
+        reporter,
         budget,
         parallel,
         bound,
@@ -2126,7 +3068,7 @@ fn key_matches_with_deps<'r, 'b, 'a>(
                 }
             }
             if !matches {
-                return Ok(EmitControl::Continue);
+                return Ok(EmitControl::NoMatch);
             }
             for &role in &key.data {
                 key_poll(bound)?;
@@ -2171,7 +3113,7 @@ fn key_matches_with_deps<'r, 'b, 'a>(
                     posting_live,
                 );
             }
-            Ok(EmitControl::Continue)
+            Ok(EmitControl::NoMatch)
         },
     )
 }
@@ -2303,16 +3245,18 @@ fn key_matches<'r, 'b, 'a>(
     data.rows
         .sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.2.cmp(&y.2)));
     let held_all = key_live(&[held, objects._scratch.bytes, data._scratch.bytes])?;
-    let _ = for_each_key_candidate_pair(
+    let _ = for_each_key_forest_edge(
         ix,
         view,
         key,
         &members.rows,
+        &sources.rows,
         &objects.rows,
         &data.rows,
         |row| (row.0, row.1, &row.2),
         |row| (row.0, row.1, &row.2),
         held_all,
+        reporter,
         budget,
         parallel,
         bound,
@@ -2346,7 +3290,7 @@ fn key_matches<'r, 'b, 'a>(
                 }
             }
             if !matches {
-                return Ok(EmitControl::Continue);
+                return Ok(EmitControl::NoMatch);
             }
             for &role in &key.data {
                 key_poll(bound)?;
@@ -2377,8 +3321,9 @@ fn key_matches<'r, 'b, 'a>(
             }
             if matches {
                 emit((a, b))?;
+                return Ok(EmitControl::Matched);
             }
-            Ok(EmitControl::Continue)
+            Ok(EmitControl::NoMatch)
         },
     )?;
     Ok(())
@@ -6308,8 +7253,9 @@ mod numeric_resource_tests {
 
     #[test]
     fn key_posting_dense_bucket_and_tight_budget_fallback() {
-        // Part A: Single key value shared by > DENSE_BUCKET_THRESHOLD individuals falls
-        // back cleanly to the dense member-pair loop and merges all pairs.
+        // Part A: Single key value shared by > DENSE_BUCKET_THRESHOLD individuals on a
+        // 1-column key now spans the bucket directly via posting (`b - 1` edges, 0 dense
+        // fallback) instead of emitting O(b^2) pairs.
         let n_dense = DENSE_BUCKET_THRESHOLD + 12;
         let mut dense_body = String::from("HasKey(:K () (:d)) ");
         for i in 0..n_dense {
@@ -6328,10 +7274,10 @@ mod numeric_resource_tests {
         let (merges, stats) = key_match_test_hooks::with_stats(|| {
             key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
         });
-        let expected_pairs = n_dense * (n_dense - 1) / 2;
-        assert_eq!(merges.len(), expected_pairs);
-        assert_eq!(stats.posting_used, 0);
-        assert_eq!(stats.dense_fallback, 2);
+        assert_eq!(merges.len(), n_dense - 1);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, (n_dense - 1) * 2);
         drop(merges);
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);
@@ -6825,11 +7771,9 @@ mod numeric_resource_tests {
 
     #[test]
     fn key_posting_multi_valued_total_bucket_pair_cap_falls_back_to_dense() {
-        // P2 #4 / P3 regression: 40 members (`dense_pairs = 780`, `dense_pairs / 2 = 390`).
-        // Members 0..20 share 4 distinct values on `:d` while members 20..40 have unique
-        // values. Each individual bucket has `run_len = 20 <= DENSE_BUCKET_THRESHOLD (128)`
-        // and `bucket_pairs = 190 < 390`, so no single bucket trips the cap; the cumulative
-        // sum across buckets (`4 * 190 = 760 >= 390`) triggers dense fallback on bucket 3.
+        // Part A: On a 1-column multivalued key, spanning forest directly spans bucket 0
+        // in `shared_members - 1` edges and the per-key DSU skips buckets 1..3 in O(b),
+        // needing no dense fallback.
         let n = 40usize;
         let shared_members = 20usize;
         let values = 4usize;
@@ -6859,15 +7803,47 @@ mod numeric_resource_tests {
         let (merges, stats) = key_match_test_hooks::with_stats(|| {
             key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
         });
-        let expected_merges = shared_members * (shared_members - 1) / 2;
-        let dense_pairs = n * (n - 1) / 2;
-        assert_eq!(merges.len(), expected_merges);
+        assert_eq!(merges.len(), shared_members - 1);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, (shared_members - 1) * 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Part B: On a multivalued 2-column key where every column trips the cross-bucket
+        // total pair cap (`4 * 190 = 760 >= dense_pairs / 2 = 390`), posting still falls
+        // back to the DSU-pruned dense loop and emits a spanning forest (`shared - 1` edges).
+        let mut mv2_body = String::from("HasKey(:K () (:d1 :d2)) ");
+        for i in 0..n {
+            mv2_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            if i < shared_members {
+                for v in 0..values {
+                    mv2_body.push_str(&format!(
+                        "DataPropertyAssertion(:d1 :i{i} \"mv1-{v}\"^^xsd:string) \
+                         DataPropertyAssertion(:d2 :i{i} \"mv2-{v}\"^^xsd:string) "
+                    ));
+                }
+            } else {
+                mv2_body.push_str(&format!(
+                    "DataPropertyAssertion(:d1 :i{i} \"uniq1-{i}\"^^xsd:string) \
+                     DataPropertyAssertion(:d2 :i{i} \"uniq2-{i}\"^^xsd:string) "
+                ));
+            }
+        }
+        let sat = before_keys_many(&mv2_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), shared_members - 1);
         assert_eq!(
             stats.posting_used, 0,
-            "cross-bucket total pair cap must reject multi-valued blowup"
+            "cross-bucket total pair cap must reject multi-column multivalued blowup"
         );
         assert_eq!(stats.dense_fallback, 2);
-        assert_eq!(stats.pair_checks, dense_pairs * 2);
         drop(merges);
         budget.finish(&mut totals);
         assert_eq!(budget.held.load(Ordering::Relaxed), 0);
@@ -6951,6 +7927,589 @@ mod numeric_resource_tests {
             );
             c_budget.finish(&mut c_totals);
             assert_eq!(c_budget.held.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn key_spanning_forest_large_one_column_buckets_linear() {
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+
+        // 1-column data key buckets of 2,500 and 10,000 members: must emit `b - 1`
+        // spanning forest edges in linear memory and time instead of `b * (b - 1) / 2`.
+        for b in [2_500usize, 10_000usize] {
+            let mut body = String::from("HasKey(:K () (:d)) ");
+            for i in 0..b {
+                body.push_str(&format!(
+                    "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"shared\"^^xsd:string) "
+                ));
+            }
+            let sat = before_keys_many(&body);
+            let ix = sat.index.as_ref().unwrap();
+            let mut totals = Totals::default();
+            let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+            let start = std::time::Instant::now();
+            let (merges, stats) = key_match_test_hooks::with_stats(|| {
+                key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+            });
+            let elapsed = start.elapsed();
+            assert_eq!(
+                merges.len(),
+                b - 1,
+                "1-column bucket of {b} must emit b - 1 spanning edges"
+            );
+            assert_eq!(stats.posting_used, 2);
+            assert_eq!(stats.dense_fallback, 0);
+            assert_eq!(stats.pair_checks, (b - 1) * 2);
+            drop(merges);
+            budget.finish(&mut totals);
+            assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+            let quadratic_pair_bytes = (b * (b - 1) / 2) * std::mem::size_of::<(Ex, Ex)>();
+            assert!(
+                totals.peak < b * 256 && totals.peak * 10 < quadratic_pair_bytes,
+                "1-column bucket of {b} peak {} must stay linear (quadratic pairs alone would be {quadratic_pair_bytes} B)",
+                totals.peak
+            );
+            eprintln!(
+                "key_spanning_forest_1col_data b={b}: edges={} pair_checks={} peak_bytes={} elapsed_ms={:.2}",
+                b - 1,
+                stats.pair_checks,
+                totals.peak,
+                elapsed.as_secs_f64() * 1_000.0
+            );
+        }
+
+        // 2,500-member 1-column object key bucket + callback-path DSU fallback check.
+        let b_obj = 2_500usize;
+        let mut obj_body = String::from("HasKey(:K (:r) ()) ");
+        for i in 0..b_obj {
+            obj_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :shared_target) "
+            ));
+        }
+        let sat = before_keys_many(&obj_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), b_obj - 1);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, (b_obj - 1) * 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Callback path (`budget = None`) on the same 2,500-member bucket must still
+        // emit `b - 1` spanning edges and stop after `b - 1` checks per pass via DSU.
+        let held = AtomicIsize::new(0);
+        let cb = |delta: isize| {
+            held.fetch_add(delta, Ordering::Relaxed);
+            true
+        };
+        let (cb_merges, cb_stats) =
+            key_match_test_hooks::with_stats(|| key_merges(ix, &Global(&sat.ctx), &cb).unwrap());
+        assert_eq!(cb_merges.len(), b_obj - 1);
+        assert_eq!(cb_stats.posting_used, 0);
+        assert_eq!(cb_stats.dense_fallback, 2);
+        assert_eq!(cb_stats.pair_checks, (b_obj - 1) * 2);
+        drop(cb_merges);
+        assert_eq!(held.load(Ordering::Relaxed), 0);
+
+        // 2,500-member all-universal key spans the member set directly (`b - 1` edges).
+        let mut univ_body = String::from(
+            "Declaration(ObjectProperty(owl:topObjectProperty)) HasKey(:K (owl:topObjectProperty) ()) ",
+        );
+        for i in 0..b_obj {
+            univ_body.push_str(&format!("ClassAssertion(:K :i{i}) "));
+        }
+        let sat = before_keys_many(&univ_body);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), b_obj - 1);
+        assert_eq!(stats.posting_used, 0);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, (b_obj - 1) * 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // End-to-end full classification on a 200-member 1-column bucket: the `b - 1`
+        // spanning edges must merge all 200 individuals transitively.
+        let b_full = 200usize;
+        let mut full_body = String::from("HasKey(:K () (:d)) ClassAssertion(:Tag0 :i0) ");
+        for i in 0..b_full {
+            full_body.push_str(&format!(
+                "ClassAssertion(:K :i{i}) DataPropertyAssertion(:d :i{i} \"same\"^^xsd:string) "
+            ));
+        }
+        let mut sat = classified_keys(&full_body);
+        let i0 = sat
+            .interner
+            .nominal(&crate::model::NamedIndividual::new("urn:key-owner:i0"));
+        let tag0 = sat
+            .interner
+            .class(&crate::model::Class::new("urn:key-owner:Tag0"));
+        for i in 1..b_full {
+            let ik = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new(format!(
+                    "urn:key-owner:i{i}"
+                )));
+            let mut merged = false;
+            Global(&sat.ctx).with(ik, &mut |st, _| {
+                merged = st.subs.contains(&i0) && st.subs.contains(&tag0);
+            });
+            assert!(
+                merged,
+                ":i{i} must transitively merge with :i0 and inherit :Tag0"
+            );
+        }
+    }
+
+    #[test]
+    fn key_spanning_forest_dense_multi_column_and_unique_tail() {
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+
+        // Part A: Single-valued dense multi-column key (500 individuals sharing identical
+        // `(:r, :d1, :d2)` tuples) spans directly in `n - 1` edges via tuple grouping.
+        let n = 500usize;
+        let mut dense_multi = String::from("HasKey(:K (:r) (:d1 :d2)) ");
+        for i in 0..n {
+            dense_multi.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t_common) \
+                 DataPropertyAssertion(:d1 :i{i} \"c1\"^^xsd:string) \
+                 DataPropertyAssertion(:d2 :i{i} \"c2\"^^xsd:string) "
+            ));
+        }
+        let sat = before_keys_many(&dense_multi);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), n - 1);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(stats.pair_checks, (n - 1) * 2);
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Part B: Single-valued dense prefix + unique final column (`:d3`): tuple grouping
+        // produces only singleton buckets and performs 0 pair verifications.
+        let mut unique_tail_sv = String::from("HasKey(:K (:r) (:d1 :d2 :d3)) ");
+        for i in 0..n {
+            unique_tail_sv.push_str(&format!(
+                "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t_common) \
+                 DataPropertyAssertion(:d1 :i{i} \"c1\"^^xsd:string) \
+                 DataPropertyAssertion(:d2 :i{i} \"c2\"^^xsd:string) \
+                 DataPropertyAssertion(:d3 :i{i} \"{i}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&unique_tail_sv);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert!(merges.is_empty());
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(
+            stats.pair_checks, 0,
+            "single-valued dense prefix with unique tail must do 0 pair verifications"
+        );
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Part C: Multivalued dense prefix (`:d1..:d4`, with `:d1` multivalued) + unique
+        // final column (`:d5`): selective probing finds `:d5` with 0 pair verifications.
+        let n_mv = 200usize;
+        let mut unique_tail_mv = String::from("HasKey(:K () (:d1 :d2 :d3 :d4 :d5)) ");
+        for i in 0..n_mv {
+            unique_tail_mv.push_str(&format!(
+                "ClassAssertion(:K :i{i}) \
+                 DataPropertyAssertion(:d1 :i{i} \"c1a\"^^xsd:string) \
+                 DataPropertyAssertion(:d1 :i{i} \"c1b\"^^xsd:string) \
+                 DataPropertyAssertion(:d2 :i{i} \"c2\"^^xsd:string) \
+                 DataPropertyAssertion(:d3 :i{i} \"c3\"^^xsd:string) \
+                 DataPropertyAssertion(:d4 :i{i} \"c4\"^^xsd:string) \
+                 DataPropertyAssertion(:d5 :i{i} \"{i}\"^^xsd:integer) "
+            ));
+        }
+        let sat = before_keys_many(&unique_tail_mv);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert!(merges.is_empty());
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(
+            stats.pair_checks, 0,
+            "multivalued dense prefix with unique tail must do 0 pair verifications"
+        );
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+
+        // Part D: Multivalued multi-column bucket with DSU + provisional-component stop:
+        // All 64 members share `"m"` on `:d2` (max bucket 64), while 20 members share 2
+        // values (`"b0"`, `"b1"`) on `:d1` (max bucket 20) and 44 members are unique on
+        // `:d1`. Thus `:d1` wins posting selection over `:d2`. Bucket `"b0"` must stop
+        // once its 20 components collapse to 1 (19 checks + 1 early exit) and bucket
+        // `"b1"` must see 1 component on entry (0 checks + 1 early exit) -> 38 checks
+        // and 4 bucket early exits across Pass 1 + Pass 2.
+        let mut mv_stop = String::from("HasKey(:K () (:d1 :d2)) ");
+        for i in 0..64 {
+            mv_stop.push_str(&format!("ClassAssertion(:K :i{i}) "));
+            if i < 20 {
+                mv_stop.push_str(&format!(
+                    "DataPropertyAssertion(:d1 :i{i} \"b0\"^^xsd:string) \
+                     DataPropertyAssertion(:d1 :i{i} \"b1\"^^xsd:string) \
+                     DataPropertyAssertion(:d2 :i{i} \"m\"^^xsd:string) "
+                ));
+            } else {
+                mv_stop.push_str(&format!(
+                    "DataPropertyAssertion(:d1 :i{i} \"u1-{i}\"^^xsd:string) \
+                     DataPropertyAssertion(:d2 :i{i} \"m\"^^xsd:string) "
+                ));
+            }
+        }
+        let sat = before_keys_many(&mv_stop);
+        let ix = sat.index.as_ref().unwrap();
+        let mut totals = Totals::default();
+        let budget = WorldBudget::start(&limits, None, 0, &mut totals).unwrap();
+        let (merges, stats) = key_match_test_hooks::with_stats(|| {
+            key_merges_reported(ix, &Global(&sat.ctx), Reporter::NamedDomain(&budget)).unwrap()
+        });
+        assert_eq!(merges.len(), 19);
+        assert_eq!(stats.posting_used, 2);
+        assert_eq!(stats.dense_fallback, 0);
+        assert_eq!(
+            stats.pair_checks, 38,
+            "multivalued bucket must stop once all owners connect in DSU (19 per pass)"
+        );
+        assert_eq!(
+            stats.bucket_early_exits, 4,
+            "each pass must early-exit bucket 0 after 19 merges and skip bucket 1 on entry"
+        );
+        drop(merges);
+        budget.finish(&mut totals);
+        assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_spanning_forest_retraction_anchor_bridge_and_alternate_path() {
+        let limits = Limits {
+            threads: 1,
+            el_only: true,
+            ..Limits::default()
+        };
+        let check_equiv = |sat: &mut Saturation, a: &str, b: &str| -> bool {
+            let na = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new(format!(
+                    "urn:key-owner:{a}"
+                )));
+            let nb = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new(format!(
+                    "urn:key-owner:{b}"
+                )));
+            let mut eq = false;
+            Global(&sat.ctx).with(na, &mut |st, _| eq = st.subs.contains(&nb));
+            eq
+        };
+        let check_tag = |sat: &mut Saturation, ind: &str, tag: &str| -> bool {
+            let n = sat
+                .interner
+                .nominal(&crate::model::NamedIndividual::new(format!(
+                    "urn:key-owner:{ind}"
+                )));
+            let c = sat
+                .interner
+                .class(&crate::model::Class::new(format!("urn:key-owner:{tag}")));
+            let mut has = false;
+            Global(&sat.ctx).with(n, &mut |st, _| has = st.subs.contains(&c));
+            has
+        };
+
+        let mut bg = String::new();
+        for i in 0..36 {
+            bg.push_str(&format!(
+                "ClassAssertion(:K :bg{i}) DataPropertyAssertion(:d :bg{i} \"bg-{i}\"^^xsd:string) "
+            ));
+        }
+
+        // Scenario A: Retract the spanning-forest star anchor `:i0` from a 5-member clique
+        // `{:i0..:i4}`. `:i0` must split off cleanly while `{:i1..:i4}` re-merge via fresh
+        // evidence and match a fresh classification.
+        let clique_common = "HasKey(:K () (:d)) \
+            ClassAssertion(:K :i0) ClassAssertion(:Tag0 :i0) \
+            ClassAssertion(:K :i1) ClassAssertion(:Tag1 :i1) DataPropertyAssertion(:d :i1 \"cluster\"^^xsd:string) \
+            ClassAssertion(:K :i2) ClassAssertion(:Tag2 :i2) DataPropertyAssertion(:d :i2 \"cluster\"^^xsd:string) \
+            ClassAssertion(:K :i3) ClassAssertion(:Tag3 :i3) DataPropertyAssertion(:d :i3 \"cluster\"^^xsd:string) \
+            ClassAssertion(:K :i4) ClassAssertion(:Tag4 :i4) DataPropertyAssertion(:d :i4 \"cluster\"^^xsd:string) ";
+        let anchor_assertion = "DataPropertyAssertion(:d :i0 \"cluster\"^^xsd:string) ";
+        let full_a = owner_axioms(&format!("{clique_common}{anchor_assertion}{bg}"));
+        let full_a_refs: Vec<_> = full_a.iter().map(|a| &a.kind).collect();
+        let mut sat_a = Saturation::new();
+        let out_a1 = sat_a.classify(&full_a_refs, None, &limits).unwrap();
+        assert!(out_a1.complete && out_a1.consistent);
+        assert_eq!(
+            sat_a.el_deps.key_merges.len(),
+            4,
+            "5-member clique must track 4 spanning-forest KeyMergeDeps, not 10"
+        );
+        assert!(check_equiv(&mut sat_a, "i0", "i4") && check_tag(&mut sat_a, "i4", "Tag0"));
+
+        let next_a = owner_axioms(&format!("{clique_common}{bg}"));
+        let next_a_refs: Vec<_> = next_a.iter().map(|a| &a.kind).collect();
+        let out_a2 = sat_a.classify(&next_a_refs, None, &limits).unwrap();
+        let mut fresh_a = Saturation::new();
+        let fresh_a_out = fresh_a.classify(&next_a_refs, None, &limits).unwrap();
+        assert_eq!(out_a2.taxonomy, fresh_a_out.taxonomy);
+        assert!(!check_equiv(&mut sat_a, "i0", "i1"));
+        assert!(!check_tag(&mut sat_a, "i0", "Tag1") && !check_tag(&mut sat_a, "i1", "Tag0"));
+        for other in ["i2", "i3", "i4"] {
+            assert!(
+                check_equiv(&mut sat_a, "i1", other) && check_tag(&mut sat_a, other, "Tag1"),
+                ":i1 and :{other} must re-merge after anchor :i0 is retracted"
+            );
+        }
+        assert_eq!(sat_a.el_deps.key_merges.len(), 3);
+
+        // Scenario B: Retract the bridge assertion in a multivalued chain
+        // `:a --v1--> :b --v2--> :c --v3--> :d` -> clean component split `{:a,:b}` vs `{:c,:d}`.
+        let chain_common = "HasKey(:K () (:d)) \
+            ClassAssertion(:K :a) ClassAssertion(:TagA :a) DataPropertyAssertion(:d :a \"v1\"^^xsd:string) \
+            ClassAssertion(:K :b) ClassAssertion(:TagB :b) DataPropertyAssertion(:d :b \"v1\"^^xsd:string) \
+            ClassAssertion(:K :c) ClassAssertion(:TagC :c) DataPropertyAssertion(:d :c \"v2\"^^xsd:string) DataPropertyAssertion(:d :c \"v3\"^^xsd:string) \
+            ClassAssertion(:K :d) ClassAssertion(:TagD :d) DataPropertyAssertion(:d :d \"v3\"^^xsd:string) ";
+        let bridge = "DataPropertyAssertion(:d :b \"v2\"^^xsd:string) ";
+        let full_b = owner_axioms(&format!("{chain_common}{bridge}{bg}"));
+        let full_b_refs: Vec<_> = full_b.iter().map(|a| &a.kind).collect();
+        let mut sat_b = Saturation::new();
+        let out_b1 = sat_b.classify(&full_b_refs, None, &limits).unwrap();
+        assert!(out_b1.complete && out_b1.consistent);
+        assert_eq!(sat_b.el_deps.key_merges.len(), 3);
+        assert!(check_equiv(&mut sat_b, "a", "d") && check_tag(&mut sat_b, "a", "TagD"));
+
+        let next_b = owner_axioms(&format!("{chain_common}{bg}"));
+        let next_b_refs: Vec<_> = next_b.iter().map(|a| &a.kind).collect();
+        let out_b2 = sat_b.classify(&next_b_refs, None, &limits).unwrap();
+        let mut fresh_b = Saturation::new();
+        let fresh_b_out = fresh_b.classify(&next_b_refs, None, &limits).unwrap();
+        assert_eq!(out_b2.taxonomy, fresh_b_out.taxonomy);
+        assert!(check_equiv(&mut sat_b, "a", "b") && check_tag(&mut sat_b, "a", "TagB"));
+        assert!(check_equiv(&mut sat_b, "c", "d") && check_tag(&mut sat_b, "c", "TagD"));
+        assert!(!check_equiv(&mut sat_b, "a", "c") && !check_equiv(&mut sat_b, "b", "c"));
+        assert!(!check_tag(&mut sat_b, "a", "TagD") && !check_tag(&mut sat_b, "d", "TagA"));
+        assert_eq!(sat_b.el_deps.key_merges.len(), 2);
+
+        // Scenario C: Cycle `:a --v1--> :b --v2--> :c --v3--> :d --v4--> :a`.
+        // Spanning forest keeps only 3 of the 4 cycle edges; breaking ANY edge in the
+        // cycle must invalidate the component and re-merge all 4 via the surviving path.
+        let cycle_parts = [
+            "DataPropertyAssertion(:d :a \"v1\"^^xsd:string) ",
+            "DataPropertyAssertion(:d :b \"v2\"^^xsd:string) ",
+            "DataPropertyAssertion(:d :c \"v3\"^^xsd:string) ",
+            "DataPropertyAssertion(:d :d \"v4\"^^xsd:string) ",
+        ];
+        let cycle_base = "HasKey(:K () (:d)) \
+            ClassAssertion(:K :a) ClassAssertion(:TagA :a) DataPropertyAssertion(:d :a \"v4\"^^xsd:string) \
+            ClassAssertion(:K :b) ClassAssertion(:TagB :b) DataPropertyAssertion(:d :b \"v1\"^^xsd:string) \
+            ClassAssertion(:K :c) ClassAssertion(:TagC :c) DataPropertyAssertion(:d :c \"v2\"^^xsd:string) \
+            ClassAssertion(:K :d) ClassAssertion(:TagD :d) DataPropertyAssertion(:d :d \"v3\"^^xsd:string) ";
+        let full_cycle_str = format!(
+            "{cycle_base}{}{}{}{}{bg}",
+            cycle_parts[0], cycle_parts[1], cycle_parts[2], cycle_parts[3]
+        );
+        let full_c = owner_axioms(&full_cycle_str);
+        let full_c_refs: Vec<_> = full_c.iter().map(|a| &a.kind).collect();
+        for drop_idx in 0..cycle_parts.len() {
+            let mut sat_c = Saturation::new();
+            let out_c1 = sat_c.classify(&full_c_refs, None, &limits).unwrap();
+            assert!(out_c1.complete && out_c1.consistent);
+            assert_eq!(
+                sat_c.el_deps.key_merges.len(),
+                3,
+                "4-cycle must track 3 spanning-forest edges"
+            );
+            let mut retracted = format!("{cycle_base}{bg}");
+            for (idx, part) in cycle_parts.iter().enumerate() {
+                if idx != drop_idx {
+                    retracted.push_str(part);
+                }
+            }
+            let next_c = owner_axioms(&retracted);
+            let next_c_refs: Vec<_> = next_c.iter().map(|a| &a.kind).collect();
+            let out_c2 = sat_c.classify(&next_c_refs, None, &limits).unwrap();
+            let mut fresh_c = Saturation::new();
+            let fresh_c_out = fresh_c.classify(&next_c_refs, None, &limits).unwrap();
+            assert_eq!(out_c2.taxonomy, fresh_c_out.taxonomy);
+            for other in ["b", "c", "d"] {
+                assert!(
+                    check_equiv(&mut sat_c, "a", other),
+                    "drop_idx={drop_idx}: surviving alternate path must re-merge :a and :{other}"
+                );
+            }
+            assert!(
+                check_tag(&mut sat_c, "a", "TagD") && check_tag(&mut sat_c, "d", "TagA"),
+                "drop_idx={drop_idx}: tags must still propagate across surviving path"
+            );
+            assert_eq!(sat_c.el_deps.key_merges.len(), 3);
+        }
+    }
+
+    #[test]
+    fn key_spanning_forest_posting_refusal_rollback_during_deps() {
+        let unrestricted = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+
+        // Part A: Two-key ontology (`K1` emits 1 edge first so `pairs_mark > 0` and
+        // `deps_mark > 0`; `K2` has a 20-member bucket emitting 19 spanning edges + 44
+        // unique members). Triggering `RetryWithoutPosting` mid-bucket must roll back
+        // `pairs`, `deps`, `seen_pairs`, `deps_debit`, and the temporary `KeyDsu` so the
+        // retry preserves all 20 edges and all 20 `KeyMergeDep` records without losing
+        // already-connected edges.
+        let mut body_a = String::from(
+            "HasKey(:K1 () (:d1)) HasKey(:K2 () (:d2)) \
+             ClassAssertion(:K1 :p0) ClassAssertion(:K1 :p1) \
+             DataPropertyAssertion(:d1 :p0 \"k1\"^^xsd:string) \
+             DataPropertyAssertion(:d1 :p1 \"k1\"^^xsd:string) ",
+        );
+        for i in 0..64 {
+            let v = if i < 20 {
+                "cluster".to_owned()
+            } else {
+                format!("u-{i}")
+            };
+            body_a.push_str(&format!(
+                "ClassAssertion(:K2 :i{i}) DataPropertyAssertion(:d2 :i{i} \"{v}\"^^xsd:string) "
+            ));
+        }
+
+        // Part B: Single-valued multi-column key (`HasKey(:K (:r) (:d))`) where both
+        // `order` and `tuples` `PostingStorage` buffers are live during `KeyMergeDep`
+        // collection, triggering `RetryWithoutPosting` mid-bucket and rolling back cleanly.
+        let mut body_b = String::from("HasKey(:K (:r) (:d)) ");
+        for i in 0..64 {
+            if i < 20 {
+                body_b.push_str(&format!(
+                    "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t_shared) \
+                     DataPropertyAssertion(:d :i{i} \"shared\"^^xsd:string) "
+                ));
+            } else {
+                body_b.push_str(&format!(
+                    "ClassAssertion(:K :i{i}) ObjectPropertyAssertion(:r :i{i} :t{i}) \
+                     DataPropertyAssertion(:d :i{i} \"u-{i}\"^^xsd:string) "
+                ));
+            }
+        }
+
+        for (label, body, expected_edges, posting_bytes) in [
+            (
+                "two-key 1-column bucket rollback",
+                body_a,
+                20usize,
+                64 * std::mem::size_of::<u32>(),
+            ),
+            (
+                "single-valued multi-column tuple rollback",
+                body_b,
+                19usize,
+                64 * 4 * std::mem::size_of::<u32>(),
+            ),
+        ] {
+            let sat = before_keys_many(&body);
+            let ix = sat.index.as_ref().unwrap();
+            let mut cal_totals = Totals::default();
+            let cal_budget = WorldBudget::start(&unrestricted, None, 0, &mut cal_totals).unwrap();
+            let cal_bound = |delta: isize| cal_budget.tell(delta);
+            let ((cal_merges, cal_deps), cal_stats) = key_match_test_hooks::with_stats(|| {
+                key_merges_with_deps(ix, &Global(&sat.ctx), &cal_bound, &cal_budget).unwrap()
+            });
+            assert_eq!(cal_merges.len(), expected_edges, "{label}: baseline edges");
+            assert_eq!(
+                cal_deps.as_ref().unwrap().0.len(),
+                expected_edges,
+                "{label}: baseline deps"
+            );
+            assert_eq!(cal_stats.posting_used, 2, "{label}: baseline posting");
+            drop(cal_merges);
+            drop(cal_deps);
+            cal_budget.finish(&mut cal_totals);
+            assert_eq!(cal_budget.held.load(Ordering::Relaxed), 0);
+
+            let mut saw_rollback = false;
+            let mut cap = cal_totals.peak.saturating_sub(16);
+            let floor = cal_totals.peak.saturating_sub(posting_bytes * 2);
+            while cap >= floor {
+                let lim = Limits {
+                    threads: 1,
+                    max_memory: Some(cap),
+                    ..Limits::default()
+                };
+                let mut totals = Totals::default();
+                let budget = WorldBudget::start(&lim, None, 0, &mut totals).unwrap();
+                let bound = |delta: isize| budget.tell(delta);
+                let ((merges, opt_deps), stats) = key_match_test_hooks::with_stats(|| {
+                    key_merges_with_deps(ix, &Global(&sat.ctx), &bound, &budget).unwrap()
+                });
+                assert_eq!(
+                    merges.len(),
+                    expected_edges,
+                    "{label}: cap={cap} must preserve exact spanning-forest edge count"
+                );
+                if stats.dep_retry_without_posting >= 1 {
+                    let (deps, _) = opt_deps
+                        .as_ref()
+                        .expect("rollback and retry without posting must keep KeyMergeDep");
+                    assert_eq!(
+                        deps.len(),
+                        expected_edges,
+                        "{label}: rolled-back retry must keep all {expected_edges} deps"
+                    );
+                    for dep in deps {
+                        assert!(dep.real_deps.contains(&dep.a) && dep.real_deps.contains(&dep.b));
+                    }
+                    saw_rollback = true;
+                }
+                drop(merges);
+                drop(opt_deps);
+                budget.finish(&mut totals);
+                assert_eq!(budget.held.load(Ordering::Relaxed), 0);
+                assert!(totals.peak <= cap);
+                if saw_rollback || cap < 32 {
+                    break;
+                }
+                cap -= 32;
+            }
+            assert!(
+                saw_rollback,
+                "{label}: expected a tight cap to trigger posting refusal rollback and retry"
+            );
         }
     }
 }
