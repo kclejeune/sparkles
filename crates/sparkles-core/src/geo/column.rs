@@ -37,8 +37,9 @@ pub(crate) const META_FLAG_EMPTY: u8 = 2;
 pub(crate) const META_FLAG_HAS_Z: u8 = 4;
 pub(crate) const META_FLAG_HAS_M: u8 = 8;
 /// Every coordinate in the geometry (including polygon/multipolygon interior rings and
-/// geometry collections) is in a WGS 84 CRS (`CrsId::is_wgs84`), finite, and within
-/// valid geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+/// geometry collections) is in a WGS 84 CRS (`CrsId::is_wgs84`), finite, within valid
+/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat), and contained within the
+/// geometry's indexed WGS 84 envelope (`bbox84`).
 pub(crate) const META_FLAG_WGS84_IN_BOUNDS: u8 = 16;
 const META_FLAGS_MASK: u8 = META_FLAG_LINEARIZED
     | META_FLAG_EMPTY
@@ -46,22 +47,40 @@ const META_FLAGS_MASK: u8 = META_FLAG_LINEARIZED
     | META_FLAG_HAS_M
     | META_FLAG_WGS84_IN_BOUNDS;
 
+#[inline]
+fn coord_in_wgs84_and_box(lon: f64, lat: f64, bbox: [f64; 4]) -> bool {
+    lon.is_finite()
+        && lat.is_finite()
+        && (-180.0..=180.0).contains(&lon)
+        && (-90.0..=90.0).contains(&lat)
+        && (bbox[0]..=bbox[2]).contains(&lon)
+        && (bbox[1]..=bbox[3]).contains(&lat)
+}
+
 /// Whether `g` is non-empty, in a WGS 84 CRS (`CrsId::is_wgs84`), and every coordinate
 /// in `g` (including polygon/multipolygon interior rings and geometry collections) is
-/// finite and within valid geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+/// finite, within valid geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat), and
+/// contained within `g`'s indexed WGS 84 envelope (`g.bbox84()`).
+///
+/// Checking envelope containment is required because `geo::BoundingRect` for `Polygon`
+/// and `MultiPolygon` inspects only exterior rings whereas exact distance measures
+/// interior rings too; a polygon whose interior ring lies outside its exterior ring's
+/// envelope must not be certified as prunable by its indexed box.
 pub(crate) fn wgs84_all_coords_in_bounds(g: &Geom) -> bool {
     use sparkles_geometry::georust::CoordsIter;
     if g.empty || !g.crs.known().is_some_and(|c| c.is_wgs84()) {
         return false;
     }
+    let Some(bbox) = g.bbox84() else {
+        return false;
+    };
+    if !super::index::wgs84_box_in_bounds(bbox) {
+        return false;
+    }
     let mut any = false;
     for c in g.g.coords_iter() {
         any = true;
-        if !(c.x.is_finite()
-            && c.y.is_finite()
-            && (-180.0..=180.0).contains(&c.x)
-            && (-90.0..=90.0).contains(&c.y))
-        {
+        if !coord_in_wgs84_and_box(c.x, c.y, bbox) {
             return false;
         }
     }
@@ -70,7 +89,8 @@ pub(crate) fn wgs84_all_coords_in_bounds(g: &Geom) -> bool {
 
 /// Whether `g` is non-empty, has a known CRS, and every coordinate in `g` (including
 /// polygon/multipolygon interior rings and geometry collections) maps to finite WGS 84
-/// coordinates within standard geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+/// coordinates within standard geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat)
+/// and within `g`'s indexed WGS 84 envelope (`g.bbox84()`).
 pub(crate) fn geom_all_coords_in_wgs84_bounds(g: &Geom) -> bool {
     use sparkles_geometry::georust::CoordsIter;
     if g.empty {
@@ -82,7 +102,10 @@ pub(crate) fn geom_all_coords_in_wgs84_bounds(g: &Geom) -> bool {
     if crs.is_wgs84() {
         return wgs84_all_coords_in_bounds(g);
     }
-    if !g.bbox84().is_some_and(super::index::wgs84_box_in_bounds) {
+    let Some(bbox) = g.bbox84() else {
+        return false;
+    };
+    if !super::index::wgs84_box_in_bounds(bbox) {
         return false;
     }
     let mut any = false;
@@ -91,11 +114,7 @@ pub(crate) fn geom_all_coords_in_wgs84_bounds(g: &Geom) -> bool {
         let Some((lon, lat)) = super::crs::to_lonlat(crs, c.x, c.y) else {
             return false;
         };
-        if !(lon.is_finite()
-            && lat.is_finite()
-            && (-180.0..=180.0).contains(&lon)
-            && (-90.0..=90.0).contains(&lat))
-        {
+        if !coord_in_wgs84_and_box(lon, lat, bbox) {
             return false;
         }
     }
@@ -104,7 +123,8 @@ pub(crate) fn geom_all_coords_in_wgs84_bounds(g: &Geom) -> bool {
 
 /// Whether an indexed [`ColumnEntry`] is guaranteed to have every coordinate (including
 /// polygon/multipolygon interior rings and geometry collections) within standard WGS 84
-/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat), without decoding mapped files.
+/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat) and within the entry's indexed
+/// envelope (`e.bbox84()`), without decoding mapped files.
 pub(crate) fn entry_all_coords_in_wgs84_bounds(e: &ColumnEntry) -> bool {
     if !super::index::wgs84_box_in_bounds(e.bbox84()) {
         return false;

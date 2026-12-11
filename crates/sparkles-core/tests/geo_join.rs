@@ -1803,3 +1803,185 @@ fn lateral_knn_zero_distance_tie_preserves_tiny_separation_secondary_order() {
         );
     }
 }
+
+#[test]
+fn interior_ring_outside_exterior_envelope_parity() {
+    // Regression: `POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (0 0, 1 0, 1 1, 0 1, 0 0))`
+    // has every coordinate within WGS 84 bounds, yet its interior ring `(0 0, ...)` lies
+    // outside its exterior ring's indexed envelope `[60, 0, 61, 1]`. Because exact
+    // distance evaluates interior rings too, distance from `POINT(0 0)` is 0 m; radius
+    // scan, filtered KNN, unfiltered top-1 KNN, and lateral KNN must all match
+    // pushdown-off on both reopened disk bases and delta commits.
+    let mut base_ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:origin a ex:Origin ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:near a ex:Target ; geo:asWKT \"POINT(0.001 0)\"^^geo:wktLiteral .\n",
+    );
+    for i in 0..300 {
+        let lon = 1.0 + f64::from(i) * 0.05;
+        base_ttl.push_str(&format!(
+            "ex:far{i} a ex:Target ; geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+
+    let cases = [
+        (
+            "polygon_interior_outside_exterior",
+            "POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (0 0, 1 0, 1 1, 0 1, 0 0))",
+        ),
+        (
+            "multipolygon_interior_outside_exterior",
+            "MULTIPOLYGON (((60 0, 61 0, 61 1, 60 1, 60 0), (0 0, 1 0, 1 1, 0 1, 0 0)))",
+        ),
+        (
+            "geomcollection_interior_outside_exterior",
+            "GEOMETRYCOLLECTION (POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (0 0, 1 0, 1 1, 0 1, 0 0)))",
+        ),
+    ];
+
+    let all_off = || {
+        let mut o = Optimizations::ALL;
+        o.spatial_pushdown = false;
+        o.spatial_join = false;
+        o.spatial_knn = false;
+        QueryOptions {
+            optimizations: Some(o),
+            no_cache: true,
+            ..Default::default()
+        }
+    };
+    let scan_only = || {
+        let mut o = Optimizations::ALL;
+        o.spatial_pushdown = true;
+        o.spatial_join = false;
+        o.spatial_knn = false;
+        QueryOptions {
+            optimizations: Some(o),
+            no_cache: true,
+            ..Default::default()
+        }
+    };
+
+    let queries = [
+        (
+            "scan_le_zero",
+            "SELECT ?g { ?g a ex:Target ; geo:asWKT ?w \
+             FILTER(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) <= 0) }",
+            true,
+        ),
+        (
+            "knn_le_zero",
+            "SELECT ?g ?d { ?g a ex:Target ; geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             FILTER(?d <= 0) } ORDER BY ?d ?g LIMIT 10",
+            true,
+        ),
+        (
+            "knn_top1",
+            "SELECT ?g ?d { ?g a ex:Target ; geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             } ORDER BY ?d ?g LIMIT 1",
+            true,
+        ),
+        (
+            "lateral_le_zero",
+            "SELECT ?o ?g ?d { \
+               ?o a ex:Origin ; geo:asWKT ?wo . \
+               LATERAL { \
+                 SELECT ?wo ?g ?d { \
+                   ?g a ex:Target ; geo:asWKT ?wg . \
+                   BIND(geof:metricDistance(?wo, ?wg) AS ?d) \
+                   FILTER(?d <= 0) \
+                 } ORDER BY ?d ?g LIMIT 10 \
+               } \
+             }",
+            false,
+        ),
+        (
+            "lateral_top1",
+            "SELECT ?o ?g ?d { \
+               ?o a ex:Origin ; geo:asWKT ?wo . \
+               LATERAL { \
+                 SELECT ?wo ?g ?d { \
+                   ?g a ex:Target ; geo:asWKT ?wg . \
+                   BIND(geof:metricDistance(?wo, ?wg) AS ?d) \
+                 } ORDER BY ?d ?g LIMIT 1 \
+               } \
+             }",
+            false,
+        ),
+    ];
+
+    let check_snap = |label: &str, snap: &Arc<Snapshot>| {
+        for (qname, q, check_cursor) in queries {
+            let slow = run(snap, q, &all_off());
+            let fast = run(snap, q, &opts(true));
+            let scan = run(snap, q, &scan_only());
+            assert_eq!(rows(&fast), rows(&slow), "{label}/{qname} fast vs off");
+            assert_eq!(rows(&scan), rows(&slow), "{label}/{qname} scan vs off");
+            assert_eq!(
+                fast.table().len(),
+                1,
+                "{label}/{qname}: expected interior-ring target match, got {:?}",
+                rows(&fast)
+            );
+            assert!(
+                rows(&fast)[0].contains("hole_target"),
+                "{label}/{qname}: expected ex:hole_target, got {:?}",
+                rows(&fast)
+            );
+            if check_cursor {
+                let sparkles_core::sparql::QueryExecution::Select(mut cur) =
+                    sparkles_core::sparql::query_cursor(
+                        snap.clone(),
+                        &format!("{P}{q}"),
+                        &opts(true),
+                        &sparkles_core::sparql::CursorOptions::default(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected Select cursor");
+                };
+                let mut cur_rows = 0usize;
+                while let Some(batch) = cur.next_batch().unwrap() {
+                    cur_rows += batch.len();
+                }
+                assert_eq!(cur_rows, 1, "{label}/{qname} cursor row count");
+            }
+        }
+    };
+
+    for (label, target_wkt) in cases {
+        let target_triple =
+            format!("ex:hole_target a ex:Target ; geo:asWKT \"{target_wkt}\"^^geo:wktLiteral .\n");
+
+        // 1. Persisted and reopened disk base.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            load(&s, &format!("{base_ttl}{target_triple}"));
+            s.compact().unwrap();
+            s.enable_geo(GeoConfig::default()).unwrap();
+        }
+        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        reopened.wait_geo().unwrap();
+        check_snap(&format!("{label}_reopened"), &reopened.snapshot());
+
+        // 2. Delta commit into tail on top of a clean WGS 84 base.
+        let s_delta = Store::in_memory(StoreOptions::default());
+        load(&s_delta, &base_ttl);
+        s_delta.enable_geo(GeoConfig::default()).unwrap();
+        sparkles_core::sparql::update::update(
+            &s_delta,
+            &format!(
+                "PREFIX ex: <http://example.org/> \
+                 PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                 INSERT DATA {{ {target_triple} }}"
+            ),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        check_snap(&format!("{label}_delta"), &s_delta.snapshot());
+    }
+}

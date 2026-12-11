@@ -181,9 +181,9 @@ pub fn crc32(parts: &[&[u8]]) -> u32 {
 
 /// Semantic version of coordinate transforms and persisted WGS 84 bounds/envelopes
 /// (bumped whenever `.lla` sign, angular/linear units, `bbox84`, or full-coordinate
-/// WGS 84 bounds certification rules change so previously written index files rebuild
-/// cleanly).
-const COORD_SEMANTICS_VERSION: u32 = 3;
+/// WGS 84 bounds/envelope certification rules change so previously written index files
+/// rebuild cleanly).
+const COORD_SEMANTICS_VERSION: u32 = 4;
 
 /// The hash of how this build reads literals into the index (its version, CRS table and
 /// the CRSs registered in this process): files written by another build, or with other
