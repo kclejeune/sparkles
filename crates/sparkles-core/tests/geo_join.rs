@@ -1570,3 +1570,236 @@ fn knn_does_not_prune_observable_cache_rm_in_template() {
         "se:cacheRm(?id) side effect on far row must still run"
     );
 }
+
+#[test]
+fn out_of_wgs84_bounds_point_and_interior_ring_parity() {
+    // Regression (P0-1a + P0-2):
+    // 1. `POINT(23592960 0)` (`360 * 65536`) wraps modulo 360° to 0 m from `POINT(0 0)`
+    //    under geodesic distance while its spherical lower bound is ~0.000102 m (> 1e-6 m).
+    // 2. `POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (360 0, 361 0, 361 1, 360 1, 360 0))`
+    //    has an exterior envelope `[60, 0, 61, 1]` inside WGS 84 bounds, yet its interior
+    //    ring `(360 0, ...)` wraps to 0 m from `POINT(0 0)`.
+    // Both must match pushdown-off across SpatialKnn (eager + cursor), SpatialScan, and
+    // lateral KNN, on in-memory bases, reopened disk bases, and delta commits.
+    let mut base_ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:origin a ex:Origin ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:near a ex:Target ; geo:asWKT \"POINT(0.001 0)\"^^geo:wktLiteral .\n",
+    );
+    for i in 0..300 {
+        let lon = 1.0 + f64::from(i) * 0.05;
+        base_ttl.push_str(&format!(
+            "ex:far{i} a ex:Target ; geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+
+    let cases = [
+        ("wrap_point", "POINT(23592960 0)"),
+        (
+            "interior_ring_360",
+            "POLYGON ((60 0, 61 0, 61 1, 60 1, 60 0), (360 0, 361 0, 361 1, 360 1, 360 0))",
+        ),
+    ];
+
+    let all_off = || {
+        let mut o = Optimizations::ALL;
+        o.spatial_pushdown = false;
+        o.spatial_join = false;
+        o.spatial_knn = false;
+        QueryOptions {
+            optimizations: Some(o),
+            no_cache: true,
+            ..Default::default()
+        }
+    };
+    let scan_only = || {
+        let mut o = Optimizations::ALL;
+        o.spatial_pushdown = true;
+        o.spatial_join = false;
+        o.spatial_knn = false;
+        QueryOptions {
+            optimizations: Some(o),
+            no_cache: true,
+            ..Default::default()
+        }
+    };
+
+    let queries = [
+        // SpatialKnn with FILTER(?d <= 0)
+        (
+            "knn_le_zero",
+            "SELECT ?g ?d { ?g a ex:Target ; geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             FILTER(?d <= 0) } ORDER BY ?d ?g LIMIT 10",
+            true,
+        ),
+        // SpatialKnn without FILTER (unfiltered ORDER BY ?d LIMIT 1 must not early-stop on ex:near)
+        (
+            "knn_top1",
+            "SELECT ?g ?d { ?g a ex:Target ; geo:asWKT ?w \
+             BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) \
+             } ORDER BY ?d ?g LIMIT 1",
+            true,
+        ),
+        // SpatialScan distance filter <= 0 (direct FILTER without ORDER BY)
+        (
+            "scan_le_zero",
+            "SELECT ?g { ?g a ex:Target ; geo:asWKT ?w \
+             FILTER(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) <= 0) }",
+            true,
+        ),
+        // Lateral KNN with FILTER(?d <= 0)
+        (
+            "lateral_le_zero",
+            "SELECT ?o ?g ?d { \
+               ?o a ex:Origin ; geo:asWKT ?wo . \
+               LATERAL { \
+                 SELECT ?wo ?g ?d { \
+                   ?g a ex:Target ; geo:asWKT ?wg . \
+                   BIND(geof:metricDistance(?wo, ?wg) AS ?d) \
+                   FILTER(?d <= 0) \
+                 } ORDER BY ?d ?g LIMIT 10 \
+               } \
+             }",
+            false,
+        ),
+    ];
+
+    let check_snap = |label: &str, snap: &Arc<Snapshot>| {
+        for (qname, q, check_cursor) in queries {
+            let slow = run(snap, q, &all_off());
+            let fast = run(snap, q, &opts(true));
+            let scan = run(snap, q, &scan_only());
+            assert_eq!(rows(&fast), rows(&slow), "{label}/{qname} fast vs off");
+            assert_eq!(rows(&scan), rows(&slow), "{label}/{qname} scan vs off");
+            assert_eq!(
+                fast.table().len(),
+                1,
+                "{label}/{qname}: expected wrapping target match, got {:?}",
+                rows(&fast)
+            );
+            assert!(
+                rows(&fast)[0].contains("wrap_target"),
+                "{label}/{qname}: expected ex:wrap_target, got {:?}",
+                rows(&fast)
+            );
+            if check_cursor {
+                let sparkles_core::sparql::QueryExecution::Select(mut cur) =
+                    sparkles_core::sparql::query_cursor(
+                        snap.clone(),
+                        &format!("{P}{q}"),
+                        &opts(true),
+                        &sparkles_core::sparql::CursorOptions::default(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected Select cursor");
+                };
+                let mut cur_rows = 0usize;
+                while let Some(batch) = cur.next_batch().unwrap() {
+                    cur_rows += batch.len();
+                }
+                assert_eq!(cur_rows, 1, "{label}/{qname} cursor row count");
+            }
+        }
+    };
+
+    for (label, target_wkt) in cases {
+        let target_triple =
+            format!("ex:wrap_target a ex:Target ; geo:asWKT \"{target_wkt}\"^^geo:wktLiteral .\n");
+
+        // 1. Persisted and reopened disk base.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            load(&s, &format!("{base_ttl}{target_triple}"));
+            s.compact().unwrap();
+            s.enable_geo(GeoConfig::default()).unwrap();
+        }
+        let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        reopened.wait_geo().unwrap();
+        check_snap(&format!("{label}_reopened"), &reopened.snapshot());
+
+        // 2. Delta commit into tail on top of a clean WGS 84 base.
+        let s_delta = Store::in_memory(StoreOptions::default());
+        load(&s_delta, &base_ttl);
+        s_delta.enable_geo(GeoConfig::default()).unwrap();
+        sparkles_core::sparql::update::update(
+            &s_delta,
+            &format!(
+                "PREFIX ex: <http://example.org/> \
+                 PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                 INSERT DATA {{ {target_triple} }}"
+            ),
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        check_snap(&format!("{label}_delta"), &s_delta.snapshot());
+    }
+}
+
+#[test]
+fn lateral_knn_zero_distance_tie_preserves_tiny_separation_secondary_order() {
+    // Regression (P0-1b): `POINT(0 0)` and `POINT(1e-18 0)` both have exact geodesic
+    // distance 0.0 m from `POINT(0 0)`, while the spherical lower bound for
+    // `POINT(1e-18 0)` is strictly positive (> 0). Under `ORDER BY ?d ?r LIMIT 1` where
+    // the `1e-18` point's `?r` sorts first (`ex:r_a` < `ex:r_z`), lateral KNN heap and
+    // child cutoffs must apply `PRUNE_EPS_M` so `ex:r_a` is never pruned before `?r` is
+    // evaluated.
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:s1 a ex:Station ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:r_z a ex:Restaurant ; geo:asWKT \"POINT(0 0)\"^^geo:wktLiteral .\n\
+         ex:r_a a ex:Restaurant ; geo:asWKT \"POINT(1e-18 0)\"^^geo:wktLiteral .\n",
+    );
+    for i in 0..300 {
+        let lon = 1.0 + f64::from(i) * 0.05;
+        ttl.push_str(&format!(
+            "ex:r_far{i:03} a ex:Restaurant ; geo:asWKT \"POINT({lon} 0)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig::default()).unwrap();
+    let snap = s.snapshot();
+
+    for q in [
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:metricDistance(?ws, ?wr) AS ?d) \
+             } ORDER BY ?d ?r LIMIT 1 \
+           } \
+         }",
+        "SELECT ?st ?r ?d { \
+           ?st a ex:Station ; geo:asWKT ?ws . \
+           LATERAL { \
+             SELECT ?ws ?r ?d { \
+               ?r a ex:Restaurant ; geo:asWKT ?wr . \
+               BIND(geof:distance(?ws, ?wr, uom:kilometre) AS ?d) \
+             } ORDER BY ?d ?r LIMIT 1 \
+           } \
+         }",
+    ] {
+        let fast = run(&snap, q, &opts(true));
+        let slow = run(&snap, q, &opts(false));
+        let knn = find(fast.plan(), "SpatialKnn")
+            .unwrap_or_else(|| panic!("expected lateral SpatialKnn for {q}: {:#?}", fast.plan()));
+        assert!(
+            knn.description.contains("per-row"),
+            "expected SpatialKnnJoin per-row plan: {}",
+            knn.description
+        );
+        assert_eq!(rows(&fast), rows(&slow), "{q}");
+        assert_eq!(fast.table().len(), 1, "{q}");
+        assert!(
+            rows(&fast)[0].starts_with("s1 r_a "),
+            "expected ex:r_a (POINT(1e-18 0)) to win ?r tie-break, got {:?}",
+            rows(&fast)
+        );
+    }
+}

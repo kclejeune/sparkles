@@ -1329,10 +1329,13 @@ mod on {
         }
         // When `?w` is the first argument, projected geometries measure Euclidean distance
         // in their own CRS whose scale factor can be < 1 relative to WGS 84 geodesics;
-        // leave unsafe CRS combinations on the existing unbounded path.
+        // likewise, coordinates outside standard WGS 84 bounds (including polygon interior
+        // rings) can wrap modulo 360° under geodesic distance below their spherical lower
+        // bound. Leave those combinations on the unbounded path.
         if max_metres.is_some()
-            && dist.w_first
-            && !predicate_all_geographic(view, base, shape.pred, slot)
+            && ((dist.w_first && !predicate_all_geographic(view, base, shape.pred, slot))
+                || !view.all_in_wgs84_bounds()
+                || !crate::geo::column::geom_all_coords_in_wgs84_bounds(&dist.q))
         {
             max_metres = None;
         }

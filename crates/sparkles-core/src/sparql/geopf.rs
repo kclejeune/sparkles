@@ -1221,9 +1221,7 @@ mod on {
         for (a, e) in atoms.into_iter().zip(pushed) {
             let radius_unsafe = a.radius_m.is_some()
                 && (!all_wgs84_bounds
-                    || a.q
-                        .bbox84()
-                        .is_some_and(|b| !crate::geo::index::wgs84_box_in_bounds(b)));
+                    || (!a.q.empty && !crate::geo::column::geom_all_coords_in_wgs84_bounds(&a.q)));
             if radius_unsafe {
                 not_pushed("distance pushdown skipped for coordinates outside WGS 84 bounds");
                 rest.push(e);

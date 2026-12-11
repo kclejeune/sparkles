@@ -319,13 +319,16 @@ pub fn nearest_with_max(
     sink: &mut dyn FnMut(&[Hit], f64) -> Result<bool>,
 ) -> Result<()> {
     // a query that cannot be placed on the globe is near nothing
-    let Some(lb) = Bound::of(q) else {
+    let Some(mut lb) = Bound::of(q) else {
         return Ok(());
     };
     let snap = &ctx.snap;
     let Some((view, base)) = indexed(snap, preds) else {
         return nearest_fallback(ctx, preds, &lb, graph, dedup, max_metres, st, sink);
     };
+    if !view.all_in_wgs84_bounds() {
+        lb.unbounded = true;
+    }
     let mut f = Filter::new(snap, preds, graph, dedup);
     let trees = [
         base.tree.as_ref().map(PackedTree::tree),
@@ -348,14 +351,14 @@ pub fn nearest_with_max(
         }
     }
     // skipped rows that may still match, by the bound of their own envelope (the whole
-    // world, a bound of 0, when it has no place on the globe)
+    // world, a bound of 0, when it has no place on the globe or has out-of-bounds coords)
     let mut re = Rechecked::new(ctx)?;
     for r in &base.skipped {
         if f.base_valid(r)
             && let Some(en) = re.entry(r.o)?
         {
             st.rechecked += 1;
-            let e = Entry::row(&lb, r, en);
+            let e = Entry::rechecked_row(&lb, snap, r, en);
             if !exceeds_max_metres(e.lb, max_metres) {
                 heap.push(e);
             }
@@ -366,7 +369,7 @@ pub fn nearest_with_max(
             && let Some(en) = re.entry(r.o)?
         {
             st.rechecked += 1;
-            let mut e = Entry::row(&lb, r, en);
+            let mut e = Entry::rechecked_row(&lb, snap, r, en);
             if !exceeds_max_metres(e.lb, max_metres) {
                 e.from_tail = true;
                 heap.push(e);
@@ -588,6 +591,10 @@ impl<'a> Filter<'a> {
 struct Bound {
     c: [f64; 2],
     reach: f64,
+    /// True when the query or indexed dataset contains coordinates outside standard
+    /// WGS 84 bounds (`[-180, 180]` lon, `[-90, 90]` lat), so spherical lower bounds
+    /// cannot safely prune geodesic distances that wrap modulo 360°.
+    unbounded: bool,
 }
 
 /// A radius at least as large as every radius of curvature of the WGS 84 ellipsoid (and
@@ -597,9 +604,14 @@ const R_MAX: f64 = 6_400_000.0;
 impl Bound {
     fn of(q: &Geom) -> Option<Bound> {
         let b = q.bbox84()?;
+        let unbounded = !super::column::geom_all_coords_in_wgs84_bounds(q);
         let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
         if b[0] == b[2] && b[1] == b[3] {
-            return Some(Bound { c, reach: 0.0 });
+            return Some(Bound {
+                c,
+                reach: 0.0,
+                unbounded,
+            });
         }
         // from the centre, along the meridian to any latitude of the box, then along the
         // parallel: a path no shorter than the shortest one
@@ -611,11 +623,33 @@ impl Bound {
         let half_lat = ((b[3] - b[1]) / 2.0).to_radians();
         let half_lon = ((b[2] - b[0]) / 2.0).to_radians();
         let reach = R_MAX * (half_lat + min_abs_lat.to_radians().cos() * half_lon);
-        Some(Bound { c, reach })
+        Some(Bound {
+            c,
+            reach,
+            unbounded,
+        })
     }
 
     fn of_box(&self, b: [f32; 4]) -> f64 {
+        if self.unbounded {
+            return 0.0;
+        }
         (lower_bound_m(self.c, b.map(f64::from)) - self.reach).max(0.0)
+    }
+
+    /// Lower bound for a parsed/rechecked entry, falling back to `0.0` if any coordinate
+    /// (including polygon interior rings) lies outside standard WGS 84 bounds.
+    fn of_parsed_entry(&self, snap: &Snapshot, e: &ColumnEntry) -> f64 {
+        if self.unbounded {
+            return 0.0;
+        }
+        if e.geom(snap)
+            .is_ok_and(|g| super::column::geom_all_coords_in_wgs84_bounds(&g))
+        {
+            self.of_box(e.bbox())
+        } else {
+            0.0
+        }
     }
 }
 
@@ -651,6 +685,14 @@ impl Entry {
     fn row(b: &Bound, r: &Row, e: Arc<ColumnEntry>) -> Entry {
         Entry {
             lb: b.of_box(e.bbox()),
+            from_tail: false,
+            item: Item::Row(*r, e),
+        }
+    }
+
+    fn rechecked_row(b: &Bound, snap: &Snapshot, r: &Row, e: Arc<ColumnEntry>) -> Entry {
+        Entry {
+            lb: b.of_parsed_entry(snap, &e),
             from_tail: false,
             item: Item::Row(*r, e),
         }
@@ -1122,7 +1164,7 @@ fn nearest_fallback(
     let mut scan = SearchStats::default();
     scan_fallback(ctx, preds, None, graph, dedup, &mut scan, &mut |hits| {
         all.extend(hits.iter().filter_map(|h| {
-            let b = lb.of_box(h.entry.bbox());
+            let b = lb.of_parsed_entry(&ctx.snap, &h.entry);
             (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
         }));
         Ok(())
@@ -2332,7 +2374,7 @@ impl NearestIter {
     ) -> Result<Self> {
         let snap = ctx.snap.clone();
         let mut st = SearchStats::default();
-        let Some(lb) = Bound::of(q) else {
+        let Some(mut lb) = Bound::of(q) else {
             return Ok(Self {
                 snap,
                 preds,
@@ -2345,6 +2387,9 @@ impl NearestIter {
         };
         let mode = if let Some((_, base)) = indexed(&snap, &preds) {
             let view = snap.geo.clone().expect("indexed snapshot has geo view");
+            if !view.all_in_wgs84_bounds() {
+                lb.unbounded = true;
+            }
             let base = base.clone();
             let mut heap: BinaryHeap<Entry> = BinaryHeap::new();
             let push_heap = |heap: &mut BinaryHeap<Entry>,
@@ -2405,7 +2450,7 @@ impl NearestIter {
                         st.rechecked += 1;
                         push_heap(
                             &mut heap,
-                            Entry::row(&lb, r, en),
+                            Entry::rechecked_row(&lb, &snap, r, en),
                             re.retained_bytes(),
                             admit,
                         )?;
@@ -2431,7 +2476,7 @@ impl NearestIter {
                 }
                 if let Some(en) = re.entry(r.o)? {
                     st.rechecked += 1;
-                    let mut e = Entry::row(&lb, r, en);
+                    let mut e = Entry::rechecked_row(&lb, &snap, r, en);
                     e.from_tail = true;
                     push_heap(&mut heap, e, re.retained_bytes(), admit)?;
                 }
@@ -2465,7 +2510,9 @@ impl NearestIter {
                 &mut |hits| {
                     let kept = hits
                         .iter()
-                        .filter(|h| !exceeds_max_metres(lb.of_box(h.entry.bbox()), max_metres))
+                        .filter(|h| {
+                            !exceeds_max_metres(lb.of_parsed_entry(&snap, &h.entry), max_metres)
+                        })
                         .count();
                     let needed = all.len().saturating_add(kept);
                     if needed > all.capacity() {
@@ -2476,7 +2523,7 @@ impl NearestIter {
                         )?;
                     }
                     all.extend(hits.iter().filter_map(|h| {
-                        let b = lb.of_box(h.entry.bbox());
+                        let b = lb.of_parsed_entry(&snap, &h.entry);
                         (!exceeds_max_metres(b, max_metres)).then(|| (b, h.clone()))
                     }));
                     all_cap_bytes.set(all.capacity() as u64 * size_of::<(f64, Hit)>() as u64);

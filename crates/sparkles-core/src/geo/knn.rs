@@ -1408,6 +1408,7 @@ fn spatial_knn_join_inner(
     let mut error_right_rows: Vec<usize> = Vec::new();
     let mut max_placed_vertices: u32 = 0;
     let mut all_placed_geographic = true;
+    let mut all_placed_in_wgs84_bounds = true;
 
     for (i, (id, rows)) in right_groups.into_iter().enumerate() {
         if i.is_multiple_of(1024) {
@@ -1419,6 +1420,9 @@ fn spatial_knn_join_inner(
                     max_placed_vertices = max_placed_vertices.max(g.vertices);
                     if !g.crs.known().is_some_and(|c| c.is_geographic()) {
                         all_placed_geographic = false;
+                    }
+                    if !super::column::geom_all_coords_in_wgs84_bounds(&g) {
+                        all_placed_in_wgs84_bounds = false;
                     }
                     placed.push(RightItem {
                         geom: g,
@@ -1496,6 +1500,8 @@ fn spatial_knn_join_inner(
             let q_geographic = q.crs.known().is_some_and(|c| c.is_geographic());
             let tree_eligible = q_geographic
                 && (spec.left_first || all_placed_geographic)
+                && all_placed_in_wgs84_bounds
+                && super::column::geom_all_coords_in_wgs84_bounds(q)
                 && tree.is_some()
                 && QueryBound::of(q).is_some();
 
@@ -1587,7 +1593,7 @@ fn spatial_knn_join_inner(
                                     worst_u
                                 } else {
                                     (worst_u * spec.metres_per_unit).next_up().next_up()
-                                };
+                                } + search::PRUNE_EPS_M;
                                 if lb_m > cutoff_m {
                                     break;
                                 }
@@ -1643,11 +1649,13 @@ fn spatial_knn_join_inner(
                             let cutoff_m = match top.cutoff() {
                                 Cutoff::Open => None,
                                 Cutoff::ErrorOnly => break,
-                                Cutoff::Finite(worst_u) => Some(if spec.metres_per_unit == 1.0 {
-                                    worst_u
-                                } else {
-                                    (worst_u * spec.metres_per_unit).next_up().next_up()
-                                }),
+                                Cutoff::Finite(worst_u) => Some(
+                                    if spec.metres_per_unit == 1.0 {
+                                        worst_u
+                                    } else {
+                                        (worst_u * spec.metres_per_unit).next_up().next_up()
+                                    } + search::PRUNE_EPS_M,
+                                ),
                             };
                             let top_bytes = top.bytes_estimate();
                             for ch in tr.children(pos) {

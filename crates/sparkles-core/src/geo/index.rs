@@ -953,6 +953,9 @@ pub(crate) struct Overlay {
     /// inserted rows whose literal was skipped but may still match
     /// ([`Slot::rechecked`])
     pub skipped: Vec<Row>,
+    /// whether every geometry in `rows` has all coordinates (including polygon interior
+    /// rings and geometry collections) within standard WGS 84 bounds
+    pub all_in_wgs84_bounds: bool,
 }
 
 impl Overlay {
@@ -961,6 +964,7 @@ impl Overlay {
             rows: Vec::new(),
             tree: None,
             skipped: Vec::new(),
+            all_in_wgs84_bounds: true,
         }
     }
 
@@ -977,6 +981,9 @@ impl Overlay {
     fn tree(mut rows: Vec<TailRow>) -> Overlay {
         rows.sort_unstable_by_key(|r| r.row);
         rows.dedup_by_key(|r| r.row);
+        let all_in_wgs84_bounds = rows
+            .iter()
+            .all(|r| super::column::entry_all_coords_in_wgs84_bounds(&r.entry));
         let tree = PackedTree::pack(
             rows.iter()
                 .map(|r| r.entry.bbox())
@@ -987,6 +994,7 @@ impl Overlay {
             rows,
             tree,
             skipped: Vec::new(),
+            all_in_wgs84_bounds,
         }
     }
 
@@ -1206,8 +1214,10 @@ impl GeoView {
             .map_or(0, |t| t.num_levels() as u32)
     }
 
-    /// Whether every indexed envelope in the base tree, overlay tree, and tail lies
-    /// within standard WGS 84 geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+    /// Whether every indexed geometry in the base tree, overlay tree, and tail has all
+    /// coordinates (including polygon/multipolygon interior rings and geometry
+    /// collections) within standard WGS 84 geographic bounds (`[-180, 180]` lon,
+    /// `[-90, 90]` lat).
     pub(crate) fn all_in_wgs84_bounds(&self) -> bool {
         let tree_ok = |t: &Option<PackedTree>| {
             t.as_ref().is_none_or(|pt| {
@@ -1218,12 +1228,14 @@ impl GeoView {
         let Some(base) = self.usable() else {
             return false;
         };
-        tree_ok(&base.tree)
+        base.column.base_all_in_wgs84_bounds()
+            && tree_ok(&base.tree)
+            && self.overlay.all_in_wgs84_bounds
             && tree_ok(&self.overlay.tree)
             && self
                 .tail
                 .iter()
-                .all(|r| wgs84_box_in_bounds(r.entry.bbox84()))
+                .all(|r| super::column::entry_all_coords_in_wgs84_bounds(&r.entry))
     }
 
     /// The view of a transaction's uncommitted changes, which the index does not cover.

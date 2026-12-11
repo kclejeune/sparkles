@@ -1483,104 +1483,119 @@ fn read_ranges(
         let mut visited = 0usize;
         let (lo, _) = ranges.get(c0);
         let (_, hi) = ranges.get(c1 - 1);
-        ctx.snap.scan_between_cols(perm, lo, hi, mask, |chunk| {
-            match chunk {
-                Chunk::Block(b, s, e) => {
-                    visited += 1;
-                    let mut i = s;
-                    while i < e && r < c1 {
-                        let (lo, hi) = ranges.get(r);
-                        let k = b.key(i);
-                        if k < lo {
-                            let next_i = first_row(b, i, e, |k| *k >= lo);
-                            visited += (next_i - i).max(1);
-                            if visited >= POLL_WORK {
-                                visited = 0;
-                                poll_cancel(ctx)?;
-                            }
-                            i = next_i;
-                            continue;
-                        }
-                        if k > hi {
-                            let next_r = ranges.seek(r, c1, &k);
-                            visited += (next_r - r).max(1);
-                            if visited >= POLL_WORK {
-                                visited = 0;
-                                poll_cancel(ctx)?;
-                            }
-                            r = next_r;
-                            continue;
-                        }
-                        // the range may go on in the next chunk: `r` moves on only once
-                        // a larger key is seen
-                        let j = first_row(b, i, e, |k| *k > hi);
-                        stats.rows += j - i;
-                        visited += j - i;
-                        let plain = !rule.dedup
-                            && rule.eqs.is_empty()
-                            && (matches!(rule.graph, GraphFilter::All)
-                                || b.cols[rule.graph_col][i..j]
-                                    .iter()
-                                    .all(|&g| rule.graph.accepts(g)));
-                        if plain {
-                            let t = ranges.part(r);
-                            let add = j - i;
-                            ctx.check_output_rows(total(out).saturating_add(add))?;
-                            let grow = needs_growth(&out[t], add);
-                            if grow {
-                                poll_cancel(ctx)?;
-                                admit(projected_growth_bytes(out, t, add))?;
-                            }
-                            let tab = &mut out[t];
-                            for (n, &c) in cols[t].iter().enumerate() {
-                                tab.cols[n].extend(b.cols[c][i..j].iter().map(|&x| Id(x)));
-                            }
-                            tab.len += add;
-                            if grow {
-                                admit(tables_capacity_bytes(out))?;
-                            }
-                        } else {
-                            for (step, x) in (i..j).enumerate() {
-                                if step & (POLL_WORK - 1) == (POLL_WORK - 1) {
+        let scan_checks = std::cell::Cell::new(0usize);
+        ctx.snap.scan_between_cols_checked(
+            perm,
+            lo,
+            hi,
+            mask,
+            || {
+                let n = scan_checks.get().wrapping_add(1);
+                scan_checks.set(n);
+                if n.is_multiple_of(256) {
+                    poll_cancel(ctx)?;
+                }
+                Ok(())
+            },
+            |chunk| {
+                match chunk {
+                    Chunk::Block(b, s, e) => {
+                        visited += 1;
+                        let mut i = s;
+                        while i < e && r < c1 {
+                            let (lo, hi) = ranges.get(r);
+                            let k = b.key(i);
+                            if k < lo {
+                                let next_i = first_row(b, i, e, |k| *k >= lo);
+                                visited += (next_i - i).max(1);
+                                if visited >= POLL_WORK {
+                                    visited = 0;
                                     poll_cancel(ctx)?;
                                 }
-                                push_row(
-                                    ctx,
-                                    rule,
-                                    ranges,
-                                    cols,
-                                    &b.key(x),
-                                    r,
-                                    &mut last,
-                                    out,
-                                    admit,
-                                )?;
+                                i = next_i;
+                                continue;
+                            }
+                            if k > hi {
+                                let next_r = ranges.seek(r, c1, &k);
+                                visited += (next_r - r).max(1);
+                                if visited >= POLL_WORK {
+                                    visited = 0;
+                                    poll_cancel(ctx)?;
+                                }
+                                r = next_r;
+                                continue;
+                            }
+                            // the range may go on in the next chunk: `r` moves on only once
+                            // a larger key is seen
+                            let j = first_row(b, i, e, |k| *k > hi);
+                            stats.rows += j - i;
+                            visited += j - i;
+                            let plain = !rule.dedup
+                                && rule.eqs.is_empty()
+                                && (matches!(rule.graph, GraphFilter::All)
+                                    || b.cols[rule.graph_col][i..j]
+                                        .iter()
+                                        .all(|&g| rule.graph.accepts(g)));
+                            if plain {
+                                let t = ranges.part(r);
+                                let add = j - i;
+                                ctx.check_output_rows(total(out).saturating_add(add))?;
+                                let grow = needs_growth(&out[t], add);
+                                if grow {
+                                    poll_cancel(ctx)?;
+                                    admit(projected_growth_bytes(out, t, add))?;
+                                }
+                                let tab = &mut out[t];
+                                for (n, &c) in cols[t].iter().enumerate() {
+                                    tab.cols[n].extend(b.cols[c][i..j].iter().map(|&x| Id(x)));
+                                }
+                                tab.len += add;
+                                if grow {
+                                    admit(tables_capacity_bytes(out))?;
+                                }
+                            } else {
+                                for (step, x) in (i..j).enumerate() {
+                                    if step & (POLL_WORK - 1) == (POLL_WORK - 1) {
+                                        poll_cancel(ctx)?;
+                                    }
+                                    push_row(
+                                        ctx,
+                                        rule,
+                                        ranges,
+                                        cols,
+                                        &b.key(x),
+                                        r,
+                                        &mut last,
+                                        out,
+                                        admit,
+                                    )?;
+                                }
+                            }
+                            i = j;
+                            if visited >= POLL_WORK {
+                                visited = 0;
+                                poll_cancel(ctx)?;
                             }
                         }
-                        i = j;
-                        if visited >= POLL_WORK {
-                            visited = 0;
-                            poll_cancel(ctx)?;
+                    }
+                    Chunk::Row(k) => {
+                        visited += 1;
+                        if r < c1 && k > ranges.get(r).1 {
+                            r = ranges.seek(r, c1, &k);
+                        }
+                        if r < c1 && k >= ranges.get(r).0 {
+                            stats.rows += 1;
+                            push_row(ctx, rule, ranges, cols, &k, r, &mut last, out, admit)?;
                         }
                     }
                 }
-                Chunk::Row(k) => {
-                    visited += 1;
-                    if r < c1 && k > ranges.get(r).1 {
-                        r = ranges.seek(r, c1, &k);
-                    }
-                    if r < c1 && k >= ranges.get(r).0 {
-                        stats.rows += 1;
-                        push_row(ctx, rule, ranges, cols, &k, r, &mut last, out, admit)?;
-                    }
+                if visited >= POLL_WORK {
+                    visited = 0;
+                    poll_cancel(ctx)?;
                 }
-            }
-            if visited >= POLL_WORK {
-                visited = 0;
-                poll_cancel(ctx)?;
-            }
-            Ok(r < c1)
-        })?;
+                Ok(r < c1)
+            },
+        )?;
         ctx.check_output_rows(total(out))?;
         admit(tables_capacity_bytes(out))?;
     }
@@ -3466,6 +3481,108 @@ mod dense_ahead_tests {
             "expected mid-scan Cancelled on skipped chunks, got {err3:?}"
         );
         assert_eq!(CANCEL_ON_POLL.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn readers_poll_cancellation_during_deletion_heavy_delta_merge() {
+        // Regression (P1-6): when a probed range's base rows are all deleted in the
+        // snapshot delta, the delta merge consumes deletions without emitting any chunk
+        // to `read_ranges`. Both clustered `read_ranges` and `read_ranges_gallop` (which
+        // delegates delta-intersecting ranges to `read_ranges`) must still poll
+        // cancellation inside the delta merge via `scan_between_cols_checked`.
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                CANCEL_ON_POLL.with(|n| n.set(0));
+            }
+        }
+        let _reset = ResetHook;
+
+        let s = Store::in_memory(StoreOptions::default());
+        let mut nt = String::new();
+        let mut del = String::from("DELETE DATA {\n");
+        for i in 0..2_000u64 {
+            let t = format!("<http://e/del_hot> <http://e/p> \"v{i:05}\" .\n");
+            nt.push_str(&t);
+            del.push_str(&t);
+        }
+        del.push_str("}\n");
+        s.load(&[Source::from_bytes(
+            nt.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        crate::sparql::update::update(&s, &del, &crate::sparql::QueryOptions::default()).unwrap();
+
+        let snap = s.snapshot();
+        let p = snap.lookup_iri("http://e/p").unwrap().0;
+        let del_hot = snap.lookup_iri("http://e/del_hot").unwrap().0;
+        let keys = [del_hot];
+        let ranges = Ranges::Keys {
+            prefix: &[p],
+            keys: &keys,
+        };
+        let rule = RowRule {
+            graph: &GraphFilter::All,
+            graph_col: Perm::Pso.col_of(G),
+            eqs: &[],
+            dedup: false,
+        };
+        let cols = [vec![Perm::Pso.col_of(S), Perm::Pso.col_of(O)]];
+
+        // 1. Clustered `read_ranges` cancels inside the delta merge with 0 rows emitted.
+        {
+            let ctx = Ctx::new(snap.clone());
+            let mut out = vec![Table::new(vec![0, 1])];
+            let mut stats = Stats::default();
+            CANCEL_ON_POLL.with(|n| n.set(2));
+            let err = read_ranges(
+                &ctx,
+                Perm::Pso,
+                &ranges,
+                &[(0, 1)],
+                &cols,
+                &rule,
+                &mut out,
+                &mut stats,
+                &mut |_| Ok(()),
+            )
+            .expect_err("clustered reader must cancel inside deletion-heavy delta merge");
+            assert!(
+                matches!(err, Error::Cancelled),
+                "expected Cancelled, got {err:?}"
+            );
+            assert_eq!(out[0].len(), 0);
+            assert_eq!(stats.rows, 0);
+            assert_eq!(CANCEL_ON_POLL.with(std::cell::Cell::get), 0);
+        }
+
+        // 2. Galloping `read_ranges_gallop` cancels via the same delta-merge path.
+        {
+            let ctx = Ctx::new(snap);
+            let mut out = vec![Table::new(vec![0, 1])];
+            let mut stats = Stats::default();
+            CANCEL_ON_POLL.with(|n| n.set(2));
+            let err = read_ranges_gallop(
+                &ctx,
+                Perm::Pso,
+                &ranges,
+                &cols,
+                &rule,
+                &mut out,
+                &mut stats,
+                &mut |_| Ok(()),
+            )
+            .expect_err("galloping reader must cancel inside deletion-heavy delta merge");
+            assert!(
+                matches!(err, Error::Cancelled),
+                "expected Cancelled, got {err:?}"
+            );
+            assert_eq!(out[0].len(), 0);
+            assert_eq!(stats.rows, 0);
+            assert_eq!(CANCEL_ON_POLL.with(std::cell::Cell::get), 0);
+        }
     }
 
     #[test]

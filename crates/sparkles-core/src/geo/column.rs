@@ -68,6 +68,65 @@ pub(crate) fn wgs84_all_coords_in_bounds(g: &Geom) -> bool {
     any
 }
 
+/// Whether `g` is non-empty, has a known CRS, and every coordinate in `g` (including
+/// polygon/multipolygon interior rings and geometry collections) maps to finite WGS 84
+/// coordinates within standard geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+pub(crate) fn geom_all_coords_in_wgs84_bounds(g: &Geom) -> bool {
+    use sparkles_geometry::georust::CoordsIter;
+    if g.empty {
+        return false;
+    }
+    let Some(crs) = g.crs.known() else {
+        return false;
+    };
+    if crs.is_wgs84() {
+        return wgs84_all_coords_in_bounds(g);
+    }
+    if !g.bbox84().is_some_and(super::index::wgs84_box_in_bounds) {
+        return false;
+    }
+    let mut any = false;
+    for c in g.g.coords_iter() {
+        any = true;
+        let Some((lon, lat)) = super::crs::to_lonlat(crs, c.x, c.y) else {
+            return false;
+        };
+        if !(lon.is_finite()
+            && lat.is_finite()
+            && (-180.0..=180.0).contains(&lon)
+            && (-90.0..=90.0).contains(&lat))
+        {
+            return false;
+        }
+    }
+    any
+}
+
+/// Whether an indexed [`ColumnEntry`] is guaranteed to have every coordinate (including
+/// polygon/multipolygon interior rings and geometry collections) within standard WGS 84
+/// geographic bounds (`[-180, 180]` lon, `[-90, 90]` lat), without decoding mapped files.
+pub(crate) fn entry_all_coords_in_wgs84_bounds(e: &ColumnEntry) -> bool {
+    if !super::index::wgs84_box_in_bounds(e.bbox84()) {
+        return false;
+    }
+    if e.crs().known().is_some_and(|c| c.is_wgs84()) {
+        return e.meta().is_some_and(|m| m.wgs84_in_bounds());
+    }
+    match e.meta().and_then(|m| m.declared_type()) {
+        Some(
+            GeomType::Point
+            | GeomType::MultiPoint
+            | GeomType::LineString
+            | GeomType::MultiLineString
+            | GeomType::LinearRing,
+        ) => true,
+        _ => match &e.geom {
+            Source::Parsed { geom, .. } => geom_all_coords_in_wgs84_bounds(geom),
+            Source::Mapped { .. } => false,
+        },
+    }
+}
+
 /// Sentinel declared-type byte for non-geometry entries in `column.spkg`.
 const DECLARED_NONE: u8 = 0xFF;
 
@@ -742,6 +801,7 @@ pub(crate) struct Counts {
     pub unknown_crs: u64,
     pub too_large: u64,
     pub empty: u64,
+    pub out_of_wgs84_bounds: u64,
     pub crs: FxHashMap<Arc<str>, u64>,
     pub bytes: u64,
 }
@@ -753,6 +813,9 @@ impl Counts {
                 self.literals += 1;
                 self.bytes += e.bytes();
                 self.crs_seen(&e.crs());
+                if !entry_all_coords_in_wgs84_bounds(e) {
+                    self.out_of_wgs84_bounds += 1;
+                }
             }
             Slot::Skipped(Skip::Malformed) => self.malformed += 1,
             Slot::Skipped(Skip::TooLarge | Skip::TooComplex) => self.too_large += 1,
@@ -782,6 +845,7 @@ impl Counts {
         self.unknown_crs += o.unknown_crs;
         self.too_large += o.too_large;
         self.empty += o.empty;
+        self.out_of_wgs84_bounds += o.out_of_wgs84_bounds;
         self.bytes += o.bytes;
         for (k, v) in &o.crs {
             *self.crs.entry(k.clone()).or_default() += v;
@@ -999,6 +1063,14 @@ impl Column {
         let mut c = self.base_counts.clone();
         c.merge(&self.extra.read().counts);
         c
+    }
+
+    /// Whether every indexed base geometry in this column has all coordinates (including
+    /// polygon/multipolygon interior rings and geometry collections) within standard
+    /// WGS 84 bounds (`[-180, 180]` lon, `[-90, 90]` lat).
+    #[inline]
+    pub(crate) fn base_all_in_wgs84_bounds(&self) -> bool {
+        self.base_counts.out_of_wgs84_bounds == 0
     }
 
     /// Estimated memory of the column (geometries decoded from its file included).
