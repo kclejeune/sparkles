@@ -29219,10 +29219,21 @@ Ontology(
         );
         assert!(yes);
         // one chain is composed, over the subroles of its operands
-        let results: std::collections::BTreeSet<index::Role> =
-            ix.roles.comp.values().flatten().copied().collect();
+        let mut scratch = index::CompScratch::default();
+        let results: std::collections::BTreeSet<index::Role> = ix
+            .roles
+            .comp
+            .rows()
+            .iter()
+            .flat_map(|row| {
+                ix.roles
+                    .comp_with(row.left, row.right, &mut scratch)
+                    .to_vec()
+            })
+            .collect();
         assert_eq!(results.len(), 1, "{:?}", ix.roles.comp);
-        let &(left, right) = ix.roles.comp.keys().next().unwrap();
+        let row = &ix.roles.comp.rows()[0];
+        let (left, right) = (row.left, row.right);
         // part of is a right operand, but no chain composes part of links
         assert!(ix.roles.keeps_forward(right));
         assert!(!results.contains(&right));
@@ -29253,8 +29264,18 @@ Ontology(
              EquivalentClasses(:C ObjectSomeValuesFrom(:C_pos :B))",
         );
         assert!(yes);
-        let results: std::collections::BTreeSet<index::Role> =
-            ix.roles.comp.values().flatten().copied().collect();
+        let mut scratch = index::CompScratch::default();
+        let results: std::collections::BTreeSet<index::Role> = ix
+            .roles
+            .comp
+            .rows()
+            .iter()
+            .flat_map(|row| {
+                ix.roles
+                    .comp_with(row.left, row.right, &mut scratch)
+                    .to_vec()
+            })
+            .collect();
         assert_eq!(results.len(), 2, "{:?}", ix.roles.comp);
     }
 

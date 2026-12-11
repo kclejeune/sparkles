@@ -10,13 +10,110 @@
 //! existing contexts onto the saturation worklist.
 
 use super::dl_clause::{checked_hash_table_bytes, hash_table_grow_bound};
-use super::index::{AdditiveDelta, Ex, Index, Node, Role};
+use super::index::{AdditiveDelta, CompScratch, Ex, Index, Node, Role, Roles};
 use super::retained_norm::vec_growth;
 use super::saturate::{self, Concl, Ctx};
 use super::{Error, Limits, Marks, POLL_INVALIDATE, cover_memory, poll};
 use rustc_hash::FxHashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+
+/// Factored role-composition diff over joint `(old, new)` role signatures, preserving exact
+/// `keeps_composed` seeding without enumerating concrete `(r1, r2)` pairs or retaining `old_ix`.
+#[derive(Default)]
+pub(super) struct CompDiff {
+    /// For each pre-existing role `r < old_roles`, its joint left signature ID.
+    left_sig: Vec<u32>,
+    /// For each pre-existing role `r < old_roles`, its joint right signature ID.
+    right_sig: Vec<u32>,
+    /// For each joint signature pair `(jl, jr)` with additions or newly-forwardable targets:
+    /// `(target, was_in_old)`.
+    pairs: FxHashMap<(u32, u32), Vec<(Role, bool)>>,
+    /// Old role flags and equivalence-class representatives, populated only when at least one
+    /// `(t, true)` entry exists so `old_keeps_composed(r1, r2, t)` is evaluated exactly.
+    old_keeps_forward: Vec<bool>,
+    old_linear: Vec<bool>,
+    old_equiv_rep: Vec<Role>,
+}
+
+impl CompDiff {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    fn bytes(&self) -> usize {
+        let pairs_inner: usize = self
+            .pairs
+            .values()
+            .map(|v| {
+                v.capacity()
+                    .saturating_mul(std::mem::size_of::<(Role, bool)>())
+            })
+            .sum();
+        self.left_sig
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(
+                self.right_sig
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            )
+            .saturating_add(
+                checked_hash_table_bytes(
+                    self.pairs.capacity(),
+                    std::mem::size_of::<((u32, u32), Vec<(Role, bool)>)>(),
+                )
+                .unwrap_or(usize::MAX),
+            )
+            .saturating_add(pairs_inner)
+            .saturating_add(self.old_keeps_forward.capacity())
+            .saturating_add(self.old_linear.capacity())
+            .saturating_add(
+                self.old_equiv_rep
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Role>()),
+            )
+    }
+
+    #[inline]
+    fn old_keeps_composed(&self, r1: Role, r2: Role, t: Role) -> bool {
+        self.old_keeps_forward
+            .get(t as usize)
+            .copied()
+            .unwrap_or(false)
+            && !(self.old_linear.get(t as usize).copied().unwrap_or(false)
+                && self.old_equiv_rep.get(r1 as usize) == self.old_equiv_rep.get(t as usize)
+                && self.old_equiv_rep.get(r2 as usize) == self.old_equiv_rep.get(t as usize))
+    }
+
+    /// Invokes `f(t, new_fwd)` for every target `t` of `(r1, r2)` that is newly composed or
+    /// newly forward-kept under `new_roles`.
+    fn for_pair<E>(
+        &self,
+        r1: Role,
+        r2: Role,
+        new_roles: &Roles,
+        mut f: impl FnMut(Role, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (Some(&jl), Some(&jr)) = (
+            self.left_sig.get(r1 as usize),
+            self.right_sig.get(r2 as usize),
+        ) else {
+            return Ok(());
+        };
+        let Some(entries) = self.pairs.get(&(jl, jr)) else {
+            return Ok(());
+        };
+        for &(t, was_in) in entries {
+            let new_fwd = new_roles.keeps_composed(r1, r2, t);
+            if !was_in || (new_fwd && !self.old_keeps_composed(r1, r2, t)) {
+                f(t, new_fwd)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Complete monotone rule delta between a previously converged EL+ index and the updated
 /// EL+ index on a purely additive edit.
@@ -47,9 +144,9 @@ pub(super) struct MonotoneDiff {
     pub new_fwd_roles: Vec<bool>,
     /// For each pre-existing role `r < old_roles`, its new range if `range[r]` changed.
     pub range_grew: Vec<Option<Ex>>,
-    /// Newly added or newly forward-kept role compositions `(r1, r2) -> Vec<(t, send_fwd)>`
-    /// for pre-existing roles `r1, r2 < old_roles`.
-    pub new_comps: FxHashMap<(Role, Role), Vec<(Role, bool)>>,
+    /// Newly added or newly forward-kept role compositions for pre-existing roles,
+    /// factored by joint old/new left & right signatures.
+    pub comp_diff: CompDiff,
     /// Existing expressions `< old_heads` whose rules changed (used to filter cached worlds).
     pub changed_exprs: Vec<Ex>,
 }
@@ -75,7 +172,7 @@ impl MonotoneDiff {
             new_sups: Vec::new(),
             new_fwd_roles: Vec::new(),
             range_grew: Vec::new(),
-            new_comps: FxHashMap::default(),
+            comp_diff: CompDiff::default(),
             changed_exprs,
         }
     }
@@ -87,14 +184,6 @@ impl MonotoneDiff {
             .new_sups
             .iter()
             .map(|v| v.capacity().saturating_mul(std::mem::size_of::<Role>()))
-            .sum();
-        let new_comps_inner: usize = self
-            .new_comps
-            .values()
-            .map(|v| {
-                v.capacity()
-                    .saturating_mul(std::mem::size_of::<(Role, bool)>())
-            })
             .sum();
         self.told
             .capacity()
@@ -136,14 +225,7 @@ impl MonotoneDiff {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<Option<Ex>>()),
             )
-            .saturating_add(
-                checked_hash_table_bytes(
-                    self.new_comps.capacity(),
-                    std::mem::size_of::<((Role, Role), Vec<(Role, bool)>)>(),
-                )
-                .unwrap_or(usize::MAX),
-            )
-            .saturating_add(new_comps_inner)
+            .saturating_add(self.comp_diff.bytes())
             .saturating_add(
                 self.changed_exprs
                     .capacity()
@@ -457,7 +539,7 @@ pub(super) fn diff_indices(
     let mut new_sups: Vec<Vec<Role>> = Vec::new();
     let mut new_fwd_roles: Vec<bool> = Vec::new();
     let mut range_grew: Vec<Option<Ex>> = Vec::new();
-    let mut new_comps: FxHashMap<(Role, Role), Vec<(Role, bool)>> = FxHashMap::default();
+    let mut comp_diff = CompDiff::default();
     let roles_changed = old.roles != new.roles;
 
     if roles_changed {
@@ -521,45 +603,159 @@ pub(super) fn diff_indices(
             }
         }
 
-        // Verify no old composition disappeared, and record newly added / newly forward-kept ones.
-        for (&(r1, r2), old_ts) in &old.roles.comp {
-            tick(1)?;
-            let new_ts = new.roles.comp(r1, r2);
-            for &t in old_ts {
+        // Verify no old composition disappeared, and record newly added / newly forward-kept ones
+        // by grouping old role IDs by joint `(old, new)` left & right signatures.
+        if !(old.roles.comp.is_empty() && new.roles.comp.is_empty()) {
+            let sig_map_bytes = old_roles.saturating_mul(2 * std::mem::size_of::<u32>());
+            budget.add_scratch(sig_map_bytes)?;
+            let mut left_sig_map: Vec<u32> = Vec::with_capacity(old_roles);
+            let mut right_sig_map: Vec<u32> = Vec::with_capacity(old_roles);
+            let mut joint_left: Vec<(u32, u32)> = Vec::new();
+            let mut joint_right: Vec<(u32, u32)> = Vec::new();
+            let mut left_intern: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+            let mut right_intern: FxHashMap<(u32, u32), u32> = FxHashMap::default();
+            let mut temp_bytes = 0usize;
+
+            for r in 0..old_roles as Role {
                 tick(1)?;
-                if !new_ts.contains(&t) {
-                    return Ok(None);
-                }
-            }
-        }
-        for (&(r1, r2), new_ts) in &new.roles.comp {
-            tick(1)?;
-            if (r1 as usize) >= old_roles || (r2 as usize) >= old_roles {
-                continue;
-            }
-            let old_ts = old.roles.comp(r1, r2);
-            let mut added_ts: Vec<(Role, bool)> = Vec::new();
-            for &t in new_ts {
-                tick(1)?;
-                let was_in = old_ts.contains(&t);
-                let new_fwd = new.roles.keeps_composed(r1, r2, t);
-                let old_fwd = was_in && old.roles.keeps_composed(r1, r2, t);
-                if !was_in || (new_fwd && !old_fwd) {
-                    budget.push_vec(&mut added_ts, (t, new_fwd))?;
-                }
-            }
-            if !added_ts.is_empty() {
-                if !new_comps.contains_key(&(r1, r2)) {
+                let lp = (old.roles.comp.left_sig_of(r), new.roles.comp.left_sig_of(r));
+                let jl = if let Some(&id) = left_intern.get(&lp) {
+                    id
+                } else {
+                    let id = joint_left.len() as u32;
                     let map_grow = hash_table_grow_bound(
-                        new_comps.len(),
-                        new_comps.capacity(),
+                        left_intern.len(),
+                        left_intern.capacity(),
                         1,
-                        std::mem::size_of::<((Role, Role), Vec<(Role, bool)>)>(),
+                        std::mem::size_of::<((u32, u32), u32)>(),
                     )
                     .unwrap_or(usize::MAX);
-                    budget.add_scratch(map_grow)?;
+                    let vec_grow = vec_growth(
+                        joint_left.len(),
+                        joint_left.capacity(),
+                        1,
+                        std::mem::size_of::<(u32, u32)>(),
+                    );
+                    let add = map_grow.saturating_add(vec_grow);
+                    budget.add_scratch(add)?;
+                    temp_bytes = temp_bytes.saturating_add(add);
+                    joint_left.push(lp);
+                    left_intern.insert(lp, id);
+                    id
+                };
+                left_sig_map.push(jl);
+
+                let rp = (
+                    old.roles.comp.right_sig_of(r),
+                    new.roles.comp.right_sig_of(r),
+                );
+                let jr = if let Some(&id) = right_intern.get(&rp) {
+                    id
+                } else {
+                    let id = joint_right.len() as u32;
+                    let map_grow = hash_table_grow_bound(
+                        right_intern.len(),
+                        right_intern.capacity(),
+                        1,
+                        std::mem::size_of::<((u32, u32), u32)>(),
+                    )
+                    .unwrap_or(usize::MAX);
+                    let vec_grow = vec_growth(
+                        joint_right.len(),
+                        joint_right.capacity(),
+                        1,
+                        std::mem::size_of::<(u32, u32)>(),
+                    );
+                    let add = map_grow.saturating_add(vec_grow);
+                    budget.add_scratch(add)?;
+                    temp_bytes = temp_bytes.saturating_add(add);
+                    joint_right.push(rp);
+                    right_intern.insert(rp, id);
+                    id
+                };
+                right_sig_map.push(jr);
+            }
+            drop((left_intern, right_intern));
+
+            let mut old_scratch = CompScratch::default();
+            let mut new_scratch = CompScratch::default();
+            let mut any_recheck = false;
+            for (jl, &(old_ls, new_ls)) in joint_left.iter().enumerate() {
+                if old_ls == 0 && new_ls == 0 {
+                    continue;
                 }
-                new_comps.insert((r1, r2), added_ts);
+                for (jr, &(old_rs, new_rs)) in joint_right.iter().enumerate() {
+                    if old_rs == 0 && new_rs == 0 {
+                        continue;
+                    }
+                    tick(1)?;
+                    let old_ts = old.roles.comp_by_sig(old_ls, old_rs, &mut old_scratch);
+                    let new_ts = new.roles.comp_by_sig(new_ls, new_rs, &mut new_scratch);
+                    // Monotonicity: no old minimal target may disappear.
+                    for &t in old_ts {
+                        tick(1)?;
+                        if new_ts.binary_search(&t).is_err() {
+                            return Ok(None);
+                        }
+                    }
+                    let mut entries: Vec<(Role, bool)> = Vec::new();
+                    for &t in new_ts {
+                        tick(1)?;
+                        let was_in = old_ts.binary_search(&t).is_ok();
+                        if !was_in {
+                            budget.push_vec(&mut entries, (t, false))?;
+                        } else if (t as usize) < old_roles
+                            && new.roles.keeps_forward(t)
+                            && (!old.roles.keeps_forward(t)
+                                || (old.roles.linear.get(t as usize).copied().unwrap_or(false)
+                                    && !new.roles.linear.get(t as usize).copied().unwrap_or(false)))
+                        {
+                            any_recheck = true;
+                            budget.push_vec(&mut entries, (t, true))?;
+                        }
+                    }
+                    if !entries.is_empty() {
+                        let key = (jl as u32, jr as u32);
+                        let map_grow = hash_table_grow_bound(
+                            comp_diff.pairs.len(),
+                            comp_diff.pairs.capacity(),
+                            1,
+                            std::mem::size_of::<((u32, u32), Vec<(Role, bool)>)>(),
+                        )
+                        .unwrap_or(usize::MAX);
+                        budget.add_scratch(map_grow)?;
+                        comp_diff.pairs.insert(key, entries);
+                    }
+                }
+            }
+            drop((joint_left, joint_right, old_scratch, new_scratch));
+            budget.free_scratch(temp_bytes);
+
+            if comp_diff.pairs.is_empty() {
+                drop((left_sig_map, right_sig_map));
+                budget.free_scratch(sig_map_bytes);
+            } else {
+                comp_diff.left_sig = left_sig_map;
+                comp_diff.right_sig = right_sig_map;
+                if any_recheck {
+                    let meta_bytes = old_roles.saturating_mul(2 + std::mem::size_of::<Role>());
+                    budget.add_scratch(meta_bytes)?;
+                    comp_diff.old_keeps_forward = old.roles.right[..old_roles].to_vec();
+                    comp_diff.old_linear = (0..old_roles)
+                        .map(|r| old.roles.linear.get(r).copied().unwrap_or(false))
+                        .collect();
+                    let mut equiv_rep = Vec::with_capacity(old_roles);
+                    for r in 0..old_roles as Role {
+                        tick(1)?;
+                        let rep = old.roles.sup[r as usize]
+                            .iter()
+                            .copied()
+                            .find(|&s| old.roles.sub(s, r))
+                            .unwrap_or(r);
+                        equiv_rep.push(rep);
+                    }
+                    comp_diff.old_equiv_rep = equiv_rep;
+                }
             }
         }
     }
@@ -583,7 +779,7 @@ pub(super) fn diff_indices(
         new_sups,
         new_fwd_roles,
         range_grew,
-        new_comps,
+        comp_diff,
         changed_exprs,
     }))
 }
@@ -768,7 +964,7 @@ pub(super) fn seed_monotone_diff(
     let any_sup_grew = diff.new_sups.iter().any(|v| !v.is_empty());
     let any_fwd_role = diff.new_fwd_roles.iter().any(|&b| b);
     let any_range_grew = diff.range_grew.iter().any(Option::is_some);
-    let any_comp_grew = !diff.new_comps.is_empty();
+    let any_comp_grew = !diff.comp_diff.is_empty();
     let any_self_or_loop_rule = !diff.new_reflexive.is_empty()
         || !diff.new_selfs.is_empty()
         || any_sup_grew
@@ -964,13 +1160,12 @@ pub(super) fn seed_monotone_diff(
                 }
                 if any_comp_grew {
                     for &l2 in &st.loops {
-                        if let Some(ts) = diff.new_comps.get(&(r, l2)) {
-                            for &(t, _) in ts {
-                                if !st.loops.contains(&t) {
-                                    budget.push_vec(&mut concls, (me, Concl::Loop(t)))?;
-                                }
+                        diff.comp_diff.for_pair(r, l2, &ix.roles, |t, _| {
+                            if !st.loops.contains(&t) {
+                                budget.push_vec(&mut concls, (me, Concl::Loop(t)))?;
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                 }
             }
@@ -1016,23 +1211,22 @@ pub(super) fn seed_monotone_diff(
                     tick(1)?;
                     for &(r2, f) in &st.fwd.list {
                         tick(1)?;
-                        if let Some(ts) = diff.new_comps.get(&(*r1, r2)) {
-                            for &(t, send_fwd) in ts {
-                                for &src in &srcs.list {
-                                    tick(1)?;
-                                    budget.push_vec(&mut concls, (f, Concl::Back(src, t)))?;
-                                    if send_fwd {
-                                        budget.push_vec(&mut concls, (src, Concl::Fwd(t, f)))?;
-                                    }
-                                    if ix.roles.is_empty_role(t) {
-                                        budget.push_vec(
-                                            &mut concls,
-                                            (src, Concl::Sub(super::index::BOTTOM)),
-                                        )?;
-                                    }
+                        diff.comp_diff.for_pair(*r1, r2, &ix.roles, |t, send_fwd| {
+                            for &src in &srcs.list {
+                                tick(1)?;
+                                budget.push_vec(&mut concls, (f, Concl::Back(src, t)))?;
+                                if send_fwd {
+                                    budget.push_vec(&mut concls, (src, Concl::Fwd(t, f)))?;
+                                }
+                                if ix.roles.is_empty_role(t) {
+                                    budget.push_vec(
+                                        &mut concls,
+                                        (src, Concl::Sub(super::index::BOTTOM)),
+                                    )?;
                                 }
                             }
-                        }
+                            Ok(())
+                        })?;
                     }
                 }
             }

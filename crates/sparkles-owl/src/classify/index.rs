@@ -1598,14 +1598,636 @@ impl Interner {
     }
 }
 
+/// One declared ordered operand pair `(left, right)` with its sorted minimal targets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompRow {
+    pub left: Role,
+    pub right: Role,
+    /// Sorted unique minimal targets under [`Roles::sup`], retaining the smallest ID among
+    /// equivalent candidates.
+    pub targets: Vec<Role>,
+}
+
+/// Reusable scratch buffers for resolving factored role compositions and forward messages.
+#[derive(Clone, Debug, Default)]
+pub struct CompScratch {
+    pub targets: Vec<Role>,
+    dropped: Vec<bool>,
+    pub fwd: Vec<Role>,
+}
+
+/// Resolution result for a role composition lookup.
+pub enum CompSlice<'a> {
+    Empty,
+    Borrowed(&'a [Role]),
+    Scratch,
+}
+
+/// Factored role-composition index: stores one row per declared ordered operand pair `(A, B)`
+/// with sorted minimal targets, sparse postings by declared operand, and interned left/right
+/// projections of concrete roles' superrole closures.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompIndex {
+    /// Declared ordered pairs `(left, right)` -> sorted minimal targets, sorted by `(left, right)`.
+    rows: Vec<CompRow>,
+    /// Sorted unique declared left operands appearing in `rows`.
+    decl_left: Vec<Role>,
+    /// Sorted unique declared right operands appearing in `rows`.
+    decl_right: Vec<Role>,
+    /// Contiguous row ranges in `rows` for each declared left operand `li`:
+    /// `rows[left_offs[li]..left_offs[li + 1]]`, sorted by `right` / `row_right_idx`.
+    left_offs: Vec<u32>,
+    /// For each row `k`, the index of `rows[k].left` in `decl_left`.
+    row_left_idx: Vec<u32>,
+    /// For each row `k`, the index of `rows[k].right` in `decl_right`.
+    row_right_idx: Vec<u32>,
+    /// Sparse postings for each declared right operand `ri`:
+    /// `right_rows[right_offs[ri]..right_offs[ri + 1]]` are row indices sorted ascending
+    /// (and therefore strictly increasing in `row_left_idx`).
+    right_offs: Vec<u32>,
+    right_rows: Vec<u32>,
+    /// For each concrete role `x`, its interned left projection signature ID (`0` = empty).
+    /// Empty for chain-free indexes.
+    left_sig: Vec<u32>,
+    /// CSR of interned left signatures: signature `s` holds sorted declared left indices
+    /// `left_sig_ops[left_sig_offs[s]..left_sig_offs[s + 1]]`. Signature `0` is empty.
+    left_sig_offs: Vec<u32>,
+    left_sig_ops: Vec<u32>,
+    /// For each concrete role `y`, its interned right projection signature ID (`0` = empty).
+    /// Empty for chain-free indexes.
+    right_sig: Vec<u32>,
+    /// CSR of interned right signatures: signature `s` holds sorted declared right indices
+    /// `right_sig_ops[right_sig_offs[s]..right_sig_offs[s + 1]]`. Signature `0` is empty.
+    right_sig_offs: Vec<u32>,
+    right_sig_ops: Vec<u32>,
+}
+
+impl CompIndex {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    pub fn rows(&self) -> &[CompRow] {
+        &self.rows
+    }
+
+    /// Total number of stored target edges across all declared rows.
+    pub fn edge_count(&self) -> usize {
+        self.rows.iter().map(|r| r.targets.len()).sum()
+    }
+
+    /// Whether role projections were built for this index.
+    #[inline]
+    pub fn has_projections(&self) -> bool {
+        !self.left_sig.is_empty()
+    }
+
+    #[inline]
+    pub fn left_sig_of(&self, r: Role) -> u32 {
+        self.left_sig.get(r as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn right_sig_of(&self, r: Role) -> u32 {
+        self.right_sig.get(r as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn num_left_sigs(&self) -> usize {
+        self.left_sig_offs.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn left_sig_ops(&self, sig: u32) -> &[u32] {
+        let s = sig as usize;
+        if s + 1 >= self.left_sig_offs.len() {
+            return &[];
+        }
+        &self.left_sig_ops[self.left_sig_offs[s] as usize..self.left_sig_offs[s + 1] as usize]
+    }
+
+    #[inline]
+    fn right_sig_ops(&self, sig: u32) -> &[u32] {
+        let s = sig as usize;
+        if s + 1 >= self.right_sig_offs.len() {
+            return &[];
+        }
+        &self.right_sig_ops[self.right_sig_offs[s] as usize..self.right_sig_offs[s + 1] as usize]
+    }
+
+    /// Resolves composition targets for signature pair `(ls, rs)`, borrowing the stored row
+    /// slice directly whenever at most one row matches and writing into `targets`/`dropped`
+    /// only on multi-row matches.
+    pub fn resolve_sig_into<'a>(
+        &'a self,
+        ls: u32,
+        rs: u32,
+        sup: &[Vec<Role>],
+        targets: &mut Vec<Role>,
+        dropped: &mut Vec<bool>,
+    ) -> CompSlice<'a> {
+        if ls == 0 || rs == 0 {
+            return CompSlice::Empty;
+        }
+        let l_ops = self.left_sig_ops(ls);
+        let r_ops = self.right_sig_ops(rs);
+        if l_ops.is_empty() || r_ops.is_empty() {
+            return CompSlice::Empty;
+        }
+        if l_ops.len() == 1 && r_ops.len() == 1 {
+            let li = l_ops[0] as usize;
+            let ri = r_ops[0];
+            let start = self.left_offs[li] as usize;
+            let end = self.left_offs[li + 1] as usize;
+            let row_rs = &self.row_right_idx[start..end];
+            let found = if row_rs.len() <= 8 {
+                row_rs.iter().position(|&x| x == ri)
+            } else {
+                row_rs.binary_search(&ri).ok()
+            };
+            return match found {
+                Some(pos) => CompSlice::Borrowed(&self.rows[start + pos].targets),
+                None => CompSlice::Empty,
+            };
+        }
+        let mut first_row: Option<usize> = None;
+        let mut multi = false;
+        let mut visit = |k: usize| {
+            if !multi {
+                match first_row {
+                    None => first_row = Some(k),
+                    Some(first) => {
+                        multi = true;
+                        targets.clear();
+                        targets.extend_from_slice(&self.rows[first].targets);
+                        targets.extend_from_slice(&self.rows[k].targets);
+                    }
+                }
+            } else {
+                targets.extend_from_slice(&self.rows[k].targets);
+            }
+        };
+        if l_ops.len() <= r_ops.len() {
+            for &li in l_ops {
+                let start = self.left_offs[li as usize] as usize;
+                let end = self.left_offs[li as usize + 1] as usize;
+                let row_rs = &self.row_right_idx[start..end];
+                if row_rs.is_empty() {
+                    continue;
+                }
+                if r_ops.len() == 1 {
+                    if let Ok(pos) = row_rs.binary_search(&r_ops[0]) {
+                        visit(start + pos);
+                    }
+                } else if row_rs.len().saturating_mul(4) < r_ops.len() {
+                    for (pos, &ri) in row_rs.iter().enumerate() {
+                        if r_ops.binary_search(&ri).is_ok() {
+                            visit(start + pos);
+                        }
+                    }
+                } else if r_ops.len().saturating_mul(4) < row_rs.len() {
+                    for &ri in r_ops {
+                        if let Ok(pos) = row_rs.binary_search(&ri) {
+                            visit(start + pos);
+                        }
+                    }
+                } else {
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < row_rs.len() && j < r_ops.len() {
+                        match row_rs[i].cmp(&r_ops[j]) {
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                            std::cmp::Ordering::Equal => {
+                                visit(start + i);
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for &ri in r_ops {
+                let start = self.right_offs[ri as usize] as usize;
+                let end = self.right_offs[ri as usize + 1] as usize;
+                let r_rows = &self.right_rows[start..end];
+                if r_rows.is_empty() {
+                    continue;
+                }
+                if l_ops.len() == 1 {
+                    if let Ok(pos) =
+                        r_rows.binary_search_by_key(&l_ops[0], |&k| self.row_left_idx[k as usize])
+                    {
+                        visit(r_rows[pos] as usize);
+                    }
+                } else if r_rows.len().saturating_mul(4) < l_ops.len() {
+                    for &k in r_rows {
+                        let li = self.row_left_idx[k as usize];
+                        if l_ops.binary_search(&li).is_ok() {
+                            visit(k as usize);
+                        }
+                    }
+                } else if l_ops.len().saturating_mul(4) < r_rows.len() {
+                    for &li in l_ops {
+                        if let Ok(pos) =
+                            r_rows.binary_search_by_key(&li, |&k| self.row_left_idx[k as usize])
+                        {
+                            visit(r_rows[pos] as usize);
+                        }
+                    }
+                } else {
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < r_rows.len() && j < l_ops.len() {
+                        let li = self.row_left_idx[r_rows[i] as usize];
+                        match li.cmp(&l_ops[j]) {
+                            std::cmp::Ordering::Less => i += 1,
+                            std::cmp::Ordering::Greater => j += 1,
+                            std::cmp::Ordering::Equal => {
+                                visit(r_rows[i] as usize);
+                                i += 1;
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !multi {
+            return match first_row {
+                Some(k) => CompSlice::Borrowed(&self.rows[k].targets),
+                None => CompSlice::Empty,
+            };
+        }
+        minimal_roles_scratch(targets, dropped, |r| sup[r as usize].as_slice());
+        CompSlice::Scratch
+    }
+
+    #[inline]
+    pub fn resolve_sig<'a>(
+        &'a self,
+        ls: u32,
+        rs: u32,
+        sup: &[Vec<Role>],
+        scratch: &'a mut CompScratch,
+    ) -> &'a [Role] {
+        match self.resolve_sig_into(ls, rs, sup, &mut scratch.targets, &mut scratch.dropped) {
+            CompSlice::Empty => &[],
+            CompSlice::Borrowed(ts) => ts,
+            CompSlice::Scratch => &scratch.targets,
+        }
+    }
+
+    #[inline]
+    pub fn resolve_pair<'a>(
+        &'a self,
+        r1: Role,
+        r2: Role,
+        sup: &[Vec<Role>],
+        scratch: &'a mut CompScratch,
+    ) -> &'a [Role] {
+        self.resolve_sig(self.left_sig_of(r1), self.right_sig_of(r2), sup, scratch)
+    }
+
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = super::vec_bytes(&self.rows)
+            + super::vec_bytes(&self.decl_left)
+            + super::vec_bytes(&self.decl_right)
+            + super::vec_bytes(&self.left_offs)
+            + super::vec_bytes(&self.row_left_idx)
+            + super::vec_bytes(&self.row_right_idx)
+            + super::vec_bytes(&self.right_offs)
+            + super::vec_bytes(&self.right_rows)
+            + super::vec_bytes(&self.left_sig)
+            + super::vec_bytes(&self.left_sig_offs)
+            + super::vec_bytes(&self.left_sig_ops)
+            + super::vec_bytes(&self.right_sig)
+            + super::vec_bytes(&self.right_sig_offs)
+            + super::vec_bytes(&self.right_sig_ops);
+        for row in &self.rows {
+            tick(1)?;
+            total += super::vec_bytes(&row.targets);
+        }
+        Ok(total)
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| size_of::<CompRow>() + r.targets.len() * size_of::<Role>())
+            .sum::<usize>()
+            + self.decl_left.len() * size_of::<Role>()
+            + self.decl_right.len() * size_of::<Role>()
+            + self.left_offs.len() * size_of::<u32>()
+            + self.row_left_idx.len() * size_of::<u32>()
+            + self.row_right_idx.len() * size_of::<u32>()
+            + self.right_offs.len() * size_of::<u32>()
+            + self.right_rows.len() * size_of::<u32>()
+            + self.left_sig.len() * size_of::<u32>()
+            + self.left_sig_offs.len() * size_of::<u32>()
+            + self.left_sig_ops.len() * size_of::<u32>()
+            + self.right_sig.len() * size_of::<u32>()
+            + self.right_sig_offs.len() * size_of::<u32>()
+            + self.right_sig_ops.len() * size_of::<u32>()
+    }
+
+    /// Builds a factored composition index from `binary` rules `(a, b, t)` and role superrole
+    /// closure `sup`, returning `(comp_index, left_flags, right_flags)`.
+    #[allow(clippy::too_many_arguments)]
+    fn build<E>(
+        sup: &[Vec<Role>],
+        binary: &[(Role, Role, Role)],
+        memory: Option<&crate::transform::Meter<'_>>,
+        check: &mut impl FnMut(bool) -> Result<(), E>,
+        grow: &mut impl FnMut(usize) -> Result<(), E>,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+        polled_sort: bool,
+    ) -> Result<(Self, Vec<bool>, Vec<bool>), E> {
+        let n = sup.len();
+        let mem_grow = |b: usize, check: &mut dyn FnMut(bool) -> Result<(), E>| -> Result<(), E> {
+            if let Some(m) = memory {
+                check(m.grow(b))?;
+            }
+            Ok(())
+        };
+        let mem_free = |b: usize| {
+            if let Some(m) = memory {
+                m.free(b);
+            }
+        };
+        mem_grow(2 * n * size_of::<bool>(), check)?;
+        let mut left = vec![false; n];
+        let mut right = vec![false; n];
+        if binary.is_empty() {
+            return Ok((Self::default(), left, right));
+        }
+
+        // 1. Sort binary rules by (a, b, t) and group into minimal declared rows.
+        let sorted_bytes = binary.len().saturating_mul(size_of::<(Role, Role, Role)>());
+        mem_grow(sorted_bytes, check)?;
+        let mut rules: Vec<(Role, Role, Role)> = binary.to_vec();
+        if polled_sort {
+            super::dl_rules::sort_polled(&mut rules, tick)?;
+        } else {
+            tick(rules.len())?;
+            rules.sort_unstable();
+        }
+        rules.dedup();
+
+        let mut rows: Vec<CompRow> = Vec::new();
+        let mut i = 0usize;
+        while i < rules.len() {
+            let (a, b, _) = rules[i];
+            let mut j = i + 1;
+            while j < rules.len() && rules[j].0 == a && rules[j].1 == b {
+                j += 1;
+            }
+            let mut targets: Vec<Role> = Vec::with_capacity(j - i);
+            for &(_, _, t) in &rules[i..j] {
+                targets.push(t);
+            }
+            minimal_roles(&mut targets, |r| sup[r as usize].as_slice(), &mut *tick)?;
+            if !targets.is_empty() {
+                targets.shrink_to_fit();
+                let row_bytes = size_of::<CompRow>() + targets.len() * size_of::<Role>();
+                grow(row_bytes)?;
+                mem_grow(row_bytes, check)?;
+                rows.push(CompRow {
+                    left: a,
+                    right: b,
+                    targets,
+                });
+            }
+            i = j;
+        }
+        drop(rules);
+        mem_free(sorted_bytes);
+        if rows.is_empty() {
+            return Ok((Self::default(), left, right));
+        }
+
+        // 2. Collect sorted unique declared left and right operands + sparse postings.
+        let mut decl_left: Vec<Role> = Vec::new();
+        let mut decl_right: Vec<Role> = Vec::with_capacity(rows.len());
+        for row in &rows {
+            tick(1)?;
+            if decl_left.last() != Some(&row.left) {
+                decl_left.push(row.left);
+            }
+            decl_right.push(row.right);
+        }
+        if polled_sort {
+            super::dl_rules::sort_polled(&mut decl_right, tick)?;
+        } else {
+            decl_right.sort_unstable();
+        }
+        decl_right.dedup();
+        decl_left.shrink_to_fit();
+        decl_right.shrink_to_fit();
+
+        let postings_bytes = (decl_left.len() + decl_right.len()) * size_of::<Role>()
+            + (decl_left.len() + 1 + decl_right.len() + 1 + 3 * rows.len()) * size_of::<u32>();
+        grow(postings_bytes)?;
+        mem_grow(postings_bytes, check)?;
+
+        let mut left_offs: Vec<u32> = Vec::with_capacity(decl_left.len() + 1);
+        let mut row_left_idx: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut row_right_idx: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut right_counts: Vec<u32> = vec![0u32; decl_right.len()];
+        let right_counts_bytes = decl_right.len() * size_of::<u32>();
+        mem_grow(right_counts_bytes, check)?;
+
+        let mut cur_li = 0usize;
+        left_offs.push(0);
+        for (k, row) in rows.iter().enumerate() {
+            tick(1)?;
+            while decl_left[cur_li] != row.left {
+                left_offs.push(k as u32);
+                cur_li += 1;
+            }
+            let ri = decl_right
+                .binary_search(&row.right)
+                .expect("declared right operand present");
+            row_left_idx.push(cur_li as u32);
+            row_right_idx.push(ri as u32);
+            right_counts[ri] += 1;
+        }
+        left_offs.push(rows.len() as u32);
+        debug_assert_eq!(left_offs.len(), decl_left.len() + 1);
+
+        let mut right_offs: Vec<u32> = Vec::with_capacity(decl_right.len() + 1);
+        let mut acc = 0u32;
+        right_offs.push(0);
+        for &c in &right_counts {
+            acc += c;
+            right_offs.push(acc);
+        }
+        let mut right_rows: Vec<u32> = vec![0u32; rows.len()];
+        let mut right_cursor = right_offs[..decl_right.len()].to_vec();
+        for (k, &ri) in row_right_idx.iter().enumerate() {
+            tick(1)?;
+            let pos = &mut right_cursor[ri as usize];
+            right_rows[*pos as usize] = k as u32;
+            *pos += 1;
+        }
+        drop((right_counts, right_cursor));
+        mem_free(right_counts_bytes);
+
+        // 3. Project sup[x] onto declared left/right operands and intern identical signatures.
+        let temp_map_bytes = 2 * n * size_of::<u32>();
+        mem_grow(temp_map_bytes, check)?;
+        let mut left_id_of = vec![u32::MAX; n];
+        for (li, &a) in decl_left.iter().enumerate() {
+            if (a as usize) < n {
+                left_id_of[a as usize] = li as u32;
+            }
+        }
+        let mut right_id_of = vec![u32::MAX; n];
+        for (ri, &b) in decl_right.iter().enumerate() {
+            if (b as usize) < n {
+                right_id_of[b as usize] = ri as u32;
+            }
+        }
+
+        let sig_tables_bytes = 2 * n * size_of::<u32>() + 4 * size_of::<u32>();
+        grow(sig_tables_bytes)?;
+        mem_grow(sig_tables_bytes, check)?;
+        let mut left_sig = vec![0u32; n];
+        let mut right_sig = vec![0u32; n];
+        let mut left_sig_offs: Vec<u32> = vec![0, 0];
+        let mut left_sig_ops: Vec<u32> = Vec::new();
+        let mut right_sig_offs: Vec<u32> = vec![0, 0];
+        let mut right_sig_ops: Vec<u32> = Vec::new();
+        let mut left_intern: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+        let mut right_intern: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+        let mut intern_bytes = 0usize;
+        let mut l_proj: Vec<u32> = Vec::new();
+        let mut r_proj: Vec<u32> = Vec::new();
+
+        for (x, sups) in sup.iter().enumerate() {
+            tick(1 + sups.len())?;
+            l_proj.clear();
+            r_proj.clear();
+            for &s in sups {
+                if let Some(&li) = left_id_of.get(s as usize)
+                    && li != u32::MAX
+                {
+                    l_proj.push(li);
+                }
+                if let Some(&ri) = right_id_of.get(s as usize)
+                    && ri != u32::MAX
+                {
+                    r_proj.push(ri);
+                }
+            }
+            if !l_proj.is_empty() {
+                left[x] = true;
+                let id = if let Some(&id) = left_intern.get(l_proj.as_slice()) {
+                    id
+                } else {
+                    let id = (left_sig_offs.len() - 1) as u32;
+                    let add_ops = l_proj.len() * size_of::<u32>() + size_of::<u32>();
+                    grow(add_ops)?;
+                    mem_grow(add_ops, check)?;
+                    left_sig_ops.extend_from_slice(&l_proj);
+                    left_sig_offs.push(left_sig_ops.len() as u32);
+                    let map_add = size_of::<(Vec<u32>, u32)>() + l_proj.len() * size_of::<u32>();
+                    mem_grow(map_add, check)?;
+                    intern_bytes = intern_bytes.saturating_add(map_add);
+                    left_intern.insert(l_proj.clone(), id);
+                    id
+                };
+                left_sig[x] = id;
+            }
+            if !r_proj.is_empty() {
+                right[x] = true;
+                let id = if let Some(&id) = right_intern.get(r_proj.as_slice()) {
+                    id
+                } else {
+                    let id = (right_sig_offs.len() - 1) as u32;
+                    let add_ops = r_proj.len() * size_of::<u32>() + size_of::<u32>();
+                    grow(add_ops)?;
+                    mem_grow(add_ops, check)?;
+                    right_sig_ops.extend_from_slice(&r_proj);
+                    right_sig_offs.push(right_sig_ops.len() as u32);
+                    let map_add = size_of::<(Vec<u32>, u32)>() + r_proj.len() * size_of::<u32>();
+                    mem_grow(map_add, check)?;
+                    intern_bytes = intern_bytes.saturating_add(map_add);
+                    right_intern.insert(r_proj.clone(), id);
+                    id
+                };
+                right_sig[x] = id;
+            }
+        }
+        drop((
+            left_id_of,
+            right_id_of,
+            left_intern,
+            right_intern,
+            l_proj,
+            r_proj,
+        ));
+        mem_free(temp_map_bytes.saturating_add(intern_bytes));
+
+        left_sig_offs.shrink_to_fit();
+        left_sig_ops.shrink_to_fit();
+        right_sig_offs.shrink_to_fit();
+        right_sig_ops.shrink_to_fit();
+
+        Ok((
+            Self {
+                rows,
+                decl_left,
+                decl_right,
+                left_offs,
+                row_left_idx,
+                row_right_idx,
+                right_offs,
+                right_rows,
+                left_sig,
+                left_sig_offs,
+                left_sig_ops,
+                right_sig,
+                right_sig_offs,
+                right_sig_ops,
+            },
+            left,
+            right,
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn insert(&mut self, pair: (Role, Role), targets: Vec<Role>) {
+        match self.rows.binary_search_by_key(&pair, |r| (r.left, r.right)) {
+            Ok(i) => self.rows[i].targets = targets,
+            Err(i) => self.rows.insert(
+                i,
+                CompRow {
+                    left: pair.0,
+                    right: pair.1,
+                    targets,
+                },
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn remove(&mut self, pair: &(Role, Role)) {
+        if let Ok(i) = self.rows.binary_search_by_key(pair, |r| (r.left, r.right)) {
+            self.rows.remove(i);
+        }
+    }
+}
+
 /// The rules of the role hierarchy, the chains and the ranges.
 #[derive(Default, PartialEq)]
 #[cfg_attr(test, derive(Clone))]
 pub struct Roles {
     /// for each role, its superroles with itself, sorted
     pub sup: Vec<Vec<Role>>,
-    /// for each pair of roles, the roles a chain composes them into
-    pub comp: FxHashMap<(Role, Role), Vec<Role>>,
+    /// factored role-composition index over declared ordered pairs
+    pub comp: CompIndex,
     /// roles that are the second operand of a chain through a superrole, whose links a
     /// context keeps as forward links
     pub right: Vec<bool>,
@@ -1635,10 +2257,6 @@ pub struct Roles {
     /// for each role, whether its chains compose left-linearly
     /// ([`Roles::finish_chains`], roadmap item 956)
     pub linear: Vec<bool>,
-    /// for each pair of [`Roles::comp`], what the source of the composed links takes:
-    /// the roles of those it keeps as forward links, and [`NO_ROLE`] for each that is
-    /// empty, in the order of the composition table
-    pub comp_fwd: FxHashMap<(Role, Role), Vec<Role>>,
 }
 
 /// No role, in [`Roles::inv`].
@@ -1655,29 +2273,22 @@ impl Roles {
             + self.range.len() * 8
             + self.data_range.len() * 8
             + self.empty.len()
-            + self.linear.len();
+            + self.linear.len()
+            + self.comp.bytes_poll(tick)?;
         for v in &self.sup {
             tick(1)?;
             total += 24 + v.capacity() * 4;
         }
-        for v in self.comp.values() {
-            tick(1)?;
-            total += 40 + v.capacity() * 4;
-        }
         for v in &self.functional {
             tick(1)?;
             total += 24 + v.capacity() * 4;
-        }
-        for v in self.comp_fwd.values() {
-            tick(1)?;
-            total += 40 + v.capacity() * 4;
         }
         Ok(total)
     }
 
     pub fn logical_bytes(&self) -> usize {
         self.sup.iter().map(|v| 24 + v.len() * 4).sum::<usize>()
-            + self.comp.values().map(|v| 40 + v.len() * 4).sum::<usize>()
+            + self.comp.logical_bytes()
             + self.right.len()
             + self.left.len()
             + self.reflexive.len() * 4
@@ -1690,11 +2301,6 @@ impl Roles {
                 .sum::<usize>()
             + self.empty.len()
             + self.linear.len()
-            + self
-                .comp_fwd
-                .values()
-                .map(|v| 40 + v.len() * 4)
-                .sum::<usize>()
     }
 
     /// The functional superroles of a data role, itself included.
@@ -1720,11 +2326,20 @@ impl Roles {
                 .is_some_and(|v| v.binary_search(&s).is_ok())
     }
 
-    pub fn comp(&self, r1: Role, r2: Role) -> &[Role] {
+    /// Resolves the minimal targets that chains compose `(r1, r2)` into, borrowing a stored
+    /// row slice on singleton matches and reusing `scratch` on multi-row matches.
+    #[inline]
+    pub fn comp_with<'a>(&'a self, r1: Role, r2: Role, scratch: &'a mut CompScratch) -> &'a [Role] {
         if !self.left.get(r1 as usize).copied().unwrap_or(false) {
             return &[];
         }
-        self.comp.get(&(r1, r2)).map_or(&[], |v| v.as_slice())
+        self.comp.resolve_pair(r1, r2, &self.sup, scratch)
+    }
+
+    /// Resolves the minimal targets for a signature pair `(ls, rs)`.
+    #[inline]
+    pub fn comp_by_sig<'a>(&'a self, ls: u32, rs: u32, scratch: &'a mut CompScratch) -> &'a [Role] {
+        self.comp.resolve_sig(ls, rs, &self.sup, scratch)
     }
 
     #[inline]
@@ -1732,16 +2347,60 @@ impl Roles {
         self.right.get(r as usize).copied().unwrap_or(false)
     }
 
-    /// What the source of the links that [`Roles::comp`] composes takes, one message
-    /// each: a forward link by each role that keeps them, less the left-linear
-    /// compositions of [`Roles::finish_chains`], and the bottom, as [`NO_ROLE`], for each
-    /// empty role.
+    /// Derives into `scratch.fwd` what the source of the links that `(r1, r2)` composes takes,
+    /// one message each: a forward link by each target `t` that [`Roles::keeps_composed`]
+    /// keeps, followed by [`NO_ROLE`] when `t` is an empty role, in the ascending order of
+    /// composition targets.
     #[inline]
-    pub fn comp_fwd(&self, r1: Role, r2: Role) -> &[Role] {
+    pub fn comp_fwd_into(&self, r1: Role, r2: Role, scratch: &mut CompScratch) {
+        scratch.fwd.clear();
         if !self.left.get(r1 as usize).copied().unwrap_or(false) {
-            return &[];
+            return;
         }
-        self.comp_fwd.get(&(r1, r2)).map_or(&[], |v| v.as_slice())
+        let ls = self.comp.left_sig_of(r1);
+        let rs = self.comp.right_sig_of(r2);
+        match self.comp.resolve_sig_into(
+            ls,
+            rs,
+            &self.sup,
+            &mut scratch.targets,
+            &mut scratch.dropped,
+        ) {
+            CompSlice::Empty => {}
+            CompSlice::Borrowed(ts) => {
+                for &t in ts {
+                    if self.keeps_composed(r1, r2, t) {
+                        scratch.fwd.push(t);
+                    }
+                    if self.is_empty_role(t) {
+                        scratch.fwd.push(NO_ROLE);
+                    }
+                }
+            }
+            CompSlice::Scratch => {
+                for &t in &scratch.targets {
+                    if self.keeps_composed(r1, r2, t) {
+                        scratch.fwd.push(t);
+                    }
+                    if self.is_empty_role(t) {
+                        scratch.fwd.push(NO_ROLE);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn comp_vec(&self, r1: Role, r2: Role) -> Vec<Role> {
+        let mut scratch = CompScratch::default();
+        self.comp_with(r1, r2, &mut scratch).to_vec()
+    }
+
+    #[cfg(test)]
+    pub fn comp_fwd_vec(&self, r1: Role, r2: Role) -> Vec<Role> {
+        let mut scratch = CompScratch::default();
+        self.comp_fwd_into(r1, r2, &mut scratch);
+        scratch.fwd
     }
 
     /// Composes every chain as before roadmap item 956, with every composed link kept as
@@ -1749,26 +2408,6 @@ impl Roles {
     #[cfg(test)]
     pub fn without_linear(&mut self) {
         self.linear.iter_mut().for_each(|l| *l = false);
-        let (right, empty) = (&self.right, &self.empty);
-        self.comp_fwd = self
-            .comp
-            .iter()
-            .map(|(&k, v)| {
-                let kept = v
-                    .iter()
-                    .flat_map(|&t| {
-                        let fwd = right.get(t as usize).copied().unwrap_or(false).then_some(t);
-                        let bottom = empty
-                            .get(t as usize)
-                            .copied()
-                            .unwrap_or(false)
-                            .then_some(NO_ROLE);
-                        fwd.into_iter().chain(bottom)
-                    })
-                    .collect();
-                (k, kept)
-            })
-            .collect();
     }
 
     /// Whether `r` and `s` are equivalent roles.
@@ -1776,22 +2415,14 @@ impl Roles {
         self.sub(r, s) && self.sub(s, r)
     }
 
-    /// Decides which roles compose left-linearly and fills [`Roles::comp_fwd`], once the
-    /// composition table is final (roadmap item 956).
+    /// Decides which roles compose left-linearly once the composition index is final
+    /// (roadmap item 956), iterating only over distinct realizable left signatures matching
+    /// each candidate's right projection.
     ///
     /// A role `t` is linear when every pair of roles equivalent to `t` composes into the
     /// roles that `t` with itself does, and every role `s` that composes with a link by
     /// `t` on its right composes alike with the roles equivalent to `t`, into roles `V`
-    /// each of which some role of `V` composed with `t` gives again. A link by `t` that
-    /// a chain composes from two links by roles equivalent to `t` then needs no forward
-    /// link at its source. A link `(w, s, x)` that would meet such a link `(x, t, z)`,
-    /// composed from `(x, a, y)` and `(y, b, z)`, gives `(w, u, y)` for every `u` of `V`
-    /// with `(x, a, y)`, directly or by induction on the composition when that link is one
-    /// of them too, and these with `(y, b, z)` give every role of `V` again. So the
-    /// saturation stores the same backward links, a middle context pairs its backward
-    /// links only with the forward links that are not such compositions, and the
-    /// transitive closure of a role is derived once for each link that ends in a link
-    /// the axioms give, rather than once for each intermediate context.
+    /// each of which some role of `V` composed with `t` gives again.
     /// `grow` takes the bytes of the tables it adds before it adds them.
     pub fn finish_chains<E>(
         &mut self,
@@ -1799,76 +2430,90 @@ impl Roles {
     ) -> Result<(), E> {
         let n = self.sup.len();
         let mut linear = vec![false; n];
-        // the roles that two of their own links compose into, and the pairs with a link
-        // by each of them on the right, which one pass over the table finds
-        let mut right_of: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
-        for t in 0..n as Role {
-            if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
-                right_of.insert(t, Vec::new());
+        if !self.comp.is_empty() {
+            let mut scratch = CompScratch::default();
+            let mut candidates: Vec<Role> = Vec::new();
+            for t in 0..n as Role {
+                if self.keeps_forward(t) && self.comp_with(t, t, &mut scratch).contains(&t) {
+                    candidates.push(t);
+                }
             }
-        }
-        if !right_of.is_empty() {
-            for (&(s, b), v) in &self.comp {
-                if let Some(l) = right_of.get_mut(&b)
-                    && !v.is_empty()
-                    && self.left[s as usize]
-                {
-                    l.push(s);
+            if !candidates.is_empty() {
+                // Invert left_sig_ops: declared left operand index -> realizable left sig IDs.
+                let num_ls = self.comp.num_left_sigs();
+                let mut decl_left_to_sigs: Vec<Vec<u32>> =
+                    vec![Vec::new(); self.comp.decl_left.len()];
+                for ls in 1..num_ls as u32 {
+                    for &li in self.comp.left_sig_ops(ls) {
+                        decl_left_to_sigs[li as usize].push(ls);
+                    }
+                }
+                let mut seen_ls = vec![0u32; num_ls];
+                let mut stamp = 0u32;
+                let mut matching_ls: Vec<u32> = Vec::new();
+                let mut scratch_b = CompScratch::default();
+                let mut scratch_u = CompScratch::default();
+
+                for t in candidates {
+                    let class: Vec<Role> = self.sup[t as usize]
+                        .iter()
+                        .copied()
+                        .filter(|&s| self.sub(s, t))
+                        .collect();
+                    let tt = self.comp_with(t, t, &mut scratch).to_vec();
+                    let uniform = class.iter().all(|&a| {
+                        class
+                            .iter()
+                            .all(|&b| self.comp_with(a, b, &mut scratch_b) == tt.as_slice())
+                    });
+                    if !uniform {
+                        continue;
+                    }
+                    // Gather all distinct realizable left signatures matching t's right projection.
+                    stamp = stamp.wrapping_add(1);
+                    if stamp == 0 {
+                        seen_ls.fill(0);
+                        stamp = 1;
+                    }
+                    matching_ls.clear();
+                    let rs_t = self.comp.right_sig_of(t);
+                    for &ri in self.comp.right_sig_ops(rs_t) {
+                        let start = self.comp.right_offs[ri as usize] as usize;
+                        let end = self.comp.right_offs[ri as usize + 1] as usize;
+                        for &row_k in &self.comp.right_rows[start..end] {
+                            let li = self.comp.row_left_idx[row_k as usize] as usize;
+                            for &ls in &decl_left_to_sigs[li] {
+                                if seen_ls[ls as usize] != stamp {
+                                    seen_ls[ls as usize] = stamp;
+                                    matching_ls.push(ls);
+                                }
+                            }
+                        }
+                    }
+                    let covered = matching_ls.iter().all(|&ls| {
+                        let st = self.comp_by_sig(ls, rs_t, &mut scratch).to_vec();
+                        if st.is_empty() {
+                            return true;
+                        }
+                        class.iter().all(|&a| {
+                            let rs_a = self.comp.right_sig_of(a);
+                            self.comp_by_sig(ls, rs_a, &mut scratch_b) == st.as_slice()
+                        }) && st.iter().all(|w| {
+                            st.iter()
+                                .any(|&u| self.comp_with(u, t, &mut scratch_u).contains(w))
+                        })
+                    });
+                    linear[t as usize] = covered;
                 }
             }
         }
-        for (&t, lefts) in &right_of {
-            let class: Vec<Role> = self.sup[t as usize]
-                .iter()
-                .copied()
-                .filter(|&s| self.sub(s, t))
-                .collect();
-            let sorted = |v: &[Role]| {
-                let mut v = v.to_vec();
-                v.sort_unstable();
-                v
-            };
-            let tt = sorted(self.comp(t, t));
-            // every pair of roles equivalent to t composes as t with itself
-            let uniform = class
-                .iter()
-                .all(|&a| class.iter().all(|&b| sorted(self.comp(a, b)) == tt));
-            // a role that composes with a link by t on its right does so alike with the
-            // roles equivalent to t, and each role it composes into comes again from one
-            // of them composed with a further link by t
-            let covered = lefts.iter().all(|&s| {
-                let st = sorted(self.comp(s, t));
-                class.iter().all(|&a| sorted(self.comp(s, a)) == st)
-                    && st
-                        .iter()
-                        .all(|w| st.iter().any(|&u| self.comp(u, t).contains(w)))
-            });
-            linear[t as usize] = uniform && covered;
-        }
         self.linear = linear;
         grow(n)?;
-        // a pair whose source takes nothing has no entry, and each entry is charged
-        // before it is made
-        let mut comp_fwd: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
-        for (&(r1, r2), v) in &self.comp {
-            let products = |t: Role| {
-                let fwd = self.keeps_composed(r1, r2, t).then_some(t);
-                let bottom = self.is_empty_role(t).then_some(NO_ROLE);
-                fwd.into_iter().chain(bottom)
-            };
-            let len = v.iter().map(|&t| products(t).count()).sum::<usize>();
-            if len == 0 {
-                continue;
-            }
-            grow(40 + len * 4)?;
-            comp_fwd.insert((r1, r2), v.iter().flat_map(|&t| products(t)).collect());
-        }
-        self.comp_fwd = comp_fwd;
         Ok(())
     }
 
     /// Whether the source of a link by `t` that a chain composes from links by `r1` and
-    /// `r2` keeps it as a forward link ([`Roles::comp_fwd`]).
+    /// `r2` keeps it as a forward link ([`Roles::comp_fwd_into`]).
     #[inline]
     pub fn keeps_composed(&self, r1: Role, r2: Role, t: Role) -> bool {
         self.keeps_forward(t)
@@ -3025,7 +3670,6 @@ impl Index {
             inv: a_inv,
             clash: a_clash,
             linear: a_linear,
-            comp_fwd: a_comp_fwd,
         } = a_roles;
         let Roles {
             sup: b_sup,
@@ -3042,7 +3686,6 @@ impl Index {
             inv: b_inv,
             clash: b_clash,
             linear: b_linear,
-            comp_fwd: b_comp_fwd,
         } = b_roles;
         assert_eq!(a_any_functional, b_any_functional, "fixture any_functional");
         assert_eq!(
@@ -3076,11 +3719,7 @@ impl Index {
             ),
             "fixture role content"
         );
-        assert_eq!(
-            (a_linear, a_comp_fwd),
-            (b_linear, b_comp_fwd),
-            "fixture linear chains"
-        );
+        assert_eq!(a_linear, b_linear, "fixture linear chains");
         assert_eq!(a_vals, b_vals, "fixture values");
         assert_eq!(a_neg_data, b_neg_data, "fixture negative data");
         assert_eq!(a_universal, b_universal, "fixture universal facts");
@@ -3557,16 +4196,44 @@ impl Index {
                 return Some(false);
             }
         }
-        for (x, y) in [(&a.comp, &b.comp), (&b.comp, &a.comp)] {
-            for (k, v) in x {
+        // Fast path: identical normalized declarations and already-verified equal `sup[0..n]`
+        // guarantee identical projections and composition results for all old role pairs.
+        let same_decl = a.comp.rows.len() == b.comp.rows.len()
+            && a.comp.rows.iter().zip(&b.comp.rows).all(|(ra, rb)| {
+                ra.left == rb.left && ra.right == rb.right && ra.targets == rb.targets
+            });
+        if !same_decl {
+            // Group old role IDs by joint `(old_sig, new_sig)` and compare resolved slices,
+            // never relying on signature numbering or cache state.
+            let mut joint_left: Vec<(u32, u32)> = Vec::new();
+            let mut joint_right: Vec<(u32, u32)> = Vec::new();
+            for r in 0..n as Role {
                 if tick_changed(&mut ticks, stop) {
                     return None;
                 }
-                if (k.0 as usize) < n && (k.1 as usize) < n {
-                    let Some(yv) = y.get(k) else {
-                        return Some(false);
-                    };
-                    if !slice_eq_poll(v, yv, &mut ticks, stop)? {
+                let lp = (a.comp.left_sig_of(r), b.comp.left_sig_of(r));
+                if lp != (0, 0) {
+                    joint_left.push(lp);
+                }
+                let rp = (a.comp.right_sig_of(r), b.comp.right_sig_of(r));
+                if rp != (0, 0) {
+                    joint_right.push(rp);
+                }
+            }
+            joint_left.sort_unstable();
+            joint_left.dedup();
+            joint_right.sort_unstable();
+            joint_right.dedup();
+            let mut sa = CompScratch::default();
+            let mut sb = CompScratch::default();
+            for &(als, bls) in &joint_left {
+                for &(ars, brs) in &joint_right {
+                    if tick_changed(&mut ticks, stop) {
+                        return None;
+                    }
+                    let va = a.comp_by_sig(als, ars, &mut sa);
+                    let vb = b.comp_by_sig(bls, brs, &mut sb);
+                    if !slice_eq_poll(va, vb, &mut ticks, stop)? {
                         return Some(false);
                     }
                 }
@@ -6308,7 +6975,15 @@ fn horn_index(
                 _ => None,
             })
             .collect();
-        v.extend(sel.comp.values().flatten().copied());
+        let mut scratch = CompScratch::default();
+        for row in sel.comp.rows() {
+            v.extend_from_slice(sel.comp.resolve_pair(
+                row.left,
+                row.right,
+                &ix.roles.sup,
+                &mut scratch,
+            ));
+        }
         v.extend(ix.roles.reflexive.iter().copied());
         v.extend(it.nodes.iter().filter_map(|n| match *n {
             Node::SelfLoop(r) => Some(r),
@@ -6501,7 +7176,14 @@ fn uncounted_roles(
     }
     // a role past the end of the table counts
     let counts_back = |t: Role| !v.get(t as usize).copied().unwrap_or(false);
-    for results in roles.comp.values() {
+    let mut scratch = CompScratch::default();
+    let has_proj = roles.comp.has_projections();
+    for row in roles.comp.rows() {
+        let results = if has_proj {
+            roles.comp_with(row.left, row.right, &mut scratch)
+        } else {
+            row.targets.as_slice()
+        };
         tick(1 + results.len())?;
         if results.iter().any(|&t| counts_back(t)) {
             return Ok(Vec::new());
@@ -6557,7 +7239,7 @@ fn reduced(
 struct Selection {
     /// the seeds kept on composed links, sorted
     composed: Vec<Role>,
-    comp: FxHashMap<(Role, Role), Vec<Role>>,
+    comp: CompIndex,
     left: Vec<bool>,
     right: Vec<bool>,
 }
@@ -6576,7 +7258,6 @@ struct Selection {
 /// others are unfolded as every negative existential over a role that chains reach is.
 /// The run composes the chains of the closures and no others.
 fn select_chains(roles: &Roles, told: &[(Vec<Role>, Role)], seeds: &[Role]) -> Selection {
-    let n = roles.sup.len();
     let mut chains: Vec<(Vec<Role>, Role)> = Vec::with_capacity(2 * told.len());
     for (ops, t) in told {
         chains.push((ops.clone(), *t));
@@ -6629,33 +7310,21 @@ fn select_chains(roles: &Roles, told: &[(Vec<Role>, Role)], seeds: &[Role]) -> S
     }
     picked.sort_unstable();
     picked.dedup();
-    let mut sub: Vec<Vec<Role>> = vec![Vec::new(); n];
-    for (r, ss) in roles.sup.iter().enumerate() {
-        for &s in ss {
-            sub[s as usize].push(r as Role);
-        }
-    }
-    let mut comp: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
-    let mut left = vec![false; n];
-    let mut right = vec![false; n];
+    let mut selected_binary: Vec<(Role, Role, Role)> = Vec::with_capacity(picked.len());
     for &k in &picked {
         let (ops, v) = &chains[k];
-        for &r1 in &sub[ops[0] as usize] {
-            left[r1 as usize] = true;
-            for &r2 in &sub[ops[1] as usize] {
-                right[r2 as usize] = true;
-                comp.entry((r1, r2)).or_default().push(*v);
-            }
-        }
+        selected_binary.push((ops[0], ops[1], *v));
     }
-    for v in comp.values_mut() {
-        // the role table's build polled the stop over the same superrole lists
-        let _ = minimal_roles(
-            v,
-            |r| roles.sup[r as usize].as_slice(),
-            |_| Ok::<(), ()>(()),
-        );
-    }
+    let (comp, left, right) = CompIndex::build(
+        &roles.sup,
+        &selected_binary,
+        None,
+        &mut |_| Ok::<(), ()>(()),
+        &mut |_| Ok::<(), ()>(()),
+        &mut |_| Ok::<(), ()>(()),
+        false,
+    )
+    .expect("infallible selection build");
     composed.sort_unstable();
     Selection {
         composed,
@@ -6702,6 +7371,35 @@ fn minimal_roles<'a, E>(
         !dropped[k - 1]
     });
     Ok(())
+}
+
+/// Scratch-reusing version of [`minimal_roles`] for runtime multi-row composition resolution.
+fn minimal_roles_scratch<'a>(
+    v: &mut Vec<Role>,
+    dropped: &mut Vec<bool>,
+    sup: impl Fn(Role) -> &'a [Role],
+) {
+    v.sort_unstable();
+    v.dedup();
+    if v.len() < 2 {
+        return;
+    }
+    dropped.clear();
+    dropped.resize(v.len(), false);
+    for &u in v.iter() {
+        let above = sup(u);
+        for &s in above {
+            let Ok(k) = v.binary_search(&s) else { continue };
+            if s != u && !(s < u && sup(s).binary_search(&u).is_ok()) {
+                dropped[k] = true;
+            }
+        }
+    }
+    let mut k = 0;
+    v.retain(|_| {
+        k += 1;
+        !dropped[k - 1]
+    });
 }
 
 /// A set of expressions, as a flag for each.
@@ -6983,11 +7681,8 @@ fn roles(
     let check = |ok: bool| ok.then_some(()).ok_or_else(|| refused.get());
     // A generation stamp marks a role when it enters the frontier. A role
     // appears at most once per root even in cyclic or diamond hierarchies.
-    let directions = if binary.is_empty() { 1 } else { 2 };
-    tick(n.saturating_mul(1 + directions))?;
-    check(memory.grow(
-        n.saturating_mul((1 + directions) * size_of::<Vec<Role>>() + 2 * size_of::<Role>()),
-    ))?;
+    tick(n.saturating_mul(2))?;
+    check(memory.grow(n.saturating_mul(2 * size_of::<Vec<Role>>() + 2 * size_of::<Role>())))?;
     let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
     for &(r, s) in &ax.role_subs {
         tick(1)?;
@@ -7009,17 +7704,11 @@ fn roles(
         }
     }
     // The direct lists, stamps and frontier all drop after the closure. The
-    // outer sup/sub arrays are the part of the initial reservation that stays.
-    let temporary = memory.mark() - directions * n * size_of::<Vec<Role>>();
+    // outer sup array is the part of the initial reservation that stays.
+    let temporary = memory.mark() - n * size_of::<Vec<Role>>();
     let mut sup = Vec::with_capacity(n);
     let mut seen = vec![NO_ROLE; n];
     let mut frontier = Vec::with_capacity(n);
-    // Only a binary chain reads the inverse postings.
-    let mut sub: Vec<Vec<Role>> = if binary.is_empty() {
-        Vec::new()
-    } else {
-        vec![Vec::new(); n]
-    };
     for r in 0..n as Role {
         frontier.clear();
         frontier.push(r);
@@ -7041,45 +7730,29 @@ fn roles(
         } else {
             frontier.sort_unstable();
         }
-        grow(directions * (size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>()))?;
+        grow(size_of::<Vec<Role>>() + frontier.len() * size_of::<Role>())?;
         check(memory.grow(frontier.len() * size_of::<Role>()))?;
         let mut row = Vec::with_capacity(frontier.len());
         for &s in &frontier {
             tick(1)?;
             row.push(s);
-            if let Some(postings) = sub.get_mut(s as usize) {
-                check(memory.push(postings, r))?;
-            }
         }
         sup.push(row);
     }
     drop((direct, frontier, seen));
     memory.free(temporary);
-    check(memory.grow(2 * n * size_of::<bool>()))?;
-    let mut comp: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
-    let mut left = vec![false; n];
-    let mut right = vec![false; n];
-    for &(s1, s2, t) in &binary {
-        for &r1 in &sub[s1 as usize] {
-            tick(1)?;
-            left[r1 as usize] = true;
-            let mut b = 0;
-            for &r2 in &sub[s2 as usize] {
-                tick(1)?;
-                right[r2 as usize] = true;
-                let v = comp.entry((r1, r2)).or_insert_with(|| {
-                    b += 40;
-                    Vec::new()
-                });
-                v.push(t);
-                b += 4;
-            }
-            grow(b)?;
-        }
-    }
-    for v in comp.values_mut() {
-        minimal_roles(v, |r| sup[r as usize].as_slice(), &tick)?;
-    }
+    let mut check_mut = |ok: bool| check(ok);
+    let mut grow_mut = |b: usize| grow(b);
+    let mut tick_mut = |w: usize| tick(w);
+    let (comp, left, right) = CompIndex::build(
+        &sup,
+        &binary,
+        Some(&memory),
+        &mut check_mut,
+        &mut grow_mut,
+        &mut tick_mut,
+        assembly.is_some(),
+    )?;
     let mut reflexive = Vec::new();
     if !ax.reflexive.is_empty() {
         check(memory.grow(n * size_of::<bool>()))?;
@@ -7226,7 +7899,6 @@ fn roles(
         inv,
         clash,
         linear: Vec::new(),
-        comp_fwd: FxHashMap::default(),
     };
     if !roles.clash.is_empty() {
         for r in 0..n as Role {
@@ -9567,6 +10239,648 @@ mod horn_subsumers_index_tests {
         assert!(
             run(true, true, &capped(both_peak)).is_ok(),
             "cap at exact combined peak ({both_peak}) must succeed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod comp_factoring_tests {
+    use super::*;
+    use crate::classify::{Classifier, Limits};
+    use crate::ofn_read;
+
+    /// Reference eager Cartesian composition builder mirroring the pre-factoring implementation.
+    struct EagerCompOracle {
+        sup: Vec<Vec<Role>>,
+        comp: FxHashMap<(Role, Role), Vec<Role>>,
+        left: Vec<bool>,
+        right: Vec<bool>,
+        empty: Vec<bool>,
+        linear: Vec<bool>,
+        comp_fwd: FxHashMap<(Role, Role), Vec<Role>>,
+    }
+
+    impl EagerCompOracle {
+        fn build(sup: &[Vec<Role>], binary: &[(Role, Role, Role)], empty: &[bool]) -> Self {
+            let n = sup.len();
+            let mut sub: Vec<Vec<Role>> = vec![Vec::new(); n];
+            for (r, ss) in sup.iter().enumerate() {
+                for &s in ss {
+                    sub[s as usize].push(r as Role);
+                }
+            }
+            let mut comp: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
+            let mut left = vec![false; n];
+            let mut right = vec![false; n];
+            for &(s1, s2, t) in binary {
+                for &r1 in &sub[s1 as usize] {
+                    left[r1 as usize] = true;
+                    for &r2 in &sub[s2 as usize] {
+                        right[r2 as usize] = true;
+                        comp.entry((r1, r2)).or_default().push(t);
+                    }
+                }
+            }
+            for v in comp.values_mut() {
+                let _ = minimal_roles(v, |r| sup[r as usize].as_slice(), |_| Ok::<(), ()>(()));
+            }
+            let mut oracle = Self {
+                sup: sup.to_vec(),
+                comp,
+                left,
+                right,
+                empty: empty.to_vec(),
+                linear: vec![false; n],
+                comp_fwd: FxHashMap::default(),
+            };
+            oracle.finish_chains();
+            oracle
+        }
+
+        fn sub(&self, r: Role, s: Role) -> bool {
+            r == s
+                || self
+                    .sup
+                    .get(r as usize)
+                    .is_some_and(|v| v.binary_search(&s).is_ok())
+        }
+
+        fn equiv(&self, r: Role, s: Role) -> bool {
+            self.sub(r, s) && self.sub(s, r)
+        }
+
+        fn comp_slice(&self, r1: Role, r2: Role) -> &[Role] {
+            if !self.left.get(r1 as usize).copied().unwrap_or(false) {
+                return &[];
+            }
+            self.comp.get(&(r1, r2)).map_or(&[], Vec::as_slice)
+        }
+
+        fn keeps_composed(&self, r1: Role, r2: Role, t: Role) -> bool {
+            self.right.get(t as usize).copied().unwrap_or(false)
+                && !(self.linear.get(t as usize).copied().unwrap_or(false)
+                    && self.equiv(r1, t)
+                    && self.equiv(r2, t))
+        }
+
+        fn finish_chains(&mut self) {
+            let n = self.sup.len();
+            let mut linear = vec![false; n];
+            let mut right_of: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
+            for t in 0..n as Role {
+                if self.right[t as usize] && self.comp_slice(t, t).contains(&t) {
+                    right_of.insert(t, Vec::new());
+                }
+            }
+            if !right_of.is_empty() {
+                for (&(s, b), v) in &self.comp {
+                    if let Some(l) = right_of.get_mut(&b)
+                        && !v.is_empty()
+                        && self.left[s as usize]
+                    {
+                        l.push(s);
+                    }
+                }
+            }
+            for (&t, lefts) in &right_of {
+                let class: Vec<Role> = self.sup[t as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&s| self.sub(s, t))
+                    .collect();
+                let tt = self.comp_slice(t, t).to_vec();
+                let uniform = class.iter().all(|&a| {
+                    class
+                        .iter()
+                        .all(|&b| self.comp_slice(a, b) == tt.as_slice())
+                });
+                let covered = lefts.iter().all(|&s| {
+                    let st = self.comp_slice(s, t);
+                    class.iter().all(|&a| self.comp_slice(s, a) == st)
+                        && st
+                            .iter()
+                            .all(|w| st.iter().any(|&u| self.comp_slice(u, t).contains(w)))
+                });
+                linear[t as usize] = uniform && covered;
+            }
+            self.linear = linear;
+            self.rebuild_comp_fwd();
+        }
+
+        fn rebuild_comp_fwd(&mut self) {
+            let mut comp_fwd: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
+            for (&(r1, r2), v) in &self.comp {
+                let kept: Vec<Role> = v
+                    .iter()
+                    .flat_map(|&t| {
+                        let fwd = self.keeps_composed(r1, r2, t).then_some(t);
+                        let bottom = self
+                            .empty
+                            .get(t as usize)
+                            .copied()
+                            .unwrap_or(false)
+                            .then_some(NO_ROLE);
+                        fwd.into_iter().chain(bottom)
+                    })
+                    .collect();
+                if !kept.is_empty() {
+                    comp_fwd.insert((r1, r2), kept);
+                }
+            }
+            self.comp_fwd = comp_fwd;
+        }
+
+        fn comp_fwd_slice(&self, r1: Role, r2: Role) -> &[Role] {
+            if !self.left.get(r1 as usize).copied().unwrap_or(false) {
+                return &[];
+            }
+            self.comp_fwd.get(&(r1, r2)).map_or(&[], Vec::as_slice)
+        }
+
+        fn without_linear(&mut self) {
+            self.linear.fill(false);
+            self.rebuild_comp_fwd();
+        }
+
+        /// Deferred-watch backward reachability from role `s` over `sub_of` + concrete `comp`.
+        fn defer_reached(&self, s: Role) -> Vec<Role> {
+            let n = self.sup.len();
+            let mut sub_of: Vec<Vec<Role>> = vec![Vec::new(); n];
+            for (r, ss) in self.sup.iter().enumerate() {
+                for &u in ss {
+                    sub_of[u as usize].push(r as Role);
+                }
+            }
+            let mut comp_into: Vec<Vec<Role>> = vec![Vec::new(); n];
+            for (&(_, r2), ts) in &self.comp {
+                for &t in ts {
+                    comp_into[t as usize].push(r2);
+                }
+            }
+            for v in &mut comp_into {
+                v.sort_unstable();
+                v.dedup();
+            }
+            reach_from(s, n, &sub_of, &comp_into)
+        }
+    }
+
+    fn reach_from(s: Role, n: usize, sub_of: &[Vec<Role>], comp_into: &[Vec<Role>]) -> Vec<Role> {
+        let mut seen = vec![false; n];
+        let mut stack = vec![s];
+        let mut out = Vec::new();
+        seen[s as usize] = true;
+        while let Some(x) = stack.pop() {
+            out.push(x);
+            for &r in &sub_of[x as usize] {
+                if !seen[r as usize] {
+                    seen[r as usize] = true;
+                    stack.push(r);
+                }
+            }
+            for &r in &comp_into[x as usize] {
+                if !seen[r as usize] {
+                    seen[r as usize] = true;
+                    stack.push(r);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn factored_defer_reached(roles: &Roles, s: Role) -> Vec<Role> {
+        let n = roles.sup.len();
+        let mut sub_of: Vec<Vec<Role>> = vec![Vec::new(); n];
+        for (r, ss) in roles.sup.iter().enumerate() {
+            for &u in ss {
+                sub_of[u as usize].push(r as Role);
+            }
+        }
+        let mut comp_into: Vec<Vec<Role>> = vec![Vec::new(); n];
+        for row in roles.comp.rows() {
+            for &t in &row.targets {
+                comp_into[t as usize].push(row.right);
+            }
+        }
+        for v in &mut comp_into {
+            v.sort_unstable();
+            v.dedup();
+        }
+        reach_from(s, n, &sub_of, &comp_into)
+    }
+
+    fn sup_closure(n: usize, edges: &[(Role, Role)]) -> Vec<Vec<Role>> {
+        let mut direct: Vec<Vec<Role>> = vec![Vec::new(); n];
+        for &(a, b) in edges {
+            direct[a as usize].push(b);
+        }
+        let mut sup = Vec::with_capacity(n);
+        for r in 0..n as Role {
+            let mut seen = vec![false; n];
+            let mut q = vec![r];
+            seen[r as usize] = true;
+            let mut i = 0;
+            while i < q.len() {
+                for &s in &direct[q[i] as usize] {
+                    if !seen[s as usize] {
+                        seen[s as usize] = true;
+                        q.push(s);
+                    }
+                }
+                i += 1;
+            }
+            q.sort_unstable();
+            sup.push(q);
+        }
+        sup
+    }
+
+    fn assert_oracle_parity(
+        sup: &[Vec<Role>],
+        binary: &[(Role, Role, Role)],
+        empty: &[bool],
+        inv: &[Role],
+        label: &str,
+    ) {
+        let n = sup.len();
+        let (comp, left, right) = CompIndex::build(
+            sup,
+            binary,
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let mut roles = Roles {
+            sup: sup.to_vec(),
+            comp,
+            left,
+            right,
+            empty: empty.to_vec(),
+            any_empty: empty.contains(&true),
+            inv: inv.to_vec(),
+            ..Roles::default()
+        };
+        roles.finish_chains(|_| Ok::<(), ()>(())).unwrap();
+        let mut oracle = EagerCompOracle::build(sup, binary, empty);
+
+        assert_eq!(roles.left, oracle.left, "{label}: left flags");
+        assert_eq!(roles.right, oracle.right, "{label}: right flags");
+        assert_eq!(roles.linear, oracle.linear, "{label}: linear flags");
+        for x in 0..n as Role {
+            for y in 0..n as Role {
+                assert_eq!(
+                    roles.comp_vec(x, y),
+                    oracle.comp_slice(x, y),
+                    "{label}: comp({x}, {y})"
+                );
+                assert_eq!(
+                    roles.comp_fwd_vec(x, y),
+                    oracle.comp_fwd_slice(x, y),
+                    "{label}: comp_fwd({x}, {y})"
+                );
+                for t in 0..n as Role {
+                    assert_eq!(
+                        roles.keeps_composed(x, y, t),
+                        oracle.keeps_composed(x, y, t),
+                        "{label}: keeps_composed({x}, {y}, {t})"
+                    );
+                }
+            }
+        }
+        // Deferred watch reachability parity for every watched role.
+        for s in 0..n as Role {
+            assert_eq!(
+                factored_defer_reached(&roles, s),
+                oracle.defer_reached(s),
+                "{label}: defer_reached({s})"
+            );
+        }
+        // Uncounted roles parity across every single-role at-most mask.
+        for m in 0..n as Role {
+            let got = uncounted_roles(&roles, |s| s == m, true, &|| false).unwrap();
+            // Oracle uncounted_roles: same role pass + check all oracle.comp values.
+            let mut exp: Vec<bool> = (0..n as Role)
+                .map(|r| match roles.inv(r) {
+                    Some(i) => !(i == m || sup[i as usize].contains(&m)),
+                    None => true,
+                })
+                .collect();
+            let counts_back = |t: Role| !exp.get(t as usize).copied().unwrap_or(false);
+            if oracle
+                .comp
+                .values()
+                .any(|v| v.iter().any(|&t| counts_back(t)))
+            {
+                exp.clear();
+            }
+            assert_eq!(got, exp, "{label}: uncounted_roles(atmost={m})");
+        }
+        // `without_linear` parity.
+        roles.without_linear();
+        oracle.without_linear();
+        assert_eq!(roles.linear, oracle.linear, "{label}: without_linear flags");
+        for x in 0..n as Role {
+            for y in 0..n as Role {
+                assert_eq!(
+                    roles.comp_fwd_vec(x, y),
+                    oracle.comp_fwd_slice(x, y),
+                    "{label}: without_linear comp_fwd({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn factored_matches_eager_oracle_on_cyclic_diamond_and_equivalent_hierarchies() {
+        // 1. Cyclic equivalence classes + diamond hierarchy + multi-row matches + empty target.
+        // Roles: 0 ~ 1 (cycle), 2 ⊑ 0, 2 ⊑ 3 (diamond), 3 ⊑ 4, 5 ~ 6 (cycle), 7 ⊑ 5,
+        //        8 ⊑ 9 (target dominance: 8 strictly under 9), 10 = empty target, 11 = unused.
+        let sup = sup_closure(
+            12,
+            &[
+                (0, 1),
+                (1, 0),
+                (2, 0),
+                (2, 3),
+                (3, 4),
+                (5, 6),
+                (6, 5),
+                (7, 5),
+                (8, 9),
+            ],
+        );
+        let binary = vec![
+            (0, 0, 0),  // transitive on cycle {0, 1}
+            (1, 1, 1),  // equivalent target (should keep smaller ID 0)
+            (0, 5, 9),  // weaker target 9
+            (3, 6, 8),  // stronger target 8 on overlapping diamond (2, 7) -> min({8, 9}) = [8]
+            (4, 5, 10), // empty target 10
+            (4, 0, 4),  // left-linear into 4
+            (5, 5, 5),  // transitive on cycle {5, 6}
+        ];
+        let mut empty = vec![false; 12];
+        empty[10] = true;
+        let inv = vec![1, 0, 3, 2, 4, 6, 5, 7, 9, 8, 10, NO_ROLE];
+        assert_oracle_parity(&sup, &binary, &empty, &inv, "cyclic_diamond");
+
+        // 2. Non-linear transitive role: s ∘ t ⊑ w where w ∘ t does NOT yield w.
+        let sup2 = sup_closure(6, &[(0, 1), (2, 3)]);
+        let binary2 = vec![
+            (1, 1, 1), // transitive t = 1
+            (3, 1, 4), // s=3 composed with t=1 yields 4, and (4, 1) has no rule -> 1 is NOT linear
+            (2, 0, 5),
+        ];
+        let empty2 = vec![false; 6];
+        let inv2 = vec![NO_ROLE; 6];
+        assert_oracle_parity(&sup2, &binary2, &empty2, &inv2, "non_linear");
+
+        // 3. Full vs. selected Horn chains (`select_chains`) parity against eager selection.
+        let sup3 = sup_closure(
+            8,
+            &[
+                (0, 2), // sub_reg ⊑ reg
+                (1, 3), // sub_reg_i ⊑ reg_i
+                (4, 6), // sub_part ⊑ part
+                (5, 7), // sub_part_i ⊑ part_i
+            ],
+        );
+        let inv3 = vec![1, 0, 3, 2, 5, 4, 7, 6];
+        let told_chains = vec![
+            (vec![2, 6], 2), // reg ∘ part ⊑ reg (left-linear, part letter-closed)
+            (vec![6, 6], 6), // part transitive
+        ];
+        let mut full_binary = Vec::new();
+        for (ops, t) in &told_chains {
+            full_binary.push((ops[0], ops[1], *t));
+            let m0 = inv3[ops[1] as usize];
+            let m1 = inv3[ops[0] as usize];
+            let mt = inv3[*t as usize];
+            full_binary.push((m0, m1, mt));
+        }
+        assert_oracle_parity(&sup3, &full_binary, &[false; 8], &inv3, "horn_full");
+
+        let (full_comp, full_left, full_right) = CompIndex::build(
+            &sup3,
+            &full_binary,
+            None,
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            &mut |_| Ok::<(), ()>(()),
+            false,
+        )
+        .unwrap();
+        let full_roles = Roles {
+            sup: sup3.clone(),
+            comp: full_comp,
+            left: full_left,
+            right: full_right,
+            empty: vec![false; 8],
+            inv: inv3.clone(),
+            ..Roles::default()
+        };
+        let sel = select_chains(&full_roles, &told_chains, &[2]);
+        assert_eq!(sel.composed, vec![2]);
+        // Only reg ∘ part ⊑ reg is selected (not part ∘ part ⊑ part).
+        let sel_binary = vec![(2, 6, 2)];
+        let mut sel_roles = Roles {
+            sup: sup3.clone(),
+            comp: sel.comp,
+            left: sel.left,
+            right: sel.right,
+            empty: vec![false; 8],
+            inv: inv3.clone(),
+            ..Roles::default()
+        };
+        sel_roles.finish_chains(|_| Ok::<(), ()>(())).unwrap();
+        let sel_oracle = EagerCompOracle::build(&sup3, &sel_binary, &[false; 8]);
+        assert_eq!(sel_roles.left, sel_oracle.left);
+        assert_eq!(sel_roles.right, sel_oracle.right);
+        assert_eq!(sel_roles.linear, sel_oracle.linear);
+        for x in 0..8 as Role {
+            for y in 0..8 as Role {
+                assert_eq!(sel_roles.comp_vec(x, y), sel_oracle.comp_slice(x, y));
+                assert_eq!(
+                    sel_roles.comp_fwd_vec(x, y),
+                    sel_oracle.comp_fwd_slice(x, y)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_el_same_tables_and_diff_parity() {
+        let parse = |body: &str| {
+            ofn_read::parse(&format!("Prefix(:=<http://ex.org/>)\nOntology(\n{body}\n)"))
+                .unwrap()
+                .axioms
+        };
+        let limits = Limits::default();
+
+        // Base: L1 ⊑ L, R1 ⊑ R, L ∘ R ⊑ T_old, A ⊑ ∃L1.∃R1.B, ∃T_old.B ⊑ C, ∃T_strong.B ⊑ D.
+        let base_body = "
+            SubObjectPropertyOf(:L1 :L)
+            SubObjectPropertyOf(:R1 :R)
+            SubObjectPropertyOf(:T_strong :T_old)
+            TransitiveObjectProperty(:P)
+            SubClassOf(:A ObjectSomeValuesFrom(:L1 ObjectSomeValuesFrom(:R1 :B)))
+            SubClassOf(ObjectSomeValuesFrom(:T_old :B) :C)
+            SubClassOf(ObjectSomeValuesFrom(:T_strong :B) :D)
+            SubClassOf(:X ObjectSomeValuesFrom(:P ObjectSomeValuesFrom(:P :Y)))
+            SubClassOf(ObjectSomeValuesFrom(:P :Y) :Z)
+        ";
+        let add_chain = parse("SubObjectPropertyOf(ObjectPropertyChain(:L :R) :T_old)");
+        let add_stronger = parse("SubObjectPropertyOf(ObjectPropertyChain(:L :R) :T_strong)");
+        let add_redundant = parse("SubObjectPropertyOf(ObjectPropertyChain(:L1 :R1) :T_old)");
+        let break_linear = parse(
+            "SubObjectPropertyOf(ObjectPropertyChain(:S :P) :W)
+             SubClassOf(:U ObjectSomeValuesFrom(:S ObjectSomeValuesFrom(:P ObjectSomeValuesFrom(:P :Y))))
+             SubClassOf(ObjectSomeValuesFrom(:W :Y) :V)",
+        );
+
+        let base = parse(base_body);
+        let mut inc = Classifier::of(&base);
+        let r0 = inc.classify(&limits).unwrap();
+        assert_eq!(
+            r0.taxonomy,
+            Classifier::of(&base).classify(&limits).unwrap().taxonomy
+        );
+
+        // 1. Add chain L ∘ R ⊑ T_old (incremental diff adds composition).
+        inc.add(&add_chain);
+        let r1 = inc.classify(&limits).unwrap();
+        let mut all = base.clone();
+        all.extend(add_chain.iter().cloned());
+        assert_eq!(
+            r1.taxonomy,
+            Classifier::of(&all).classify(&limits).unwrap().taxonomy
+        );
+
+        let build_ix = |axioms: &[Axiom], it: &mut Interner| -> Index {
+            let mut ax = Axioms::default();
+            for a in axioms {
+                assert!(normalize(&a.kind, it, &mut ax).is_none());
+            }
+            Index::build(&ax, it, None, &|| false).unwrap()
+        };
+
+        // 2. Add redundant chain L1 ∘ R1 ⊑ T_old (same resolved slices -> same_tables true).
+        {
+            let mut all_red = all.clone();
+            all_red.extend(add_redundant.iter().cloned());
+            let mut it = Interner::new();
+            let ix1 = build_ix(&all, &mut it);
+            let ix2 = build_ix(&all_red, &mut it);
+            assert!(
+                ix2.same_tables(&ix1),
+                "redundant chain yielding identical minimal slices must satisfy same_tables"
+            );
+        }
+
+        // 3. Add stronger target L ∘ R ⊑ T_strong (drops T_old from minimal targets -> fallback).
+        {
+            let mut all_strong = all.clone();
+            all_strong.extend(add_stronger.iter().cloned());
+            let mut it = Interner::new();
+            let ix1 = build_ix(&all, &mut it);
+            let ix2 = build_ix(&all_strong, &mut it);
+            assert!(
+                !ix2.same_tables(&ix1),
+                "stronger target changes composition table"
+            );
+        }
+        inc.add(&add_stronger);
+        all.extend(add_stronger.iter().cloned());
+        let r2 = inc.classify(&limits).unwrap();
+        assert_eq!(
+            r2.taxonomy,
+            Classifier::of(&all).classify(&limits).unwrap().taxonomy
+        );
+
+        // 4. Break linearity on :P (linear: true -> false) and verify exact keeps_composed seeding.
+        inc.add(&break_linear);
+        all.extend(break_linear.iter().cloned());
+        let r3 = inc.classify(&limits).unwrap();
+        assert_eq!(
+            r3.taxonomy,
+            Classifier::of(&all).classify(&limits).unwrap().taxonomy
+        );
+
+        // 5. Remove stronger target and chain, verifying clean rollback to base.
+        inc.remove(&add_stronger);
+        inc.remove(&add_chain);
+        let removed_all: Vec<Axiom> = all
+            .into_iter()
+            .filter(|a| !add_stronger.contains(a) && !add_chain.contains(a))
+            .collect();
+        let r4 = inc.classify(&limits).unwrap();
+        assert_eq!(
+            r4.taxonomy,
+            Classifier::of(&removed_all)
+                .classify(&limits)
+                .unwrap()
+                .taxonomy
+        );
+    }
+
+    #[test]
+    fn wide_fan_sparse_abox_stays_linear() {
+        let build_and_measure = |n: usize| -> (usize, usize, usize) {
+            let mut body = String::from(
+                "Prefix(:=<http://ex.org/>)\nOntology(\n\
+                 SubObjectPropertyOf(ObjectPropertyChain(:L :R) :T)\n\
+                 SubClassOf(:A ObjectSomeValuesFrom(:L0 ObjectSomeValuesFrom(:R0 :B)))\n\
+                 SubClassOf(ObjectSomeValuesFrom(:T :B) :C)\n",
+            );
+            for i in 0..n {
+                body.push_str(&format!("SubObjectPropertyOf(:L{i} :L)\n"));
+                body.push_str(&format!("SubObjectPropertyOf(:R{i} :R)\n"));
+            }
+            body.push(')');
+            let doc = ofn_read::parse(&body).unwrap();
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            for a in &doc.axioms {
+                assert!(normalize(&a.kind, &mut it, &mut ax).is_none());
+            }
+            let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+            assert_eq!(ix.roles.comp.rows().len(), 1);
+            let res = Classifier::of(&doc.axioms)
+                .classify(&Limits::default())
+                .unwrap();
+            let a = Class(crate::model::Iri::new("http://ex.org/A").unwrap());
+            let c = Class(crate::model::Iri::new("http://ex.org/C").unwrap());
+            assert!(
+                res.taxonomy.is_subclass(&a, &c),
+                "n={n}: A ⊑ C must be derived"
+            );
+            (
+                ix.roles.comp.logical_bytes(),
+                ix.roles.logical_bytes(),
+                ix.roles.comp.rows().len(),
+            )
+        };
+
+        let (comp_n, roles_n, rows_n) = build_and_measure(250);
+        let (comp_2n, roles_2n, rows_2n) = build_and_measure(500);
+        assert_eq!(rows_n, 1);
+        assert_eq!(rows_2n, 1);
+        // Linear growth: doubling n must grow by ~2x, never ~4x (O(n^2)).
+        assert!(
+            comp_2n * 10 <= comp_n * 25,
+            "CompIndex logical bytes grew super-linearly: n=250 -> {comp_n} B, n=500 -> {comp_2n} B"
+        );
+        assert!(
+            roles_2n * 10 <= roles_n * 25,
+            "Roles logical bytes grew super-linearly: n=250 -> {roles_n} B, n=500 -> {roles_2n} B"
+        );
+        // An eager 500x500 table would exceed 10 MiB; factored stays under 32 KiB.
+        assert!(
+            comp_2n < 32 * 1024,
+            "factored CompIndex at n=500 should be < 32 KiB, got {comp_2n} B"
         );
     }
 }

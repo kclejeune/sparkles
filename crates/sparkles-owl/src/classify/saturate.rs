@@ -26,7 +26,7 @@ use super::dl_root;
 use super::dl_rules;
 use super::horn::HornIx;
 use super::horn_rules;
-use super::index::{BOTTOM, Ex, Index, NO_ROLE, Node, Role, TOP};
+use super::index::{BOTTOM, CompScratch, Ex, Index, NO_ROLE, Node, Role, TOP};
 use super::unwinds;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2958,6 +2958,8 @@ struct Marks {
     /// the targets of consecutive forward links by one role, which take the same
     /// backward links
     dests: Vec<Ex>,
+    /// reusable scratch for factored role-composition lookups and forward messages
+    comp: CompScratch,
 }
 
 /// The products of one group of a context's links that a flush builds at a time, so that
@@ -4692,17 +4694,13 @@ impl<'a> Run<'a> {
                     }
                     // a left-linear composition keeps no forward link (roadmap item 956)
                     if r1_left && !fwds.is_empty() {
-                        let mut last_r2: Option<(Role, &[Role])> = None;
+                        let mut last_r2: Option<Role> = None;
                         for &(r2, f) in fwds {
-                            let comp = match last_r2 {
-                                Some((prev, slice)) if prev == r2 => slice,
-                                _ => {
-                                    let slice = roles.comp_fwd(r1, r2);
-                                    last_r2 = Some((r2, slice));
-                                    slice
-                                }
-                            };
-                            let mut rem = comp;
+                            if last_r2 != Some(r2) {
+                                roles.comp_fwd_into(r1, r2, &mut marks.comp);
+                                last_r2 = Some(r2);
+                            }
+                            let mut rem = marks.comp.fwd.as_slice();
                             while !rem.is_empty() {
                                 let space = RUN_CHUNK - marks.run.len();
                                 let take = rem.len().min(space);
@@ -4760,7 +4758,7 @@ impl<'a> Run<'a> {
                         if sources.is_empty() {
                             continue;
                         }
-                        for &t in roles.comp(*r1, r2) {
+                        for &t in roles.comp_with(*r1, r2, &mut marks.comp) {
                             let mut rem = sources;
                             while !rem.is_empty() {
                                 let space = RUN_CHUNK - marks.run.len();
@@ -6882,8 +6880,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                     }
                 }
                 if roles.left.get(r as usize).copied().unwrap_or(false) {
+                    let mut comp_scratch = CompScratch::default();
                     for &(r2, f) in &st.fwd.list {
-                        for &t in roles.comp(r, r2) {
+                        for &t in roles.comp_with(r, r2, &mut comp_scratch) {
                             compose(roles, e, t, f, roles.keeps_composed(r, r2, t), out);
                         }
                     }
@@ -6918,8 +6917,9 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                 return false;
             }
             if !out.defer() {
+                let mut comp_scratch = CompScratch::default();
                 for (r1, srcs) in &st.back {
-                    for &t in roles.comp(*r1, r2) {
+                    for &t in roles.comp_with(*r1, r2, &mut comp_scratch) {
                         let fwd = roles.keeps_composed(*r1, r2, t);
                         for &e in &srcs.list {
                             compose(roles, e, t, f, fwd, out);
@@ -6956,14 +6956,15 @@ fn apply_rules_owned<S: Sink, R: Rules>(
             let r_left = roles.left.get(r as usize).copied().unwrap_or(false);
             let r_right = roles.right.get(r as usize).copied().unwrap_or(false);
             if r_left || r_right {
+                let mut comp_scratch = CompScratch::default();
                 for &l in &st.loops {
                     if r_right {
-                        for &t in roles.comp(l, r) {
+                        for &t in roles.comp_with(l, r, &mut comp_scratch) {
                             out.me(Concl::Loop(t));
                         }
                     }
                     if r_left {
-                        for &t in roles.comp(r, l) {
+                        for &t in roles.comp_with(r, l, &mut comp_scratch) {
                             out.me(Concl::Loop(t));
                         }
                     }

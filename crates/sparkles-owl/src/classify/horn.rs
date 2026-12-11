@@ -541,7 +541,7 @@ impl HornIx {
 pub fn defer_scratch(nodes: usize, roles: &super::index::Roles) -> usize {
     let role_count = roles.sup.len();
     let sup_edges: usize = roles.sup.iter().map(Vec::len).sum();
-    let comp_edges: usize = roles.comp.values().map(Vec::len).sum();
+    let comp_edges: usize = roles.comp.edge_count();
     nodes
         .saturating_mul(10 * 4 + 3)
         .saturating_add(role_count.saturating_mul(
@@ -1382,12 +1382,12 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
         }
         let mut comp_into: Vec<Vec<Role>> = vec![Vec::new(); count];
-        for (&(_, r2), ts) in &roles.comp {
-            if tick(1 + ts.len()) {
+        for row in roles.comp.rows() {
+            if tick(1 + row.targets.len()) {
                 return;
             }
-            for &t in ts {
-                comp_into[t as usize].push(r2);
+            for &t in &row.targets {
+                comp_into[t as usize].push(row.right);
             }
         }
         for v in &mut comp_into {
