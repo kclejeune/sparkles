@@ -270,6 +270,14 @@ pub struct DlIx {
     /// can hold over a successor term: the roles of the existential restrictions, the
     /// qualified roles they give, and their inverses once a predecessor can be counted
     carry: Vec<bool>,
+    /// with counting and no root, for each ordinary role `r < base`, whether `r` is isolated
+    /// (under subroles, superroles, and inverses) from every counting, qualification,
+    /// self-count, and minimum-witness inequality interface so cautious virtual
+    /// universal-over-Skolem premises remain sound on `r`; empty when `!counting` or rooted
+    virt_univ_safe: Vec<bool>,
+    /// whether at least one ordinary role is safe for virtual universal-over-Skolem premises
+    /// in a counting unrooted run
+    virt_univ_safe_any: bool,
     /// in a rooted run, the context of the root, which has the empty core
     pub root: Option<Ex>,
     /// in a rooted run, each constant with its singleton class `N_u`, by constant
@@ -824,6 +832,10 @@ impl DlIx {
         // pre-admitted and polled against the caller's memory and cancellation bounds.
         if d.counting {
             d.carry = d.carried(ix, &roles);
+            if d.root.is_none() {
+                d.virt_univ_safe = d.compute_virt_univ_safe(ix);
+                d.virt_univ_safe_any = d.virt_univ_safe.iter().any(|&safe| safe);
+            }
         }
         d
     }
@@ -1413,6 +1425,7 @@ impl DlIx {
                 .rdis
                 .same_groups_with_stop(&old.rdis, &mut ticks, stop)?
             || !slice_eq_poll(&self.carry, &old.carry, &mut ticks, stop)?
+            || !slice_eq_poll(&self.virt_univ_safe, &old.virt_univ_safe, &mut ticks, stop)?
             || !slice_eq_poll(&self.self_quals, &old.self_quals, &mut ticks, stop)?
             || !slice_eq_poll(&self.self_atoms, &old.self_atoms, &mut ticks, stop)?
             || !slice_eq_poll(&self.self_rows, &old.self_rows, &mut ticks, stop)?
@@ -1658,11 +1671,135 @@ impl DlIx {
         }
     }
 
+    /// Computes the per-role safety mask for cautious unrooted virtual universal-over-Skolem
+    /// premises when `self.counting == true`. Any ordinary role participating in `atmosts`,
+    /// `lazy`, `quals`, `self_of`, `self_quals`, or `ne_of` witnesses — together with its
+    /// entire connected component under subroles, superroles, and inverses — is marked unsafe
+    /// so every counted, qualified, or equality-participating role and Skolem function stays
+    /// strictly on the eager path.
+    fn compute_virt_univ_safe(&self, ix: &Index) -> Vec<bool> {
+        let n = ix.roles.sup.len();
+        let mut unsafe_role = vec![false; n];
+        let mark = |r: Role, unsafe_role: &mut [bool]| {
+            if (r as usize) < n {
+                unsafe_role[r as usize] = true;
+            }
+            if let Some(inv) = ix.roles.inv(r)
+                && (inv as usize) < n
+            {
+                unsafe_role[inv as usize] = true;
+            }
+        };
+        let mark_maybe_qual = |q: Role, unsafe_role: &mut [bool]| {
+            let base = if q < self.base {
+                Some(q)
+            } else {
+                self.quals
+                    .get(((q - self.base) / 2) as usize)
+                    .map(|&(r, _)| r)
+            };
+            if let Some(r) = base {
+                mark(r, unsafe_role);
+            }
+        };
+        for &(_, _, q) in &self.atmosts {
+            mark_maybe_qual(q, &mut unsafe_role);
+        }
+        for &(_, _, q, _) in &self.lazy {
+            mark_maybe_qual(q, &mut unsafe_role);
+        }
+        for &(r, _) in &self.quals {
+            mark(r, &mut unsafe_role);
+        }
+        for &q in self.self_of.keys() {
+            mark_maybe_qual(q, &mut unsafe_role);
+        }
+        for &(r, _, _) in &self.self_quals {
+            mark(r, &mut unsafe_role);
+        }
+        for es in self.ne_of.values() {
+            for &e in es {
+                if let Some(r) = role_of(ix, e) {
+                    mark(r, &mut unsafe_role);
+                }
+            }
+        }
+        loop {
+            let mut changed = false;
+            for s in 0..n {
+                let sups = ix.roles.sup.get(s).map_or(&[][..], Vec::as_slice);
+                if unsafe_role[s] {
+                    if let Some(inv) = ix.roles.inv(s as Role)
+                        && (inv as usize) < n
+                        && !unsafe_role[inv as usize]
+                    {
+                        unsafe_role[inv as usize] = true;
+                        changed = true;
+                    }
+                    for &t in sups {
+                        if (t as usize) < n && !unsafe_role[t as usize] {
+                            unsafe_role[t as usize] = true;
+                            changed = true;
+                        }
+                    }
+                } else if ix
+                    .roles
+                    .inv(s as Role)
+                    .is_some_and(|inv| (inv as usize) < n && unsafe_role[inv as usize])
+                    || sups
+                        .iter()
+                        .any(|&t| (t as usize) < n && unsafe_role[t as usize])
+                {
+                    unsafe_role[s] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for b in &mut unsafe_role {
+            *b = !*b;
+        }
+        unsafe_role
+    }
+
     /// With counting, whether a role literal below t can hold over a successor term, so
     /// that a clause with the body atom `t(y, x)` can meet a predecessor.
     #[inline]
     pub(super) fn carries(&self, t: Role) -> bool {
         !self.counting || self.carry.get(t as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether at least one ordinary role is safe for virtual universal-over-Skolem premises
+    /// in a counting unrooted run.
+    #[inline]
+    pub(super) fn has_virt_univ_safe_role(&self) -> bool {
+        self.virt_univ_safe_any
+    }
+
+    /// Whether role `r` is safe for virtual universal-over-Skolem premises: always true for
+    /// ordinary roles when `!self.counting`, and true under `self.counting` only when `r` is
+    /// isolated from every counting, qualification, self-count, and minimum-witness inequality
+    /// interface under subroles, superroles, and inverses.
+    #[inline]
+    pub(super) fn virt_univ_role_safe(&self, r: Role) -> bool {
+        r < self.base
+            && (!self.counting
+                || self
+                    .virt_univ_safe
+                    .get(r as usize)
+                    .copied()
+                    .unwrap_or(false))
+    }
+
+    /// Whether existential Skolem function `f` is safe for virtual universal-over-Skolem
+    /// premises. Under `self.counting`, `f`'s existential role must satisfy
+    /// [`DlIx::virt_univ_role_safe`], guaranteeing `f` never participates in `Eq`/`Ne`
+    /// merging, `known`/`again` certificates, or multi-role counting `Pred` expansion.
+    #[inline]
+    pub(super) fn virt_univ_fun_safe(&self, ix: &Index, f: Ex) -> bool {
+        !self.counting || role_of(ix, f).is_some_and(|r| self.virt_univ_role_safe(r))
     }
 
     #[inline]
@@ -1695,6 +1832,7 @@ impl DlIx {
             + self.rdis.bytes_poll(tick)?
             + self.irreflexive.capacity()
             + self.carry.capacity()
+            + self.virt_univ_safe.capacity()
             + self.consts.capacity() * 8
             + self.nom.as_deref().map_or(0, NomIx::bytes)
             + table_bytes(self.ne_of.capacity(), 32)
@@ -1810,6 +1948,7 @@ impl DlIx {
             + self.rdis.logical_bytes()
             + self.irreflexive.len()
             + self.carry.len()
+            + self.virt_univ_safe.len()
             + self.consts.len() * 8
             + self.nom.as_deref().map_or(0, NomIx::bytes)
             + self.top_pure_univ.len() * 4
@@ -2480,7 +2619,7 @@ pub struct DlRun {
     /// charged to the work bound for their reads. They are part of [`DlRun::work`], and
     /// the conclusions the run derived are the work less this count.
     guard_work: AtomicUsize,
-    /// Disables cautious non-counting unrooted virtual universal-over-Skolem premises when
+    /// Disables cautious unrooted virtual universal-over-Skolem premises when
     /// `true` (used by tests to compare virtual vs eager parity and by
     /// `SPARKLES_DL_VIRT_UNIV=0`).
     pub(super) no_virt_univ: bool,
@@ -3397,7 +3536,7 @@ pub struct DlSt {
     /// and wait for the context's units before they make their witnesses, since a minimum
     /// that entails one of them makes its own; [`flush`] releases them
     pending: Vec<Ex>,
-    /// cautious non-counting unrooted virtual universal-over-Skolem state, allocated lazily
+    /// cautious unrooted virtual universal-over-Skolem state, allocated lazily
     /// on first virtual holder, edge, or `Pred` demand
     virt: Option<Box<VirtUniv>>,
 }
@@ -3905,8 +4044,8 @@ enum VirtReplay {
     },
 }
 
-/// Per-context factored index and demand-replay state for cautious non-counting unrooted
-/// virtual universal-over-Skolem premises.
+/// Per-context factored index and demand-replay state for cautious unrooted virtual
+/// universal-over-Skolem premises.
 #[derive(Default, Clone)]
 struct VirtUniv {
     /// Eligible universal holders keyed by `(role, filler)`.
@@ -5072,11 +5211,15 @@ fn for_each_partner_rf_metered<S: Sink>(
     Ok(true)
 }
 
-/// Whether cautious, non-counting, unrooted virtual universal-over-Skolem premises are active
-/// for this run.
+/// Whether cautious unrooted virtual universal-over-Skolem premises are active for this run.
+/// Under `dx.counting`, only roles passing [`DlIx::virt_univ_role_safe`] (and their Skolem
+/// functions) use virtual universals; counted/equality-participating roles stay eager.
 #[inline]
 fn virt_univ_enabled<S: Sink + ?Sized>(dx: &DlIx, out: &S) -> bool {
-    !out.dl().no_virt_univ && !out.dl().eager && !dx.counting && dx.root.is_none()
+    !out.dl().no_virt_univ
+        && !out.dl().eager
+        && dx.root.is_none()
+        && (!dx.counting || dx.has_virt_univ_safe_role())
 }
 
 /// Finishes a virtual-universal [`Meter`], carrying any remainder into [`DlRun::virt_reads`]
@@ -5988,7 +6131,8 @@ fn for_each_virt_f_partner_metered<S: Sink>(
 }
 
 /// Visits every materialized and virtual partner premise for `l` over `f(x)` in a cautious
-/// non-counting unrooted run, billing every raw posting read to `meter`.
+/// unrooted run (for a non-counted/safe Skolem function when `dx.counting`), billing every
+/// raw posting read to `meter`.
 /// Callback receives `(body1, body2, head, without, is_virtual)`.
 #[allow(clippy::too_many_arguments)]
 fn for_each_partner_succ_virt_metered<S: Sink>(
@@ -12486,6 +12630,20 @@ fn on_rl<S: Sink>(
     {
         return false;
     }
+    on_rl_rdis(ix, st, f, s, prem, found, guard)
+}
+
+/// Role-disjointness clash checks for a new premise `prem` of `s(x, f(x))`.
+fn on_rl_rdis<S: Sink>(
+    ix: &Index,
+    st: &State,
+    f: Ex,
+    s: Role,
+    prem: &Side,
+    found: &mut Found,
+    guard: &mut Guard<'_, S>,
+) -> bool {
+    let dx = dix(ix);
     found.rule = "rdis";
     if !dx.rdis.is_empty() && dx.rdis.participates(s) {
         let meter = Meter::checks();
@@ -13081,7 +13239,7 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
             return;
         }
         // over the successors
-        if use_virt {
+        if use_virt && dx.virt_univ_role_safe(t) {
             if c != TOP && t < dx.base && dx.reaches(t) && dx.carries(t) {
                 if c == BOTTOM {
                     if !virt_record_ineligible_holder(st, t, c, None, &mut found_guard)
@@ -13202,7 +13360,7 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
     if let Node::Exist(r, _) = h.node
         && into_nominal(ix, d).is_none()
     {
-        if use_virt {
+        if use_virt && dx.virt_univ_role_safe(r) {
             let v1 = h.succ;
             let v2 = dl(st).and_then(|x| x.edge_target(d)).filter(|&w| w != v1);
             if !virt_on_edge(
@@ -13216,6 +13374,10 @@ pub fn sub<S: Sink>(ix: &Index, me: Ex, st: &mut State, d: Ex, out: &mut S) {
                 &mut found,
                 &mut found_guard,
             ) {
+                return;
+            }
+            if dx.counting && !on_rl_rdis(ix, st, d, r, &unit, &mut found, &mut found_guard) {
+                mark_interrupted(st);
                 return;
             }
         } else if !on_rl(ix, st, d, r, &unit, &mut found, &mut found_guard) {
@@ -17447,7 +17609,7 @@ fn pred<S: Sink>(
 
     // Pass 0 (zero allocations): validate clause, count `ground_len`, `head_len`, `need_len`,
     // and check whether `fixed` fits at least one body place.
-    let virt = virt_univ_enabled(dx, guard);
+    let virt = virt_univ_enabled(dx, guard) && dx.virt_univ_fun_safe(ix, f);
     let (ground_len, head_len, need_len, single_ry, c_body_len, c_head_len, first_fit_k) = if virt {
         let pass0_meter = Meter::new(Bill::Work);
         let (c_body_len, c_head_len) = {
@@ -18219,7 +18381,7 @@ fn pred<S: Sink>(
 
     match fixed {
         None => emit_place(None, found, guard),
-        Some((_, side)) if !dx.counting => emit_place(
+        Some((_, side)) if !dx.counting || virt => emit_place(
             Some((first_fit_k.expect("validated in pass 0"), side)),
             found,
             guard,
@@ -19092,7 +19254,7 @@ fn process<S: Sink>(
                             return;
                         }
                     }
-                    if use_virt {
+                    if use_virt && dx.virt_univ_role_safe(t) {
                         if x != TOP && t < dx.base && dx.reaches(t) && dx.carries(t) {
                             if holder_eligible && x != BOTTOM {
                                 if !virt_on_holder(
@@ -19231,8 +19393,12 @@ fn process<S: Sink>(
                 }
                 match l.kind() {
                     F => send_hyp(ix, st, v, l.atom(), &mut found_guard),
-                    RL if virt_univ_enabled(dx, &found_guard) => {
-                        let rl_eligible = prem.1.is_empty() && prem.0.iter().all(|b| b.kind() == X);
+                    RL if virt_univ_enabled(dx, &found_guard)
+                        && dx.virt_univ_role_safe(l.atom()) =>
+                    {
+                        let rl_eligible = dx.virt_univ_fun_safe(ix, e)
+                            && prem.1.is_empty()
+                            && prem.0.iter().all(|b| b.kind() == X);
                         if rl_eligible {
                             let v2 = st
                                 .subs
@@ -19250,6 +19416,20 @@ fn process<S: Sink>(
                                 &mut found,
                                 &mut found_guard,
                             ) {
+                                return;
+                            }
+                            if dx.counting
+                                && !on_rl_rdis(
+                                    ix,
+                                    st,
+                                    e,
+                                    l.atom(),
+                                    &prem,
+                                    &mut found,
+                                    &mut found_guard,
+                                )
+                            {
+                                mark_interrupted(st);
                                 return;
                             }
                         } else {

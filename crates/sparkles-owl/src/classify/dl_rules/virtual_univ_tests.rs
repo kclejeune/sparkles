@@ -1983,3 +1983,619 @@ fn unit_promotion_delivers_hyp_and_replays_prior_demand_on_ordinary_el_successor
     assert_eq!(v_f2, 0);
     assert!(v_joins2 >= 1);
 }
+
+fn classify_counting(
+    axioms: &[Axiom],
+    virt: bool,
+    threads: usize,
+    dl_work: Option<usize>,
+) -> super::super::Classification {
+    with_virt_univ(virt, || {
+        let mut k = Classifier::of(axioms);
+        k.classify(&Limits {
+            threads,
+            counting: true,
+            rooted: false,
+            dl_work,
+            expansion: Expansion::Cautious,
+            ..Limits::default()
+        })
+        .expect("counting cautious classification succeeds")
+    })
+}
+
+fn parse_ofn(body: &str) -> Vec<Axiom> {
+    crate::ofn_read::parse(&format!(
+        "Prefix(:=<urn:test:countvirt:>)\nOntology(\n{body}\n)"
+    ))
+    .expect("valid OFN test ontology")
+    .axioms
+}
+
+/// Normalizes an unrooted counting ontology into `(Index, Interner)` so tests can inspect
+/// `DlIx::counting`, `DlIx::virt_univ_role_safe`, and `DlIx::virt_univ_fun_safe` directly.
+fn build_counting_index(axioms: &[Axiom]) -> (Index, Interner) {
+    let mut it = Interner::new();
+    let mut ax = Axioms::default();
+    let mut outside = Vec::new();
+    for a in axioms {
+        if super::super::index::normalize(&a.kind, &mut it, &mut ax).is_some() {
+            outside.push(&a.kind);
+        }
+    }
+    let allowed = super::super::dl_norm::Allowed {
+        counting: true,
+        rooted: false,
+        ..Default::default()
+    };
+    let dl = super::super::dl_norm::normalize(&outside, &mut it, &mut ax, None, &|| false, allowed)
+        .expect("dl_norm succeeds")
+        .map(|(_, d)| d)
+        .unwrap_or_default();
+    for set in &mut ax.disjoint {
+        set.sort_unstable();
+    }
+    ax.dl = Some(Box::new(dl));
+    let ix = Index::build(&ax, &mut it, None, &|| false).expect("index builds");
+    (ix, it)
+}
+
+/// Counting module (`dx.counting == true`) with BOTH an `ObjectExactCardinality(2, r_card, C)`
+/// restriction AND 1,000 conditional `r_trans`-successors + transitive universal `∀r_trans.B`:
+/// - `r_trans` uses `VirtUniv` (`0` stored `B(f_k(x))` clauses when there is no denial),
+/// - `r_card` stays eager (materializes `∀r_card.D` and produces exact counting/equality
+///   clashes identically to `SPARKLES_DL_VIRT_UNIV=0`),
+/// - end-to-end `Classifier` parity holds between virtual and eager modes.
+#[test]
+fn counting_non_counted_transitive_role_uses_virt_univ_while_counted_role_stays_eager() {
+    const N: usize = 1000;
+
+    // Part 1: direct `dl_rules` stress test with `dx.counting == true`, `ObjectExactCardinality(2)`
+    // on `r_card`, and 1,000 conditional `r_trans`-successors + transitive `∀r_trans.B`.
+    let mut it = Interner::new();
+    let r_trans_prop = ObjectProperty::new("urn:test:r_trans");
+    let r_trans = it.role(RoleName::Object(r_trans_prop.clone()));
+    let r_trans_inv = it.role(RoleName::Inverse(r_trans_prop));
+    let r_card_prop = ObjectProperty::new("urn:test:r_card");
+    let r_card = it.role(RoleName::Object(r_card_prop.clone()));
+    let _r_card_inv = it.role(RoleName::Inverse(r_card_prop));
+
+    let me = it.class(&cls("Ctx"));
+    let b = it.class(&cls("B"));
+    let c = it.class(&cls("C"));
+    let d_fill = it.class(&cls("D"));
+    let p1 = it.class(&cls("P1"));
+    let p2 = it.class(&cls("P2"));
+    let p3 = it.class(&cls("P3"));
+    let u_trans = it.node(Node::Forall(r_trans, b));
+    let u_card = it.node(Node::Forall(r_card, d_fill));
+    let card_holder = it.class(&cls("CardMax2"));
+    let h_guard = it.class(&cls("HGuard"));
+
+    let mut ax = Axioms::default();
+    ax.chains.push((vec![r_trans, r_trans], r_trans));
+    ax.chains
+        .push((vec![r_trans_inv, r_trans_inv], r_trans_inv));
+    ax.subs.push((me, TOP));
+    ax.subs.push((h_guard, u_trans));
+    // Pairwise disjoint fillers for three counted `r_card`-successors to `C`, forcing a
+    // counting/equality clash under `≤2 r_card.C` via `at_most` + `known`/`again` + `on_eq`.
+    ax.disjoint.push(vec![p1, p2, p3]);
+    for set in &mut ax.disjoint {
+        set.sort_unstable();
+    }
+
+    let c1 = it.node(Node::Conj(c, p1));
+    let c2 = it.node(Node::Conj(c, p2));
+    let c3 = it.node(Node::Conj(c, p3));
+    let ec1 = it.node(Node::Exist(r_card, c1));
+    let ec2 = it.node(Node::Exist(r_card, c2));
+    let ec3 = it.node(Node::Exist(r_card, c3));
+
+    let mut hyp_map: FxHashMap<Ex, Ex> = FxHashMap::default();
+    for ec in [ec1, ec2, ec3] {
+        hyp_map.insert(ec, it.fresh_class());
+    }
+
+    let mut guards = Vec::with_capacity(N);
+    let mut trans_exists = Vec::with_capacity(N);
+    for k in 0..N {
+        let g = it.class(&cls(&format!("TG{k}")));
+        let f = it.class(&cls(&format!("TF{k}")));
+        let e = it.node(Node::Exist(r_trans, f));
+        hyp_map.insert(e, it.fresh_class());
+        ax.subs.push((g, e));
+        guards.push(g);
+        trans_exists.push(e);
+    }
+
+    ax.dl = Some(Box::new(DlAx {
+        hyp: hyp_map,
+        counting: true,
+        atmost: vec![(card_holder, 2, r_card, c)],
+        ..DlAx::default()
+    }));
+    let ix = Index::build(&ax, &mut it, None, &|| false).expect("counting index builds");
+    let dx = dix(&ix);
+    assert!(dx.counting);
+    assert!(dx.root.is_none());
+    assert!(
+        dx.virt_univ_role_safe(r_trans),
+        "non-counted transitive role must be safe for VirtUniv under dx.counting"
+    );
+    assert!(
+        dx.virt_univ_role_safe(r_trans_inv),
+        "inverse of non-counted transitive role must also be safe"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_card),
+        "counted role r_card must NOT be safe for VirtUniv"
+    );
+    assert!(dx.virt_univ_fun_safe(&ix, trans_exists[0]));
+    assert!(!dx.virt_univ_fun_safe(&ix, ec1));
+
+    // Saturate with 1,000 conditional r_trans edges + ∀r_trans.B + counted r_card edges + ∀r_card.D.
+    // Use `with_clash = false` (2 r_card edges, satisfiable) and `with_clash = true` (3 distinct
+    // r_card edges under `≤2 r_card.C` -> clash via `at_most` + `known`).
+    let run_direct = |virt: bool, with_clash: bool| -> (NonFState, usize, usize, usize, usize) {
+        with_virt_univ(virt, || {
+            let run = DlRun::new(false, Default::default());
+            let mut st = State {
+                init: true,
+                ..State::default()
+            };
+            let mut out = VirtSink::new(&run);
+
+            // Unit universal `∀r_trans.B` and unit universal `∀r_card.D`.
+            assert!(st.subs.insert(u_trans));
+            sub(&ix, me, &mut st, u_trans, &mut out);
+            assert!(st.subs.insert(u_card));
+            sub(&ix, me, &mut st, u_card, &mut out);
+            assert!(st.subs.insert(card_holder));
+            sub(&ix, me, &mut st, card_holder, &mut out);
+
+            // 1,000 conditional r_trans-successors: `TG_k(x) -> r_trans(x, e_k(x))`.
+            for k in 0..N {
+                derive(
+                    &ix,
+                    &mut st,
+                    (
+                        vec![Lit::x(guards[k])],
+                        vec![Lit::rl(trans_exists[k], r_trans)],
+                    ),
+                    &mut out,
+                );
+            }
+
+            // Counted r_card edges (2 satisfiable, or 3 pairwise-disjoint -> clash).
+            let card_edges: &[Ex] = if with_clash {
+                &[ec1, ec2, ec3]
+            } else {
+                &[ec1, ec2]
+            };
+            let q_card = dx.base; // qualified role `(r_card)_C`
+            for &ec in card_edges {
+                assert!(st.subs.insert(ec));
+                sub(&ix, me, &mut st, ec, &mut out);
+                // Supply qualified role literal `(r_card)_C(x, ec(x))` as `Pred` returns it.
+                derive(
+                    &ix,
+                    &mut st,
+                    (Vec::new(), vec![Lit::rl(ec, q_card)]),
+                    &mut out,
+                );
+            }
+            saturate_ctx(&ix, me, &mut st, &mut out, 256);
+
+            let stats = run.virt_univ_stats();
+            (
+                non_f_semantic_state(&st),
+                count_stored_f_clauses(&st, b),
+                count_stored_f_clauses(&st, d_fill),
+                stats.deferred_holders,
+                stats.deferred_edges,
+            )
+        })
+    };
+
+    let (v_sat, v_trans_f, v_card_f, v_def_h, v_def_e) = run_direct(true, false);
+    let (e_sat, e_trans_f, e_card_f, _, _) = run_direct(false, false);
+    assert!(
+        !v_sat.0,
+        "2 r_card successors under <=2 must stay satisfiable"
+    );
+    assert_eq!(
+        v_sat, e_sat,
+        "virtual and eager counting runs must produce identical non-F state (satisfiable case)"
+    );
+    assert_eq!(
+        v_trans_f, 0,
+        "r_trans must store 0 B(f_k(x)) clauses in VirtUniv mode when there is no denial"
+    );
+    assert_eq!(
+        e_trans_f, N,
+        "eager mode materializes all {N} B(f_k(x)) clauses on r_trans"
+    );
+    assert!(
+        v_card_f >= 2 && v_card_f == e_card_f,
+        "r_card must stay eager and materialize D(ec(x)) identically (virt={v_card_f}, eager={e_card_f})"
+    );
+    assert!(v_def_h >= 1);
+    assert_eq!(v_def_e, N);
+
+    let (v_clash, v_clash_trans_f, _, _, _) = run_direct(true, true);
+    let (e_clash, _, _, _, _) = run_direct(false, true);
+    assert!(
+        v_clash.0 && e_clash.0,
+        "3 pairwise-disjoint C-successors under <=2 r_card.C must derive bottom in both modes"
+    );
+    assert_eq!(v_clash_trans_f, 0);
+
+    // Part 2: end-to-end Classifier parity with `ObjectExactCardinality(2, r_card, C)` +
+    // `TransitiveObjectProperty(r_trans)` + `∀r_trans.B` + 1,000 conditional `r_trans`-successors.
+    let mut ofn = String::from(
+        "TransitiveObjectProperty(:r_trans)\n\
+         DisjointClasses(:P1 :P2 :P3)\n\
+         SubClassOf(:Root ObjectExactCardinality(2 :r_card :C))\n\
+         SubClassOf(:Root ObjectAllValuesFrom(:r_trans :B))\n\
+         SubClassOf(:Root ObjectAllValuesFrom(:r_card :D))\n\
+         SubClassOf(:ClashRoot :Root)\n\
+         SubClassOf(:ClashRoot ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:C :P1)))\n\
+         SubClassOf(:ClashRoot ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:C :P2)))\n\
+         SubClassOf(:ClashRoot ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:C :P3)))\n\
+         SubClassOf(:SatRoot :Root)\n\
+         SubClassOf(:SatRoot ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:C :P1)))\n\
+         SubClassOf(:SatRoot ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:C :P2)))\n",
+    );
+    for k in 0..N {
+        ofn.push_str(&format!(
+            "SubClassOf(:Root ObjectUnionOf(:Alt{k} ObjectSomeValuesFrom(:r_trans :F{k})))\n"
+        ));
+    }
+    let axioms = parse_ofn(&ofn);
+
+    // Verify `build_counting_index` marks `:r_trans` safe and `:r_card` unsafe.
+    let (norm_ix, mut norm_it) = build_counting_index(&axioms);
+    let norm_dx = dix(&norm_ix);
+    assert!(norm_dx.counting);
+    let rt_role = norm_it.role(RoleName::Object(ObjectProperty::new(
+        "urn:test:countvirt:r_trans",
+    )));
+    let rc_role = norm_it.role(RoleName::Object(ObjectProperty::new(
+        "urn:test:countvirt:r_card",
+    )));
+    assert!(norm_dx.virt_univ_role_safe(rt_role));
+    assert!(!norm_dx.virt_univ_role_safe(rc_role));
+
+    let v_res = classify_counting(&axioms, true, 1, None);
+    let e_res = classify_counting(&axioms, false, 1, None);
+    assert_eq!(taxonomy_signature(&v_res), taxonomy_signature(&e_res));
+    assert!(
+        v_res
+            .taxonomy
+            .is_unsatisfiable(&Class::new("urn:test:countvirt:ClashRoot")),
+        "ClashRoot must be unsatisfiable under ObjectExactCardinality(2, r_card, C)"
+    );
+    assert!(
+        !v_res
+            .taxonomy
+            .is_unsatisfiable(&Class::new("urn:test:countvirt:SatRoot")),
+        "SatRoot must stay satisfiable"
+    );
+}
+
+/// Interaction tests for role-hierarchy and inverse closure of `virt_univ_role_safe`:
+/// - Subrole of a counted role (`r_sub ⊑ r_card`) MUST stay eager!
+/// - Universal over a superrole of a counted role (`r_card ⊑ r_sup`) MUST stay eager!
+/// - Diamond superrole of a subrole of a counted role (`r_sub2 ⊑ r_card`, `r_sub2 ⊑ r_diamond`)
+///   MUST stay eager!
+/// - Inverse of a counted role (`r_inv ≡ r_card⁻`) MUST stay eager!
+/// - Unrelated transitive role (`r_trans`) stays safe and uses `VirtUniv`.
+#[test]
+fn counting_role_safety_subrole_superrole_diamond_and_inverse_stay_eager() {
+    let ofn = "\
+        SubObjectPropertyOf(:r_sub :r_card)\n\
+        SubObjectPropertyOf(:r_card :r_sup)\n\
+        SubObjectPropertyOf(:r_sub2 :r_card)\n\
+        SubObjectPropertyOf(:r_sub2 :r_diamond)\n\
+        InverseObjectProperties(:r_card :r_inv)\n\
+        TransitiveObjectProperty(:r_trans)\n\
+        DisjointClasses(:A :B)\n\
+        DisjointClasses(:Q :B)\n\
+        DisjointClasses(:D :TBad)\n\
+        SubClassOf(ObjectIntersectionOf(:A :P) :Q)\n\
+        SubClassOf(:SubClash ObjectMaxCardinality(1 :r_card owl:Thing))\n\
+        SubClassOf(:SubClash ObjectSomeValuesFrom(:r_sub :A))\n\
+        SubClassOf(:SubClash ObjectSomeValuesFrom(:r_sub :B))\n\
+        SubClassOf(:SubClash ObjectAllValuesFrom(:r_sub :P))\n\
+        SubClassOf(:SupUnivClash ObjectMaxCardinality(1 :r_card owl:Thing))\n\
+        SubClassOf(:SupUnivClash ObjectSomeValuesFrom(:r_card :A))\n\
+        SubClassOf(:SupUnivClash ObjectSomeValuesFrom(:r_card :D))\n\
+        SubClassOf(:SupUnivClash ObjectAllValuesFrom(:r_sup :P))\n\
+        SubClassOf(:SupUnivClash ObjectAllValuesFrom(:r_card :B))\n\
+        SubClassOf(:SupParamodClash ObjectMaxCardinality(1 :r_card owl:Thing))\n\
+        SubClassOf(:SupParamodClash ObjectSomeValuesFrom(:r_sub :A))\n\
+        SubClassOf(:SupParamodClash ObjectSomeValuesFrom(:r_card :B))\n\
+        SubClassOf(:SupParamodClash ObjectAllValuesFrom(:r_sup :P))\n\
+        SubClassOf(:DiamondClash ObjectMaxCardinality(1 :r_card owl:Thing))\n\
+        SubClassOf(:DiamondClash ObjectSomeValuesFrom(:r_sub2 :A))\n\
+        SubClassOf(:DiamondClash ObjectSomeValuesFrom(:r_card :TBad))\n\
+        SubClassOf(:DiamondClash ObjectAllValuesFrom(:r_diamond :D))\n\
+        SubClassOf(:TransClash ObjectAllValuesFrom(:r_trans :D))\n\
+        SubClassOf(:TransClash ObjectSomeValuesFrom(:r_trans ObjectSomeValuesFrom(:r_trans :TBad)))\n\
+        SubClassOf(:TransSat ObjectMaxCardinality(1 :r_card owl:Thing))\n\
+        SubClassOf(:TransSat ObjectSomeValuesFrom(:r_card :A))\n\
+        SubClassOf(:TransSat ObjectAllValuesFrom(:r_trans :D))\n\
+        SubClassOf(:TransSat ObjectSomeValuesFrom(:r_trans :A))\n\
+        SubClassOf(:DisjTrigger ObjectUnionOf(:Opt1 :Opt2))\n\
+    ";
+    let axioms = parse_ofn(ofn);
+    let (ix, mut it) = build_counting_index(&axioms);
+    let dx = dix(&ix);
+    assert!(dx.counting);
+
+    let role = |it: &mut Interner, name: &str| {
+        it.role(RoleName::Object(ObjectProperty::new(format!(
+            "urn:test:countvirt:{name}"
+        ))))
+    };
+    let r_sub = role(&mut it, "r_sub");
+    let r_card = role(&mut it, "r_card");
+    let r_sup = role(&mut it, "r_sup");
+    let r_sub2 = role(&mut it, "r_sub2");
+    let r_diamond = role(&mut it, "r_diamond");
+    let r_inv = role(&mut it, "r_inv");
+    let r_trans = role(&mut it, "r_trans");
+
+    assert!(
+        !dx.virt_univ_role_safe(r_card),
+        "counted role must stay eager"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_sub),
+        "subrole of counted role must stay eager"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_sup),
+        "superrole of counted role must stay eager"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_sub2),
+        "diamond subrole of counted role must stay eager"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_diamond),
+        "diamond superrole of subrole of counted role must stay eager"
+    );
+    assert!(
+        !dx.virt_univ_role_safe(r_inv),
+        "inverse of counted role must stay eager"
+    );
+    assert!(
+        dx.virt_univ_role_safe(r_trans),
+        "unrelated transitive role must use VirtUniv"
+    );
+
+    let v1 = classify_counting(&axioms, true, 1, None);
+    let e1 = classify_counting(&axioms, false, 1, None);
+    let v4 = classify_counting(&axioms, true, 4, None);
+    let e4 = classify_counting(&axioms, false, 4, None);
+
+    let sig = taxonomy_signature(&e1);
+    assert_eq!(
+        taxonomy_signature(&v1),
+        sig,
+        "1-thread virtual vs eager mismatch"
+    );
+    assert_eq!(
+        taxonomy_signature(&v4),
+        sig,
+        "4-thread virtual vs 1-thread eager mismatch"
+    );
+    assert_eq!(
+        taxonomy_signature(&e4),
+        sig,
+        "4-thread eager vs 1-thread eager mismatch"
+    );
+
+    for must_unsat in [
+        "SubClash",
+        "SupUnivClash",
+        "SupParamodClash",
+        "DiamondClash",
+        "TransClash",
+    ] {
+        assert!(
+            v1.taxonomy
+                .is_unsatisfiable(&Class::new(format!("urn:test:countvirt:{must_unsat}"))),
+            "{must_unsat} must be derived unsatisfiable; unsat={:?}",
+            sig.1
+        );
+    }
+    assert!(
+        !v1.taxonomy
+            .is_unsatisfiable(&Class::new("urn:test:countvirt:TransSat")),
+        "TransSat must stay satisfiable"
+    );
+}
+
+/// Interaction test on a single context holding BOTH a counted role (`r_card` with
+/// `ObjectExactCardinality(2, r_card, Shared)`) AND a non-counted transitive role (`r_trans`)
+/// sharing the SAME successor context `:Shared`, plus:
+/// - backward `Pred` with `RY` over `r_trans` (via `ObjectAllValuesFrom(ObjectInverseOf(:r_trans) :BackHit)`),
+/// - role-disjointness (`DisjointObjectProperties`) on a non-counted safe role `:r_disj_self`,
+/// - self-loop + minimum cardinality (`ne_of` in unrooted counting mode) staying eager.
+#[test]
+fn counting_same_context_mixed_roles_shared_target_rdis_and_ne_of_parity() {
+    let ofn = "\
+        TransitiveObjectProperty(:r_trans)\n\
+        SubObjectPropertyOf(:r_disj_self :r_da)\n\
+        SubObjectPropertyOf(:r_disj_self :r_db)\n\
+        DisjointObjectProperties(:r_da :r_db)\n\
+        DisjointClasses(:M1 :M2 :M3)\n\
+        DisjointClasses(:B :BadB)\n\
+        DisjointClasses(:LoopA :LoopB)\n\
+        SubClassOf(:Shared ObjectAllValuesFrom(ObjectInverseOf(:r_trans) :BackHit))\n\
+        SubClassOf(ObjectIntersectionOf(:Shared :B) :SharedHit)\n\
+        SubClassOf(:SharedHit ObjectAllValuesFrom(ObjectInverseOf(:r_trans) :VirtDemandedHit))\n\
+        SubClassOf(:MixedCtx ObjectExactCardinality(2 :r_card :Shared))\n\
+        SubClassOf(:MixedCtx ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:Shared :M1)))\n\
+        SubClassOf(:MixedCtx ObjectSomeValuesFrom(:r_card ObjectIntersectionOf(:Shared :M2)))\n\
+        SubClassOf(:MixedCtx ObjectAllValuesFrom(:r_trans :B))\n\
+        SubClassOf(:MixedCtx ObjectSomeValuesFrom(:r_trans :Shared))\n\
+        SubClassOf(:MixedClash :MixedCtx)\n\
+        SubClassOf(:MixedClash ObjectSomeValuesFrom(:r_trans ObjectSomeValuesFrom(:r_trans :BadB)))\n\
+        SubClassOf(:RdisClash ObjectSomeValuesFrom(:r_disj_self :Shared))\n\
+        SubClassOf(:LoopCtx ObjectHasSelf(:r_loop))\n\
+        SubClassOf(:LoopCtx ObjectMinCardinality(2 :r_loop :LoopFill))\n\
+        SubClassOf(:LoopCtx ObjectMaxCardinality(1 :r_loop :LoopFill))\n\
+    ";
+    let axioms = parse_ofn(ofn);
+    let (ix, mut it) = build_counting_index(&axioms);
+    let dx = dix(&ix);
+    assert!(dx.counting);
+
+    let role = |it: &mut Interner, name: &str| {
+        it.role(RoleName::Object(ObjectProperty::new(format!(
+            "urn:test:countvirt:{name}"
+        ))))
+    };
+    let r_trans = role(&mut it, "r_trans");
+    let r_card = role(&mut it, "r_card");
+    let r_disj_self = role(&mut it, "r_disj_self");
+    let r_loop = role(&mut it, "r_loop");
+
+    assert!(
+        dx.virt_univ_role_safe(r_trans),
+        "r_trans must be VirtUniv-safe"
+    );
+    assert!(
+        dx.virt_univ_role_safe(r_disj_self),
+        "non-counted rdis role stays VirtUniv-safe with on_rl_rdis"
+    );
+    assert!(!dx.virt_univ_role_safe(r_card), "r_card must stay eager");
+    assert!(
+        !dx.virt_univ_role_safe(r_loop),
+        "self-loop counted/ne_of role must stay eager"
+    );
+
+    let v1 = classify_counting(&axioms, true, 1, None);
+    let e1 = classify_counting(&axioms, false, 1, None);
+    let v4 = classify_counting(&axioms, true, 4, None);
+    let e4 = classify_counting(&axioms, false, 4, None);
+
+    let sig = taxonomy_signature(&e1);
+    assert_eq!(
+        taxonomy_signature(&v1),
+        sig,
+        "1-thread virtual vs eager mismatch"
+    );
+    assert_eq!(
+        taxonomy_signature(&v4),
+        sig,
+        "4-thread virtual vs 1-thread eager mismatch"
+    );
+    assert_eq!(
+        taxonomy_signature(&e4),
+        sig,
+        "4-thread eager vs 1-thread eager mismatch"
+    );
+
+    // Verify expected entailments on the mixed context and clashes.
+    let mixed = Class::new("urn:test:countvirt:MixedCtx");
+    let back_hit = Class::new("urn:test:countvirt:BackHit");
+    let virt_hit = Class::new("urn:test:countvirt:VirtDemandedHit");
+    assert!(
+        v1.taxonomy.is_subclass(&mixed, &back_hit),
+        "MixedCtx must entail BackHit via RY on r_trans"
+    );
+    assert!(
+        v1.taxonomy.is_subclass(&mixed, &virt_hit),
+        "MixedCtx must entail VirtDemandedHit via VirtUniv Hyp(B) + Pred replay over r_trans"
+    );
+    for must_unsat in ["MixedClash", "RdisClash", "LoopCtx"] {
+        assert!(
+            v1.taxonomy
+                .is_unsatisfiable(&Class::new(format!("urn:test:countvirt:{must_unsat}"))),
+            "{must_unsat} must be unsatisfiable; unsat={:?}",
+            sig.1
+        );
+    }
+    assert!(
+        !v1.taxonomy
+            .is_unsatisfiable(&Class::new("urn:test:countvirt:MixedCtx")),
+        "MixedCtx must stay satisfiable"
+    );
+}
+
+/// Verifies `DlIx::same_tables_with_stop`, `bytes_poll`, and `logical_bytes` track
+/// `virt_univ_safe` so incremental classification invalidates kept contexts whenever a
+/// role changes between VirtUniv-safe and eager-only.
+#[test]
+fn counting_virt_univ_safe_tracked_in_incremental_tables_and_memory_accounting() {
+    let base_axioms = parse_ofn(
+        "TransitiveObjectProperty(:r_trans)\n\
+         SubClassOf(:A ObjectMaxCardinality(1 :r_card :C))\n\
+         SubClassOf(:A ObjectAllValuesFrom(:r_trans :B))\n\
+         SubClassOf(:A ObjectUnionOf(:Opt1 :Opt2))\n",
+    );
+    let (ix_old, _) = build_counting_index(&base_axioms);
+    let dx_old = dix(&ix_old);
+    assert!(dx_old.counting);
+    assert!(dx_old.has_virt_univ_safe_role());
+    assert!(
+        dx_old.same_tables_with_stop(dx_old, &|| false) == Some(true),
+        "identical counting tables must compare equal"
+    );
+
+    // Flip one entry of `virt_univ_safe` and verify `same_tables_with_stop` rejects reuse.
+    let mut dx_flipped = DlIx {
+        counting: true,
+        base: dx_old.base,
+        order: dx_old.order,
+        quals: dx_old.quals.clone(),
+        atmosts: dx_old.atmosts.clone(),
+        lazy: dx_old.lazy.clone(),
+        carry: dx_old.carry.clone(),
+        virt_univ_safe: dx_old.virt_univ_safe.clone(),
+        virt_univ_safe_any: dx_old.virt_univ_safe_any,
+        self_of: dx_old.self_of.clone(),
+        self_quals: dx_old.self_quals.clone(),
+        self_atoms: dx_old.self_atoms.clone(),
+        self_rows: dx_old.self_rows.clone(),
+        ne_of: dx_old.ne_of.clone(),
+        blockers: dx_old.blockers.clone(),
+        skip_weaken: dx_old.skip_weaken.clone(),
+        witnesses: dx_old.witnesses.clone(),
+        ..DlIx::default()
+    };
+    let pos = dx_flipped
+        .virt_univ_safe
+        .iter()
+        .position(|&b| b)
+        .expect("at least one safe role");
+    dx_flipped.virt_univ_safe[pos] = false;
+    assert_eq!(
+        dx_flipped.same_tables_with_stop(dx_old, &|| false),
+        Some(false),
+        "flipping virt_univ_safe must invalidate kept counting contexts"
+    );
+
+    // Memory accounting must include `virt_univ_safe`.
+    let mut no_tick = |_: usize| -> Result<(), std::convert::Infallible> { Ok(()) };
+    let with_safe = dx_old.bytes_poll(&mut no_tick).unwrap();
+    let logical_with_safe = dx_old.logical_bytes();
+    let mut dx_empty_safe = DlIx {
+        virt_univ_safe: Vec::new(),
+        ..DlIx::default()
+    };
+    let empty_bytes = dx_empty_safe.bytes_poll(&mut no_tick).unwrap();
+    let empty_logical = dx_empty_safe.logical_bytes();
+    dx_empty_safe.virt_univ_safe = vec![true; 64];
+    assert_eq!(
+        dx_empty_safe.bytes_poll(&mut no_tick).unwrap() - empty_bytes,
+        dx_empty_safe.virt_univ_safe.capacity()
+    );
+    assert_eq!(dx_empty_safe.logical_bytes() - empty_logical, 64);
+    assert!(with_safe >= logical_with_safe);
+}
