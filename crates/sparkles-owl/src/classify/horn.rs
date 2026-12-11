@@ -135,10 +135,216 @@ pub struct HornIx {
     /// private atomic markers introduced for negative (body) existential restrictions:
     /// sorted by marker `Ex`, mapping `M -> (r, F_body, orig_exist)` where `∃r.F_body ⊑ M`
     pub body_exist: Vec<(Ex, (Role, Ex, Ex))>,
+    /// compact immutable per-holder blocks of pure universals split out of `Index::told`
+    /// in non-Tier-D Horn runs (Wave OBO-Horn-2A)
+    pub blocks: HolderBlocks,
     /// what a run that defers the states of the automata reads, which only the run that
     /// starts again after the Horn rules passed their memory budget builds
     /// ([`defer_states`])
     pub defer: Option<Box<Defer>>,
+}
+
+/// Compact immutable per-holder blocks of pure universals split out of `Index::told`.
+///
+/// A holder `h` with pure universals gets a 1-based block id `bid = block_id[h]`
+/// (`0` when `h` has no pure universals). For block index `i = bid - 1`:
+/// - `all[all_at[i]..all_at[i + 1]]` holds every `(role, filler)` pure universal told
+///   of `h`, partitioned stably in place by [`HolderBlocks::apply_absorbed`] so the prefix
+///   of length `r3_len[i]` holds non-absorbed R3 pairs (sorted by `(role, filler)`) and
+///   the suffix holds absorbed-filler pairs.
+/// - `r3_roles[r3_roles_at[i]..r3_roles_at[i] + r3_roles_len[i]]` holds the sorted,
+///   deduplicated roles of the non-absorbed R3 slice.
+/// - `r4[r4_at[i]..r4_at[i + 1]]` holds the sorted, deduplicated `(inv(role), filler)`
+///   pairs for every pure universal of `h` whose role has an inverse (including absorbed
+///   fillers, since R4 still propagates absorbed fillers to predecessors).
+#[derive(Default)]
+pub struct HolderBlocks {
+    pub block_id: Vec<u32>,
+    pub all_at: Vec<u32>,
+    pub all: Vec<(Role, Ex)>,
+    pub r3_len: Vec<u32>,
+    pub r3_roles_at: Vec<u32>,
+    pub r3_roles_len: Vec<u32>,
+    pub r3_roles: Vec<Role>,
+    pub r4_at: Vec<u32>,
+    pub r4: Vec<(Role, Ex)>,
+}
+
+impl HolderBlocks {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.r3_len.is_empty()
+    }
+
+    #[inline]
+    pub fn block_count(&self) -> usize {
+        self.r3_len.len()
+    }
+
+    #[inline]
+    pub fn id_of(&self, holder: Ex) -> u32 {
+        self.block_id.get(holder as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn has(&self, holder: Ex) -> bool {
+        self.id_of(holder) != 0
+    }
+
+    #[inline]
+    pub fn all_by_id(&self, bid: u32) -> &[(Role, Ex)] {
+        if bid == 0 {
+            return &[];
+        }
+        let i = (bid - 1) as usize;
+        &self.all[self.all_at[i] as usize..self.all_at[i + 1] as usize]
+    }
+
+    #[inline]
+    pub fn all_of(&self, holder: Ex) -> &[(Role, Ex)] {
+        self.all_by_id(self.id_of(holder))
+    }
+
+    #[inline]
+    pub fn r3_by_id(&self, bid: u32) -> &[(Role, Ex)] {
+        if bid == 0 {
+            return &[];
+        }
+        let i = (bid - 1) as usize;
+        let start = self.all_at[i] as usize;
+        &self.all[start..start + self.r3_len[i] as usize]
+    }
+
+    #[inline]
+    pub fn r3_of(&self, holder: Ex) -> &[(Role, Ex)] {
+        self.r3_by_id(self.id_of(holder))
+    }
+
+    #[inline]
+    pub fn r3_roles_by_id(&self, bid: u32) -> &[Role] {
+        if bid == 0 {
+            return &[];
+        }
+        let i = (bid - 1) as usize;
+        let start = self.r3_roles_at[i] as usize;
+        &self.r3_roles[start..start + self.r3_roles_len[i] as usize]
+    }
+
+    #[inline]
+    pub fn r4_by_id(&self, bid: u32) -> &[(Role, Ex)] {
+        if bid == 0 {
+            return &[];
+        }
+        let i = (bid - 1) as usize;
+        &self.r4[self.r4_at[i] as usize..self.r4_at[i + 1] as usize]
+    }
+
+    #[inline]
+    pub fn r4_of(&self, holder: Ex) -> &[(Role, Ex)] {
+        self.r4_by_id(self.id_of(holder))
+    }
+
+    /// Stably partitions each block's `all` slice in place so non-absorbed fillers form
+    /// the sorted R3 prefix `[start..start + r3_len[i]]` and absorbed fillers follow in
+    /// the suffix, updating `r3_len` and `r3_roles` in place without growing any buffer.
+    pub fn apply_absorbed(&mut self, flags: &[u8]) {
+        if self.r3_len.is_empty() {
+            return;
+        }
+        let is_abs = |a: Ex| {
+            flags
+                .get(a as usize)
+                .is_some_and(|&f| f & HornIx::ABSORBED != 0)
+        };
+        let mut absorbed_tmp: Vec<(Role, Ex)> = Vec::new();
+        for i in 0..self.r3_len.len() {
+            let start = self.all_at[i] as usize;
+            let end = self.all_at[i + 1] as usize;
+            let slice = &mut self.all[start..end];
+            if !slice.iter().any(|&(_, a)| is_abs(a)) {
+                continue;
+            }
+            // If a prior `absorb` call already partitioned this block, re-sort first so
+            // the non-absorbed prefix stays canonically sorted by `(role, filler)`.
+            if (self.r3_len[i] as usize) < slice.len() {
+                slice.sort_unstable();
+            }
+            absorbed_tmp.clear();
+            let mut write = 0usize;
+            for read in 0..slice.len() {
+                let pair = slice[read];
+                if is_abs(pair.1) {
+                    absorbed_tmp.push(pair);
+                } else {
+                    slice[write] = pair;
+                    write += 1;
+                }
+            }
+            slice[write..].copy_from_slice(&absorbed_tmp);
+            self.r3_len[i] = write as u32;
+            let rs = self.r3_roles_at[i] as usize;
+            let mut rw = rs;
+            let mut last: Option<Role> = None;
+            for &(s, _) in &slice[..write] {
+                if last != Some(s) {
+                    self.r3_roles[rw] = s;
+                    rw += 1;
+                    last = Some(s);
+                }
+            }
+            self.r3_roles_len[i] = (rw - rs) as u32;
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.block_id.capacity() * size_of::<u32>()
+            + self.all_at.capacity() * size_of::<u32>()
+            + self.all.capacity() * size_of::<(Role, Ex)>()
+            + self.r3_len.capacity() * size_of::<u32>()
+            + self.r3_roles_at.capacity() * size_of::<u32>()
+            + self.r3_roles_len.capacity() * size_of::<u32>()
+            + self.r3_roles.capacity() * size_of::<Role>()
+            + self.r4_at.capacity() * size_of::<u32>()
+            + self.r4.capacity() * size_of::<(Role, Ex)>()
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.block_id.len() * size_of::<u32>()
+            + self.all_at.len() * size_of::<u32>()
+            + self.all.len() * size_of::<(Role, Ex)>()
+            + self.r3_len.len() * size_of::<u32>()
+            + self.r3_roles_at.len() * size_of::<u32>()
+            + self.r3_roles_len.len() * size_of::<u32>()
+            + self.r3_roles.len() * size_of::<Role>()
+            + self.r4_at.len() * size_of::<u32>()
+            + self.r4.len() * size_of::<(Role, Ex)>()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOLDER_BLOCKS_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides whether [`super::index::Index::build`] splits pure universals into
+/// [`HolderBlocks`] for the duration of `f` (tests only).
+#[cfg(test)]
+pub fn with_holder_blocks<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOLDER_BLOCKS_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(HOLDER_BLOCKS_OVERRIDE.with(|c| c.replace(Some(enabled))));
+    f()
+}
+
+/// Whether [`super::index::Index::build`] splits pure universals into [`HolderBlocks`].
+#[cfg(test)]
+#[inline]
+pub(super) fn holder_blocks_enabled() -> bool {
+    HOLDER_BLOCKS_OVERRIDE.with(|c| c.get()).unwrap_or(true)
 }
 
 /// A state of an automaton that a run defers (F24, "Deferred states of the Horn rules"):
@@ -510,6 +716,7 @@ impl HornIx {
             + self.uncounted.capacity()
             + self.top_atmost.capacity() * size_of::<(Role, Ex)>()
             + self.body_exist.capacity() * size_of::<(Ex, (Role, Ex, Ex))>()
+            + self.blocks.bytes()
             + self.defer.as_ref().map_or(0, |d| d.bytes())
     }
 
@@ -519,6 +726,7 @@ impl HornIx {
             + self.uncounted.len()
             + self.top_atmost.len() * size_of::<(Role, Ex)>()
             + self.body_exist.len() * size_of::<(Ex, (Role, Ex, Ex))>()
+            + self.blocks.logical_bytes()
             + self.defer.as_ref().map_or(0, |d| d.logical_bytes())
     }
 
@@ -653,10 +861,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             continue;
         }
         let told = ix.told_of(hd);
-        if tick(1 + told.len()) {
+        let block = h.blocks.all_of(q);
+        if tick(1 + told.len() + block.len()) {
             return;
         }
-        if told.is_empty() || !ix.conj_of(hd).is_empty() || !unread(q) {
+        if (told.is_empty() && block.is_empty()) || !ix.conj_of(hd).is_empty() || !unread(q) {
             continue;
         }
         let at = trans.len();
@@ -670,6 +879,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 Node::Exist(..) if filler == NONE => filler = t,
                 Node::Fresh(_) if is_body_marker(t) && filler == NONE => filler = t,
                 _ => ok = false,
+            }
+        }
+        if ok {
+            for &(l, x) in block {
+                trans.push((q, l, x));
             }
         }
         if !ok {
@@ -771,13 +985,24 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     // of its own, whose root is the node
     for p in 0..n as Ex {
         let told = ix.told_of(ix.head(p));
-        if tick(1 + told.len()) {
+        let block = h.blocks.all_of(p);
+        if tick(1 + told.len() + block.len()) {
             return;
         }
         for &t in told {
             if let Node::Forall(l, x) = ix.head(t).node
                 && !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL)
                 && part[x as usize] == NONE
+                && part[p as usize] == NONE
+                && exist_of_node(x).is_some_and(|(r, z)| z == p && back_along(l, r))
+                && !owner.contains_key(&x)
+            {
+                owner.insert(x, x);
+                node_of[x as usize] = x;
+            }
+        }
+        for &(l, x) in block {
+            if part[x as usize] == NONE
                 && part[p as usize] == NONE
                 && exist_of_node(x).is_some_and(|(r, z)| z == p && back_along(l, r))
                 && !owner.contains_key(&x)
@@ -811,18 +1036,27 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 && ix.conj_of(ohd).is_empty()
                 && ix.exist_of(ohd).is_empty()
                 && ix.disjoint_of(ohd).is_empty()
+                && !h.blocks.has(o)
                 && ix.told_of(ohd).iter().all(|&t| t == e || t == TOP)
         });
         let mut seen: Vec<Ex> = Vec::new();
-        let mut stack: Vec<Ex> = ix.told_of(ix.head(e)).to_vec();
-        let mut ok = true;
+        let mut ok = !h.blocks.has(e);
+        let mut stack: Vec<Ex> = if ok {
+            ix.told_of(ix.head(e)).to_vec()
+        } else {
+            Vec::new()
+        };
         while let Some(x) = stack.pop() {
             if x == e || orig == Some(x) || x == TOP || seen.contains(&x) {
                 continue;
             }
             seen.push(x);
             let hd = ix.head(x);
-            if seen.len() > DEFER_CLOSURE || !matches!(hd.node, Node::Class(_)) || !quiet(x) {
+            if seen.len() > DEFER_CLOSURE
+                || !matches!(hd.node, Node::Class(_))
+                || !quiet(x)
+                || h.blocks.has(x)
+            {
                 ok = false;
                 break;
             }
@@ -843,7 +1077,8 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let filler_of = |e: Ex| exist_of_node(e).map_or(NONE, |(_, z)| z);
     for p in 0..n as Ex {
         let told = ix.told_of(ix.head(p));
-        if tick(1 + told.len()) {
+        let block = h.blocks.all_of(p);
+        if tick(1 + told.len() + block.len()) {
             return;
         }
         let mine = if part[p as usize] != NONE {
@@ -873,6 +1108,29 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             let e = node_of[root as usize];
             let unfolded = !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL);
             if e == NONE || filler_of(e) != p || !unfolded {
+                bad[root as usize] = true;
+            }
+        }
+        for &(l, x) in block {
+            let root = if part[x as usize] != NONE {
+                find(&mut part, x)
+            } else {
+                match owner.get(&x) {
+                    Some(&root) if root != mine => {
+                        if !exist_of_node(x).is_some_and(|(r, _)| back_along(l, r)) {
+                            bad[root as usize] = true;
+                        }
+                        root
+                    }
+                    Some(&root) => root,
+                    None => continue,
+                }
+            };
+            if root == mine {
+                continue;
+            }
+            let e = node_of[root as usize];
+            if e == NONE || filler_of(e) != p {
                 bad[root as usize] = true;
             }
         }
@@ -1642,14 +1900,18 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         before / POLL_WORK != work / POLL_WORK && stop()
     };
     let mut global = vec![false; n];
+    let mut global_univs: FxHashSet<(Role, Ex)> = FxHashSet::default();
     let mut stack = vec![TOP];
+    let blocks = &ix.horn.as_ref().expect("a run with the Horn rules").blocks;
     while let Some(x) = stack.pop() {
         if !std::mem::replace(&mut global[x as usize], true) {
             let told = ix.told_of(ix.head(x));
-            if tick(1 + told.len()) {
+            let block = blocks.all_of(x);
+            if tick(1 + told.len() + block.len()) {
                 return;
             }
             stack.extend(told.iter().copied());
+            global_univs.extend(block.iter().copied());
         }
     }
     let top_atmost = &ix
@@ -1692,7 +1954,8 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             continue;
         }
         let told = ix.told_of(ix.head(e as Ex));
-        if tick(1 + told.len()) {
+        let block = blocks.all_of(e as Ex);
+        if tick(1 + told.len() + block.len()) {
             return;
         }
         let mut ok = true;
@@ -1700,6 +1963,14 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             if !global[t as usize] {
                 below[t as usize].push(e as Ex);
                 ok &= cand[t as usize];
+            }
+        }
+        if ok && !block.is_empty() {
+            for &pair in block {
+                if !global_univs.contains(&pair) {
+                    ok = false;
+                    break;
+                }
             }
         }
         if !ok {
@@ -1719,12 +1990,13 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             }
         }
     }
-    let flags = &mut ix.horn.as_mut().expect("a run with the Horn rules").flags;
+    let hi = ix.horn.as_mut().expect("a run with the Horn rules");
     for (e, c) in cand.into_iter().enumerate() {
         if c {
-            flags[e] |= HornIx::ABSORBED;
+            hi.flags[e] |= HornIx::ABSORBED;
         }
     }
+    hi.blocks.apply_absorbed(&hi.flags);
 }
 
 /// A nondeterministic automaton over roles, with ε-transitions as `None`.

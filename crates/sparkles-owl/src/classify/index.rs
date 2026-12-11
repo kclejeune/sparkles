@@ -6134,6 +6134,33 @@ impl Index {
             let marker_changed = matches!(a.node, Node::Fresh(_))
                 && old.horn.as_ref().and_then(|h| h.body_exist(e as Ex))
                     != self.horn.as_ref().and_then(|h| h.body_exist(e as Ex));
+            let old_block_all = old
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.all_of(e as Ex));
+            let new_block_all = self
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.all_of(e as Ex));
+            let old_block_r3 = old
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.r3_of(e as Ex));
+            let new_block_r3 = self
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.r3_of(e as Ex));
+            let old_block_r4 = old
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.r4_of(e as Ex));
+            let new_block_r4 = self
+                .horn
+                .as_ref()
+                .map_or(&[][..], |h| h.blocks.r4_of(e as Ex));
+            work = work
+                .saturating_add(old_block_all.len().min(new_block_all.len()))
+                .saturating_add(old_block_r4.len().min(new_block_r4.len()));
             *changed = a.node != b.node
                 || succ_changed
                 || data_changed
@@ -6141,7 +6168,10 @@ impl Index {
                 || pos_changed
                 || marker_changed
                 || flag(old, e) != flag(self, e)
+                || old_block_r3.len() != new_block_r3.len()
                 || differ_polled(old.told_of(a), self.told_of(b), poll)?
+                || differ_polled(old_block_all, new_block_all, poll)?
+                || differ_polled(old_block_r4, new_block_r4, poll)?
                 || differ_polled(old.conj_of(a), self.conj_of(b), poll)?
                 || differ_polled(old.exist_of(a), self.exist_of(b), poll)?
                 || a.disj.len != b.disj.len
@@ -6982,6 +7012,277 @@ impl Index {
                 }
             }
         }
+        // Keep `hi.blocks` charged through the rest of `Index::build`, mirroring
+        // `top_atmost_guard` above.
+        let mut blocks_guard: Option<super::numeric::ScratchGuard> = None;
+        #[cfg(test)]
+        let use_holder_blocks = super::horn::holder_blocks_enabled();
+        #[cfg(not(test))]
+        let use_holder_blocks = true;
+        // Split pure universals out of `told` into compact per-holder blocks on non-Tier-D
+        // Horn runs (Wave OBO-Horn-2A). Purity is computed strictly from post-build node
+        // flags and table memberships, never from creation origin.
+        if use_holder_blocks
+            && ax.dl.is_none()
+            && let Some(hi) = ix.horn.as_mut()
+        {
+            let top_role = ix.tops[0];
+            let roles = &ix.roles;
+            let is_univ = |s: Role| top_role.is_some_and(|t| roles.sub(t, s));
+            let mut work = 0usize;
+            let mut poll = || -> Result<(), Halt> {
+                work += 1;
+                if work.is_multiple_of(POLL_WORK) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                Ok(())
+            };
+            let n = it.nodes.len();
+            let mut scratch = IndexScratch::new(ax, it, limit);
+            scratch.grow(n, it)?;
+            let mut pure = vec![false; n];
+            let mut any_pure = false;
+            for (u, node) in it.nodes.iter().enumerate() {
+                poll()?;
+                if let Node::Forall(s, _) = *node
+                    && !is_univ(s)
+                    && !hi.is(
+                        u as Ex,
+                        super::horn::HornIx::UNFOLDED
+                            | super::horn::HornIx::GLOBAL
+                            | super::horn::HornIx::FILLER,
+                    )
+                {
+                    pure[u] = true;
+                    any_pure = true;
+                }
+            }
+            if any_pure {
+                // Disqualify any universal with side obligations or non-told derivation paths.
+                for &(lhs, _) in &told {
+                    poll()?;
+                    pure[lhs as usize] = false;
+                }
+                for &(lhs, (_, k)) in &b.conj {
+                    poll()?;
+                    pure[lhs as usize] = false;
+                    pure[k as usize] = false;
+                }
+                for &(lhs, (_, x)) in &b.exist {
+                    poll()?;
+                    pure[lhs as usize] = false;
+                    pure[x as usize] = false;
+                }
+                for &(lhs, _) in &disj {
+                    poll()?;
+                    pure[lhs as usize] = false;
+                }
+                for &(f, x) in &ix.universal {
+                    poll()?;
+                    pure[f as usize] = false;
+                    pure[x as usize] = false;
+                }
+                for &(_, x) in &b.selfs {
+                    poll()?;
+                    pure[x as usize] = false;
+                }
+                for &(_, succ) in b.succ.iter().chain(&data_succ) {
+                    poll()?;
+                    pure[succ as usize] = false;
+                }
+                for &(m, (_, f, orig)) in &hi.body_exist {
+                    poll()?;
+                    pure[m as usize] = false;
+                    pure[f as usize] = false;
+                    pure[orig as usize] = false;
+                }
+                for k in &ax.keys {
+                    poll()?;
+                    pure[k.class as usize] = false;
+                }
+                for node in &it.nodes {
+                    poll()?;
+                    match *node {
+                        Node::Exist(_, f) | Node::Forall(_, f) | Node::AtMost1(_, f) => {
+                            pure[f as usize] = false;
+                        }
+                        Node::Conj(a, b_op) => {
+                            pure[a as usize] = false;
+                            pure[b_op as usize] = false;
+                        }
+                        _ => {}
+                    }
+                }
+                // Count exact holder blocks and pair totals from `told` (sorted by `(holder, rhs)`).
+                let mut num_blocks = 0usize;
+                let mut total_all = 0usize;
+                let mut total_r4 = 0usize;
+                let mut last_holder: Option<Ex> = None;
+                for &(holder, u) in &told {
+                    poll()?;
+                    if !pure[u as usize] {
+                        continue;
+                    }
+                    if last_holder != Some(holder) {
+                        num_blocks += 1;
+                        last_holder = Some(holder);
+                    }
+                    total_all += 1;
+                    if let Node::Forall(s, _) = it.nodes[u as usize]
+                        && ix.roles.inv(s).is_some()
+                    {
+                        total_r4 += 1;
+                    }
+                }
+                if num_blocks > 0 {
+                    let block_id_bytes = n
+                        .checked_mul(size_of::<u32>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let offsets_bytes = num_blocks
+                        .checked_add(1)
+                        .and_then(|c| c.checked_mul(3 * size_of::<u32>()))
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let lens_bytes = num_blocks
+                        .checked_mul(2 * size_of::<u32>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let all_bytes = total_all
+                        .checked_mul(size_of::<(Role, Ex)>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let r3_roles_bytes = total_all
+                        .checked_mul(size_of::<Role>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let r4_bytes = total_r4
+                        .checked_mul(size_of::<(Role, Ex)>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    let total_alloc = block_id_bytes
+                        .checked_add(offsets_bytes)
+                        .and_then(|x| x.checked_add(lens_bytes))
+                        .and_then(|x| x.checked_add(all_bytes))
+                        .and_then(|x| x.checked_add(r3_roles_bytes))
+                        .and_then(|x| x.checked_add(r4_bytes))
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    scratch.grow(total_alloc, it)?;
+
+                    let mut block_id = vec![0u32; n];
+                    let mut all_at = Vec::with_capacity(num_blocks + 1);
+                    let mut all: Vec<(Role, Ex)> = Vec::with_capacity(total_all);
+                    let mut r3_len = Vec::with_capacity(num_blocks);
+                    let mut r3_roles_at = Vec::with_capacity(num_blocks + 1);
+                    let mut r3_roles_len = Vec::with_capacity(num_blocks);
+                    let mut r3_roles: Vec<Role> = Vec::with_capacity(total_all);
+                    let mut r4_at = Vec::with_capacity(num_blocks + 1);
+                    let mut r4: Vec<(Role, Ex)> = Vec::with_capacity(total_r4);
+
+                    let mut read = 0usize;
+                    let mut write = 0usize;
+                    let mut bid = 0u32;
+                    while read < told.len() {
+                        poll()?;
+                        let holder = told[read].0;
+                        let run_start = read;
+                        let mut has_pure = false;
+                        while read < told.len() && told[read].0 == holder {
+                            poll()?;
+                            if pure[told[read].1 as usize] {
+                                has_pure = true;
+                            }
+                            read += 1;
+                        }
+                        if !has_pure {
+                            if write != run_start {
+                                told.copy_within(run_start..read, write);
+                            }
+                            write += read - run_start;
+                            continue;
+                        }
+                        bid += 1;
+                        block_id[holder as usize] = bid;
+                        let a_start = all.len();
+                        let r4_start = r4.len();
+                        let rr_start = r3_roles.len();
+                        all_at.push(a_start as u32);
+                        r4_at.push(r4_start as u32);
+                        r3_roles_at.push(rr_start as u32);
+                        for k in run_start..read {
+                            let pair = told[k];
+                            if pure[pair.1 as usize] {
+                                if let Node::Forall(s, a) = it.nodes[pair.1 as usize] {
+                                    all.push((s, a));
+                                    if let Some(inv_s) = ix.roles.inv(s) {
+                                        r4.push((inv_s, a));
+                                    }
+                                }
+                            } else {
+                                if write != k {
+                                    told[write] = pair;
+                                }
+                                write += 1;
+                            }
+                        }
+                        let a_slice = &mut all[a_start..];
+                        a_slice.sort_unstable();
+                        // Deduplicate `(s, a)` in place within the block tail.
+                        let mut a_write = a_start;
+                        for k in a_start..all.len() {
+                            if a_write == a_start || all[k] != all[a_write - 1] {
+                                all[a_write] = all[k];
+                                a_write += 1;
+                            }
+                        }
+                        all.truncate(a_write);
+                        r3_len.push((a_write - a_start) as u32);
+                        let mut last_role: Option<Role> = None;
+                        for &(s, _) in &all[a_start..a_write] {
+                            if last_role != Some(s) {
+                                r3_roles.push(s);
+                                last_role = Some(s);
+                            }
+                        }
+                        r3_roles_len.push((r3_roles.len() - rr_start) as u32);
+                        let r4_slice = &mut r4[r4_start..];
+                        r4_slice.sort_unstable();
+                        let mut r4_write = r4_start;
+                        for k in r4_start..r4.len() {
+                            if r4_write == r4_start || r4[k] != r4[r4_write - 1] {
+                                r4[r4_write] = r4[k];
+                                r4_write += 1;
+                            }
+                        }
+                        r4.truncate(r4_write);
+                    }
+                    told.truncate(write);
+                    all_at.push(all.len() as u32);
+                    r3_roles_at.push(r3_roles.len() as u32);
+                    r4_at.push(r4.len() as u32);
+                    r3_roles.shrink_to_fit();
+                    all.shrink_to_fit();
+                    r4.shrink_to_fit();
+
+                    drop(pure);
+                    scratch.release(n);
+                    hi.blocks = super::horn::HolderBlocks {
+                        block_id,
+                        all_at,
+                        all,
+                        r3_len,
+                        r3_roles_at,
+                        r3_roles_len,
+                        r3_roles,
+                        r4_at,
+                        r4,
+                    };
+                    let retained_bytes = hi.blocks.bytes();
+                    scratch.sync_to(retained_bytes, it)?;
+                    blocks_guard = scratch.into_guard();
+                } else {
+                    drop(pure);
+                    scratch.release(n);
+                }
+            } else {
+                drop(pure);
+                scratch.release(n);
+            }
+        }
         ix.told = group(&told, |h| &mut h.told, &mut ix.heads, &mut storage, &tick)?;
         let final_told_bytes = told.capacity().saturating_mul(size_of::<(Ex, Ex)>());
         drop(told);
@@ -7320,6 +7621,7 @@ impl Index {
         }
         drop(body_exist_scratch);
         drop(top_atmost_guard);
+        drop(blocks_guard);
         let extra_told = std::mem::take(&mut b.told);
         drop(b);
         if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
@@ -7543,12 +7845,13 @@ fn dt_index(
         let Some(comp) = roles.get(&key.role).map(|r| r.comp) else {
             continue;
         };
-        // an atom the Horn rules also read as a filler has more than its told uses
+        // an atom the Horn rules also read as a filler, or that holds a block of pure
+        // universals (which carry no refire marker), has more than its told uses
         let other = b.dt_other.contains(&e)
             || ix
                 .horn
                 .as_ref()
-                .is_some_and(|h| h.is(e, super::horn::HornIx::FILLER));
+                .is_some_and(|h| h.is(e, super::horn::HornIx::FILLER) || h.blocks.has(e));
         // a told subsumer that has no marker for the atom's component, such as one the
         // Horn index tells after the markers are made, would make the rule's answer
         // depend on the order of the conclusions, so the atom has more than its told uses
@@ -8930,8 +9233,26 @@ fn horn_index(
             .retain(|&(_, (_, e))| gone.binary_search(&e).is_err());
     }
     flags.resize(it.nodes.len(), 0);
+    let mut added_global_univ = false;
     for x in made {
         flags[x as usize] &= !super::horn::HornIx::UNFOLDED;
+        if let Node::Forall(r, a) = it.nodes[x as usize]
+            && ix.is_universal(r)
+        {
+            flags[x as usize] |= super::horn::HornIx::GLOBAL;
+            ix.universal.push((x, a));
+            added_global_univ = true;
+        }
+    }
+    if added_global_univ {
+        let tick = index_tick(assembly, stop);
+        if assembly.is_some() {
+            super::dl_rules::sort_polled(&mut ix.universal, &mut |w| tick(w))?;
+            tick(ix.universal.len())?;
+        } else {
+            ix.universal.sort_unstable();
+        }
+        ix.universal.dedup();
     }
     for n in &it.nodes {
         if let Node::AtMost1(_, f) = *n {
@@ -9054,6 +9375,7 @@ fn horn_index(
         uncounted,
         top_atmost: Vec::new(),
         body_exist,
+        blocks: super::horn::HolderBlocks::default(),
         defer: None,
     })
 }
@@ -12227,7 +12549,11 @@ mod horn_subsumers_index_tests {
         assert!(
             ix.told_of(ix.head(f_ex))
                 .iter()
-                .any(|&t| matches!(ix.head(t).node, Node::Forall(..))),
+                .any(|&t| matches!(ix.head(t).node, Node::Forall(..)))
+                || ix
+                    .horn
+                    .as_ref()
+                    .is_some_and(|h| !h.blocks.all_of(f_ex).is_empty()),
             ":F must receive the direct Forall(r⁻, e) rule"
         );
         assert!(

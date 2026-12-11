@@ -34,14 +34,50 @@ use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// Per-context dominance tracking for runs without individuals (`HornIx::dominate`).
+/// Boxed lazily on [`HornSt`] so ABox / OBO contexts pay 8 bytes instead of 144 bytes.
+#[derive(Clone, Default)]
+pub struct DomSt {
+    /// the successors that no other successor dominates, in a run without individuals
+    /// (item 710)
+    pub live: Vec<(Role, Ex)>,
+    /// the place of the core of each successor of `live` in `cores`, its length and its
+    /// signature
+    pub meta: Vec<(u32, u32, u64)>,
+    /// the cores of the successors in `live`
+    pub cores: Vec<Ex>,
+    /// the successors that another successor dominates, which R3, R5 and R6 pass over
+    pub dominated: Small<(Role, Ex)>,
+    /// the successors of `succ` that `live` and `dominated` sort, from the first
+    pub sorted: usize,
+    /// `(M, N)`: R6 sent the predecessor M the core of the successor N, in a run that
+    /// passes over dominated successors
+    pub told: Small<(Ex, Ex)>,
+}
+
+impl DomSt {
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<DomSt>()
+            + self.live.capacity() * 8
+            + self.meta.capacity() * 16
+            + self.cores.capacity() * 4
+            + self.dominated.bytes()
+            + self.told.bytes()
+    }
+}
+
 /// What a context keeps for the Horn rules.
 #[derive(Clone)]
 pub struct HornSt {
     /// the successors, by role and context
     pub succ: Small<(Role, Ex)>,
-    /// the universals `∀S.A` among the subsumers
+    /// the universals `∀S.A` among the subsumers (impure universals only when holder
+    /// blocks are enabled)
     pub alls: Vec<(Role, Ex)>,
-    /// the roles of the universals, each once
+    /// append-only log of block-bearing holders derived by this context (deduplicated
+    /// because each holder is pushed at most once when `st.subs.insert(d)` succeeds)
+    pub holders: Vec<Ex>,
+    /// the roles of the universals (from both `alls` and `holders`), each once
     pub all_roles: Vec<Role>,
     /// the at-most restrictions `≤1 S.B` among the subsumers
     pub atmost: Vec<(Role, Ex)>,
@@ -75,25 +111,13 @@ pub struct HornSt {
     pub same: Small<Ex>,
     /// the predecessors told that this context is singular
     pub told_singular: Small<Ex>,
-    /// the successors that no other successor dominates, in a run without individuals
-    /// (item 710)
-    pub live: Vec<(Role, Ex)>,
-    /// the place of the core of each successor of `live` in `cores`, its length and its
-    /// signature
-    pub meta: Vec<(u32, u32, u64)>,
-    /// the cores of the successors in `live`
-    pub cores: Vec<Ex>,
-    /// the successors that another successor dominates, which R3, R5 and R6 pass over
-    pub dominated: Small<(Role, Ex)>,
-    /// the successors of `succ` that `live` and `dominated` sort, from the first
-    pub sorted: usize,
-    /// `(M, N)`: R6 sent the predecessor M the core of the successor N, in a run that
-    /// passes over dominated successors
-    pub told: Small<(Ex, Ex)>,
-    /// the prefix of `alls` already flushed to the first `flushed_succ` entries of
-    /// `succ` while the context was real and satisfiable, so later `dirty` flushes do
-    /// not resend old universal fillers to nominal successors (roadmap item 1620)
+    /// lazily allocated dominance state (only populated when `HornIx::dominate` is true)
+    pub dom: Option<Box<DomSt>>,
+    /// the prefixes of `alls` and `holders` already flushed to the first `flushed_succ`
+    /// entries of `succ` while the context was real and satisfiable, so later `dirty`
+    /// flushes do not resend old universal fillers to nominal successors (roadmap item 1620)
     pub flushed_alls: u32,
+    pub flushed_holders: u32,
     pub flushed_succ: u32,
     /// whether a flush of a run that defers the states of the automata left a state out
     /// of a successor's conjunction, so that a world, whose rules defer none, extends the
@@ -106,6 +130,7 @@ impl Default for HornSt {
         Self {
             succ: Small::default(),
             alls: Vec::new(),
+            holders: Vec::new(),
             all_roles: Vec::new(),
             atmost: Vec::new(),
             succ_in: Small::default(),
@@ -120,13 +145,9 @@ impl Default for HornSt {
             real_preds: Small::default(),
             same: Small::default(),
             told_singular: Small::default(),
-            live: Vec::new(),
-            meta: Vec::new(),
-            cores: Vec::new(),
-            dominated: Small::default(),
-            sorted: 0,
-            told: Small::default(),
+            dom: None,
             flushed_alls: 0,
+            flushed_holders: 0,
             flushed_succ: 0,
             lazy: false,
         }
@@ -137,6 +158,7 @@ impl HornSt {
     pub fn bytes(&self) -> usize {
         self.succ.bytes()
             + self.alls.capacity() * 8
+            + self.holders.capacity() * 4
             + self.all_roles.capacity() * 4
             + self.atmost.capacity() * 8
             + self.succ_in.bytes()
@@ -147,11 +169,7 @@ impl HornSt {
             + self.real_preds.bytes()
             + self.same.bytes()
             + self.told_singular.bytes()
-            + self.live.capacity() * 8
-            + self.meta.capacity() * 16
-            + self.cores.capacity() * 4
-            + self.dominated.bytes()
-            + self.told.bytes()
+            + self.dom.as_deref().map_or(0, DomSt::bytes)
     }
 
     /// Whether the context has no pending R3 extension or R5 merge waiting for [`flush`].
@@ -162,12 +180,15 @@ impl HornSt {
     /// Forgets which successors dominate which, which [`sync`] finds again from the
     /// successors in their order, for a state whose context ids change.
     pub fn forget_dominance(&mut self) {
-        self.live = Vec::new();
-        self.meta = Vec::new();
-        self.cores = Vec::new();
-        self.dominated = Small::default();
-        self.sorted = 0;
+        if let Some(d) = self.dom.as_deref_mut() {
+            d.live = Vec::new();
+            d.meta = Vec::new();
+            d.cores = Vec::new();
+            d.dominated = Small::default();
+            d.sorted = 0;
+        }
         self.flushed_alls = 0;
+        self.flushed_holders = 0;
         self.flushed_succ = 0;
     }
 }
@@ -381,18 +402,20 @@ fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     }
     let Some(x) = st.extra.as_mut() else { return };
     let h = &mut x.horn;
-    if h.sorted == h.succ.list.len() {
+    let cur_sorted = h.dom.as_deref().map_or(0, |d| d.sorted);
+    if cur_sorted == h.succ.list.len() {
         return;
     }
+    let d = h.dom.get_or_insert_with(Box::default);
     let roles = &ix.roles;
     let mut core = Vec::new();
     // the sort's entries are charged to the run's memory at each check of the bounds and
     // at the end, as data the activation keeps, whose charge the run's sink batches
     let mut charge = 0usize;
-    while h.sorted < h.succ.list.len() {
+    while d.sorted < h.succ.list.len() {
         // a sort of many successors polls the run's bounds, and one that stops leaves
         // the rest unsorted, which the rules read as successors that no other dominates
-        if h.sorted.is_multiple_of(64) {
+        if d.sorted.is_multiple_of(64) {
             if charge > 0 {
                 out.keep_data(std::mem::take(&mut charge));
             }
@@ -400,8 +423,8 @@ fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
                 return;
             }
         }
-        let (r, n) = h.succ.list[h.sorted];
-        h.sorted += 1;
+        let (r, n) = h.succ.list[d.sorted];
+        d.sorted += 1;
         out.core(ix, n, &mut core);
         let sig = signature(&core);
         // the sort's entry for the successor, in `live` with its core or in `dominated`,
@@ -409,70 +432,70 @@ fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
         // drops are released; a run past its budget stops at its next check
         // past LIVE_MOST successors that no other dominates, a successor is compared with
         // none, so that the sort costs at most that many comparisons for each successor
-        if h.live.len() >= LIVE_MOST {
-            h.meta.push((h.cores.len() as u32, core.len() as u32, sig));
-            h.cores.extend_from_slice(&core);
-            h.live.push((r, n));
+        if d.live.len() >= LIVE_MOST {
+            d.meta.push((d.cores.len() as u32, core.len() as u32, sig));
+            d.cores.extend_from_slice(&core);
+            d.live.push((r, n));
             charge += SORT_BYTES + 4 * core.len();
             continue;
         }
-        let cores = &h.cores;
+        let cores = &d.cores;
         let of = |at: u32, len: u32| &cores[at as usize..(at + len) as usize];
         // a core is part of another only when its signature is part of the other's, which
         // passes over most pairs before the roles and the cores are compared
-        if h.meta
+        if d.meta
             .iter()
-            .zip(&h.live)
+            .zip(&d.live)
             .any(|(&(at, len, sig2), &(r2, _))| {
                 sig & !sig2 == 0 && roles.sub(r2, r) && subset(&core, of(at, len))
             })
         {
-            h.dominated.insert((r, n));
+            d.dominated.insert((r, n));
             charge += SORT_BYTES;
             continue;
         }
         // the successors that the new one dominates leave `live`, keeping an entry in
         // `dominated`, and their cores stay charged until a compaction drops them
         let mut kept = 0;
-        for i in 0..h.live.len() {
-            let (r2, n2) = h.live[i];
-            let (at, len, sig2) = h.meta[i];
+        for i in 0..d.live.len() {
+            let (r2, n2) = d.live[i];
+            let (at, len, sig2) = d.meta[i];
             if sig2 & !sig == 0 && roles.sub(r, r2) && subset(of(at, len), &core) {
-                h.dominated.insert((r2, n2));
+                d.dominated.insert((r2, n2));
             } else {
-                h.live[kept] = h.live[i];
-                h.meta[kept] = h.meta[i];
+                d.live[kept] = d.live[i];
+                d.meta[kept] = d.meta[i];
                 kept += 1;
             }
         }
-        let left = kept < h.live.len();
-        h.live.truncate(kept);
-        h.meta.truncate(kept);
-        h.meta.push((h.cores.len() as u32, core.len() as u32, sig));
-        h.cores.extend_from_slice(&core);
-        h.live.push((r, n));
+        let left = kept < d.live.len();
+        d.live.truncate(kept);
+        d.meta.truncate(kept);
+        d.meta.push((d.cores.len() as u32, core.len() as u32, sig));
+        d.cores.extend_from_slice(&core);
+        d.live.push((r, n));
         charge += SORT_BYTES + 4 * core.len();
         // the cores of the successors that left `live` go once they take half the room,
         // which only a successor's leaving can bring about
         if left
-            && h.cores.len() > 64
-            && h.cores.len() > 2 * h.meta.iter().map(|l| l.1 as usize).sum::<usize>()
+            && d.cores.len() > 64
+            && d.cores.len() > 2 * d.meta.iter().map(|l| l.1 as usize).sum::<usize>()
         {
-            let mut cores = Vec::with_capacity(h.cores.len() / 2);
-            for l in &mut h.meta {
+            let mut cores = Vec::with_capacity(d.cores.len() / 2);
+            for l in &mut d.meta {
                 let at = cores.len() as u32;
-                cores.extend_from_slice(&h.cores[l.0 as usize..(l.0 + l.1) as usize]);
+                cores.extend_from_slice(&d.cores[l.0 as usize..(l.0 + l.1) as usize]);
                 l.0 = at;
             }
             // the cores this sort has not charged yet come off what it has still to
             // charge, and only the rest, charged before, is released
-            let freed = 4 * (h.cores.len() - cores.len());
+            let freed = 4 * (d.cores.len() - cores.len());
             let unpaid = freed.min(charge);
             charge -= unpaid;
             if freed > unpaid {
                 out.release_data(freed - unpaid);
             }
-            h.cores = cores;
+            d.cores = cores;
         }
     }
     if charge > 0 {
@@ -502,7 +525,8 @@ fn is_dominated(ix: &Index, st: &State, r: Role, n: Ex) -> bool {
         && st
             .extra
             .as_ref()
-            .is_some_and(|x| x.horn.dominated.contains(&(r, n)))
+            .and_then(|x| x.horn.dom.as_deref())
+            .is_some_and(|d| d.dominated.contains(&(r, n)))
 }
 
 /// The successors that `≤1 S.B` counts.
@@ -513,7 +537,10 @@ fn members(ix: &Index, st: &State, s: Role, b: Ex) -> Vec<Member> {
         let h = &x.horn;
         // the successors that a stopped sort left unsorted count as well
         let (sorted, rest) = if dominates(ix) {
-            (&h.live[..], &h.succ.list[h.sorted..])
+            match h.dom.as_deref() {
+                Some(d) => (&d.live[..], &h.succ.list[d.sorted..]),
+                None => (&[][..], &h.succ.list[..]),
+            }
         } else {
             (&h.succ.list[..], &h.succ.list[..0])
         };
@@ -560,13 +587,23 @@ struct Told(Option<Small<(Ex, Ex)>>, usize);
 
 impl Told {
     fn take(ix: &Index, st: &mut State) -> Told {
-        Told(dominates(ix).then(|| std::mem::take(&mut hs(st).told)), 0)
+        Told(
+            dominates(ix).then(|| {
+                hs(st)
+                    .dom
+                    .as_deref_mut()
+                    .map_or_else(Small::default, |d| std::mem::take(&mut d.told))
+            }),
+            0,
+        )
     }
     /// Puts the record back and charges the pairs it recorded to the run's memory, once
     /// for all of them; a run past its budget stops at its next check.
     fn put<S: Sink>(self, st: &mut State, out: &mut S) {
-        if let Some(t) = self.0 {
-            hs(st).told = t;
+        if let Some(t) = self.0
+            && (!t.list.is_empty() || hs(st).dom.is_some())
+        {
+            hs(st).dom.get_or_insert_with(Box::default).told = t;
         }
         if self.1 > 0 {
             out.keep_data(self.1);
@@ -720,6 +757,30 @@ fn succ_body<S: Sink>(
                             break;
                         }
                         None => return false,
+                    }
+                }
+            }
+            if skip
+                && !h.holders.is_empty()
+                && let Some(hi) = ix.horn.as_deref()
+            {
+                let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+                'holders: for &hd in &h.holders {
+                    for &(s, a) in hi.blocks.r3_of(hd) {
+                        work += 1;
+                        if work.is_multiple_of(POLL) && !out.go_on() {
+                            return false;
+                        }
+                        if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                            match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
+                                Some(true) => {}
+                                Some(false) => {
+                                    skip = false;
+                                    break 'holders;
+                                }
+                                None => return false,
+                            }
+                        }
                     }
                 }
             }
@@ -927,7 +988,7 @@ fn profile_pending(ix: &Index, d: &Defer, st: &mut State) {
     let Some(x) = st.extra.as_mut() else { return };
     let h = &mut x.horn;
     // a flush after a new universal extends every successor
-    if h.dirty || h.alls.is_empty() {
+    if h.dirty || h.all_roles.is_empty() {
         return;
     }
     changed.sort_unstable();
@@ -1191,6 +1252,13 @@ fn deferred<S: Sink>(
                                 && roles.sub(i, l)
                             {
                                 back.push(p);
+                            }
+                        }
+                        if let Some(hi) = ix.horn.as_deref() {
+                            for &(l, p) in hi.blocks.all_of(a) {
+                                if roles.sub(i, l) {
+                                    back.push(p);
+                                }
                             }
                         }
                     }
@@ -1459,15 +1527,20 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
     let was_dirty = h.dirty;
     let prev_alls = h.flushed_alls as usize;
+    let prev_holders = h.flushed_holders as usize;
     let prev_succ = h.flushed_succ as usize;
     let mut todo: Vec<(Role, Ex)> = if was_dirty {
         h.pending.clear();
         if dominates(ix) {
-            h.live
-                .iter()
-                .copied()
-                .chain(h.succ.list[h.sorted..].iter().copied())
-                .collect()
+            match h.dom.as_deref() {
+                Some(d) => d
+                    .live
+                    .iter()
+                    .copied()
+                    .chain(h.succ.list[d.sorted..].iter().copied())
+                    .collect(),
+                None => h.succ.list.to_vec(),
+            }
         } else {
             h.succ.list.to_vec()
         }
@@ -1476,8 +1549,11 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     };
     // a dominated successor's extension is dominated by that of the successor that
     // dominates it, which R3 extends as well
-    if dominates(ix) && !h.dominated.list.is_empty() {
-        todo.retain(|&(r, n)| !h.dominated.contains(&(r, n)));
+    if dominates(ix)
+        && let Some(d) = h.dom.as_deref()
+        && !d.dominated.list.is_empty()
+    {
+        todo.retain(|&(r, n)| !d.dominated.contains(&(r, n)));
     }
     h.dirty = false;
     // the fillers of the universals that apply to each role of the successors
@@ -1487,20 +1563,63 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     // a short list for the few roles of most contexts, and a map beyond them
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
-    let of = |r: Role| -> Vec<Ex> {
-        h.alls
+    let hi = ix.horn.as_deref();
+    let mut scan_work = 0usize;
+    let collect_fillers = |r: Role, scan_work: &mut usize, out: &S| -> Option<Vec<Ex>> {
+        let mut fs: Vec<Ex> = h
+            .alls
             .iter()
             .filter(|&&(s, _)| roles.sub(r, s))
             .map(|&(_, a)| a)
-            .collect()
+            .collect();
+        if let Some(hi) = hi
+            && !h.holders.is_empty()
+        {
+            let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+            for &hd in &h.holders {
+                let r3 = hi.blocks.r3_of(hd);
+                if r3.is_empty() {
+                    continue;
+                }
+                if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
+                    for s in std::iter::once(r).chain(r_sup.iter().copied()) {
+                        *scan_work += 1;
+                        if (*scan_work).is_multiple_of(POLL) && !out.go_on() {
+                            return None;
+                        }
+                        let start = r3.partition_point(|&(role, _)| role < s);
+                        for &(role, a) in &r3[start..] {
+                            if role != s {
+                                break;
+                            }
+                            fs.push(a);
+                        }
+                    }
+                } else {
+                    for &(s, a) in r3 {
+                        *scan_work += 1;
+                        if (*scan_work).is_multiple_of(POLL) && !out.go_on() {
+                            return None;
+                        }
+                        if s == r || r_sup.binary_search(&s).is_ok() {
+                            fs.push(a);
+                        }
+                    }
+                }
+            }
+            if fs.len() > 1 {
+                fs.sort_unstable();
+                fs.dedup();
+            }
+        }
+        Some(fs)
     };
-    let mut scan_work = 0usize;
     for (idx, (r, n)) in todo.into_iter().enumerate() {
         if use_nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
-            let start_all = if was_dirty && !dominates(ix) && idx < prev_succ {
-                prev_alls
+            let (start_all, start_holder) = if was_dirty && !dominates(ix) && idx < prev_succ {
+                (prev_alls, prev_holders)
             } else {
-                0
+                (0, 0)
             };
             nom_fs.clear();
             let mut has_other_nom = false;
@@ -1518,6 +1637,31 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                         Some(true) => {}
                         Some(false) => nom_fs.push(a),
                         None => return false,
+                    }
+                }
+            }
+            if !has_other_nom
+                && let Some(hi) = hi
+                && start_holder < h.holders.len()
+            {
+                let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+                'nom_holders: for &hd in &h.holders[start_holder..] {
+                    for &(s, a) in hi.blocks.r3_of(hd) {
+                        scan_work += 1;
+                        if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                            return false;
+                        }
+                        if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                            if matches!(ix.head(a).node, Node::Nominal(_)) {
+                                has_other_nom = true;
+                                break 'nom_holders;
+                            }
+                            match r4_covers_poll(ix, back, s, a, n, &mut scan_work, out) {
+                                Some(true) => {}
+                                Some(false) => nom_fs.push(a),
+                                None => return false,
+                            }
+                        }
                     }
                 }
             }
@@ -1545,16 +1689,31 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
             match few.iter().position(|(x, _)| *x == r) {
                 Some(at) => &few[at].1,
                 None if few.len() < 8 => {
-                    few.push((r, of(r)));
+                    let Some(v) = collect_fillers(r, &mut scan_work, out) else {
+                        return false;
+                    };
+                    few.push((r, v));
                     &few[few.len() - 1].1
                 }
                 None => {
                     many.extend(few.drain(..));
-                    many.entry(r).or_insert_with(|| of(r))
+                    if let std::collections::hash_map::Entry::Vacant(e) = many.entry(r) {
+                        let Some(v) = collect_fillers(r, &mut scan_work, out) else {
+                            return false;
+                        };
+                        e.insert(v);
+                    }
+                    &many[&r]
                 }
             }
         } else {
-            many.entry(r).or_insert_with(|| of(r))
+            if let std::collections::hash_map::Entry::Vacant(e) = many.entry(r) {
+                let Some(v) = collect_fillers(r, &mut scan_work, out) else {
+                    return false;
+                };
+                e.insert(v);
+            }
+            &many[&r]
         };
         sent |= extend::<_, DEFER>(ix, real, fs, n, r, &mut sends, out);
         // a run that stopped keeps nothing of the flush
@@ -1564,9 +1723,134 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     }
     if use_nom_fast && was_dirty && !dominates(ix) {
         h.flushed_alls = h.alls.len() as u32;
+        h.flushed_holders = h.holders.len() as u32;
         h.flushed_succ = h.succ.list.len() as u32;
     }
     sent
+}
+
+/// The context derives `d`, a holder with a precomputed block of pure universals:
+/// appends `d` to `HornSt::holders` (pre-admitting any vector growth), delivers R4 on
+/// the immediate path (or arms `out.defer()` for batched `flush_links`), updates
+/// `all_roles`, and marks `dirty` when any existing successor matches a block R3 role.
+pub fn holder_block<S: Sink>(ix: &Index, hi: &HornIx, st: &mut State, d: Ex, out: &mut S) {
+    let bid = hi.blocks.id_of(d);
+    if bid == 0 {
+        return;
+    }
+    let r4 = hi.blocks.r4_by_id(bid);
+    let r3 = hi.blocks.r3_by_id(bid);
+    if r4.is_empty() && r3.is_empty() {
+        return;
+    }
+    // Pre-admit any moving-reallocation overlap of `h.holders` before pushing `d`.
+    {
+        let h = &mut st.extra.get_or_insert_with(Box::default).horn;
+        debug_assert!(
+            !h.holders.contains(&d),
+            "a block-bearing holder derived twice in one context"
+        );
+        let old_cap = h.holders.capacity();
+        if h.holders.len() == old_cap {
+            let next_cap = if old_cap == 0 {
+                4
+            } else {
+                old_cap.saturating_mul(2)
+            };
+            let Some(overlap) = old_cap
+                .checked_add(next_cap)
+                .and_then(|n| n.checked_mul(std::mem::size_of::<Ex>()))
+            else {
+                out.speculative_overflow();
+                return;
+            };
+            if !out.admit_data(overlap) {
+                return;
+            }
+            h.holders.reserve_exact(next_cap - old_cap);
+            let new_cap = h.holders.capacity();
+            let kept = new_cap.saturating_sub(old_cap) * std::mem::size_of::<Ex>();
+            if kept > overlap {
+                out.keep_data(kept - overlap);
+            } else if overlap > kept {
+                out.release_data(overlap - kept);
+            }
+        }
+        h.holders.push(d);
+    }
+    let roles = &ix.roles;
+    if !r4.is_empty() && !out.defer() && !st.back.is_empty() {
+        let mut work = 0usize;
+        for (r, srcs) in &st.back {
+            let r_sup = roles.sup.get(*r as usize).map_or(&[][..], Vec::as_slice);
+            for &(inv_s, a) in r4 {
+                work += 1;
+                if work.is_multiple_of(POLL) && !out.go_on() {
+                    return;
+                }
+                if *r == inv_s || r_sup.binary_search(&inv_s).is_ok() {
+                    for &e in &srcs.list {
+                        out.send(e, Concl::Sub(a));
+                    }
+                }
+            }
+        }
+    }
+    if r3.is_empty() {
+        return;
+    }
+    let r3_roles = hi.blocks.r3_roles_by_id(bid);
+    let real = st.real;
+    let bottom = st.bottom;
+    let back = &st.back;
+    let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
+    for &s in r3_roles {
+        if !h.all_roles.contains(&s) {
+            h.all_roles.push(s);
+        }
+    }
+    if !h.dirty && !h.succ.list.is_empty() {
+        let nom_fast = real && !bottom;
+        let mut work = 0usize;
+        let mut needs = false;
+        'succs: for &(r, n) in &h.succ.list {
+            work += 1;
+            if work.is_multiple_of(POLL) && !out.go_on() {
+                return;
+            }
+            let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+            if !r3_roles
+                .iter()
+                .any(|&s| s == r || r_sup.binary_search(&s).is_ok())
+            {
+                continue;
+            }
+            if nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
+                for &(s, a) in r3 {
+                    work += 1;
+                    if work.is_multiple_of(POLL) && !out.go_on() {
+                        return;
+                    }
+                    if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
+                        match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
+                            Some(true) => continue,
+                            Some(false) => {
+                                needs = true;
+                                break 'succs;
+                            }
+                            None => return,
+                        }
+                    }
+                }
+            } else {
+                needs = true;
+                break 'succs;
+            }
+        }
+        if needs {
+            h.dirty = true;
+        }
+    }
 }
 
 /// The context derives `∀s.a`: R4 to the predecessors, and R3 to the successors.
@@ -1928,7 +2212,12 @@ pub fn succ_in<S: Sink>(ix: &Index, me: Ex, st: &mut State, n: Ex, b: Ex, out: &
                 .list
                 .iter()
                 .filter(move |&&(r, n2)| {
-                    n2 == n && roles.sub(r, s) && !(dom && h.dominated.contains(&(r, n2)))
+                    n2 == n
+                        && roles.sub(r, s)
+                        && !(dom
+                            && h.dom
+                                .as_deref()
+                                .is_some_and(|d| d.dominated.contains(&(r, n2))))
                 })
                 .map(move |&(r, _)| (s, r))
         })
@@ -2565,6 +2854,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         (ix, cs)
@@ -2618,6 +2908,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         (ix, me, n)
@@ -2686,6 +2977,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         let mut st2 = State::default();
@@ -2714,6 +3006,7 @@ mod tests {
                 uncounted: Vec::new(),
                 top_atmost: Vec::new(),
                 body_exist: Vec::new(),
+                blocks: Default::default(),
                 defer: None,
             }));
             let over = under;
@@ -3093,6 +3386,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         let state = |real: bool| {
@@ -3152,6 +3446,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         // a is its own successor by three roles, each with a filler of its own and one
@@ -3208,6 +3503,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         // a has itself and three classes as successors by one role, and four at-most
@@ -3272,6 +3568,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         // each role has an at-most restriction of its own, with an individual and a class
@@ -3329,7 +3626,19 @@ mod tests {
         assert!(!told.first(cs[0], cs[1]));
         told.put(&mut st, &mut out);
         assert_eq!(out.reserved, TOLD_BYTES);
-        assert_eq!(st.extra.as_ref().unwrap().horn.told.list.len(), 1);
+        assert_eq!(
+            st.extra
+                .as_ref()
+                .unwrap()
+                .horn
+                .dom
+                .as_deref()
+                .unwrap()
+                .told
+                .list
+                .len(),
+            1
+        );
     }
 
     /// A sort of many successors polls the run's bounds and stops when the run does, and
@@ -3344,12 +3653,22 @@ mod tests {
         // the run stops at the sort's third check, after it sorted 128 successors
         let mut out = Checks::new(2);
         sync(&ix, &mut st, &mut out);
-        let h = &st.extra.as_ref().unwrap().horn;
-        assert_eq!(h.sorted, 128, "the sort did not poll");
+        let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
+        assert_eq!(d.sorted, 128, "the sort did not poll");
         assert_eq!(members(&ix, &st, 0, TOP).len(), cs.len());
         let mut out = Checks::new(usize::MAX);
         sync(&ix, &mut st, &mut out);
-        assert_eq!(st.extra.as_ref().unwrap().horn.sorted, cs.len());
+        assert_eq!(
+            st.extra
+                .as_ref()
+                .unwrap()
+                .horn
+                .dom
+                .as_deref()
+                .unwrap()
+                .sorted,
+            cs.len()
+        );
         assert_eq!(members(&ix, &st, 0, TOP).len(), cs.len());
         assert!(out.reserved > 0);
     }
@@ -3378,6 +3697,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         let mut st = State::default();
@@ -3396,10 +3716,10 @@ mod tests {
         hs(&mut st).succ.insert((0, k));
         hs(&mut st).succ.insert((0, k2));
         sync(&ix, &mut st, &mut out);
-        let h = &st.extra.as_ref().unwrap().horn;
-        assert_eq!(h.live.len(), 1);
-        assert_eq!(h.cores.len(), 101);
-        let kept = SORT_BYTES + h.dominated.list.len() * SORT_BYTES + 4 * h.cores.len();
+        let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
+        assert_eq!(d.live.len(), 1);
+        assert_eq!(d.cores.len(), 101);
+        let kept = SORT_BYTES + d.dominated.list.len() * SORT_BYTES + 4 * d.cores.len();
         assert_eq!(out.reserved - out.released, kept);
     }
 
@@ -3450,6 +3770,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         let mut st = State::default();
@@ -3458,10 +3779,10 @@ mod tests {
         }
         let mut out = Held(0);
         sync(&ix, &mut st, &mut out);
-        let h = &st.extra.as_ref().unwrap().horn;
-        assert_eq!(h.live.len(), 1);
-        assert_eq!(h.cores.len(), 40, "the sort did not compact");
-        let kept = SORT_BYTES + h.dominated.list.len() * SORT_BYTES + 4 * h.cores.len();
+        let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
+        assert_eq!(d.live.len(), 1);
+        assert_eq!(d.cores.len(), 40, "the sort did not compact");
+        let kept = SORT_BYTES + d.dominated.list.len() * SORT_BYTES + 4 * d.cores.len();
         assert_eq!(out.0, kept);
     }
 
@@ -3503,6 +3824,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: vec![(0, TOP)],
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         // Leaf context with no loops and no successors: `back` does not allocate `extra`.
@@ -3552,6 +3874,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
         let mut st = State {
@@ -3679,6 +4002,7 @@ mod tests {
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
             body_exist: Vec::new(),
+            blocks: Default::default(),
             defer: None,
         }));
 
@@ -3767,5 +4091,445 @@ mod tests {
             succ_visits < full_product,
             "succ must stop before full product ({full_product}), visited {succ_visits}"
         );
+    }
+
+    #[test]
+    fn holder_blocks_shadow_set_parity_across_horn_sroiq_and_defer_modes() {
+        use super::super::horn::{DeferStates, with_defer_states, with_holder_blocks};
+        use super::super::{Limits, Saturation};
+        use crate::model::{AxiomKind, Class};
+        use crate::ofn_read;
+        use std::collections::BTreeSet;
+
+        // Comprehensive Horn-SROIQ fixtures exercising:
+        // 1. Inverses, symmetric properties, transitive + 3-step chains, absorbed fillers,
+        //    and deferred-state unfoldings.
+        // 2. Nominals, ObjectHasValue, ObjectOneOf, HasKey, universal role, and at-most
+        //    cardinalities.
+        // 3. Impure universals: universal as conjunction operand, universal as AtMost1
+        //    filler, and ontology unfolded universal coinciding with a made universal.
+        let fixtures: &[(&str, &str)] = &[
+            (
+                "chains_inverses_symmetric_absorbed",
+                "Prefix(:=<http://ex.org/hb1#>)
+Ontology(
+  TransitiveObjectProperty(:part_of)
+  InverseObjectProperties(:part_of :has_part)
+  SymmetricObjectProperty(:sym)
+  SubObjectPropertyOf(ObjectPropertyChain(:p1 :p2 :p3) :long_chain)
+  InverseObjectProperties(:long_chain :long_chain_inv)
+  SubClassOf(:A ObjectSomeValuesFrom(:part_of :B))
+  SubClassOf(:B ObjectSomeValuesFrom(:part_of :C))
+  SubClassOf(:A ObjectAllValuesFrom(:part_of :AbsorbedLeaf))
+  SubClassOf(:A ObjectAllValuesFrom(:part_of :ActiveFiller))
+  SubClassOf(:ActiveFiller :ActiveOut)
+  SubClassOf(:C ObjectAllValuesFrom(:has_part :BackTag))
+  SubClassOf(:C ObjectSomeValuesFrom(:sym :S1))
+  SubClassOf(:S1 ObjectAllValuesFrom(:sym :SymBack))
+  SubClassOf(:X ObjectSomeValuesFrom(:p1 :Y))
+  SubClassOf(:Y ObjectSomeValuesFrom(:p2 :Z))
+  SubClassOf(:Z ObjectSomeValuesFrom(:p3 :W))
+  SubClassOf(:X ObjectAllValuesFrom(:long_chain :ChainHit))
+  SubClassOf(:W ObjectAllValuesFrom(:long_chain_inv :ChainBack))
+  EquivalentClasses(:MembraneBounded ObjectIntersectionOf(:C ObjectSomeValuesFrom(:has_part :A)))
+  SubClassOf(:MembraneBounded :MBOut)
+)",
+            ),
+            (
+                "nominals_haskey_atmost_universal_role",
+                "Prefix(:=<http://ex.org/hb2#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  TransitiveObjectProperty(:r)
+  InverseObjectProperties(:r :ri)
+  FunctionalObjectProperty(:f)
+  HasKey(:K (:k) ())
+  SubClassOf(:K ObjectAllValuesFrom(:r :FromK))
+  SubClassOf(:K ObjectAllValuesFrom(:ri :FromKInv))
+  SubClassOf(:P ObjectAllValuesFrom(:f :FuncFiller))
+  SubClassOf(:P ObjectMaxCardinality(1 :f :FuncFiller))
+  SubClassOf(:P ObjectSomeValuesFrom(:f :Q1))
+  SubClassOf(:P ObjectSomeValuesFrom(:f :Q2))
+  SubClassOf(:Q1 :FuncFiller)
+  SubClassOf(:Q2 :FuncFiller)
+  SubClassOf(ObjectIntersectionOf(:Q1 :Q2) :MergedQ)
+  ClassAssertion(:K :i1)
+  ClassAssertion(:K :i2)
+  ObjectPropertyAssertion(:k :i1 :v)
+  ObjectPropertyAssertion(:k :i2 :v)
+  ObjectPropertyAssertion(:r :i1 :j)
+  ClassAssertion(:P :i1)
+  SubClassOf(:JTag ObjectAllValuesFrom(owl:topObjectProperty :GlobalHit))
+  ClassAssertion(:JTag :j)
+  SubClassOf(:NomSrc ObjectHasValue(:r :j))
+  SubClassOf(:NomSrc ObjectAllValuesFrom(:r :NomFiller))
+)",
+            ),
+            (
+                "impure_universals_and_shared_unfolded_node",
+                "Prefix(:=<http://ex.org/hb3#>)
+Ontology(
+  TransitiveObjectProperty(:t)
+  InverseObjectProperties(:t :ti)
+  SubClassOf(:A ObjectAllValuesFrom(:t :B))
+  SubClassOf(:X ObjectAllValuesFrom(:t :B))
+  SubClassOf(:B :BOut)
+  SubClassOf(:E ObjectAllValuesFrom(:u :D))
+  SubClassOf(:A ObjectSomeValuesFrom(:t :Y))
+  SubClassOf(:Y ObjectSomeValuesFrom(:t :Z))
+  SubClassOf(:E ObjectSomeValuesFrom(:u :W))
+  SubClassOf(ObjectSomeValuesFrom(:ti :BOut) :TiHit)
+)",
+            ),
+        ];
+
+        for &(name, ofn) in fixtures {
+            let axioms = ofn_read::parse(ofn).unwrap().axioms;
+            let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+            for &defer_mode in &[DeferStates::Never, DeferStates::Always] {
+                for &threads in &[1usize, 4] {
+                    let limits = Limits {
+                        threads,
+                        ..Limits::default()
+                    };
+                    let mut legacy_sat = Saturation::new();
+                    let legacy_out = with_holder_blocks(false, || {
+                        with_defer_states(defer_mode, || legacy_sat.classify(&kinds, None, &limits))
+                    })
+                    .unwrap();
+
+                    let mut blocks_sat = Saturation::new();
+                    let blocks_out = with_holder_blocks(true, || {
+                        with_defer_states(defer_mode, || blocks_sat.classify(&kinds, None, &limits))
+                    })
+                    .unwrap();
+
+                    assert_eq!(
+                        blocks_out.taxonomy.axioms(),
+                        legacy_out.taxonomy.axioms(),
+                        "taxonomy mismatch on {name} (defer={defer_mode:?}, threads={threads})"
+                    );
+                    assert_eq!(
+                        blocks_out.consistency, legacy_out.consistency,
+                        "consistency mismatch on {name} (defer={defer_mode:?}, threads={threads})"
+                    );
+                    assert_eq!(
+                        blocks_out.stats.tier, legacy_out.stats.tier,
+                        "tier mismatch on {name}"
+                    );
+                    for cls in blocks_out.taxonomy.classes() {
+                        assert_eq!(
+                            blocks_sat.describe(cls).map(|d| d.instances),
+                            legacy_sat.describe(cls).map(|d| d.instances),
+                            "instances mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
+                        );
+                    }
+                    let _ = Class::thing();
+
+                    // Shadow-set equality on every named class & individual context:
+                    // decoded `alls` and `props` sets from Holder Blocks must match the
+                    // legacy `alls` and `props` sets identically (eager mode, single-thread
+                    // deterministic state, and deferred mode).
+                    let b_ix = blocks_sat.index.as_ref().expect("blocks index");
+                    let l_ix = legacy_sat.index.as_ref().expect("legacy index");
+                    let b_hi = b_ix.horn.as_ref().expect("blocks horn index");
+                    assert!(
+                        !b_hi.blocks.is_empty(),
+                        "expected non-empty HolderBlocks on {name}"
+                    );
+                    // Compare decoded R3 (`alls`) and R4 (`props`) sets across every named
+                    // class and individual context by canonical `(role, filler)` node identity.
+                    let decode_node = |sat: &Saturation, e: Ex| -> String {
+                        match sat.interner.nodes[e as usize] {
+                            Node::Class(id) => {
+                                format!("C:{}", sat.interner.classes[id as usize].as_str())
+                            }
+                            Node::Nominal(id) => {
+                                format!("I:{}", sat.interner.individuals[id as usize].as_str())
+                            }
+                            Node::Bottom => "BOT".to_string(),
+                            Node::Top => "TOP".to_string(),
+                            _ => String::new(),
+                        }
+                    };
+                    let role_name = |sat: &Saturation, r: Role| -> String {
+                        sat.interner
+                            .roles
+                            .get(r as usize)
+                            .map(|p| format!("{p:?}"))
+                            .unwrap_or_else(|| format!("r#{r}"))
+                    };
+                    let class_ex = |sat: &Saturation, cls: &Class| -> Option<Ex> {
+                        sat.interner.nodes.iter().enumerate().find_map(|(e, n)| {
+                            if let Node::Class(id) = *n
+                                && &sat.interner.classes[id as usize] == cls
+                            {
+                                Some(e as Ex)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    for cls in blocks_out.taxonomy.classes() {
+                        let (Some(b_ex), Some(l_ex)) =
+                            (class_ex(&blocks_sat, cls), class_ex(&legacy_sat, cls))
+                        else {
+                            continue;
+                        };
+                        let (Some(bc), Some(lc)) = (
+                            blocks_sat.ctx.get(b_ex as usize).and_then(|c| c.get()),
+                            legacy_sat.ctx.get(l_ex as usize).and_then(|c| c.get()),
+                        ) else {
+                            continue;
+                        };
+                        let bst = bc.st.lock();
+                        let lst = lc.st.lock();
+                        if !bst.init || !lst.init || bst.bottom || lst.bottom {
+                            assert_eq!(bst.bottom, lst.bottom, "bottom mismatch on {name} {cls:?}");
+                            continue;
+                        }
+                        let mut b_alls: BTreeSet<(String, String)> = BTreeSet::new();
+                        let mut b_props: BTreeSet<(String, String)> = BTreeSet::new();
+                        for &(s, x) in &bst.props {
+                            let fnm = decode_node(&blocks_sat, x);
+                            if !fnm.is_empty() {
+                                b_props.insert((role_name(&blocks_sat, s), fnm));
+                            }
+                        }
+                        if let Some(x) = &bst.extra {
+                            for &(s, a) in &x.horn.alls {
+                                let fnm = decode_node(&blocks_sat, a);
+                                if !fnm.is_empty() {
+                                    b_alls.insert((role_name(&blocks_sat, s), fnm));
+                                }
+                            }
+                            for &hd in &x.horn.holders {
+                                for &(s, a) in b_hi.blocks.r3_of(hd) {
+                                    let fnm = decode_node(&blocks_sat, a);
+                                    if !fnm.is_empty() {
+                                        b_alls.insert((role_name(&blocks_sat, s), fnm));
+                                    }
+                                }
+                                for &(s, a) in b_hi.blocks.r4_of(hd) {
+                                    let fnm = decode_node(&blocks_sat, a);
+                                    if !fnm.is_empty() {
+                                        b_props.insert((role_name(&blocks_sat, s), fnm));
+                                    }
+                                }
+                            }
+                        }
+                        let mut l_alls: BTreeSet<(String, String)> = BTreeSet::new();
+                        let mut l_props: BTreeSet<(String, String)> = BTreeSet::new();
+                        for &(s, x) in &lst.props {
+                            let fnm = decode_node(&legacy_sat, x);
+                            if !fnm.is_empty() {
+                                l_props.insert((role_name(&legacy_sat, s), fnm));
+                            }
+                        }
+                        if let Some(x) = &lst.extra {
+                            for &(s, a) in &x.horn.alls {
+                                let fnm = decode_node(&legacy_sat, a);
+                                if !fnm.is_empty() {
+                                    l_alls.insert((role_name(&legacy_sat, s), fnm));
+                                }
+                            }
+                        }
+                        let _ = l_ix;
+                        assert_eq!(
+                            b_alls, l_alls,
+                            "decoded R3 alls mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
+                        );
+                        assert_eq!(
+                            b_props, l_props,
+                            "decoded R4 props mismatch for {cls:?} on {name} (defer={defer_mode:?}, threads={threads})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn made_universal_on_universal_role_is_global_on_first_and_second_build() {
+        use super::super::horn::with_holder_blocks;
+        use super::super::{Limits, Saturation};
+        use crate::model::{AxiomKind, Class, NamedIndividual};
+        use crate::ofn_read;
+
+        // Fable Q1 edge case: a role chain containing `owl:topObjectProperty` creates an
+        // automaton transition labeled with the universal role. The made universal must be
+        // marked GLOBAL and registered in `ix.universal` on BOTH the first build and any
+        // subsequent build over the same interner, and must NOT enter `HolderBlocks`.
+        let ofn = "Prefix(:=<http://ex.org/urole#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  SubObjectPropertyOf(ObjectPropertyChain(:r owl:topObjectProperty) :s)
+  SubClassOf(:A ObjectAllValuesFrom(:s :B))
+  ClassAssertion(:A :a)
+  ObjectPropertyAssertion(:r :a :x)
+  ClassAssertion(:C :c)
+)";
+        let axioms = ofn_read::parse(ofn).unwrap().axioms;
+        let kinds: Vec<&AxiomKind> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        let b_cls = Class::new("http://ex.org/urole#B");
+        let c_ind = NamedIndividual::new("http://ex.org/urole#c");
+
+        for &hb in &[false, true] {
+            let mut sat = Saturation::new();
+            let out1 = with_holder_blocks(hb, || sat.classify(&kinds, None, &limits)).unwrap();
+            let inst1 = sat.describe(&b_cls).unwrap().instances;
+            assert!(
+                inst1.contains(&c_ind),
+                "first build (holder_blocks={hb}) must entail :B(:c) via universal-role transition; got {inst1:?}"
+            );
+            // Verify every Forall over a universal role is marked GLOBAL and absent from HolderBlocks.
+            let ix1 = sat.index.as_ref().unwrap();
+            let hi1 = ix1.horn.as_ref().unwrap();
+            for e in 0..hi1.base {
+                if let Node::Forall(r, _) = ix1.head(e).node
+                    && ix1.is_universal(r)
+                {
+                    assert!(
+                        hi1.is(e, HornIx::GLOBAL),
+                        "universal-role Forall {e} must be marked GLOBAL on first build"
+                    );
+                }
+            }
+            for &(s, _) in &hi1.blocks.all {
+                assert!(
+                    !ix1.is_universal(s),
+                    "HolderBlocks must never contain a universal-role transition"
+                );
+            }
+            // Second build over the same interner (e.g. adding a trivial axiom) must agree.
+            let ofn2 = "Prefix(:=<http://ex.org/urole#>)
+Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+Ontology(
+  SubObjectPropertyOf(ObjectPropertyChain(:r owl:topObjectProperty) :s)
+  SubClassOf(:A ObjectAllValuesFrom(:s :B))
+  ClassAssertion(:A :a)
+  ObjectPropertyAssertion(:r :a :x)
+  ClassAssertion(:C :c)
+  SubClassOf(:D :E)
+)";
+            let axioms2 = ofn_read::parse(ofn2).unwrap().axioms;
+            let kinds2: Vec<&AxiomKind> = axioms2.iter().map(|a| &a.kind).collect();
+            let out2 = with_holder_blocks(hb, || sat.classify(&kinds2, None, &limits)).unwrap();
+            let inst2 = sat.describe(&b_cls).unwrap().instances;
+            assert!(
+                inst2.contains(&c_ind),
+                "second build (holder_blocks={hb}) must entail :B(:c); got {inst2:?}"
+            );
+            assert_eq!(out1.consistency, out2.consistency);
+        }
+    }
+
+    #[test]
+    fn holder_block_preadmits_holder_log_growth_and_advances_flushed_holders() {
+        use super::super::horn::HolderBlocks;
+        use super::super::index::{Axioms, Index, Interner, Node};
+
+        let mut it = Interner::new();
+        let c0 = it.class(&crate::model::Class::new("http://ex.org/hblog#C0"));
+        let c1 = it.class(&crate::model::Class::new("http://ex.org/hblog#C1"));
+        let nom = it.nominal(&crate::model::NamedIndividual::new("http://ex.org/hblog#n"));
+        let r = it.role(super::super::index::RoleName::Object(
+            crate::model::ObjectProperty::new("http://ex.org/hblog#r"),
+        ));
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        let n = it.nodes.len();
+        let mut block_id = vec![0u32; n];
+        block_id[c0 as usize] = 1;
+        let blocks = HolderBlocks {
+            block_id,
+            all_at: vec![0, 1],
+            all: vec![(r, c1)],
+            r3_len: vec![1],
+            r3_roles_at: vec![0, 1],
+            r3_roles_len: vec![1],
+            r3_roles: vec![r],
+            r4_at: vec![0, 0],
+            r4: Vec::new(),
+        };
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; n],
+            base: n as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+            body_exist: Vec::new(),
+            blocks,
+            defer: None,
+        }));
+        let hi = ix.horn.as_deref().unwrap();
+
+        // 1. Refused pre-admission must not grow `h.holders` or push the holder.
+        struct RefuseAdmit;
+        impl Sink for RefuseAdmit {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn reserve_data(&mut self, _: usize) -> bool {
+                false
+            }
+        }
+        let mut st_refuse = State::default();
+        holder_block(&ix, hi, &mut st_refuse, c0, &mut RefuseAdmit);
+        assert!(
+            st_refuse
+                .extra
+                .as_ref()
+                .is_none_or(|x| x.horn.holders.is_empty() && x.horn.holders.capacity() == 0),
+            "refused pre-admission must leave holders empty and unallocated"
+        );
+
+        // 2. Successful pre-admission pushes `c0`, marks dirty for nominal successor, and
+        //    a non-interrupted flush sends `c1` to `nom` and advances `flushed_holders`.
+        struct RecordAdmit {
+            sent: Vec<(Ex, Concl)>,
+            admitted: usize,
+            released: usize,
+        }
+        impl Sink for RecordAdmit {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, to: Ex, c: Concl) {
+                self.sent.push((to, c));
+            }
+            fn reserve_data(&mut self, bytes: usize) -> bool {
+                self.admitted += bytes;
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.released += bytes;
+            }
+            fn core(&self, _ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+                out.clear();
+                out.push(e);
+            }
+        }
+        let mut st = State {
+            real: true,
+            ..State::default()
+        };
+        hs(&mut st).succ.insert((r, nom));
+        let mut out = RecordAdmit {
+            sent: Vec::new(),
+            admitted: 0,
+            released: 0,
+        };
+        holder_block(&ix, hi, &mut st, c0, &mut out);
+        assert!(out.admitted >= 4 * std::mem::size_of::<Ex>());
+        assert_eq!(hs(&mut st).holders, vec![c0]);
+        assert!(hs(&mut st).dirty);
+        let did_send = flush(&ix, c0, &mut st, &mut out);
+        assert!(did_send);
+        assert!(out.sent.contains(&(nom, Concl::Sub(c1))));
+        assert_eq!(hs(&mut st).flushed_holders, 1);
+        assert_eq!(hs(&mut st).flushed_succ, 1);
+        let _ = Node::Top;
     }
 }

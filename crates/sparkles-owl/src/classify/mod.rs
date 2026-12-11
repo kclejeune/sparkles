@@ -814,6 +814,12 @@ const HORN_MEMORY_FLOOR: usize = 1 << 30;
 /// transitive parthood again (roadmap 693).
 const HORN_MEMORY_FACTOR: usize = 64;
 
+/// Upper ceiling on the automatic Horn memory budget when [`Limits::horn_memory`] is
+/// `None`. Large inputs whose normalized index exceeds 32 MiB would otherwise compute a
+/// `64 * allowance_base` cap above 10 GiB and exhaust host memory before triggering
+/// deferred-state retry or EL fallback.
+const HORN_MEMORY_CEILING: usize = 2 << 30;
+
 /// Options for OWL classification. The default uses the canonical OWL 2 DL
 /// classifier with module coverage. Set [`el_only`](Limits::el_only) for the EL rules.
 #[derive(Clone)]
@@ -16974,7 +16980,9 @@ impl Saturation {
             let (floor, factor) = (HORN_MEMORY_FLOOR, HORN_MEMORY_FACTOR);
             let own = floor.max(allowance_base.saturating_mul(factor));
             let cap = if horn && !disj {
-                limits.horn_memory.unwrap_or(own)
+                limits
+                    .horn_memory
+                    .unwrap_or_else(|| own.min(HORN_MEMORY_CEILING.max(floor)))
             } else {
                 own
             };
@@ -17261,6 +17269,7 @@ impl Saturation {
         };
         #[cfg(test)]
         admission_test::hit(admission_test::Point::SaturationStart);
+        let _trace_p1 = saturate::trace_scope("phase1");
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,
@@ -17496,6 +17505,7 @@ impl Saturation {
                 } else {
                     None
                 };
+                let _trace_p2 = saturate::trace_scope("phase2_dl_tests");
                 let (more, stop) = saturate::saturate_counted_tracked(
                     &ix,
                     &self.ctx,
@@ -18434,6 +18444,7 @@ impl Saturation {
                 } else {
                     None
                 };
+                let _trace_p2_real = saturate::trace_scope("phase2_real_keys");
                 let (more, stop) = saturate::saturate_counted_tracked(
                     &ix,
                     &self.ctx,

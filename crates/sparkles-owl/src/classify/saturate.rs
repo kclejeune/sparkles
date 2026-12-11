@@ -878,7 +878,9 @@ impl State {
             x.members.retain_poll(|&m| !gone(m), tick)?;
             let h = &mut x.horn;
             h.pred_in.retain_poll(|&(m, _)| !gone(m), tick)?;
-            h.told.retain_poll(|&(m, _)| !gone(m), tick)?;
+            if let Some(d) = h.dom.as_deref_mut() {
+                d.told.retain_poll(|&(m, _)| !gone(m), tick)?;
+            }
             for set in [&mut h.real_preds, &mut h.same, &mut h.told_singular] {
                 set.retain_poll(|&m| !gone(m), tick)?;
             }
@@ -982,8 +984,10 @@ impl State {
             if any_poll(&h.pred_in.list, |&(m, _)| m >= from, tick)? {
                 h.pred_in.map_poll(|(m, b)| (up(m), b), tick)?;
             }
-            if any_poll(&h.told.list, |&(m, n)| m >= from || n >= from, tick)? {
-                h.told.map_poll(|(m, n)| (up(m), up(n)), tick)?;
+            if let Some(d) = h.dom.as_deref_mut()
+                && any_poll(&d.told.list, |&(m, n)| m >= from || n >= from, tick)?
+            {
+                d.told.map_poll(|(m, n)| (up(m), up(n)), tick)?;
             }
             for set in [&mut h.real_preds, &mut h.same, &mut h.told_singular] {
                 if any_poll(&set.list, |&e| e >= from, tick)? {
@@ -2602,6 +2606,185 @@ pub fn saturate_counted(
     saturate_counted_tracked(ix, ctx, roots, seeds, universal, bounds, None, None)
 }
 
+/// Whether the saturation attempt trace is active (`HORNTRACE` in the environment).
+/// Costs one relaxed atomic load when inactive.
+#[inline]
+pub(super) fn horn_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HORNTRACE").is_some())
+}
+
+static NEXT_TRACE_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TRACE_CALLER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("direct") };
+    static TRACE_PARENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct TraceScope {
+    prev_caller: &'static str,
+    prev_parent: u64,
+}
+
+impl Drop for TraceScope {
+    fn drop(&mut self) {
+        TRACE_CALLER.with(|c| c.set(self.prev_caller));
+        TRACE_PARENT.with(|p| p.set(self.prev_parent));
+    }
+}
+
+/// Attaches a caller provenance label to nested [`saturate_counted_tracked`] calls when
+/// `HORNTRACE` is enabled. Returns `None` with zero overhead when tracing is off.
+#[inline]
+pub(super) fn trace_scope(caller: &'static str) -> Option<TraceScope> {
+    if !horn_trace() {
+        return None;
+    }
+    let prev_caller = TRACE_CALLER.with(|c| c.replace(caller));
+    let prev_parent = TRACE_PARENT.with(|p| p.get());
+    Some(TraceScope {
+        prev_caller,
+        prev_parent,
+    })
+}
+
+fn proc_rss_hwm_kib() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+            return (0, 0);
+        };
+        let mut rss = 0u64;
+        let mut hwm = 0u64;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        (rss, hwm)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (0, 0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_horn_trace(
+    attempt_id: u64,
+    parent_id: u64,
+    caller: &'static str,
+    mode: &'static str,
+    ix: &Index,
+    ctx: &Contexts,
+    roots_len: usize,
+    seeds_len: usize,
+    bounds: &Bounds<'_>,
+    dyn_before: usize,
+    totals: &Totals,
+    stop: Option<Stop>,
+    elapsed: Duration,
+    is_horn: bool,
+) {
+    let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
+    let dyn_after = bounds.dynamic.map_or(0, Dynamic::len);
+    let work = bounds.dl.map_or(0, |d| d.work());
+    let (blocks_n, blocks_all, blocks_r4, blocks_ix_bytes) =
+        ix.horn.as_deref().map_or((0, 0, 0, 0), |h| {
+            (
+                h.blocks.block_count(),
+                h.blocks.all.len(),
+                h.blocks.r4.len(),
+                h.blocks.bytes(),
+            )
+        });
+    let mut started_static = 0usize;
+    let mut subs_bytes = 0usize;
+    let mut props_bytes = 0usize;
+    let mut alls_bytes = 0usize;
+    let mut holders_bytes = 0usize;
+    let mut subs_n = 0usize;
+    let mut props_n = 0usize;
+    let mut alls_n = 0usize;
+    let mut holders_n = 0usize;
+    let mut visit_ctx = |c: &Ctx| {
+        let st = c.st.lock();
+        if !st.init {
+            return false;
+        }
+        subs_n += st.subs.len();
+        subs_bytes += st.subs.bytes();
+        props_n += st.props.len();
+        props_bytes += st.props.capacity() * std::mem::size_of::<(Role, Ex)>();
+        if let Some(x) = &st.extra {
+            alls_n += x.horn.alls.len();
+            alls_bytes += x.horn.alls.capacity() * std::mem::size_of::<(Role, Ex)>();
+            holders_n += x.horn.holders.len();
+            holders_bytes += x.horn.holders.capacity() * std::mem::size_of::<Ex>();
+        }
+        true
+    };
+    for slot in ctx {
+        if let Some(c) = slot.get()
+            && visit_ctx(c)
+        {
+            started_static += 1;
+        }
+    }
+    let mut started_dyn = 0usize;
+    if let Some(d) = bounds.dynamic {
+        for i in 0..d.len() {
+            if visit_ctx(d.ctx(d.base + i as Ex)) {
+                started_dyn += 1;
+            }
+        }
+    }
+    let (rss_kib, hwm_kib) = proc_rss_hwm_kib();
+    let cap_str = bounds
+        .max_memory
+        .map_or_else(|| "none".to_string(), |c| format!("{:.1}", mib(c)));
+    eprintln!(
+        "HORNTRACE attempt={attempt_id} parent={parent_id} caller={caller} mode={mode} \
+         threads={} slots={} roots={roots_len} seeds={seeds_len} \
+         dyn={dyn_before}->{dyn_after} started={started_static}+{started_dyn} \
+         blocks={blocks_n}/{blocks_all}/{blocks_r4} concl={} work={work} \
+         mem={:.1} peak={:.1} cap={cap_str} stop={stop:?} ms={} \
+         rss={:.1} hwm={:.1}",
+        bounds.threads.max(1),
+        ctx.len(),
+        totals.conclusions,
+        mib(totals.memory),
+        mib(totals.peak),
+        elapsed.as_millis(),
+        rss_kib as f64 / 1024.0,
+        hwm_kib as f64 / 1024.0,
+    );
+    if is_horn {
+        let univ_bucket = alls_bytes + holders_bytes + blocks_ix_bytes;
+        eprintln!(
+            "HORNTRACE-MEM attempt={attempt_id} subs_mib={:.1} props_mib={:.1} \
+             alls_mib={:.1} holders_mib={:.1} blocks_ix_mib={:.1} univ_bucket_mib={:.1} \
+             (subs_n={subs_n} props_n={props_n} alls_n={alls_n} holders_n={holders_n})",
+            mib(subs_bytes),
+            mib(props_bytes),
+            mib(alls_bytes),
+            mib(holders_bytes),
+            mib(blocks_ix_bytes),
+            mib(univ_bucket),
+        );
+    }
+}
+
 /// Saturates `roots` and every context they reach, returning the totals of the work done
 /// with any stop reason and optional incremental EL dependency tracking hooks.
 #[allow(clippy::too_many_arguments)]
@@ -2615,6 +2798,13 @@ pub fn saturate_counted_tracked(
     assembly_work: Option<&AtomicUsize>,
     track: Option<ElTrack<'_>>,
 ) -> (Totals, Option<Stop>) {
+    let trace_ctx = horn_trace().then(|| {
+        let id = NEXT_TRACE_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let caller = TRACE_CALLER.with(std::cell::Cell::get);
+        let parent = TRACE_PARENT.with(std::cell::Cell::get);
+        let dyn_before = bounds.dynamic.map_or(0, Dynamic::len);
+        (id, parent, caller, dyn_before, Instant::now())
+    });
     let initial_batch = bounds.threads > 1;
     #[cfg(test)]
     let initial_batch = initial_batch || horn_accounting_tests::MIXED_OUTBOX.get();
@@ -2842,18 +3032,58 @@ pub fn saturate_counted_tracked(
         helper_ran: run.helper_ran.load(Ordering::Relaxed),
         helper_worked: run.helper_worked.load(Ordering::Relaxed),
     });
+    let defer_mode = run.horn
+        && ix.horn.as_ref().is_some_and(|h| h.defer.is_some())
+        && bounds.dynamic.is_some_and(|d| d.profiles().is_some());
+    let trace_mode = if defer_mode && run.plain {
+        "horn-defer-plain"
+    } else if defer_mode {
+        "horn-defer-full"
+    } else if run.horn && run.plain {
+        "horn-plain"
+    } else if run.horn {
+        "horn-full"
+    } else if run.steps {
+        "dl-steps"
+    } else if run.disj {
+        "dl"
+    } else if run.plain {
+        "el-plain"
+    } else {
+        "el-full"
+    };
     let stop = match raw_stop {
         STOP_CANCEL => Some(Stop::Cancelled),
         STOP_TIMEOUT => Some(Stop::Timeout),
         // the most counted, waiting messages included, which is what passed the limit
         STOP_MEMORY => Some(Stop::Memory { used: peak }),
-        STOP_WORK => Some(Stop::Work { used: peak }),
+        STOP_WORK => Some(Stop::Work {
+            used: bounds.dl.map_or(0, |d| d.work()),
+        }),
         #[cfg(test)]
         STOP_MERGE => Some(Stop::Merge { used: peak }),
         #[cfg(test)]
         STOP_SPLIT => Some(Stop::Split { used: peak }),
         _ => None,
     };
+    if let Some((attempt_id, parent_id, caller, dyn_before, t0)) = trace_ctx {
+        emit_horn_trace(
+            attempt_id,
+            parent_id,
+            caller,
+            trace_mode,
+            ix,
+            ctx,
+            roots.len(),
+            seeds.len(),
+            bounds,
+            dyn_before,
+            &totals,
+            stop,
+            t0.elapsed(),
+            run.horn,
+        );
+    }
     (totals, stop)
 }
 
@@ -2956,6 +3186,7 @@ impl Drop for Out<'_, '_> {
 struct Marks {
     fwd: usize,
     props: usize,
+    holders: usize,
     /// one per entry of [`State::back`], in its order
     back: Vec<usize>,
     /// the messages that every source of one group of backward links takes, built
@@ -3112,6 +3343,7 @@ impl Marks {
     fn set(&mut self, st: &State) {
         self.fwd = st.fwd.list.len();
         self.props = st.props.len();
+        self.holders = st.extra.as_ref().map_or(0, |x| x.horn.holders.len());
         self.back.clear();
         self.back
             .extend(st.back.iter().map(|(_, srcs)| srcs.list.len()));
@@ -4798,38 +5030,107 @@ impl<'a> Run<'a> {
         marks.back.resize(st.back.len(), 0);
         let fwd_mark = marks.fwd.min(st.fwd.list.len());
         let props_mark = marks.props.min(st.props.len());
+        let holders_all: &[Ex] = st.extra.as_ref().map_or(&[], |x| x.horn.holders.as_slice());
+        let holders_mark = marks.holders.min(holders_all.len());
+        let hi_blocks = self
+            .ix
+            .horn
+            .as_deref()
+            .map(|h| &h.blocks)
+            .filter(|b| !b.is_empty());
+        let has_holders = hi_blocks.is_some() && !holders_all.is_empty();
         let (new_fwd, old_fwd) = (&st.fwd.list[fwd_mark..], &st.fwd.list[..fwd_mark]);
         // a check of the bounds after every SEND_EVERY messages, as the rules make them;
         // if cut short, `Run::process` marks `st.interrupted = true` for partial answers
         let mut ok = true;
         let mut comp_work = 0usize;
-        if !st.back.is_empty() && (!st.props.is_empty() || !st.fwd.list.is_empty()) {
+        if !st.back.is_empty() && (!st.props.is_empty() || has_holders || !st.fwd.list.is_empty()) {
             'sources: for (i, (r1, srcs)) in st.back.iter().enumerate() {
                 let mark = marks.back[i].min(srcs.list.len());
                 let (new_srcs, old_srcs) = (&srcs.list[mark..], &srcs.list[..mark]);
                 let r1 = *r1;
                 let r1_sup = roles.sup.get(r1 as usize).map_or(&[][..], Vec::as_slice);
                 let r1_left = roles.left.get(r1 as usize).copied().unwrap_or(false);
-                // the new sources take every propagation and every forward link, the old ones
-                // those that are new
-                for (sources, props, fwds) in [
-                    (new_srcs, &st.props[..], &st.fwd.list[..]),
-                    (old_srcs, &st.props[props_mark..], new_fwd),
+                // the new sources take every propagation, every holder block and every
+                // forward link, the old ones those that are new
+                for (sources, props, holders, fwds) in [
+                    (new_srcs, &st.props[..], holders_all, &st.fwd.list[..]),
+                    (
+                        old_srcs,
+                        &st.props[props_mark..],
+                        &holders_all[holders_mark..],
+                        new_fwd,
+                    ),
                 ] {
                     if sources.is_empty() {
                         continue;
                     }
                     marks.run.clear();
-                    if !st.bottom && !props.is_empty() {
-                        for &(s, x) in props {
-                            if role_sub_sup(r1, r1_sup, s) {
-                                marks.run.push(Concl::Sub(x));
-                                if marks.run.len() == RUN_CHUNK {
-                                    if !self.flush_run(sources, &marks.run, out, tally) {
-                                        ok = false;
-                                        break 'sources;
+                    if !st.bottom {
+                        if !props.is_empty() {
+                            for &(s, x) in props {
+                                if role_sub_sup(r1, r1_sup, s) {
+                                    marks.run.push(Concl::Sub(x));
+                                    if marks.run.len() == RUN_CHUNK {
+                                        if !self.flush_run(sources, &marks.run, out, tally) {
+                                            ok = false;
+                                            break 'sources;
+                                        }
+                                        marks.run.clear();
                                     }
-                                    marks.run.clear();
+                                }
+                            }
+                        }
+                        if let Some(blocks) = hi_blocks
+                            && !holders.is_empty()
+                        {
+                            for &hd in holders {
+                                let r4 = blocks.r4_of(hd);
+                                if r4.is_empty() {
+                                    continue;
+                                }
+                                if r4.len() > 16 && r4.len() > (r1_sup.len() + 1) * 4 {
+                                    for s in std::iter::once(r1).chain(r1_sup.iter().copied()) {
+                                        comp_work += 1;
+                                        if comp_work.is_multiple_of(COMP_POLL) && !out.go_on() {
+                                            ok = false;
+                                            break 'sources;
+                                        }
+                                        let start = r4.partition_point(|&(role, _)| role < s);
+                                        for &(role, x) in &r4[start..] {
+                                            if role != s {
+                                                break;
+                                            }
+                                            marks.run.push(Concl::Sub(x));
+                                            if marks.run.len() == RUN_CHUNK {
+                                                if !self.flush_run(sources, &marks.run, out, tally)
+                                                {
+                                                    ok = false;
+                                                    break 'sources;
+                                                }
+                                                marks.run.clear();
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for &(s, x) in r4 {
+                                        comp_work += 1;
+                                        if comp_work.is_multiple_of(COMP_POLL) && !out.go_on() {
+                                            ok = false;
+                                            break 'sources;
+                                        }
+                                        if role_sub_sup(r1, r1_sup, s) {
+                                            marks.run.push(Concl::Sub(x));
+                                            if marks.run.len() == RUN_CHUNK {
+                                                if !self.flush_run(sources, &marks.run, out, tally)
+                                                {
+                                                    ok = false;
+                                                    break 'sources;
+                                                }
+                                                marks.run.clear();
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6961,6 +7262,12 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                     out.me_subs(told);
                 }
             }
+            if R::HORN
+                && let Some(hi) = ix.horn.as_deref()
+                && hi.blocks.has(d)
+            {
+                horn_rules::holder_block(ix, hi, st, d, out);
+            }
             let conj = ix.conj_of(h);
             if !conj.is_empty() {
                 match &st.subs {
@@ -7046,6 +7353,26 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                     for &(s, x) in &st.props {
                         if role_sub_sup(r, r_sup, s) {
                             out.send(e, Concl::Sub(x));
+                        }
+                    }
+                }
+                if R::HORN
+                    && let Some(hi) = ix.horn.as_deref()
+                    && !hi.blocks.is_empty()
+                    && let Some(x) = &st.extra
+                    && !x.horn.holders.is_empty()
+                {
+                    let r_sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+                    let mut work = 0usize;
+                    'back_holders: for &hd in &x.horn.holders {
+                        for &(s, filler) in hi.blocks.r4_of(hd) {
+                            work += 1;
+                            if work.is_multiple_of(horn_rules::POLL) && !out.go_on() {
+                                break 'back_holders;
+                            }
+                            if role_sub_sup(r, r_sup, s) {
+                                out.send(e, Concl::Sub(filler));
+                            }
                         }
                     }
                 }
@@ -13287,5 +13614,39 @@ mod hot_loop_opt_tests {
                 tight_cap
             );
         }
+    }
+
+    #[test]
+    fn stop_work_reports_dl_work_units_not_memory_peak() {
+        let mut it = Interner::new();
+        let a = it.class(&Class::new("http://ex.org/sw#A"));
+        let ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        let ctx: Contexts = (0..it.nodes.len()).map(|_| OnceLock::new()).collect();
+        let dl = dl_rules::DlRun::new(false, std::sync::Arc::new(AtomicBool::new(false)));
+        dl.set_work_limit(5);
+        dl.count(7);
+        let bounds = Bounds {
+            threads: 1,
+            deadline: None,
+            max_memory: None,
+            cancelled: None,
+            charge: None,
+            base_memory: 1_000_000,
+            base_queued: 0,
+            peak_memory: 2_000_000,
+            paid_memory: 0,
+            dynamic: None,
+            dl: Some(&dl),
+            partial: false,
+            steps: false,
+        };
+        let (totals, stop) = saturate_counted(&ix, &ctx, &[a], &[], &[], &bounds);
+        assert!(totals.peak >= 2_000_000);
+        assert_eq!(
+            stop,
+            Some(Stop::Work { used: 7 }),
+            "Stop::Work must carry DL work units (7), not memory peak ({})",
+            totals.peak
+        );
     }
 }
