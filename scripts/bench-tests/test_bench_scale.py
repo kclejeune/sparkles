@@ -822,128 +822,164 @@ class BenchScaleTests(unittest.TestCase):
             srv.stop()
 
     def test_hyperfine_ignore_failure_nonzero_exit_codes_triggers_readiness_restart(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ok_hf = root / "ok.hf.json"
-            ok_hf.write_text(json.dumps({"results": [{"command": "sparkles", "exit_codes": [0, 0, 0]}]}))
-            self.assertFalse(common.hyperfine_json_has_failures(ok_hf))
+        def _hf_payload(layout: str, exit_codes: list[int]) -> dict:
+            if layout == "v1":
+                return {
+                    "results": [{
+                        "command": "sparkles",
+                        "mean": 0.01,
+                        "stddev": 0.0,
+                        "times": [0.01 + 0.01 * i for i in range(len(exit_codes))],
+                        "exit_codes": exit_codes,
+                    }]
+                }
+            return {
+                "schema_version": 2,
+                "metadata": {
+                    "hyperfine_version": "2.0.0",
+                    "start_time": "2026-11-01T20:12:25Z",
+                    "platform": {"os": "Linux", "architecture": "x86_64"},
+                },
+                "primary_metric": "time_wall_clock",
+                "results": [{
+                    "command": "curl -sf http://127.0.0.1:28100/smoke/sparql",
+                    "name": "sparkles",
+                    "measurements": [
+                        {
+                            "time_wall_clock": {"value": 0.01 + 0.01 * i, "unit": "second"},
+                            "exit_code": code,
+                        }
+                        for i, code in enumerate(exit_codes)
+                    ],
+                    "summary": {
+                        "time_wall_clock": {
+                            "unit": "second",
+                            "count": len(exit_codes),
+                            "mean": 0.015,
+                            "stddev": 0.005,
+                            "median": 0.015,
+                            "min": 0.01,
+                            "max": 0.02,
+                        }
+                    },
+                }],
+            }
 
-            fail_hf = root / "fail.hf.json"
-            fail_hf.write_text(json.dumps({"results": [{"command": "sparkles", "exit_codes": [0, 28, 0]}]}))
-            self.assertTrue(common.hyperfine_json_has_failures(fail_hf))
+        for layout in ("v1", "v2"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ok_hf = root / "ok.hf.json"
+                ok_hf.write_text(json.dumps(_hf_payload(layout, [0, 0])))
+                self.assertFalse(common.hyperfine_json_has_failures(ok_hf))
 
-            empty_hf = root / "empty.hf.json"
-            empty_hf.write_text(json.dumps({"results": []}))
-            self.assertTrue(common.hyperfine_json_has_failures(empty_hf))
+                fail_hf = root / "fail.hf.json"
+                fail_hf.write_text(json.dumps(_hf_payload(layout, [0, 28])))
+                self.assertTrue(common.hyperfine_json_has_failures(fail_hf))
 
-            # End-to-end check on run_suite's Hyperfine timing loop:
-            # q1's probe succeeds, hyperfine (--ignore-failure) exits 0 with exit_codes=[0, 28],
-            # so before q2, ensure_engine_server_alive must be called with check_ready=True.
-            wd = root / "work"
-            res_dir = wd / "results"
-            logs_dir = wd / "logs"
-            qdir = wd / "queries"
-            for d in (res_dir, logs_dir, qdir):
-                d.mkdir(parents=True)
-            q1 = qdir / "q1.rq"
-            q2 = qdir / "q2.rq"
-            q1.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
-            q2.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
-            data_nt = wd / "data.nt"
-            data_nt.write_text("<urn:s> <urn:p> <urn:o> .\n")
-            spec = common.SuiteRunSpec(
-                suite="smoke",
-                scale="tiny",
-                dataset_name="smoke",
-                data_files=[data_nt],
-                data_format="nt",
-                data_license="CC0",
-                data_params="tiny",
-                queries=[("q1", q1), ("q2", q2)],
-            )
-            parser = common.argparse.ArgumentParser()
-            common.add_common_args(parser, "smoke", "tiny")
-            args = parser.parse_args([
-                "run",
-                "--engine", "sparkles",
-                "--warmup", "0",
-                "--runs", "2",
-            ])
+                empty_hf = root / "empty.hf.json"
+                empty_hf.write_text(json.dumps({"results": []}))
+                self.assertTrue(common.hyperfine_json_has_failures(empty_hf))
 
-            srv1 = mock.Mock(spec=common.EngineServer)
-            srv1.engine = "sparkles"
-            srv1.port = 28100
-            srv1.endpoint_url = "http://127.0.0.1:28100/smoke/sparql"
-            srv1.ready_url = "http://127.0.0.1:28100/$/ready"
-            srv1.external = False
-            srv1.rss_mib.return_value = 64
+                # End-to-end check on run_suite's Hyperfine timing loop:
+                # q1's probe succeeds, hyperfine (--ignore-failure) exits 0 with exit_codes=[0, 28],
+                # so before q2, ensure_engine_server_alive must be called with check_ready=True.
+                wd = root / "work"
+                res_dir = wd / "results"
+                logs_dir = wd / "logs"
+                qdir = wd / "queries"
+                for d in (res_dir, logs_dir, qdir):
+                    d.mkdir(parents=True)
+                q1 = qdir / "q1.rq"
+                q2 = qdir / "q2.rq"
+                q1.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
+                q2.write_text("SELECT * WHERE { ?s ?p ?o } LIMIT 1\n")
+                data_nt = wd / "data.nt"
+                data_nt.write_text("<urn:s> <urn:p> <urn:o> .\n")
+                spec = common.SuiteRunSpec(
+                    suite="smoke",
+                    scale="tiny",
+                    dataset_name="smoke",
+                    data_files=[data_nt],
+                    data_format="nt",
+                    data_license="CC0",
+                    data_params="tiny",
+                    queries=[("q1", q1), ("q2", q2)],
+                )
+                parser = common.argparse.ArgumentParser()
+                common.add_common_args(parser, "smoke", "tiny")
+                args = parser.parse_args([
+                    "run",
+                    "--engine", "sparkles",
+                    "--warmup", "0",
+                    "--runs", "2",
+                ])
 
-            srv2 = mock.Mock(spec=common.EngineServer)
-            srv2.engine = "sparkles"
-            srv2.port = 28101
-            srv2.endpoint_url = "http://127.0.0.1:28101/smoke/sparql"
-            srv2.ready_url = "http://127.0.0.1:28101/$/ready"
-            srv2.external = False
-            srv2.rss_mib.return_value = 64
+                srv1 = mock.Mock(spec=common.EngineServer)
+                srv1.engine = "sparkles"
+                srv1.port = 28100
+                srv1.endpoint_url = "http://127.0.0.1:28100/smoke/sparql"
+                srv1.ready_url = "http://127.0.0.1:28100/$/ready"
+                srv1.external = False
+                srv1.rss_mib.return_value = 64
 
-            started = [srv1, srv2]
-            start_calls = {"n": 0}
-            check_ready_calls: list[bool] = []
+                srv2 = mock.Mock(spec=common.EngineServer)
+                srv2.engine = "sparkles"
+                srv2.port = 28101
+                srv2.endpoint_url = "http://127.0.0.1:28101/smoke/sparql"
+                srv2.ready_url = "http://127.0.0.1:28101/$/ready"
+                srv2.external = False
+                srv2.rss_mib.return_value = 64
 
-            def fake_start(*a, **kw):
-                idx = start_calls["n"]
-                start_calls["n"] += 1
-                return started[min(idx, len(started) - 1)]
+                started = [srv1, srv2]
+                start_calls = {"n": 0}
+                check_ready_calls: list[bool] = []
 
-            def fake_ensure(srv, *, check_ready=False, restart_fn):
-                check_ready_calls.append(check_ready)
-                if check_ready:
-                    return restart_fn()
-                return srv
+                def fake_start(*a, **kw):
+                    idx = start_calls["n"]
+                    start_calls["n"] += 1
+                    return started[min(idx, len(started) - 1)]
 
-            def fake_run(cmd, *a, **kw):
-                cmd_list = [str(c) for c in cmd]
-                if cmd_list and cmd_list[0] == "du":
-                    return mock.Mock(returncode=0, stdout="0\t/tmp\n", stderr="")
-                if any("bench-answers.py" in c for c in cmd_list):
-                    return mock.Mock(returncode=0, stdout="1\n", stderr="")
-                if cmd_list and (cmd_list[0] == "hyperfine" or cmd_list[0].endswith("/hyperfine")):
-                    out_idx = cmd_list.index("--export-json") + 1
-                    out_path = Path(cmd_list[out_idx])
-                    # q1 fails one timed run under --ignore-failure (exit code 0 overall); q2 succeeds cleanly
-                    codes = [0, 28] if "q1." in out_path.name else [0, 0]
-                    out_path.write_text(json.dumps({
-                        "results": [{
-                            "command": "sparkles",
-                            "mean": 0.01,
-                            "stddev": 0.0,
-                            "times": [0.01, 0.02],
-                            "exit_codes": codes,
-                        }]
-                    }))
+                def fake_ensure(srv, *, check_ready=False, restart_fn):
+                    check_ready_calls.append(check_ready)
+                    if check_ready:
+                        return restart_fn()
+                    return srv
+
+                def fake_run(cmd, *a, **kw):
+                    cmd_list = [str(c) for c in cmd]
+                    if cmd_list and cmd_list[0] == "du":
+                        return mock.Mock(returncode=0, stdout="0\t/tmp\n", stderr="")
+                    if any("bench-answers.py" in c for c in cmd_list):
+                        return mock.Mock(returncode=0, stdout="1\n", stderr="")
+                    if cmd_list and (cmd_list[0] == "hyperfine" or cmd_list[0].endswith("/hyperfine")):
+                        out_idx = cmd_list.index("--export-json") + 1
+                        out_path = Path(cmd_list[out_idx])
+                        # q1 fails one timed run under --ignore-failure (exit code 0 overall); q2 succeeds cleanly
+                        codes = [0, 28] if "q1." in out_path.name else [0, 0]
+                        out_path.write_text(json.dumps(_hf_payload(layout, codes)))
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    if any("bench-record.py" in c for c in cmd_list) and "build" in cmd_list:
+                        out_idx = cmd_list.index("--out") + 1
+                        Path(cmd_list[out_idx]).write_text(json.dumps({
+                            "record": 3, "suite": "smoke", "scale": "tiny", "manifest": {}, "settings": {}, "results": []
+                        }))
+                        return mock.Mock(returncode=0, stdout="", stderr="")
                     return mock.Mock(returncode=0, stdout="", stderr="")
-                if any("bench-record.py" in c for c in cmd_list) and "build" in cmd_list:
-                    out_idx = cmd_list.index("--out") + 1
-                    Path(cmd_list[out_idx]).write_text(json.dumps({
-                        "record": 3, "suite": "smoke", "scale": "tiny", "manifest": {}, "settings": {}, "results": []
-                    }))
-                    return mock.Mock(returncode=0, stdout="", stderr="")
-                return mock.Mock(returncode=0, stdout="", stderr="")
 
-            with (
-                mock.patch.object(common.shutil, "which", return_value="hyperfine"),
-                mock.patch.object(common, "resolve_engine_tools", return_value={"sparkles": {"bin": "/bin/true"}}),
-                mock.patch.object(common, "load_engines"),
-                mock.patch.object(common, "start_engine_server", side_effect=fake_start),
-                mock.patch.object(common, "ensure_engine_server_alive", side_effect=fake_ensure),
-                mock.patch.object(common.subprocess, "run", side_effect=fake_run),
-                mock.patch.object(common.time, "sleep"),
-            ):
-                common.run_benchmark_suite(spec, args, wd)
+                with (
+                    mock.patch.object(common.shutil, "which", return_value="hyperfine"),
+                    mock.patch.object(common, "resolve_engine_tools", return_value={"sparkles": {"bin": "/bin/true"}}),
+                    mock.patch.object(common, "load_engines"),
+                    mock.patch.object(common, "start_engine_server", side_effect=fake_start),
+                    mock.patch.object(common, "ensure_engine_server_alive", side_effect=fake_ensure),
+                    mock.patch.object(common.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(common.time, "sleep"),
+                ):
+                    common.run_benchmark_suite(spec, args, wd)
 
-            # Call sequence: answer(q1)=False, answer(q2)=False, timing(q1)=False, timing(q2)=True (after q1's non-zero exit_codes!)
-            self.assertEqual(check_ready_calls, [False, False, False, True])
-            self.assertEqual(start_calls["n"], 2)
+                # Call sequence: answer(q1)=False, answer(q2)=False, timing(q1)=False, timing(q2)=True (after q1's non-zero exit_codes!)
+                self.assertEqual(check_ready_calls, [False, False, False, True])
+                self.assertEqual(start_calls["n"], 2)
 
     def test_ldbc_mixed_csv_and_csv_gz_streaming_tar_archive(self):
         import gzip

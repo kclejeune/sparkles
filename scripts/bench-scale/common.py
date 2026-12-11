@@ -33,6 +33,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS_DIR = str(ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+import bench_hyperfine  # noqa: E402
+
 SUPPORTED_ENGINES = ("sparkles", "qlever", "jena", "oxigraph", "virtuoso")
 DEFAULT_ENGINES = ("sparkles", "qlever")
 
@@ -1123,7 +1129,7 @@ def _curl_query_cmd(endpoint: str, qpath: Path, timeout_s: int, accept: str) -> 
 def hyperfine_json_has_failures(hf_json: Path) -> bool:
     """Return True if a hyperfine export JSON is unreadable, empty, or contains any non-zero exit code."""
     try:
-        data = json.loads(hf_json.read_text())
+        data = bench_hyperfine.load(hf_json)
     except Exception:  # noqa: BLE001
         return True
     results = data.get("results") if isinstance(data, dict) else None
