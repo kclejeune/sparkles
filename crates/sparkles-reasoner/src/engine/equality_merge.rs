@@ -41,10 +41,6 @@ const OWL_ON_CLASS: &str = "http://www.w3.org/2002/07/owl#onClass";
 const OWL_THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const OWL_HAS_KEY: &str = "http://www.w3.org/2002/07/owl#hasKey";
 
-/// Maximum number of distinct simple paths enumerated for a single branching `owl:hasKey`
-/// list before giving up on deduplicating further branches. Normal RDF lists have 1 path.
-const MAX_KEY_LIST_PATHS: usize = 256;
-
 /// Vocabulary term IDs used by spanning-forest equality rule detection and evaluation.
 #[derive(Clone, Copy, Debug)]
 struct Vocab {
@@ -287,6 +283,7 @@ impl SpanningEqualityPlan {
             )?;
             for rule in &self.prp_fp {
                 for &(p, is_new) in &props {
+                    poll.tick()?;
                     if !is_new && g.count_p(p, ds, de) == 0 {
                         continue;
                     }
@@ -323,6 +320,7 @@ impl SpanningEqualityPlan {
             )?;
             for rule in &self.prp_ifp {
                 for &(p, is_new) in &props {
+                    poll.tick()?;
                     if !is_new && g.count_p(p, ds, de) == 0 {
                         continue;
                     }
@@ -506,6 +504,7 @@ impl SpanningEqualityPlan {
                 &mut poll,
             )?;
             for (class, props, orig_len) in keys {
+                poll.tick()?;
                 if props.iter().any(|&p| g.count_p(p, 0, de) == 0) {
                     continue;
                 }
@@ -836,6 +835,47 @@ fn push_charged<T>(v: &mut Vec<T>, held: &mut Held, val: T) -> Result<(), Budget
     Ok(())
 }
 
+fn smallvec_push_charged<A: smallvec::Array>(
+    v: &mut SmallVec<A>,
+    held: &mut Held,
+    val: A::Item,
+) -> Result<(), BudgetFailure> {
+    if v.len() == v.capacity() {
+        let old_heap = if v.spilled() {
+            v.capacity() * size_of::<A::Item>()
+        } else {
+            0
+        };
+        let next = (v.capacity() * 2).max(16);
+        let next_bytes = next * size_of::<A::Item>();
+        held.try_grow(next_bytes)?;
+        v.reserve_exact(next - v.len());
+        if old_heap > 0 {
+            held.shrink(old_heap);
+        }
+        let actual_heap = if v.spilled() {
+            v.capacity() * size_of::<A::Item>()
+        } else {
+            0
+        };
+        if actual_heap > next_bytes {
+            held.try_grow(actual_heap - next_bytes)?;
+        } else if next_bytes > actual_heap {
+            held.shrink(next_bytes - actual_heap);
+        }
+    }
+    v.push(val);
+    Ok(())
+}
+
+fn drop_charged_vec<T>(v: Vec<T>, held: &mut Held) {
+    let bytes = v.capacity() * size_of::<T>();
+    drop(v);
+    if bytes > 0 {
+        held.shrink(bytes);
+    }
+}
+
 fn set_insert_charged<T: Eq + std::hash::Hash>(
     set: &mut FxHashSet<T>,
     held: &mut Held,
@@ -847,11 +887,19 @@ fn set_insert_charged<T: Eq + std::hash::Hash>(
     let (cap, len) = (set.capacity(), set.len());
     let to = table_grown(cap, len, 1);
     if to != cap {
+        let old_bytes = table_bytes(cap, size_of::<T>());
         let next_bytes = table_bytes(to, size_of::<T>());
         held.try_grow(next_bytes)?;
         set.reserve(1);
-        held.shrink(table_bytes(cap, size_of::<T>()) + next_bytes);
-        held.try_grow(table_bytes(set.capacity(), size_of::<T>()))?;
+        // Release only the freed old table; keep `next_bytes` continuously held for the
+        // live replacement table, then reconcile any capacity delta in place.
+        held.shrink(old_bytes);
+        let actual_bytes = table_bytes(set.capacity(), size_of::<T>());
+        if actual_bytes > next_bytes {
+            held.try_grow(actual_bytes - next_bytes)?;
+        } else if next_bytes > actual_bytes {
+            held.shrink(next_bytes - actual_bytes);
+        }
     }
     Ok(set.insert(val))
 }
@@ -863,11 +911,19 @@ fn map_reserve_one_charged<K: Eq + std::hash::Hash, V>(
     let (cap, len) = (map.capacity(), map.len());
     let to = table_grown(cap, len, 1);
     if to != cap {
+        let old_bytes = table_bytes(cap, size_of::<(K, V)>());
         let next_bytes = table_bytes(to, size_of::<(K, V)>());
         held.try_grow(next_bytes)?;
         map.reserve(1);
-        held.shrink(table_bytes(cap, size_of::<(K, V)>()) + next_bytes);
-        held.try_grow(table_bytes(map.capacity(), size_of::<(K, V)>()))?;
+        // Release only the freed old table; keep `next_bytes` continuously held for the
+        // live replacement table, then reconcile any capacity delta in place.
+        held.shrink(old_bytes);
+        let actual_bytes = table_bytes(map.capacity(), size_of::<(K, V)>());
+        if actual_bytes > next_bytes {
+            held.try_grow(actual_bytes - next_bytes)?;
+        } else if next_bytes > actual_bytes {
+            held.shrink(next_bytes - actual_bytes);
+        }
     }
     Ok(())
 }
@@ -1061,9 +1117,21 @@ fn holds_triple(g: &Graph, memo: &mut BaseMemo<'_>, t: &Triple, de: u32) -> anyh
 
 /// Extra state attached to a [`BucketAnchor`] only when the anchor term itself is a
 /// literal (possible only for rules without `notLiteral` on generalized RDF graphs).
+///
+/// Under `eq-sym` + `notEqual`-guarded `eq-trans`, a 2-value-class bipartite literal
+/// bucket (such as `{"1"^^xsd:integer, "01"^^xsd:integer, "2"^^xsd:integer,
+/// "02"^^xsd:integer}`) derives zero additional edges from transitivity because every
+/// 2-hop path starts and ends in the same value class. We therefore keep `same_first`
+/// and `same_alt` while only two value classes have been seen and emit every cross-value
+/// pair directly; as soon as a third pairwise value-distinct anchor (`third`) or any
+/// non-literal arrives, transitivity closes the full cross-value clique from O(1) edges
+/// per member and the colliding buffers are released.
 struct LiteralAnchor {
     alt: Option<u64>,
-    deferred: Vec<u64>,
+    third: Option<u64>,
+    same_first: Vec<u64>,
+    same_alt: Vec<u64>,
+    unconnected: Vec<u64>,
 }
 
 /// Spanning-star anchor for one equality bucket. Holds 16 bytes on the common non-literal
@@ -1084,7 +1152,10 @@ impl BucketAnchor {
             work_held.try_grow(size_of::<LiteralAnchor>())?;
             Some(Box::new(LiteralAnchor {
                 alt: None,
-                deferred: Vec::new(),
+                third: None,
+                same_first: Vec::new(),
+                same_alt: Vec::new(),
+                unconnected: Vec::new(),
             }))
         } else {
             None
@@ -1092,40 +1163,233 @@ impl BucketAnchor {
         Ok(Self { first: y, lit })
     }
 
-    /// Feed a candidate member `y` into this bucket, emitting at most one grounded
-    /// spanning-tree edge `(anchor, y)` (or draining deferred value-equal literals when
-    /// the first non-value-equal partner arrives).
-    fn feed(&mut self, y: u64, emitter: &mut Emitter<'_>) -> anyhow::Result<bool> {
+    /// Feed a candidate member `y` into this bucket, emitting grounded spanning edges
+    /// sufficient for `eq-sym` + `eq-trans` (including `notEqual`-guarded transitivity
+    /// over value-equal literal buckets) to derive the exact all-pairs closure.
+    fn feed(
+        &mut self,
+        y: u64,
+        emitter: &mut Emitter<'_>,
+        poll: &mut Poll<'_>,
+    ) -> anyhow::Result<bool> {
         if y == self.first {
             return Ok(true);
         }
         let Some(lit) = self.lit.as_mut() else {
             return emitter.emit_edge(self.first, y);
         };
-        if !same_value(emitter.terms, self.first, y) {
+
+        // Any non-literal arrival promotes `y` to a universal non-literal anchor: every
+        // past literal is reachable from `y` via 1-2 hops with non-literal endpoint `y`
+        // (which `notEqual` never blocks), and every future member connects directly to `y`.
+        if emitter.terms.kind(y) != Kind::Literal {
             if !emitter.emit_edge(self.first, y)? {
                 return Ok(false);
             }
+            let lit = self.lit.take().expect("checked above");
+            let mut ok = true;
             if lit.alt.is_none() {
-                lit.alt = Some(y);
-                let deferred = std::mem::take(&mut lit.deferred);
-                let cap_bytes = deferred.capacity() * size_of::<u64>();
-                for d in deferred {
-                    if !same_value(emitter.terms, y, d) && !emitter.emit_edge(y, d)? {
-                        emitter.work_held.shrink(cap_bytes);
-                        return Ok(false);
+                for &d in &lit.same_first {
+                    poll.tick()?;
+                    if !emitter.emit_edge(y, d)? {
+                        ok = false;
+                        break;
                     }
                 }
-                emitter.work_held.shrink(cap_bytes);
+            }
+            if ok {
+                for &u in &lit.unconnected {
+                    poll.tick()?;
+                    if !emitter.emit_edge(y, u)? {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let LiteralAnchor {
+                same_first,
+                same_alt,
+                unconnected,
+                ..
+            } = *lit;
+            drop_charged_vec(same_first, emitter.work_held);
+            drop_charged_vec(same_alt, emitter.work_held);
+            drop_charged_vec(unconnected, emitter.work_held);
+            emitter.work_held.shrink(size_of::<LiteralAnchor>());
+            self.first = y;
+            return Ok(ok);
+        }
+
+        // Connect any previously unconnected non-transitive literals that differ in value from `y`.
+        if !lit.unconnected.is_empty() {
+            for &u in &lit.unconnected {
+                poll.tick()?;
+                if !same_value(emitter.terms, u, y) && !emitter.emit_edge(u, y)? {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Phase 0: only one value class seen so far (`alt == None`).
+        let Some(alt) = lit.alt else {
+            if !same_value(emitter.terms, self.first, y) {
+                if !emitter.emit_edge(self.first, y)? {
+                    return Ok(false);
+                }
+                lit.alt = Some(y);
+                let mut i = 0;
+                while i < lit.same_first.len() {
+                    poll.tick()?;
+                    let d = lit.same_first[i];
+                    if !same_value(emitter.terms, y, d) {
+                        if !emitter.emit_edge(y, d)? {
+                            return Ok(false);
+                        }
+                        i += 1;
+                    } else {
+                        // Rare non-transitive float/int literal equal to both `first` and `y`.
+                        lit.same_first.swap_remove(i);
+                        push_charged(&mut lit.unconnected, emitter.work_held, d)?;
+                    }
+                }
+                return Ok(true);
+            }
+            let mut dup = false;
+            for &d in &lit.same_first {
+                poll.tick()?;
+                if d == y {
+                    dup = true;
+                } else if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
+                    return Ok(false);
+                }
+            }
+            if !dup {
+                push_charged(&mut lit.same_first, emitter.work_held, y)?;
             }
             return Ok(true);
+        };
+
+        if y == alt {
+            return Ok(true);
         }
-        if let Some(alt) = lit.alt {
+
+        // Phase 2: 3+ pairwise value-distinct anchors (`first`, `alt`, `third`) already form
+        // a triangle under `eq-sym` + `notEqual`-guarded `eq-trans`, so one edge per new
+        // literal suffices to recover every cross-value pair.
+        if let Some(third) = lit.third {
+            if y == third {
+                return Ok(true);
+            }
+            if !same_value(emitter.terms, self.first, y) {
+                return emitter.emit_edge(self.first, y);
+            }
             if !same_value(emitter.terms, alt, y) {
                 return emitter.emit_edge(alt, y);
             }
-        } else if !lit.deferred.contains(&y) {
-            push_charged(&mut lit.deferred, emitter.work_held, y)?;
+            if !same_value(emitter.terms, third, y) {
+                return emitter.emit_edge(third, y);
+            }
+            let mut dup = false;
+            for &u in &lit.unconnected {
+                poll.tick()?;
+                if u == y {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                push_charged(&mut lit.unconnected, emitter.work_held, y)?;
+            }
+            return Ok(true);
+        }
+
+        // Phase 1: two value classes seen so far (`first` + `same_first`, `alt` + `same_alt`).
+        let sv1 = same_value(emitter.terms, self.first, y);
+        let sv2 = same_value(emitter.terms, alt, y);
+        if !sv1 && !sv2 {
+            if !emitter.emit_edge(self.first, y)? {
+                return Ok(false);
+            }
+            lit.third = Some(y);
+            let sf = std::mem::take(&mut lit.same_first);
+            let sa = std::mem::take(&mut lit.same_alt);
+            drop_charged_vec(sf, emitter.work_held);
+            drop_charged_vec(sa, emitter.work_held);
+            return Ok(true);
+        }
+        if sv1 && !sv2 {
+            for &d in &lit.same_first {
+                poll.tick()?;
+                if d == y {
+                    return Ok(true);
+                }
+            }
+            if !emitter.emit_edge(alt, y)? {
+                return Ok(false);
+            }
+            for &e in &lit.same_alt {
+                poll.tick()?;
+                if !same_value(emitter.terms, y, e) && !emitter.emit_edge(y, e)? {
+                    return Ok(false);
+                }
+            }
+            for &d in &lit.same_first {
+                poll.tick()?;
+                if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
+                    return Ok(false);
+                }
+            }
+            push_charged(&mut lit.same_first, emitter.work_held, y)?;
+            return Ok(true);
+        }
+        if !sv1 && sv2 {
+            for &e in &lit.same_alt {
+                poll.tick()?;
+                if e == y {
+                    return Ok(true);
+                }
+            }
+            if !emitter.emit_edge(self.first, y)? {
+                return Ok(false);
+            }
+            for &d in &lit.same_first {
+                poll.tick()?;
+                if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
+                    return Ok(false);
+                }
+            }
+            for &e in &lit.same_alt {
+                poll.tick()?;
+                if !same_value(emitter.terms, e, y) && !emitter.emit_edge(e, y)? {
+                    return Ok(false);
+                }
+            }
+            push_charged(&mut lit.same_alt, emitter.work_held, y)?;
+            return Ok(true);
+        }
+        // Rare non-transitive literal (`sv1 && sv2`).
+        for &d in &lit.same_first {
+            poll.tick()?;
+            if !same_value(emitter.terms, d, y) && !emitter.emit_edge(d, y)? {
+                return Ok(false);
+            }
+        }
+        for &e in &lit.same_alt {
+            poll.tick()?;
+            if !same_value(emitter.terms, e, y) && !emitter.emit_edge(e, y)? {
+                return Ok(false);
+            }
+        }
+        let mut dup = false;
+        for &u in &lit.unconnected {
+            poll.tick()?;
+            if u == y {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            push_charged(&mut lit.unconnected, emitter.work_held, y)?;
         }
         Ok(true)
     }
@@ -1179,12 +1443,13 @@ fn feed_map_bucket<K: Eq + std::hash::Hash>(
     member: u64,
     not_literal: bool,
     emitter: &mut Emitter<'_>,
+    poll: &mut Poll<'_>,
 ) -> anyhow::Result<bool> {
     if not_literal && emitter.terms.kind(member) == Kind::Literal {
         return Ok(true);
     }
     if let Some(anchor) = anchors.get_mut(&key) {
-        return anchor.feed(member, emitter);
+        return anchor.feed(member, emitter, poll);
     }
     map_reserve_one_charged(anchors, emitter.work_held)?;
     let anchor = BucketAnchor::new(member, emitter.terms, not_literal, emitter.work_held)?;
@@ -1199,12 +1464,13 @@ fn feed_single_bucket(
     member: u64,
     not_literal: bool,
     emitter: &mut Emitter<'_>,
+    poll: &mut Poll<'_>,
 ) -> anyhow::Result<bool> {
     if not_literal && emitter.terms.kind(member) == Kind::Literal {
         return Ok(true);
     }
     match anchor {
-        Some(a) => a.feed(member, emitter),
+        Some(a) => a.feed(member, emitter, poll),
         None => {
             *anchor = Some(BucketAnchor::new(
                 member,
@@ -1491,9 +1757,9 @@ fn collect_has_key_schemas(
 
     let mut out: Vec<(u64, SmallVec<[u64; 4]>, usize)> = Vec::new();
     for (class, head) in heads {
+        poll.tick()?;
         let mut visited: SmallVec<[u64; 16]> = SmallVec::new();
         let mut props: SmallVec<[u64; 8]> = SmallVec::new();
-        let mut paths_seen = 0usize;
         walk_key_list(
             g,
             vocab,
@@ -1505,11 +1771,20 @@ fn collect_has_key_schemas(
             want_multi,
             &mut visited,
             &mut props,
-            &mut paths_seen,
             &mut out,
             held,
             poll,
         )?;
+        if visited.spilled() {
+            let bytes = visited.capacity() * size_of::<u64>();
+            drop(visited);
+            held.shrink(bytes);
+        }
+        if props.spilled() {
+            let bytes = props.capacity() * size_of::<u64>();
+            drop(props);
+            held.shrink(bytes);
+        }
     }
     out.sort_unstable();
     out.dedup();
@@ -1528,13 +1803,12 @@ fn walk_key_list(
     want_multi: bool,
     visited: &mut SmallVec<[u64; 16]>,
     props: &mut SmallVec<[u64; 8]>,
-    paths_seen: &mut usize,
     out: &mut Vec<(u64, SmallVec<[u64; 4]>, usize)>,
     held: &mut Held,
     poll: &mut Poll<'_>,
 ) -> anyhow::Result<()> {
     poll.tick()?;
-    if *paths_seen >= MAX_KEY_LIST_PATHS || visited.contains(&cell) {
+    if visited.contains(&cell) {
         return Ok(());
     }
     // If we only want lengths 1 and 2 (multi disabled), stop descending past length 2.
@@ -1571,6 +1845,7 @@ fn walk_key_list(
         },
     )?;
     if firsts.is_empty() {
+        drop_charged_vec(firsts, held);
         return Ok(());
     }
     firsts.sort_unstable();
@@ -1594,41 +1869,78 @@ fn walk_key_list(
         },
     )?;
     if rests.is_empty() {
+        drop_charged_vec(rests, held);
+        drop_charged_vec(firsts, held);
         return Ok(());
     }
     rests.sort_unstable();
     rests.dedup();
 
-    visited.push(cell);
-    for p in firsts {
-        props.push(p);
-        let len = props.len();
-        for &next in &rests {
-            if next == vocab.rdf_nil {
-                let wanted = match len {
-                    1 => want_1,
-                    2 => want_2,
-                    _ => want_multi,
-                };
-                if wanted {
-                    let mut dedup_props: SmallVec<[u64; 4]> =
-                        SmallVec::from_slice(props.as_slice());
-                    dedup_props.sort_unstable();
-                    dedup_props.dedup();
-                    push_charged(out, held, (class, dedup_props, len))?;
-                    *paths_seen += 1;
+    smallvec_push_charged(visited, held, cell)?;
+    let firsts_bytes = firsts.capacity() * size_of::<u64>();
+    let rests_bytes = rests.capacity() * size_of::<u64>();
+    let res = (|| -> anyhow::Result<()> {
+        for &p in &firsts {
+            smallvec_push_charged(props, held, p)?;
+            let len = props.len();
+            let inner = (|| -> anyhow::Result<()> {
+                for &next in &rests {
+                    poll.tick()?;
+                    if next == vocab.rdf_nil {
+                        let wanted = match len {
+                            1 => want_1,
+                            2 => want_2,
+                            _ => want_multi,
+                        };
+                        if wanted {
+                            let spill_bytes = if props.len() > 4 {
+                                props.len() * size_of::<u64>()
+                            } else {
+                                0
+                            };
+                            if spill_bytes > 0 {
+                                held.try_grow(spill_bytes)?;
+                            }
+                            let mut dedup_props: SmallVec<[u64; 4]> =
+                                SmallVec::from_slice(props.as_slice());
+                            let actual_spill = if dedup_props.spilled() {
+                                dedup_props.capacity() * size_of::<u64>()
+                            } else {
+                                0
+                            };
+                            if actual_spill > spill_bytes {
+                                held.try_grow(actual_spill - spill_bytes)?;
+                            } else if spill_bytes > actual_spill {
+                                held.shrink(spill_bytes - actual_spill);
+                            }
+                            dedup_props.sort_unstable();
+                            dedup_props.dedup();
+                            push_charged(out, held, (class, dedup_props, len))?;
+                        }
+                    } else if len < max_len {
+                        walk_key_list(
+                            g, vocab, class, next, de, want_1, want_2, want_multi, visited, props,
+                            out, held, poll,
+                        )?;
+                    }
                 }
-            } else if len < max_len {
-                walk_key_list(
-                    g, vocab, class, next, de, want_1, want_2, want_multi, visited, props,
-                    paths_seen, out, held, poll,
-                )?;
-            }
+                Ok(())
+            })();
+            props.pop();
+            inner?;
         }
-        props.pop();
-    }
+        Ok(())
+    })();
     visited.pop();
-    Ok(())
+    drop(rests);
+    if rests_bytes > 0 {
+        held.shrink(rests_bytes);
+    }
+    drop(firsts);
+    if firsts_bytes > 0 {
+        held.shrink(firsts_bytes);
+    }
+    res
 }
 
 // ====================================================== Rule evaluators ===
@@ -1688,8 +2000,8 @@ fn eval_functional(
                     de,
                     emitter,
                     poll,
-                    |t, emitter, _| {
-                        let go = feed_single_bucket(&mut anchor, t[2], not_literal, emitter)?;
+                    |t, emitter, poll| {
+                        let go = feed_single_bucket(&mut anchor, t[2], not_literal, emitter, poll)?;
                         if !go {
                             hit_cap = true;
                         }
@@ -1714,7 +2026,7 @@ fn eval_functional(
         de,
         emitter,
         poll,
-        |t, emitter, _| feed_map_bucket(&mut anchors, t[0], t[2], not_literal, emitter),
+        |t, emitter, poll| feed_map_bucket(&mut anchors, t[0], t[2], not_literal, emitter, poll),
     )?;
     Ok(())
 }
@@ -1774,8 +2086,8 @@ fn eval_inverse_functional(
                     de,
                     emitter,
                     poll,
-                    |t, emitter, _| {
-                        let go = feed_single_bucket(&mut anchor, t[0], not_literal, emitter)?;
+                    |t, emitter, poll| {
+                        let go = feed_single_bucket(&mut anchor, t[0], not_literal, emitter, poll)?;
                         if !go {
                             hit_cap = true;
                         }
@@ -1800,7 +2112,7 @@ fn eval_inverse_functional(
         de,
         emitter,
         poll,
-        |t, emitter, _| feed_map_bucket(&mut anchors, t[2], t[0], not_literal, emitter),
+        |t, emitter, poll| feed_map_bucket(&mut anchors, t[2], t[0], not_literal, emitter, poll),
     )?;
     Ok(())
 }
@@ -1824,14 +2136,16 @@ fn eval_max_card(
 ) -> anyhow::Result<()> {
     let mut memo = BaseMemo::new(g);
     let mut check_memo = BaseMemo::new(g);
-    let subject_in_restrictions = |u: u64, cm: &mut BaseMemo<'_>| -> anyhow::Result<bool> {
-        for &r in restrictions {
-            if holds_triple(g, cm, &[u, rdf_type, r], de)? {
-                return Ok(true);
+    let subject_in_restrictions =
+        |u: u64, cm: &mut BaseMemo<'_>, poll: &mut Poll<'_>| -> anyhow::Result<bool> {
+            for &r in restrictions {
+                poll.tick()?;
+                if holds_triple(g, cm, &[u, rdf_type, r], de)? {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
-    };
+            Ok(false)
+        };
     let member_qualifies = |y: u64, terms: &Terms, cm: &mut BaseMemo<'_>| -> anyhow::Result<bool> {
         if not_literal && terms.kind(y) == Kind::Literal {
             return Ok(false);
@@ -1848,6 +2162,7 @@ fn eval_max_card(
         let mut touched: Vec<u64> = Vec::new();
         if g.count_p(rdf_type, ds, de) > 0 {
             for &r in restrictions {
+                poll.tick()?;
                 scan_triples(
                     g,
                     &mut memo,
@@ -1888,8 +2203,8 @@ fn eval_max_card(
                             de,
                             held,
                             poll,
-                            |pt, held, _| {
-                                if subject_in_restrictions(pt[0], &mut check_memo)? {
+                            |pt, held, poll| {
+                                if subject_in_restrictions(pt[0], &mut check_memo, poll)? {
                                     push_charged(&mut touched, held, pt[0])?;
                                 }
                                 Ok(true)
@@ -1912,9 +2227,9 @@ fn eval_max_card(
                 de,
                 emitter.work_held,
                 poll,
-                |t, held, _| {
+                |t, held, poll| {
                     if member_qualifies(t[2], terms, &mut check_memo)?
-                        && subject_in_restrictions(t[0], &mut check_memo)?
+                        && subject_in_restrictions(t[0], &mut check_memo, poll)?
                     {
                         push_charged(&mut touched, held, t[0])?;
                     }
@@ -1938,11 +2253,11 @@ fn eval_max_card(
                 de,
                 emitter,
                 poll,
-                |t, emitter, _| {
+                |t, emitter, poll| {
                     if !member_qualifies(t[2], emitter.terms, &mut check_memo)? {
                         return Ok(true);
                     }
-                    let go = feed_single_bucket(&mut anchor, t[2], not_literal, emitter)?;
+                    let go = feed_single_bucket(&mut anchor, t[2], not_literal, emitter, poll)?;
                     if !go {
                         hit_cap = true;
                     }
@@ -1971,7 +2286,7 @@ fn eval_max_card(
         de,
         emitter,
         poll,
-        |t, emitter, _| {
+        |t, emitter, poll| {
             let u = t[0];
             let y = t[2];
             if !member_qualifies(y, emitter.terms, &mut check_memo)? {
@@ -1980,7 +2295,7 @@ fn eval_max_card(
             let in_r = match known_in.get(&u) {
                 Some(&yes) => yes,
                 None => {
-                    let yes = subject_in_restrictions(u, &mut check_memo)?;
+                    let yes = subject_in_restrictions(u, &mut check_memo, poll)?;
                     map_reserve_one_charged(&mut known_in, emitter.work_held)?;
                     known_in.insert(u, yes);
                     yes
@@ -1989,7 +2304,7 @@ fn eval_max_card(
             if !in_r {
                 return Ok(true);
             }
-            feed_map_bucket(&mut anchors, u, y, not_literal, emitter)
+            feed_map_bucket(&mut anchors, u, y, not_literal, emitter, poll)
         },
     )?;
     Ok(())
@@ -2029,6 +2344,9 @@ fn eval_has_key(
 
     // Order properties by ascending total count (ties broken by predicate ID) so the
     // outermost scan is the most selective property.
+    if props.len() > 4 {
+        emitter.work_held.try_grow(std::mem::size_of_val(props))?;
+    }
     let mut ordered: SmallVec<[u64; 4]> = SmallVec::from_slice(props);
     ordered.sort_unstable_by_key(|&p| (g.count_p(p, 0, de), p));
     if g.count_p(ordered[0], 0, de) == 0 {
@@ -2210,11 +2528,11 @@ fn eval_has_key_1(
                     de,
                     emitter,
                     poll,
-                    |t, emitter, _| {
+                    |t, emitter, poll| {
                         if !holds_triple(g, &mut check_memo, &[t[0], rdf_type, class], de)? {
                             return Ok(true);
                         }
-                        let go = feed_single_bucket(&mut anchor, t[0], not_literal, emitter)?;
+                        let go = feed_single_bucket(&mut anchor, t[0], not_literal, emitter, poll)?;
                         if !go {
                             hit_cap = true;
                         }
@@ -2241,7 +2559,7 @@ fn eval_has_key_1(
         de,
         emitter,
         poll,
-        |t, emitter, _| {
+        |t, emitter, poll| {
             let x = t[0];
             let z = t[2];
             let ok = match in_class.get(&x) {
@@ -2256,7 +2574,7 @@ fn eval_has_key_1(
             if !ok {
                 return Ok(true);
             }
-            feed_map_bucket(&mut anchors, z, x, not_literal, emitter)
+            feed_map_bucket(&mut anchors, z, x, not_literal, emitter, poll)
         },
     )?;
     Ok(())
@@ -2318,8 +2636,9 @@ fn eval_has_key_2_full(
                 de,
                 emitter,
                 poll,
-                |t1, emitter, _| {
-                    let go = feed_map_bucket(&mut anchors, [z0, t1[2]], x, not_literal, emitter)?;
+                |t1, emitter, poll| {
+                    let go =
+                        feed_map_bucket(&mut anchors, [z0, t1[2]], x, not_literal, emitter, poll)?;
                     if !go {
                         hit_cap = true;
                     }
@@ -2347,6 +2666,9 @@ fn eval_has_key_n_full(
     let mut check_memo = BaseMemo::new(g);
     let mut anchors: FxHashMap<SmallVec<[u64; 4]>, BucketAnchor> = FxHashMap::default();
     let mut in_class: FxHashMap<u64, bool> = FxHashMap::default();
+    if props.len() > 4 {
+        emitter.work_held.try_grow(std::mem::size_of_val(props))?;
+    }
     let mut key_buf: SmallVec<[u64; 4]> = SmallVec::with_capacity(props.len());
     scan_triples_emit(
         g,
@@ -2410,7 +2732,7 @@ fn recurse_key_tuples(
 ) -> anyhow::Result<bool> {
     if idx == props.len() {
         if let Some(anchor) = anchors.get_mut(key_buf.as_slice()) {
-            return anchor.feed(x, emitter);
+            return anchor.feed(x, emitter, poll);
         }
         map_reserve_one_charged(anchors, emitter.work_held)?;
         if key_buf.len() > 4 {
@@ -2475,6 +2797,9 @@ fn eval_has_key_multi_delta(
 ) -> anyhow::Result<()> {
     let mut tuples: FxHashSet<SmallVec<[u64; 4]>> = FxHashSet::default();
     let mut ordered_tuples: Vec<SmallVec<[u64; 4]>> = Vec::new();
+    if props.len() > 4 {
+        emitter.work_held.try_grow(std::mem::size_of_val(props))?;
+    }
     let mut buf: SmallVec<[u64; 4]> = SmallVec::with_capacity(props.len());
     for &x in touched_x {
         poll.tick()?;
@@ -2510,17 +2835,18 @@ fn eval_has_key_multi_delta(
             de,
             emitter,
             poll,
-            |t, emitter, _| {
+            |t, emitter, poll| {
                 let y = t[0];
                 if !holds_triple(g, &mut check_memo, &[y, rdf_type, class], de)? {
                     return Ok(true);
                 }
                 for i in 1..props.len() {
+                    poll.tick()?;
                     if !holds_triple(g, &mut check_memo, &[y, props[i], tuple[i]], de)? {
                         return Ok(true);
                     }
                 }
-                let go = feed_single_bucket(&mut anchor, y, not_literal, emitter)?;
+                let go = feed_single_bucket(&mut anchor, y, not_literal, emitter, poll)?;
                 if !go {
                     hit_cap = true;
                 }
@@ -2549,12 +2875,33 @@ fn collect_subject_tuples(
 ) -> anyhow::Result<()> {
     if idx == props.len() {
         if !seen.contains(buf.as_slice()) {
-            let t = buf.clone();
-            if t.len() > 4 {
-                held.try_grow(t.len() * size_of::<u64>() * 2)?;
+            let spill_each = if buf.len() > 4 {
+                buf.len() * size_of::<u64>()
+            } else {
+                0
+            };
+            if spill_each > 0 {
+                // Pre-admit both spilled clones (`seen` and `out`) before cloning.
+                held.try_grow(spill_each * 2)?;
             }
-            set_insert_charged(seen, held, t.clone())?;
-            push_charged(out, held, t)?;
+            let t1 = buf.clone();
+            let t2 = buf.clone();
+            let actual_spill = (if t1.spilled() {
+                t1.capacity() * size_of::<u64>()
+            } else {
+                0
+            }) + (if t2.spilled() {
+                t2.capacity() * size_of::<u64>()
+            } else {
+                0
+            });
+            if actual_spill > spill_each * 2 {
+                held.try_grow(actual_spill - spill_each * 2)?;
+            } else if spill_each * 2 > actual_spill {
+                held.shrink(spill_each * 2 - actual_spill);
+            }
+            set_insert_charged(seen, held, t1)?;
+            push_charged(out, held, t2)?;
         }
         return Ok(());
     }
@@ -2651,7 +2998,13 @@ fn match_eq_const_ne_and_opt_not_literal(
                 (Slot::Const(c), Slot::Var(v)) if v == n_var => Some(c),
                 _ => None,
             }?;
-            one_const = Some(c);
+            if let Some(prev) = one_const {
+                if prev != c {
+                    return None;
+                }
+            } else {
+                one_const = Some(c);
+            }
         } else {
             return None;
         }
@@ -3479,6 +3832,7 @@ mod tests {
         let mut out_held = Held::new(&budget);
         let mut seen = FxHashSet::default();
         let mut work_held = Held::new(&budget);
+        let mut poll = Poll::new(None, None, None);
         {
             let mut emitter = Emitter {
                 g: &g,
@@ -3491,8 +3845,13 @@ mod tests {
                 work_held: &mut work_held,
             };
             let mut anchor = None;
-            assert!(feed_single_bucket(&mut anchor, lit_one, false, &mut emitter).unwrap());
-            assert!(feed_single_bucket(&mut anchor, lit_zero_one, false, &mut emitter).unwrap());
+            assert!(
+                feed_single_bucket(&mut anchor, lit_one, false, &mut emitter, &mut poll).unwrap()
+            );
+            assert!(
+                feed_single_bucket(&mut anchor, lit_zero_one, false, &mut emitter, &mut poll)
+                    .unwrap()
+            );
         }
         assert!(out.is_empty(), "equal-value literals must emit no edges");
 
@@ -3511,9 +3870,16 @@ mod tests {
                 work_held: &mut work_held,
             };
             let mut anchor = None;
-            assert!(feed_single_bucket(&mut anchor, lit_one, false, &mut emitter).unwrap());
-            assert!(feed_single_bucket(&mut anchor, lit_zero_one, false, &mut emitter).unwrap());
-            assert!(feed_single_bucket(&mut anchor, iri_a, false, &mut emitter).unwrap());
+            assert!(
+                feed_single_bucket(&mut anchor, lit_one, false, &mut emitter, &mut poll).unwrap()
+            );
+            assert!(
+                feed_single_bucket(&mut anchor, lit_zero_one, false, &mut emitter, &mut poll)
+                    .unwrap()
+            );
+            assert!(
+                feed_single_bucket(&mut anchor, iri_a, false, &mut emitter, &mut poll).unwrap()
+            );
         }
         assert_eq!(out.len(), 2, "expected 2 spanning edges, got {out:?}");
         // Both literals must be connected to `iri_a` so symmetry+transitivity merges all 3.
@@ -3609,5 +3975,426 @@ mod tests {
             assert_ne!(t[0], t[2]);
             assert!(val_set.contains(&t[0]) && val_set.contains(&t[2]));
         }
+    }
+
+    #[test]
+    fn bucket_anchor_handles_two_class_and_three_class_value_equal_literals() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let g = Graph::default();
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+        let lit = |lex: &str| {
+            terms
+                .id_for(&Term::Literal(Literal::new_typed_literal(
+                    lex,
+                    xsd::INTEGER,
+                )))
+                .unwrap()
+        };
+        let l1 = lit("1");
+        let l01 = lit("01");
+        let l2 = lit("2");
+        let l02 = lit("02");
+        let l3 = lit("3");
+        let l03 = lit("03");
+
+        let canonical_pair = |a: u64, b: u64| if a < b { (a, b) } else { (b, a) };
+
+        // Two value classes {1, 01} and {2, 02}: every arrival order must emit all 4
+        // cross-value edges directly since `notEqual`-guarded `eq-trans` derives nothing
+        // across a 2-class bipartite graph.
+        let expected_2class: FxHashSet<(u64, u64)> = [
+            canonical_pair(l1, l2),
+            canonical_pair(l1, l02),
+            canonical_pair(l01, l2),
+            canonical_pair(l01, l02),
+        ]
+        .into_iter()
+        .collect();
+        for order in [
+            [l1, l01, l2, l02],
+            [l1, l2, l01, l02],
+            [l1, l2, l02, l01],
+            [l02, l01, l2, l1],
+        ] {
+            let mut out = Vec::new();
+            let mut out_held = Held::new(&budget);
+            let mut seen = FxHashSet::default();
+            let mut work_held = Held::new(&budget);
+            let mut poll = Poll::new(None, None, None);
+            {
+                let mut emitter = Emitter {
+                    g: &g,
+                    terms: &terms,
+                    same_as,
+                    max_out: 100,
+                    out: &mut out,
+                    out_held: &mut out_held,
+                    seen: &mut seen,
+                    work_held: &mut work_held,
+                };
+                let mut anchor = None;
+                for v in order {
+                    assert!(
+                        feed_single_bucket(&mut anchor, v, false, &mut emitter, &mut poll).unwrap()
+                    );
+                }
+            }
+            let got: FxHashSet<(u64, u64)> =
+                out.iter().map(|t| canonical_pair(t[0], t[2])).collect();
+            assert_eq!(got, expected_2class, "failed for arrival order {order:?}");
+        }
+
+        // Three value classes {1, 2, 3, 01, 02, 03}: once `third` arrives, subsequent
+        // members emit O(1) edge and `notEqual`-guarded transitivity recovers all 12
+        // undirected cross-value pairs.
+        let mut out = Vec::new();
+        let mut out_held = Held::new(&budget);
+        let mut seen = FxHashSet::default();
+        let mut work_held = Held::new(&budget);
+        let mut poll = Poll::new(None, None, None);
+        {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            let mut anchor = None;
+            for v in [l1, l2, l3, l01, l02, l03] {
+                assert!(
+                    feed_single_bucket(&mut anchor, v, false, &mut emitter, &mut poll).unwrap()
+                );
+            }
+        }
+        assert_eq!(out.len(), 5, "3+ class bucket must emit k-1 edges: {out:?}");
+        // Close under `eq-sym` + `notEqual`-guarded `eq-trans` and verify all 12 pairs.
+        let mut closed: FxHashSet<(u64, u64)> = FxHashSet::default();
+        for t in &out {
+            closed.insert((t[0], t[2]));
+            closed.insert((t[2], t[0]));
+        }
+        loop {
+            let cur: Vec<(u64, u64)> = closed.iter().copied().collect();
+            let mut added = false;
+            for &(x, y) in &cur {
+                for &(y2, z) in &cur {
+                    if y == y2 && !same_value(&terms, x, z) && closed.insert((x, z)) {
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        let all = [l1, l01, l2, l02, l3, l03];
+        for &a in &all {
+            for &b in &all {
+                assert_eq!(
+                    closed.contains(&(a, b)),
+                    !same_value(&terms, a, b),
+                    "mismatch for ({a}, {b})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cardinality_matcher_rejects_conflicting_equal_constants() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let rule_text = "\
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+[bad-maxc2: (?x owl:maxCardinality ?n), equal(?n, 1), equal(?n, 2), (?x owl:onProperty ?p), (?u rdf:type ?x), (?u ?p ?y1), notLiteral(?y1), (?u ?p ?y2), notLiteral(?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+[bad-maxqc3: (?x owl:maxQualifiedCardinality ?n), equal(?n, 1), equal(?n, 2), (?x owl:onProperty ?p), (?x owl:onClass ?c), (?u rdf:type ?x), (?u ?p ?y1), (?y1 rdf:type ?c), (?u ?p ?y2), (?y2 rdf:type ?c), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+[bad-maxqc4: (?x owl:maxQualifiedCardinality ?n), equal(?n, 1), equal(?n, 2), (?x owl:onProperty ?p), (?x owl:onClass owl:Thing), (?u rdf:type ?x), (?u ?p ?y1), notLiteral(?y1), (?u ?p ?y2), notLiteral(?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+";
+        let parsed = crate::parser::parse_rules(rule_text).unwrap();
+        let mut warnings = WorkingWarnings::new(&terms.budget());
+        let compiled =
+            super::super::frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let lowered = compiled.program.lower(&terms.budget()).unwrap();
+        let rules = lowered.strata.into_iter().next().unwrap();
+
+        assert!(
+            SpanningEqualityPlan::detect(&rules, &terms, false, false)
+                .unwrap()
+                .is_none(),
+            "rules with conflicting equal(?n, 1) and equal(?n, 2) must not be matched"
+        );
+    }
+
+    #[test]
+    fn smallvec_push_charged_pre_admits_heap_spill() {
+        // Budget allows 0 heap spill (< 32 * 8 = 256 bytes) while inline capacity (16) fits free.
+        let tight = Budget::new(Some(128));
+        let mut held = Held::new(&tight);
+        let mut v: SmallVec<[u64; 16]> = SmallVec::new();
+        for i in 0..16u64 {
+            smallvec_push_charged(&mut v, &mut held, i).unwrap();
+        }
+        assert!(!v.spilled());
+        assert_eq!(held.bytes(), 0);
+        // 17th push requires heap spill of 32 * 8 = 256 bytes -> must fail BEFORE spilling.
+        assert!(smallvec_push_charged(&mut v, &mut held, 16).is_err());
+        assert!(
+            !v.spilled(),
+            "SmallVec must not spill when pre-admission fails"
+        );
+        assert_eq!(v.len(), 16);
+
+        // With ample budget, spilling succeeds and charges exact heap capacity.
+        let ample = Budget::new(Some(64 * 1024));
+        let mut held2 = Held::new(&ample);
+        let mut v2: SmallVec<[u64; 16]> = SmallVec::new();
+        for i in 0..40u64 {
+            smallvec_push_charged(&mut v2, &mut held2, i).unwrap();
+        }
+        assert!(v2.spilled());
+        assert_eq!(held2.bytes(), v2.capacity() * size_of::<u64>());
+    }
+
+    #[test]
+    fn collect_subject_tuples_pre_admits_spilled_clones() {
+        let mut g = Graph::default();
+        let x = 10u64;
+        let props = [100u64, 101, 102, 103, 104, 105];
+        let mut facts = Vec::new();
+        for (i, &p) in props.iter().enumerate() {
+            facts.push([x, p, 200 + i as u64]);
+        }
+        g.add_batch(facts);
+
+        // Spilled clones for 6-element tuple need 2 * 6 * 8 = 96 bytes before cloning.
+        let tight = Budget::new(Some(64));
+        let mut held = Held::new(&tight);
+        let mut buf: SmallVec<[u64; 4]> = SmallVec::new();
+        let mut seen: FxHashSet<SmallVec<[u64; 4]>> = FxHashSet::default();
+        let mut out: Vec<SmallVec<[u64; 4]>> = Vec::new();
+        let mut poll = Poll::new(None, None, None);
+        let err = collect_subject_tuples(
+            &g,
+            x,
+            &props,
+            0,
+            g.len(),
+            &mut buf,
+            &mut seen,
+            &mut out,
+            &mut held,
+            &mut poll,
+        )
+        .unwrap_err();
+        assert!(
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected budget failure, got {err:#}"
+        );
+        assert!(seen.is_empty());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn hash_table_growth_keeps_live_replacement_continuously_held() {
+        let cap_for_first_grow = table_grown(0, 0, 1);
+        let bytes_first = table_bytes(cap_for_first_grow, size_of::<u64>());
+        let cap_for_second_grow = table_grown(cap_for_first_grow, cap_for_first_grow, 1);
+        let bytes_second = table_bytes(cap_for_second_grow, size_of::<u64>());
+
+        // Set limit to exact old + new so growth succeeds, and verify held bytes match live
+        // table capacity after every step without ever dipping below the replacement charge.
+        let budget = Budget::new(Some(bytes_first + bytes_second));
+        let mut held = Held::new(&budget);
+        let mut set: FxHashSet<u64> = FxHashSet::default();
+        for i in 0..=(cap_for_first_grow as u64) {
+            assert!(set_insert_charged(&mut set, &mut held, i).unwrap());
+            assert_eq!(held.bytes(), table_bytes(set.capacity(), size_of::<u64>()));
+        }
+        assert!(set.capacity() >= cap_for_second_grow);
+        assert_eq!(held.bytes(), table_bytes(set.capacity(), size_of::<u64>()));
+        assert!(budget.used() >= held.bytes());
+
+        // Same check for `map_reserve_one_charged`.
+        let m_cap1 = table_grown(0, 0, 1);
+        let m_bytes1 = table_bytes(m_cap1, size_of::<(u64, u64)>());
+        let m_cap2 = table_grown(m_cap1, m_cap1, 1);
+        let m_bytes2 = table_bytes(m_cap2, size_of::<(u64, u64)>());
+        let m_budget = Budget::new(Some(m_bytes1 + m_bytes2));
+        let mut m_held = Held::new(&m_budget);
+        let mut map: FxHashMap<u64, u64> = FxHashMap::default();
+        for i in 0..=(m_cap1 as u64) {
+            map_reserve_one_charged(&mut map, &mut m_held).unwrap();
+            map.insert(i, i);
+            assert_eq!(
+                m_held.bytes(),
+                table_bytes(map.capacity(), size_of::<(u64, u64)>())
+            );
+        }
+        assert!(map.capacity() >= m_cap2);
+        assert_eq!(
+            m_held.bytes(),
+            table_bytes(map.capacity(), size_of::<(u64, u64)>())
+        );
+    }
+
+    #[test]
+    fn literal_anchor_drain_polls_cancellation_mid_loop() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let g = Graph::default();
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+
+        let mut out = Vec::new();
+        let mut out_held = Held::new(&budget);
+        let mut seen = FxHashSet::default();
+        let mut work_held = Held::new(&budget);
+        let abort = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let mut poll = Poll::new(Some(&abort), Some(&cancel), None);
+        let mut anchor = None;
+
+        // Populate 2,500 distinct value-equal lexical forms of integer 1.
+        let n = 2_500usize;
+        {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            for i in 0..n {
+                let lex = format!("{}1", "0".repeat(i));
+                let id = terms
+                    .id_for(&Term::Literal(Literal::new_typed_literal(
+                        lex,
+                        xsd::INTEGER,
+                    )))
+                    .unwrap();
+                assert!(
+                    feed_single_bucket(&mut anchor, id, false, &mut emitter, &mut poll).unwrap()
+                );
+            }
+        }
+        assert!(out.is_empty());
+
+        // Flip cancel and start ticks at 1 so only polling INSIDE the drain loop hits 1,024.
+        cancel.store(true, Ordering::Relaxed);
+        poll.ticks = 1;
+        let lit_two = terms
+            .id_for(&Term::Literal(Literal::new_typed_literal(
+                "2",
+                xsd::INTEGER,
+            )))
+            .unwrap();
+        let res = {
+            let mut emitter = Emitter {
+                g: &g,
+                terms: &terms,
+                same_as,
+                max_out: 100_000,
+                out: &mut out,
+                out_held: &mut out_held,
+                seen: &mut seen,
+                work_held: &mut work_held,
+            };
+            feed_single_bucket(&mut anchor, lit_two, false, &mut emitter, &mut poll)
+        };
+        assert!(
+            res.is_err(),
+            "literal-anchor drain must abort mid-loop on cancellation"
+        );
+        assert!(
+            out.len() < 2_000,
+            "drain did not stop early on cancellation: emitted {}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn restriction_membership_loop_polls_cancellation_mid_loop() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let same_as = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(OWL_SAME_AS)))
+            .unwrap();
+        let rdf_type = terms
+            .id_for(&Term::NamedNode(rdf::TYPE.into_owned()))
+            .unwrap();
+        let prop = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/p",
+            )))
+            .unwrap();
+        let subj = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/u",
+            )))
+            .unwrap();
+        let val = terms
+            .id_for(&Term::NamedNode(NamedNode::new_unchecked(
+                "http://ex.org/v",
+            )))
+            .unwrap();
+
+        // Single `(u, prop, v)` triple so outer `scan_triples_emit` ticks only once;
+        // 3,000 restrictions so only `subject_in_restrictions` can reach tick 1,024.
+        let mut g = Graph::default();
+        g.add_batch(vec![[subj, prop, val]]);
+        let restrictions: Vec<u64> = (0..3_000u64).map(|i| 10_000 + i).collect();
+
+        let mut out = Vec::new();
+        let mut out_held = Held::new(&budget);
+        let mut seen = FxHashSet::default();
+        let mut work_held = Held::new(&budget);
+        let abort = AtomicBool::new(false);
+        let cancel = AtomicBool::new(true);
+        let mut poll = Poll::new(Some(&abort), Some(&cancel), None);
+        poll.ticks = 1;
+        let mut emitter = Emitter {
+            g: &g,
+            terms: &terms,
+            same_as,
+            max_out: 100_000,
+            out: &mut out,
+            out_held: &mut out_held,
+            seen: &mut seen,
+            work_held: &mut work_held,
+        };
+        let res = eval_max_card(
+            &g,
+            &terms,
+            rdf_type,
+            prop,
+            &restrictions,
+            None,
+            true,
+            true,
+            0,
+            g.len(),
+            &mut emitter,
+            &mut poll,
+        );
+        assert!(
+            res.is_err(),
+            "restriction-membership loop must abort mid-loop on cancellation"
+        );
     }
 }

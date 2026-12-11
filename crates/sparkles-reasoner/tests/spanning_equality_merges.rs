@@ -434,39 +434,110 @@ fn tight_budget_refuses_spanning_equality_buffers_cleanly() {
 
 #[test]
 fn mid_scan_cancellation_stops_spanning_equality_promptly() {
-    let n = 4_000usize;
-    let mut ttl = String::from(
-        "ex:fp a owl:FunctionalProperty .\n\
-         ex:Person owl:hasKey ( ex:k1 ex:k2 ) .\n",
-    );
-    write!(&mut ttl, "ex:hub ex:fp ex:v0").unwrap();
-    for i in 1..n {
-        write!(&mut ttl, " , ex:v{i}").unwrap();
+    use std::sync::Mutex;
+
+    // 1. Mid-scan cancellation inside `eval_max_card`'s restriction-membership loop:
+    //    Build 2,000 maxCardinality-1 restrictions on `ex:p` and 2,000 untyped subjects
+    //    with `(u, ex:p, v)` triples (~4M restriction membership checks if uncancelled).
+    //    Do NOT cancel synchronously in the progress callback (which fires before iteration 0
+    //    scans); instead spawn a thread once iteration 1 starts so cancellation flips while
+    //    `eval_max_card` is actively scanning inside `subject_in_restrictions`.
+    let n_rest = 2_000usize;
+    let n_subj = 2_000usize;
+    let mut ttl = String::new();
+    for i in 0..n_rest {
+        writeln!(
+            &mut ttl,
+            "ex:R{i} owl:maxCardinality 1 ; owl:onProperty ex:p ."
+        )
+        .unwrap();
     }
-    ttl.push_str(" .\n");
-    for i in 0..n {
-        writeln!(&mut ttl, "ex:p{i} a ex:Person ; ex:k1 ex:a ; ex:k2 ex:b .").unwrap();
+    for j in 0..n_subj {
+        writeln!(&mut ttl, "ex:u{j} ex:p ex:v{j}a , ex:v{j}b .").unwrap();
     }
     let s = store(&ttl);
-
-    // 1. Mid-run cancellation flipped from progress callback right before iteration 1 scans.
     let cancel = Arc::new(AtomicBool::new(false));
+    let spawned = Arc::new(AtomicBool::new(false));
+    let handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let cancel_cb = cancel.clone();
+    let spawned_cb = spawned.clone();
+    let handle_cb = handle.clone();
     let opts = ReasonOptions {
-        cancel: Some(cancel),
+        cancel: Some(cancel.clone()),
         progress: Some(Arc::new(move |frac, _| {
-            if frac >= 0.1 {
-                cancel_cb.store(true, Ordering::Relaxed);
+            if frac >= 0.1 && !spawned_cb.swap(true, Ordering::Relaxed) {
+                let c = cancel_cb.clone();
+                let jh = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    c.store(true, Ordering::Relaxed);
+                });
+                *handle_cb.lock().unwrap() = Some(jh);
             }
         })),
         ..opts_compressed()
     };
-    let err = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts)
+    let res = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts);
+    if let Some(jh) = handle.lock().unwrap().take() {
+        jh.join().unwrap();
+    }
+    let err = res
         .err()
-        .expect("cancelled spanning equality run must fail");
+        .expect("mid-scan cancelled maxCardinality run must fail");
     assert!(
         err.to_string().contains("cancelled"),
         "unexpected error: {err:#}"
+    );
+
+    // 2. Mid-scan cancellation inside the literal-anchor drain (`BucketAnchor::feed`):
+    //    4,000 distinct lexical forms of `1`^^xsd:integer plus `2`^^xsd:integer and `02`^^xsd:integer
+    //    under a custom rule set without `notLiteral`. Cancellation fires via a background
+    //    thread spawned after iteration 1 starts.
+    let mut lit_ttl =
+        String::from("ex:fp a owl:FunctionalProperty .\nex:hub ex:fp \"1\"^^xsd:integer");
+    for i in 1..4_000usize {
+        write!(&mut lit_ttl, " , \"{}1\"^^xsd:integer", "0".repeat(i)).unwrap();
+    }
+    lit_ttl.push_str(" , \"2\"^^xsd:integer , \"02\"^^xsd:integer .\n");
+    let lit_rules = "\
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+[fp: (?p rdf:type owl:FunctionalProperty), (?x ?p ?y1), (?x ?p ?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+";
+    let s_lit = store(&lit_ttl);
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let spawned2 = Arc::new(AtomicBool::new(false));
+    let handle2: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let cancel2_cb = cancel2.clone();
+    let spawned2_cb = spawned2.clone();
+    let handle2_cb = handle2.clone();
+    let opts2 = ReasonOptions {
+        cancel: Some(cancel2),
+        progress: Some(Arc::new(move |frac, _| {
+            if frac >= 0.1 && !spawned2_cb.swap(true, Ordering::Relaxed) {
+                let c = cancel2_cb.clone();
+                let jh = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    c.store(true, Ordering::Relaxed);
+                });
+                *handle2_cb.lock().unwrap() = Some(jh);
+            }
+        })),
+        ..opts_operators_no_uf()
+    };
+    let res2 = infer(
+        s_lit.snapshot(),
+        &Profile::Rules(lit_rules.to_string()),
+        &opts2,
+    );
+    if let Some(jh) = handle2.lock().unwrap().take() {
+        jh.join().unwrap();
+    }
+    let err2 = res2.expect_err("mid-scan cancelled literal-anchor drain run must fail");
+    assert!(
+        err2.to_string().contains("cancelled"),
+        "unexpected error: {err2:#}"
     );
 }
 
@@ -682,4 +753,176 @@ fn incremental_dred_explanation_and_witness_parity_including_3_key_warm_cache() 
         assert_eq!(a, b, "witness mismatch for {target}");
         assert_eq!(wc.annotation.truncated, we.annotation.truncated);
     }
+}
+
+/// P1-1 regression: a branching `owl:hasKey` head with >257 two-cell paths must NOT
+/// silently drop the 257th+ path when two instances agree only on that path.
+#[test]
+fn has_key_exceeding_256_two_cell_paths_derives_257th_path_equality() {
+    let n_paths = 270usize;
+    let mut ttl = String::from("ex:BranchKey owl:hasKey ex:head .\nex:head rdf:first ex:p0 .\n");
+    for i in 0..n_paths {
+        writeln!(
+            &mut ttl,
+            "ex:head rdf:rest ex:cell{i:03} .\nex:cell{i:03} rdf:first ex:q{i:03} ; rdf:rest rdf:nil ."
+        )
+        .unwrap();
+    }
+    // `instA` and `instB` agree ONLY on the 257th path (index 256);
+    // `instC` and `instD` agree ONLY on the 270th path (index 269).
+    ttl.push_str(
+        "ex:instA a ex:BranchKey ; ex:p0 ex:shared0 ; ex:q256 ex:v256 .\n\
+         ex:instB a ex:BranchKey ; ex:p0 ex:shared0 ; ex:q256 ex:v256 .\n\
+         ex:instC a ex:BranchKey ; ex:p0 ex:shared0 ; ex:q269 ex:v269 .\n\
+         ex:instD a ex:BranchKey ; ex:p0 ex:shared0 ; ex:q269 ex:v269 .\n\
+         ex:instMiss a ex:BranchKey ; ex:p0 ex:shared0 ; ex:q256 ex:vOther .\n",
+    );
+
+    let s = store(&ttl);
+    let snap = s.snapshot();
+    let (explicit, _) = infer(snap.clone(), &Profile::OwlRl, &opts_explicit()).unwrap();
+    let (no_uf, _) = infer(snap.clone(), &Profile::OwlRl, &opts_operators_no_uf()).unwrap();
+    let (with_uf, _) = infer(snap.clone(), &Profile::OwlRl, &opts_compressed()).unwrap();
+    let compressed = infer_compressed(snap, &Profile::OwlRl, &opts_compressed()).unwrap();
+
+    let set_explicit: BTreeSet<String> = explicit.iter().map(ToString::to_string).collect();
+    let set_no_uf: BTreeSet<String> = no_uf.iter().map(ToString::to_string).collect();
+    let set_with_uf: BTreeSet<String> = with_uf.iter().map(ToString::to_string).collect();
+
+    assert_eq!(set_no_uf, set_explicit);
+    assert_eq!(set_with_uf, set_explicit);
+    assert!(
+        compressed.same_as(&ex_term("instA"), &ex_term("instB")),
+        "equality on the 257th two-cell HasKey path must be derived"
+    );
+    assert!(
+        compressed.same_as(&ex_term("instC"), &ex_term("instD")),
+        "equality on the 270th two-cell HasKey path must be derived"
+    );
+    assert!(!compressed.same_as(&ex_term("instA"), &ex_term("instMiss")));
+}
+
+/// P1-2 regression: a bucket containing `"1"^^xsd:integer`, `"01"^^xsd:integer`,
+/// `"2"^^xsd:integer`, and `"02"^^xsd:integer` under `notEqual`-guarded `eq-trans` must
+/// derive ALL 4 unordered (8 directed) cross-value pairs, matching ordinary all-pairs
+/// evaluation exactly.
+#[test]
+fn value_equal_literal_bucket_matches_all_pairs_under_guarded_transitivity() {
+    let rules = "\
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix ex: <http://ex.org/> .
+[fp: (?p rdf:type owl:FunctionalProperty), (?x ?p ?y1), (?x ?p ?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+[obs: (?x owl:sameAs ?y), (?a ex:holds ?x), (?b ex:holds ?y) -> (?a ex:matched ?b)]
+";
+
+    // Case 1: 2 value classes {1, 01} and {2, 02} -> all 4 cross-value pairs (8 directed).
+    let s2 = store(
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"1\"^^xsd:integer , \"01\"^^xsd:integer , \"2\"^^xsd:integer , \"02\"^^xsd:integer .\n\
+         ex:t1 ex:holds \"1\"^^xsd:integer .\n\
+         ex:t01 ex:holds \"01\"^^xsd:integer .\n\
+         ex:t2 ex:holds \"2\"^^xsd:integer .\n\
+         ex:t02 ex:holds \"02\"^^xsd:integer .\n",
+    );
+    let profile = Profile::Rules(rules.to_string());
+    let (explicit, _) = infer(s2.snapshot(), &profile, &opts_explicit()).unwrap();
+    let (no_uf, _) = infer(s2.snapshot(), &profile, &opts_operators_no_uf()).unwrap();
+    let (with_uf, _) = infer(s2.snapshot(), &profile, &opts_compressed()).unwrap();
+
+    let set_explicit: BTreeSet<String> = explicit.iter().map(ToString::to_string).collect();
+    let set_no_uf: BTreeSet<String> = no_uf.iter().map(ToString::to_string).collect();
+    let set_with_uf: BTreeSet<String> = with_uf.iter().map(ToString::to_string).collect();
+
+    assert_eq!(
+        set_no_uf, set_explicit,
+        "2-class literal bucket parity (no_uf)"
+    );
+    assert_eq!(
+        set_with_uf, set_explicit,
+        "2-class literal bucket parity (compressed)"
+    );
+
+    let matched = ex_iri("matched");
+    let has_pair = |a: &str, b: &str| {
+        no_uf.iter().any(|t| {
+            t.subject == ex_iri(a).into() && t.predicate == matched && t.object == ex_term(b)
+        })
+    };
+    for (a, b) in [
+        ("t1", "t2"),
+        ("t2", "t1"),
+        ("t1", "t02"),
+        ("t02", "t1"),
+        ("t01", "t2"),
+        ("t2", "t01"),
+        ("t01", "t02"),
+        ("t02", "t01"),
+    ] {
+        assert!(has_pair(a, b), "missing cross-value pair ({a}, {b})");
+    }
+    for (a, b) in [("t1", "t01"), ("t01", "t1"), ("t2", "t02"), ("t02", "t2")] {
+        assert!(!has_pair(a, b), "unexpected same-value pair ({a}, {b})");
+    }
+
+    // Case 2: 3 value classes {1, 01}, {2, 02}, {3, 03} -> all 12 unordered (24 directed) pairs.
+    let s3 = store(
+        "ex:fp a owl:FunctionalProperty .\n\
+         ex:hub ex:fp \"1\"^^xsd:integer , \"01\"^^xsd:integer , \"2\"^^xsd:integer , \"02\"^^xsd:integer , \"3\"^^xsd:integer , \"03\"^^xsd:integer .\n\
+         ex:t1 ex:holds \"1\"^^xsd:integer .\n\
+         ex:t01 ex:holds \"01\"^^xsd:integer .\n\
+         ex:t2 ex:holds \"2\"^^xsd:integer .\n\
+         ex:t02 ex:holds \"02\"^^xsd:integer .\n\
+         ex:t3 ex:holds \"3\"^^xsd:integer .\n\
+         ex:t03 ex:holds \"03\"^^xsd:integer .\n",
+    );
+    let (exp3, _) = infer(s3.snapshot(), &profile, &opts_explicit()).unwrap();
+    let (no_uf3, _) = infer(s3.snapshot(), &profile, &opts_operators_no_uf()).unwrap();
+    let (with_uf3, _) = infer(s3.snapshot(), &profile, &opts_compressed()).unwrap();
+    let set_exp3: BTreeSet<String> = exp3.iter().map(ToString::to_string).collect();
+    let set_no_uf3: BTreeSet<String> = no_uf3.iter().map(ToString::to_string).collect();
+    let set_with_uf3: BTreeSet<String> = with_uf3.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        set_no_uf3, set_exp3,
+        "3-class literal bucket parity (no_uf)"
+    );
+    assert_eq!(
+        set_with_uf3, set_exp3,
+        "3-class literal bucket parity (compressed)"
+    );
+}
+
+/// P1-3 regression: a cardinality rule with conflicting `equal(?n, 1)` and `equal(?n, 2)`
+/// is unsatisfiable and must NOT be matched or invent `owl:sameAs`.
+#[test]
+fn conflicting_cardinality_constants_do_not_invent_equality() {
+    let rules = "\
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+[eq-sym: (?x owl:sameAs ?y), notEqual(?x, ?y) -> (?y owl:sameAs ?x)]
+[eq-trans: (?x owl:sameAs ?y), (?y owl:sameAs ?z), notEqual(?x, ?z) -> (?x owl:sameAs ?z)]
+[unsat-maxc2: (?x owl:maxCardinality ?n), equal(?n, 1), equal(?n, 2), (?x owl:onProperty ?p), (?u rdf:type ?x), (?u ?p ?y1), notLiteral(?y1), (?u ?p ?y2), notLiteral(?y2), notEqual(?y1, ?y2) -> (?y1 owl:sameAs ?y2)]
+";
+    let s = store(
+        "ex:R1 owl:maxCardinality 1 ; owl:onProperty ex:p .\n\
+         ex:R2 owl:maxCardinality 2 ; owl:onProperty ex:p .\n\
+         ex:u1 a ex:R1 ; ex:p ex:a1 , ex:a2 .\n\
+         ex:u2 a ex:R2 ; ex:p ex:b1 , ex:b2 .\n",
+    );
+    let profile = Profile::Rules(rules.to_string());
+    let (explicit, _) = infer(s.snapshot(), &profile, &opts_explicit()).unwrap();
+    let (no_uf, _) = infer(s.snapshot(), &profile, &opts_operators_no_uf()).unwrap();
+    let (with_uf, _) = infer(s.snapshot(), &profile, &opts_compressed()).unwrap();
+
+    assert!(explicit.is_empty(), "explicit baseline must derive nothing");
+    assert!(
+        no_uf.is_empty(),
+        "unsatisfiable equal(?n,1)&equal(?n,2) must derive nothing (no_uf): {no_uf:?}"
+    );
+    assert!(
+        with_uf.is_empty(),
+        "unsatisfiable equal(?n,1)&equal(?n,2) must derive nothing (compressed): {with_uf:?}"
+    );
 }
