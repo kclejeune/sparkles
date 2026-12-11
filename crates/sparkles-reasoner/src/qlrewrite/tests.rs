@@ -1731,6 +1731,7 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
                 merge_polls.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             },
+            &budget,
             &mut ref_held,
         )
         .unwrap()
@@ -1761,6 +1762,7 @@ fn values_factoring_disjoint_witness_merge_polls_stop_boundedly() {
                 }
                 Ok(())
             },
+            &budget,
             &mut cancel_held,
         )
         .unwrap_err();
@@ -2480,4 +2482,384 @@ fn the_statistics_choose_the_check_of_rows_left_to_unnamed_individuals() {
         WITNESS_CHECK.set(None);
         assert_eq!(rows[0], rows[1]);
     }
+}
+
+// ------------------------------------------------ indexed subsumption & mask-index tests
+
+/// Reference O(B^2) pairwise subsumption filter for exact parity tests.
+fn pairwise_prune_cq(order: &[Cq]) -> Vec<Cq> {
+    let sets: Vec<FxHashSet<Atom>> = order
+        .iter()
+        .map(|q| q.atoms.iter().copied().collect())
+        .collect();
+    let vars: Vec<FxHashSet<u32>> = order.iter().map(|q| q.bound_vars()).collect();
+    order
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            !(0..order.len()).any(|j| {
+                j != i
+                    && order[j].binds == order[i].binds
+                    && vars[j] == vars[i]
+                    && sets[j].len() < sets[i].len()
+                    && sets[j].is_subset(&sets[i])
+            })
+        })
+        .map(|(_, q)| q.clone())
+        .collect()
+}
+
+fn pairwise_prune_fcq(order: &[FCq]) -> Vec<FCq> {
+    let sets: Vec<FxHashSet<FAtom>> = order
+        .iter()
+        .map(|q| q.atoms.iter().copied().collect())
+        .collect();
+    let vars: Vec<FxHashSet<u32>> = order.iter().map(|q| q.bound_vars()).collect();
+    order
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            !(0..order.len()).any(|j| {
+                j != i
+                    && order[j].binds == order[i].binds
+                    && vars[j] == vars[i]
+                    && sets[j].len() < sets[i].len()
+                    && sets[j].is_subset(&sets[i])
+            })
+        })
+        .map(|(_, q)| q.clone())
+        .collect()
+}
+
+fn norm_cq(mut atoms: Vec<Atom>, mut binds: Vec<(u32, T)>) -> Cq {
+    atoms.sort_unstable();
+    atoms.dedup();
+    binds.sort_unstable();
+    binds.dedup();
+    Cq { atoms, binds }
+}
+
+fn norm_fcq(mut atoms: Vec<FAtom>, mut binds: Vec<(u32, T)>) -> FCq {
+    atoms.sort_unstable();
+    atoms.dedup();
+    binds.sort_unstable();
+    binds.dedup();
+    FCq { atoms, binds }
+}
+
+#[test]
+fn indexed_subsumption_matches_pairwise_on_edge_cases() {
+    let budget = crate::budget::Budget::with_parent(None, None);
+
+    // 1. Flat Cq edge cases: equal counts with different var IDs, constants, aliases,
+    //    inverses (swapped endpoints), datatype IDs, Top, Free, and empty-atom branch.
+    let cqs = vec![
+        // Equal atom count, different var IDs -> neither subsumes the other.
+        norm_cq(vec![Atom::C(1, T::Var(0))], vec![]),
+        norm_cq(vec![Atom::C(1, T::Var(1))], vec![]),
+        // Same binds, different bound vars (extra var 1 in second) -> must NOT subsume.
+        norm_cq(vec![Atom::C(1, T::Var(0))], vec![]),
+        norm_cq(vec![Atom::C(1, T::Var(0)), Atom::C(2, T::Var(1))], vec![]),
+        // Same binds & same bound vars, strict subset -> second MUST be subsumed.
+        norm_cq(vec![Atom::C(1, T::Var(0)), Atom::C(2, T::Var(0))], vec![]),
+        // Aliased binds: (1 -> Var(0)) vs (2 -> Var(0)) -> different binds, no cross-subsumption.
+        norm_cq(vec![Atom::C(1, T::Var(0))], vec![(1, T::Var(0))]),
+        norm_cq(
+            vec![Atom::C(1, T::Var(0)), Atom::R(3, T::Var(0), T::Free)],
+            vec![(1, T::Var(0))],
+        ),
+        norm_cq(
+            vec![Atom::C(1, T::Var(0)), Atom::R(3, T::Var(0), T::Free)],
+            vec![(2, T::Var(0))],
+        ),
+        // Constants vs variables and distinct constants.
+        norm_cq(
+            vec![Atom::R(5, T::Var(0), T::Const(0))],
+            vec![(1, T::Const(0))],
+        ),
+        norm_cq(
+            vec![
+                Atom::R(5, T::Var(0), T::Const(0)),
+                Atom::R(5, T::Var(0), T::Const(1)),
+            ],
+            vec![(1, T::Const(0))],
+        ),
+        norm_cq(
+            vec![Atom::R(5, T::Var(0), T::Const(1))],
+            vec![(1, T::Const(1))],
+        ),
+        // Forward vs swapped (inverse) endpoints.
+        norm_cq(vec![Atom::R(7, T::Var(0), T::Var(1))], vec![]),
+        norm_cq(vec![Atom::R(7, T::Var(1), T::Var(0))], vec![]),
+        norm_cq(
+            vec![
+                Atom::R(7, T::Var(0), T::Var(1)),
+                Atom::R(7, T::Var(1), T::Var(0)),
+            ],
+            vec![],
+        ),
+        // Distinct datatype IDs on Rd must not cross-subsume.
+        norm_cq(vec![Atom::Rd(8, T::Var(0), 100)], vec![]),
+        norm_cq(vec![Atom::Rd(8, T::Var(0), 101)], vec![]),
+        norm_cq(
+            vec![Atom::Rd(8, T::Var(0), 100), Atom::Rd(8, T::Var(0), 101)],
+            vec![],
+        ),
+        // Empty-atom branch (all vars bound to constants) subsumes non-empty branch with same binds/vars.
+        norm_cq(vec![], vec![(0, T::Const(2))]),
+        norm_cq(vec![Atom::C(9, T::Const(2))], vec![(0, T::Const(2))]),
+        norm_cq(vec![Atom::Top(T::Var(0))], vec![(0, T::Const(2))]),
+        // Same binds, but extra bound var via Top(Var(1)) -> NOT subsumed by empty-atom branch.
+        norm_cq(vec![Atom::Top(T::Var(1))], vec![(0, T::Const(2))]),
+    ];
+    // Deduplicate input just like PerfectRef's `seen` set guarantees.
+    let mut uniq_cqs = Vec::new();
+    let mut seen_cq = FxHashSet::default();
+    for q in cqs {
+        if seen_cq.insert(q.clone()) {
+            uniq_cqs.push(q);
+        }
+    }
+    let want_cq = pairwise_prune_cq(&uniq_cqs);
+    let got_cq = prune::prune_subsumed(
+        uniq_cqs,
+        |q| q.atoms.as_slice(),
+        |q| q.binds.as_slice(),
+        fill_bound_vars,
+        &budget,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(got_cq, want_cq);
+    assert_eq!(budget.used(), 0);
+
+    // 2. Hierarchy-factored FCq edge cases including `R` vs `InvR`.
+    let fcqs = vec![
+        norm_fcq(vec![FAtom::R(1, T::Var(0), T::Var(1))], vec![]),
+        norm_fcq(vec![FAtom::InvR(1, T::Var(0), T::Var(1))], vec![]),
+        norm_fcq(
+            vec![
+                FAtom::R(1, T::Var(0), T::Var(1)),
+                FAtom::InvR(1, T::Var(0), T::Var(1)),
+            ],
+            vec![],
+        ),
+        norm_fcq(vec![FAtom::C(2, T::Var(0))], vec![(1, T::Const(0))]),
+        norm_fcq(
+            vec![FAtom::C(2, T::Var(0)), FAtom::C(3, T::Var(0))],
+            vec![(1, T::Const(0))],
+        ),
+        norm_fcq(
+            vec![FAtom::C(2, T::Var(0)), FAtom::C(3, T::Var(1))],
+            vec![(1, T::Const(0))],
+        ),
+    ];
+    let want_fcq = pairwise_prune_fcq(&fcqs);
+    let got_fcq = prune::prune_subsumed(
+        fcqs,
+        |q| q.atoms.as_slice(),
+        |q| q.binds.as_slice(),
+        fill_bound_vars_factored,
+        &budget,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(got_fcq, want_fcq);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn indexed_subsumption_matches_pairwise_on_dense_generated_branches() {
+    let budget = crate::budget::Budget::with_parent(None, None);
+    // Deterministic xorshift64 generator producing dense overlapping atom signatures
+    // over a small alphabet of atoms and binds so many chains of subsets occur.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let pool_atoms = [
+        Atom::C(0, T::Var(0)),
+        Atom::C(1, T::Var(0)),
+        Atom::C(2, T::Var(1)),
+        Atom::R(0, T::Var(0), T::Var(1)),
+        Atom::R(0, T::Var(1), T::Var(0)),
+        Atom::R(1, T::Var(0), T::Free),
+        Atom::R(2, T::Const(0), T::Var(1)),
+        Atom::Rd(3, T::Var(0), 10),
+        Atom::Rd(3, T::Var(0), 11),
+        Atom::Top(T::Var(0)),
+    ];
+    let pool_binds: [Vec<(u32, T)>; 4] = [
+        vec![],
+        vec![(2, T::Var(0))],
+        vec![(2, T::Const(0))],
+        vec![(1, T::Const(1)), (2, T::Var(0))],
+    ];
+
+    let mut seen = FxHashSet::default();
+    let mut branches = Vec::new();
+    for _ in 0..450 {
+        let len = (next_u64() % 6) as usize;
+        let mut atoms = Vec::with_capacity(len);
+        for _ in 0..len {
+            let idx = (next_u64() as usize) % pool_atoms.len();
+            atoms.push(pool_atoms[idx]);
+        }
+        let binds = pool_binds[(next_u64() as usize) % pool_binds.len()].clone();
+        let cq = norm_cq(atoms, binds);
+        if seen.insert(cq.clone()) {
+            branches.push(cq);
+        }
+    }
+
+    let want = pairwise_prune_cq(&branches);
+    let got = prune::prune_subsumed(
+        branches,
+        |q| q.atoms.as_slice(),
+        |q| q.binds.as_slice(),
+        fill_bound_vars,
+        &budget,
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(got, want);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn indexed_subsumption_and_mask_index_cancel_cleanly_during_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(4 << 20);
+    let budget = crate::budget::Budget::with_parent(Some(4 << 20), Some(pool.work_parent()));
+
+    // Build a single bucket with many pairwise-incomparable 3-atom signatures followed by
+    // longer 5-atom signatures that force deep trie probes (crossing > 256 probe steps).
+    let mut branches = Vec::new();
+    for a in 0u32..16 {
+        for b in (a + 1)..16 {
+            let cq = norm_cq(
+                vec![
+                    Atom::C(a, T::Var(0)),
+                    Atom::C(b, T::Var(0)),
+                    Atom::C(100 + a * 16 + b, T::Var(0)),
+                ],
+                vec![],
+            );
+            branches.push(cq);
+        }
+    }
+    for k in 0u32..40 {
+        let cq = norm_cq(
+            vec![
+                Atom::C(k % 12, T::Var(0)),
+                Atom::C((k + 1) % 12, T::Var(0)),
+                Atom::C((k + 2) % 12, T::Var(0)),
+                Atom::C((k + 3) % 12, T::Var(0)),
+                Atom::C(500 + k, T::Var(0)),
+            ],
+            vec![],
+        );
+        branches.push(cq);
+    }
+
+    // First verify normal run polls stop multiple times during pruning.
+    let polls = AtomicUsize::new(0);
+    let pruned = prune::prune_subsumed(
+        branches.clone(),
+        |q| q.atoms.as_slice(),
+        |q| q.binds.as_slice(),
+        fill_bound_vars,
+        &budget,
+        &|| {
+            polls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(!pruned.is_empty());
+    let total_polls = polls.load(Ordering::Relaxed);
+    assert!(
+        total_polls >= 4,
+        "expected >= 4 stop polls during dense trie build/probe, got {total_polls}"
+    );
+    assert_eq!(budget.used(), 0);
+
+    // Cancel strictly in the second half (during trie probe) and verify 0 credit leak.
+    let cancel_at = total_polls - 1;
+    let seen = AtomicUsize::new(0);
+    let err = prune::prune_subsumed(
+        branches,
+        |q| q.atoms.as_slice(),
+        |q| q.binds.as_slice(),
+        fill_bound_vars,
+        &budget,
+        &|| {
+            if seen.fetch_add(1, Ordering::Relaxed) >= cancel_at {
+                return Err(sparkles_core::Error::Cancelled);
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, sparkles_core::Error::Cancelled), "{err:?}");
+    assert_eq!(budget.used(), 0);
+
+    // MaskIndex parity (both < 64 bitset path and >= 64 sorted-slice path) + cancellation.
+    for var_offset in [0u32, 64u32] {
+        let mut masks: Vec<Vec<u32>> = Vec::new();
+        for bits in 0u32..32 {
+            let mut m = Vec::new();
+            for b in 0..5 {
+                if (bits & (1 << b)) != 0 {
+                    m.push(var_offset + b);
+                }
+            }
+            masks.push(m);
+        }
+        // Add extra wide groups so `strict_supersets` crosses 256 steps on cancellation test.
+        for extra in 0..300u32 {
+            masks.push(vec![
+                var_offset,
+                var_offset + 1,
+                var_offset + 10 + (extra % 5),
+            ]);
+        }
+        for m in &mut masks {
+            m.sort_unstable();
+            m.dedup();
+        }
+        let idx =
+            prune::MaskIndex::build(masks.iter().map(Vec::as_slice).collect(), &budget, &|| {
+                Ok(())
+            })
+            .unwrap();
+        let mut got = Vec::new();
+        for target in &masks[..32] {
+            idx.strict_supersets(target, &mut got, &|| Ok(())).unwrap();
+            let want: Vec<usize> = masks
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.len() > target.len() && target.iter().all(|v| s.contains(v)))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(got, want, "offset={var_offset} target={target:?}");
+        }
+        // Cancel inside strict_supersets on empty mask (>300 entries).
+        let cancel_err = idx
+            .strict_supersets(&[], &mut got, &|| Err(sparkles_core::Error::Cancelled))
+            .unwrap_err();
+        assert!(
+            matches!(cancel_err, sparkles_core::Error::Cancelled),
+            "{cancel_err:?}"
+        );
+        drop(idx);
+        assert_eq!(budget.used(), 0);
+    }
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
 }

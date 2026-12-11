@@ -1716,6 +1716,7 @@ struct Cq {
 impl Cq {
     /// The variables of the pattern that the query gives a value: those its atoms hold,
     /// and those bound to a constant or to a variable its atoms hold.
+    #[cfg(test)]
     fn bound_vars(&self) -> FxHashSet<u32> {
         let mut out: FxHashSet<u32> = FxHashSet::default();
         for a in &self.atoms {
@@ -2031,7 +2032,7 @@ impl Bgp<'_> {
         budget: &Arc<crate::budget::Budget>,
     ) -> Result<Option<(Vec<Cq>, crate::budget::Held)>> {
         let mut held = crate::budget::Held::new(budget);
-        let Some(out) = self.perfect_ref_charged(q0, max, stop, &mut held)? else {
+        let Some(out) = self.perfect_ref_charged(q0, max, stop, budget, &mut held)? else {
             return Ok(None);
         };
         let kept_bytes = out
@@ -2046,6 +2047,7 @@ impl Bgp<'_> {
         q0: Cq,
         max: usize,
         stop: &dyn Fn() -> Result<()>,
+        budget: &Arc<crate::budget::Budget>,
         held: &mut crate::budget::Held,
     ) -> Result<Option<Vec<Cq>>> {
         let q0 = self.normalize(q0);
@@ -2143,28 +2145,14 @@ impl Bgp<'_> {
                 Atom::Top(_) => false,
             })
         });
-        let sets: Vec<FxHashSet<Atom>> = order
-            .iter()
-            .map(|q| q.atoms.iter().copied().collect())
-            .collect();
-        let vars: Vec<FxHashSet<u32>> = order.iter().map(|q| q.bound_vars()).collect();
-        let keep: Vec<bool> = (0..order.len())
-            .map(|i| {
-                !(0..order.len()).any(|j| {
-                    j != i
-                        && order[j].binds == order[i].binds
-                        && vars[j] == vars[i]
-                        && sets[j].len() < sets[i].len()
-                        && sets[j].is_subset(&sets[i])
-                })
-            })
-            .collect();
-        let mut out: Vec<Cq> = Vec::new();
-        for (q, k) in order.into_iter().zip(keep) {
-            if k {
-                out.push(q);
-            }
-        }
+        let out = prune::prune_subsumed(
+            order,
+            |q| q.atoms.as_slice(),
+            |q| q.binds.as_slice(),
+            fill_bound_vars,
+            budget,
+            stop,
+        )?;
         Ok(Some(out))
     }
 }
@@ -2223,6 +2211,7 @@ struct FCq {
 }
 
 impl FCq {
+    #[cfg(test)]
     fn bound_vars(&self) -> FxHashSet<u32> {
         let mut out: FxHashSet<u32> = FxHashSet::default();
         for a in &self.atoms {
@@ -3171,7 +3160,7 @@ impl Bgp<'_> {
     ) -> Result<Option<(Vec<FCq>, crate::budget::Held)>> {
         let mut held = crate::budget::Held::new(budget);
         let Some(out) =
-            self.factored_perfect_ref_charged(q0, max, hier, hier_held, stop, &mut held)?
+            self.factored_perfect_ref_charged(q0, max, hier, hier_held, stop, budget, &mut held)?
         else {
             return Ok(None);
         };
@@ -3182,6 +3171,7 @@ impl Bgp<'_> {
         Ok(Some((out, held)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn factored_perfect_ref_charged(
         &self,
         q0: FCq,
@@ -3189,6 +3179,7 @@ impl Bgp<'_> {
         hier: &mut Hierarchy<'_>,
         hier_held: &mut crate::budget::Held,
         stop: &dyn Fn() -> Result<()>,
+        budget: &Arc<crate::budget::Budget>,
         held: &mut crate::budget::Held,
     ) -> Result<Option<Vec<FCq>>> {
         let q0 = self.normalize_factored(q0);
@@ -3346,38 +3337,14 @@ impl Bgp<'_> {
                 FAtom::AuxR(..) => unreachable!("aux atoms dropped"),
             })
         });
-        let sets: Vec<FxHashSet<FAtom>> = order
-            .iter()
-            .map(|q| q.atoms.iter().copied().collect())
-            .collect();
-        let vars: Vec<FxHashSet<u32>> = order.iter().map(|q| q.bound_vars()).collect();
-        let mut keep = Vec::with_capacity(order.len());
-        let mut sub_checks = 0usize;
-        for i in 0..order.len() {
-            let mut subsumed = false;
-            for j in 0..order.len() {
-                sub_checks += 1;
-                if sub_checks.is_multiple_of(256) {
-                    stop()?;
-                }
-                if j != i
-                    && order[j].binds == order[i].binds
-                    && vars[j] == vars[i]
-                    && sets[j].len() < sets[i].len()
-                    && sets[j].is_subset(&sets[i])
-                {
-                    subsumed = true;
-                    break;
-                }
-            }
-            keep.push(!subsumed);
-        }
-        let mut out: Vec<FCq> = Vec::new();
-        for (q, k) in order.into_iter().zip(keep) {
-            if k {
-                out.push(q);
-            }
-        }
+        let out = prune::prune_subsumed(
+            order,
+            |q| q.atoms.as_slice(),
+            |q| q.binds.as_slice(),
+            fill_bound_vars_factored,
+            budget,
+            stop,
+        )?;
         Ok(Some(out))
     }
 }
@@ -3708,6 +3675,30 @@ fn reserve_group_slot<T>(vec: &mut Vec<T>, held: &mut crate::budget::Held) -> Re
     Ok(())
 }
 
+/// Fill `out` with the sorted, deduplicated list of bound variables of `q`.
+fn fill_bound_vars(q: &Cq, out: &mut Vec<u32>) {
+    out.clear();
+    for a in &q.atoms {
+        for t in a.terms() {
+            if let T::Var(v) = t {
+                out.push(v);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    let atom_var_count = out.len();
+    for &(v, t) in &q.binds {
+        match t {
+            T::Const(_) => out.push(v),
+            T::Var(w) if out[..atom_var_count].binary_search(&w).is_ok() => out.push(v),
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+}
+
 /// Build the sorted, deduplicated list of bound variables of `q` into a pre-sized `Vec`
 /// without allocating intermediate hash sets.
 fn bound_vars_sorted(q: &Cq) -> Vec<u32> {
@@ -3717,6 +3708,12 @@ fn bound_vars_sorted(q: &Cq) -> Vec<u32> {
             .saturating_mul(2)
             .saturating_add(q.binds.len()),
     );
+    fill_bound_vars(q, &mut out);
+    out
+}
+
+fn fill_bound_vars_factored(q: &FCq, out: &mut Vec<u32>) {
+    out.clear();
     for a in &q.atoms {
         for t in a.terms() {
             if let T::Var(v) = t {
@@ -3736,7 +3733,6 @@ fn bound_vars_sorted(q: &Cq) -> Vec<u32> {
     }
     out.sort_unstable();
     out.dedup();
-    out
 }
 
 fn bound_vars_sorted_factored(q: &FCq) -> Vec<u32> {
@@ -3746,25 +3742,7 @@ fn bound_vars_sorted_factored(q: &FCq) -> Vec<u32> {
             .saturating_mul(2)
             .saturating_add(q.binds.len()),
     );
-    for a in &q.atoms {
-        for t in a.terms() {
-            if let T::Var(v) = t {
-                out.push(v);
-            }
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    let atom_var_count = out.len();
-    for &(v, t) in &q.binds {
-        match t {
-            T::Const(_) => out.push(v),
-            T::Var(w) if out[..atom_var_count].binary_search(&w).is_ok() => out.push(v),
-            _ => {}
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
+    fill_bound_vars_factored(q, &mut out);
     out
 }
 
@@ -4894,15 +4872,25 @@ impl Rewriter<'_> {
         };
         // the algebra the wider groups repeat is bounded like the branches: past
         // `budget.maxUnion` branch copies the pattern falls back, and each copy is charged
+        let mask_index = prune::MaskIndex::build(
+            groups.iter().map(|(s, _)| s.as_slice()).collect(),
+            &self.budget,
+            self.stop,
+        )?;
+        let mut wider_ids: Vec<usize> = Vec::new();
         let mut copies = 0usize;
-        for (set, _) in &groups {
-            for (s, g) in &groups {
-                if s.len() > set.len() && set.iter().all(|v| s.contains(v)) {
-                    copies += g.len();
-                }
+        let mut bytes = 0usize;
+        for (set, group) in &groups {
+            mask_index.strict_supersets(set, &mut wider_ids, self.stop)?;
+            bytes = bytes.saturating_add(group.iter().map(Rendered::bytes).sum::<usize>());
+            for &w_idx in &wider_ids {
+                let g = &groups[w_idx].1;
+                copies += g.len();
+                bytes = bytes.saturating_add(g.iter().map(Rendered::bytes).sum::<usize>());
             }
         }
         if copies > self.max_union {
+            drop(mask_index);
             return Ok(Outcome::Derive(format!(
                 "the rows it leaves to unnamed individuals need {copies} copies of its \
                  branches, past budget.maxUnion ({})",
@@ -4912,15 +4900,6 @@ impl Rewriter<'_> {
         // Admit both the first emitted copy of every branch and every wider-group
         // anti-join copy while `groups_held` stays charged for the overlapping temporary
         // `Rendered` state. A copy reads each triple pattern in every input graph.
-        let mut bytes = 0usize;
-        for (set, group) in &groups {
-            bytes = bytes.saturating_add(group.iter().map(Rendered::bytes).sum::<usize>());
-            for (s, g) in &groups {
-                if s.len() > set.len() && set.iter().all(|v| s.contains(v)) {
-                    bytes = bytes.saturating_add(g.iter().map(Rendered::bytes).sum::<usize>());
-                }
-            }
-        }
         self.emitted_held
             .try_grow(bytes.saturating_mul(graph_factor))
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
@@ -4929,10 +4908,10 @@ impl Rewriter<'_> {
             (self.stop)()?;
             let own = union_of(group.iter().map(render).collect()).expect("a group has a branch");
             // the groups that name every variable of this one and more
-            let wider_branches: Vec<&Rendered> = groups
+            mask_index.strict_supersets(set, &mut wider_ids, self.stop)?;
+            let wider_branches: Vec<&Rendered> = wider_ids
                 .iter()
-                .filter(|(s, _)| s.len() > set.len() && set.iter().all(|v| s.contains(v)))
-                .flat_map(|(_, g)| g.iter())
+                .flat_map(|&w_idx| groups[w_idx].1.iter())
                 .collect();
             let per_row = !wider_branches.is_empty() && self.per_row_check(group, &wider_branches);
             let wider: Vec<GraphPattern> = wider_branches.into_iter().map(render).collect();
@@ -4959,6 +4938,7 @@ impl Rewriter<'_> {
                 },
             });
         }
+        drop(mask_index);
         drop(groups);
         drop(groups_held);
         let union = union_of(parts).expect("the rewriting keeps the query it starts from");
@@ -5833,6 +5813,8 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         memory_guard,
     )))
 }
+
+mod prune;
 
 #[cfg(test)]
 mod tests;
