@@ -132,6 +132,9 @@ pub struct HornIx {
     /// spares every context a copy of the restriction in its subsumers, its Horn state
     /// and its pending merges (roadmap item 1620).
     pub top_atmost: Vec<(Role, Ex)>,
+    /// private atomic markers introduced for negative (body) existential restrictions:
+    /// sorted by marker `Ex`, mapping `M -> (r, F_body, orig_exist)` where `∃r.F_body ⊑ M`
+    pub body_exist: Vec<(Ex, (Role, Ex, Ex))>,
     /// what a run that defers the states of the automata reads, which only the run that
     /// starts again after the Horn rules passed their memory budget builds
     /// ([`defer_states`])
@@ -506,6 +509,7 @@ impl HornIx {
             + self.dead.capacity() * size_of::<Role>()
             + self.uncounted.capacity()
             + self.top_atmost.capacity() * size_of::<(Role, Ex)>()
+            + self.body_exist.capacity() * size_of::<(Ex, (Role, Ex, Ex))>()
             + self.defer.as_ref().map_or(0, |d| d.bytes())
     }
 
@@ -514,7 +518,18 @@ impl HornIx {
             + self.dead.len() * size_of::<Role>()
             + self.uncounted.len()
             + self.top_atmost.len() * size_of::<(Role, Ex)>()
+            + self.body_exist.len() * size_of::<(Ex, (Role, Ex, Ex))>()
             + self.defer.as_ref().map_or(0, |d| d.logical_bytes())
+    }
+
+    /// The `(role, body_filler, orig_exist)` provenance of a body-existential marker, if `e`
+    /// is one.
+    #[inline]
+    pub fn body_exist(&self, e: Ex) -> Option<(Role, Ex, Ex)> {
+        self.body_exist
+            .binary_search_by_key(&e, |&(m, _)| m)
+            .ok()
+            .map(|i| self.body_exist[i].1)
     }
 
     /// Whether an at-most restriction of the index can count a predecessor linked to its
@@ -604,6 +619,22 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         before / POLL_WORK != work / POLL_WORK && stop()
     };
     let flag = |e: Ex, f: u8| h.flags.get(e as usize).is_some_and(|&x| x & f != 0);
+    let exist_of_node = |e: Ex| -> Option<(Role, Ex)> {
+        match ix.head(e).node {
+            Node::Exist(r, z) => Some((r, z)),
+            Node::Fresh(_) => h.body_exist(e).map(|(r, f, _)| (r, f)),
+            _ => None,
+        }
+    };
+    let is_body_marker =
+        |e: Ex| matches!(ix.head(e).node, Node::Fresh(_)) && h.body_exist(e).is_some();
+    let orig_of_marker = |e: Ex| -> Option<Ex> {
+        if matches!(ix.head(e).node, Node::Fresh(_)) {
+            h.body_exist(e).map(|(_, _, orig)| orig)
+        } else {
+            None
+        }
+    };
     let unread = |e: Ex| {
         let hd = ix.head(e);
         ix.exist_of(hd).is_empty() && ix.disjoint_of(hd).is_empty() && !flag(e, HornIx::FILLER)
@@ -614,11 +645,11 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let mut part: Vec<u32> = vec![NONE; n];
     let mut members: Vec<Ex> = Vec::new();
     let mut trans: Vec<(Ex, Role, Ex)> = Vec::new();
-    // the existential restriction among each state's told subsumers
+    // the existential restriction (or body-existential marker) among each state's told subsumers
     let mut final_of: Vec<Ex> = vec![NONE; n];
     for q in 0..n as Ex {
         let hd = ix.head(q);
-        if !matches!(hd.node, Node::Fresh(_)) {
+        if !matches!(hd.node, Node::Fresh(_)) || is_body_marker(q) {
             continue;
         }
         let told = ix.told_of(hd);
@@ -637,6 +668,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                     trans.push((q, l, x))
                 }
                 Node::Exist(..) if filler == NONE => filler = t,
+                Node::Fresh(_) if is_body_marker(t) && filler == NONE => filler = t,
                 _ => ok = false,
             }
         }
@@ -677,9 +709,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     let mut node_of: Vec<Ex> = vec![NONE; n];
     let mut give = |part: &mut [u32], bad: &mut [bool], q: Ex, e: Ex| {
         let root = find(part, q) as usize;
-        if !matches!(ix.head(e).node, Node::Exist(..))
-            || (node_of[root] != NONE && node_of[root] != e)
-        {
+        if exist_of_node(e).is_none() || (node_of[root] != NONE && node_of[root] != e) {
             bad[root] = true;
         } else {
             node_of[root] = e;
@@ -749,7 +779,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 && !flag(t, HornIx::UNFOLDED | HornIx::GLOBAL)
                 && part[x as usize] == NONE
                 && part[p as usize] == NONE
-                && matches!(ix.head(x).node, Node::Exist(r, z) if z == p && back_along(l, r))
+                && exist_of_node(x).is_some_and(|(r, z)| z == p && back_along(l, r))
                 && !owner.contains_key(&x)
             {
                 owner.insert(x, x);
@@ -775,11 +805,19 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
             bad[root as usize] = true;
             continue;
         }
+        let orig = orig_of_marker(e).filter(|&o| {
+            let ohd = ix.head(o);
+            quiet(o)
+                && ix.conj_of(ohd).is_empty()
+                && ix.exist_of(ohd).is_empty()
+                && ix.disjoint_of(ohd).is_empty()
+                && ix.told_of(ohd).iter().all(|&t| t == e || t == TOP)
+        });
         let mut seen: Vec<Ex> = Vec::new();
         let mut stack: Vec<Ex> = ix.told_of(ix.head(e)).to_vec();
         let mut ok = true;
         while let Some(x) = stack.pop() {
-            if x == e || x == TOP || seen.contains(&x) {
+            if x == e || orig == Some(x) || x == TOP || seen.contains(&x) {
                 continue;
             }
             seen.push(x);
@@ -802,10 +840,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     }
     // every other holder of a state, or of a universal on a state or on the node, is the
     // filler of the node's restriction
-    let filler_of = |e: Ex| match ix.head(e).node {
-        Node::Exist(_, z) => z,
-        _ => NONE,
-    };
+    let filler_of = |e: Ex| exist_of_node(e).map_or(NONE, |(_, z)| z);
     for p in 0..n as Ex {
         let told = ix.told_of(ix.head(p));
         if tick(1 + told.len()) {
@@ -822,7 +857,7 @@ pub fn defer_states(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 Node::Forall(_, x) if part[x as usize] != NONE => find(&mut part, x),
                 Node::Forall(l, x) => match owner.get(&x) {
                     Some(&root) if root != mine => {
-                        if !matches!(ix.head(x).node, Node::Exist(r, _) if back_along(l, r)) {
+                        if !exist_of_node(x).is_some_and(|(r, _)| back_along(l, r)) {
                             bad[root as usize] = true;
                         }
                         root

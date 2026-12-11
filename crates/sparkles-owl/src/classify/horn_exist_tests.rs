@@ -479,3 +479,197 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
     assert!(differ > 0, "no fixture leaves an entry out");
     eprintln!("{differ} of {} fixtures leave entries out", cases.len());
 }
+
+#[test]
+fn horn_body_exist_marker_preserves_symmetric_inverse_propagation_without_feedback() {
+    use super::horn::{DeferStates, with_defer_states};
+
+    let body = "SubObjectPropertyOf(:p :o)
+SymmetricObjectProperty(:o)
+SubObjectPropertyOf(ObjectPropertyChain(:o :t) :t)
+SubClassOf(:X ObjectSomeValuesFrom(:p :B))
+SubClassOf(:X ObjectSomeValuesFrom(:t :T))
+EquivalentClasses(:E ObjectSomeValuesFrom(:p ObjectIntersectionOf(:B ObjectSomeValuesFrom(:t :T))))
+EquivalentClasses(:HasT ObjectSomeValuesFrom(:t :T))
+SubClassOf(ObjectSomeValuesFrom(:o :B) :SeenOverlapsB)";
+    let axioms = doc(body);
+    let cls = classes(&axioms);
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut baseline = None;
+        for u_mode in [UnfoldedExist::Kept, UnfoldedExist::Dropped] {
+            for d_mode in [DeferStates::Never, DeferStates::Always] {
+                let mut k = Classifier::of(&axioms);
+                let out = with_unfolded_exist(u_mode, || {
+                    with_defer_states(d_mode, || k.classify(&limits))
+                })
+                .unwrap();
+                assert!(out.consistent && out.complete);
+                assert!(horn_answered(&k, &out.stats));
+                let got = pairs(&out.taxonomy, &cls);
+                assert!(
+                    got.contains(&(ex("X"), ex("E"))),
+                    "X ⊑ ∃p.(B ⊓ ∃t.T) must hold (threads={threads}, {u_mode:?}, {d_mode:?})"
+                );
+                assert!(
+                    !got.contains(&(ex("B"), ex("HasT"))),
+                    "B ⊑ ∃t.T must NOT hold (threads={threads}, {u_mode:?}, {d_mode:?})"
+                );
+                assert!(
+                    got.contains(&(ex("X"), ex("SeenOverlapsB"))),
+                    "X ⊑ ∃o.B must hold via p ⊑ o"
+                );
+                assert!(
+                    !got.contains(&(ex("B"), ex("SeenOverlapsB"))),
+                    "B ⊑ ∃o.B must NOT hold"
+                );
+                if let Some(ref want) = baseline {
+                    assert_eq!(&got, want, "parity mismatch ({u_mode:?}, {d_mode:?})");
+                } else {
+                    baseline = Some(got);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn horn_body_exist_dual_polarity_preserves_positive_witness() {
+    use super::horn::{DeferStates, with_defer_states};
+
+    let body = "InverseObjectProperties(:r :ri)
+SymmetricObjectProperty(:o)
+SubObjectPropertyOf(:r :o)
+SubClassOf(:A ObjectSomeValuesFrom(:r :F))
+SubClassOf(:F ObjectAllValuesFrom(:ri :H))
+SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
+SubClassOf(:F1 :F)
+SubClassOf(:C ObjectSomeValuesFrom(:r :F1))
+SubClassOf(:C ObjectAllValuesFrom(:r :U))
+EquivalentClasses(:HasFU ObjectSomeValuesFrom(:r ObjectIntersectionOf(:F :U)))
+EquivalentClasses(:HasF1U ObjectSomeValuesFrom(:r ObjectIntersectionOf(:F1 :U)))";
+    let axioms = doc(body);
+    let cls = classes(&axioms);
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut baseline = None;
+        for d_mode in [DeferStates::Never, DeferStates::Always] {
+            let mut k = Classifier::of(&axioms);
+            let out = with_defer_states(d_mode, || k.classify(&limits)).unwrap();
+            assert!(out.consistent && out.complete);
+            let got = pairs(&out.taxonomy, &cls);
+            // Positive ∃r.F on A still creates its witness and triggers both ∀ri.H and body ∃r.F ⊑ G.
+            assert!(got.contains(&(ex("A"), ex("H"))));
+            assert!(got.contains(&(ex("A"), ex("G"))));
+            assert!(got.contains(&(ex("C"), ex("G"))));
+            assert!(got.contains(&(ex("C"), ex("HasF1U"))));
+            assert!(got.contains(&(ex("C"), ex("HasFU"))));
+            assert!(!got.contains(&(ex("F"), ex("U"))));
+            if let Some(ref want) = baseline {
+                assert_eq!(&got, want);
+            } else {
+                baseline = Some(got);
+            }
+        }
+    }
+}
+
+#[test]
+fn horn_body_exist_independent_witnesses_functional_late_links_loops_and_incremental() {
+    use super::horn::{DeferStates, with_defer_states};
+
+    let base_body = "InverseObjectProperties(:r :ri)
+InverseObjectProperties(:f :fi)
+FunctionalObjectProperty(:f)
+InverseFunctionalObjectProperty(:r)
+SymmetricObjectProperty(:sym)
+SubObjectPropertyOf(:r :sym)
+SubClassOf(:A ObjectSomeValuesFrom(:r :Fill))
+SubClassOf(:A ObjectAllValuesFrom(:r :TagA))
+SubClassOf(:B ObjectSomeValuesFrom(:r :Fill))
+SubClassOf(:B ObjectAllValuesFrom(:r :TagB))
+EquivalentClasses(:AWithTagA ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Fill :TagA)))
+EquivalentClasses(:BWithTagB ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Fill :TagB)))
+EquivalentClasses(:AWithTagB ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Fill :TagB)))
+SubClassOf(:Owner ObjectSomeValuesFrom(:f :P1))
+SubClassOf(:Owner ObjectSomeValuesFrom(:f :P2))
+EquivalentClasses(:MergedP ObjectIntersectionOf(:P1 :P2))
+EquivalentClasses(:OwnerMerged ObjectSomeValuesFrom(:f :MergedP))
+SubClassOf(:Late :Trigger)
+SubClassOf(:Trigger ObjectSomeValuesFrom(:ri :BackSrc))
+SubClassOf(ObjectSomeValuesFrom(:r :Late) :FromLate)
+EquivalentClasses(:LateToFromLate ObjectSomeValuesFrom(:ri ObjectIntersectionOf(:BackSrc :FromLate)))
+SubClassOf(:Looper ObjectHasSelf(:sym))
+SubClassOf(:Looper :Mark)
+SubClassOf(ObjectSomeValuesFrom(:sym :Mark) :HasSymMark)";
+    let axioms = doc(base_body);
+    let cls = classes(&axioms);
+    for threads in [1, 4] {
+        let limits = Limits {
+            threads,
+            ..Limits::default()
+        };
+        let mut eager_k = Classifier::of(&axioms);
+        let eager = with_unfolded_exist(UnfoldedExist::Kept, || {
+            with_defer_states(DeferStates::Never, || eager_k.classify(&limits))
+        })
+        .unwrap();
+        let mut cand_k = Classifier::of(&axioms);
+        let cand = with_unfolded_exist(UnfoldedExist::Dropped, || {
+            with_defer_states(DeferStates::Always, || cand_k.classify(&limits))
+        })
+        .unwrap();
+        assert_eq!(eager.consistent, cand.consistent);
+        assert_eq!(pairs(&eager.taxonomy, &cls), pairs(&cand.taxonomy, &cls));
+        let got = pairs(&cand.taxonomy, &cls);
+        assert!(got.contains(&(ex("A"), ex("AWithTagA"))));
+        assert!(got.contains(&(ex("B"), ex("BWithTagB"))));
+        // Two independent witnesses with same filler do not leak TagB onto A.
+        assert!(!got.contains(&(ex("A"), ex("AWithTagB"))));
+        // Functional property merges P1 and P2.
+        assert!(got.contains(&(ex("Owner"), ex("OwnerMerged"))));
+        // Late inverse link propagates FromLate onto Late's ri-successor BackSrc, not arbitrary BackSrc.
+        assert!(got.contains(&(ex("Late"), ex("LateToFromLate"))));
+        assert!(!got.contains(&(ex("BackSrc"), ex("FromLate"))));
+        // Self-loop on symmetric property triggers body existential.
+        assert!(got.contains(&(ex("Looper"), ex("HasSymMark"))));
+    }
+
+    // Incremental add / remove / reclassify parity vs fresh classification.
+    let extra = doc("SubClassOf(ObjectIntersectionOf(:Fill :TagA) :SpecialA)
+SubClassOf(ObjectSomeValuesFrom(:r :SpecialA) :HasSpecialA)");
+    let mut all_axioms = axioms.clone();
+    all_axioms.extend(extra.iter().cloned());
+    let all_cls = classes(&all_axioms);
+    let limits = Limits {
+        threads: 4,
+        ..Limits::default()
+    };
+    let mut inc = Classifier::of(&axioms);
+    let _ = inc.classify(&limits).unwrap();
+    inc.add(&extra);
+    let after_add = inc.classify(&limits).unwrap();
+    let mut fresh_add = Classifier::of(&all_axioms);
+    let want_add = fresh_add.classify(&limits).unwrap();
+    assert_eq!(
+        pairs(&after_add.taxonomy, &all_cls),
+        pairs(&want_add.taxonomy, &all_cls)
+    );
+    assert!(pairs(&after_add.taxonomy, &all_cls).contains(&(ex("A"), ex("HasSpecialA"))));
+    assert!(!pairs(&after_add.taxonomy, &all_cls).contains(&(ex("B"), ex("HasSpecialA"))));
+
+    inc.remove(&extra);
+    let after_rm = inc.classify(&limits).unwrap();
+    let mut fresh_rm = Classifier::of(&axioms);
+    let want_rm = fresh_rm.classify(&limits).unwrap();
+    assert_eq!(
+        pairs(&after_rm.taxonomy, &cls),
+        pairs(&want_rm.taxonomy, &cls)
+    );
+}

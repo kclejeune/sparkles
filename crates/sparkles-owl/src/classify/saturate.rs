@@ -6894,7 +6894,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                     out.me(Concl::Sub(a));
                     out.me(Concl::Sub(b));
                 }
-                Node::Exist(r, _) => {
+                Node::Exist(r, _) if !R::HORN || h.pos => {
                     let succ = h.succ;
                     out.send(succ, Concl::Back(me, r));
                     if roles.keeps_forward(r) {
@@ -7326,8 +7326,9 @@ fn apply_real<S: Sink>(ix: &Index, me: Ex, st: &mut State, from: Ex, out: &mut S
         return true;
     }
     for &s in &st.subs {
-        if let Node::Exist(..) = ix.head(s).node {
-            out.send(ix.head(s).succ, Concl::Real(me));
+        let h = ix.head(s);
+        if matches!(h.node, Node::Exist(..)) && (ix.horn.is_none() || h.pos) {
+            out.send(h.succ, Concl::Real(me));
         }
     }
     if let Some(x) = &st.extra {

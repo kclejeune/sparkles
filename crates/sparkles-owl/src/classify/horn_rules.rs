@@ -2564,6 +2564,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         (ix, cs)
@@ -2616,6 +2617,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         (ix, me, n)
@@ -2683,6 +2685,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         let mut st2 = State::default();
@@ -2710,6 +2713,7 @@ mod tests {
                 dead: Vec::new(),
                 uncounted: Vec::new(),
                 top_atmost: Vec::new(),
+                body_exist: Vec::new(),
                 defer: None,
             }));
             let over = under;
@@ -3088,6 +3092,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         let state = |real: bool| {
@@ -3146,6 +3151,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         // a is its own successor by three roles, each with a filler of its own and one
@@ -3201,6 +3207,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         // a has itself and three classes as successors by one role, and four at-most
@@ -3264,6 +3271,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         // each role has an at-most restriction of its own, with an individual and a class
@@ -3369,6 +3377,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         let mut st = State::default();
@@ -3440,6 +3449,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         let mut st = State::default();
@@ -3492,6 +3502,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: vec![(0, TOP)],
+            body_exist: Vec::new(),
             defer: None,
         }));
         // Leaf context with no loops and no successors: `back` does not allocate `extra`.
@@ -3540,6 +3551,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
         let mut st = State {
@@ -3666,6 +3678,7 @@ mod tests {
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
+            body_exist: Vec::new(),
             defer: None,
         }));
 

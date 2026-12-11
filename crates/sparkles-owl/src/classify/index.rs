@@ -476,6 +476,9 @@ pub enum Scope {
     DlUnfold(Ex),
     /// the hypothetical successor of an existential restriction, by its expression
     Hyp(Ex),
+    /// private atomic class marker `M` for a negative (body) existential `e = ∃r.F`
+    /// (`∃r.F ⊑ M`), keyed by `e`
+    BodyExist(Ex),
 }
 
 /// The estimated bytes of a scope's entry, its classes aside.
@@ -5936,12 +5939,18 @@ impl Index {
                     },
                     _ => false,
                 };
-            // `Head::pos` is read only by rooted runs, which never keep contexts (see
-            // `DlIx::same_tables_with_stop`), so a change of polarity alone is no change
+            let pos_changed = (old.horn.is_some() || self.horn.is_some())
+                && matches!(a.node, Node::Exist(..))
+                && a.pos != b.pos;
+            let marker_changed = matches!(a.node, Node::Fresh(_))
+                && old.horn.as_ref().and_then(|h| h.body_exist(e as Ex))
+                    != self.horn.as_ref().and_then(|h| h.body_exist(e as Ex));
             *changed = a.node != b.node
                 || succ_changed
                 || data_changed
                 || filler
+                || pos_changed
+                || marker_changed
                 || flag(old, e) != flag(self, e)
                 || differ_polled(old.told_of(a), self.told_of(b), poll)?
                 || differ_polled(old.conj_of(a), self.conj_of(b), poll)?
@@ -6284,17 +6293,33 @@ impl Index {
             Ok(())
         };
         // the negative occurrences first, so that the data restrictions that occur
-        // positively find every negative one they meet
+        // positively find every negative one they meet. Under Horn rules, eligible body
+        // occurrences of `∃r.F` (`F != ⊤`) receive a private atomic class marker `M`
+        // (`∃r.F ⊑ M`), so inverse/direct body recognition concludes `M` without creating
+        // spurious witnesses.
+        let mut body_exist = if let Some(h) = &ax.horn {
+            Some(BodyExistRewriter::new(ax, h, it, &tick)?)
+        } else {
+            None
+        };
         for &(a, _) in &ax.subs {
-            b.negative_as(a, it, true);
+            let neg = match body_exist.as_mut() {
+                Some(rw) => rw.rewrite(a, it, &mut b, &tick)?,
+                None => a,
+            };
+            b.negative_as(neg, it, true);
         }
         checked_span_len(ax.disjoint.len(), SpanGuard::DisjointSets)?;
         checked_span_total(ax.disjoint.iter().map(Vec::len), stop)?;
         let mut disj: Vec<(Ex, u32)> = Vec::new();
         for (s, set) in ax.disjoint.iter().enumerate() {
             for &e in set {
-                b.negative(e, it);
-                disj.push((e, s as u32));
+                let neg = match body_exist.as_mut() {
+                    Some(rw) => rw.rewrite(e, it, &mut b, &tick)?,
+                    None => e,
+                };
+                b.negative(neg, it);
+                disj.push((neg, s as u32));
             }
         }
         for k in &ax.keys {
@@ -6358,10 +6383,20 @@ impl Index {
         for &(a, c) in &ax.subs {
             b.positive(c, it, &mut ix);
             if a != c {
+                let lhs = body_exist.as_ref().map_or(a, |rw| rw.get(a));
                 reserve_told(&mut told, 1, &mut storage)?;
-                told.push((a, c));
+                told.push((lhs, c));
             }
         }
+        let body_exist_markers = if let Some(rw) = body_exist {
+            if !rw.imply.is_empty() {
+                reserve_told(&mut told, rw.imply.len(), &mut storage)?;
+                told.extend_from_slice(&rw.imply);
+            }
+            rw.markers
+        } else {
+            Vec::new()
+        };
         if let Some(d) = &ax.dl {
             if let Some(t) = &d.theory {
                 for j in t.jobs() {
@@ -6536,7 +6571,18 @@ impl Index {
                 }
                 tick(6 * it.nodes.len() + 5 * it.roles.len() + 3 * b.exist.len())?;
             }
-            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop, assembly)?;
+            let hi = horn_index(
+                ax,
+                h,
+                it,
+                &mut ix,
+                &mut b,
+                &mut told,
+                body_exist_markers,
+                limit,
+                stop,
+                assembly,
+            )?;
             // Without universals, at-most restrictions, loops or role clashes the EL rules derive all.
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
@@ -8129,6 +8175,7 @@ fn horn_index(
     ix: &mut Index,
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
+    mut body_exist: Vec<(Ex, (Role, Ex, Ex))>,
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
     assembly: Assembly<'_>,
@@ -8720,6 +8767,8 @@ fn horn_index(
         drop(unc_guard);
         res?
     };
+    body_exist.sort_unstable_by_key(|&(m, _)| m);
+    body_exist.shrink_to_fit();
     Ok(super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
@@ -8727,6 +8776,7 @@ fn horn_index(
         dead,
         uncounted,
         top_atmost: Vec::new(),
+        body_exist,
         defer: None,
     })
 }
@@ -9190,6 +9240,136 @@ impl Seen {
             self.0.resize((i + 1).max(2 * self.0.len()), false);
         }
         !std::mem::replace(&mut self.0[i], true)
+    }
+}
+
+/// Rewrites eligible negative (body) occurrences of `∃r.F` (`F != ⊤`) under Horn rules
+/// to private atomic class markers `M` (`∃r.F ⊑ M`), so that inverse and direct body
+/// recognition concludes `M` without triggering positive witness creation while keeping
+/// any positive occurrence of `∃r.F` intact.
+struct BodyExistRewriter {
+    pinned: FxHashSet<Ex>,
+    memo: FxHashMap<Ex, Ex>,
+    markers: Vec<(Ex, (Role, Ex, Ex))>,
+    imply: Vec<(Ex, Ex)>,
+}
+
+impl BodyExistRewriter {
+    fn new(
+        ax: &Axioms,
+        h: &super::horn::HornAx,
+        it: &Interner,
+        tick: &impl Fn(usize) -> Result<(), Halt>,
+    ) -> Result<Self, Halt> {
+        let mut pinned: FxHashSet<Ex> = FxHashSet::default();
+        let mut stack: Vec<Ex> = Vec::new();
+        for k in &ax.keys {
+            stack.push(k.class);
+        }
+        for &e in &h.premises {
+            stack.push(e);
+        }
+        if let Some(d) = &ax.dl {
+            if let Some(t) = &d.theory {
+                for e in t.premises() {
+                    stack.push(e);
+                }
+            }
+            for (body, _) in &d.clauses {
+                stack.extend_from_slice(body);
+            }
+            for (guard, _, _, _, _) in &d.lazy {
+                if let Some(g) = *guard {
+                    stack.push(g);
+                }
+            }
+        }
+        while let Some(e) = stack.pop() {
+            tick(1)?;
+            if !pinned.insert(e) {
+                continue;
+            }
+            match it.nodes[e as usize] {
+                Node::Conj(a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                Node::Exist(_, f) => stack.push(f),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            pinned,
+            memo: FxHashMap::default(),
+            markers: Vec::new(),
+            imply: Vec::new(),
+        })
+    }
+
+    fn rewrite(
+        &mut self,
+        root: Ex,
+        it: &mut Interner,
+        b: &mut Builder,
+        tick: &impl Fn(usize) -> Result<(), Halt>,
+    ) -> Result<Ex, Halt> {
+        if let Some(&mapped) = self.memo.get(&root) {
+            return Ok(mapped);
+        }
+        let mut stack: Vec<(Ex, bool)> = vec![(root, false)];
+        while let Some((e, expanded)) = stack.pop() {
+            tick(1)?;
+            if self.memo.contains_key(&e) {
+                continue;
+            }
+            if self.pinned.contains(&e) {
+                self.memo.insert(e, e);
+                continue;
+            }
+            match it.nodes[e as usize] {
+                Node::Conj(a, b_node) => {
+                    if !expanded {
+                        stack.push((e, true));
+                        stack.push((b_node, false));
+                        stack.push((a, false));
+                    } else {
+                        let a2 = self.memo[&a];
+                        let b2 = self.memo[&b_node];
+                        let out = if a2 == a && b2 == b_node {
+                            e
+                        } else {
+                            it.conj(a2, b2)
+                        };
+                        self.memo.insert(e, out);
+                    }
+                }
+                Node::Exist(r, f) if f != TOP => {
+                    if !expanded {
+                        stack.push((e, true));
+                        stack.push((f, false));
+                    } else {
+                        let f2 = self.memo[&f];
+                        it.begin_scope(Scope::BodyExist(e));
+                        let m = it.fresh_class();
+                        it.end_scope();
+                        self.markers.push((m, (r, f2, e)));
+                        self.imply.push((e, m));
+                        b.exist.push((f2, (r, m)));
+                        b.negative(f2, it);
+                        self.memo.insert(e, m);
+                    }
+                }
+                _ => {
+                    self.memo.insert(e, e);
+                }
+            }
+        }
+        Ok(self.memo[&root])
+    }
+
+    #[inline]
+    fn get(&self, e: Ex) -> Ex {
+        self.memo.get(&e).copied().unwrap_or(e)
     }
 }
 
