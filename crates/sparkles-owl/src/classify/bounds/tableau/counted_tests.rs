@@ -2161,6 +2161,50 @@ fn partitioner_polls_cancellation_every_32_steps_and_charges_inverse_marking() {
         body
     };
 
+    let run_profile = |base_rows: &[&K],
+                       rows: &[&K],
+                       cancel_after_val: usize,
+                       label: &str|
+     -> (Result<Option<()>, Error>, usize, usize) {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel_after = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        let polls_cb = Arc::clone(&polls);
+        let cancel_cb = Arc::clone(&cancel_after);
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || {
+                let n = polls_cb.fetch_add(1, Ordering::Relaxed) + 1;
+                n >= cancel_cb.load(Ordering::Relaxed)
+            })),
+            ..Limits::default()
+        };
+        let admit = |bytes: usize| bytes <= 1 << 28;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut kb = Kb::read_with_mode(base_rows, CountedMode::ExplicitOnly, &s)
+            .unwrap()
+            .unwrap();
+        // Reset work & poll counters right before `build_counted_profile`.
+        s.work.set(0);
+        polls.store(0, Ordering::Relaxed);
+        cancel_after.store(cancel_after_val, Ordering::Relaxed);
+
+        let res = kb.build_counted_profile(rows, CountedMode::Auto, &s);
+        let work_used = s.work.get();
+        let polls_used = polls.load(Ordering::Relaxed);
+        kb.mem.free(&s);
+        assert_eq!(
+            meter.live(),
+            0,
+            "meter leaked {} bytes after build_counted_profile ({label})",
+            meter.live()
+        );
+        (res, work_used, polls_used)
+    };
+
     for kind in ["EquivalentObjectProperties", "DisjointObjectProperties"] {
         let plain_axioms = ontology(&make_case(kind, false));
         let plain_rows: Vec<&K> = plain_axioms.iter().map(|a| &a.kind).collect();
@@ -2170,50 +2214,10 @@ fn partitioner_polls_cancellation_every_32_steps_and_charges_inverse_marking() {
         // Read a declaration-only KB so `sup` and `disjoint_roles` are identical between plain
         // and inverse runs; the only difference in `build_counted_profile` is the `if has_inv`
         // marking pass itself.
-        let run_profile =
-            |rows: &[&K], cancel_after_val: usize| -> (Result<Option<()>, Error>, usize, usize) {
-                let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let cancel_after = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
-                let polls_cb = Arc::clone(&polls);
-                let cancel_cb = Arc::clone(&cancel_after);
-                let limits = Limits {
-                    cancelled: Some(Arc::new(move || {
-                        let n = polls_cb.fetch_add(1, Ordering::Relaxed) + 1;
-                        n >= cancel_cb.load(Ordering::Relaxed)
-                    })),
-                    ..Limits::default()
-                };
-                let admit = |bytes: usize| bytes <= 1 << 28;
-                let meter = Meter::new(Some(&admit));
-                let s = Scratch {
-                    meter: &meter,
-                    limits: &limits,
-                    work: Cell::new(0),
-                };
-                let mut kb = Kb::read_with_mode(&decl_rows, CountedMode::ExplicitOnly, &s)
-                    .unwrap()
-                    .unwrap();
-                // Reset work & poll counters right before `build_counted_profile`.
-                s.work.set(0);
-                polls.store(0, Ordering::Relaxed);
-                cancel_after.store(cancel_after_val, Ordering::Relaxed);
-
-                let res = kb.build_counted_profile(rows, CountedMode::Auto, &s);
-                let work_used = s.work.get();
-                let polls_used = polls.load(Ordering::Relaxed);
-                kb.mem.free(&s);
-                assert_eq!(
-                    meter.live(),
-                    0,
-                    "meter leaked {} bytes after build_counted_profile ({kind})",
-                    meter.live()
-                );
-                (res, work_used, polls_used)
-            };
-
-        let (plain_res, plain_work, plain_polls) = run_profile(&plain_rows, usize::MAX);
+        let (plain_res, plain_work, plain_polls) =
+            run_profile(&decl_rows, &plain_rows, usize::MAX, kind);
         assert!(plain_res.unwrap().is_some());
-        let (inv_res, inv_work, inv_polls) = run_profile(&inv_rows, usize::MAX);
+        let (inv_res, inv_work, inv_polls) = run_profile(&decl_rows, &inv_rows, usize::MAX, kind);
         assert!(inv_res.unwrap().is_some());
 
         // The 65-element inverse marking pass must charge work (>= 64 units) and add polls (>= 2).
@@ -2227,7 +2231,7 @@ fn partitioner_polls_cancellation_every_32_steps_and_charges_inverse_marking() {
         );
 
         // Verify cancellation triggers strictly on poll #2 (well before 1,024 work units).
-        let (cancel_res, cancel_work, cancel_polls) = run_profile(&inv_rows, 2);
+        let (cancel_res, cancel_work, cancel_polls) = run_profile(&decl_rows, &inv_rows, 2, kind);
         assert!(
             matches!(cancel_res, Err(Error::Cancelled)),
             "{kind} expected Error::Cancelled on poll #2, got {cancel_res:?}"
@@ -2237,6 +2241,47 @@ fn partitioner_polls_cancellation_every_32_steps_and_charges_inverse_marking() {
             cancel_work < RANGE_POLL_STEP,
             "{kind} cancellation must fire well before RANGE_POLL_STEP ({RANGE_POLL_STEP}), got work={cancel_work}"
         );
+    }
+
+    // Small role count (2 properties -> 4 init steps, 0 init polls) + 100 ordinary
+    // `SubObjectPropertyOf` / `InverseObjectProperties` axioms so polls #1 and #2 must fire
+    // strictly inside the outer axiom loop at 32-step cadence.
+    let small_decls = "Declaration(ObjectProperty(:p0))\nDeclaration(ObjectProperty(:p1))\n";
+    let small_decl_axioms = ontology(small_decls);
+    let small_decl_rows: Vec<&K> = small_decl_axioms.iter().map(|a| &a.kind).collect();
+    for kind in ["SubObjectPropertyOf", "InverseObjectProperties"] {
+        let mut body = small_decls.to_string();
+        for _ in 0..100 {
+            writeln!(body, "{kind}(:p0 :p1)").unwrap();
+        }
+        let axioms = ontology(&body);
+        let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+        let (full_res, full_work, full_polls) =
+            run_profile(&small_decl_rows, &rows, usize::MAX, kind);
+        assert!(full_res.unwrap().is_some());
+        assert!(
+            full_polls >= 3,
+            "{kind} outer axiom loop must poll every 32 iterations: full_polls={full_polls}"
+        );
+        assert!(
+            full_work >= 96,
+            "{kind} outer axiom loop must charge work via step_poll: full_work={full_work}"
+        );
+
+        for target_poll in [1usize, 2] {
+            let (cancel_res, cancel_work, cancel_polls) =
+                run_profile(&small_decl_rows, &rows, target_poll, kind);
+            assert!(
+                matches!(cancel_res, Err(Error::Cancelled)),
+                "{kind} expected Error::Cancelled on poll #{target_poll}, got {cancel_res:?}"
+            );
+            assert_eq!(cancel_polls, target_poll);
+            assert!(
+                cancel_work < RANGE_POLL_STEP,
+                "{kind} cancellation on poll #{target_poll} must fire well before RANGE_POLL_STEP ({RANGE_POLL_STEP}), got work={cancel_work}"
+            );
+        }
     }
 }
 

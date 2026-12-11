@@ -2164,10 +2164,11 @@ impl Kb {
         );
         self.mem.need(temp_bytes, s)?;
 
-        let mut polls = 0usize;
-        let mut step_poll = || -> Result<bool, Error> {
-            polls += 1;
-            if polls.is_multiple_of(32) {
+        let polls = Cell::new(0usize);
+        let step_poll = || -> Result<bool, Error> {
+            let next = polls.get() + 1;
+            polls.set(next);
+            if next.is_multiple_of(32) {
                 s.spend_and_poll(32)
             } else {
                 Ok(true)
@@ -2310,7 +2311,7 @@ impl Kb {
                     return Ok(None);
                 };
                 left = rest;
-                if !s.spend(1)? {
+                if !step_poll()? {
                     return Ok(None);
                 }
                 match e {
@@ -2323,6 +2324,9 @@ impl Kb {
                     | C::DataExactCardinality(..) => {}
                     C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
                         for c in cs {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             stack.push(c);
                         }
                     }
@@ -2381,7 +2385,7 @@ impl Kb {
         };
 
         for &ax in module {
-            if !s.spend(1)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             if is_top_sub(ax) {
@@ -2785,12 +2789,15 @@ impl Kb {
         self.mem.release(temp_bytes, s);
 
         // Collect source-level told subclass and pairwise disjoint facts before absorption.
-        let record_sub = |kb: &mut Self, lhs: &C, rhs: &C| -> Result<(), Error> {
+        let record_sub = |kb: &mut Self, lhs: &C, rhs: &C| -> Result<Option<()>, Error> {
             match lhs {
                 C::Class(k) => {
                     if let Some(&a) = kb.atom_of.get(k) {
                         let mut rstack: Vec<&C> = vec![rhs];
                         while let Some(re) = rstack.pop() {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             match re {
                                 C::Class(rk) if rk.as_str() == crate::vocab::OWL_NOTHING => {
                                     kb.mem.need(2 * size_of::<(u32, u32)>(), s)?;
@@ -2806,6 +2813,9 @@ impl Kb {
                                 }
                                 C::ObjectIntersectionOf(cs) => {
                                     for c in cs {
+                                        if !step_poll()? {
+                                            return Ok(None);
+                                        }
                                         rstack.push(c);
                                     }
                                 }
@@ -2836,22 +2846,33 @@ impl Kb {
                 }
                 _ => {}
             }
-            Ok(())
+            Ok(Some(()))
         };
 
         for &ax in module {
-            if !s.spend(1)? {
+            if !step_poll()? {
                 return Ok(None);
             }
             match ax {
-                K::SubClassOf(l, r) => record_sub(self, l, r)?,
+                K::SubClassOf(l, r) => {
+                    if record_sub(self, l, r)?.is_none() {
+                        return Ok(None);
+                    }
+                }
                 K::EquivalentClasses(cs) => {
-                    let items: Vec<&C> = cs.iter().collect();
-                    if items.len() >= 2 {
-                        for i in 0..items.len() {
-                            let next = (i + 1) % items.len();
-                            record_sub(self, items[i], items[next])?;
-                            record_sub(self, items[next], items[i])?;
+                    if cs.len() >= 2 {
+                        let mut prev = cs.iter().next_back();
+                        for c in cs {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
+                            if let Some(prev) = prev
+                                && (record_sub(self, prev, c)?.is_none()
+                                    || record_sub(self, c, prev)?.is_none())
+                            {
+                                return Ok(None);
+                            }
+                            prev = Some(c);
                         }
                     }
                 }
@@ -2859,10 +2880,16 @@ impl Kb {
                     let slice = cs.as_slice();
                     if slice.len() <= PAIRWISE_DISJOINT {
                         for (i, a) in slice.iter().enumerate() {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             if let C::Class(ka) = a
                                 && let Some(&ia) = self.atom_of.get(ka)
                             {
                                 for b in &slice[i + 1..] {
+                                    if !step_poll()? {
+                                        return Ok(None);
+                                    }
                                     if let C::Class(kb_c) = b
                                         && let Some(&ib) = self.atom_of.get(kb_c)
                                     {
@@ -2878,6 +2905,9 @@ impl Kb {
                     let slice = cs.as_slice();
                     if let Some(&ia) = self.atom_of.get(a) {
                         for c in slice {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             if let C::Class(kc) = c
                                 && let Some(&ic) = self.atom_of.get(kc)
                                 && ic != ia
@@ -2889,10 +2919,16 @@ impl Kb {
                     }
                     if slice.len() <= PAIRWISE_DISJOINT {
                         for (i, c1) in slice.iter().enumerate() {
+                            if !step_poll()? {
+                                return Ok(None);
+                            }
                             if let C::Class(k1) = c1
                                 && let Some(&i1) = self.atom_of.get(k1)
                             {
                                 for c2 in &slice[i + 1..] {
+                                    if !step_poll()? {
+                                        return Ok(None);
+                                    }
                                     if let C::Class(k2) = c2
                                         && let Some(&i2) = self.atom_of.get(k2)
                                     {
