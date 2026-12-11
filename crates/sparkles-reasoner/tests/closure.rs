@@ -503,3 +503,47 @@ fn lists_derived_through_properties_start_again() {
     let (with, without) = same(&s, &Profile::OwlRl, "rdf:first through rdfs:subPropertyOf");
     assert_eq!(with, without, "the run started again without operators");
 }
+
+/// Two SCCs share two exits into a diamond. The singleton at the far end has
+/// no return path. A late edge closes a separate cycle via a subproperty.
+#[test]
+fn directed_components_match_the_rule_evaluator() {
+    let s = store(
+        r#"
+        ex:r a owl:TransitiveProperty .
+        ex:a ex:r ex:b, ex:c, ex:d .
+        ex:b ex:r ex:a, ex:c, ex:d .
+        ex:c ex:r ex:d, ex:left .
+        ex:d ex:r ex:c, ex:right .
+        ex:left ex:r ex:end .
+        ex:right ex:r ex:end .
+        ex:end ex:r "value" .
+        ex:loop ex:r ex:loop .
+        ex:u ex:r ex:v . ex:v ex:r ex:w . ex:w ex:sub ex:u .
+        ex:sub rdfs:subPropertyOf ex:r .
+        ex:alias owl:sameAs ex:b .
+        ex:A rdfs:subClassOf ex:B, ex:C .
+        ex:B rdfs:subClassOf ex:D . ex:C rdfs:subClassOf ex:D .
+        ex:D rdfs:subClassOf ex:B .
+        ex:p rdfs:subPropertyOf ex:q . ex:q rdfs:subPropertyOf ex:p, ex:sub .
+        ex:item a ex:A ; ex:p ex:a .
+        "#,
+    );
+    for p in [Profile::OwlRl, Profile::Rdfs, Profile::RdfsSimple] {
+        assert_eq!(facts(&s, &p, true), facts(&s, &p, false), "{}", p.name());
+    }
+    let p = Profile::Rules(
+        "[t: (?a <http://ex.org/r> ?b), (?b <http://ex.org/r> ?c) -> (?a <http://ex.org/r> ?c)]"
+            .into(),
+    );
+    let got = facts(&s, &p, true);
+    assert_eq!(got, facts(&s, &p, false));
+    for name in ["a", "b", "c", "d", "left", "right", "end", "u", "v", "w"] {
+        let node = format!("<http://ex.org/{name}>");
+        assert_eq!(
+            got.contains(&format!("{node} <http://ex.org/r> {node}")),
+            matches!(name, "a" | "b" | "c" | "d"),
+            "{name}"
+        );
+    }
+}

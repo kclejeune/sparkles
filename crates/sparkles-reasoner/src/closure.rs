@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Inner steps between two polls of the cancellation flag.
-const POLL_EVERY: usize = 1 << 16;
+const POLL_EVERY: usize = 1024;
 
 /// Counts inner steps and polls the cancellation flag every [`POLL_EVERY`] of them.
 struct Poll<'a> {
@@ -222,44 +222,6 @@ impl<'g> Sink<'g> {
         self.merges += 1;
         Ok(())
     }
-}
-
-/// Insert `x` into `set`, charging a growth of its table to `held` before it is reserved.
-fn insert(set: &mut FxHashSet<u64>, x: u64, held: &mut Held) -> anyhow::Result<bool> {
-    if set.contains(&x) {
-        return Ok(false);
-    }
-    if set.len() == set.capacity() {
-        let before = set.capacity();
-        let want = (before * 2).max(16);
-        held.try_grow(
-            table_bytes(want, size_of::<u64>())
-                .saturating_sub(table_bytes(before, size_of::<u64>())),
-        )?;
-        set.reserve(want - set.len());
-        if set.capacity() > want {
-            held.try_grow(
-                table_bytes(set.capacity(), size_of::<u64>())
-                    .saturating_sub(table_bytes(want, size_of::<u64>())),
-            )?;
-        }
-    }
-    Ok(set.insert(x))
-}
-
-/// Push `x` onto `v`, charging a growth of its buffer to `held` before it is reserved.
-fn push<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> anyhow::Result<()> {
-    if v.len() == v.capacity() {
-        let before = v.capacity();
-        let want = (before * 2).max(16);
-        held.try_grow((want - before) * size_of::<T>())?;
-        v.reserve_exact(want - v.len());
-        if v.capacity() > want {
-            held.try_grow((v.capacity() - want) * size_of::<T>())?;
-        }
-    }
-    v.push(x);
-    Ok(())
 }
 
 /// Make room in `map` for one more entry. A growth charges the new table to `held` before
@@ -1208,9 +1170,9 @@ impl Closures {
                 kept.try_set(want)?;
             }
             let before = g.len();
+            let mut done_held = Held::new(budget);
             let mut done: Vec<u64> = Vec::new();
             let mut sym_done: Vec<(usize, u64, bool)> = Vec::new();
-            let mut sym_done_held = Held::new(budget);
             let mut total = 0usize;
             // in a demand program an operator never closes `rdf:first` or `rdf:rest`: a
             // guarded one whose guard admits either gives its rule back, so that joins
@@ -1354,13 +1316,13 @@ impl Closures {
                     idle += 1;
                 }
                 if let Some(sym_ri) = use_guarded_equiv {
-                    push_moved(&mut sym_done, (sym_ri, q, true), &mut sym_done_held)?;
+                    push_moved(&mut sym_done, (sym_ri, q, true), &mut done_held)?;
                     self.ledger.close(q, g.len(), op.irreflexive, budget)?;
                 } else {
                     if let Some((_, sym_ri)) = sym_match
                         && prev_sym != Some(SymState::DirectedFallback)
                     {
-                        push_moved(&mut sym_done, (sym_ri, q, false), &mut sym_done_held)?;
+                        push_moved(&mut sym_done, (sym_ri, q, false), &mut done_held)?;
                     }
                     if op.shape == Shape::Transitive {
                         self.ledger.merge(q, rows0, g.len(), budget)?;
@@ -1375,7 +1337,7 @@ impl Closures {
                         self.ledger.close(q, g.len(), op.irreflexive, budget)?;
                     }
                 }
-                done.push(q);
+                push_moved(&mut done, q, &mut done_held)?;
             }
             let nseeds = seeds.as_ref().map_or(0, |f| f.rows.len());
             drop(seeds);
@@ -1450,7 +1412,7 @@ impl Closures {
                 reserve_map_rehash(&mut self.sym_closed, &(sym_ri, q), sym_held)?;
                 self.sym_closed.insert((sym_ri, q), state);
             }
-            drop(sym_done_held);
+            drop(done_held);
             if let Some(s) = op.seeded.as_mut() {
                 s.mm = Some(now);
             }
@@ -1572,7 +1534,7 @@ impl Seeded {
             }
             let end = self.end.map_or(0, |(pos, _)| t[pos]);
             let q = self.p_at.map_or(0, |pos| t[pos]);
-            push(&mut rows, (q, r, end), &mut held)?;
+            push_moved(&mut rows, (q, r, end), &mut held)?;
         }
         rows.sort_unstable();
         Ok(Seeds { rows, _held: held })
@@ -1589,7 +1551,10 @@ impl Op {
         poll: &mut Poll,
     ) -> anyhow::Result<(Vec<u64>, Held)> {
         match self.over {
-            Over::Fixed(c) => Ok((vec![c], Held::new(budget))),
+            Over::Fixed(c) => {
+                let held = Held::try_new(budget, size_of::<u64>())?;
+                Ok((vec![c], held))
+            }
             Over::Guarded(gp, go) => {
                 // charged as it grows, and returned with the vector
                 let mut held = Held::new(budget);
@@ -1602,7 +1567,10 @@ impl Op {
                         if !g.base_triple_visible(&t) {
                             return true;
                         }
-                        match push(&mut out, t[0], &mut held).and_then(|()| poll.tick(1)) {
+                        match push_moved(&mut out, t[0], &mut held)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|()| poll.tick(1))
+                        {
                             Ok(()) => true,
                             Err(e) => {
                                 err = Some(e);
@@ -1620,7 +1588,7 @@ impl Op {
                     if g.alive(r) {
                         let t = g.triple(r);
                         if t[1] == gp && t[2] == go {
-                            push(&mut out, t[0], &mut held)?;
+                            push_moved(&mut out, t[0], &mut held)?;
                         }
                     }
                 }
@@ -1736,7 +1704,7 @@ impl Op {
                 let mut sources: Vec<u64> = Vec::new();
                 for r in mine {
                     if all || r.1 >= mm {
-                        push(&mut sources, r.2, &mut held)?;
+                        push_moved(&mut sources, r.2, &mut held)?;
                     }
                 }
                 if sources.is_empty() {
@@ -1906,6 +1874,118 @@ impl Builder {
     }
 }
 
+/// Group local nodes in Tarjan order. Both callers admit the two arrays
+/// before entry, including the end offset for the last component.
+fn component_members(
+    comp: &[u32],
+    ncomp: usize,
+    poll: &mut Poll,
+) -> anyhow::Result<(Vec<u32>, Vec<u32>)> {
+    // Counting sort by component. Filling backwards leaves the offsets at
+    // the start of each range and preserves ascending local node order.
+    let n = comp.len();
+    let mut moff = vec![0u32; ncomp + 1];
+    for &c in comp {
+        poll.tick(1)?;
+        moff[c as usize] += 1;
+    }
+    for i in 1..=ncomp {
+        poll.tick(1)?;
+        moff[i] += moff[i - 1];
+    }
+    let mut members = vec![0u32; n];
+    for (x, &c) in comp.iter().enumerate().rev() {
+        poll.tick(1)?;
+        moff[c as usize] -= 1;
+        members[moff[c as usize] as usize] = x as u32;
+    }
+    Ok((moff, members))
+}
+
+/// A row of the condensation DAG, expanded to local node bits. Only the
+/// accumulator is dense. Rows waiting for other predecessors keep just their
+/// nonempty words, and the last reader frees them.
+struct ReachRow {
+    words: Vec<u64>,
+    touched: Vec<u32>,
+    len: usize,
+}
+
+impl ReachRow {
+    fn new(n: usize, work: &mut Held) -> Result<Self, BudgetFailure> {
+        let words = n.div_ceil(64);
+        work.try_grow(words * (size_of::<u64>() + size_of::<u32>()))?;
+        Ok(Self {
+            words: vec![0; words],
+            touched: Vec::with_capacity(words),
+            len: 0,
+        })
+    }
+
+    #[inline]
+    fn union_word(&mut self, index: u32, bits: u64) {
+        let word = &mut self.words[index as usize];
+        if *word == 0 {
+            self.touched.push(index);
+        }
+        self.len += (bits & !*word).count_ones() as usize;
+        *word |= bits;
+    }
+
+    /// Restore the old sorted target order without sorting individual nodes.
+    fn order(&mut self, poll: &mut Poll) -> anyhow::Result<()> {
+        if self.touched.len() <= 64 {
+            poll.tick(self.touched.len())?;
+            self.touched.sort_unstable();
+        } else {
+            self.touched.clear();
+            for (i, &bits) in self.words.iter().enumerate() {
+                poll.tick(1)?;
+                if bits != 0 {
+                    self.touched.push(i as u32);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.touched.iter().flat_map(|&i| {
+            let mut bits = self.words[i as usize];
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let z = i * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                Some(z)
+            })
+        })
+    }
+
+    fn drain_into(
+        &mut self,
+        saved: &mut Vec<(u32, u64)>,
+        keep: bool,
+        work: &mut Held,
+        poll: &mut Poll,
+    ) -> anyhow::Result<()> {
+        if keep {
+            work.try_grow(self.touched.len() * size_of::<(u32, u64)>())?;
+            saved.reserve_exact(self.touched.len());
+        }
+        for i in self.touched.drain(..) {
+            poll.tick(1)?;
+            let bits = std::mem::take(&mut self.words[i as usize]);
+            if keep {
+                saved.push((i, bits));
+            }
+        }
+        self.len = 0;
+        Ok(())
+    }
+}
+
 impl Local {
     /// The graph of predicate `q`'s edges in rows `< now` that the edges from row `mark`
     /// on change: all of it when those are many, or include the base tier.
@@ -2016,8 +2096,8 @@ impl Local {
             let mut sources: FxHashSet<u64> = FxHashSet::default();
             let mut queue: Vec<u64> = Vec::new();
             for &s in &seeds {
-                if insert(&mut sources, s, &mut search)? {
-                    push(&mut queue, s, &mut search)?;
+                if insert_set_one(&mut sources, s, &mut search)? {
+                    push_moved(&mut queue, s, &mut search)?;
                 }
             }
             let mut steps = 0usize;
@@ -2028,8 +2108,8 @@ impl Local {
                         return Ok(false);
                     }
                     poll.tick(1)?;
-                    if insert(&mut sources, p, &mut search)? {
-                        push(&mut queue, p, &mut search)?;
+                    if insert_set_one(&mut sources, p, &mut search)? {
+                        push_moved(&mut queue, p, &mut search)?;
                     }
                     Ok(true)
                 };
@@ -2045,11 +2125,11 @@ impl Local {
             let mut seen: FxHashSet<u64> = FxHashSet::default();
             let mut order: Vec<u64> = Vec::new();
             for &s in &sources {
-                push(&mut order, s, &mut search)?;
+                push_moved(&mut order, s, &mut search)?;
             }
             order.sort_unstable();
             for &s in &order {
-                insert(&mut seen, s, &mut search)?;
+                insert_set_one(&mut seen, s, &mut search)?;
                 b.node(s)?;
             }
             let mut queue = order;
@@ -2062,8 +2142,8 @@ impl Local {
                     }
                     poll.tick(1)?;
                     b.edge(x, o)?;
-                    if insert(&mut seen, o, &mut search)? {
-                        push(&mut queue, o, &mut search)?;
+                    if insert_set_one(&mut seen, o, &mut search)? {
+                        push_moved(&mut queue, o, &mut search)?;
                     }
                     Ok(true)
                 })?;
@@ -2106,18 +2186,18 @@ impl Local {
             let mut queue: Vec<u64> = Vec::new();
             for &s in sources {
                 poll.tick(1)?;
-                insert(&mut from, s, &mut search)?;
-                if insert(&mut seen, s, &mut search)? {
+                insert_set_one(&mut from, s, &mut search)?;
+                if insert_set_one(&mut seen, s, &mut search)? {
                     b.node(s)?;
-                    push(&mut queue, s, &mut search)?;
+                    push_moved(&mut queue, s, &mut search)?;
                 }
             }
             while let Some(x) = queue.pop() {
                 let visit = |y: u64| -> anyhow::Result<bool> {
                     poll.tick(1)?;
                     b.edge(x, y)?;
-                    if insert(&mut seen, y, &mut search)? {
-                        push(&mut queue, y, &mut search)?;
+                    if insert_set_one(&mut seen, y, &mut search)? {
+                        push_moved(&mut queue, y, &mut search)?;
                     }
                     Ok(true)
                 };
@@ -2171,39 +2251,115 @@ impl Local {
         sink: &mut Sink<'_>,
         cancel: Option<&AtomicBool>,
     ) -> anyhow::Result<()> {
+        let budget = Arc::clone(sink.budget());
+        self.transitive_rows(
+            &budget,
+            &mut Poll::new(cancel),
+            |mine, cyclic, row, scratch, poll| {
+                // Fail fast before materializing a component whose missing closure pairs cannot
+                // fit in the run's triple room, u32 row address space, or finite local memory
+                // budget (accounting for spare graph capacity and reclaimable scratch).
+                let mut missing_c = 0usize;
+                for &x in mine {
+                    poll.tick(1)?;
+                    if !self.emits(x) {
+                        continue;
+                    }
+                    let have = self.out(x);
+                    let skip_self =
+                        cyclic && irreflexive && !sink.g.equiv_plural(self.ids[x as usize]);
+                    let have_self = skip_self && have.binary_search(&x).is_ok();
+                    let want = row.len - usize::from(skip_self);
+                    let already = have.len() - usize::from(have_self);
+                    missing_c = missing_c
+                        .checked_add(want.saturating_sub(already))
+                        .ok_or(Overflow)?;
+                }
+                if sink
+                    .total
+                    .checked_add(missing_c)
+                    .is_none_or(|total| total > sink.room)
+                {
+                    return Err(Overflow.into());
+                }
+                let pending_missing = sink.out.len().checked_add(missing_c).ok_or(Overflow)?;
+                let remaining_rows = (u32::MAX - sink.g.len()) as usize;
+                if pending_missing > remaining_rows {
+                    anyhow::bail!(
+                        "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
+                        sink.g.len(),
+                        pending_missing
+                    );
+                }
+                let needed = sink.g.min_retained_growth_bytes(pending_missing);
+                let reclaimable = self
+                    ._held
+                    .reserved()
+                    .saturating_add(scratch)
+                    .saturating_add(sink.held.reserved())
+                    .saturating_add(sink.g.held_credit());
+                sink.budget()
+                    .check_fit_after(reclaimable, needed)
+                    .map_err(|e| e.with_context(" (closing a transitive relation)".into()))?;
+                if missing_c != 0 {
+                    row.order(poll)?;
+                    for &x in mine {
+                        poll.tick(1)?;
+                        if !self.emits(x) {
+                            continue;
+                        }
+                        let have = self.out(x);
+                        let mut h = 0;
+                        let skip_self = irreflexive && !sink.g.equiv_plural(self.ids[x as usize]);
+                        for z in row.targets() {
+                            poll.tick(1)?;
+                            if skip_self && z == x {
+                                continue;
+                            }
+                            while h < have.len() && have[h] < z {
+                                poll.tick(1)?;
+                                h += 1;
+                            }
+                            if h < have.len() && have[h] == z {
+                                continue;
+                            }
+                            let (a, b) = (self.ids[x as usize], self.ids[z as usize]);
+                            sink.emit(if self.reversed { [b, q, a] } else { [a, q, b] })?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Visit positive-length reachability once per SCC in reverse topological
+    /// order. The visitor may reorder the nonempty words for emission.
+    fn transitive_rows(
+        &self,
+        budget: &Arc<Budget>,
+        poll: &mut Poll,
+        mut visit: impl FnMut(&[u32], bool, &mut ReachRow, usize, &mut Poll) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let n = self.ids.len();
-        let mut poll = Poll::new(cancel);
-        let (comp, ncomp) = self.components(sink.budget(), &mut poll)?;
-        // comp, members, stamp and set by node; moff, fill, readers, the successor stamp
-        // and succ by component; and the outer vector of the reachable sets
-        let mut work = Held::try_new(
-            sink.budget(),
-            n * 4 * size_of::<u32>()
-                + ncomp * (4 * size_of::<u32>() + size_of::<usize>() + size_of::<Vec<u32>>()),
-        )?;
-        // the members of each component, in the order of the components
-        let mut moff = vec![0u32; ncomp + 1];
-        for &c in &comp {
-            moff[c as usize + 1] += 1;
-        }
-        for i in 0..ncomp {
-            moff[i + 1] += moff[i];
-        }
-        let mut members = vec![0u32; n];
-        let mut fill = moff.clone();
-        for (x, &c) in comp.iter().enumerate() {
-            members[fill[c as usize] as usize] = x as u32;
-            fill[c as usize] += 1;
-        }
-        drop(fill);
-        // the distinct components that point into each one, so that its reachable set is
-        // released once they have read it
-        let mut stamp = vec![u32::MAX; ncomp.max(n)];
+        let (comp, ncomp, mut work) = self.components(budget, poll)?;
+        work.try_grow((n + ncomp + 1) * size_of::<u32>())?;
+        let (moff, members) = component_members(&comp, ncomp, poll)?;
+        let group = |c: usize| &members[moff[c] as usize..moff[c + 1] as usize];
+
+        // Stream distinct DAG edges twice instead of retaining a second copy
+        // of the adjacency. The first pass counts readers and leaves each
+        // successor stamped with the number of its last reader.
+        work.try_grow(ncomp * (2 * size_of::<u32>() + size_of::<Vec<(u32, u64)>>()))?;
+        let mut stamp = vec![u32::MAX; ncomp];
         let mut readers = vec![0u32; ncomp];
+        let mut reach = Vec::with_capacity(ncomp);
         for c in 0..ncomp {
-            for &x in &members[moff[c] as usize..moff[c + 1] as usize] {
-                poll.tick(self.out(x).len() + 1)?;
+            reach.push(Vec::<(u32, u64)>::new());
+            for &x in group(c) {
+                poll.tick(1)?;
                 for &y in self.out(x) {
+                    poll.tick(1)?;
                     let d = comp[y as usize] as usize;
                     if d != c && stamp[d] != c as u32 {
                         stamp[d] = c as u32;
@@ -2212,134 +2368,56 @@ impl Local {
                 }
             }
         }
-        stamp.iter_mut().for_each(|s| *s = u32::MAX);
-        // per component: the nodes reachable from it, itself included
-        let mut reach: Vec<Vec<u32>> = (0..ncomp).map(|_| Vec::new()).collect();
-        let mut succ: Vec<usize> = Vec::with_capacity(ncomp);
-        let mut seen_succ = vec![u32::MAX; ncomp];
-        let mut set: Vec<u32> = Vec::with_capacity(n);
-        // Tarjan numbers components in reverse topological order: a component's
-        // successors come before it
+
+        // Tarjan numbers successors before their predecessors. Thus stamp[c]
+        // still names its last reader when we start c, and is free for edge
+        // deduplication afterwards. A chain can pass the accumulator directly
+        // to its next row, without saving or rescanning any words.
+        let mut row = ReachRow::new(n, &mut work)?;
         for c in 0..ncomp {
-            poll.tick(1)?;
-            let mine = &members[moff[c] as usize..moff[c + 1] as usize];
-            succ.clear();
+            let carry = readers[c] == 1 && stamp[c] as usize == c + 1;
+            stamp[c] = u32::MAX;
+            let mine = group(c);
             let mut cyclic = mine.len() > 1;
             for &x in mine {
-                poll.tick(self.out(x).len())?;
+                poll.tick(1)?;
                 for &y in self.out(x) {
+                    poll.tick(1)?;
                     let d = comp[y as usize] as usize;
                     if d == c {
                         cyclic = true;
-                    } else if seen_succ[d] != c as u32 {
-                        seen_succ[d] = c as u32;
-                        succ.push(d);
+                    } else if stamp[d] != c as u32 {
+                        stamp[d] = c as u32;
+                        readers[d] -= 1;
+                        // A carried row is already in the accumulator and
+                        // has no saved words to union or release.
+                        for &(i, bits) in &reach[d] {
+                            poll.tick(1)?;
+                            row.union_word(i, bits);
+                        }
+                        if readers[d] == 0 && !reach[d].is_empty() {
+                            let bytes = reach[d].capacity() * size_of::<(u32, u64)>();
+                            reach[d] = Vec::new();
+                            work.shrink(bytes);
+                        }
                     }
                 }
             }
-            // the nodes reachable by a path of one edge or more
-            set.clear();
-            let stamp_c = c as u32;
-            for &d in &succ {
-                poll.tick(reach[d].len())?;
-                for &z in &reach[d] {
-                    if stamp[z as usize] != stamp_c {
-                        stamp[z as usize] = stamp_c;
-                        set.push(z);
-                    }
-                }
-            }
-            for &d in &succ {
-                readers[d] -= 1;
-                if readers[d] == 0 {
-                    work.shrink(reach[d].capacity() * size_of::<u32>());
-                    reach[d] = Vec::new();
-                }
-            }
+            // Only a positive-length cycle reaches its own members. An acyclic
+            // singleton enters the row for its predecessors after emission.
             if cyclic {
                 for &x in mine {
-                    if stamp[x as usize] != stamp_c {
-                        stamp[x as usize] = stamp_c;
-                        set.push(x);
-                    }
+                    poll.tick(1)?;
+                    row.union_word(x / 64, 1 << (x % 64));
                 }
             }
-            set.sort_unstable();
-            // Fail fast before materializing a component whose missing closure pairs cannot
-            // fit in the run's triple room, u32 row address space, or finite local memory
-            // budget (accounting for spare graph capacity and reclaimable scratch).
-            let mut missing_c = 0usize;
-            for &x in mine {
-                if !self.emits(x) {
-                    continue;
-                }
-                let have = self.out(x);
-                let skip_self = irreflexive
-                    && !sink.g.equiv_plural(self.ids[x as usize])
-                    && set.binary_search(&x).is_ok();
-                let have_self = skip_self && have.binary_search(&x).is_ok();
-                let want = set.len() - usize::from(skip_self);
-                let already = have.len() - usize::from(have_self);
-                missing_c = missing_c
-                    .checked_add(want.saturating_sub(already))
-                    .ok_or(Overflow)?;
+            visit(mine, cyclic, &mut row, work.reserved(), poll)?;
+            if !cyclic && readers[c] > 0 {
+                let x = mine[0];
+                row.union_word(x / 64, 1 << (x % 64));
             }
-            if sink
-                .total
-                .checked_add(missing_c)
-                .is_none_or(|total| total > sink.room)
-            {
-                return Err(Overflow.into());
-            }
-            let pending_missing = sink.out.len().checked_add(missing_c).ok_or(Overflow)?;
-            let remaining_rows = (u32::MAX - sink.g.len()) as usize;
-            if pending_missing > remaining_rows {
-                anyhow::bail!(
-                    "derived tier row id space exhausted: {} + {} exceeds u32::MAX",
-                    sink.g.len(),
-                    pending_missing
-                );
-            }
-            let needed = sink.g.min_retained_growth_bytes(pending_missing);
-            let reclaimable = self
-                ._held
-                .reserved()
-                .saturating_add(work.reserved())
-                .saturating_add(sink.held.reserved())
-                .saturating_add(sink.g.held_credit());
-            sink.budget()
-                .check_fit_after(reclaimable, needed)
-                .map_err(|e| e.with_context(" (closing a transitive relation)".into()))?;
-            for &x in mine {
-                if !self.emits(x) {
-                    continue;
-                }
-                poll.tick(set.len())?;
-                let have = self.out(x);
-                let mut h = 0;
-                for &z in &set {
-                    if irreflexive && z == x && !sink.g.equiv_plural(self.ids[x as usize]) {
-                        continue;
-                    }
-                    while h < have.len() && have[h] < z {
-                        h += 1;
-                    }
-                    if h < have.len() && have[h] == z {
-                        continue;
-                    }
-                    let (a, b) = (self.ids[x as usize], self.ids[z as usize]);
-                    sink.emit(if self.reversed { [b, q, a] } else { [a, q, b] })?;
-                }
-            }
-            if readers[c] > 0 {
-                let mut r = Vec::with_capacity(set.len() + if cyclic { 0 } else { mine.len() });
-                r.extend_from_slice(&set);
-                if !cyclic {
-                    r.extend_from_slice(mine);
-                    r.sort_unstable();
-                }
-                work.try_grow(r.capacity() * size_of::<u32>())?;
-                reach[c] = r;
+            if !carry {
+                row.drain_into(&mut reach[c], readers[c] > 0, &mut work, poll)?;
             }
         }
         Ok(())
@@ -2351,10 +2429,10 @@ impl Local {
         &self,
         budget: &Arc<Budget>,
         poll: &mut Poll,
-    ) -> anyhow::Result<(Vec<u32>, usize)> {
+    ) -> anyhow::Result<(Vec<u32>, usize, Held)> {
         let n = self.ids.len();
         // index, low, comp, on, and the node and call stacks at their deepest
-        let _work = Held::try_new(
+        let mut work = Held::try_new(
             budget,
             n * (3 * size_of::<u32>()
                 + size_of::<bool>()
@@ -2366,11 +2444,12 @@ impl Local {
         let mut low = vec![0u32; n];
         let mut on = vec![false; n];
         let mut comp = vec![NONE; n];
-        let mut stack: Vec<u32> = Vec::new();
-        let mut call: Vec<(u32, u32)> = Vec::new();
+        let mut stack = Vec::with_capacity(n);
+        let mut call = Vec::with_capacity(n);
         let mut next = 0u32;
         let mut ncomp = 0u32;
         for root in 0..n as u32 {
+            poll.tick(1)?;
             if index[root as usize] != NONE {
                 continue;
             }
@@ -2404,6 +2483,7 @@ impl Local {
                 }
                 if low[v as usize] == index[v as usize] {
                     loop {
+                        poll.tick(1)?;
                         let w = stack.pop().expect("the component's nodes are stacked");
                         on[w as usize] = false;
                         comp[w as usize] = ncomp;
@@ -2415,7 +2495,7 @@ impl Local {
                 }
             }
         }
-        Ok((comp, ncomp as usize))
+        Ok((comp, ncomp as usize, work.split(n * size_of::<u32>())))
     }
 
     /// The pairs `(x, y)` of the classes of the symmetric and transitive closure, for the
@@ -2960,22 +3040,22 @@ impl BaseReach {
             visit(std::mem::take(&mut pending))?;
         }
         let (local, at, at_held) = b.finish_with_map(Vec::new())?;
-        let (comp, ncomp) = local.components(budget, &mut poll)?;
-        let mut extra_held = Held::try_new(budget, comp.capacity() * size_of::<u32>() + ncomp)?;
+        let (comp, ncomp, mut extra_held) = local.components(budget, &mut poll)?;
+        extra_held.try_grow(ncomp)?;
         let sizes_held = Held::try_new(budget, ncomp * size_of::<u32>())?;
         let mut sizes = vec![0u32; ncomp];
         for &c in &comp {
+            poll.tick(1)?;
             sizes[c as usize] += 1;
         }
-        let mut cyclic: Vec<bool> = sizes.iter().map(|&sz| sz >= 2).collect();
+        let mut cyclic = vec![false; ncomp];
+        for (u, &c) in comp.iter().enumerate() {
+            poll.tick(1)?;
+            cyclic[c as usize] =
+                sizes[c as usize] > 1 || local.out(u as u32).binary_search(&(u as u32)).is_ok();
+        }
         drop(sizes);
         drop(sizes_held);
-        for u in 0..local.ids.len() as u32 {
-            let cu = comp[u as usize] as usize;
-            if !cyclic[cu] && local.out(u).binary_search(&u).is_ok() {
-                cyclic[cu] = true;
-            }
-        }
         extra_held.try_set(comp.capacity() * size_of::<u32>() + cyclic.capacity())?;
         visit(0)?;
         // Precompute O(1) SCC reachability bitset for moderate DAGs when budget allows.
@@ -2985,25 +3065,12 @@ impl BaseReach {
             let words = ncomp.div_ceil(64);
             let bits_bytes = ncomp.saturating_mul(words).saturating_mul(size_of::<u64>());
             let n = local.ids.len();
-            let work_bytes = (ncomp + 1) * 2 * size_of::<u32>() + n * size_of::<u32>();
+            let work_bytes = (n + ncomp + 1) * size_of::<u32>();
             if let Ok(bh) = Held::try_new(budget, bits_bytes)
                 && let Ok(_wh) = Held::try_new(budget, work_bytes)
             {
                 visit(0)?;
-                let mut moff = vec![0u32; ncomp + 1];
-                for &c in &comp {
-                    moff[c as usize + 1] += 1;
-                }
-                for i in 0..ncomp {
-                    moff[i + 1] += moff[i];
-                }
-                let mut members = vec![0u32; n];
-                let mut fill = moff.clone();
-                for (x, &c) in comp.iter().enumerate() {
-                    members[fill[c as usize] as usize] = x as u32;
-                    fill[c as usize] += 1;
-                }
-                drop(fill);
+                let (moff, members) = component_members(&comp, ncomp, &mut poll)?;
                 let mut bits = vec![0u64; ncomp * words];
                 let mut bit_visits: u64 = 0;
                 for c in 0..ncomp {
@@ -3011,14 +3078,16 @@ impl BaseReach {
                     let mine = &members[moff[c] as usize..moff[c + 1] as usize];
                     for &u in mine {
                         let out = local.out(u);
-                        poll.tick(out.len() + 1)?;
+                        poll.tick(1)?;
                         for &v in out {
+                            poll.tick(1)?;
                             let d = comp[v as usize] as usize;
                             if d != c {
                                 let (lo_s, hi_s) = bits.split_at_mut(c * words);
                                 let src = &lo_s[d * words..(d + 1) * words];
                                 let dst = &mut hi_s[..words];
                                 for (a, &b) in dst.iter_mut().zip(src) {
+                                    poll.tick(1)?;
                                     *a |= b;
                                 }
                                 bit_visits += 1;
@@ -3825,3 +3894,132 @@ impl DeletionOps {
 #[cfg(test)]
 #[path = "closure_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod directed_tests {
+    use super::*;
+
+    fn chain(n: u32) -> Local {
+        let mut b = Builder::new(&Budget::unlimited());
+        for i in 1..n {
+            b.edge(u64::from(i - 1), u64::from(i)).unwrap();
+        }
+        b.finish(Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn deep_chain_has_exact_strict_suffixes() {
+        let budget = Budget::unlimited();
+        let mut count = 0;
+        // Compare every row with the exact suffix, without retaining 50M triples.
+        const N: usize = 10_000;
+        chain(N as u32)
+            .transitive_rows(&budget, &mut Poll::new(None), |mine, cyclic, row, _, _| {
+                assert!(!cyclic);
+                let x = mine[0] as usize;
+                assert_eq!(mine.len(), 1);
+                assert_eq!(row.len, N - x - 1);
+                for (i, &bits) in row.words.iter().enumerate() {
+                    let start = i * 64;
+                    let end = (start + 64).min(N);
+                    let lower = (x + 1).clamp(start, end);
+                    let mask = |k: usize| u64::MAX.checked_shl((k - start) as u32).unwrap_or(0);
+                    assert_eq!(bits, mask(lower) & !mask(end));
+                }
+                count += row.len;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count, N * (N - 1) / 2);
+        assert_eq!(budget.used(), 0);
+
+        // An adorned query emits only one source, even on a much deeper chain.
+        let mut deep = chain(100_000);
+        deep.emit = vec![false; deep.ids.len()];
+        deep.emit[0] = true;
+        let mut g = Graph::default();
+        let mut sink = Sink::new(&mut g, &budget, 0, 99_998);
+        sink.batch = 100_000;
+        deep.transitive(7, false, &mut sink, None).unwrap();
+        assert!(sink.out.iter().copied().eq((2..100_000).map(|z| [0, 7, z])));
+    }
+
+    #[test]
+    fn shared_descendants_admit_every_word_before_allocation() {
+        // Every leaf must save a row until both predecessors have read it.
+        let mut b = Builder::new(&Budget::unlimited());
+        for i in 2..132 {
+            b.edge(0, i).unwrap();
+            b.edge(1, i).unwrap();
+        }
+        let local = b.finish(Vec::new()).unwrap();
+        let run = |budget: &Arc<Budget>| {
+            local.transitive_rows(budget, &mut Poll::new(None), |_, _, _, _, _| Ok(()))
+        };
+        // Below 16 KiB the budget admits exact bytes, without spare credit.
+        let budget = Budget::new(Some(16_383));
+        let (result, allocated) = crate::alloc_probe::peak_of(|| run(&budget));
+        result.unwrap();
+        assert_eq!(allocated, budget.peak());
+        assert_eq!(budget.used(), 0);
+        let tight = Budget::new(Some(allocated - 1));
+        let (result, peak) = crate::alloc_probe::peak_of(|| run(&tight));
+        assert!(result.unwrap_err().is::<crate::budget::MemoryExceeded>());
+        assert!(peak < allocated);
+        assert_eq!(tight.used(), 0);
+        let exact = Budget::new(Some(allocated));
+        run(&exact).unwrap();
+        assert_eq!(exact.used(), 0);
+    }
+
+    #[test]
+    fn cancellation_during_dag_propagation_releases_scratch() {
+        let budget = Budget::unlimited();
+        let cancel = AtomicBool::new(false);
+        let mut rows = 0;
+        let error = chain(10_000)
+            .transitive_rows(&budget, &mut Poll::new(Some(&cancel)), |_, _, _, _, _| {
+                rows += 1;
+                cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "reasoning cancelled");
+        assert!((1..=1024).contains(&rows));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn cancellation_in_a_single_scc_stops_emission_within_one_poll() {
+        let mut b = Builder::new(&Budget::unlimited());
+        for i in 0..256 {
+            b.edge(i, (i + 1) % 256).unwrap();
+        }
+        let local = b.finish(Vec::new()).unwrap();
+        // Scratch and the first 1,024 triples fit in the first 64 KiB lease.
+        // The next output buffer growth triggers cancellation synchronously.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let reserved = AtomicUsize::new(0);
+        let parent = sparkles_budget::MemoryDomain::new().parent(
+            move |bytes| {
+                if reserved.fetch_add(bytes as usize, Ordering::Relaxed) != 0 {
+                    signal.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        let budget = Budget::with_parent(Some(64 << 20), Some(parent));
+        let mut g = Graph::default();
+        let mut sink = Sink::new(&mut g, &budget, 0, usize::MAX);
+        sink.batch = 65_536;
+        let error = local
+            .transitive(7, false, &mut sink, Some(&cancel))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "reasoning cancelled");
+        assert!((1025..=2048).contains(&sink.total), "{}", sink.total);
+        drop(sink);
+        assert_eq!(budget.used(), 0);
+    }
+}
