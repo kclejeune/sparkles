@@ -4400,12 +4400,15 @@ pub(super) struct BulkCandidates<'a> {
     pub sources: Option<Vec<QuadKey>>,
     /// the quads of the graphs the build dropped, `None` when there were more than the limit
     pub dropped: Option<Vec<[Id; 4]>>,
-    /// the snapshot whose ids `dropped`, `log` and `bulk` use
+    /// the snapshot whose ids `dropped`, `log`, `bulk` and `bulk_runs` use
     pub view: &'a Snapshot,
     /// the changes of the transaction before its bulk batch, if it had one
     pub log: &'a [(u8, [Id; 4])],
     /// the quads of the transaction's bulk batch
     pub bulk: &'a [[Id; 4]],
+    /// replayable bounded sorted-run replacements streamed directly without materializing a
+    /// full-graph `Vec<[Id; 4]>`
+    pub bulk_runs: &'a [super::SortedQuadRuns],
 }
 
 /// The net changes from `before` to `after` of a bulk commit whose changed quads are among
@@ -4418,8 +4421,17 @@ fn candidate_changes(
 ) -> Option<Vec<(QuadKey, bool)>> {
     let mut quads = k.sources?;
     let dropped = k.dropped?;
-    let n = quads.len() as u64 + dropped.len() as u64 + k.log.len() as u64 + k.bulk.len() as u64;
-    if n > max {
+    let mut total = (quads.len() as u64)
+        .saturating_add(dropped.len() as u64)
+        .saturating_add(k.log.len() as u64)
+        .saturating_add(k.bulk.len() as u64);
+    if total > max {
+        return None;
+    }
+    let runs_min = k.bulk_runs.iter().fold(0u64, |acc, r| {
+        acc.saturating_add(r.exact_len().unwrap_or_else(|| r.min_len()))
+    });
+    if total.saturating_add(runs_min) > max {
         return None;
     }
     let mut keys = Keys::new(&k.view.generation);
@@ -4429,6 +4441,16 @@ fn candidate_changes(
         .chain(k.log.iter().map(|(_, q)| q))
     {
         quads.push(keys.quad(q).ok()?);
+    }
+    for runs in k.bulk_runs {
+        for q in runs.iter().ok()? {
+            let q = q.ok()?;
+            total = total.saturating_add(1);
+            if total > max {
+                return None;
+            }
+            quads.push(keys.quad(&q).ok()?);
+        }
     }
     quads.sort_unstable();
     quads.dedup();

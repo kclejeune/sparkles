@@ -1,0 +1,1204 @@
+//! Bounded-memory `Gspo`-ordered sorted-run spooler and replayable deduplicating k-way
+//! merge for encoded `[Id; 4]` quads.
+//!
+//! Large graph replacements (such as full-closure reasoning writes) stream quads into a
+//! [`SortedQuadSpooler`] instead of collecting all quads into one `Vec<[Id; 4]>` in RAM.
+//! Small inputs stay purely in memory with no filesystem overhead; larger inputs sort and
+//! deduplicate chunks within `max_run_quads`, spill compressed delta-coded runs to a
+//! private temporary directory, and compact levels to bound open files and merge fan-in.
+//! Dropping either the spooler or the finished [`SortedQuadRuns`] removes all temporary
+//! run files.
+
+use super::runs::{self, Cursor, ENCODE_GROUP, PAR_SORT_MIN, RUN_BLOCK, RunWriter};
+use crate::error::{Budget, BudgetKind, Error, Result};
+use crate::id::{Id, Tag};
+use crate::index::{Key, Perm};
+use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::collections::binary_heap::PeekMut;
+use std::iter::FusedIterator;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sentinel value indicating `SortedQuadRuns::exact_len` has not yet been determined
+/// across multiple spilled runs.
+const UNKNOWN_LEN: u64 = u64::MAX;
+
+/// Default maximum encoded quads buffered in memory per run (~64 MiB for `[u64; 4]`).
+pub const DEFAULT_MAX_RUN_QUADS: usize = 2_000_000;
+/// Default maximum runs merged simultaneously in one k-way merge pass.
+pub const DEFAULT_MAX_MERGE_FAN_IN: usize = 32;
+/// Default per-run buffered I/O size during k-way merge and run compaction.
+pub const DEFAULT_MERGE_IO_BUF_BYTES: usize = 64 * 1024;
+
+/// Configuration for [`SortedQuadSpooler`].
+#[derive(Clone, Debug)]
+pub struct QuadRunOptions {
+    /// Maximum encoded quads held in memory before sorting, deduplicating, and spilling a
+    /// sorted run to disk. Clamped to at least `1`.
+    pub max_run_quads: usize,
+    /// Maximum sorted runs merged in a single k-way merge pass, bounding open file
+    /// descriptors and decode buffers. Clamped to at least `2`.
+    pub max_merge_fan_in: usize,
+    /// Per-run buffered I/O size in bytes during k-way merge and compaction. Clamped to
+    /// at least `4096`.
+    pub merge_io_buf_bytes: usize,
+    /// Optional cap on peak temporary disk bytes used by spilled run files.
+    pub max_disk_bytes: Option<u64>,
+    /// Optional parent directory for the private temporary run directory. When `None`,
+    /// the system temporary directory is used.
+    pub temp_dir: Option<PathBuf>,
+}
+
+impl Default for QuadRunOptions {
+    fn default() -> Self {
+        Self {
+            max_run_quads: DEFAULT_MAX_RUN_QUADS,
+            max_merge_fan_in: DEFAULT_MAX_MERGE_FAN_IN,
+            merge_io_buf_bytes: DEFAULT_MERGE_IO_BUF_BYTES,
+            max_disk_bytes: None,
+            temp_dir: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraphScope {
+    Empty,
+    Single(Id),
+    Multiple,
+}
+
+#[derive(Clone, Debug)]
+struct RunFile {
+    path: PathBuf,
+    /// Exact number of deduplicated keys in this run.
+    len: u64,
+    /// Compressed file size on disk in bytes.
+    bytes: u64,
+    /// Compaction level (`0` for directly spilled memory buffers, `1+` for merged runs).
+    level: u8,
+}
+
+#[inline]
+fn quad_has_invalid_term(q: &[Id; 4]) -> bool {
+    q.iter().any(|id| {
+        matches!(id.tag(), Tag::Local | Tag::Undef)
+            || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
+    })
+}
+
+fn sort_and_dedup(keys: &mut Vec<Key>) {
+    if keys.len() >= PAR_SORT_MIN {
+        keys.par_sort_unstable();
+    } else {
+        keys.sort_unstable();
+    }
+    keys.dedup();
+}
+
+/// Bounded-memory spooler that accepts streaming `[Id; 4]` quads, sorts and deduplicates
+/// them in ascending [`Perm::Gspo`] order, and produces a replayable [`SortedQuadRuns`].
+///
+/// Small inputs remain in memory and create no temporary files. Larger inputs spill
+/// compressed sorted runs to a private temporary directory owned by this spooler and
+/// transferred to [`SortedQuadRuns`] on [`finish`](Self::finish). Dropping the spooler
+/// before finishing removes all temporary run files.
+pub struct SortedQuadSpooler {
+    opts: QuadRunOptions,
+    max_run_quads: usize,
+    max_merge_fan_in: usize,
+    merge_io_buf_bytes: usize,
+    buf: Vec<Key>,
+    runs: Vec<RunFile>,
+    dir: Option<tempfile::TempDir>,
+    next_run_id: u64,
+    pushed: u64,
+    disk_bytes: u64,
+    peak_disk_bytes: u64,
+    graph_scope: GraphScope,
+    has_default_graph: bool,
+    has_invalid_term: bool,
+    poisoned: bool,
+}
+
+impl std::fmt::Debug for SortedQuadSpooler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SortedQuadSpooler")
+            .field("max_run_quads", &self.max_run_quads)
+            .field("max_merge_fan_in", &self.max_merge_fan_in)
+            .field("buffered_quads", &self.buf.len())
+            .field("spilled_runs", &self.runs.len())
+            .field("pushed", &self.pushed)
+            .field("disk_bytes", &self.disk_bytes)
+            .field("peak_disk_bytes", &self.peak_disk_bytes)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
+}
+
+impl SortedQuadSpooler {
+    /// Create a spooler with the given memory, fan-in, and temporary-disk bounds.
+    pub fn new(opts: QuadRunOptions) -> Self {
+        let max_run_quads = opts.max_run_quads.max(1);
+        let max_merge_fan_in = opts.max_merge_fan_in.max(2);
+        let merge_io_buf_bytes = opts.merge_io_buf_bytes.max(4096);
+        Self {
+            opts,
+            max_run_quads,
+            max_merge_fan_in,
+            merge_io_buf_bytes,
+            buf: Vec::new(),
+            runs: Vec::new(),
+            dir: None,
+            next_run_id: 0,
+            pushed: 0,
+            disk_bytes: 0,
+            peak_disk_bytes: 0,
+            graph_scope: GraphScope::Empty,
+            has_default_graph: false,
+            has_invalid_term: false,
+            poisoned: false,
+        }
+    }
+
+    /// Create a spooler with [`QuadRunOptions::default`].
+    pub fn with_defaults() -> Self {
+        Self::new(QuadRunOptions::default())
+    }
+
+    /// The options configured for this spooler.
+    pub fn options(&self) -> &QuadRunOptions {
+        &self.opts
+    }
+
+    /// Number of quads currently buffered in memory awaiting sort/spill.
+    pub fn buffered_quads(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Number of sorted run files currently on disk.
+    pub fn spilled_runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Total raw quads pushed so far (including duplicates).
+    pub fn pushed_quads(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Current temporary disk bytes occupied by active run files.
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
+    }
+
+    /// Peak temporary disk bytes reached so far across spills and compactions.
+    pub fn peak_disk_bytes(&self) -> u64 {
+        self.peak_disk_bytes
+    }
+
+    /// Path of the private temporary run directory, if a spill has occurred.
+    pub fn temp_dir_path(&self) -> Option<&Path> {
+        self.dir.as_ref().map(tempfile::TempDir::path)
+    }
+
+    /// Whether this spooler has been poisoned by a failed spill or compaction and will
+    /// reject all further pushes and finalization.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    fn check_not_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::invalid(
+                "sorted quad spooler is poisoned after a failed spill or compaction",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Push one encoded `[s, p, o, g]` quad into the spooler.
+    #[inline]
+    pub fn push(&mut self, quad: [Id; 4]) -> Result<()> {
+        self.push_inner(quad, &|| Ok(()))
+    }
+
+    /// Push one encoded `[s, p, o, g]` quad into the spooler, forwarding `check` to any
+    /// spill or level compaction triggered by this push.
+    #[inline]
+    pub fn push_checked(&mut self, quad: [Id; 4], check: impl Fn() -> Result<()>) -> Result<()> {
+        self.push_inner(quad, &check)
+    }
+
+    #[inline]
+    fn push_inner(&mut self, quad: [Id; 4], check: &dyn Fn() -> Result<()>) -> Result<()> {
+        self.check_not_poisoned()?;
+        match self.graph_scope {
+            GraphScope::Empty => self.graph_scope = GraphScope::Single(quad[3]),
+            GraphScope::Single(g) if g == quad[3] => {}
+            _ => self.graph_scope = GraphScope::Multiple,
+        }
+        if quad[3] == Id::DEFAULT_GRAPH {
+            self.has_default_graph = true;
+        }
+        if !self.has_invalid_term && quad_has_invalid_term(&quad) {
+            self.has_invalid_term = true;
+        }
+        if self.buf.len() == self.buf.capacity() {
+            let next = self
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(1024)
+                .min(self.max_run_quads);
+            if next > self.buf.len() {
+                self.buf.reserve_exact(next - self.buf.len());
+            }
+        }
+        self.buf.push(Perm::Gspo.to_key(&quad));
+        self.pushed += 1;
+        if self.buf.len() >= self.max_run_quads {
+            sort_and_dedup(&mut self.buf);
+            // Only spill when deduplication did not collapse the buffer below half full
+            // (or when `max_run_quads <= 2`), preventing tiny runs on heavy-duplicate input.
+            if (self.buf.len() > self.max_run_quads / 2
+                || (self.max_run_quads <= 2 && !self.buf.is_empty()))
+                && let Err(e) = self.spill_sorted_buf(check)
+            {
+                self.poisoned = true;
+                self.buf.clear();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Push a slice of encoded quads into the spooler.
+    pub fn push_slice(&mut self, quads: &[[Id; 4]]) -> Result<()> {
+        self.check_not_poisoned()?;
+        for &q in quads {
+            self.push_inner(q, &|| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Push a slice of encoded quads into the spooler, polling `check` periodically and
+    /// during any triggered spill or compaction.
+    pub fn push_slice_checked(
+        &mut self,
+        quads: &[[Id; 4]],
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let mut since_check = 0usize;
+        for &q in quads {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                check()?;
+            }
+            self.push_inner(q, &check)?;
+        }
+        Ok(())
+    }
+
+    /// Push every quad produced by `iter` into the spooler.
+    pub fn extend_quads<I: IntoIterator<Item = [Id; 4]>>(&mut self, iter: I) -> Result<()> {
+        self.check_not_poisoned()?;
+        for q in iter {
+            self.push_inner(q, &|| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    /// Push every quad produced by `iter` into the spooler, polling `check` periodically
+    /// and during any triggered spill or compaction.
+    pub fn extend_quads_checked<I: IntoIterator<Item = [Id; 4]>>(
+        &mut self,
+        iter: I,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let mut since_check = 0usize;
+        for q in iter {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                check()?;
+            }
+            self.push_inner(q, &check)?;
+        }
+        Ok(())
+    }
+
+    /// Finalize all buffered quads and return a replayable [`SortedQuadRuns`].
+    pub fn finish(self) -> Result<SortedQuadRuns> {
+        self.finish_checked(|| Ok(()))
+    }
+
+    /// Finalize all buffered quads while periodically invoking `check` for cancellation or
+    /// deadline enforcement during any final run compaction.
+    pub fn finish_checked(mut self, check: impl Fn() -> Result<()>) -> Result<SortedQuadRuns> {
+        self.check_not_poisoned()?;
+        check()?;
+        if self.runs.is_empty() {
+            sort_and_dedup(&mut self.buf);
+            let len = self.buf.len() as u64;
+            return Ok(SortedQuadRuns {
+                storage: Storage::Memory(self.buf),
+                exact_len: AtomicU64::new(len),
+                min_len: len,
+                upper_bound_len: len,
+                disk_bytes: 0,
+                peak_disk_bytes: 0,
+                graph_scope: self.graph_scope,
+                has_default_graph: self.has_default_graph,
+                has_invalid_term: self.has_invalid_term,
+            });
+        }
+        if !self.buf.is_empty() {
+            sort_and_dedup(&mut self.buf);
+            self.spill_sorted_buf(&check)?;
+        }
+        // Release the in-memory sort buffer before any final compaction or merge.
+        self.buf = Vec::new();
+        while self.runs.len() > self.max_merge_fan_in {
+            check()?;
+            self.runs.sort_unstable_by_key(|r| r.bytes);
+            let excess = self.runs.len() - self.max_merge_fan_in;
+            let k = (excess + 1).min(self.max_merge_fan_in).max(2);
+            let batch: Vec<RunFile> = self.runs.drain(..k).collect();
+            let next_level = batch
+                .iter()
+                .map(|r| r.level)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let merged = match self.merge_batch_to_run(&batch, next_level, &check) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.runs.extend(batch);
+                    return Err(e);
+                }
+            };
+            for old in batch {
+                if std::fs::remove_file(&old.path).is_ok() {
+                    self.disk_bytes = self.disk_bytes.saturating_sub(old.bytes);
+                }
+            }
+            self.runs.push(merged);
+        }
+        let exact = if self.runs.len() == 1 {
+            self.runs[0].len
+        } else {
+            UNKNOWN_LEN
+        };
+        let min_len = self.runs.iter().map(|r| r.len).max().unwrap_or(0);
+        let upper_bound_len = self
+            .runs
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.len));
+        let dir = self.dir.expect("spilled runs always own a temp dir");
+        Ok(SortedQuadRuns {
+            storage: Storage::Disk {
+                runs: self.runs,
+                io_buf_bytes: self.merge_io_buf_bytes,
+                _dir: dir,
+            },
+            exact_len: AtomicU64::new(exact),
+            min_len,
+            upper_bound_len,
+            disk_bytes: self.disk_bytes,
+            peak_disk_bytes: self.peak_disk_bytes,
+            graph_scope: self.graph_scope,
+            has_default_graph: self.has_default_graph,
+            has_invalid_term: self.has_invalid_term,
+        })
+    }
+
+    fn ensure_dir(&mut self) -> Result<&Path> {
+        if self.dir.is_none() {
+            let mut b = tempfile::Builder::new();
+            b.prefix("sparkles-bulk-runs-");
+            let t = match &self.opts.temp_dir {
+                Some(parent) => {
+                    std::fs::create_dir_all(parent)?;
+                    b.tempdir_in(parent)?
+                }
+                None => b.tempdir()?,
+            };
+            self.dir = Some(t);
+        }
+        Ok(self.dir.as_ref().expect("created above").path())
+    }
+
+    fn next_run_path(&mut self) -> Result<PathBuf> {
+        let id = self.next_run_id;
+        self.next_run_id += 1;
+        let dir = self.ensure_dir()?;
+        Ok(dir.join(format!("run-{id:06}.bin")))
+    }
+
+    fn spill_sorted_buf(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        check()?;
+        if let Some(limit) = self.opts.max_disk_bytes
+            && self.disk_bytes >= limit
+        {
+            return Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Spill,
+                limit,
+                requested: self.disk_bytes.saturating_add(1),
+            }));
+        }
+        let path = self.next_run_path()?;
+        let disk_budget = self
+            .opts
+            .max_disk_bytes
+            .map(|limit| (self.disk_bytes, limit));
+        let group = if self.buf.len() >= RUN_BLOCK * 2 {
+            ENCODE_GROUP.min(8)
+        } else {
+            1
+        };
+        let bytes = match runs::write_run_bounded(&path, &self.buf, group, disk_budget) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        self.disk_bytes = self.disk_bytes.saturating_add(bytes);
+        self.peak_disk_bytes = self.peak_disk_bytes.max(self.disk_bytes);
+        self.runs.push(RunFile {
+            path,
+            len: self.buf.len() as u64,
+            bytes,
+            level: 0,
+        });
+        self.buf.clear();
+        self.compact_full_levels(check)
+    }
+
+    fn compact_full_levels(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let mut level = 0u8;
+        loop {
+            let count = self.runs.iter().filter(|r| r.level == level).count();
+            if count < self.max_merge_fan_in {
+                break;
+            }
+            let mut batch = Vec::with_capacity(self.max_merge_fan_in);
+            let mut remaining = Vec::with_capacity(self.runs.len());
+            for r in self.runs.drain(..) {
+                if r.level == level && batch.len() < self.max_merge_fan_in {
+                    batch.push(r);
+                } else {
+                    remaining.push(r);
+                }
+            }
+            self.runs = remaining;
+            let merged = match self.merge_batch_to_run(&batch, level.saturating_add(1), check) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.runs.extend(batch);
+                    return Err(e);
+                }
+            };
+            for old in batch {
+                if std::fs::remove_file(&old.path).is_ok() {
+                    self.disk_bytes = self.disk_bytes.saturating_sub(old.bytes);
+                }
+            }
+            self.runs.push(merged);
+            level = level.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn merge_batch_to_run(
+        &mut self,
+        batch: &[RunFile],
+        level: u8,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<RunFile> {
+        let out_path = self.next_run_path()?;
+        let disk_budget = self
+            .opts
+            .max_disk_bytes
+            .map(|limit| (self.disk_bytes, limit));
+        let res = (|| -> Result<(u64, u64)> {
+            let mut cursors = Vec::with_capacity(batch.len());
+            for r in batch {
+                cursors.push(Cursor::inline_with_expected_len(
+                    &r.path,
+                    self.merge_io_buf_bytes,
+                    Some(r.len),
+                )?);
+            }
+            let mut merge = DedupMerge::new(cursors)?;
+            let mut writer = RunWriter::create(&out_path, self.merge_io_buf_bytes, disk_budget)?;
+            let mut since_check = 0usize;
+            while let Some(k) = merge.next_key()? {
+                since_check += 1;
+                if since_check >= 16_384 {
+                    since_check = 0;
+                    check()?;
+                }
+                writer.push(k)?;
+            }
+            writer.finish()
+        })();
+        match res {
+            Ok((bytes, len)) => {
+                self.disk_bytes = self.disk_bytes.saturating_add(bytes);
+                self.peak_disk_bytes = self.peak_disk_bytes.max(self.disk_bytes);
+                Ok(RunFile {
+                    path: out_path,
+                    len,
+                    bytes,
+                    level,
+                })
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                Err(e)
+            }
+        }
+    }
+}
+
+enum Storage {
+    Memory(Vec<Key>),
+    Disk {
+        runs: Vec<RunFile>,
+        io_buf_bytes: usize,
+        // Dropped last so all run metadata is gone before the directory is removed.
+        _dir: tempfile::TempDir,
+    },
+}
+
+/// Replayable, bounded-memory collection of deduplicated `[Id; 4]` quads ordered in
+/// ascending [`Perm::Gspo`] key order (`[g, s, p, o]`).
+///
+/// Created by [`SortedQuadSpooler::finish`]. Calling [`iter`](Self::iter) or
+/// [`iter_keys`](Self::iter_keys) any number of times replays the exact same sorted,
+/// deduplicated stream. Dropping this value deletes any temporary run directory on disk.
+pub struct SortedQuadRuns {
+    storage: Storage,
+    exact_len: AtomicU64,
+    min_len: u64,
+    upper_bound_len: u64,
+    disk_bytes: u64,
+    peak_disk_bytes: u64,
+    graph_scope: GraphScope,
+    has_default_graph: bool,
+    has_invalid_term: bool,
+}
+
+impl std::fmt::Debug for SortedQuadRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SortedQuadRuns")
+            .field("is_spilled", &self.is_spilled())
+            .field("run_count", &self.run_count())
+            .field("exact_len", &self.exact_len())
+            .field("upper_bound_len", &self.upper_bound_len)
+            .field("disk_bytes", &self.disk_bytes)
+            .field("peak_disk_bytes", &self.peak_disk_bytes)
+            .finish()
+    }
+}
+
+impl SortedQuadRuns {
+    /// An empty `SortedQuadRuns` with zero allocations and no temporary files.
+    pub fn empty() -> Self {
+        Self {
+            storage: Storage::Memory(Vec::new()),
+            exact_len: AtomicU64::new(0),
+            min_len: 0,
+            upper_bound_len: 0,
+            disk_bytes: 0,
+            peak_disk_bytes: 0,
+            graph_scope: GraphScope::Empty,
+            has_default_graph: false,
+            has_invalid_term: false,
+        }
+    }
+
+    /// Whether this run set contains zero quads.
+    pub fn is_empty(&self) -> bool {
+        self.upper_bound_len == 0
+    }
+
+    /// Exact number of distinct quads, when already known (always `Some` for in-memory
+    /// runs, single-run spills, or after a full merge-scan pass).
+    pub fn exact_len(&self) -> Option<u64> {
+        let n = self.exact_len.load(Ordering::Relaxed);
+        (n != UNKNOWN_LEN).then_some(n)
+    }
+
+    /// Lower bound on the number of distinct quads (the largest individual run's length).
+    pub fn min_len(&self) -> u64 {
+        self.min_len
+    }
+
+    /// Upper bound on the number of distinct quads (sum of run lengths before cross-run
+    /// deduplication).
+    pub fn upper_bound_len(&self) -> u64 {
+        self.upper_bound_len
+    }
+
+    /// Whether the quads are stored in spilled run files on disk.
+    pub fn is_spilled(&self) -> bool {
+        matches!(self.storage, Storage::Disk { .. })
+    }
+
+    /// Number of sorted run files on disk (`0` when held in memory).
+    pub fn run_count(&self) -> usize {
+        match &self.storage {
+            Storage::Memory(_) => 0,
+            Storage::Disk { runs, .. } => runs.len(),
+        }
+    }
+
+    /// Temporary disk bytes currently occupied by the finalized run files.
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
+    }
+
+    /// Peak temporary disk bytes used while producing these runs.
+    pub fn peak_disk_bytes(&self) -> u64 {
+        self.peak_disk_bytes
+    }
+
+    /// Path of the private temporary run directory, if spilled to disk.
+    pub fn temp_dir_path(&self) -> Option<&Path> {
+        match &self.storage {
+            Storage::Memory(_) => None,
+            Storage::Disk { _dir, .. } => Some(_dir.path()),
+        }
+    }
+
+    /// If all quads belong to a single graph, return that graph id. Returns `None` when
+    /// empty or spanning multiple graphs.
+    pub fn only_graph(&self) -> Option<Id> {
+        match self.graph_scope {
+            GraphScope::Single(g) => Some(g),
+            GraphScope::Empty | GraphScope::Multiple => None,
+        }
+    }
+
+    /// Whether all quads (if any) belong to `graph`.
+    pub fn all_in_graph(&self, graph: Id) -> bool {
+        match self.graph_scope {
+            GraphScope::Empty => true,
+            GraphScope::Single(g) => g == graph,
+            GraphScope::Multiple => false,
+        }
+    }
+
+    /// Whether any quad in this run set belongs to [`Id::DEFAULT_GRAPH`].
+    pub(crate) fn has_default_graph(&self) -> bool {
+        self.has_default_graph
+    }
+
+    /// Whether any quad pushed into this run set carried a query-local or unbound term id.
+    pub(crate) fn has_invalid_term(&self) -> bool {
+        self.has_invalid_term
+    }
+
+    pub(crate) fn set_exact_len(&self, n: u64) {
+        if n != UNKNOWN_LEN {
+            self.exact_len.store(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Open a replayable iterator yielding deduplicated [`Perm::Gspo`] keys (`[g, s, p, o]`)
+    /// in strictly ascending order.
+    pub fn iter_keys(&self) -> Result<SortedKeyIter<'_>> {
+        match &self.storage {
+            Storage::Memory(keys) => Ok(SortedKeyIter {
+                inner: KeyIterInner::Memory(keys.iter()),
+            }),
+            Storage::Disk {
+                runs, io_buf_bytes, ..
+            } => {
+                let mut cursors = Vec::with_capacity(runs.len());
+                for r in runs {
+                    cursors.push(Cursor::inline_with_expected_len(
+                        &r.path,
+                        *io_buf_bytes,
+                        Some(r.len),
+                    )?);
+                }
+                Ok(SortedKeyIter {
+                    inner: KeyIterInner::Disk(DedupMerge::new(cursors)?),
+                })
+            }
+        }
+    }
+
+    /// Open a replayable iterator yielding deduplicated `[s, p, o, g]` quads in strictly
+    /// ascending [`Perm::Gspo`] order.
+    pub fn iter(&self) -> Result<SortedQuadIter<'_>> {
+        Ok(SortedQuadIter {
+            inner: self.iter_keys()?,
+        })
+    }
+}
+
+struct DedupMerge {
+    cursors: Vec<Cursor>,
+    heap: BinaryHeap<Reverse<(Key, usize)>>,
+    failed: bool,
+}
+
+impl DedupMerge {
+    fn new(mut cursors: Vec<Cursor>) -> Result<Self> {
+        let mut heap = BinaryHeap::new();
+        if cursors.len() > 1 {
+            heap.reserve(cursors.len());
+            for (i, c) in cursors.iter_mut().enumerate() {
+                if let Some(k) = c.next()? {
+                    heap.push(Reverse((k, i)));
+                }
+            }
+        }
+        Ok(Self {
+            cursors,
+            heap,
+            failed: false,
+        })
+    }
+
+    #[inline]
+    fn next_key(&mut self) -> Result<Option<Key>> {
+        if self.failed {
+            return Ok(None);
+        }
+        if self.cursors.is_empty() {
+            return Ok(None);
+        }
+        if self.cursors.len() == 1 {
+            return match self.cursors[0].next() {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    self.failed = true;
+                    Err(e)
+                }
+            };
+        }
+        let k = {
+            let Some(mut top) = self.heap.peek_mut() else {
+                return Ok(None);
+            };
+            let Reverse((k, i)) = *top;
+            match self.cursors[i].next() {
+                Ok(Some(n)) => *top = Reverse((n, i)),
+                Ok(None) => {
+                    PeekMut::pop(top);
+                }
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            }
+            k
+        };
+        // Advance every other run whose head equals `k` so output is strictly deduplicated.
+        while let Some(mut next_top) = self.heap.peek_mut() {
+            if next_top.0.0 != k {
+                break;
+            }
+            let j = next_top.0.1;
+            match self.cursors[j].next() {
+                Ok(Some(n)) => *next_top = Reverse((n, j)),
+                Ok(None) => {
+                    PeekMut::pop(next_top);
+                }
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(Some(k))
+    }
+}
+
+enum KeyIterInner<'a> {
+    Memory(std::slice::Iter<'a, Key>),
+    Disk(DedupMerge),
+}
+
+/// Replayable iterator over deduplicated [`Perm::Gspo`] keys (`[g, s, p, o]`) in strictly
+/// ascending order.
+pub struct SortedKeyIter<'a> {
+    inner: KeyIterInner<'a>,
+}
+
+impl Iterator for SortedKeyIter<'_> {
+    type Item = Result<Key>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            KeyIterInner::Memory(it) => it.next().copied().map(Ok),
+            KeyIterInner::Disk(merge) => merge.next_key().transpose(),
+        }
+    }
+}
+
+impl FusedIterator for SortedKeyIter<'_> {}
+
+/// Replayable iterator over deduplicated `[s, p, o, g]` quads in strictly ascending
+/// [`Perm::Gspo`] order.
+pub struct SortedQuadIter<'a> {
+    inner: SortedKeyIter<'a>,
+}
+
+impl Iterator for SortedQuadIter<'_> {
+    type Item = Result<[Id; 4]>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|r| r.map(|k| Perm::Gspo.to_quad(&k)))
+    }
+}
+
+impl FusedIterator for SortedQuadIter<'_> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{BudgetKind, Error};
+
+    fn make_quad(g: i64, s: i64, p: i64, o: i64) -> [Id; 4] {
+        [
+            Id::from_i64(s).unwrap(),
+            Id::from_i64(p).unwrap(),
+            Id::from_i64(o).unwrap(),
+            Id::from_i64(g).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn empty_spooler_creates_no_temp_dir_and_yields_nothing() {
+        let parent = tempfile::tempdir().unwrap();
+        let spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 4,
+            max_merge_fan_in: 2,
+            temp_dir: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        });
+        assert!(spooler.temp_dir_path().is_none());
+        let runs = spooler.finish().unwrap();
+        assert!(runs.is_empty());
+        assert!(!runs.is_spilled());
+        assert_eq!(runs.exact_len(), Some(0));
+        assert_eq!(runs.run_count(), 0);
+        assert!(runs.temp_dir_path().is_none());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+        let got: Vec<_> = runs.iter().unwrap().collect::<Result<_>>().unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn in_memory_spooler_sorts_dedups_and_replays_without_disk() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 64,
+            max_merge_fan_in: 4,
+            temp_dir: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        });
+        let input = vec![
+            make_quad(2, 10, 1, 5),
+            make_quad(1, 20, 2, 3),
+            make_quad(2, 10, 1, 5),
+            make_quad(1, 5, 1, 9),
+            make_quad(1, 20, 2, 3),
+        ];
+        spooler.push_slice(&input).unwrap();
+        let runs = spooler.finish().unwrap();
+        assert!(!runs.is_spilled());
+        assert_eq!(runs.exact_len(), Some(3));
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        let mut want: Vec<Key> = input.iter().map(|q| Perm::Gspo.to_key(q)).collect();
+        want.sort_unstable();
+        want.dedup();
+        for _ in 0..3 {
+            let got: Vec<Key> = runs.iter_keys().unwrap().collect::<Result<_>>().unwrap();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn multi_run_spilled_compaction_dedups_across_runs_replays_and_cleans_up() {
+        let parent = tempfile::tempdir().unwrap();
+        let g = Id::from_i64(42).unwrap();
+        let mut raw = Vec::new();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        // Generate 3,500 quads with deliberate duplicates spread across different chunks.
+        for i in 0..3_500u64 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let s = Id::from_i64(((x >> 40) % 120) as i64).unwrap();
+            let p = Id::from_i64(((x >> 24) % 12) as i64).unwrap();
+            let o = Id::from_i64(((x >> 8) % 30) as i64).unwrap();
+            raw.push([s, p, o, g]);
+            if i % 7 == 0 {
+                // Cross-run duplicate referencing an earlier quad.
+                raw.push(raw[(i as usize) / 7]);
+            }
+        }
+        let mut want: Vec<Key> = raw.iter().map(|q| Perm::Gspo.to_key(q)).collect();
+        want.sort_unstable();
+        want.dedup();
+
+        for (max_run_quads, max_merge_fan_in) in [(17, 2), (31, 3), (128, 4)] {
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+                max_run_quads,
+                max_merge_fan_in,
+                merge_io_buf_bytes: 4096,
+                max_disk_bytes: None,
+                temp_dir: Some(parent.path().to_path_buf()),
+            });
+            spooler.extend_quads(raw.iter().copied()).unwrap();
+            assert!(spooler.spilled_runs() > 0);
+            let runs = spooler.finish().unwrap();
+            assert!(runs.is_spilled());
+            assert!(runs.run_count() <= max_merge_fan_in);
+            assert!(runs.disk_bytes() > 0);
+            assert!(runs.peak_disk_bytes() >= runs.disk_bytes());
+            assert_eq!(runs.only_graph(), Some(g));
+            assert!(runs.all_in_graph(g));
+            let temp_path = runs.temp_dir_path().unwrap().to_path_buf();
+            assert!(temp_path.is_dir());
+
+            // Replay 3 times and confirm identical strictly ascending deduplicated output.
+            for pass in 0..3 {
+                let got_keys: Vec<Key> = runs.iter_keys().unwrap().collect::<Result<_>>().unwrap();
+                assert_eq!(
+                    got_keys, want,
+                    "pass {pass}, max_run_quads={max_run_quads}, fan_in={max_merge_fan_in}"
+                );
+                let got_quads: Vec<[Id; 4]> = runs.iter().unwrap().collect::<Result<_>>().unwrap();
+                let want_quads: Vec<[Id; 4]> = want.iter().map(|k| Perm::Gspo.to_quad(k)).collect();
+                assert_eq!(got_quads, want_quads);
+            }
+            drop(runs);
+            assert!(
+                !temp_path.exists(),
+                "temp run directory must be deleted on drop"
+            );
+        }
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn disk_budget_and_dropped_spooler_clean_up_temp_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let g = Id::from_i64(7).unwrap();
+        // 1. Dropping an unfinished spooler cleans up spilled run files.
+        let temp_path = {
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+                max_run_quads: 8,
+                max_merge_fan_in: 4,
+                temp_dir: Some(parent.path().to_path_buf()),
+                ..Default::default()
+            });
+            for i in 0..64i64 {
+                spooler
+                    .push([
+                        Id::from_i64(i).unwrap(),
+                        Id::from_i64(1).unwrap(),
+                        Id::from_i64(i * 3).unwrap(),
+                        g,
+                    ])
+                    .unwrap();
+            }
+            let p = spooler.temp_dir_path().unwrap().to_path_buf();
+            assert!(p.is_dir());
+            p
+        };
+        assert!(!temp_path.exists());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        // 2. Exceeding `max_disk_bytes` returns `BudgetExceeded(Spill)` and cleans up on drop.
+        {
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+                max_run_quads: 8,
+                max_merge_fan_in: 4,
+                max_disk_bytes: Some(16),
+                temp_dir: Some(parent.path().to_path_buf()),
+                ..Default::default()
+            });
+            let mut err = None;
+            for i in 0..64i64 {
+                if let Err(e) = spooler.push([
+                    Id::from_i64(i).unwrap(),
+                    Id::from_i64(1).unwrap(),
+                    Id::from_i64(i).unwrap(),
+                    g,
+                ]) {
+                    err = Some(e);
+                    break;
+                }
+            }
+            assert!(
+                matches!(
+                    err,
+                    Some(Error::BudgetExceeded(Budget {
+                        kind: BudgetKind::Spill,
+                        ..
+                    }))
+                ),
+                "expected Spill budget error, got {err:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+
+        // 3. Cancellation during `finish_checked` fails and cleans up temp dir.
+        {
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+                max_run_quads: 8,
+                max_merge_fan_in: 2,
+                temp_dir: Some(parent.path().to_path_buf()),
+                ..Default::default()
+            });
+            for i in 0..40i64 {
+                spooler
+                    .push([
+                        Id::from_i64(i).unwrap(),
+                        Id::from_i64(2).unwrap(),
+                        Id::from_i64(i).unwrap(),
+                        g,
+                    ])
+                    .unwrap();
+            }
+            let res = spooler.finish_checked(|| Err(Error::Cancelled));
+            assert!(matches!(res, Err(Error::Cancelled)));
+        }
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn failed_spill_poisons_spooler_and_rejects_subsequent_push_and_finish() {
+        let parent = tempfile::tempdir().unwrap();
+        let g = Id::from_i64(9).unwrap();
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 8,
+            max_merge_fan_in: 4,
+            max_disk_bytes: Some(16),
+            temp_dir: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        });
+        let mut spill_err = None;
+        for i in 0..32i64 {
+            if let Err(e) = spooler.push([
+                Id::from_i64(i).unwrap(),
+                Id::from_i64(1).unwrap(),
+                Id::from_i64(i * 7).unwrap(),
+                g,
+            ]) {
+                spill_err = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(
+            spill_err,
+            Some(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::Spill,
+                ..
+            }))
+        ));
+        assert!(spooler.is_poisoned());
+        assert_eq!(spooler.buffered_quads(), 0);
+
+        // Subsequent push, push_checked, push_slice, extend_quads, and finish must all fail.
+        let extra = [
+            Id::from_i64(999).unwrap(),
+            Id::from_i64(1).unwrap(),
+            Id::from_i64(999).unwrap(),
+            g,
+        ];
+        assert!(matches!(spooler.push(extra), Err(Error::Invalid(_))));
+        assert!(matches!(
+            spooler.push_checked(extra, || Ok(())),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            spooler.push_slice(&[extra]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            spooler.extend_quads([extra]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(spooler.finish(), Err(Error::Invalid(_))));
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn push_checked_and_extend_quads_checked_poll_cancellation_during_compaction() {
+        use std::sync::atomic::AtomicUsize;
+
+        let parent = tempfile::tempdir().unwrap();
+        let g = Id::from_i64(11).unwrap();
+        let calls = AtomicUsize::new(0);
+        // Allow the first two pre-spill checks (batch 1 and batch 2) and cancel on the
+        // third check, which is polled inside `compact_full_levels` during compaction.
+        let check = || {
+            let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if n >= 3 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 9_000,
+            max_merge_fan_in: 2,
+            temp_dir: Some(parent.path().to_path_buf()),
+            ..Default::default()
+        });
+        let first_batch: Vec<[Id; 4]> = (0..9_000i64)
+            .map(|i| {
+                [
+                    Id::from_i64(i).unwrap(),
+                    Id::from_i64(1).unwrap(),
+                    Id::from_i64(i).unwrap(),
+                    g,
+                ]
+            })
+            .collect();
+        spooler.extend_quads_checked(first_batch, check).unwrap();
+        assert_eq!(spooler.spilled_runs(), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let second_batch: Vec<[Id; 4]> = (9_000..18_000i64)
+            .map(|i| {
+                [
+                    Id::from_i64(i).unwrap(),
+                    Id::from_i64(1).unwrap(),
+                    Id::from_i64(i).unwrap(),
+                    g,
+                ]
+            })
+            .collect();
+        let err = spooler
+            .extend_quads_checked(second_batch, check)
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        assert!(calls.load(Ordering::Relaxed) >= 3);
+        assert!(spooler.is_poisoned());
+        assert!(matches!(spooler.finish(), Err(Error::Invalid(_))));
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+}

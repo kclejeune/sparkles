@@ -26,8 +26,14 @@ mod codec;
 pub mod correlations;
 mod hotkeys;
 mod iostat;
+pub mod quad_runs;
 mod runs;
 mod vocabmerge;
+
+pub use quad_runs::{
+    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
+    SortedKeyIter, SortedQuadIter, SortedQuadRuns, SortedQuadSpooler,
+};
 
 use crate::error::{Error, Result};
 use crate::id::{self, Id, Tag};

@@ -9,7 +9,7 @@
 //! third of their 32 bytes with LZ4.
 
 use super::codec;
-use crate::error::{Error, Result};
+use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::index::{Key, decode_varints_strided, encode_deltas};
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -23,7 +23,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::Scope;
 
 /// Keys per block of a run file.
-const RUN_BLOCK: usize = 32 * 1024;
+pub(super) const RUN_BLOCK: usize = 32 * 1024;
 /// Blocks a sorted run encodes in parallel before it writes them.
 pub(super) const ENCODE_GROUP: usize = 64;
 /// Decoded blocks a reader thread keeps ahead of the merge.
@@ -36,7 +36,20 @@ const HEADER: usize = 20;
 /// Up to `group` blocks are encoded in parallel and held until they are written. A sorted
 /// run takes [`ENCODE_GROUP`], because it is written while nothing else runs.
 pub(super) fn write_run(path: &Path, keys: &[Key], group: usize) -> Result<u64> {
-    write_blocks(path, keys.len(), group, |r| encode_block(&keys[r]))
+    write_run_bounded(path, keys, group, None)
+}
+
+/// Write keys as a sorted run file, enforcing an optional `(already_used, limit)` spill
+/// disk byte cap before writing each encoded block.
+pub(super) fn write_run_bounded(
+    path: &Path,
+    keys: &[Key],
+    group: usize,
+    disk_budget: Option<(u64, u64)>,
+) -> Result<u64> {
+    write_blocks(path, keys.len(), group, disk_budget, |r| {
+        encode_block(&keys[r])
+    })
 }
 
 /// Write a run file of `len` keys whose blocks `fill` produces: it puts the keys of a
@@ -53,7 +66,7 @@ pub(super) fn write_run_from(
     group: usize,
     fill: impl Fn(Range<usize>, &mut Vec<Key>) + Sync,
 ) -> Result<u64> {
-    write_blocks(path, len, group, |r| {
+    write_blocks(path, len, group, None, |r| {
         let mut keys = Vec::with_capacity(r.len());
         fill(r, &mut keys);
         encode_block(&keys)
@@ -65,10 +78,11 @@ fn write_blocks(
     path: &Path,
     len: usize,
     group: usize,
+    disk_budget: Option<(u64, u64)>,
     encode: impl Fn(Range<usize>) -> Result<Vec<u8>> + Sync,
 ) -> Result<u64> {
     let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    let mut n = 0;
+    let mut n = 0u64;
     let step = RUN_BLOCK * group.max(1);
     for start in (0..len).step_by(step) {
         let end = (start + step).min(len);
@@ -79,12 +93,95 @@ fn write_blocks(
             .map(|b| encode(b..(b + RUN_BLOCK).min(end)))
             .collect::<Result<_>>()?;
         for b in blocks {
+            let next = n.saturating_add(b.len() as u64);
+            if let Some((base_used, limit)) = disk_budget {
+                let requested = base_used.saturating_add(next);
+                if requested > limit {
+                    return Err(Error::BudgetExceeded(Budget {
+                        kind: BudgetKind::Spill,
+                        limit,
+                        requested,
+                    }));
+                }
+            }
             w.write_all(&b)?;
-            n += b.len() as u64;
+            n = next;
         }
     }
     w.flush()?;
     Ok(n)
+}
+
+/// Streams sorted keys into a run file one [`RUN_BLOCK`] at a time with bounded memory.
+pub(super) struct RunWriter {
+    w: BufWriter<File>,
+    block: Vec<Key>,
+    bytes: u64,
+    keys: u64,
+    disk_budget: Option<(u64, u64)>,
+}
+
+impl RunWriter {
+    pub(super) fn create(
+        path: &Path,
+        io_buf_bytes: usize,
+        disk_budget: Option<(u64, u64)>,
+    ) -> Result<Self> {
+        Ok(Self {
+            w: BufWriter::with_capacity(io_buf_bytes.max(4096), File::create(path)?),
+            block: Vec::new(),
+            bytes: 0,
+            keys: 0,
+            disk_budget,
+        })
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, key: Key) -> Result<()> {
+        if self.block.len() == self.block.capacity() && self.block.capacity() < RUN_BLOCK {
+            let next = self
+                .block
+                .capacity()
+                .saturating_mul(2)
+                .clamp(1024, RUN_BLOCK);
+            self.block.reserve_exact(next - self.block.len());
+        }
+        self.block.push(key);
+        self.keys += 1;
+        if self.block.len() >= RUN_BLOCK {
+            self.flush_block()?;
+        }
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        if self.block.is_empty() {
+            return Ok(());
+        }
+        let encoded = encode_block(&self.block)?;
+        let next = self.bytes.saturating_add(encoded.len() as u64);
+        if let Some((base_used, limit)) = self.disk_budget {
+            let requested = base_used.saturating_add(next);
+            if requested > limit {
+                return Err(Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::Spill,
+                    limit,
+                    requested,
+                }));
+            }
+        }
+        self.w.write_all(&encoded)?;
+        self.bytes = next;
+        self.block.clear();
+        Ok(())
+    }
+
+    /// Flush any trailing keys and return `(bytes_written, keys_written)`.
+    pub(super) fn finish(mut self) -> Result<(u64, u64)> {
+        self.flush_block()?;
+        self.w.flush()?;
+        Ok((self.bytes, self.keys))
+    }
 }
 
 /// One block of a run file. Its buffer is allocated at its final size, because a group of
@@ -134,21 +231,53 @@ pub(super) struct RunReader {
     buf: Vec<u8>,
     /// a decompressed column
     raw: Vec<u8>,
+    /// optional exact total row count expected across the entire run file
+    expected_len: Option<u64>,
+    /// total rows decoded so far
+    decoded: u64,
 }
 
 impl RunReader {
     pub(super) fn open(path: &Path) -> Result<RunReader> {
+        Self::open_with_capacity(path, 1 << 20)
+    }
+
+    pub(super) fn open_with_capacity(path: &Path, io_buf_bytes: usize) -> Result<RunReader> {
+        Self::open_with_expected_len(path, io_buf_bytes, None)
+    }
+
+    pub(super) fn open_with_expected_len(
+        path: &Path,
+        io_buf_bytes: usize,
+        expected_len: Option<u64>,
+    ) -> Result<RunReader> {
         Ok(RunReader {
-            r: BufReader::with_capacity(1 << 20, File::open(path)?),
+            r: BufReader::with_capacity(io_buf_bytes.max(4096), File::open(path)?),
             buf: Vec::new(),
             raw: Vec::new(),
+            expected_len,
+            decoded: 0,
         })
     }
 
-    /// The next block's keys, `None` at the end of the file.
-    pub(super) fn next_block(&mut self) -> Result<Option<Vec<Key>>> {
+    /// Decode the next block's keys into `keys`, reusing its allocation. Returns `false`
+    /// at the end of the file.
+    pub(super) fn next_block_into(&mut self, keys: &mut Vec<Key>) -> Result<bool> {
         if self.r.fill_buf()?.is_empty() {
-            return Ok(None);
+            keys.clear();
+            if let Some(expected) = self.expected_len
+                && self.decoded != expected
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "truncated run file: decoded {} of {expected} rows",
+                        self.decoded
+                    ),
+                )
+                .into());
+            }
+            return Ok(false);
         }
         let mut head = [0u8; HEADER];
         self.r.read_exact(&mut head)?;
@@ -157,13 +286,45 @@ impl RunReader {
         if rows == 0 || rows > RUN_BLOCK {
             return Err(Error::Corrupt(format!("run block of {rows} rows")));
         }
-        let mut keys = vec![[0u64; 4]; rows];
-        for c in 0..4 {
-            self.buf.resize(u32_at(4 + 4 * c), 0);
-            self.r.read_exact(&mut self.buf)?;
-            decode_column(&self.buf, c, &mut keys, &mut self.raw)?;
+        let next_decoded = self.decoded.saturating_add(rows as u64);
+        if let Some(expected) = self.expected_len
+            && next_decoded > expected
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt run file: decoded {next_decoded} rows, expected {expected}"),
+            )
+            .into());
         }
-        Ok(Some(keys))
+        let max_col_bytes =
+            4usize.saturating_add(codec::max_compressed_size(rows.saturating_mul(10)));
+        keys.clear();
+        keys.resize(rows, [0u64; 4]);
+        for c in 0..4 {
+            let col_len = u32_at(4 + 4 * c);
+            if col_len < 4 || col_len > max_col_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt run block column {c} length {col_len} (max {max_col_bytes})"),
+                )
+                .into());
+            }
+            self.buf.resize(col_len, 0);
+            self.r.read_exact(&mut self.buf)?;
+            decode_column(&self.buf, c, keys, &mut self.raw)?;
+        }
+        self.decoded = next_decoded;
+        Ok(true)
+    }
+
+    /// The next block's keys, `None` at the end of the file.
+    pub(super) fn next_block(&mut self) -> Result<Option<Vec<Key>>> {
+        let mut keys = Vec::new();
+        if self.next_block_into(&mut keys)? {
+            Ok(Some(keys))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -184,8 +345,22 @@ pub(super) struct Cursor {
 impl Cursor {
     /// A run decoded in the thread that reads it.
     pub(super) fn inline(path: &Path) -> Result<Cursor> {
+        Self::inline_with_expected_len(path, 1 << 20, None)
+    }
+
+    /// A run decoded in the thread that reads it, using a bounded I/O read buffer and
+    /// verifying exact decoded row count when `expected_len` is provided.
+    pub(super) fn inline_with_expected_len(
+        path: &Path,
+        io_buf_bytes: usize,
+        expected_len: Option<u64>,
+    ) -> Result<Cursor> {
         Ok(Cursor {
-            src: Source::Inline(RunReader::open(path)?),
+            src: Source::Inline(RunReader::open_with_expected_len(
+                path,
+                io_buf_bytes,
+                expected_len,
+            )?),
             block: Vec::new(),
             pos: 0,
         })
@@ -226,25 +401,24 @@ impl Cursor {
     }
 
     #[inline]
-    fn next(&mut self) -> Result<Option<Key>> {
+    pub(super) fn next(&mut self) -> Result<Option<Key>> {
         while self.pos == self.block.len() {
-            let b = match &mut self.src {
-                Source::Inline(r) => r.next_block()?,
+            let has_block = match &mut self.src {
+                Source::Inline(r) => r.next_block_into(&mut self.block)?,
                 Source::Thread(rx) => match rx.recv() {
-                    Ok(b) => Some(b?),
-                    Err(_) => None,
+                    Ok(b) => {
+                        self.block = b?;
+                        true
+                    }
+                    Err(_) => false,
                 },
             };
-            match b {
-                Some(b) => {
-                    self.block = b;
-                    self.pos = 0;
-                }
-                None => {
-                    self.block = Vec::new();
-                    self.pos = 0;
-                    return Ok(None);
-                }
+            if has_block {
+                self.pos = 0;
+            } else {
+                self.block = Vec::new();
+                self.pos = 0;
+                return Ok(None);
             }
         }
         let k = self.block[self.pos];
@@ -282,7 +456,7 @@ pub(super) fn merge(cursors: &mut [Cursor], mut out: impl FnMut(Key) -> Result<(
 }
 
 /// Groups of at least this many keys are sorted in parallel.
-const PAR_SORT_MIN: usize = 1 << 16;
+pub(super) const PAR_SORT_MIN: usize = 1 << 16;
 
 /// Sorts the keys of each run of equal first columns, which arrive in first-column order:
 /// a permutation sorted on the same first column as the input, by the other columns.
@@ -568,6 +742,99 @@ mod tests {
             let result = decode_column(&frame(byte), 2, &mut keys, &mut raw);
             assert!(matches!(result, Err(Error::Corrupt(_))), "byte {byte:#x}");
         }
+    }
+
+    #[test]
+    fn run_reader_verifies_exact_expected_row_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi-block.bin");
+        let total = RUN_BLOCK + 17;
+        let keys: Vec<Key> = (0..total as u64).map(|i| [1, i, 2, i * 3]).collect();
+        let block1_len = encode_block(&keys[..RUN_BLOCK]).unwrap().len() as u64;
+        let full_bytes = write_run(&path, &keys, 1).unwrap();
+        assert!(full_bytes > block1_len);
+
+        // Exact expected length succeeds.
+        let mut cursor = Cursor::inline_with_expected_len(&path, 4096, Some(total as u64)).unwrap();
+        let mut seen = 0u64;
+        while cursor.next().unwrap().is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, total as u64);
+
+        // Extra rows beyond expected_len fail with InvalidData.
+        let mut cursor =
+            Cursor::inline_with_expected_len(&path, 4096, Some(RUN_BLOCK as u64)).unwrap();
+        let mut err = None;
+        loop {
+            match cursor.next() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(err, Some(Error::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData on extra rows, got {err:?}"
+        );
+
+        // Truncate right at the block-1 boundary: EOF before expected_len must fail with UnexpectedEof.
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(block1_len).unwrap();
+        drop(f);
+
+        let mut cursor = Cursor::inline_with_expected_len(&path, 4096, Some(total as u64)).unwrap();
+        let mut seen = 0u64;
+        let mut err = None;
+        loop {
+            match cursor.next() {
+                Ok(Some(_)) => seen += 1,
+                Ok(None) => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen, RUN_BLOCK as u64);
+        assert!(
+            matches!(err, Some(Error::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected UnexpectedEof on block-boundary truncation, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn run_reader_rejects_corrupted_huge_column_length_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge-col.bin");
+        // Valid row count (4) with absurd column-0 length (u32::MAX) and zero payload bytes.
+        let mut head = [0u8; HEADER];
+        head[0..4].copy_from_slice(&4u32.to_le_bytes());
+        head[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        head[8..12].copy_from_slice(&4u32.to_le_bytes());
+        head[12..16].copy_from_slice(&4u32.to_le_bytes());
+        head[16..20].copy_from_slice(&4u32.to_le_bytes());
+        std::fs::write(&path, head).unwrap();
+
+        let mut reader = RunReader::open(&path).unwrap();
+        let err = reader.next_block().unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData on huge column length, got {err:?}"
+        );
+
+        // Too-small column length (< 4 bytes) is also rejected with InvalidData.
+        head[4..8].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(&path, head).unwrap();
+        let mut reader = RunReader::open(&path).unwrap();
+        let err = reader.next_block().unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData on undersized column length, got {err:?}"
+        );
     }
 
     /// A measurement of the delta coding of run blocks and index columns, not a check.

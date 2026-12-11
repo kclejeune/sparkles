@@ -53,6 +53,19 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// Strict upper bound on the byte length produced by [`compress`] for an input of at most
+/// `raw_len` bytes.
+pub(super) fn max_compressed_size(raw_len: usize) -> usize {
+    #[cfg(feature = "zstd")]
+    {
+        zstd::zstd_safe::compress_bound(raw_len)
+    }
+    #[cfg(not(feature = "zstd"))]
+    {
+        lz4_flex::block::get_maximum_output_size(raw_len)
+    }
+}
+
 /// Decompress a block of `len` bytes into `out`. Each thread keeps one zstd context.
 /// `what` names the file in an error.
 pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str) -> Result<()> {

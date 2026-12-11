@@ -17,6 +17,8 @@ mod branch_ops_tests;
 #[cfg(test)]
 mod branch_tests;
 mod branching;
+#[cfg(test)]
+mod bulk_runs_tests;
 pub mod caches;
 #[cfg(test)]
 mod change_request_tests;
@@ -41,6 +43,10 @@ pub use control_store::{ControlOwner, ControlStamp, ControlWrite};
 #[cfg(test)]
 mod compaction_tests;
 pub(crate) mod configuration_history;
+pub use crate::builder::{
+    DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS, DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions,
+    SortedKeyIter, SortedQuadIter, SortedQuadRuns, SortedQuadSpooler,
+};
 pub use bound_read_source::{BoundReadSource, PreparedTxnView, ScopedQueryResult};
 mod evidence_view;
 pub use evidence_view::BoundEvidenceView;
@@ -3180,14 +3186,415 @@ struct BulkCommit<'a> {
 /// Transaction log slice and write options passed into a bulk generation rebuild.
 type RebuildCheck<'a> = (Option<&'a [(u8, [Id; 4])]>, &'a crate::guard::WriteOptions);
 
+/// Exact diff counts produced by merge-scanning a [`SortedQuadRuns`] against an existing
+/// named graph in [`Perm::Gspo`] order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphReplaceDiff {
+    /// Distinct quads in the target graph before replacement.
+    pub old_count: u64,
+    /// Distinct quads in the replacement run set.
+    pub new_count: u64,
+    /// Quads present in the replacement and absent from the existing graph.
+    pub added: u64,
+    /// Quads present in the existing graph and absent from the replacement.
+    pub removed: u64,
+}
+
+/// Execution path chosen by [`WriteTxn::replace_graph_runs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphReplacePath {
+    /// Existing graph already matched the replacement (`added == 0 && removed == 0`).
+    NoOp,
+    /// Small delta applied via exact per-quad WAL deletes and inserts.
+    WalDelta,
+    /// Large change staged for atomic single-generation rebuild without materializing
+    /// `Vec<[Id; 4]>` in RAM.
+    BulkRebuild,
+}
+
+/// Result of [`WriteTxn::replace_graph_runs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphReplaceOutcome {
+    /// Distinct quads in the target graph before replacement.
+    pub old_count: u64,
+    /// Distinct quads in the replacement run set.
+    pub new_count: u64,
+    /// Quads added to the target graph.
+    pub added: u64,
+    /// Quads removed from the target graph.
+    pub removed: u64,
+    /// Path chosen to apply the replacement.
+    pub path: GraphReplacePath,
+}
+
+impl Snapshot {
+    /// Merge-scan `runs` against `graph` in [`Perm::Gspo`] order to compute exact
+    /// `(old_count, new_count, added, removed)` counts without materializing either side.
+    pub fn diff_graph_runs(&self, graph: Id, runs: &SortedQuadRuns) -> Result<GraphReplaceDiff> {
+        self.diff_graph_runs_checked(graph, runs, || Ok(()))
+    }
+
+    /// Like [`diff_graph_runs`](Self::diff_graph_runs), invoking `check` periodically to
+    /// enforce cancellation or deadlines during the scan.
+    pub fn diff_graph_runs_checked(
+        &self,
+        graph: Id,
+        runs: &SortedQuadRuns,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<GraphReplaceDiff> {
+        if !runs.all_in_graph(graph) {
+            return Err(Error::invalid(
+                "diff_graph_runs quads must all belong to the target graph",
+            ));
+        }
+        check()?;
+        let old_count = self.count(Perm::Gspo, &[graph.0])?;
+        if runs.is_empty() {
+            return Ok(GraphReplaceDiff {
+                old_count,
+                new_count: 0,
+                added: 0,
+                removed: old_count,
+            });
+        }
+        if old_count == 0 {
+            let new_count = match runs.exact_len() {
+                Some(n) => n,
+                None => {
+                    let mut n = 0u64;
+                    let mut since_check = 0usize;
+                    for k in runs.iter_keys()? {
+                        let _ = k?;
+                        n += 1;
+                        since_check += 1;
+                        if since_check >= 16_384 {
+                            since_check = 0;
+                            check()?;
+                        }
+                    }
+                    runs.set_exact_len(n);
+                    n
+                }
+            };
+            return Ok(GraphReplaceDiff {
+                old_count: 0,
+                new_count,
+                added: new_count,
+                removed: 0,
+            });
+        }
+        let mut new_iter = runs.iter_keys()?;
+        let mut new_seen = 0u64;
+        let mut next_new = match new_iter.next().transpose()? {
+            Some(k) => {
+                new_seen += 1;
+                Some(k)
+            }
+            None => None,
+        };
+        let mut old_scanned = 0u64;
+        let mut overlap = 0u64;
+        let mut since_check = 0usize;
+        self.scan_checked(Perm::Gspo, &[graph.0], &check, |chunk| {
+            let mut visit_old = |old_k: Key| -> Result<()> {
+                old_scanned += 1;
+                since_check += 1;
+                if since_check >= 16_384 {
+                    since_check = 0;
+                    check()?;
+                }
+                while let Some(nk) = next_new {
+                    if nk < old_k {
+                        since_check += 1;
+                        if since_check >= 16_384 {
+                            since_check = 0;
+                            check()?;
+                        }
+                        next_new = match new_iter.next().transpose()? {
+                            Some(k) => {
+                                new_seen += 1;
+                                Some(k)
+                            }
+                            None => None,
+                        };
+                    } else if nk == old_k {
+                        overlap += 1;
+                        next_new = match new_iter.next().transpose()? {
+                            Some(k) => {
+                                new_seen += 1;
+                                Some(k)
+                            }
+                            None => None,
+                        };
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(())
+            };
+            match chunk {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        visit_old([b.cols[0][i], b.cols[1][i], b.cols[2][i], b.cols[3][i]])?;
+                    }
+                }
+                Chunk::Row(k) => {
+                    visit_old(k)?;
+                }
+            }
+            Ok(true)
+        })?;
+        let new_count = if let Some(exact) = runs.exact_len() {
+            exact
+        } else {
+            while new_iter.next().transpose()?.is_some() {
+                new_seen += 1;
+                since_check += 1;
+                if since_check >= 16_384 {
+                    since_check = 0;
+                    check()?;
+                }
+            }
+            runs.set_exact_len(new_seen);
+            new_seen
+        };
+        Ok(GraphReplaceDiff {
+            old_count: old_scanned,
+            new_count,
+            added: new_count - overlap,
+            removed: old_scanned - overlap,
+        })
+    }
+}
+
+/// Streaming deduplicated `Perm::Gspo` key iterator merging two optional staged
+/// [`SortedQuadRuns`] sources.
+struct StagedGraphKeyIter<'a> {
+    bulk: Option<SortedKeyIter<'a>>,
+    next_bulk: Option<Key>,
+    runs: Option<SortedKeyIter<'a>>,
+    next_run: Option<Key>,
+}
+
+impl<'a> StagedGraphKeyIter<'a> {
+    fn new(
+        bulk_runs: Option<&'a SortedQuadRuns>,
+        runs: Option<&'a SortedQuadRuns>,
+    ) -> Result<Self> {
+        let mut bulk_iter = match bulk_runs {
+            Some(r) => Some(r.iter_keys()?),
+            None => None,
+        };
+        let next_bulk = match bulk_iter.as_mut() {
+            Some(it) => it.next().transpose()?,
+            None => None,
+        };
+        let mut iter = match runs {
+            Some(r) => Some(r.iter_keys()?),
+            None => None,
+        };
+        let next_run = match iter.as_mut() {
+            Some(it) => it.next().transpose()?,
+            None => None,
+        };
+        Ok(Self {
+            bulk: bulk_iter,
+            next_bulk,
+            runs: iter,
+            next_run,
+        })
+    }
+
+    #[inline]
+    fn next_key(&mut self) -> Result<Option<Key>> {
+        match (self.next_bulk, self.next_run) {
+            (Some(bk), Some(rk)) => {
+                if bk < rk {
+                    self.next_bulk = self
+                        .bulk
+                        .as_mut()
+                        .expect("bulk iter present when next_bulk is Some")
+                        .next()
+                        .transpose()?;
+                    Ok(Some(bk))
+                } else if bk > rk {
+                    self.next_run = self
+                        .runs
+                        .as_mut()
+                        .expect("runs present when next_run is Some")
+                        .next()
+                        .transpose()?;
+                    Ok(Some(rk))
+                } else {
+                    self.next_bulk = self
+                        .bulk
+                        .as_mut()
+                        .expect("bulk iter present when next_bulk is Some")
+                        .next()
+                        .transpose()?;
+                    self.next_run = self
+                        .runs
+                        .as_mut()
+                        .expect("runs present when next_run is Some")
+                        .next()
+                        .transpose()?;
+                    Ok(Some(bk))
+                }
+            }
+            (Some(bk), None) => {
+                self.next_bulk = self
+                    .bulk
+                    .as_mut()
+                    .expect("bulk iter present when next_bulk is Some")
+                    .next()
+                    .transpose()?;
+                Ok(Some(bk))
+            }
+            (None, Some(rk)) => {
+                self.next_run = self
+                    .runs
+                    .as_mut()
+                    .expect("runs present when next_run is Some")
+                    .next()
+                    .transpose()?;
+                Ok(Some(rk))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+}
+
+fn count_runs_checked(runs: &SortedQuadRuns, check: &impl Fn() -> Result<()>) -> Result<u64> {
+    if let Some(n) = runs.exact_len() {
+        return Ok(n);
+    }
+    let mut n = 0u64;
+    let mut since_check = 0usize;
+    for k in runs.iter_keys()? {
+        let _ = k?;
+        n += 1;
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            check()?;
+        }
+    }
+    runs.set_exact_len(n);
+    Ok(n)
+}
+
+/// Merge-scan a transaction's currently staged replacement for a dropped graph
+/// (optional spooled `old_bulk_runs` plus optional `old_runs`) against `new_runs` in
+/// ascending [`Perm::Gspo`] order without materializing either run set.
+fn diff_staged_runs_checked(
+    old_bulk_runs: Option<&SortedQuadRuns>,
+    old_runs: Option<&SortedQuadRuns>,
+    new_runs: &SortedQuadRuns,
+    check: impl Fn() -> Result<()>,
+) -> Result<GraphReplaceDiff> {
+    check()?;
+    let old_bulk_empty = old_bulk_runs.is_none_or(SortedQuadRuns::is_empty);
+    let old_runs_empty = old_runs.is_none_or(SortedQuadRuns::is_empty);
+    if old_bulk_empty && old_runs_empty {
+        if new_runs.is_empty() {
+            return Ok(GraphReplaceDiff {
+                old_count: 0,
+                new_count: 0,
+                added: 0,
+                removed: 0,
+            });
+        }
+        let new_count = count_runs_checked(new_runs, &check)?;
+        return Ok(GraphReplaceDiff {
+            old_count: 0,
+            new_count,
+            added: new_count,
+            removed: 0,
+        });
+    }
+    if new_runs.is_empty() && old_bulk_empty {
+        let old_count = match old_runs {
+            Some(r) => count_runs_checked(r, &check)?,
+            None => 0,
+        };
+        return Ok(GraphReplaceDiff {
+            old_count,
+            new_count: 0,
+            added: 0,
+            removed: old_count,
+        });
+    }
+    let mut old_iter = StagedGraphKeyIter::new(old_bulk_runs, old_runs)?;
+    let mut new_iter = new_runs.iter_keys()?;
+    let mut next_old = old_iter.next_key()?;
+    let mut next_new = new_iter.next().transpose()?;
+    let mut old_count = 0u64;
+    let mut new_count = 0u64;
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    let mut since_check = 0usize;
+    loop {
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            check()?;
+        }
+        match (next_old, next_new) {
+            (Some(ok), Some(nk)) => {
+                if ok < nk {
+                    old_count += 1;
+                    removed += 1;
+                    next_old = old_iter.next_key()?;
+                } else if ok == nk {
+                    old_count += 1;
+                    new_count += 1;
+                    next_old = old_iter.next_key()?;
+                    next_new = new_iter.next().transpose()?;
+                } else {
+                    new_count += 1;
+                    added += 1;
+                    next_new = new_iter.next().transpose()?;
+                }
+            }
+            (Some(_), None) => {
+                old_count += 1;
+                removed += 1;
+                next_old = old_iter.next_key()?;
+            }
+            (None, Some(_)) => {
+                new_count += 1;
+                added += 1;
+                next_new = new_iter.next().transpose()?;
+            }
+            (None, None) => break,
+        }
+    }
+    if old_bulk_empty && let Some(r) = old_runs {
+        r.set_exact_len(old_count);
+    }
+    new_runs.set_exact_len(new_count);
+    Ok(GraphReplaceDiff {
+        old_count,
+        new_count,
+        added,
+        removed,
+    })
+}
+
 /// What [`Store::build_generation_classified`] builds a bulk commit's generation from.
 struct GenerationInput<'a> {
     extra: &'a [Source],
     extra_quads: Vec<[Id; 4]>,
+    /// Replayable bounded sorted-run sets streamed directly into [`write_snapshot_with_runs`].
+    extra_runs: Vec<SortedQuadRuns>,
     /// Keep `extra_quads` alive after `write_snapshot` for post-build consumers (dry-run
     /// preview, write guard, or bounded changelog). When false, `extra_quads` is dropped
     /// before `Builder::finish` so bulk staging memory does not overlap generation rebuild.
     keep_extra_after_write: bool,
+    /// Keep disk-backed `extra_runs` handles alive (without materializing `Vec<[Id; 4]>`)
+    /// so bounded changelog recording can replay them directly if under `change_cap`.
+    keep_runs_after_write: bool,
     drop_graphs: &'a [Id],
     /// every row of the snapshot is dropped, so none is read ([`BulkCommit::drop_all`])
     drop_all: bool,
@@ -3209,6 +3616,11 @@ struct BuiltGeneration {
     sourced: Option<Vec<QuadKey>>,
     /// `extra_quads` retained when `keep_extra_after_write` was true, otherwise empty
     retained_extra: Vec<[Id; 4]>,
+    /// replayable bounded `SortedQuadRuns` retained for direct changelog streaming when
+    /// `keep_runs_after_write` was true and total runs stayed within `change_cap`
+    retained_runs: Vec<SortedQuadRuns>,
+    /// whether streaming `extra_runs` overflowed `change_cap`
+    extra_over_cap: bool,
     /// the quads the sources gave, duplicates included
     parsed: u64,
 }
@@ -3229,6 +3641,8 @@ struct BulkPublish<'a, 'h> {
     dry: Option<crate::preview::DryRun>,
     change_cap: Option<u64>,
     extra_over_cap: bool,
+    /// whether bounded `SortedQuadRuns` contributed to the generation
+    has_extra_runs: bool,
     drop_graphs: &'a [Id],
     prior_dropped: Option<Vec<[Id; 4]>>,
 }
@@ -8752,6 +9166,8 @@ impl Store {
             idle_group,
             log: Vec::new(),
             bulk: Vec::new(),
+            bulk_runs: Vec::new(),
+            bulk_runs_rev: 0,
             bulk_drop_graphs: Vec::new(),
             bulk_drop_set: Default::default(),
             bulk_index: None,
@@ -9038,7 +9454,16 @@ impl Store {
             };
             let check = (None, o);
             Ok(self
-                .rebuild_locked_classified(&mut w, &snap, sources, Vec::new(), &[], bulk, check)?
+                .rebuild_locked_classified(
+                    &mut w,
+                    &snap,
+                    sources,
+                    Vec::new(),
+                    Vec::new(),
+                    &[],
+                    bulk,
+                    check,
+                )?
                 .1)
         } else {
             self.load_transactional(sources, kind, o, hook)
@@ -9553,8 +9978,16 @@ impl Store {
         };
         let check = (None, o);
         // the quads parsed, as a transactional replace counts them
-        let (parsed, receipt, _) =
-            self.rebuild_locked(&mut w, &snap, sources, Vec::new(), &graphs, bulk, check)?;
+        let (parsed, receipt, _) = self.rebuild_locked(
+            &mut w,
+            &snap,
+            sources,
+            Vec::new(),
+            Vec::new(),
+            &graphs,
+            bulk,
+            check,
+        )?;
         Ok((parsed, receipt))
     }
 
@@ -9580,12 +10013,22 @@ impl Store {
         snap: &Snapshot,
         extra: &[Source],
         extra_quads: Vec<[Id; 4]>,
+        extra_runs: Vec<SortedQuadRuns>,
         drop_graphs: &[Id],
         bulk: BulkCommit<'_>,
         check: RebuildCheck<'_>,
     ) -> Result<(u64, Receipt, Arc<Snapshot>)> {
-        self.rebuild_locked_classified(w, snap, extra, extra_quads, drop_graphs, bulk, check)
-            .map_err(SparqlLoadError::into_inner)
+        self.rebuild_locked_classified(
+            w,
+            snap,
+            extra,
+            extra_quads,
+            extra_runs,
+            drop_graphs,
+            bulk,
+            check,
+        )
+        .map_err(SparqlLoadError::into_inner)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9595,6 +10038,7 @@ impl Store {
         snap: &Snapshot,
         extra: &[Source],
         extra_quads: Vec<[Id; 4]>,
+        extra_runs: Vec<SortedQuadRuns>,
         drop_graphs: &[Id],
         mut bulk: BulkCommit<'_>,
         check: RebuildCheck<'_>,
@@ -9671,11 +10115,19 @@ impl Store {
         } else {
             None
         };
-        let extra_over_cap = change_cap.is_some_and(|cap| (extra_quads.len() as u64) > cap);
-        let needs_guard_bulk =
-            drop_graphs.is_empty() && self.guard().is_some() && !o.bypass_validation;
-        let keep_extra_after_write =
-            dry.is_some() || needs_guard_bulk || (change_cap.is_some() && !extra_over_cap);
+        let has_extra_runs = !extra_runs.is_empty();
+        let runs_min_len: u64 = extra_runs.iter().fold(0u64, |acc, r| {
+            acc.saturating_add(r.exact_len().unwrap_or_else(|| r.min_len()))
+        });
+        let mut extra_over_cap = change_cap
+            .is_some_and(|cap| (extra_quads.len() as u64).saturating_add(runs_min_len) > cap);
+        let needs_guard_bulk = drop_graphs.is_empty()
+            && !has_extra_runs
+            && self.guard().is_some()
+            && !o.bypass_validation;
+        let keep_extra_after_write = (dry.is_some() && drop_graphs.is_empty() && !has_extra_runs)
+            || needs_guard_bulk
+            || (change_cap.is_some() && !extra_over_cap);
         // When the bounded changelog is active and graphs are dropped wholesale, collect
         // the dropped rows from `prior` (the committed pre-transaction snapshot) rather
         // than `snap` (`view`), so committed rows deleted earlier in the transaction before
@@ -9686,32 +10138,68 @@ impl Store {
         {
             let mut v = Vec::new();
             let mut over = false;
+            let mut since_check = 0usize;
             for &g in drop_graphs {
                 if over {
                     break;
                 }
+                o.check().map_err(SparqlLoadError::Store)?;
                 prior
-                    .for_each_quad_in(&[g.0], |q| {
-                        if (v.len() as u64) < cap {
-                            v.push(*q);
-                        } else {
-                            over = true;
-                        }
-                        Ok(())
-                    })
+                    .scan_checked(
+                        Perm::Gspo,
+                        &[g.0],
+                        || o.check(),
+                        |chunk| {
+                            let mut push_dropped = |k: &Key| -> Result<bool> {
+                                since_check += 1;
+                                if since_check >= 16_384 {
+                                    since_check = 0;
+                                    o.check()?;
+                                }
+                                if (v.len() as u64) < cap {
+                                    v.push(Perm::Gspo.to_quad(k));
+                                    Ok(true)
+                                } else {
+                                    over = true;
+                                    Ok(false)
+                                }
+                            };
+                            match chunk {
+                                Chunk::Block(b, s, e) => {
+                                    for i in s..e {
+                                        if !push_dropped(&b.key(i))? {
+                                            return Ok(false);
+                                        }
+                                    }
+                                }
+                                Chunk::Row(k) => {
+                                    if !push_dropped(&k)? {
+                                        return Ok(false);
+                                    }
+                                }
+                            }
+                            Ok(true)
+                        },
+                    )
                     .map_err(SparqlLoadError::Store)?;
             }
             if !over {
                 prior_dropped = Some(v);
             }
         }
+        let keep_runs_after_write = has_extra_runs
+            && change_cap.is_some()
+            && !extra_over_cap
+            && (drop_graphs.is_empty() || prior_dropped.is_some());
         let built = self.build_generation_classified(
             w,
             snap,
             GenerationInput {
                 extra,
                 extra_quads,
+                extra_runs,
                 keep_extra_after_write,
+                keep_runs_after_write,
                 drop_graphs,
                 drop_all: bulk.drop_all,
                 fence,
@@ -9719,6 +10207,7 @@ impl Store {
                 opts: o,
             },
         )?;
+        extra_over_cap |= built.extra_over_cap;
         self.publish_bulk_generation(
             w,
             snap,
@@ -9736,6 +10225,7 @@ impl Store {
                 dry,
                 change_cap,
                 extra_over_cap,
+                has_extra_runs,
                 drop_graphs,
                 prior_dropped,
             },
@@ -9764,6 +10254,8 @@ impl Store {
             meta,
             sourced,
             retained_extra,
+            retained_runs,
+            extra_over_cap: _,
             parsed,
         } = built;
         let BulkPublish {
@@ -9778,6 +10270,7 @@ impl Store {
             dry,
             change_cap,
             extra_over_cap,
+            has_extra_runs,
             drop_graphs,
             prior_dropped,
         } = publish;
@@ -9787,10 +10280,12 @@ impl Store {
             prior_dropped
         };
         let changes = match txn_log {
-            Some(log) if drop_graphs.is_empty() => crate::guard::Changes::Rebuilt {
-                log,
-                bulk: &retained_extra,
-            },
+            Some(log) if drop_graphs.is_empty() && !has_extra_runs => {
+                crate::guard::Changes::Rebuilt {
+                    log,
+                    bulk: &retained_extra,
+                }
+            }
             _ => crate::guard::Changes::Unknown,
         };
         let cleanup_dir = |dir: &Path| {
@@ -10215,6 +10710,7 @@ impl Store {
                 view: candidate_view,
                 log: txn_log.unwrap_or(&[]),
                 bulk: &retained_extra,
+                bulk_runs: &retained_runs,
             })
         };
         let change = self.bulk_change(
@@ -10225,6 +10721,8 @@ impl Store {
             &new_snap,
             candidates,
         );
+        // Release any retained disk-backed run files immediately after changelog recording.
+        drop(retained_runs);
         // a new generation needs its own spatial base
         self.rebuild_geo_locked(&mut new_snap, snap);
         // The bulk commit has no change list, so the tail announces no delta, and it
@@ -10315,7 +10813,9 @@ impl Store {
         let GenerationInput {
             extra,
             extra_quads,
+            extra_runs,
             keep_extra_after_write,
+            keep_runs_after_write,
             drop_graphs,
             drop_all,
             fence,
@@ -10352,6 +10852,8 @@ impl Store {
         let interrupt = self.build_interrupt(Some(o.clone()), &dir);
         let mut sourced: Option<Vec<QuadKey>> = None;
         let mut retained_extra: Vec<[Id; 4]> = Vec::new();
+        let mut retained_runs: Vec<SortedQuadRuns> = Vec::new();
+        let mut runs_over_cap = false;
         let mut parsed = 0;
         self.failpoint("bulk-before-build-dir");
         let built = (|| -> std::result::Result<_, SparqlLoadError> {
@@ -10388,7 +10890,10 @@ impl Store {
             // hash rather than by a scan per row.
             let dropped: Option<rustc_hash::FxHashSet<Id>> = (!drop_all && drop_graphs.len() > 16)
                 .then(|| drop_graphs.iter().copied().collect());
-            write_snapshot(
+            let check_interrupt = interrupt
+                .as_ref()
+                .map(|i| i.as_ref() as &(dyn Fn() -> Result<()> + Send + Sync));
+            let runs_total = write_snapshot_with_runs(
                 &builder,
                 snap,
                 drop_all.then_some(&[][..]),
@@ -10399,13 +10904,28 @@ impl Store {
                     })
                 },
                 &extra_quads,
+                &extra_runs,
+                check_interrupt.map(|f| f as &dyn Fn() -> Result<()>),
             )
             .map_err(SparqlLoadError::Store)?;
-            // the set is not needed past the scan of the old rows
+            if let Some(cap) = change_cap
+                && (extra_quads.len() as u64).saturating_add(runs_total) > cap
+            {
+                runs_over_cap = true;
+            }
+            // Release the dropped-graph set before `Builder::finish` allocates sort and
+            // permutation buffers. Keep disk-backed `extra_runs` handles (never a copied
+            // `Vec<[Id; 4]>`) only when bounded changelog recording may replay them directly;
+            // otherwise drop them immediately to reclaim temporary disk space.
             drop(dropped);
+            if keep_runs_after_write && !runs_over_cap {
+                retained_runs = extra_runs;
+            } else {
+                drop(extra_runs);
+            }
             // Release bulk staging memory before `Builder::finish` allocates sort and
             // permutation buffers whenever no post-build consumer needs the raw slice.
-            if keep_extra_after_write {
+            if keep_extra_after_write && !runs_over_cap {
                 retained_extra = extra_quads;
             } else {
                 drop(extra_quads);
@@ -10437,6 +10957,8 @@ impl Store {
                 meta,
                 sourced,
                 retained_extra,
+                retained_runs,
+                extra_over_cap: runs_over_cap,
                 parsed,
             }),
             Err(e) => {
@@ -10726,11 +11248,27 @@ fn write_snapshot(
     builder: &Builder,
     snap: &Snapshot,
     graphs: Option<&[u64]>,
-    mut keep: impl FnMut(&[Id; 4]) -> Result<bool>,
+    keep: impl FnMut(&[Id; 4]) -> Result<bool>,
     extra: &[[Id; 4]],
 ) -> Result<()> {
-    if snap.is_empty() && extra.is_empty() {
-        return Ok(());
+    let _ = write_snapshot_with_runs(builder, snap, graphs, keep, extra, &[], None)?;
+    Ok(())
+}
+
+/// Like [`write_snapshot`], also streaming replayable bounded [`SortedQuadRuns`] directly
+/// into `builder` without materializing a `Vec<[Id; 4]>`, returning the exact total count
+/// of quads streamed across `extra_runs`.
+fn write_snapshot_with_runs(
+    builder: &Builder,
+    snap: &Snapshot,
+    graphs: Option<&[u64]>,
+    mut keep: impl FnMut(&[Id; 4]) -> Result<bool>,
+    extra: &[[Id; 4]],
+    extra_runs: &[SortedQuadRuns],
+    check: Option<&dyn Fn() -> Result<()>>,
+) -> Result<u64> {
+    if snap.is_empty() && extra.is_empty() && extra_runs.iter().all(SortedQuadRuns::is_empty) {
+        return Ok(0);
     }
     let scope = builder.new_scope();
     let mut enc = builder.encoder(scope);
@@ -10755,23 +11293,70 @@ fn write_snapshot(
         };
         enc.push_slots([slot(0), slot(1), slot(2), slot(3)])
     };
-    let mut each = |q: &[Id; 4]| {
+    let poll = || -> Result<()> {
+        if let Some(check) = check {
+            check()?;
+        }
+        Ok(())
+    };
+    let mut since_check = 0usize;
+    let mut each = |q: &[Id; 4]| -> Result<()> {
         #[cfg(test)]
         tests::SNAPSHOT_ROWS_READ.with(|n| n.set(n.get() + 1));
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            poll()?;
+        }
         if keep(q)? { push(q) } else { Ok(()) }
     };
+    let mut scan_prefix = |prefix: &[u64]| -> Result<()> {
+        snap.scan_checked(Perm::Gspo, prefix, poll, |c| {
+            match c {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        each(&Perm::Gspo.to_quad(&b.key(i)))?;
+                    }
+                }
+                Chunk::Row(k) => each(&Perm::Gspo.to_quad(&k))?,
+            }
+            Ok(true)
+        })
+    };
     match graphs {
-        None => snap.for_each_quad(&mut each)?,
+        None => scan_prefix(&[])?,
         Some(gs) => {
             for &g in gs {
-                snap.for_each_quad_in(&[g], &mut each)?;
+                scan_prefix(&[g])?;
             }
         }
     }
     for q in extra {
+        since_check += 1;
+        if since_check >= 16_384 {
+            since_check = 0;
+            poll()?;
+        }
         push(q)?;
     }
-    enc.flush()
+    let mut runs_total = 0u64;
+    for runs in extra_runs {
+        let mut run_count = 0u64;
+        for q in runs.iter()? {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                poll()?;
+            }
+            let q = q?;
+            push(&q)?;
+            run_count += 1;
+        }
+        runs.set_exact_len(run_count);
+        runs_total = runs_total.saturating_add(run_count);
+    }
+    enc.flush()?;
+    Ok(runs_total)
 }
 
 /// Progress callback: (fraction done in `[0, 1]`, message).
@@ -11200,6 +11785,7 @@ pub(super) struct StagedCommitPrefixes<'a> {
 pub(crate) struct TxnMutationMark {
     log_len: usize,
     bulk_len: usize,
+    bulk_runs_rev: u64,
     bulk_drop_graphs_len: usize,
     requested_len: usize,
     dvocab_len: u64,
@@ -11219,6 +11805,10 @@ pub struct WriteTxn<'s> {
     log: Vec<(u8, [Id; 4])>,
     /// large insert batches applied by rebuilding the generation on commit
     bulk: Vec<[Id; 4]>,
+    /// bounded sorted-run replacements staged per graph for streaming rebuild on commit
+    bulk_runs: Vec<(Id, SortedQuadRuns)>,
+    /// monotonic counter bumped on every mutation to `bulk_runs`
+    bulk_runs_rev: u64,
     /// graphs dropped wholesale during a bulk rebuild on commit
     bulk_drop_graphs: Vec<Id>,
     /// `bulk_drop_graphs` as a set, for the per-quad edits of a dropped graph
@@ -11565,8 +12155,10 @@ impl WriteTxn<'_> {
             .text(match &self.base.text {
                 Some(t) if self.is_dirty() => Some(Arc::new(
                     t.with_uncommitted_changes(
-                        (self.bulk.is_empty() && self.bulk_drop_graphs.is_empty())
-                            .then(|| self.base.clone()),
+                        (self.bulk.is_empty()
+                            && self.bulk_runs.is_empty()
+                            && self.bulk_drop_graphs.is_empty())
+                        .then(|| self.base.clone()),
                     ),
                 )),
                 t => t.clone(),
@@ -11607,6 +12199,7 @@ impl WriteTxn<'_> {
         TxnMutationMark {
             log_len: self.log.len(),
             bulk_len: self.bulk.len(),
+            bulk_runs_rev: self.bulk_runs_rev,
             bulk_drop_graphs_len: self.bulk_drop_graphs.len(),
             requested_len: self.requested.as_ref().map_or(0, Vec::len),
             dvocab_len: self.base.generation.dvocab.len(),
@@ -11846,6 +12439,11 @@ impl WriteTxn<'_> {
     }
 
     pub fn contains(&self, q: &[Id; 4]) -> Result<bool> {
+        if self.has_bulk_runs_for(q[3]) {
+            return Err(Error::invalid(
+                "cannot query per-quad membership on a graph staged via replace_graph_runs before commit",
+            ));
+        }
         if self.bulk_drop_set.contains(&q[3]) {
             return Ok(match &self.bulk_index {
                 Some(index) => index.contains_key(q),
@@ -11899,6 +12497,11 @@ impl WriteTxn<'_> {
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
         }
+        if self.has_bulk_runs_for(q[3]) {
+            return Err(Error::invalid(
+                "cannot apply per-quad insert on a graph staged via replace_graph_runs before commit",
+            ));
+        }
         if self.bulk_drop_set.contains(&q[3]) {
             // building the index may remove repeats, so the position is read after it
             if self.bulk_index().contains_key(&q) {
@@ -11938,6 +12541,11 @@ impl WriteTxn<'_> {
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
         }
+        if self.has_bulk_runs_for(q[3]) {
+            return Err(Error::invalid(
+                "cannot apply per-quad delete on a graph staged via replace_graph_runs before commit",
+            ));
+        }
         if self.bulk_drop_set.contains(&q[3]) {
             let Some(at) = self.bulk_index().remove(&q) else {
                 return Ok(false);
@@ -11966,7 +12574,24 @@ impl WriteTxn<'_> {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.log.is_empty() || !self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty()
+        !self.log.is_empty()
+            || !self.bulk.is_empty()
+            || !self.bulk_runs.is_empty()
+            || !self.bulk_drop_graphs.is_empty()
+    }
+
+    fn has_bulk_runs_for(&self, graph: Id) -> bool {
+        self.bulk_runs.iter().any(|(g, _)| *g == graph)
+    }
+
+    fn clear_staged_for_graph(&mut self, graph: Id) {
+        self.bulk.retain(|q| q[3] != graph);
+        self.bulk_index = None;
+        let before = self.bulk_runs.len();
+        self.bulk_runs.retain(|(g, _)| *g != graph);
+        if self.bulk_runs.len() != before {
+            self.bulk_runs_rev = self.bulk_runs_rev.wrapping_add(1);
+        }
     }
 
     /// The index of the staged quads of dropped graphs ([`Self::bulk_index`]), built on
@@ -12051,7 +12676,11 @@ impl WriteTxn<'_> {
         }
         // The quads the transaction sees. Staged batches count whole, so this can be
         // high, which only keeps more clears on the quad-by-quad path.
-        let total = (self.base.len() + self.net_ins + self.bulk.len() as u64)
+        let staged_runs_total: u64 = self
+            .bulk_runs
+            .iter()
+            .fold(0u64, |acc, (_, r)| acc.saturating_add(r.upper_bound_len()));
+        let total = (self.base.len() + self.net_ins + self.bulk.len() as u64 + staged_runs_total)
             .saturating_sub(self.net_del + self.bulk_drop_net_del);
         let mut plan = Vec::with_capacity(graphs.len());
         let mut visible = 0u64;
@@ -12065,7 +12694,14 @@ impl WriteTxn<'_> {
             if self.bulk_drop_set.contains(&g) {
                 let staged: rustc_hash::FxHashSet<&[Id; 4]> =
                     self.bulk.iter().filter(|q| q[3] == g).collect();
-                visible += staged.len() as u64;
+                let staged_runs: u64 =
+                    self.bulk_runs
+                        .iter()
+                        .filter(|(rg, _)| *rg == g)
+                        .fold(0u64, |acc, (_, r)| {
+                            acc.saturating_add(r.exact_len().unwrap_or_else(|| r.upper_bound_len()))
+                        });
+                visible += staged.len() as u64 + staged_runs;
                 plan.push(Clear::Staged);
             } else {
                 let base = self.base.count(Perm::Gspo, &[g.0])?;
@@ -12138,6 +12774,11 @@ impl WriteTxn<'_> {
         // staged batches of the cleared graphs go with them
         let clearing: rustc_hash::FxHashSet<Id> = graphs.iter().copied().collect();
         self.bulk.retain(|q| !clearing.contains(&q[3]));
+        let runs_before = self.bulk_runs.len();
+        self.bulk_runs.retain(|(g, _)| !clearing.contains(g));
+        if self.bulk_runs.len() != runs_before {
+            self.bulk_runs_rev = self.bulk_runs_rev.wrapping_add(1);
+        }
         drop(clearing);
         self.bulk_index = None;
         // Revert the per-quad changes to the dropped graphs, as `replace_graph_bulk`
@@ -12198,9 +12839,290 @@ impl WriteTxn<'_> {
     }
 
     /// Read-only view of graphs scheduled for wholesale replacement on commit via
-    /// [`replace_graph_bulk`](Self::replace_graph_bulk).
+    /// [`replace_graph_bulk`](Self::replace_graph_bulk) or
+    /// [`replace_graph_runs`](Self::replace_graph_runs).
     pub fn staged_bulk_drop_graphs(&self) -> &[Id] {
         &self.bulk_drop_graphs
+    }
+
+    /// Whether any bounded sorted-run sets are staged for streaming generation rebuild via
+    /// [`replace_graph_runs`](Self::replace_graph_runs).
+    pub fn has_staged_bulk_runs(&self) -> bool {
+        !self.bulk_runs.is_empty()
+    }
+
+    /// Replace every quad in `graph` with the deduplicated [`Perm::Gspo`]-ordered quads of
+    /// `runs` (all of which must belong to `graph`) in bounded memory.
+    ///
+    /// Performs a streaming `Gspo` merge-scan against the current graph state to compute
+    /// exact `(old_count, new_count, added, removed)` counts and chooses one of three paths:
+    /// - [`GraphReplacePath::NoOp`]: `added == 0 && removed == 0`, leaving the transaction
+    ///   unchanged and dropping `runs` immediately.
+    /// - [`GraphReplacePath::WalDelta`]: small delta (`added + removed` below the bulk
+    ///   threshold, or transaction ineligible for bulk rebuild), streaming only the
+    ///   differing deletes and inserts through the exact WAL path and dropping `runs`.
+    /// - [`GraphReplacePath::BulkRebuild`]: large change on a bulk-eligible transaction,
+    ///   staging `graph` for wholesale drop and streaming `runs` directly into generation
+    ///   rebuild on commit without ever materializing `Vec<[Id; 4]>` in RAM.
+    ///
+    /// Once a graph is staged via [`GraphReplacePath::BulkRebuild`], per-quad `contains`,
+    /// `insert`, and `delete` calls targeting that graph are rejected until commit (edits
+    /// to other graphs remain permitted).
+    pub fn replace_graph_runs(
+        &mut self,
+        graph: Id,
+        runs: SortedQuadRuns,
+    ) -> Result<GraphReplaceOutcome> {
+        self.check_graph(graph)?;
+        self.opts.check()?;
+        if !runs.all_in_graph(graph) {
+            return Err(Error::invalid(
+                "replace_graph_runs quads must all belong to the target graph",
+            ));
+        }
+        if runs.has_invalid_term() {
+            return Err(Error::invalid("cannot store query-local or unbound terms"));
+        }
+        let already_dropped = self.bulk_drop_set.contains(&graph);
+        let diff = if already_dropped {
+            let prev_bulk_runs = if self.bulk.iter().any(|q| q[3] == graph) {
+                let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
+                spooler.extend_quads_checked(
+                    self.bulk.iter().copied().filter(|q| q[3] == graph),
+                    || self.opts.check(),
+                )?;
+                Some(spooler.finish_checked(|| self.opts.check())?)
+            } else {
+                None
+            };
+            let prev_runs = self
+                .bulk_runs
+                .iter()
+                .find(|(g, _)| *g == graph)
+                .map(|(_, r)| r);
+            diff_staged_runs_checked(prev_bulk_runs.as_ref(), prev_runs, &runs, || {
+                self.opts.check()
+            })?
+        } else if self.log.is_empty() {
+            self.base
+                .diff_graph_runs_checked(graph, &runs, || self.opts.check())?
+        } else {
+            let view = self.view();
+            view.diff_graph_runs_checked(graph, &runs, || self.opts.check())?
+        };
+        let diff_count =
+            usize::try_from(diff.added.saturating_add(diff.removed)).unwrap_or(usize::MAX);
+        if diff_count == 0 {
+            if !already_dropped {
+                self.clear_staged_for_graph(graph);
+            }
+            drop(runs);
+            return Ok(GraphReplaceOutcome {
+                old_count: diff.old_count,
+                new_count: diff.new_count,
+                added: 0,
+                removed: 0,
+                path: GraphReplacePath::NoOp,
+            });
+        }
+        if !already_dropped && !self.will_bulk_replace(diff_count, 0) {
+            // Checkpoint transaction WAL state before streaming deletes and inserts so any
+            // mid-replay error restores cleanly and never leaves a committable partial edit.
+            let saved_delta = self.delta.clone();
+            let saved_log_len = self.log.len();
+            let saved_net_ins = self.net_ins;
+            let saved_net_del = self.net_del;
+            let saved_requested_len = self.requested.as_ref().map(Vec::len);
+            if let Err(e) = self.apply_graph_runs_wal(graph, &runs, diff.old_count) {
+                self.delta = saved_delta;
+                self.log.truncate(saved_log_len);
+                self.net_ins = saved_net_ins;
+                self.net_del = saved_net_del;
+                if let (Some(r), Some(len)) = (self.requested.as_mut(), saved_requested_len) {
+                    r.truncate(len);
+                }
+                return Err(e);
+            }
+            self.clear_staged_for_graph(graph);
+            drop(runs);
+            return Ok(GraphReplaceOutcome {
+                old_count: diff.old_count,
+                new_count: diff.new_count,
+                added: diff.added,
+                removed: diff.removed,
+                path: GraphReplacePath::WalDelta,
+            });
+        }
+        // Compute all fallible base lookups before mutating transaction state so a failure
+        // leaves the transaction unchanged.
+        let mut log_ins_sub = 0u64;
+        let mut log_del_sub = 0u64;
+        let mut has_log_for_graph = false;
+        if !self.log.is_empty() {
+            let mut net_for_graph: rustc_hash::FxHashMap<[Id; 4], u8> = Default::default();
+            for &(op, q) in &self.log {
+                if q[3] == graph {
+                    net_for_graph.insert(q, op);
+                }
+            }
+            if !net_for_graph.is_empty() {
+                has_log_for_graph = true;
+                for (q, op) in net_for_graph {
+                    let was_present = self.base.contains(&q)?;
+                    if op == WAL_INSERT && !was_present {
+                        log_ins_sub += 1;
+                    } else if op == WAL_DELETE && was_present {
+                        log_del_sub += 1;
+                    }
+                }
+            }
+        }
+        let base_drop_count = if !already_dropped {
+            Some(self.base.count(Perm::Gspo, &[graph.0])?)
+        } else {
+            None
+        };
+        self.clear_staged_for_graph(graph);
+        if has_log_for_graph {
+            self.net_ins -= log_ins_sub;
+            self.net_del -= log_del_sub;
+            self.log.retain(|(_, q)| q[3] != graph);
+        }
+        if let Some(base_count) = base_drop_count {
+            self.stage_graph_drop(graph, base_count);
+        }
+        if !runs.is_empty() {
+            self.bulk_runs.push((graph, runs));
+            self.bulk_runs_rev = self.bulk_runs_rev.wrapping_add(1);
+        }
+        Ok(GraphReplaceOutcome {
+            old_count: diff.old_count,
+            new_count: diff.new_count,
+            added: diff.added,
+            removed: diff.removed,
+            path: GraphReplacePath::BulkRebuild,
+        })
+    }
+
+    /// Stream exact WAL deletes and inserts for the difference between the transaction's
+    /// current view of `graph` and `runs` in ascending [`Perm::Gspo`] order.
+    fn apply_graph_runs_wal(
+        &mut self,
+        graph: Id,
+        runs: &SortedQuadRuns,
+        old_count: u64,
+    ) -> Result<()> {
+        let opts = self.opts.clone();
+        if old_count == 0 {
+            let mut since_check = 0usize;
+            for q in runs.iter()? {
+                since_check += 1;
+                if since_check >= 16_384 {
+                    since_check = 0;
+                    opts.check()?;
+                }
+                self.insert(q?)?;
+            }
+            return Ok(());
+        }
+        let snap = if self.log.is_empty() {
+            self.base.clone()
+        } else {
+            Arc::new(self.view())
+        };
+        if runs.is_empty() {
+            let mut since_check = 0usize;
+            snap.scan_checked(
+                Perm::Gspo,
+                &[graph.0],
+                || opts.check(),
+                |chunk| {
+                    match chunk {
+                        Chunk::Block(b, s, e) => {
+                            for i in s..e {
+                                since_check += 1;
+                                if since_check >= 16_384 {
+                                    since_check = 0;
+                                    opts.check()?;
+                                }
+                                let k = [b.cols[0][i], b.cols[1][i], b.cols[2][i], b.cols[3][i]];
+                                self.delete(Perm::Gspo.to_quad(&k))?;
+                            }
+                        }
+                        Chunk::Row(k) => {
+                            since_check += 1;
+                            if since_check >= 16_384 {
+                                since_check = 0;
+                                opts.check()?;
+                            }
+                            self.delete(Perm::Gspo.to_quad(&k))?;
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            return Ok(());
+        }
+        let mut new_iter = runs.iter_keys()?;
+        let mut next_new = new_iter.next().transpose()?;
+        let mut since_check = 0usize;
+        snap.scan_checked(
+            Perm::Gspo,
+            &[graph.0],
+            || opts.check(),
+            |chunk| {
+                let mut apply_old = |old_k: Key| -> Result<()> {
+                    since_check += 1;
+                    if since_check >= 16_384 {
+                        since_check = 0;
+                        opts.check()?;
+                    }
+                    let mut matched = false;
+                    while let Some(nk) = next_new {
+                        if nk < old_k {
+                            since_check += 1;
+                            if since_check >= 16_384 {
+                                since_check = 0;
+                                opts.check()?;
+                            }
+                            self.insert(Perm::Gspo.to_quad(&nk))?;
+                            next_new = new_iter.next().transpose()?;
+                        } else if nk == old_k {
+                            next_new = new_iter.next().transpose()?;
+                            matched = true;
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    if !matched {
+                        self.delete(Perm::Gspo.to_quad(&old_k))?;
+                    }
+                    Ok(())
+                };
+                match chunk {
+                    Chunk::Block(b, s, e) => {
+                        for i in s..e {
+                            apply_old([b.cols[0][i], b.cols[1][i], b.cols[2][i], b.cols[3][i]])?;
+                        }
+                    }
+                    Chunk::Row(k) => {
+                        apply_old(k)?;
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        while let Some(nk) = next_new {
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                opts.check()?;
+            }
+            self.insert(Perm::Gspo.to_quad(&nk))?;
+            next_new = new_iter.next().transpose()?;
+        }
+        Ok(())
     }
 
     /// Whether replacing a graph of `old_count` quads with `new_count` quads will take
@@ -12236,9 +13158,9 @@ impl WriteTxn<'_> {
         let already_dropped = self.bulk_drop_set.contains(&graph);
         let base_count = self.base.count(Perm::Gspo, &[graph.0])? as usize;
         if !already_dropped && !self.will_bulk_replace(base_count, quads.len()) {
-            // Drop any prior `insert_bulk` entries for `graph` before transactional replacement.
-            self.bulk.retain(|q| q[3] != graph);
-            self.bulk_index = None;
+            // Drop any prior `insert_bulk` / `bulk_runs` entries for `graph` before
+            // transactional replacement.
+            self.clear_staged_for_graph(graph);
             let mut existing = Vec::with_capacity(base_count);
             if self.log.is_empty() {
                 self.base.for_each_quad_in(&[graph.0], |q| {
@@ -12261,9 +13183,8 @@ impl WriteTxn<'_> {
             return Ok(());
         }
         // Always clear any prior bulk entries for `graph` (including earlier `insert_bulk`
-        // calls or an earlier `replace_graph_bulk` on the same graph).
-        self.bulk.retain(|q| q[3] != graph);
-        self.bulk_index = None;
+        // calls or an earlier `replace_graph_bulk` / `replace_graph_runs` on the same graph).
+        self.clear_staged_for_graph(graph);
         // Revert any earlier per-quad log entries for `graph` so commit counts and preview
         // tallies reflect only the committed `base` rows dropped and the final replacement.
         if !self.log.is_empty() {
@@ -12310,8 +13231,11 @@ impl WriteTxn<'_> {
                 self.check_graph(q[3])?;
             }
         }
-        if self.bulk_plan(load_plan::Entry::InsertBulk, quads.len(), false)
-            == LoadPlan::Transactional
+        let hits_staged_runs =
+            !self.bulk_runs.is_empty() && quads.iter().any(|q| self.has_bulk_runs_for(q[3]));
+        if !hits_staged_runs
+            && self.bulk_plan(load_plan::Entry::InsertBulk, quads.len(), false)
+                == LoadPlan::Transactional
         {
             for q in quads {
                 self.insert(q)?;
@@ -12461,6 +13385,7 @@ impl WriteTxn<'_> {
                     self.bulk
                         .iter()
                         .map(|q| q[3])
+                        .chain(self.bulk_runs.iter().map(|(g, _)| *g))
                         .chain(self.bulk_drop_graphs.iter().copied()),
                     self.managed.as_ref(),
                 )
@@ -12475,12 +13400,16 @@ impl WriteTxn<'_> {
         }
         // a write cancelled (its client gone) or past its deadline publishes nothing
         self.opts.check()?;
-        if self.control.is_some() && (!self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty()) {
+        if self.control.is_some()
+            && (!self.bulk.is_empty()
+                || !self.bulk_runs.is_empty()
+                || !self.bulk_drop_graphs.is_empty())
+        {
             return Err(Error::invalid(
                 "a bulk transaction cannot stage control records",
             ));
         }
-        if self.bulk.is_empty() && self.bulk_drop_graphs.is_empty() {
+        if self.bulk.is_empty() && self.bulk_runs.is_empty() && self.bulk_drop_graphs.is_empty() {
             if let Some(dr) = self.opts.dry_run.clone() {
                 self.store.failpoint("before-publish-gate");
                 let publish_gate = self.store.check_publish_gated(&self.opts)?;
@@ -12620,6 +13549,10 @@ impl WriteTxn<'_> {
         // is the atomic commit point, so the transaction's small changes need no WAL records.
         let dirty = self.is_dirty();
         let bulk = std::mem::take(&mut self.bulk);
+        let bulk_runs: Vec<SortedQuadRuns> = std::mem::take(&mut self.bulk_runs)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
         let drop_graphs = std::mem::take(&mut self.bulk_drop_graphs);
         self.bulk_drop_set.clear();
         self.bulk_index = None;
@@ -12627,6 +13560,7 @@ impl WriteTxn<'_> {
         let log = std::mem::take(&mut self.log);
         let default_graph = log.iter().any(|(_, q)| q[3] == Id::DEFAULT_GRAPH)
             || bulk.iter().any(|q| q[3] == Id::DEFAULT_GRAPH)
+            || bulk_runs.iter().any(SortedQuadRuns::has_default_graph)
             || drop_graphs.contains(&Id::DEFAULT_GRAPH);
         let view = self.take_view_for_rebuild(dirty);
         // A dry run builds from the terms in memory and rolls them back. Writing them
@@ -12653,6 +13587,7 @@ impl WriteTxn<'_> {
             &view,
             &[],
             bulk,
+            bulk_runs,
             &drop_graphs,
             commit,
             check,
@@ -12669,7 +13604,11 @@ impl WriteTxn<'_> {
         {
             Err(None) => return false,
             Err(Some(why)) => Some(why),
-            Ok(()) if !self.bulk.is_empty() || !self.bulk_drop_graphs.is_empty() => {
+            Ok(())
+                if !self.bulk.is_empty()
+                    || !self.bulk_runs.is_empty()
+                    || !self.bulk_drop_graphs.is_empty() =>
+            {
                 Some(Fallback::Bulk)
             }
             // A tracked write must reserve its sequence through a solo commit.
