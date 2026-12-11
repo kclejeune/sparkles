@@ -86,7 +86,7 @@ impl<'a> OneAtomMemo<'a> {
             Atom::C(c, x) => (
                 ClosureKey {
                     seed: TAtom::C(c, if x == T::Free { Slot::Free } else { Slot::S }),
-                    s_unbound: false,
+                    s_unbound: x != T::Free && s_unbound,
                     o_unbound: false,
                 },
                 x,
@@ -95,7 +95,7 @@ impl<'a> OneAtomMemo<'a> {
             Atom::Rd(p, x, d) => (
                 ClosureKey {
                     seed: TAtom::Rd(p, if x == T::Free { Slot::Free } else { Slot::S }, d),
-                    s_unbound: false,
+                    s_unbound: x != T::Free && s_unbound,
                     o_unbound: false,
                 },
                 x,
@@ -128,8 +128,8 @@ impl<'a> OneAtomMemo<'a> {
                     (
                         ClosureKey {
                             seed: TAtom::R(p, s_slot, o_slot),
-                            s_unbound: s == T::Free || s_unbound,
-                            o_unbound: o == T::Free || o_unbound,
+                            s_unbound: s != T::Free && s_unbound,
+                            o_unbound: o != T::Free && o_unbound,
                         },
                         s,
                         o,
@@ -653,7 +653,8 @@ fn partition_factors(
         stop()?;
         let (s_unbound, o_unbound) = match a {
             Atom::R(_, s, o) => (unbound.contains(&s), unbound.contains(&o)),
-            _ => (false, false),
+            Atom::C(_, x) | Atom::Rd(_, x, _) => (unbound.contains(&x), false),
+            Atom::Top(_) => (false, false),
         };
         let mut cls = Vec::new();
         let mut cls_charged = 0usize;
@@ -930,12 +931,18 @@ fn clean_choice_set(
     bgp: &Bgp<'_>,
     cs_id: ChoiceSetId,
     arena: &mut ChoiceArena,
+    budget: &Arc<crate::budget::Budget>,
+    stop: &dyn Fn() -> Result<()>,
     held: &mut crate::budget::Held,
 ) -> Result<Option<Option<ChoiceSetId>>> {
     let cs = arena.get(cs_id);
     let mut any_tautology = false;
     let mut needs_change = false;
-    for &a in &cs.atoms {
+    let mut kept = 0usize;
+    for (idx, &a) in cs.atoms.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            stop()?;
+        }
         if is_tautology(bgp, a) {
             any_tautology = true;
             needs_change = true;
@@ -943,6 +950,8 @@ fn clean_choice_set(
         }
         if is_unrenderable(bgp, a) {
             needs_change = true;
+        } else {
+            kept += 1;
         }
     }
     if any_tautology {
@@ -951,27 +960,37 @@ fn clean_choice_set(
     if !needs_change {
         return Ok(Some(Some(cs_id)));
     }
-    let filtered: Vec<Atom> = cs
-        .atoms
-        .iter()
-        .copied()
-        .filter(|&a| !is_unrenderable(bgp, a))
-        .collect();
-    if filtered.is_empty() {
+    if kept == 0 {
         return Ok(None);
     }
-    Ok(Some(Some(arena.intern_sorted(filtered, held)?)))
+    let tmp_held = crate::budget::Held::try_new(budget, kept.saturating_mul(size_of::<Atom>()))
+        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+    let mut filtered = Vec::with_capacity(kept);
+    for (idx, &a) in cs.atoms.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            stop()?;
+        }
+        if !is_unrenderable(bgp, a) {
+            filtered.push(a);
+        }
+    }
+    let id = arena.intern_sorted(filtered, held)?;
+    drop(tmp_held);
+    Ok(Some(Some(id)))
 }
 
 /// Apply substitution `sub` to a `ChoiceSetId`, returning:
 /// - `Ok(None)` if unsatisfiable (`Top(Literal)` was the only atom),
-/// - `Ok(Some(None))` if tautological (`Top(Free)` or `Top(NamedNode)`),
+/// - `Ok(Some(None))` if tautological (`Top(Free)`, `Top(NamedNode)`, or a reflexive role
+///   whose unified endpoints collapse to a tautological `Top`),
 /// - `Ok(Some(Some(new_id)))` otherwise.
 fn apply_sub_to_choice_set(
     bgp: &Bgp<'_>,
     cs_id: ChoiceSetId,
     sub: &FxHashMap<u32, T>,
     arena: &mut ChoiceArena,
+    budget: &Arc<crate::budget::Budget>,
+    stop: &dyn Fn() -> Result<()>,
     held: &mut crate::budget::Held,
 ) -> Result<Option<Option<ChoiceSetId>>> {
     if sub.is_empty() {
@@ -981,11 +1000,26 @@ fn apply_sub_to_choice_set(
     if !cs.vars.iter().any(|v| sub.contains_key(v)) {
         return Ok(Some(Some(cs_id)));
     }
+    let tmp_held =
+        crate::budget::Held::try_new(budget, cs.atoms.len().saturating_mul(size_of::<Atom>()))
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     let mut mapped = Vec::with_capacity(cs.atoms.len());
-    for &a in &cs.atoms {
+    for (idx, &a) in cs.atoms.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            stop()?;
+        }
         let m = a.map(|t| find(sub, t));
         if is_tautology(bgp, m) {
             return Ok(Some(None));
+        }
+        if let Atom::R(p, s, o) = m
+            && bgp.tbox.reflexive.contains(&p)
+            && (s == o || s == T::Free || o == T::Free)
+        {
+            let merged = if s == T::Free { o } else { s };
+            if is_tautology(bgp, Atom::Top(merged)) {
+                return Ok(Some(None));
+            }
         }
         if matches!(m, Atom::Top(T::Const(c)) if !matches!(bgp.consts[c as usize], Term::NamedNode(_)))
         {
@@ -998,7 +1032,9 @@ fn apply_sub_to_choice_set(
     }
     mapped.sort_unstable();
     mapped.dedup();
-    Ok(Some(Some(arena.intern_sorted(mapped, held)?)))
+    let id = arena.intern_sorted(mapped, held)?;
+    drop(tmp_held);
+    Ok(Some(Some(id)))
 }
 
 /// Normalize an `FConj`'s slots (deduplicate, sort) and binds (deduplicate, sort).
@@ -1025,6 +1061,129 @@ fn unify_head(a: Atom) -> Option<UnifyHead> {
     }
 }
 
+/// Arena-backed coupled-component worklist with in-worklist subsumption compaction.
+struct CoupledWorklist {
+    conjs: Vec<(FConj, bool)>,
+    superseded: Vec<bool>,
+    seen: FxHashSet<FConj>,
+    work_held: crate::budget::Held,
+    conjs_vec_charged: usize,
+    conjs_payload_charged: usize,
+    superseded_charged: usize,
+    seen_charged: usize,
+    work_limit: usize,
+    compactions: usize,
+}
+
+impl CoupledWorklist {
+    const MAX_COMPACTIONS: usize = 8;
+
+    fn new(budget: &Arc<crate::budget::Budget>, work_limit: usize) -> Self {
+        Self {
+            conjs: Vec::new(),
+            superseded: Vec::new(),
+            seen: FxHashSet::default(),
+            work_held: crate::budget::Held::new(budget),
+            conjs_vec_charged: 0,
+            conjs_payload_charged: 0,
+            superseded_charged: 0,
+            seen_charged: 0,
+            work_limit,
+            compactions: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue(
+        &mut self,
+        conj: FConj,
+        arena: &ChoiceArena,
+        budget: &Arc<crate::budget::Budget>,
+        stop: &dyn Fn() -> Result<()>,
+        next: &mut usize,
+        cur_conj: Option<&FConj>,
+        cur_idx: &mut Option<usize>,
+    ) -> Result<bool> {
+        if self.seen.contains(&conj) {
+            return Ok(true);
+        }
+        let b = conj.heap_bytes();
+        self.work_held
+            .try_grow(b.saturating_mul(2))
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        self.conjs_payload_charged = self.conjs_payload_charged.saturating_add(b);
+        admit_hashset_insert(
+            &mut self.seen,
+            conj.clone(),
+            &mut self.work_held,
+            &mut self.seen_charged,
+        )?;
+        admit_vec_push(
+            &mut self.conjs,
+            (conj, false),
+            &mut self.work_held,
+            &mut self.conjs_vec_charged,
+        )?;
+        admit_vec_push(
+            &mut self.superseded,
+            false,
+            &mut self.work_held,
+            &mut self.superseded_charged,
+        )?;
+        if self.conjs.len() <= self.work_limit {
+            return Ok(true);
+        }
+        if self.compactions >= Self::MAX_COMPACTIONS {
+            return Ok(false);
+        }
+        self.compactions += 1;
+        let prev_len = self.conjs.len();
+        let old_conjs = std::mem::take(&mut self.conjs);
+        let old_superseded = std::mem::take(&mut self.superseded);
+        let live: Vec<(FConj, bool)> = old_conjs
+            .into_iter()
+            .zip(old_superseded)
+            .filter_map(|(entry, sup)| (!sup).then_some(entry))
+            .collect();
+        let pruned = prune::prune_subsumed(
+            live,
+            |(q, _)| q.slots.as_slice(),
+            |(q, _)| q.binds.as_slice(),
+            |(q, _), out| fill_bound_vars_fconj(q, arena, out),
+            budget,
+            stop,
+        )?;
+        let new_payload: usize = pruned
+            .iter()
+            .fold(0usize, |acc, (q, _)| acc.saturating_add(q.heap_bytes()));
+        let new_vec = pruned.capacity().saturating_mul(size_of::<(FConj, bool)>());
+        let new_sup = vec![false; pruned.len()];
+        let new_sup_bytes = new_sup.capacity().saturating_mul(size_of::<bool>());
+        let old_total = self
+            .conjs_payload_charged
+            .saturating_add(self.conjs_vec_charged)
+            .saturating_add(self.superseded_charged);
+        let new_total = new_payload
+            .saturating_add(new_vec)
+            .saturating_add(new_sup_bytes);
+        if new_total > old_total {
+            self.work_held
+                .try_grow(new_total - old_total)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        } else {
+            self.work_held.shrink(old_total - new_total);
+        }
+        self.conjs_payload_charged = new_payload;
+        self.conjs_vec_charged = new_vec;
+        self.superseded_charged = new_sup_bytes;
+        self.conjs = pruned;
+        self.superseded = new_sup;
+        *next = 0;
+        *cur_idx = cur_conj.and_then(|c| self.conjs.iter().position(|(q, _)| q == c));
+        Ok(self.conjs.len() < prev_len && self.conjs.len() <= self.work_limit)
+    }
+}
+
 /// Saturate one coupled component using an arena-backed, ID-based choice-set worklist.
 /// Returns `Ok(None)` if the worklist exceeds `work_limit` (signaling residual cap overflow).
 #[allow(clippy::too_many_arguments)]
@@ -1046,7 +1205,10 @@ fn saturate_coupled_component(
         stop()?;
         let mut by_mask: BTreeMap<Vec<u32>, Vec<Atom>> = BTreeMap::new();
         let mut has_taut = false;
-        for &a in &init_closures[atom_idx] {
+        for (idx, &a) in init_closures[atom_idx].iter().enumerate() {
+            if idx.is_multiple_of(256) {
+                stop()?;
+            }
             if matches!(a, Atom::Top(T::Const(c)) if !matches!(bgp.consts[c as usize], Term::NamedNode(_)))
             {
                 continue;
@@ -1075,33 +1237,9 @@ fn saturate_coupled_component(
         per_atom_opts.push(opts);
     }
 
-    let mut work_held = crate::budget::Held::new(budget);
-    let mut conjs: Vec<FConj> = Vec::new();
-    let mut seen: FxHashSet<FConj> = FxHashSet::default();
-    let mut conjs_charged = 0usize;
-    let mut seen_charged = 0usize;
-
-    let enqueue = |conj: FConj,
-                   conjs: &mut Vec<FConj>,
-                   seen: &mut FxHashSet<FConj>,
-                   conjs_charged: &mut usize,
-                   seen_charged: &mut usize,
-                   work_held: &mut crate::budget::Held|
-     -> Result<bool> {
-        if seen.contains(&conj) {
-            return Ok(true);
-        }
-        let payload = 2 * conj.heap_bytes();
-        work_held
-            .try_grow(payload)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        admit_hashset_insert(seen, conj.clone(), work_held, seen_charged)?;
-        admit_vec_push(conjs, conj, work_held, conjs_charged)?;
-        if conjs.len() > work_limit {
-            return Ok(false);
-        }
-        Ok(true)
-    };
+    let mut wl = CoupledWorklist::new(budget, work_limit);
+    let mut next = 0usize;
+    let mut no_cur: Option<usize> = None;
 
     // Seed initial FConjs across per-atom mask choices inside this coupled component.
     let mut odo = vec![0usize; per_atom_opts.len()];
@@ -1114,14 +1252,7 @@ fn saturate_coupled_component(
             }
         }
         let seed = normalize_fconj(slots, Vec::new());
-        if !enqueue(
-            seed,
-            &mut conjs,
-            &mut seen,
-            &mut conjs_charged,
-            &mut seen_charged,
-            &mut work_held,
-        )? {
+        if !wl.enqueue(seed, arena, budget, stop, &mut next, None, &mut no_cur)? {
             return Ok(None);
         }
         let mut p = odo.len();
@@ -1142,27 +1273,21 @@ fn saturate_coupled_component(
         }
     }
 
-    let mut next = 0usize;
-    let mut superseded: Vec<bool> = Vec::new();
-    let mut superseded_charged = 0usize;
     let mut expand_buf: Vec<Atom> = Vec::new();
     let mut expand_charged = 0usize;
 
-    while next < conjs.len() {
+    while next < wl.conjs.len() {
         if next.is_multiple_of(64) {
             stop()?;
         }
-        let cur_id = next;
-        let conj = conjs[cur_id].clone();
+        let id = next;
         next += 1;
-        while superseded.len() < conjs.len() {
-            admit_vec_push(
-                &mut superseded,
-                false,
-                &mut work_held,
-                &mut superseded_charged,
-            )?;
+        if wl.conjs[id].1 || wl.superseded[id] {
+            continue;
         }
+        wl.conjs[id].1 = true;
+        let conj = wl.conjs[id].0.clone();
+        let mut cur_idx = Some(id);
 
         let mut steps = 0usize;
         let mut poll = || -> Result<()> {
@@ -1210,40 +1335,45 @@ fn saturate_coupled_component(
                     if other_cs.vars.binary_search(&v).is_err() {
                         continue;
                     }
-                    let good: Vec<Atom> = other_cs
+                    let good_count = other_cs
                         .atoms
                         .iter()
-                        .copied()
                         .filter(|a| a.names_individual(tv, &bgp.tbox.objects))
-                        .collect();
-                    if good.is_empty() {
+                        .count();
+                    if good_count == 0 {
                         continue;
                     }
-                    let new_other = if good.len() == other_cs.atoms.len() {
+                    let new_other = if good_count == other_cs.atoms.len() {
                         conj.slots[j]
                     } else {
-                        arena.intern_sorted(good, held)?
+                        let tmp_held = crate::budget::Held::try_new(
+                            budget,
+                            good_count.saturating_mul(size_of::<Atom>()),
+                        )
+                        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+                        let good: Vec<Atom> = other_cs
+                            .atoms
+                            .iter()
+                            .copied()
+                            .filter(|a| a.names_individual(tv, &bgp.tbox.objects))
+                            .collect();
+                        let interned = arena.intern_sorted(good, held)?;
+                        drop(tmp_held);
+                        interned
                     };
                     let mut new_slots = Vec::with_capacity(conj.slots.len() - 1);
-                    for (k, &id) in conj.slots.iter().enumerate() {
+                    for (k, &slot_id) in conj.slots.iter().enumerate() {
                         if k == s_idx {
                             continue;
                         }
                         if k == j {
                             new_slots.push(new_other);
                         } else {
-                            new_slots.push(id);
+                            new_slots.push(slot_id);
                         }
                     }
                     let f = normalize_fconj(new_slots, conj.binds.clone());
-                    if !enqueue(
-                        f,
-                        &mut conjs,
-                        &mut seen,
-                        &mut conjs_charged,
-                        &mut seen_charged,
-                        &mut work_held,
-                    )? {
+                    if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                         return Ok(None);
                     }
                 }
@@ -1254,20 +1384,13 @@ fn saturate_coupled_component(
                     && !conj.binds.iter().any(|&(w, x)| w == v || x == tv)
                 {
                     let mut new_slots = Vec::with_capacity(conj.slots.len() - 1);
-                    for (k, &id) in conj.slots.iter().enumerate() {
+                    for (k, &slot_id) in conj.slots.iter().enumerate() {
                         if k != s_idx {
-                            new_slots.push(id);
+                            new_slots.push(slot_id);
                         }
                     }
                     let f = normalize_fconj(new_slots, conj.binds.clone());
-                    if !enqueue(
-                        f,
-                        &mut conjs,
-                        &mut seen,
-                        &mut conjs_charged,
-                        &mut seen_charged,
-                        &mut work_held,
-                    )? {
+                    if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                         return Ok(None);
                     }
                 }
@@ -1277,8 +1400,17 @@ fn saturate_coupled_component(
         // Step 1: One-atom saturation for each slot under current unbound variables.
         // Expands newly-unlocked existentials (after `reduce` drops a var count to 1)
         // without enumerating any untouched slot `j != s_idx`.
+        let mut empty_taut_slots: Vec<usize> = Vec::new();
         for s_idx in 0..conj.slots.len() {
             let cs_id = conj.slots[s_idx];
+            let step1_bytes = arena
+                .get(cs_id)
+                .atoms
+                .len()
+                .saturating_mul(size_of::<Atom>())
+                .saturating_add(arena.get(cs_id).vars.len().saturating_mul(size_of::<u32>()));
+            let step1_held = crate::budget::Held::try_new(budget, step1_bytes)
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
             let cs_atoms: Vec<Atom> = arena.get(cs_id).atoms.clone();
             let cs_vars: Vec<u32> = arena.get(cs_id).vars.clone();
             let mut by_mask: BTreeMap<Vec<u32>, Vec<Atom>> = BTreeMap::new();
@@ -1286,18 +1418,16 @@ fn saturate_coupled_component(
 
             for &a in &cs_atoms {
                 poll()?;
-                let (s_unbound, o_unbound) = match a {
-                    Atom::R(_, s, o) if s != o => {
-                        let is_ub = |t: T| match t {
-                            T::Free => true,
-                            T::Var(v) => {
-                                !bgp.vars[v as usize].1
-                                    && var_slot_count.get(&v).copied().unwrap_or(0) == 1
-                            }
-                            T::Const(_) => false,
-                        };
-                        (is_ub(s), is_ub(o))
+                let is_ub = |t: T| match t {
+                    T::Free => true,
+                    T::Var(v) => {
+                        !bgp.vars[v as usize].1 && var_slot_count.get(&v).copied().unwrap_or(0) == 1
                     }
+                    T::Const(_) => false,
+                };
+                let (s_unbound, o_unbound) = match a {
+                    Atom::R(_, s, o) if s != o => (is_ub(s), is_ub(o)),
+                    Atom::C(_, x) | Atom::Rd(_, x, _) => (is_ub(x), false),
                     _ => (false, false),
                 };
                 memo.expand_atom(
@@ -1325,21 +1455,20 @@ fn saturate_coupled_component(
 
             if has_taut {
                 by_mask.remove(&Vec::new());
+                if cs_vars.is_empty() {
+                    empty_taut_slots.push(s_idx);
+                    if let Some(ci) = cur_idx {
+                        wl.superseded[ci] = true;
+                    }
+                }
                 let mut new_slots = Vec::with_capacity(conj.slots.len() - 1);
-                for (k, &id) in conj.slots.iter().enumerate() {
+                for (k, &slot_id) in conj.slots.iter().enumerate() {
                     if k != s_idx {
-                        new_slots.push(id);
+                        new_slots.push(slot_id);
                     }
                 }
                 let f = normalize_fconj(new_slots, conj.binds.clone());
-                if !enqueue(
-                    f,
-                    &mut conjs,
-                    &mut seen,
-                    &mut conjs_charged,
-                    &mut seen_charged,
-                    &mut work_held,
-                )? {
+                if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                     return Ok(None);
                 }
             }
@@ -1350,23 +1479,34 @@ fn saturate_coupled_component(
                 if mask == cs_vars && atoms == cs_atoms {
                     continue;
                 }
-                if mask == cs_vars && atoms.len() > cs_atoms.len() {
-                    superseded[cur_id] = true;
+                if mask == cs_vars
+                    && atoms.len() > cs_atoms.len()
+                    && let Some(ci) = cur_idx
+                {
+                    wl.superseded[ci] = true;
                 }
                 let new_cs = arena.intern_sorted(atoms, held)?;
                 let mut new_slots = conj.slots.clone();
                 new_slots[s_idx] = new_cs;
                 let f = normalize_fconj(new_slots, conj.binds.clone());
-                if !enqueue(
-                    f,
-                    &mut conjs,
-                    &mut seen,
-                    &mut conjs_charged,
-                    &mut seen_charged,
-                    &mut work_held,
-                )? {
+                if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                     return Ok(None);
                 }
+            }
+            drop(cs_atoms);
+            drop(cs_vars);
+            drop(step1_held);
+        }
+        if empty_taut_slots.len() > 1 {
+            let new_slots: Vec<ChoiceSetId> = conj
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(k, &slot_id)| (!empty_taut_slots.contains(&k)).then_some(slot_id))
+                .collect();
+            let f = normalize_fconj(new_slots, conj.binds.clone());
+            if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
+                return Ok(None);
             }
         }
 
@@ -1374,6 +1514,20 @@ fn saturate_coupled_component(
         if !bgp.tbox.reflexive.is_empty() {
             for s_idx in 0..conj.slots.len() {
                 let cs_id = conj.slots[s_idx];
+                let refl_count = arena
+                    .get(cs_id)
+                    .atoms
+                    .iter()
+                    .filter(|a| matches!(**a, Atom::R(p, ..) if bgp.tbox.reflexive.contains(&p)))
+                    .count();
+                if refl_count == 0 {
+                    continue;
+                }
+                let refl_held = crate::budget::Held::try_new(
+                    budget,
+                    refl_count.saturating_mul(size_of::<(T, T)>()),
+                )
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
                 let refl_atoms: Vec<(T, T)> = arena
                     .get(cs_id)
                     .atoms
@@ -1396,6 +1550,10 @@ fn saturate_coupled_component(
                         continue;
                     }
                     let mut new_slots = Vec::with_capacity(conj.slots.len());
+                    let top_var = match top {
+                        Atom::Top(T::Var(v)) => Some(v),
+                        _ => None,
+                    };
                     if !is_tautology(bgp, top) {
                         new_slots.push(arena.intern_sorted(vec![top], held)?);
                     }
@@ -1404,13 +1562,39 @@ fn saturate_coupled_component(
                         if k == s_idx {
                             continue;
                         }
-                        match apply_sub_to_choice_set(bgp, other_id, &sub, arena, held)? {
+                        match apply_sub_to_choice_set(
+                            bgp, other_id, &sub, arena, budget, stop, held,
+                        )? {
                             None => {
                                 sat = false;
                                 break;
                             }
                             Some(None) => {}
-                            Some(Some(mapped_id)) => new_slots.push(mapped_id),
+                            Some(Some(mapped_id)) => {
+                                // If `top` already constrains `v` to be an individual and this
+                                // slot only binds `v` while containing a reflexive `R(p, v, v)`
+                                // (or `R(p, Free, v)` / `R(p, v, Free)`), it is strictly subsumed
+                                // by `Top(v)` already in `new_slots`.
+                                let subsumed_by_top = top_var.is_some_and(|v| {
+                                    let cs = arena.get(mapped_id);
+                                    cs.vars.as_slice() == [v]
+                                        && cs.atoms.iter().any(|a| match *a {
+                                            Atom::R(p, rs, ro)
+                                                if bgp.tbox.reflexive.contains(&p)
+                                                    && (rs == ro
+                                                        || rs == T::Free
+                                                        || ro == T::Free) =>
+                                            {
+                                                let m = if rs == T::Free { ro } else { rs };
+                                                m == T::Var(v)
+                                            }
+                                            _ => false,
+                                        })
+                                });
+                                if !subsumed_by_top {
+                                    new_slots.push(mapped_id);
+                                }
+                            }
                         }
                     }
                     if !sat {
@@ -1421,17 +1605,11 @@ fn saturate_coupled_component(
                         .map(|(v, t)| (v, find(&sub, t)))
                         .collect();
                     let f = normalize_fconj(new_slots, new_binds);
-                    if !enqueue(
-                        f,
-                        &mut conjs,
-                        &mut seen,
-                        &mut conjs_charged,
-                        &mut seen_charged,
-                        &mut work_held,
-                    )? {
+                    if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                         return Ok(None);
                     }
                 }
+                drop(refl_held);
             }
         }
 
@@ -1443,16 +1621,17 @@ fn saturate_coupled_component(
             for j in i + 1..conj.slots.len() {
                 poll()?;
                 let mut scratch_held = crate::budget::Held::new(budget);
+                let clone_bytes = arena
+                    .get(conj.slots[i])
+                    .atoms
+                    .len()
+                    .saturating_add(arena.get(conj.slots[j]).atoms.len())
+                    .saturating_mul(size_of::<Atom>());
+                scratch_held
+                    .try_grow(clone_bytes)
+                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
                 let atoms_i: Vec<Atom> = arena.get(conj.slots[i]).atoms.clone();
                 let atoms_j: Vec<Atom> = arena.get(conj.slots[j]).atoms.clone();
-                scratch_held
-                    .try_grow(
-                        atoms_i
-                            .len()
-                            .saturating_add(atoms_j.len())
-                            .saturating_mul(size_of::<Atom>()),
-                    )
-                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
 
                 // Key: `(sorted_sub, sorted_binds, unified_vars)` -> unified atoms.
                 type ReduceKey = (Vec<(u32, T)>, Vec<(u32, T)>, Vec<u32>);
@@ -1552,6 +1731,9 @@ fn saturate_coupled_component(
                         }
                     }
                 }
+                drop(atoms_i);
+                drop(atoms_j);
+                scratch_held.shrink(clone_bytes);
 
                 for ((canon_sub, canon_binds, _u_vars), mut u_atoms) in grouped {
                     poll()?;
@@ -1571,7 +1753,9 @@ fn saturate_coupled_component(
                         if k == i || k == j {
                             continue;
                         }
-                        match apply_sub_to_choice_set(bgp, other_id, &sub_map, arena, held)? {
+                        match apply_sub_to_choice_set(
+                            bgp, other_id, &sub_map, arena, budget, stop, held,
+                        )? {
                             None => {
                                 sat = false;
                                 break;
@@ -1586,19 +1770,10 @@ fn saturate_coupled_component(
                         continue;
                     }
                     let f = normalize_fconj(new_slots, canon_binds);
-                    if !enqueue(
-                        f,
-                        &mut conjs,
-                        &mut seen,
-                        &mut conjs_charged,
-                        &mut seen_charged,
-                        &mut work_held,
-                    )? {
+                    if !wl.enqueue(f, arena, budget, stop, &mut next, Some(&conj), &mut cur_idx)? {
                         return Ok(None);
                     }
                 }
-                drop(atoms_i);
-                drop(atoms_j);
                 drop(scratch_held);
             }
         }
@@ -1606,8 +1781,8 @@ fn saturate_coupled_component(
 
     drop(expand_buf);
     held.shrink(expand_charged);
-    drop(seen);
-    work_held.shrink(seen_charged);
+    drop(wl.seen);
+    wl.work_held.shrink(wl.seen_charged);
 
     // Post-saturation cleanup: strip auxiliary roles and unsatisfiable `Top(Literal)`,
     // drop dead/superseded conjunctions, merge overlapping single-slot conjunctions in the
@@ -1617,15 +1792,15 @@ fn saturate_coupled_component(
     let mut cleaned_charged = 0usize;
     let mut cleaned_seen: FxHashSet<FConj> = FxHashSet::default();
     let mut cleaned_seen_charged = 0usize;
-    for (idx, conj) in conjs.into_iter().enumerate() {
+    for (idx, (conj, _)) in wl.conjs.into_iter().enumerate() {
         stop()?;
-        if superseded.get(idx).copied().unwrap_or(false) {
+        if wl.superseded.get(idx).copied().unwrap_or(false) {
             continue;
         }
         let mut slots = Vec::with_capacity(conj.slots.len());
         let mut alive = true;
         for &cs_id in &conj.slots {
-            match clean_choice_set(bgp, cs_id, arena, held)? {
+            match clean_choice_set(bgp, cs_id, arena, budget, stop, held)? {
                 None => {
                     alive = false;
                     break;
@@ -1653,8 +1828,8 @@ fn saturate_coupled_component(
         }
     }
     drop(cleaned_seen);
-    drop(superseded);
-    drop(work_held);
+    drop(wl.superseded);
+    drop(wl.work_held);
 
     // Merge single-slot conjunctions sharing identical `(binds, bound_vars)` into one
     // ChoiceSet (exact distributive merge: `A ∨ B` with identical binds & mask).
@@ -1821,7 +1996,8 @@ impl ChoiceShapes {
         names: &[Variable],
         iri: IriTable<'_>,
         graph_factor: usize,
-    ) -> usize {
+        stop: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
         let term_len = |t: T| -> usize {
             match t {
                 T::Const(c) => match &consts[c as usize] {
@@ -1845,11 +2021,21 @@ impl ChoiceShapes {
             .saturating_add(64);
         let rdf_type_len = oxrdf::vocab::rdf::TYPE.as_str().len();
         let mut total = 0usize;
+        let mut steps = 0usize;
+        let mut poll = || -> Result<()> {
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                stop()?;
+            }
+            Ok(())
+        };
 
         for (&x, cs) in &self.classes {
+            poll()?;
             let obj_len = if cs.len() > 1 {
                 total = total.saturating_add(value_table_overhead);
                 for &c in cs {
+                    poll()?;
                     total = total.saturating_add(iri.get(c).len().saturating_add(value_slot));
                 }
                 FRESH_NAME_BYTES
@@ -1864,9 +2050,11 @@ impl ChoiceShapes {
             total = total.saturating_add(pat);
         }
         for (&(s, o), ps) in &self.roles_normal {
+            poll()?;
             let pred_len = if ps.len() > 1 {
                 total = total.saturating_add(value_table_overhead);
                 for &p in ps {
+                    poll()?;
                     total = total.saturating_add(iri.get(p).len().saturating_add(value_slot));
                 }
                 FRESH_NAME_BYTES
@@ -1881,6 +2069,7 @@ impl ChoiceShapes {
             total = total.saturating_add(pat);
         }
         for &(p, s, o) in &self.roles_pf {
+            poll()?;
             let pat = term_len(s)
                 .saturating_add(iri.get(p).len())
                 .saturating_add(term_len(o))
@@ -1889,9 +2078,11 @@ impl ChoiceShapes {
             total = total.saturating_add(pat);
         }
         for (&(x, _d), ps) in &self.data_normal {
+            poll()?;
             let pred_len = if ps.len() > 1 {
                 total = total.saturating_add(value_table_overhead);
                 for &p in ps {
+                    poll()?;
                     total = total.saturating_add(iri.get(p).len().saturating_add(value_slot));
                 }
                 FRESH_NAME_BYTES
@@ -1907,6 +2098,7 @@ impl ChoiceShapes {
             total = total.saturating_add(pat);
         }
         for &(p, x, _d) in &self.data_pf {
+            poll()?;
             let pat = term_len(x)
                 .saturating_add(iri.get(p).len())
                 .saturating_add(FRESH_NAME_BYTES)
@@ -1916,6 +2108,7 @@ impl ChoiceShapes {
             total = total.saturating_add(pat);
         }
         for &v in &self.tops {
+            poll()?;
             total = total.saturating_add(
                 names[v as usize]
                     .as_str()
@@ -1928,21 +2121,37 @@ impl ChoiceShapes {
         if alts > 1 {
             total = total.saturating_add((alts - 1).saturating_mul(2 * size_of::<GraphPattern>()));
         }
-        total.saturating_add(64)
+        Ok(total.saturating_add(64))
     }
 
     /// Estimate row count of this choice set from snapshot statistics (if available).
-    fn estimate_rows(&self, rw: &Rewriter<'_>, iri: IriTable<'_>) -> Option<f64> {
-        let snap = rw.snap?;
+    fn estimate_rows(&self, rw: &Rewriter<'_>, iri: IriTable<'_>) -> Result<Option<f64>> {
+        let Some(snap) = rw.snap else {
+            return Ok(None);
+        };
         if !self.tops.is_empty() {
-            return None;
+            return Ok(None);
         }
+        let mut steps = 0usize;
+        let mut poll = || -> Result<()> {
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                (rw.stop)()?;
+            }
+            Ok(())
+        };
         let ty = snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str());
         let mut total = 0.0f64;
         for cs in self.classes.values() {
             for &c in cs {
+                poll()?;
                 let n = match (ty, snap.lookup_iri(iri.get(c))) {
-                    (Some(t_id), Some(c_id)) => snap.count(Perm::Pos, &[t_id.0, c_id.0]).ok()?,
+                    (Some(t_id), Some(c_id)) => {
+                        let Ok(cnt) = snap.count(Perm::Pos, &[t_id.0, c_id.0]) else {
+                            return Ok(None);
+                        };
+                        cnt
+                    }
                     _ => 0,
                 };
                 total += n as f64;
@@ -1956,41 +2165,149 @@ impl ChoiceShapes {
         };
         for ps in self.roles_normal.values() {
             for &p in ps {
-                total += pred_count(p)?;
+                poll()?;
+                let Some(cnt) = pred_count(p) else {
+                    return Ok(None);
+                };
+                total += cnt;
             }
         }
         for &(p, _, _) in &self.roles_pf {
-            total += pred_count(p)?;
+            poll()?;
+            let Some(cnt) = pred_count(p) else {
+                return Ok(None);
+            };
+            total += cnt;
         }
         for ps in self.data_normal.values() {
             for &p in ps {
-                total += pred_count(p)?;
+                poll()?;
+                let Some(cnt) = pred_count(p) else {
+                    return Ok(None);
+                };
+                total += cnt;
             }
         }
         for &(p, _, _) in &self.data_pf {
-            total += pred_count(p)?;
+            poll()?;
+            let Some(cnt) = pred_count(p) else {
+                return Ok(None);
+            };
+            total += cnt;
         }
-        Some(total)
+        Ok(Some(total))
     }
 }
 
-fn values_gp(var: Variable, syms: &[u32], iri: IriTable<'_>) -> GraphPattern {
-    GraphPattern::Values {
-        variables: vec![var],
-        bindings: syms
-            .iter()
-            .map(|&s| {
-                vec![Some(GroundTerm::NamedNode(NamedNode::new_unchecked(
-                    iri.get(s),
-                )))]
-            })
-            .collect(),
+fn values_gp(
+    var: Variable,
+    syms: &[u32],
+    iri: IriTable<'_>,
+    stop: &dyn Fn() -> Result<()>,
+) -> Result<GraphPattern> {
+    let mut bindings = Vec::with_capacity(syms.len());
+    for (idx, &s) in syms.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            stop()?;
+        }
+        bindings.push(vec![Some(GroundTerm::NamedNode(NamedNode::new_unchecked(
+            iri.get(s),
+        )))]);
     }
+    Ok(GraphPattern::Values {
+        variables: vec![var],
+        bindings,
+    })
+}
+
+fn join_gp(acc: Option<GraphPattern>, next: GraphPattern) -> Option<GraphPattern> {
+    Some(match acc {
+        None => next,
+        Some(left) => GraphPattern::Join {
+            left: Box::new(left),
+            right: Box::new(next),
+        },
+    })
+}
+
+/// Count `(alt_count, needs_pf_bgp_split)` for one `ChoiceSet` without allocating shape vectors.
+fn count_slot_units(
+    atoms: &[Atom],
+    rw: &Rewriter<'_>,
+    iri: IriTable<'_>,
+    stop: &dyn Fn() -> Result<()>,
+) -> Result<(usize, bool)> {
+    let mut classes: FxHashSet<T> = FxHashSet::default();
+    let mut roles_normal: FxHashSet<(T, T)> = FxHashSet::default();
+    let mut data_normal: FxHashSet<(T, u32)> = FxHashSet::default();
+    let mut roles_pf = 0usize;
+    let mut data_pf = 0usize;
+    let mut tops = 0usize;
+    for (idx, &a) in atoms.iter().enumerate() {
+        if idx.is_multiple_of(256) {
+            stop()?;
+        }
+        match a {
+            Atom::C(_, x) => {
+                classes.insert(x);
+            }
+            Atom::R(p, s, o) => {
+                if rw.is_property_function(iri.get(p)) {
+                    roles_pf += 1;
+                } else {
+                    roles_normal.insert((s, o));
+                }
+            }
+            Atom::Rd(p, x, d) => {
+                if rw.is_property_function(iri.get(p)) {
+                    data_pf += 1;
+                } else {
+                    data_normal.insert((x, d));
+                }
+            }
+            Atom::Top(T::Var(_)) => {
+                tops += 1;
+            }
+            Atom::Top(_) => {}
+        }
+    }
+    let alts = classes.len() + roles_normal.len() + roles_pf + data_normal.len() + data_pf + tops;
+    let needs_pf_bgp_split = alts > 1 && (roles_pf > 0 || data_pf > 0);
+    Ok((alts, needs_pf_bgp_split))
+}
+
+/// Exact emitted branch units for an `FConj`: property-function splits multiply out across
+/// branches, while non-PF heterogeneous local `UNION`s add within each emitted branch.
+fn conj_units(pf_split_product: usize, non_pf_extra_alts: usize) -> usize {
+    pf_split_product.saturating_mul(1usize.saturating_add(non_pf_extra_alts))
+}
+
+/// Count exact emitted branch units for one `FConj` without admitting or allocating algebra.
+fn count_fconj_units(
+    conj: &FConj,
+    arena: &ChoiceArena,
+    rw: &Rewriter<'_>,
+    iri: IriTable<'_>,
+) -> Result<usize> {
+    let mut pf_split_product = 1usize;
+    let mut non_pf_extra_alts = 0usize;
+    for &cs_id in &conj.slots {
+        let (alts, needs_pf_bgp_split) =
+            count_slot_units(&arena.get(cs_id).atoms, rw, iri, rw.stop)?;
+        if needs_pf_bgp_split {
+            pf_split_product = pf_split_product.saturating_mul(alts);
+        } else if alts > 1 {
+            non_pf_extra_alts = non_pf_extra_alts.saturating_add(alts - 1);
+        }
+    }
+    Ok(conj_units(pf_split_product, non_pf_extra_alts))
 }
 
 /// Lower one [`FConj`] in place: plain/VALUES single-shape slots share a compact BGP,
 /// heterogeneous slots lower to balanced local `UNION`s with `VALUES` per identical shape,
-/// `Rd` value-space filters stay inside their own alternative, and `Assign` wraps bindings.
+/// `Rd` value-space filters stay inside their own alternative, property-function patterns
+/// are placed on the right of the joins that bind their input variables, and `Assign`
+/// wraps bindings.
 #[allow(clippy::too_many_arguments)]
 fn lower_fconj(
     conj: &FConj,
@@ -2009,8 +2326,8 @@ fn lower_fconj(
     let mut slot_shapes: Vec<ChoiceShapes> = Vec::with_capacity(conj.slots.len());
     let mut est_bytes = 64usize;
     let mut est_rows: Option<f64> = Some(f64::INFINITY);
-    let mut units = 1usize;
     let mut pf_split_product = 1usize;
+    let mut non_pf_extra_alts = 0usize;
 
     for &cs_id in &conj.slots {
         let shapes = ChoiceShapes::of(&arena.get(cs_id).atoms, rw, iri, rw.stop)?;
@@ -2019,21 +2336,28 @@ fn lower_fconj(
             alts > 1 && (!shapes.roles_pf.is_empty() || !shapes.data_pf.is_empty());
         if needs_pf_bgp_split {
             pf_split_product = pf_split_product.saturating_mul(alts);
+        } else if alts > 1 {
+            non_pf_extra_alts = non_pf_extra_alts.saturating_add(alts - 1);
         }
-        est_bytes =
-            est_bytes.saturating_add(shapes.estimate_bytes(&bgp.consts, names, iri, graph_factor));
-        if alts > 1 {
-            // Track extra heterogeneous local alternatives additively.
-            units = units.saturating_add(alts - 1);
-        }
-        est_rows = match (est_rows, shapes.estimate_rows(rw, iri)) {
+        est_bytes = est_bytes.saturating_add(shapes.estimate_bytes(
+            &bgp.consts,
+            names,
+            iri,
+            graph_factor,
+            rw.stop,
+        )?);
+        let slot_rows = shapes.estimate_rows(rw, iri)?;
+        est_rows = match (est_rows, slot_rows) {
             (Some(cur), Some(r)) => Some(cur.min(r)),
             _ => None,
         };
         slot_shapes.push(shapes);
     }
+    let units = conj_units(pf_split_product, non_pf_extra_alts);
     if pf_split_product > 1 {
-        est_bytes = est_bytes.saturating_mul(pf_split_product);
+        est_bytes = est_bytes
+            .saturating_mul(pf_split_product)
+            .saturating_add((pf_split_product - 1).saturating_mul(2 * size_of::<GraphPattern>()));
     }
     if conj.slots.is_empty() {
         est_rows = Some(1.0);
@@ -2078,16 +2402,18 @@ fn lower_fconj(
     };
 
     let mut plain_patterns: Vec<TriplePattern> = Vec::new();
+    let mut plain_pf_patterns: Vec<TriplePattern> = Vec::new();
     let mut plain_values: Vec<(Variable, Vec<u32>)> = Vec::new();
     let mut complex_slots: Vec<GraphPattern> = Vec::new();
     // Property-function slots with multiple alternatives must keep each constant PF triple
-    // inside the same BGP as the plain patterns that bind its subject/object variables.
+    // on the right of the non-PF patterns and local unions that bind its input variables.
     enum BgpAlt {
         Plain(
             TriplePattern,
             Option<(Variable, Vec<u32>)>,
             Option<Expression>,
         ),
+        Pf(TriplePattern, Option<Expression>),
         Complex(GraphPattern),
     }
     let mut pf_slots: Vec<Vec<BgpAlt>> = Vec::new();
@@ -2122,7 +2448,7 @@ fn lower_fconj(
                     object: tp(o, rw),
                 });
             } else if let Some(&(p, s, o)) = shapes.roles_pf.first() {
-                plain_patterns.push(TriplePattern {
+                plain_pf_patterns.push(TriplePattern {
                     subject: tp(s, rw),
                     predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri.get(p))),
                     object: tp(o, rw),
@@ -2175,7 +2501,7 @@ fn lower_fconj(
                 ));
             }
             for (p, s, o) in shapes.roles_pf {
-                slot_alts.push(BgpAlt::Plain(
+                slot_alts.push(BgpAlt::Pf(
                     TriplePattern {
                         subject: tp(s, rw),
                         predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(
@@ -2183,7 +2509,6 @@ fn lower_fconj(
                         )),
                         object: tp(o, rw),
                     },
-                    None,
                     None,
                 ));
             }
@@ -2210,7 +2535,7 @@ fn lower_fconj(
             }
             for (p, x, d) in shapes.data_pf {
                 let val_var = rw.fresh_var();
-                slot_alts.push(BgpAlt::Plain(
+                slot_alts.push(BgpAlt::Pf(
                     TriplePattern {
                         subject: tp(x, rw),
                         predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(
@@ -2218,7 +2543,6 @@ fn lower_fconj(
                         )),
                         object: TermPattern::Variable(val_var.clone()),
                     },
-                    None,
                     Some(datatype_filter(&val_var, iri.get(d))),
                 ));
             }
@@ -2255,7 +2579,7 @@ fn lower_fconj(
             if let Some((sel, syms)) = vals {
                 gp = GraphPattern::Join {
                     left: Box::new(gp),
-                    right: Box::new(values_gp(sel, &syms, iri)),
+                    right: Box::new(values_gp(sel, &syms, iri, rw.stop)?),
                 };
             }
             alts.push(gp);
@@ -2282,21 +2606,10 @@ fn lower_fconj(
             if let Some((sel, syms)) = vals {
                 gp = GraphPattern::Join {
                     left: Box::new(gp),
-                    right: Box::new(values_gp(sel, &syms, iri)),
+                    right: Box::new(values_gp(sel, &syms, iri, rw.stop)?),
                 };
             }
             alts.push(gp);
-        }
-
-        for (p, s, o) in shapes.roles_pf {
-            alts.push(read_in(
-                vec![TriplePattern {
-                    subject: tp(s, rw),
-                    predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri.get(p))),
-                    object: tp(o, rw),
-                }],
-                graphs,
-            ));
         }
 
         for ((x, d), ps) in shapes.data_normal {
@@ -2321,26 +2634,10 @@ fn lower_fconj(
             if let Some((sel, syms)) = vals {
                 inner = GraphPattern::Join {
                     left: Box::new(inner),
-                    right: Box::new(values_gp(sel, &syms, iri)),
+                    right: Box::new(values_gp(sel, &syms, iri, rw.stop)?),
                 };
             }
             // Value-space filter stays strictly inside its own Rd alternative.
-            alts.push(GraphPattern::Filter {
-                expr: datatype_filter(&val_var, iri.get(d)),
-                inner: Box::new(inner),
-            });
-        }
-
-        for (p, x, d) in shapes.data_pf {
-            let val_var = rw.fresh_var();
-            let inner = read_in(
-                vec![TriplePattern {
-                    subject: tp(x, rw),
-                    predicate: NamedNodePattern::NamedNode(NamedNode::new_unchecked(iri.get(p))),
-                    object: TermPattern::Variable(val_var.clone()),
-                }],
-                graphs,
-            );
             alts.push(GraphPattern::Filter {
                 expr: datatype_filter(&val_var, iri.get(d)),
                 inner: Box::new(inner),
@@ -2363,6 +2660,7 @@ fn lower_fconj(
         loop {
             (rw.stop)()?;
             let mut pats = plain_patterns.clone();
+            let mut pf_pats = plain_pf_patterns.clone();
             let mut vals = plain_values.clone();
             let mut filters: Vec<Expression> = Vec::new();
             let mut extras: Vec<GraphPattern> = Vec::new();
@@ -2377,22 +2675,36 @@ fn lower_fconj(
                             filters.push(expr.clone());
                         }
                     }
+                    BgpAlt::Pf(t, f) => {
+                        pf_pats.push(t.clone());
+                        if let Some(expr) = f {
+                            filters.push(expr.clone());
+                        }
+                    }
                     BgpAlt::Complex(g) => extras.push(g.clone()),
                 }
             }
-            let mut branch = read_in(pats, graphs);
+            // Emit all non-PF patterns, VALUES tables, local UNIONs, and extras BEFORE
+            // any property-function pattern so required PF inputs are already bound.
+            let mut branch: Option<GraphPattern> = None;
+            if !pats.is_empty() {
+                branch = join_gp(branch, read_in(pats, graphs));
+            }
             for (sel, syms) in vals {
-                branch = GraphPattern::Join {
-                    left: Box::new(branch),
-                    right: Box::new(values_gp(sel, &syms, iri)),
-                };
+                branch = join_gp(branch, values_gp(sel, &syms, iri, rw.stop)?);
+            }
+            for c in &complex_slots {
+                branch = join_gp(branch, c.clone());
             }
             for e in extras {
-                branch = GraphPattern::Join {
-                    left: Box::new(branch),
-                    right: Box::new(e),
-                };
+                branch = join_gp(branch, e);
             }
+            if !pf_pats.is_empty() {
+                branch = join_gp(branch, read_in(pf_pats, graphs));
+            }
+            let mut branch = branch.unwrap_or_else(|| GraphPattern::Bgp {
+                patterns: Vec::new(),
+            });
             for f in filters {
                 branch = GraphPattern::Filter {
                     expr: f,
@@ -2417,39 +2729,26 @@ fn lower_fconj(
                 break;
             }
         }
-        let mut base = balanced_union(pf_branches).expect("non-empty pf branches");
-        for c in complex_slots {
-            base = GraphPattern::Join {
-                left: Box::new(base),
-                right: Box::new(c),
-            };
-        }
-        base
-    } else if !plain_patterns.is_empty() {
-        let mut base = read_in(plain_patterns, graphs);
-        for (sel, syms) in plain_values {
-            base = GraphPattern::Join {
-                left: Box::new(base),
-                right: Box::new(values_gp(sel, &syms, iri)),
-            };
-        }
-        for c in complex_slots {
-            base = GraphPattern::Join {
-                left: Box::new(base),
-                right: Box::new(c),
-            };
-        }
-        base
-    } else if let Some(mut it) = (!complex_slots.is_empty()).then(|| complex_slots.into_iter()) {
-        let first = it.next().expect("non-empty complex slots");
-        it.fold(first, |l, r| GraphPattern::Join {
-            left: Box::new(l),
-            right: Box::new(r),
-        })
+        balanced_union(pf_branches).expect("non-empty pf branches")
     } else {
-        GraphPattern::Bgp {
-            patterns: Vec::new(),
+        // Emit non-PF plain patterns, VALUES, and heterogeneous local UNIONs BEFORE
+        // singleton property-function patterns so PF inputs are bound by the left side.
+        let mut base: Option<GraphPattern> = None;
+        if !plain_patterns.is_empty() {
+            base = join_gp(base, read_in(plain_patterns, graphs));
+            for (sel, syms) in plain_values {
+                base = join_gp(base, values_gp(sel, &syms, iri, rw.stop)?);
+            }
         }
+        for c in complex_slots {
+            base = join_gp(base, c);
+        }
+        if !plain_pf_patterns.is_empty() {
+            base = join_gp(base, read_in(plain_pf_patterns, graphs));
+        }
+        base.unwrap_or_else(|| GraphPattern::Bgp {
+            patterns: Vec::new(),
+        })
     };
 
     // Preserve `Assign` (`LET`) semantics for correlated `EXISTS` / `LATERAL`.
@@ -2592,7 +2891,77 @@ pub(super) fn rewrite_bgp_factored(
         }));
     }
 
-    // 4. Prepare shared variable names for BGP projection (including blank nodes).
+    // 4. Enforce `budget.maxUnion` (both emitted branch units, including exact property-function
+    //    products, and witness-suppression copies) BEFORE reserving or allocating any emitted
+    //    algebra, so cap overflows cleanly return `Outcome::Derive` even under tight memory.
+    let mut comp_units: Vec<usize> = Vec::with_capacity(comp_results.len());
+    let mut total_copies = 0usize;
+    let mut bvars_buf: Vec<u32> = Vec::new();
+    for comp in &comp_results {
+        (rw.stop)()?;
+        let mut comp_unit_sum = 0usize;
+        let mut mask_counts: Vec<(Vec<u32>, usize)> = Vec::new();
+        for conj in &comp.conjs {
+            let conj_units = count_fconj_units(conj, &arena, rw, iri)?;
+            comp_unit_sum = comp_unit_sum.saturating_add(conj_units);
+            let running_units = if comp_units.iter().all(|&u| u == 1) && comp_unit_sum <= 1 {
+                1
+            } else {
+                comp_units
+                    .iter()
+                    .copied()
+                    .fold(comp_unit_sum, usize::saturating_add)
+            };
+            if running_units > rw.max_union {
+                drop(mask_counts);
+                drop(comp_results);
+                drop(arena);
+                drop(work_held);
+                return Ok(Outcome::Derive(format!(
+                    "its rewriting passed budget.maxUnion ({} branches)",
+                    rw.max_union
+                )));
+            }
+            fill_bound_vars_fconj(conj, &arena, &mut bvars_buf);
+            if let Some((_, cnt)) = mask_counts.iter_mut().find(|(s, _)| *s == bvars_buf) {
+                *cnt += 1;
+            } else {
+                mask_counts.push((bvars_buf.clone(), 1));
+            }
+        }
+        comp_units.push(comp_unit_sum);
+
+        if mask_counts.len() > 1 {
+            let mask_idx = MaskIndex::build(
+                mask_counts.iter().map(|(s, _)| s.as_slice()).collect(),
+                &rw.budget,
+                rw.stop,
+            )?;
+            let mut wider_ids: Vec<usize> = Vec::new();
+            for (set, _) in &mask_counts {
+                mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
+                for &w_idx in &wider_ids {
+                    total_copies = total_copies.saturating_add(mask_counts[w_idx].1);
+                }
+            }
+            drop(mask_idx);
+            if total_copies > rw.max_union {
+                drop(mask_counts);
+                drop(comp_results);
+                drop(arena);
+                drop(work_held);
+                return Ok(Outcome::Derive(format!(
+                    "the rows it leaves to unnamed individuals need {total_copies} copies of its \
+                     branches, past budget.maxUnion ({})",
+                    rw.max_union
+                )));
+            }
+        }
+    }
+
+    // 5. Prepare shared variable names for BGP projection (including blank nodes) and lower
+    //    each component in place, charging into a candidate `bgp_emitted` guard that transfers
+    //    to `rw.emitted_held` ONLY after lowering succeeds.
     let names_bytes = bgp.vars.iter().fold(0usize, |bytes, (term, _)| {
         let len = match term {
             TermPattern::Variable(v) => v.as_str().len(),
@@ -2619,23 +2988,17 @@ pub(super) fn rewrite_bgp_factored(
 
     let graphs = rw.graphs.clone();
 
-    // 5. Lower each component in place, compute additive cap units and witness-suppression
-    //    copies, charging into a candidate `bgp_emitted` guard that transfers to
-    //    `rw.emitted_held` ONLY after lowering and cap checks succeed.
     let mut bgp_emitted = crate::budget::Held::new(&rw.budget);
     let mut groups_meta_held = crate::budget::Held::new(&rw.budget);
     let mut groups_meta_charged = 0usize;
     let mut comp_groups: Vec<Vec<(Vec<u32>, Vec<RenderedConj>)>> =
         Vec::with_capacity(comp_results.len());
-    let mut comp_units: Vec<usize> = Vec::with_capacity(comp_results.len());
-    let mut total_copies = 0usize;
 
-    let mut bvars_buf: Vec<u32> = Vec::new();
-    for comp in &comp_results {
+    for (comp_idx, comp) in comp_results.iter().enumerate() {
         (rw.stop)()?;
         // Group surviving FConjs in this component by their sorted bound-variable mask.
         let mut groups: Vec<(Vec<u32>, Vec<RenderedConj>)> = Vec::new();
-        let mut comp_unit_sum = 0usize;
+        let mut lowered_units = 0usize;
 
         for conj in &comp.conjs {
             let rendered = lower_fconj(
@@ -2648,7 +3011,7 @@ pub(super) fn rewrite_bgp_factored(
                 iri,
                 &mut bgp_emitted,
             )?;
-            comp_unit_sum = comp_unit_sum.saturating_add(rendered.units);
+            lowered_units = lowered_units.saturating_add(rendered.units);
             fill_bound_vars_fconj(conj, &arena, &mut bvars_buf);
             match groups.iter_mut().find(|(s, _)| *s == bvars_buf) {
                 Some((_, g)) => {
@@ -2672,66 +3035,7 @@ pub(super) fn rewrite_bgp_factored(
                 }
             }
         }
-        comp_units.push(comp_unit_sum);
-
-        // Enforce additive cap incrementally so overflowing components stop early.
-        let running_units = if comp_units.iter().all(|&u| u == 1) {
-            1
-        } else {
-            comp_units
-                .iter()
-                .copied()
-                .fold(0usize, usize::saturating_add)
-        };
-        if running_units > rw.max_union {
-            drop(groups);
-            drop(comp_groups);
-            drop(groups_meta_held);
-            drop(bgp_emitted);
-            drop(names);
-            drop(names_held);
-            drop(comp_results);
-            drop(arena);
-            drop(work_held);
-            return Ok(Outcome::Derive(format!(
-                "its rewriting passed budget.maxUnion ({} branches)",
-                rw.max_union
-            )));
-        }
-
-        // Count witness-suppression copies within this component via MaskIndex.
-        if groups.len() > 1 {
-            let mask_idx = MaskIndex::build(
-                groups.iter().map(|(s, _)| s.as_slice()).collect(),
-                &rw.budget,
-                rw.stop,
-            )?;
-            let mut wider_ids: Vec<usize> = Vec::new();
-            for (set, _) in &groups {
-                mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
-                for &w_idx in &wider_ids {
-                    total_copies = total_copies.saturating_add(groups[w_idx].1.len());
-                }
-            }
-            drop(mask_idx);
-            if total_copies > rw.max_union {
-                drop(groups);
-                drop(comp_groups);
-                drop(groups_meta_held);
-                drop(bgp_emitted);
-                drop(names);
-                drop(names_held);
-                drop(comp_results);
-                drop(arena);
-                drop(work_held);
-                return Ok(Outcome::Derive(format!(
-                    "the rows it leaves to unnamed individuals need {total_copies} copies of its \
-                     branches, past budget.maxUnion ({})",
-                    rw.max_union
-                )));
-            }
-        }
-
+        debug_assert_eq!(lowered_units, comp_units[comp_idx]);
         comp_groups.push(groups);
     }
 
@@ -2750,7 +3054,8 @@ pub(super) fn rewrite_bgp_factored(
     };
 
     // 6. Apply witness suppression within each component (using MaskIndex) and assemble
-    //    each component's algebra, charging wider-group copies before cloning.
+    //    each component's algebra, charging both each group's own cloned patterns (while
+    //    the original rendered groups remain live) and wider-group copies before cloning.
     let mut comp_patterns: Vec<GraphPattern> = Vec::with_capacity(comp_groups.len());
     for groups in comp_groups {
         (rw.stop)()?;
@@ -2769,18 +3074,34 @@ pub(super) fn rewrite_bgp_factored(
         )?;
         let mut wider_ids: Vec<usize> = Vec::new();
 
-        // Admit bytes of all wider-group copies up front before cloning.
+        // Admit both each group's own cloned patterns (held temporarily while `groups`
+        // remains live) and all wider-group anti-join copies up front before cloning.
+        let mut own_bytes = 0usize;
         let mut copy_bytes = 0usize;
-        for (set, _) in &groups {
+        let mut copy_steps = 0usize;
+        for (set, group) in &groups {
+            for r in group {
+                copy_steps += 1;
+                if copy_steps.is_multiple_of(256) {
+                    (rw.stop)()?;
+                }
+                own_bytes = own_bytes.saturating_add(r.bytes);
+            }
             mask_idx.strict_supersets(set, &mut wider_ids, rw.stop)?;
             for &w_idx in &wider_ids {
                 for r in &groups[w_idx].1 {
+                    copy_steps += 1;
+                    if copy_steps.is_multiple_of(256) {
+                        (rw.stop)()?;
+                    }
                     copy_bytes = copy_bytes.saturating_add(r.bytes);
                 }
             }
         }
         bgp_emitted
             .try_grow(copy_bytes)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        let own_clone_held = crate::budget::Held::try_new(&rw.budget, own_bytes)
             .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
 
         let mut parts: Vec<GraphPattern> = Vec::with_capacity(groups.len());
@@ -2829,6 +3150,8 @@ pub(super) fn rewrite_bgp_factored(
             });
         }
         drop(mask_idx);
+        drop(groups);
+        drop(own_clone_held);
         comp_patterns.push(balanced_union(parts).expect("non-empty component"));
     }
     drop(groups_meta_held);

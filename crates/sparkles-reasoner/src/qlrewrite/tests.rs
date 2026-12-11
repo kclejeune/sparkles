@@ -3326,3 +3326,477 @@ fn factored_residual_cap_overflow_retains_sibling_bgp_and_releases_budget() {
         assert_eq!(cancel_pool.granted(), 0);
     }
 }
+
+#[test]
+fn factored_unprojected_single_occurrence_class_atom_rewrites_through_existential_like_flat() {
+    // Finding 1 (P0): `OneAtomMemo` must parameterize class seeds by endpoint eligibility so
+    // an unprojected single-occurrence class atom (`?y a ex:B`) rewrites through the
+    // auxiliary role of `ex:W ⊑ ∃ex:p.ex:B` to `W(_)` identically to flat PerfectRef.
+    let ttl = "ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; \
+               owl:onProperty ex:p ; owl:someValuesFrom ex:B ] .\n\
+               ex:B a owl:Class . ex:p a owl:ObjectProperty .\n\
+               ex:a a ex:W .\n";
+    let s = test_store(ttl);
+    let q = "SELECT ?x { ?x a ex:W . ?y a ex:B }";
+
+    let factored = run_sparql(&s, q, &ql_opts(DEFAULT_MAX_UNION));
+    let flat = run_flat_ql(&s, q, 4_096, vec![]);
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+    let got = sorted_rows(&factored);
+    assert_eq!(got, sorted_rows(&flat));
+    assert_eq!(got, vec![format!("<{EX}a>")]);
+
+    // When a named `ex:B` witness is also present, witness suppression keeps exact parity.
+    let ttl_named = format!("{ttl} ex:b a ex:B .\n");
+    let s_named = test_store(&ttl_named);
+    let factored_named = run_sparql(&s_named, q, &ql_opts(DEFAULT_MAX_UNION));
+    let flat_named = run_flat_ql(&s_named, q, 4_096, vec![]);
+    assert_eq!(factored_named.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored_named), sorted_rows(&flat_named));
+    assert_eq!(sorted_rows(&factored_named), vec![format!("<{EX}a>")]);
+
+    // Coupled variant where `?y` starts with 2 occurrences (`?y a ex:B . ?y a ex:B1`) and
+    // becomes single-occurrence only after `reduce` inside the coupled worklist (Step 1).
+    let ttl_coupled = "ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; \
+                       owl:onProperty ex:p ; owl:someValuesFrom ex:B1 ] .\n\
+                       ex:B1 a owl:Class ; rdfs:subClassOf ex:B .\n\
+                       ex:B a owl:Class . ex:p a owl:ObjectProperty .\n\
+                       ex:a a ex:W .\n";
+    let s_coupled = test_store(ttl_coupled);
+    let q_coupled = "SELECT ?x { ?x a ex:W . ?y a ex:B . ?y a ex:B1 }";
+    let factored_c = run_sparql(&s_coupled, q_coupled, &ql_opts(DEFAULT_MAX_UNION));
+    let flat_c = run_flat_ql(&s_coupled, q_coupled, 4_096, vec![]);
+    assert_eq!(factored_c.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored_c), sorted_rows(&flat_c));
+    assert_eq!(sorted_rows(&factored_c), vec![format!("<{EX}a>")]);
+}
+
+#[test]
+fn factored_heterogeneous_lowering_places_property_functions_after_binding_unions() {
+    // Finding 2 (P1): singleton property-function patterns (`?label apf:str ?x`) and
+    // multi-alternative PF branches must run AFTER the heterogeneous union/factor that
+    // binds `?x` (`ex:p rdfs:domain ex:A`), never in a left BGP with `?x` unbound.
+    const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    let ttl_singleton = "ex:A a owl:Class . ex:p a owl:ObjectProperty ; rdfs:domain ex:A .\n\
+                         ex:a ex:p ex:o .\n";
+    let s_singleton = test_store(ttl_singleton);
+
+    let q_singleton = format!("SELECT ?label {{ ?x a ex:A . ?label <{APF_STR}> ?x }}");
+    let factored = run_sparql(&s_singleton, &q_singleton, &ql_opts(DEFAULT_MAX_UNION));
+    let flat = run_flat_ql(&s_singleton, &q_singleton, 4_096, vec![]);
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+    let got = sorted_rows(&factored);
+    assert_eq!(got, sorted_rows(&flat));
+    assert_eq!(got, vec![format!("\"{EX}a\"")]);
+
+    // Multi-alternative PF slot alongside a heterogeneous domain union binding `?x`.
+    let ttl_multi = format!(
+        "ex:A a owl:Class . ex:p a owl:ObjectProperty ; rdfs:domain ex:A .\n\
+         <{APF_STR}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:labelProp .\n\
+         ex:labelProp a owl:ObjectProperty .\n\
+         ex:a ex:p ex:o .\n"
+    );
+    let s_multi = test_store(&ttl_multi);
+    let q_multi = "SELECT ?label { ?x a ex:A . ?label ex:labelProp ?x }";
+    let factored_m = run_sparql(&s_multi, q_multi, &ql_opts(DEFAULT_MAX_UNION));
+    assert_eq!(factored_m.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored_m), vec![format!("\"{EX}a\"")]);
+}
+
+#[test]
+fn factored_max_union_counts_exact_pf_product_and_checks_cap_before_allocation() {
+    // Finding 3 (P1):
+    // (a) Two coupled slots each with 2 property-function alternatives emit 2 * 2 = 4
+    //     branches, which MUST overflow `maxUnion = 3` (and succeed at `maxUnion = 4`).
+    const APF_STR: &str = "http://jena.apache.org/ARQ/property#str";
+    const APF_ASSIGN: &str = "http://jena.apache.org/ARQ/property#assign";
+    const APF_SPLIT_IRI: &str = "http://jena.apache.org/ARQ/property#splitIRI";
+    let ttl_small = format!(
+        "{PREFIXES}\n\
+         ex:p1 a owl:ObjectProperty . <{APF_STR}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:p1 .\n\
+         ex:p2 a owl:ObjectProperty . <{APF_ASSIGN}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:p2 .\n"
+    );
+    let t_small = tbox(&ttl_small);
+    let q_small = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?a ?b {{ ?a ex:p1 ?x . ?b ex:p2 ?x }}"
+    ));
+
+    let rw_cap3 = rewrite_query(&q_small, &[], &t_small, 3, None, &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rw_cap3.derive.len(),
+        1,
+        "2*2 = 4 emitted PF branches must overflow maxUnion=3: {:?}",
+        rw_cap3.nodes
+    );
+    assert!(
+        rw_cap3
+            .warnings
+            .iter()
+            .any(|w| w.contains("budget.maxUnion")),
+        "{:?}",
+        rw_cap3.warnings
+    );
+
+    let rw_cap4 = rewrite_query(&q_small, &[], &t_small, 4, None, &|| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(rw_cap4.derive.is_empty(), "{:?}", rw_cap4.warnings);
+    assert_eq!(branches(&rw_cap4), vec![4]);
+
+    // (b) Large PF branch overflow under a tight memory budget MUST check `maxUnion`
+    //     BEFORE reserving/allocating emitted algebra, returning `Outcome::Derive` cleanly
+    //     instead of failing with `BudgetExceeded(ServerMemory)`.
+    const APF_STR_SPLIT: &str = "http://jena.apache.org/ARQ/property#strSplit";
+    const APF_CONCAT: &str = "http://jena.apache.org/ARQ/property#concat";
+    const LIST_MEMBER: &str = "http://jena.apache.org/ARQ/list#member";
+    const LIST_INDEX: &str = "http://jena.apache.org/ARQ/list#index";
+    const LIST_LENGTH: &str = "http://jena.apache.org/ARQ/list#length";
+    let slot_pfs = [
+        [APF_STR, APF_ASSIGN],
+        [APF_SPLIT_IRI, APF_STR_SPLIT],
+        [APF_CONCAT, LIST_MEMBER],
+        [LIST_INDEX, LIST_LENGTH],
+    ];
+    let pad = "p".repeat(512);
+    let mut ttl_big = format!("{PREFIXES}\n");
+    for (slot, pfs) in slot_pfs.iter().enumerate() {
+        ttl_big.push_str(&format!("ex:slot{slot} a owl:ObjectProperty .\n"));
+        for pf in pfs {
+            ttl_big.push_str(&format!(
+                "<{pf}> a owl:ObjectProperty ; rdfs:subPropertyOf ex:slot{slot} .\n"
+            ));
+        }
+        for k in 0..16 {
+            ttl_big.push_str(&format!(
+                "ex:sub_{slot}_{k}_{pad} a owl:ObjectProperty ; rdfs:subPropertyOf ex:slot{slot} .\n"
+            ));
+        }
+    }
+    let t_big = tbox(&ttl_big);
+    // 4 coupled PF slots with 3 disjoint alternatives each -> 3^4 = 81 branches, each
+    // carrying wide padded VALUES tables (~3 MiB if admitted before checking maxUnion = 32).
+    let q_big = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?a ?b ?c ?d \
+         {{ ?a ex:slot0 ?x . ?b ex:slot1 ?x . ?c ex:slot2 ?x . ?d ex:slot3 ?x }}"
+    ));
+
+    let tight_pool = sparkles_core::sparql::pool::QueryPool::new(256 * 1024);
+    let guarded = rewrite_query_guarded_with_parent(
+        &q_big,
+        &[],
+        &t_big,
+        32,
+        None,
+        Some(tight_pool.work_parent()),
+        &|| Ok(()),
+    )
+    .expect("maxUnion=32 must fall back cleanly to Outcome::Derive before reserving emitted memory")
+    .unwrap();
+    assert_eq!(guarded.rewritten.derive.len(), 1);
+    assert!(
+        guarded
+            .rewritten
+            .warnings
+            .iter()
+            .any(|w| w.contains("budget.maxUnion")),
+        "{:?}",
+        guarded.rewritten.warnings
+    );
+    drop(guarded);
+    assert_eq!(tight_pool.granted(), 0);
+
+    // Confirm the same tight pool genuinely fails memory admission when maxUnion allows 81.
+    let err = rewrite_query_guarded_with_parent(
+        &q_big,
+        &[],
+        &t_big,
+        128,
+        None,
+        Some(tight_pool.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::ServerMemory,
+                ..
+            })
+        ),
+        "expected ServerMemory refusal at maxUnion=128, got {err:?}"
+    );
+    assert_eq!(tight_pool.granted(), 0);
+}
+
+#[test]
+fn factored_eight_reflexive_properties_collapse_without_spurious_fallback() {
+    // Finding 4 (P1): 8 reflexive properties (`ex:a ex:p_i ?x`, `?x` projected, `maxUnion = 2`)
+    // must collapse to 2 minimal branches (original conjunction + empty conjunction binding
+    // `?x = ex:a`) without hitting the coupled worklist ceiling and losing reflexive answers.
+    let mut ttl = String::new();
+    for i in 0..8 {
+        ttl.push_str(&format!(
+            "ex:p_{i} a owl:ObjectProperty , owl:ReflexiveProperty .\n\
+             ex:a ex:p_{i} ex:b .\n"
+        ));
+    }
+    let s = test_store(&ttl);
+    let q = "SELECT ?x { \
+        ex:a ex:p_0 ?x . ex:a ex:p_1 ?x . ex:a ex:p_2 ?x . ex:a ex:p_3 ?x . \
+        ex:a ex:p_4 ?x . ex:a ex:p_5 ?x . ex:a ex:p_6 ?x . ex:a ex:p_7 ?x \
+    }";
+
+    let t = tbox(&format!("{PREFIXES}{ttl}"));
+    let rw = rewrite_query(
+        &parse(&format!("PREFIX ex: <{EX}> {q}")),
+        &[],
+        &t,
+        2,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        rw.derive.is_empty(),
+        "must not fall back: {:?}",
+        rw.warnings
+    );
+    assert_eq!(branches(&rw), vec![2]);
+
+    let factored = run_sparql(&s, q, &ql_opts(2));
+    let flat = run_flat_ql(&s, q, 4_096, vec![]);
+    assert_eq!(factored.reasoning().unwrap().report.tables, 0);
+    let got = sorted_rows(&factored);
+    assert_eq!(got, sorted_rows(&flat));
+    assert_eq!(got, vec![format!("<{EX}a>"), format!("<{EX}b>")]);
+
+    // Also verify the 2-variable 8-reflexive-property conjunction under `maxUnion = 2`.
+    let q_vars = "SELECT ?x ?y { \
+        ?x ex:p_0 ?y . ?x ex:p_1 ?y . ?x ex:p_2 ?y . ?x ex:p_3 ?y . \
+        ?x ex:p_4 ?y . ?x ex:p_5 ?y . ?x ex:p_6 ?y . ?x ex:p_7 ?y \
+    }";
+    let factored_v = run_sparql(&s, q_vars, &ql_opts(2));
+    let flat_v = run_flat_ql(&s, q_vars, 4_096, vec![]);
+    assert_eq!(factored_v.reasoning().unwrap().report.tables, 0);
+    assert_eq!(sorted_rows(&factored_v), sorted_rows(&flat_v));
+}
+
+#[test]
+fn factored_pre_admits_reducer_clones_and_witness_suppression_own_group_copies() {
+    // Finding 5 (P1):
+    // (a) Tight-budget admission on the coupled reducer path (`factored.rs:1445`): two
+    //     coupled slots sharing a non-distinguished variable with wide shared closures.
+    let mut ttl_red =
+        format!("{PREFIXES}\n ex:P a owl:ObjectProperty . ex:Q a owl:ObjectProperty .\n");
+    for i in 0..256 {
+        ttl_red.push_str(&format!(
+            "ex:r{i} a owl:ObjectProperty ; rdfs:subPropertyOf ex:P , ex:Q .\n"
+        ));
+    }
+    let t_red = tbox(&ttl_red);
+    let q_red = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x ex:P ?y . ?x ex:Q ?y }}"
+    ));
+    let big_pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    let ok_red = rewrite_query_guarded_with_parent(
+        &q_red,
+        &[],
+        &t_red,
+        DEFAULT_MAX_UNION,
+        None,
+        Some(big_pool.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let red_emitted = big_pool.granted();
+    assert!(red_emitted > 0);
+    drop(ok_red);
+    assert_eq!(big_pool.granted(), 0);
+
+    // Sweeping tight pools below peak saturation memory (including reducer clones + scratch)
+    // must cleanly refuse with `ServerMemory` and release 100% of credit.
+    for cap in [8 * 1024, 16 * 1024, 24 * 1024, 32 * 1024] {
+        let p = sparkles_core::sparql::pool::QueryPool::new(cap);
+        match rewrite_query_guarded_with_parent(
+            &q_red,
+            &[],
+            &t_red,
+            DEFAULT_MAX_UNION,
+            None,
+            Some(p.work_parent()),
+            &|| Ok(()),
+        ) {
+            Err(sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+                kind: sparkles_core::BudgetKind::ServerMemory,
+                ..
+            })) => {}
+            Ok(Some(g)) => drop(g),
+            other => panic!("unexpected result at cap {cap}: {other:?}"),
+        }
+        assert_eq!(p.granted(), 0, "leaked pool credit at cap {cap}");
+    }
+
+    // (b) Tight-budget admission on witness-suppression group copies (`factored.rs:2772`):
+    //     while `groups` stays live so wider groups can be cloned, each group's `own`
+    //     patterns are also cloned into `parts`. Peak credit MUST include `own_bytes` on
+    //     top of `bgp_emitted` (`own_bytes + wider_copy_bytes`), then release `own_bytes`
+    //     once `groups` drops.
+    let pad = "w".repeat(512);
+    let mut ttl_ws = format!(
+        "{PREFIXES}\n\
+         ex:A a owl:Class . ex:B a owl:Class . ex:p a owl:ObjectProperty .\n\
+         ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; \
+           owl:onProperty ex:p ; owl:someValuesFrom ex:B ] .\n"
+    );
+    for i in 0..48 {
+        ttl_ws.push_str(&format!(
+            "ex:bsub_{i}_{pad} a owl:Class ; rdfs:subClassOf ex:B .\n\
+             ex:wsub_{i}_{pad} a owl:Class ; rdfs:subClassOf ex:W .\n"
+        ));
+    }
+    let t_ws = tbox(&ttl_ws);
+    // Component `[1]` (`?y a ex:B`) has 2 mask groups: mask `[]` (`W` + 48 subclasses) and
+    // mask `[y]` (`B` + 48 subclasses + `p(_, ?y)`), triggering witness suppression.
+    let q_ws = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x a ex:A . ?y a ex:B }}"
+    ));
+    // Use a 1 MiB finite limit so `Budget`'s step granularity is ~64 B (not 16 KiB),
+    // giving exact peak vs final emitted measurements.
+    let measure_budget = crate::budget::Budget::new(Some(1 << 20));
+    let guarded_ws = rewrite_query_in_budget(
+        &q_ws,
+        &[],
+        &t_ws,
+        DEFAULT_MAX_UNION,
+        &measure_budget,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let peak = measure_budget.peak();
+    let final_emitted = measure_budget.used();
+    assert!(
+        final_emitted > 40 * 1024,
+        "expected sizeable emitted algebra, got {final_emitted}"
+    );
+    assert!(
+        peak > final_emitted + 40 * 1024,
+        "expected own-group clone overlap during witness suppression: peak={peak}, final={final_emitted}"
+    );
+    drop(guarded_ws);
+    assert_eq!(measure_budget.used(), 0);
+
+    // A tight memory cap strictly between `final_emitted` (`own_bytes + wider_copy_bytes`)
+    // and `peak` (`2 * own_bytes + wider_copy_bytes`) MUST fail during witness suppression
+    // before cloning and release 100% of parent pool credit.
+    let tight_cap = (final_emitted + peak) / 2;
+    let tight_ws = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    let err = rewrite_query_guarded_with_parent(
+        &q_ws,
+        &[],
+        &t_ws,
+        DEFAULT_MAX_UNION,
+        Some(tight_cap as u64),
+        Some(tight_ws.work_parent()),
+        &|| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("memory limit"),
+        "expected memory-limit refusal when own-group clone overlaps live groups (final={final_emitted}, peak={peak}, cap={tight_cap}), got {err:?}"
+    );
+    assert_eq!(tight_ws.granted(), 0);
+}
+
+#[test]
+fn factored_wide_values_estimation_and_construction_poll_cancellation() {
+    // Finding 6 (P1): wide `VALUES` byte estimation, snapshot row estimation, and
+    // `values_gp` construction must each poll `stop` periodically (every 256 entries).
+    let mut ttl = String::from("ex:BigClass a owl:Class . ex:Other a owl:Class .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!(
+            "ex:Sub_{i} a owl:Class ; rdfs:subClassOf ex:BigClass .\n"
+        ));
+    }
+    ttl.push_str("ex:s1 a ex:Sub_0 , ex:Other .\n");
+    let s = test_store(&ttl);
+    let snap = s.snapshot();
+    let t = tbox(&format!("{PREFIXES}{ttl}"));
+    // 2-atom BGP enters `rewrite_bgp_factored` directly with a 1,025-entry VALUES table.
+    let q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x a ex:BigClass . ?x a ex:Other }}"
+    ));
+
+    let total_polls = std::sync::atomic::AtomicUsize::new(0);
+    let pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+    let budget = crate::budget::Budget::with_parent(None, Some(pool.work_parent()));
+    let ok = rewrite_query_in_budget_with_extensions(
+        &q,
+        &[],
+        &t,
+        &[],
+        DEFAULT_MAX_UNION,
+        &budget,
+        None,
+        Some(snap.as_ref()),
+        &|| {
+            total_polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let polls = total_polls.load(std::sync::atomic::Ordering::Relaxed);
+    drop(ok);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+    // 1,025 entries polled every 256 entries across OneAtomMemo, expand_atom,
+    // saturate_independent_factor, count_slot_units, ChoiceShapes::of, estimate_bytes,
+    // estimate_rows, and values_gp must produce at least 30 polls (including >= 12 during
+    // lowering's estimate_bytes + estimate_rows + values_gp).
+    assert!(
+        polls >= 30,
+        "expected frequent stop polls across wide VALUES lowering, got {polls}"
+    );
+
+    // Cancel late in lowering (hitting `estimate_bytes`, `estimate_rows`, and `values_gp`),
+    // verifying clean `Cancelled` error and zero leaked pool credit at every point.
+    for offset in [1usize, 2, 4, 6, 8, 10, 12] {
+        let limit = polls.saturating_sub(offset);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let cancel_pool = sparkles_core::sparql::pool::QueryPool::new(16 << 20);
+        let cancel_budget =
+            crate::budget::Budget::with_parent(None, Some(cancel_pool.work_parent()));
+        let res = rewrite_query_in_budget_with_extensions(
+            &q,
+            &[],
+            &t,
+            &[],
+            DEFAULT_MAX_UNION,
+            &cancel_budget,
+            None,
+            Some(snap.as_ref()),
+            &|| {
+                if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= limit {
+                    return Err(sparkles_core::Error::Cancelled);
+                }
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(res, Err(sparkles_core::Error::Cancelled)),
+            "expected Cancelled at poll {limit}/{polls}, got {res:?}"
+        );
+        drop(cancel_budget);
+        assert_eq!(
+            cancel_pool.granted(),
+            0,
+            "leaked pool credit on cancellation at poll {limit}/{polls}"
+        );
+    }
+}
