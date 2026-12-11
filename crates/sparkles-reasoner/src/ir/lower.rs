@@ -64,10 +64,79 @@ pub(crate) enum Shape {
 pub(crate) struct Lowered {
     pub shape: Shape,
     pub strata: Vec<Vec<CRule>>,
+    /// existential rules (TGDs) of each stratum, in program order, parallel to `strata`
+    pub chase: Vec<Vec<ChaseRule>>,
     /// the rules without an IR feature that have a `noValue`, by index, when the program
     /// runs by strata: their `noValue` reads complete lower strata (Q7)
     pub stratified_novalue: Vec<usize>,
     _held: Held,
+}
+
+/// A logical head atom of an existential rule, pre-classified for fast witness probing
+/// and materialization without body-side `RelTuple` builtins.
+#[derive(Clone, Debug)]
+pub(crate) enum ChaseHead {
+    Triple([Slot; 3]),
+    Rel0 { key: u64 },
+    Rel1 { key: u64, a0: Slot },
+    Rel2 { key: u64, a0: Slot, a1: Slot },
+    RelN { key: u64, a0: Slot, tail: Vec<Slot> },
+    Action(crate::builtins::HeadAction, Vec<Slot>),
+}
+
+impl ChaseHead {
+    fn vars(&self, out: &mut Vec<usize>) {
+        let mut push = |s: Slot| {
+            if let Slot::Var(v) = s {
+                out.push(v);
+            }
+        };
+        match self {
+            ChaseHead::Triple(slots) => slots.iter().copied().for_each(push),
+            ChaseHead::Rel0 { .. } => {}
+            ChaseHead::Rel1 { a0, .. } => push(*a0),
+            ChaseHead::Rel2 { a0, a1, .. } => {
+                push(*a0);
+                push(*a1);
+            }
+            ChaseHead::RelN { a0, tail, .. } => {
+                push(*a0);
+                tail.iter().copied().for_each(push);
+            }
+            ChaseHead::Action(_, args) => args.iter().copied().for_each(push),
+        }
+    }
+}
+
+/// One connected component of witness head atoms sharing existential variables.
+#[derive(Clone, Debug)]
+pub(crate) struct WitnessComponent {
+    /// Indices into [`ChaseRule::heads`], ordered greedily for backtracking.
+    pub atoms: Vec<usize>,
+}
+
+/// A lowered existential rule (TGD), compiled once from its logical [`Rule`] before
+/// physical lowering.
+#[derive(Debug)]
+pub(crate) struct ChaseRule {
+    /// Index of the logical rule in the program (stable across threads and rounds).
+    pub rule_id: usize,
+    /// The body lowered to a standard [`CRule`] with an empty head, so the existing
+    /// planner, `Eval`, and work-splitter find body matches.
+    pub body: CRule,
+    /// Ordered distinct frontier variable slots (bound by body, appearing in head).
+    pub frontier: Vec<usize>,
+    /// Ordered distinct existential variable slots (unbound by body, appearing in head).
+    pub exists: Vec<usize>,
+    /// Logical head atoms in program order.
+    pub heads: Vec<ChaseHead>,
+    /// Independent connected components of head atoms for restricted-chase witness probes:
+    /// every component must be satisfied to suppress firing.
+    pub witness_components: Vec<WitnessComponent>,
+    /// Whether witness probes need the derived tier's subject-ordered or object-ordered
+    /// index.
+    pub witness_needs_s: bool,
+    pub witness_needs_o: bool,
 }
 
 impl Lowered {
@@ -75,6 +144,10 @@ impl Lowered {
     #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self._held.bytes()
+    }
+
+    pub fn has_existentials(&self) -> bool {
+        self.chase.iter().any(|c| !c.is_empty())
     }
 }
 
@@ -163,40 +236,69 @@ impl Program {
         }
     }
 
+    /// Lower the program, refusing existential rules for callers (query-time demand,
+    /// explanations, incremental maintenance) that only accept flat non-existential rules.
+    pub fn lower_without_existentials(&self, budget: &Arc<Budget>) -> Result<Lowered, LowerError> {
+        if let Some(r) = self.rules.iter().find(|r| !r.exists.is_empty()) {
+            return Err(LowerError::Existential {
+                rule: r.name.clone(),
+            });
+        }
+        self.lower(budget)
+    }
+
     /// The program's rules in evaluation form, by stratum, charged to `budget` before
-    /// each is built and while they live.
+    /// each is built and while they live. Existential rules are lowered into
+    /// [`Lowered::chase`] in program order per stratum.
     pub fn lower(&self, budget: &Arc<Budget>) -> Result<Lowered, LowerError> {
         let shape = self.shape();
         // the lowered rules read their lists again when list cells arrive, unless the
         // program keeps the Jena path's order of list reads ([`Program::ordered`])
         let replays = shape != Shape::Jena && !self.ordered;
         let mut held = Held::new(budget);
-        for r in &self.rules {
-            if !r.exists.is_empty() {
-                return Err(LowerError::Existential {
-                    rule: r.name.clone(),
-                });
-            }
-        }
         // the rules of each stratum, which the outer vectors are allocated for exactly
         let count = match shape {
             Shape::Jena | Shape::Monotone => 1,
             Shape::Strata => self.strata.count as usize,
         };
-        held.try_grow(count * (size_of::<Vec<CRule>>() + size_of::<usize>()))?;
+        let has_existentials = self.has_existentials();
+        let chase_outer = usize::from(has_existentials) * count;
+        held.try_grow(
+            count * (size_of::<Vec<CRule>>() + size_of::<usize>())
+                + chase_outer * (size_of::<Vec<ChaseRule>>() + size_of::<usize>()),
+        )?;
         let mut sizes = vec![0usize; count];
+        let mut chase_sizes = vec![0usize; chase_outer];
         match shape {
-            Shape::Jena | Shape::Monotone => sizes[0] = self.rules.len(),
+            Shape::Jena | Shape::Monotone => {
+                for r in &self.rules {
+                    if r.exists.is_empty() {
+                        sizes[0] += 1;
+                    } else {
+                        chase_sizes[0] += 1;
+                    }
+                }
+            }
             Shape::Strata => {
                 for part in &self.strata.parts {
-                    sizes[part.stratum as usize] += 1;
+                    if self.rules[part.rule].exists.is_empty() {
+                        sizes[part.stratum as usize] += 1;
+                    } else {
+                        chase_sizes[part.stratum as usize] += 1;
+                    }
                 }
             }
         }
-        held.try_grow(sizes.iter().sum::<usize>() * size_of::<CRule>())?;
+        held.try_grow(
+            sizes.iter().sum::<usize>() * size_of::<CRule>()
+                + chase_sizes.iter().sum::<usize>() * size_of::<ChaseRule>(),
+        )?;
         let mut strata: Vec<Vec<CRule>> = sizes.iter().map(|&n| Vec::with_capacity(n)).collect();
+        let mut chase: Vec<Vec<ChaseRule>> =
+            chase_sizes.iter().map(|&n| Vec::with_capacity(n)).collect();
         drop(sizes);
-        held.shrink(count * size_of::<usize>());
+        drop(chase_sizes);
+        held.shrink((count + chase_outer) * size_of::<usize>());
         // the first origin of each rule's builtins that have none
         held.try_grow(self.rules.len() * size_of::<usize>())?;
         let mut origins = Vec::with_capacity(self.rules.len());
@@ -208,22 +310,32 @@ impl Program {
         match shape {
             Shape::Jena | Shape::Monotone => {
                 for (i, r) in self.rules.iter().enumerate() {
-                    // the indices of every head, scratch charged while they live
-                    let n = r.head.len() * size_of::<usize>();
-                    held.try_grow(n)?;
-                    let heads: Vec<usize> = (0..r.head.len()).collect();
-                    let rule = lower_charged(self, &mut held, i, &heads, replays, origins[i]);
-                    drop(heads);
-                    held.shrink(n);
-                    strata[0].push(rule?);
+                    if r.exists.is_empty() {
+                        // the indices of every head, scratch charged while they live
+                        let n = r.head.len() * size_of::<usize>();
+                        held.try_grow(n)?;
+                        let heads: Vec<usize> = (0..r.head.len()).collect();
+                        let rule = lower_charged(self, &mut held, i, &heads, replays, origins[i]);
+                        drop(heads);
+                        held.shrink(n);
+                        strata[0].push(rule?);
+                    } else {
+                        let rule = lower_chase_charged(self, &mut held, i, replays, origins[i])?;
+                        chase[0].push(rule);
+                    }
                 }
             }
             Shape::Strata => {
                 for part in &self.strata.parts {
                     let ri = part.rule;
-                    let rule =
-                        lower_charged(self, &mut held, ri, &part.heads, replays, origins[ri]);
-                    strata[part.stratum as usize].push(rule?);
+                    if self.rules[ri].exists.is_empty() {
+                        let rule =
+                            lower_charged(self, &mut held, ri, &part.heads, replays, origins[ri]);
+                        strata[part.stratum as usize].push(rule?);
+                    } else {
+                        let rule = lower_chase_charged(self, &mut held, ri, replays, origins[ri])?;
+                        chase[part.stratum as usize].push(rule);
+                    }
                 }
             }
         }
@@ -237,6 +349,7 @@ impl Program {
         Ok(Lowered {
             shape,
             strata,
+            chase,
             stratified_novalue,
             _held: held,
         })
@@ -511,4 +624,302 @@ fn lower_rule(
 /// Whether a rule reads RDF lists, through a list builtin or a head action.
 pub(crate) fn reads_lists(r: &CRule) -> bool {
     crate::engine::reads_lists(r) || r.head.iter().any(|h| matches!(h, CHead::Action(..)))
+}
+
+fn chase_rule_bytes(r: &ChaseRule) -> usize {
+    let head_vecs: usize = r
+        .heads
+        .iter()
+        .map(|h| match h {
+            ChaseHead::RelN { tail, .. } => tail.capacity() * size_of::<Slot>(),
+            ChaseHead::Action(_, args) => args.capacity() * size_of::<Slot>(),
+            _ => 0,
+        })
+        .sum();
+    let comp_vecs: usize = r
+        .witness_components
+        .iter()
+        .map(|c| c.atoms.capacity() * size_of::<usize>())
+        .sum();
+    crule_bytes(&r.body)
+        + r.frontier.capacity() * size_of::<usize>()
+        + r.exists.capacity() * size_of::<usize>()
+        + r.heads.capacity() * size_of::<ChaseHead>()
+        + head_vecs
+        + r.witness_components.capacity() * size_of::<WitnessComponent>()
+        + comp_vecs
+}
+
+fn chase_rule_bound(r: &Rule) -> usize {
+    let body_bound = lowered_bound(r, &[]);
+    let head_slots: usize = r
+        .head
+        .iter()
+        .map(|h| match h {
+            Head::Atom(a) => a.args.len(),
+            Head::Action(_, args) => args.len(),
+        })
+        .sum();
+    // Generous exact upper bound for frontier, exists, heads, witness components, and
+    // planning scratch (rounded capacities).
+    body_bound
+        + (r.nvars.next_power_of_two() * 2 + r.head.len().next_power_of_two() * 4)
+            * size_of::<usize>()
+        + r.head.len().next_power_of_two()
+            * (size_of::<ChaseHead>() + size_of::<WitnessComponent>())
+        + head_slots.next_power_of_two() * size_of::<Slot>()
+        + 256
+}
+
+fn lower_chase_charged(
+    p: &Program,
+    held: &mut Held,
+    ri: usize,
+    replays: bool,
+    origin: usize,
+) -> Result<ChaseRule, LowerError> {
+    let bound = chase_rule_bound(&p.rules[ri]);
+    held.try_grow(bound)?;
+    match lower_chase_rule(p, ri, replays, origin) {
+        Ok(rule) => {
+            let kept = chase_rule_bytes(&rule);
+            if kept > bound {
+                held.try_grow(kept - bound)?;
+            } else {
+                held.shrink(bound - kept);
+            }
+            Ok(rule)
+        }
+        Err(e) => {
+            held.shrink(bound);
+            Err(e)
+        }
+    }
+}
+
+/// Lower existential rule `ri`: compile ordered frontier and existential slots once from
+/// the logical rule, lower only its body to a [`CRule`], and plan connected witness
+/// components over its logical heads.
+fn lower_chase_rule(
+    p: &Program,
+    ri: usize,
+    replays: bool,
+    first_origin: usize,
+) -> Result<ChaseRule, LowerError> {
+    let r = &p.rules[ri];
+    // Compile ordered frontier and ordered existential slots once from the logical rule
+    // before physical lowering adds fresh tail variables.
+    let frontier = r.logical_frontier();
+    let exists = r.logical_exists();
+    let body = lower_rule(p, ri, &[], replays, first_origin)?;
+
+    let mut heads = Vec::with_capacity(r.head.len());
+    for h in &r.head {
+        match h {
+            Head::Atom(a) => match a.pred {
+                Pred::Triple => heads.push(ChaseHead::Triple([a.args[0], a.args[1], a.args[2]])),
+                Pred::Rel(rel) => {
+                    let k = key(rel);
+                    match a.args.len() {
+                        0 => heads.push(ChaseHead::Rel0 { key: k }),
+                        1 => heads.push(ChaseHead::Rel1 {
+                            key: k,
+                            a0: a.args[0],
+                        }),
+                        2 => heads.push(ChaseHead::Rel2 {
+                            key: k,
+                            a0: a.args[0],
+                            a1: a.args[1],
+                        }),
+                        _ => heads.push(ChaseHead::RelN {
+                            key: k,
+                            a0: a.args[0],
+                            tail: a.args[1..].to_vec(),
+                        }),
+                    }
+                }
+            },
+            Head::Action(act, args) => heads.push(ChaseHead::Action(*act, args.to_vec())),
+        }
+    }
+
+    let (witness_components, witness_needs_s, witness_needs_o) =
+        plan_witness_components(&heads, &exists, r.nvars);
+
+    Ok(ChaseRule {
+        rule_id: ri,
+        body,
+        frontier,
+        exists,
+        heads,
+        witness_components,
+        witness_needs_s,
+        witness_needs_o,
+    })
+}
+
+/// Partition `heads` into independent connected components over existential variables,
+/// placing ground heads first (O(1) rejection) and ordering atoms within each component
+/// greedily from most constrained to least constrained.
+fn plan_witness_components(
+    heads: &[ChaseHead],
+    exists: &[usize],
+    nvars: usize,
+) -> (Vec<WitnessComponent>, bool, bool) {
+    let mut is_exist = vec![false; nvars];
+    for &v in exists {
+        is_exist[v] = true;
+    }
+
+    // Collect the existential variables of each head atom.
+    let mut head_exists: Vec<Vec<usize>> = Vec::with_capacity(heads.len());
+    let mut scratch = Vec::new();
+    for h in heads {
+        scratch.clear();
+        h.vars(&mut scratch);
+        let mut ex: Vec<usize> = scratch
+            .iter()
+            .copied()
+            .filter(|&v| v < nvars && is_exist[v])
+            .collect();
+        ex.sort_unstable();
+        ex.dedup();
+        head_exists.push(ex);
+    }
+
+    let mut components = Vec::new();
+    let mut non_ground = Vec::new();
+    for (hi, ex) in head_exists.iter().enumerate() {
+        if ex.is_empty() {
+            components.push(WitnessComponent { atoms: vec![hi] });
+        } else {
+            non_ground.push(hi);
+        }
+    }
+
+    // Union-find over non-ground head atoms sharing any existential variable.
+    let m = non_ground.len();
+    let mut parent: Vec<usize> = (0..m).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut var_owner: Vec<Option<usize>> = vec![None; nvars];
+    for (idx, &hi) in non_ground.iter().enumerate() {
+        for &v in &head_exists[hi] {
+            if let Some(prev) = var_owner[v] {
+                let ra = find(&mut parent, prev);
+                let rb = find(&mut parent, idx);
+                if ra != rb {
+                    if ra < rb {
+                        parent[rb] = ra;
+                    } else {
+                        parent[ra] = rb;
+                    }
+                }
+            } else {
+                var_owner[v] = Some(idx);
+            }
+        }
+    }
+
+    // Group non-ground heads by component root in deterministic order.
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for (idx, &hi) in non_ground.iter().enumerate() {
+        let root = find(&mut parent, idx);
+        groups[root].push(hi);
+    }
+
+    let mut needs_s = false;
+    let mut needs_o = false;
+
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        let mut remaining = group;
+        let mut bound = vec![true; nvars];
+        for &v in exists {
+            bound[v] = false;
+        }
+        let mut ordered = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let slot_bound = |s: Slot, bound: &[bool]| match s {
+                Slot::Var(v) => bound[v],
+                Slot::Const(_) => true,
+                Slot::Any => false,
+            };
+            let best_pos = remaining
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &hi)| {
+                    let unbound = head_exists[hi].iter().filter(|&&v| !bound[v]).count();
+                    let (has_bound_anchor, tail_unbound) = match &heads[hi] {
+                        ChaseHead::Triple([s, _, o]) => {
+                            (slot_bound(*s, &bound) || slot_bound(*o, &bound), false)
+                        }
+                        ChaseHead::Rel0 { .. } => (true, false),
+                        ChaseHead::Rel1 { a0, .. } => (slot_bound(*a0, &bound), false),
+                        ChaseHead::Rel2 { a0, a1, .. } => {
+                            (slot_bound(*a0, &bound) || slot_bound(*a1, &bound), false)
+                        }
+                        ChaseHead::RelN { a0, tail, .. } => {
+                            let tu = tail.iter().any(|&s| !slot_bound(s, &bound));
+                            (slot_bound(*a0, &bound) || !tu, tu)
+                        }
+                        ChaseHead::Action(..) => (true, false),
+                    };
+                    (
+                        usize::from(unbound > 0),
+                        usize::from(!has_bound_anchor),
+                        usize::from(tail_unbound),
+                        unbound,
+                        hi,
+                    )
+                })
+                .map(|(pos, _)| pos)
+                .unwrap();
+            let hi = remaining.remove(best_pos);
+            match &heads[hi] {
+                ChaseHead::Triple([s, _, o]) => {
+                    let sb = slot_bound(*s, &bound);
+                    let ob = slot_bound(*o, &bound);
+                    if sb && !ob {
+                        needs_s = true;
+                    } else if !sb && ob {
+                        needs_o = true;
+                    }
+                }
+                ChaseHead::Rel2 { a0, a1, .. } => {
+                    let sb = slot_bound(*a0, &bound);
+                    let ob = slot_bound(*a1, &bound);
+                    if sb && !ob {
+                        needs_s = true;
+                    } else if !sb && ob {
+                        needs_o = true;
+                    }
+                }
+                ChaseHead::RelN { a0, tail, .. } => {
+                    let sb = slot_bound(*a0, &bound);
+                    let tb = tail.iter().all(|&s| slot_bound(s, &bound));
+                    if sb && !tb {
+                        needs_s = true;
+                    } else if !sb && tb {
+                        needs_o = true;
+                    }
+                }
+                ChaseHead::Rel0 { .. } | ChaseHead::Rel1 { .. } | ChaseHead::Action(..) => {}
+            }
+            for &v in &head_exists[hi] {
+                bound[v] = true;
+            }
+            ordered.push(hi);
+        }
+        components.push(WitnessComponent { atoms: ordered });
+    }
+
+    (components, needs_s, needs_o)
 }

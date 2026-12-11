@@ -2071,6 +2071,7 @@ pub(crate) fn limits() -> Limits {
         magic: None,
         sampled_planning: false,
         relations: Default::default(),
+        chase_mode: crate::ChaseMode::Restricted,
         cancel: None,
         deadline: None,
         progress: None,

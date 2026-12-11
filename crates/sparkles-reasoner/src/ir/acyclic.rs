@@ -51,6 +51,12 @@ const O: u8 = 2;
 pub(crate) enum Position {
     /// a column of a constant predicate
     Pred(u64, u8),
+    /// the subject of `rdf:type` with a constant class
+    Class(u64),
+    /// the subject of `rdf:type` with a variable class in a head
+    AnyType,
+    /// the subject of `rdf:type` with a variable class in a body
+    ReadTypes,
     /// a column of the facts a head with a variable predicate gives
     Any(u8),
     /// a column that an atom with a variable predicate reads
@@ -90,6 +96,20 @@ impl Positions {
         id
     }
 
+    /// The subject position of a triple pattern with predicate `p` and object `o`.
+    fn subject(&mut self, p: Slot, o: Slot, head: bool, vocab: &Vocab) -> u32 {
+        match (p, head) {
+            (Slot::Const(t), _) if Some(t) == vocab.rdf_type => match o {
+                Slot::Const(class) => self.id(Position::Class(class)),
+                _ if head => self.id(Position::AnyType),
+                _ => self.id(Position::ReadTypes),
+            },
+            (Slot::Const(p), _) => self.id(Position::Pred(p, S)),
+            (_, true) => self.id(Position::Any(S)),
+            (_, false) => self.id(Position::ReadAll(S)),
+        }
+    }
+
     /// The positions of a triple pattern's column `c`, read (`head` false) or given.
     fn column(&mut self, p: Slot, c: u8, head: bool) -> u32 {
         match (p, head) {
@@ -99,14 +119,16 @@ impl Positions {
         }
     }
 
-    fn atom(&mut self, a: &IAtom, head: bool, out: &mut Vec<(usize, u32)>) {
+    fn atom(&mut self, a: &IAtom, head: bool, vocab: &Vocab, out: &mut Vec<(usize, u32)>) {
         match a.pred {
             Pred::Triple => {
-                for (i, c) in [(0, S), (2, O)] {
-                    if let Slot::Var(v) = a.args[i] {
-                        let p = self.column(a.args[1], c, head);
-                        out.push((v, p));
-                    }
+                if let Slot::Var(v) = a.args[0] {
+                    let p = self.subject(a.args[1], a.args[2], head, vocab);
+                    out.push((v, p));
+                }
+                if let Slot::Var(v) = a.args[2] {
+                    let p = self.column(a.args[1], O, head);
+                    out.push((v, p));
                 }
                 if let Slot::Var(v) = a.args[1] {
                     let p = self.id(Position::PredCol);
@@ -128,7 +150,7 @@ impl Positions {
 /// The bounds of the graph of `rules`: positions, edges, and the largest body list, head
 /// list and variable count of a rule.
 fn bound(rules: &[Rule]) -> (usize, usize, Scratch) {
-    let (mut positions, mut edges) = (8usize, 0usize);
+    let (mut positions, mut edges) = (12usize, 0usize);
     let mut scratch = Scratch::default();
     for r in rules {
         let mut body = 0usize;
@@ -155,8 +177,8 @@ fn bound(rules: &[Rule]) -> (usize, usize, Scratch) {
         scratch.head = scratch.head.max(head);
         scratch.vars = scratch.vars.max(r.nvars);
     }
-    // the bridges of every column to `ReadAll` and from `Any`
-    edges += 3 * positions;
+    // the bridges of every column to `ReadAll` and from `Any`, and `rdf:type` class bridges
+    edges += 3 * positions + 6;
     (positions, edges, scratch)
 }
 
@@ -231,7 +253,7 @@ pub(crate) fn check(rules: &[Rule], vocab: &Vocab, budget: &Arc<Budget>) -> Resu
         let mut generated: SmallVec<[usize; 4]> = SmallVec::new();
         for l in &r.body {
             match l {
-                Literal::Pos(a) => g.atom(a, false, &mut body),
+                Literal::Pos(a) => g.atom(a, false, vocab, &mut body),
                 Literal::Neg(_) => {}
                 Literal::Builtin(b) => {
                     if reads_list(b.kind)
@@ -249,7 +271,7 @@ pub(crate) fn check(rules: &[Rule], vocab: &Vocab, budget: &Arc<Budget>) -> Resu
                     if b.kind == BuiltinKind::ListForAll {
                         let pred = b.args.get(2).copied().unwrap_or(Slot::Any);
                         if let Some(Slot::Var(v)) = b.args.get(1) {
-                            let p = g.column(pred, S, false);
+                            let p = g.subject(pred, Slot::Any, false, vocab);
                             body.push((*v, p));
                         }
                         if let Slot::Var(v) = pred {
@@ -270,16 +292,21 @@ pub(crate) fn check(rules: &[Rule], vocab: &Vocab, budget: &Arc<Budget>) -> Resu
         }
         for h in &r.head {
             match h {
-                Head::Atom(a) => g.atom(a, true, &mut head),
+                Head::Atom(a) => g.atom(a, true, vocab, &mut head),
                 Head::Action(action, args) => {
-                    let (member, other, oc) = match action {
-                        HeadAction::ListMapAsSubject => (S, args[2], O),
-                        HeadAction::ListMapAsObject => (O, args[0], S),
+                    let (m, other, oc) = match action {
+                        HeadAction::ListMapAsSubject => {
+                            (g.subject(args[1], args[2], true, vocab), args[2], O)
+                        }
+                        HeadAction::ListMapAsObject => (g.column(args[1], O, true), args[0], S),
                     };
-                    let m = g.column(args[1], member, true);
                     members.push(m);
                     if let Slot::Var(v) = other {
-                        let p = g.column(args[1], oc, true);
+                        let p = if oc == S {
+                            g.subject(args[1], Slot::Any, true, vocab)
+                        } else {
+                            g.column(args[1], oc, true)
+                        };
                         head.push((v, p));
                     }
                     if let Slot::Var(v) = args[1] {
@@ -356,13 +383,36 @@ pub(crate) fn check(rules: &[Rule], vocab: &Vocab, budget: &Arc<Budget>) -> Resu
     }
     // the bridges
     let n = g.keys.len();
+    let mut has_types = false;
     for i in 0..n {
-        if let Position::Pred(_, c) = g.keys[i] {
-            let any = g.id(Position::Any(c));
-            let all = g.id(Position::ReadAll(c));
-            g.edges.push((any, i as u32, false, u32::MAX));
-            g.edges.push((i as u32, all, false, u32::MAX));
+        match g.keys[i] {
+            Position::Pred(_, c) => {
+                let any = g.id(Position::Any(c));
+                let all = g.id(Position::ReadAll(c));
+                g.edges.push((any, i as u32, false, u32::MAX));
+                g.edges.push((i as u32, all, false, u32::MAX));
+            }
+            Position::Class(_) => {
+                has_types = true;
+                let any_t = g.id(Position::AnyType);
+                let read_t = g.id(Position::ReadTypes);
+                g.edges.push((any_t, i as u32, false, u32::MAX));
+                g.edges.push((i as u32, read_t, false, u32::MAX));
+            }
+            Position::AnyType | Position::ReadTypes => {
+                has_types = true;
+            }
+            _ => {}
         }
+    }
+    if has_types {
+        let any_s = g.id(Position::Any(S));
+        let any_t = g.id(Position::AnyType);
+        let read_t = g.id(Position::ReadTypes);
+        let read_s = g.id(Position::ReadAll(S));
+        g.edges.push((any_s, any_t, false, u32::MAX));
+        g.edges.push((any_t, read_t, false, u32::MAX));
+        g.edges.push((read_t, read_s, false, u32::MAX));
     }
     for c in [S, O] {
         let any = g.id(Position::Any(c));
@@ -410,6 +460,9 @@ impl Position {
         let col = |c: u8| if c == S { "subject" } else { "object" };
         match *self {
             Position::Pred(p, c) => write!(f, "the {} of predicate #{p}", col(c)),
+            Position::Class(c) => write!(f, "the subject of class #{c}"),
+            Position::AnyType => f.write_str("the subject of a variable class's head"),
+            Position::ReadTypes => f.write_str("the subject of a variable class's atom"),
             Position::Any(c) => write!(f, "the {} of a variable predicate's head", col(c)),
             Position::ReadAll(c) => write!(f, "the {} of a variable predicate's atom", col(c)),
             Position::PredCol => f.write_str("the predicate"),

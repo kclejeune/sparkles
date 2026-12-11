@@ -38,6 +38,7 @@ fn limits() -> Limits {
         magic: None,
         sampled_planning: false,
         relations: Default::default(),
+        chase_mode: crate::ChaseMode::Restricted,
         cancel: None,
         deadline: None,
         progress: None,
@@ -1037,7 +1038,8 @@ fn a_rebuilt_graph_hides_relation_facts() {
     assert!(!h.is_hidden(n(5)));
 }
 
-/// An existential head and `makeTemp` in a rule that reads lists are refused by name.
+/// `lower_without_existentials` refuses an existential rule by name, while `run_program`
+/// evaluates it; `makeTemp` in a rule that reads lists is still refused by name.
 #[test]
 fn unsupported_rules_are_refused_by_name() {
     let t = terms();
@@ -1049,8 +1051,16 @@ fn unsupported_rules_are_refused_by_name() {
     );
     r.exists = vec![1];
     let p = program(&t, rs.clone(), vec![r]);
-    let e = run_with(&t, &p, &[], &limits()).unwrap_err();
+    let e = p
+        .lower_without_existentials(&t.budget())
+        .err()
+        .expect("existential rule refused by lower_without_existentials");
     assert!(e.to_string().contains("'ex'"), "{e}");
+    let (got, _) = run_with(&t, &p, &[(Some(ids[0].0), vec![n(1)])], &limits()).unwrap();
+    assert!(
+        got.iter()
+            .any(|(rel, cols)| *rel == Some(ids[1].0) && cols[0] == n(1))
+    );
     let temp = rule(
         "temp",
         vec![

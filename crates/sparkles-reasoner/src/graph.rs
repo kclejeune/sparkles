@@ -2144,7 +2144,6 @@ impl Graph {
         }
     }
 
-
     /// The objects of `(s p ?)` among ids `< hi`, the base tier's first and the derived
     /// ones in id order, so that the earliest derived value comes first whatever order
     /// the tier's runs hold them in.

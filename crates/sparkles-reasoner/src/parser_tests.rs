@@ -249,8 +249,6 @@ fn rule_program_refusals() {
             "'s' is not declared",
         ),
         ("s(?x) :- (?x ex:p ?y).", "'s' is not declared"),
-        (".decl r(a) r(?y) :- (?x ex:p ex:o).", "existential heads"),
-        ("(?x ex:q ?z) :- (?x ex:p ?y).", "existential heads"),
         (
             ".decl r(a, b) r(?x, ?_) :- (?x ex:p ?y).",
             "anonymous argument",
@@ -258,6 +256,17 @@ fn rule_program_refusals() {
         (
             ".decl r(a, b) [h: (?x ex:p ?y) -> r(?x, _)]",
             "anonymous argument",
+        ),
+        ("(?x ex:q _) :- (?x ex:p ?y).", "anonymous argument"),
+        ("(?x ex:q ?_) :- (?x ex:p ?y).", "anonymous argument"),
+        ("(?x ex:q !_) :- (?x ex:p ?y).", "anonymous existential"),
+        (
+            "(?x ex:q ?z) :- (!x ex:p ?y).",
+            "cannot appear in a rule body",
+        ),
+        (
+            "[e: (?x ex:p !y) -> (?x ex:q !y)]",
+            "cannot appear in a rule body",
         ),
         ("[n: (?x ex:p ?y) -> not (?x ex:q ?y)]", "head"),
         ("?- (?x ex:p ?y).", "item 72"),
@@ -275,6 +284,41 @@ fn rule_program_refusals() {
     // skips with a warning
     let rs = program("[j: (?x ex:p ?y) -> (?x ex:q ?z)]");
     assert!(!uses_program(&rs));
+}
+
+#[test]
+fn existential_datalog_and_explicit_markers_round_trip() {
+    // Triple-only Datalog existential rule, conjunctive TGD head, and explicit `!a`
+    // spelling all mark `uses_program` and survive printing and reparsing.
+    let rs = program(
+        "(?s ex:hasAdvisor ?a) :- (?s rdf:type ex:Student).
+         (?s ex:hasAdvisor !a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:PhD).
+         [ex_br: (?s rdf:type ex:Undergrad) -> (?s ex:hasAdvisor !a)]
+         .decl adv(s, a)
+         adv(?s, ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).",
+    );
+    assert_eq!(rs.len(), 4);
+    assert!(uses_program(&rs));
+    for r in &rs {
+        assert!(uses_program(std::slice::from_ref(r)), "{r}");
+    }
+    assert!(rs[0].datalog && rs[0].existentials.is_empty());
+    assert!(rs[1].datalog && rs[1].existentials == vec!["a"]);
+    assert!(!rs[2].datalog && rs[2].existentials == vec!["a"]);
+    assert!(rs[3].datalog && rs[3].head.len() == 2);
+
+    let printed = rules_text(&rs);
+    let again = parse_rules(&printed).unwrap();
+    assert_eq!(rs.len(), again.len());
+    assert!(uses_program(&again));
+    for (a, b) in rs.iter().zip(&again) {
+        assert_eq!(a.to_string(), b.to_string());
+        assert_eq!(a.datalog, b.datalog);
+        assert_eq!(a.existentials, b.existentials);
+        assert_eq!(a.body, b.body);
+        assert_eq!(a.head, b.head);
+        assert!(uses_program(std::slice::from_ref(b)));
+    }
 }
 
 /// An included rule set's rules carry its name. The RDFS rule sets do not use the new

@@ -15,6 +15,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod chase;
 pub(crate) mod frontend;
 #[cfg(feature = "plan-probe")]
 pub(crate) mod planprobe;
@@ -70,6 +71,8 @@ struct FlatRule<'a> {
     line: usize,
     /// the index of the parsed rule it came from
     parsed: usize,
+    datalog: bool,
+    existentials: &'a [String],
     body: Vec<&'a Clause>,
     head: Vec<&'a Clause>,
 }
@@ -135,6 +138,8 @@ fn flatten<'a>(
             name,
             line,
             parsed,
+            datalog: r.datalog,
+            existentials: &r.existentials,
             body,
             head,
         });
@@ -1083,6 +1088,11 @@ pub(crate) enum Mode<'s> {
         head: usize,
         target: Triple,
         sink: &'s mut Sink<'s>,
+    },
+    /// frontier bindings for existential chase triggers; returning `Ok(false)` stops
+    /// evaluation early (e.g. for an empty frontier once one body match is found)
+    Frontier {
+        sink: &'s mut (dyn FnMut(&[u64]) -> anyhow::Result<bool> + 's),
     },
 }
 
@@ -2143,6 +2153,26 @@ impl<'a> Eval<'a> {
 
     fn emit(&mut self, b: &[u64]) {
         let rule = self.rule;
+        if let Mode::Frontier { .. } = &self.mode {
+            if self.delta_since.is_some() && !self.replay_consumed_delta(b) {
+                return;
+            }
+            let Mode::Frontier { sink } = &mut self.mode else {
+                unreachable!()
+            };
+            match sink(b) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.stop = true;
+                }
+                Err(e) => {
+                    self.err.get_or_insert(e);
+                    self.stop = true;
+                    self.abort.store(true, Ordering::Relaxed);
+                }
+            }
+            return;
+        }
         if let Mode::Instances { head, target, .. } = &self.mode {
             if let Some(CHead::Triple(s, p, o)) = rule.head.get(*head) {
                 let t = [self.val(*s, b), self.val(*p, b), self.val(*o, b)];
@@ -2300,6 +2330,8 @@ pub(crate) struct Limits {
     pub sampled_planning: bool,
     /// how `max_inferred` counts the facts of declared relations
     pub relations: RelationRows,
+    /// how existential rules (TGDs) evaluate triggers
+    pub chase_mode: crate::ChaseMode,
 }
 
 /// How a run's limit of inferred facts ([`Limits::max_inferred`]) counts the facts of
@@ -2992,6 +3024,38 @@ pub(crate) fn run_program(
     }
     // the built-in OWL relations keep the Jena path's order of list reads
     let lists = (!program.ordered).then_some((terms.rdf_first, terms.rdf_rest));
+    if lowered.has_existentials() {
+        let base_len = g.len();
+        let mut iterations = 0;
+        for s in 0..lowered.strata.len() {
+            if limits.stopped() {
+                return Err(limits.stop_error());
+            }
+            let datalog = &lowered.strata[s];
+            let chase = &lowered.chase[s];
+            if chase.is_empty() {
+                if datalog.is_empty() {
+                    continue;
+                }
+                let origin = Origin {
+                    base_len: Some(base_len),
+                    iterations,
+                    lists,
+                    same_as_compression: None,
+                    compact_sym_trans: None,
+                };
+                iterations = run_from(g, datalog, terms, limits, None, None, origin)?.iterations;
+            } else {
+                iterations = chase::run_chase_stratum(
+                    g, datalog, chase, terms, limits, base_len, iterations, lists,
+                )?;
+            }
+        }
+        return Ok(Outcome {
+            iterations,
+            closure: Default::default(),
+        });
+    }
     match lowered.shape {
         Shape::Jena => run(g, &lowered.strata[0], terms, limits, None),
         Shape::Monotone => run_from(
@@ -4484,6 +4548,7 @@ mod tests {
                         magic: None,
                         sampled_planning: false,
                         relations: crate::engine::RelationRows::Bounded,
+                        chase_mode: crate::ChaseMode::Restricted,
                     };
                     run(&mut g, &[r], &t, &lim, None).unwrap();
                     let list = g
@@ -4662,6 +4727,7 @@ mod tests {
                         magic: None,
                         sampled_planning: false,
                         relations: crate::engine::RelationRows::Bounded,
+                        chase_mode: crate::ChaseMode::Restricted,
                     };
                     run(&mut g, &rules, &t, &lim, None).unwrap();
                     let in_order: Vec<Triple> = g.live_facts().collect();
@@ -4721,6 +4787,7 @@ mod tests {
             magic: None,
             sampled_planning: false,
             relations: crate::engine::RelationRows::Bounded,
+            chase_mode: crate::ChaseMode::Restricted,
         };
         let err = run(&mut g, std::slice::from_ref(&rule), &t, &lim, None)
             .expect_err("cancelled run must fail");
@@ -4793,6 +4860,7 @@ mod tests {
             magic: None,
             sampled_planning: false,
             relations: crate::engine::RelationRows::Bounded,
+            chase_mode: crate::ChaseMode::Restricted,
         };
         let err = run(&mut g, &[rule], &t, &lim, None)
             .expect_err("32 KiB budget must refuse 10,000 derived triples");
@@ -4979,6 +5047,7 @@ mod index_tests {
             magic: None,
             sampled_planning: false,
             relations: crate::engine::RelationRows::Bounded,
+            chase_mode: crate::ChaseMode::Restricted,
         };
         let mut results = make_edges();
         let err = extract_same_as_events(&mut results, &plan, &guard, &tight_limits)

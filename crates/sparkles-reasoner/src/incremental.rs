@@ -1492,7 +1492,7 @@ impl<'a> Program for TierProgram<'a> {
         drop(back_held);
         if let Some(part) = cx.rebuild {
             let lowered = part
-                .lower(budget)
+                .lower_without_existentials(budget)
                 .map_err(crate::ir::lower::LowerError::into_anyhow)?;
             if lowered
                 .strata
@@ -1729,6 +1729,7 @@ impl<'a> Program for TierProgram<'a> {
                     magic: None,
                     sampled_planning: limits.sampled_planning,
                     relations: limits.relations,
+                    chase_mode: limits.chase_mode,
                 };
                 &narrowed
             }

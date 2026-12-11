@@ -101,7 +101,83 @@ r(?x) :- (?x ex:p ?y).
     let mut w = WorkingWarnings::new(&t.budget());
     let info = frontend::compile(&rules, &t, &mut w, false).unwrap();
     assert_eq!(info.program.rules[0].exists.len(), 1);
-    assert!(info.program.lower(&t.budget()).is_err());
+    let lowered = info.program.lower(&t.budget()).unwrap();
+    assert!(lowered.has_existentials());
+    assert_eq!(lowered.chase[0].len(), 1);
+    assert_eq!(lowered.chase[0][0].frontier, vec![0]);
+    assert_eq!(lowered.chase[0][0].exists, vec![2]);
+    assert!(
+        info.program
+            .lower_without_existentials(&t.budget())
+            .is_err()
+    );
+}
+
+/// Triple-only existential Datalog clauses and explicit `!var` rules dispatch to the IR
+/// frontend, normalize `!a` and `?a` to the same existential slot, and reject bound
+/// explicit existentials, unsafe negated variables, and existential RDF predicates.
+#[test]
+fn existential_frontend_dispatch_and_validation() {
+    let t = terms();
+    let mut w = WorkingWarnings::new(&t.budget());
+
+    // `?a` and `!a` compile to the exact same existential slot and frontier order.
+    let r_q = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).",
+    )
+    .unwrap();
+    let r_bang = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n(?s ex:hasAdvisor !a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).",
+    )
+    .unwrap();
+    let i_q = frontend::compile(&r_q, &t, &mut w, false).unwrap();
+    let i_bang = frontend::compile(&r_bang, &t, &mut w, false).unwrap();
+    assert_eq!(i_q.program.rules[0].exists, i_bang.program.rules[0].exists);
+    assert_eq!(
+        i_q.program.rules[0].logical_frontier(),
+        i_bang.program.rules[0].logical_frontier()
+    );
+    assert_eq!(i_q.program.rules[0].exists.len(), 1);
+
+    // Reject bound existential name (`!s` bound by body).
+    let bound = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n.decl advisor(s, a)\nadvisor(?s, !s) :- (?s rdf:type ex:Student).",
+    )
+    .unwrap();
+    let e = frontend::compile(&bound, &t, &mut w, false)
+        .err()
+        .expect("bound existential must be refused");
+    assert!(format!("{e:#}").contains("bound by the body"), "{e:#}");
+
+    // Reject unsafe negated variable.
+    let unsafe_neg = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n(?s ex:hasAdvisor ?a) :- (?s rdf:type ex:Student), not (?s ex:blocked ?u).",
+    )
+    .unwrap();
+    let e = frontend::compile(&unsafe_neg, &t, &mut w, false)
+        .err()
+        .expect("unsafe negated var must be refused");
+    assert!(format!("{e:#}").contains("negated atom"), "{e:#}");
+
+    // Reject existential RDF predicate.
+    let ex_pred = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n(?s ?p ?o) :- (?s rdf:type ex:Student), (?o rdf:type ex:Advisor).",
+    )
+    .unwrap();
+    let e = frontend::compile(&ex_pred, &t, &mut w, false)
+        .err()
+        .expect("existential predicate must be refused");
+    assert!(format!("{e:#}").contains("predicate position"), "{e:#}");
+
+    // Reject explicit existential RDF predicate.
+    let ex_pred_bang = parse_rules(
+        "@prefix ex: <http://ex.org/> .\n(?s !p ?o) :- (?s rdf:type ex:Student), (?o rdf:type ex:Advisor).",
+    )
+    .unwrap();
+    let e = frontend::compile(&ex_pred_bang, &t, &mut w, false)
+        .err()
+        .expect("explicit existential predicate must be refused");
+    assert!(format!("{e:#}").contains("predicate position"), "{e:#}");
 }
 
 /// A query session over a rule text: a demand whose cone holds a backward rule is not

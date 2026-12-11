@@ -1289,13 +1289,13 @@ fn program_search(
             e => anyhow::anyhow!("{e}"),
         })?;
     let mut lowered = program
-        .lower(&budget)
+        .lower_without_existentials(&budget)
         .map_err(crate::ir::lower::LowerError::into_anyhow)?;
     let (rules, infos) = flat_rules(program, &mut lowered, &mut held, &info.lines)?;
     let mut makes_terms = false;
     if let Some(part) = &part {
         let lp = part
-            .lower(&budget)
+            .lower_without_existentials(&budget)
             .map_err(crate::ir::lower::LowerError::into_anyhow)?;
         makes_terms = lp
             .strata
@@ -1311,6 +1311,7 @@ fn program_search(
             magic: None,
             sampled_planning: false,
             relations: crate::engine::RelationRows::Bounded,
+            chase_mode: crate::ChaseMode::Restricted,
             cancel: opts.cancel.clone(),
             deadline: opts.deadline,
             progress: None,

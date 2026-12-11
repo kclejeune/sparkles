@@ -810,10 +810,13 @@ fn program_rules(
         source(terms, warnings, &mut check)
             .map_err(|e| session_compile_error(e, "the rule program"))?,
     );
-    let mut lowered = program.program.lower(budget).map_err(|e| match e {
-        crate::ir::lower::LowerError::Memory(m) => memory_error(m, "the rule program"),
-        e => component(RULES_CODE, e.to_string()),
-    })?;
+    let mut lowered = program
+        .program
+        .lower_without_existentials(budget)
+        .map_err(|e| match e {
+            crate::ir::lower::LowerError::Memory(m) => memory_error(m, "the rule program"),
+            e => component(RULES_CODE, e.to_string()),
+        })?;
     // the built-in OWL relations keep the Jena path's order of list reads (item 517)
     let replay = lowered.shape != crate::ir::lower::Shape::Jena && !program.program.ordered;
     let mut held = crate::budget::Held::new(budget);
@@ -1309,6 +1312,7 @@ impl Session {
             magic,
             sampled_planning: false,
             relations: engine::RelationRows::Counted,
+            chase_mode: crate::ChaseMode::Restricted,
         };
         let terms = &self.terms;
         let ends = &mut self.compact_rounds;

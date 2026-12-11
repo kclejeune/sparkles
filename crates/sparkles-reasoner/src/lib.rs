@@ -20,6 +20,7 @@ mod alloc_probe;
 pub mod analysis;
 mod budget;
 mod builtins;
+pub mod chasebench;
 mod closure;
 #[doc(hidden)]
 pub use closure::set_batch as set_closure_batch;
@@ -215,6 +216,20 @@ pub struct InferredLimitExceeded {
     pub context: String,
 }
 
+/// How existential rules (TGDs) evaluate triggers during materialization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChaseMode {
+    /// Restricted (standard) chase (spec C24 §6.5, ChaseBench single-TGD-parallel):
+    /// fire a trigger only when no single assignment to all existential variables
+    /// simultaneously satisfies every head atom of the rule.
+    #[default]
+    Restricted,
+    /// Semi-oblivious chase: fire for each distinct frontier tuple without checking head
+    /// satisfaction, keying fresh deterministic blank nodes by
+    /// `(rule_id, existential_slot, frontier_tuple)`.
+    SemiOblivious,
+}
+
 /// Reasoning limits, cancellation and progress reporting.
 #[derive(Clone)]
 pub struct ReasonOptions {
@@ -300,6 +315,13 @@ pub struct ReasonOptions {
     /// read. An error fails the run, and a long check observes [`cancel`](Self::cancel)
     /// itself.
     pub inspect: Option<InspectFn>,
+    /// How existential rules (TGDs) evaluate triggers: [`ChaseMode::Restricted`] by
+    /// default (spec C24 §6.5) or [`ChaseMode::SemiOblivious`].
+    pub chase_mode: ChaseMode,
+    /// Require existential rule programs to pass the static weak-acyclicity check
+    /// (spec C24 §6.5). `true` by default; set to `false` to run non-weakly-acyclic TGD
+    /// programs under `max_iterations`, `max_inferred`, memory, and cancellation limits.
+    pub require_weakly_acyclic: bool,
 }
 
 /// A check of the state a run reads ([`ReasonOptions::inspect`]).
@@ -326,6 +348,8 @@ impl Default for ReasonOptions {
             witnesses: None,
             inferred_change: false,
             inspect: None,
+            chase_mode: ChaseMode::Restricted,
+            require_weakly_acyclic: true,
         }
     }
 }
@@ -348,6 +372,8 @@ impl fmt::Debug for ReasonOptions {
             .field("sampled_planning", &self.sampled_planning)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
+            .field("chase_mode", &self.chase_mode)
+            .field("require_weakly_acyclic", &self.require_weakly_acyclic)
             .finish()
     }
 }
@@ -586,7 +612,13 @@ fn derive_here(
     if parser::uses_program(&rules) && !parser::owl_program(&rules) {
         // a rule program (item 839): its strata run in order, and it reads lists again
         // when their cells arrive, so it needs neither the closure operators nor a restart
-        let info = engine::frontend::compile(&rules, &terms, &mut warnings, false)?;
+        let info = engine::frontend::compile_with_acyclicity(
+            &rules,
+            &terms,
+            &mut warnings,
+            false,
+            opts.require_weakly_acyclic,
+        )?;
         if let Some(context) = &opts.analysis {
             context.check()?;
         }
@@ -601,6 +633,7 @@ fn derive_here(
             magic: None,
             sampled_planning: opts.sampled_planning,
             relations: crate::engine::RelationRows::Bounded,
+            chase_mode: opts.chase_mode,
         };
         progress(opts, 0.1, "reasoning");
         let out = engine::run_program(&mut g, &info.program, &terms, &limits, &mut warnings)?;
@@ -640,6 +673,7 @@ fn derive_here(
         magic: None,
         sampled_planning: opts.sampled_planning,
         relations: crate::engine::RelationRows::Bounded,
+        chase_mode: opts.chase_mode,
     };
     let mut same_as_compression = opts.same_as_compression && limits.closures;
     let mut compact_sym_trans = matches!(profile, Profile::OwlRl)
@@ -2372,6 +2406,7 @@ fn rebuild_expanded_relations(
         magic: None,
         sampled_planning: false,
         relations,
+        chase_mode: ChaseMode::Restricted,
     };
     match ir::rebuild::rebuild_relations(explicit, part, terms, &limits) {
         Ok(_) => {}
@@ -2458,7 +2493,7 @@ impl RunRules {
         let info = engine::frontend::compile(rules, terms, warnings, false)?;
         let mut lowered = info
             .program
-            .lower(&budget)
+            .lower_without_existentials(&budget)
             .map_err(ir::lower::LowerError::into_anyhow)?;
         let strata = lowered.strata.len();
         let part = info
@@ -2585,6 +2620,10 @@ fn rules_bytes(rules: &[Rule]) -> usize {
     fn rule(r: &Rule) -> usize {
         size_of::<Rule>()
             + r.name.as_ref().map_or(0, |n| n.len())
+            + r.existentials
+                .iter()
+                .map(|v| size_of::<String>() + v.len())
+                .sum::<usize>()
             + r.body.iter().chain(&r.head).map(clause).sum::<usize>()
     }
     rules.iter().map(rule).sum()
@@ -3935,6 +3974,7 @@ fn witness_limits(budget: &Arc<Budget>, opts: &ReasonOptions) -> engine::Limits 
         magic: None,
         sampled_planning: false,
         relations: crate::engine::RelationRows::Bounded,
+        chase_mode: opts.chase_mode,
     }
 }
 
@@ -4969,6 +5009,7 @@ fn update_closure(
         magic: None,
         sampled_planning: opts.sampled_planning,
         relations: crate::engine::RelationRows::Bounded,
+        chase_mode: opts.chase_mode,
     };
     let ch = &ch;
     // the witnesses of the previous closure, when the run keeps witnesses with the same
@@ -5624,6 +5665,7 @@ pub fn dred_overdeletion(
         magic: None,
         sampled_planning: false,
         relations: crate::engine::RelationRows::Bounded,
+        chase_mode: ChaseMode::Restricted,
     };
     let mut c = d.into_closure(None, None)?;
     incremental::dred_overdeletion(&mut c, &rules, &limits, &removed)

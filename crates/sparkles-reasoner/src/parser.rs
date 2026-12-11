@@ -99,6 +99,14 @@ pub struct Rule {
     pub line: usize,
     /// the built-in rule set that an `@include` brought the rule from, if one did
     pub include: Option<String>,
+    /// whether this rule was parsed from a Datalog `head :- body.` clause (allows
+    /// head-only existential variables even on triple-only rules and survives
+    /// printing and reparsing)
+    pub datalog: bool,
+    /// variable names written explicitly as `!name` in the head (normalized to
+    /// `Node::Var(name)` in `head`, kept here so bound-existential checks, program
+    /// dispatch, and `Display` preserve the marker)
+    pub existentials: Vec<String>,
 }
 
 impl Rule {
@@ -186,21 +194,124 @@ impl fmt::Display for Clause {
     }
 }
 
+fn fmt_node(n: &Node, existentials: &[String], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match n {
+        Node::Var(v) if existentials.iter().any(|e| e == v) => write!(f, "!{v}"),
+        Node::Functor(name, args) => {
+            write!(f, "{name}(")?;
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_node(a, existentials, f)?;
+            }
+            f.write_str(")")
+        }
+        other => write!(f, "{other}"),
+    }
+}
+
+fn fmt_clause(c: &Clause, existentials: &[String], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if existentials.is_empty() {
+        return write!(f, "{c}");
+    }
+    match c {
+        Clause::Triple(t) => {
+            f.write_str("(")?;
+            fmt_node(&t.subject, existentials, f)?;
+            f.write_str(" ")?;
+            fmt_node(&t.predicate, existentials, f)?;
+            f.write_str(" ")?;
+            fmt_node(&t.object, existentials, f)?;
+            f.write_str(")")
+        }
+        Clause::Builtin(b) => {
+            write!(f, "{}(", b.name)?;
+            for (i, a) in b.args.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_node(a, existentials, f)?;
+            }
+            f.write_str(")")
+        }
+        Clause::Relation(a) => {
+            write!(f, "{}(", a.name)?;
+            for (i, arg) in a.args.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_node(arg, existentials, f)?;
+            }
+            f.write_str(")")
+        }
+        Clause::Rule(r) => write!(f, "{r}"),
+        Clause::Not(inner) => {
+            f.write_str("not ")?;
+            fmt_clause(inner, existentials, f)
+        }
+    }
+}
+
 impl fmt::Display for Rule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.datalog && self.direction == Direction::Forward {
+            if let Some(n) = &self.name {
+                write!(f, "{n}: ")?;
+            }
+            for (i, c) in self.head.iter().enumerate() {
+                if i > 0 {
+                    f.write_str(", ")?;
+                }
+                fmt_clause(c, &self.existentials, f)?;
+            }
+            f.write_str(" :-")?;
+            if !self.body.is_empty() {
+                f.write_str(" ")?;
+                for (i, c) in self.body.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+            }
+            return f.write_str(" .");
+        }
         f.write_str("[")?;
         if let Some(n) = &self.name {
             write!(f, "{n}: ")?;
         }
-        let join = |cs: &[Clause]| {
-            cs.iter()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
         match self.direction {
-            Direction::Forward => write!(f, "{} -> {}", join(&self.body), join(&self.head))?,
-            Direction::Backward => write!(f, "{} <- {}", join(&self.head), join(&self.body))?,
+            Direction::Forward => {
+                for (i, c) in self.body.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+                f.write_str(" -> ")?;
+                for (i, c) in self.head.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    fmt_clause(c, &self.existentials, f)?;
+                }
+            }
+            Direction::Backward => {
+                for (i, c) in self.head.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    fmt_clause(c, &self.existentials, f)?;
+                }
+                f.write_str(" <- ")?;
+                for (i, c) in self.body.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{c}")?;
+                }
+            }
         }
         f.write_str("]")
     }
@@ -802,6 +913,7 @@ impl Parser {
         }
         // left side
         let mut left = Vec::new();
+        let mut left_explicit = Vec::new();
         let mut neck = false;
         let arrow = loop {
             self.skip_commas();
@@ -834,11 +946,12 @@ impl Parser {
                         format!("{what} starting at line {line} has no '->' or '<-'"),
                     ));
                 }
-                _ => left.push(self.parse_clause()?),
+                _ => left.push(self.parse_clause(&mut left_explicit)?),
             }
         };
         self.pos += 1; // arrow
         let mut right = Vec::new();
+        let mut right_explicit = Vec::new();
         loop {
             self.skip_commas();
             match self.peek_tok() {
@@ -883,29 +996,55 @@ impl Parser {
                         "a rule may contain only one '->', '<-' or ':-' (did you forget ']' or '.'?)",
                     ));
                 }
-                _ => right.push(self.parse_clause()?),
+                _ => right.push(self.parse_clause(&mut right_explicit)?),
             }
         }
-        let (body, head) = match (neck, arrow) {
+        let (body, head, body_explicit, head_explicit) = match (neck, arrow) {
             (true, _) => {
-                if left.len() != 1 || matches!(left[0], Clause::Rule(_) | Clause::Not(_)) {
+                if left.is_empty()
+                    || left
+                        .iter()
+                        .any(|c| matches!(c, Clause::Rule(_) | Clause::Not(_)))
+                {
                     return Err(err(
                         line,
                         col,
-                        "the head of a Datalog clause ':-' is one relation atom or triple pattern",
+                        "the head of a Datalog clause ':-' must be one or more relation atoms or triple patterns",
                     ));
                 }
-                (right, left)
+                (right, left, right_explicit, left_explicit)
             }
-            (false, Direction::Forward) => (left, right),
-            (false, Direction::Backward) => (right, left),
+            (false, Direction::Forward) => (left, right, left_explicit, right_explicit),
+            (false, Direction::Backward) => (right, left, right_explicit, left_explicit),
         };
+        if let Some((v, l, c)) = body_explicit.first() {
+            return Err(err(
+                *l,
+                *c,
+                format!("existential variable '!{v}' cannot appear in a rule body"),
+            ));
+        }
+        if arrow == Direction::Backward
+            && let Some((v, l, c)) = head_explicit.first()
+        {
+            return Err(err(
+                *l,
+                *c,
+                format!("existential variable '!{v}' is not allowed in a backward rule"),
+            ));
+        }
         if let Some(c) = head.iter().find(|c| matches!(c, Clause::Not(_))) {
             return Err(err(
                 line,
                 col,
                 format!("'not' cannot be part of a rule's head ({c})"),
             ));
+        }
+        let mut existentials = Vec::new();
+        for (v, _, _) in head_explicit {
+            if !existentials.contains(&v) {
+                existentials.push(v);
+            }
         }
         Ok(Rule {
             name,
@@ -914,17 +1053,22 @@ impl Parser {
             direction: arrow,
             line,
             include: None,
+            datalog: neck,
+            existentials,
         })
     }
 
-    fn parse_clause(&mut self) -> Result<Clause, RuleParseError> {
+    fn parse_clause(
+        &mut self,
+        explicit: &mut Vec<(String, usize, usize)>,
+    ) -> Result<Clause, RuleParseError> {
         let t = self
             .peek()
             .cloned()
             .ok_or_else(|| err(self.eof.0, self.eof.1, "unexpected end of input"))?;
         match &t.tok {
             Tok::LParen => {
-                let nodes = self.parse_node_list()?;
+                let nodes = self.parse_node_list(explicit)?;
                 if nodes.len() != 3 {
                     return Err(err(
                         t.line,
@@ -968,7 +1112,7 @@ impl Parser {
                 // `not (s p o)` or `not name(args)`; the name is checked against the
                 // declarations once the whole text is read
                 self.pos += 1;
-                let inner = self.parse_clause()?;
+                let inner = self.parse_clause(explicit)?;
                 match inner {
                     Clause::Triple(_) | Clause::Builtin(_) => Ok(Clause::Not(Box::new(inner))),
                     other => Err(err(
@@ -980,7 +1124,7 @@ impl Parser {
                     )),
                 }
             }
-            Tok::Word(w) if !w.starts_with('?') => {
+            Tok::Word(w) if !w.starts_with('?') && !w.starts_with('!') => {
                 self.pos += 1;
                 if self.peek_tok() != Some(&Tok::LParen) {
                     return Err(err(
@@ -991,7 +1135,7 @@ impl Parser {
                         ),
                     ));
                 }
-                let args = self.parse_node_list()?;
+                let args = self.parse_node_list(explicit)?;
                 Ok(Clause::Builtin(BuiltinCall {
                     name: w.clone(),
                     args,
@@ -1007,7 +1151,10 @@ impl Parser {
         }
     }
 
-    fn parse_node_list(&mut self) -> Result<Vec<Node>, RuleParseError> {
+    fn parse_node_list(
+        &mut self,
+        explicit: &mut Vec<(String, usize, usize)>,
+    ) -> Result<Vec<Node>, RuleParseError> {
         let open = self.next()?;
         if open.tok != Tok::LParen {
             return Err(err(
@@ -1039,7 +1186,7 @@ impl Parser {
                         ),
                     ));
                 }
-                _ => nodes.push(self.parse_node(t)?),
+                _ => nodes.push(self.parse_node(t, explicit)?),
             }
         }
     }
@@ -1070,7 +1217,11 @@ impl Parser {
         NamedNode::new(iri).map_err(|e| err(t.line, t.col, format!("invalid IRI <{iri}>: {e}")))
     }
 
-    fn parse_node(&mut self, t: Token) -> Result<Node, RuleParseError> {
+    fn parse_node(
+        &mut self,
+        t: Token,
+        explicit: &mut Vec<(String, usize, usize)>,
+    ) -> Result<Node, RuleParseError> {
         match &t.tok {
             Tok::Iri(i) => Ok(Node::Const(Term::NamedNode(self.iri(i, &t)?))),
             Tok::Lit { lex, lang, dt } => {
@@ -1103,6 +1254,20 @@ impl Parser {
                     }
                     return Ok(Node::Var(v.to_string()));
                 }
+                if let Some(v) = w.strip_prefix('!') {
+                    if v.is_empty() {
+                        return Err(err(t.line, t.col, "empty existential variable name '!'"));
+                    }
+                    if v == "_" {
+                        return Err(err(
+                            t.line,
+                            t.col,
+                            "anonymous existential variable '!_' is not allowed",
+                        ));
+                    }
+                    explicit.push((v.to_string(), t.line, t.col));
+                    return Ok(Node::Var(v.to_string()));
+                }
                 if w == "_" || w == "*" {
                     return Ok(Node::Any);
                 }
@@ -1121,7 +1286,7 @@ impl Parser {
                         .ok_or_else(|| err(t.line, t.col, format!("invalid number '{w}'")));
                 }
                 if self.peek_tok() == Some(&Tok::LParen) && !w.contains(':') {
-                    let args = self.parse_node_list()?;
+                    let args = self.parse_node_list(explicit)?;
                     return Ok(Node::Functor(w.clone(), args));
                 }
                 match self.expand(w, &t)? {
@@ -1130,7 +1295,7 @@ impl Parser {
                         t.line,
                         t.col,
                         format!(
-                            "unexpected '{w}': expected ?variable, <IRI>, prefix:name, 'literal', number or _"
+                            "unexpected '{w}': expected ?variable, !existential, <IRI>, prefix:name, 'literal', number or _"
                         ),
                     )),
                 }
@@ -1306,13 +1471,25 @@ fn resolve(r: &mut Rule, decls: &HashMap<String, Decl>) -> Result<(), RuleParseE
     let line = r.line;
     let name = r.label();
     let label = || name.clone();
+    let datalog = r.datalog;
+    let has_explicit = !r.existentials.is_empty();
     for c in r.body.iter_mut().chain(r.head.iter_mut()) {
         clause(c, decls, line, &label)?;
+        if datalog && let Clause::Triple(t) = c {
+            for n in [&mut t.subject, &mut t.predicate, &mut t.object] {
+                anonymous(std::slice::from_mut(n));
+            }
+        }
     }
     for c in &r.head {
-        if let Clause::Relation(a) = c
-            && a.args.iter().any(|n| matches!(n, Node::Any))
-        {
+        let has_any = match c {
+            Clause::Relation(a) => a.args.iter().any(|n| matches!(n, Node::Any)),
+            Clause::Triple(t) if datalog || has_explicit => [&t.subject, &t.predicate, &t.object]
+                .into_iter()
+                .any(|n| matches!(n, Node::Any)),
+            _ => false,
+        };
+        if has_any {
             return Err(err(
                 line,
                 1,
@@ -1326,73 +1503,45 @@ fn resolve(r: &mut Rule, decls: &HashMap<String, Decl>) -> Result<(), RuleParseE
     Ok(())
 }
 
-/// Refuse a Datalog clause `head :- body.` whose head is not a triple pattern or a
-/// declared relation, or names a variable that no body clause names: an existential head
-/// needs the restricted chase, which the reasoner does not have.
+/// Refuse a Datalog clause `head :- body.` whose head contains anything other than triple
+/// patterns or declared relations. Unbound head variables are allowed and compiled as
+/// existential variables of the chase (spec C24 §6.5).
 fn check_clause(r: &Rule) -> Result<(), RuleParseError> {
-    let head = &r.head[0];
-    let nodes: Vec<&Node> = match head {
-        Clause::Triple(t) => vec![&t.subject, &t.predicate, &t.object],
-        Clause::Relation(a) => a.args.iter().collect(),
-        Clause::Builtin(b) => {
-            return Err(err(
-                r.line,
-                1,
-                format!(
-                    "the head of a Datalog clause is a triple pattern or a declared relation, and '{}' is not declared (.decl {}(…))",
-                    b.name, b.name
-                ),
-            ));
-        }
-        _ => unreachable!("checked by the parser"),
-    };
-    fn names(c: &Clause, out: &mut std::collections::HashSet<String>) {
-        let node = |n: &Node| {
-            if let Node::Var(v) = n {
-                out.insert(v.clone());
+    for head in &r.head {
+        match head {
+            Clause::Triple(_) | Clause::Relation(_) => {}
+            Clause::Builtin(b) => {
+                return Err(err(
+                    r.line,
+                    1,
+                    format!(
+                        "the head of a Datalog clause is a triple pattern or a declared relation, and '{}' is not declared (.decl {}(…))",
+                        b.name, b.name
+                    ),
+                ));
             }
-        };
-        match c {
-            Clause::Triple(t) => [&t.subject, &t.predicate, &t.object]
-                .into_iter()
-                .for_each(node),
-            Clause::Relation(a) => a.args.iter().for_each(node),
-            Clause::Builtin(b) => b.args.iter().for_each(node),
-            Clause::Not(c) => names(c, out),
-            Clause::Rule(_) => {}
-        }
-    }
-    let mut body = std::collections::HashSet::new();
-    r.body.iter().for_each(|c| names(c, &mut body));
-    for n in nodes {
-        if let Node::Var(v) = n
-            && !body.contains(v)
-        {
-            return Err(err(
-                r.line,
-                1,
-                format!(
-                    "the head of the Datalog clause at line {} names ?{v}, which its body does not: existential heads need the restricted chase, which the reasoner does not have",
-                    r.line
-                ),
-            ));
+            _ => unreachable!("checked by the parser"),
         }
     }
     Ok(())
 }
 
 /// Whether `rules` use the syntax of a rule program (spec C24 §6.2, item 839): a
-/// relation atom or a `not`, in a rule or a nested rule. Rules without either are Jena
-/// rules, and every path reads them as before.
+/// relation atom, a `not`, a Datalog `:-` clause, or an explicit `!var` existential, in
+/// a rule or a nested rule. Rules without any of these are Jena rules, and every path
+/// reads them as before.
 pub fn uses_program(rules: &[Rule]) -> bool {
+    fn rule_uses(r: &Rule) -> bool {
+        r.datalog || !r.existentials.is_empty() || clauses(&r.body) || clauses(&r.head)
+    }
     fn clauses(cs: &[Clause]) -> bool {
         cs.iter().any(|c| match c {
             Clause::Relation(_) | Clause::Not(_) => true,
-            Clause::Rule(r) => clauses(&r.body) || clauses(&r.head),
+            Clause::Rule(r) => rule_uses(r),
             Clause::Triple(_) | Clause::Builtin(_) => false,
         })
     }
-    rules.iter().any(|r| clauses(&r.body) || clauses(&r.head))
+    rules.iter().any(rule_uses)
 }
 
 /// The rules of the built-in OWL rule set that use relations (roadmap item 517), with
@@ -1429,6 +1578,8 @@ pub fn owl_program(rules: &[Rule]) -> bool {
                         && o.direction == r.direction
                         && o.body == r.body
                         && o.head == r.head
+                        && o.datalog == r.datalog
+                        && o.existentials == r.existentials
                 })
             })
 }
@@ -1707,6 +1858,8 @@ fn split_hybrid(rules: Vec<Rule>) -> Result<Vec<Rule>, RuleParseError> {
                         direction: Direction::Backward,
                         line: inner.line,
                         include: inner.include.clone(),
+                        datalog: false,
+                        existentials: Vec::new(),
                     });
                 }
                 c => head.push(c.clone()),

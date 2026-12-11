@@ -70,6 +70,9 @@ pub(crate) enum LocalTerm {
 /// The prefix of a tail's key.
 const TAIL: &[u8] = b"\0tl";
 
+/// The prefix of a deterministic existential chase null's key (`\0ch`).
+const CHASE_NULL: &[u8] = b"\0ch";
+
 #[derive(Default)]
 struct Locals {
     map: FxHashMap<Vec<u8>, u64>,
@@ -886,6 +889,65 @@ impl Terms {
             key.extend_from_slice(&a.to_le_bytes());
         }
         self.local_keyed(Some(temporary), key, LocalTerm::BNode, true)
+    }
+
+    /// Look up a previously allocated chase null keyed by `(rule_id, exist_idx, frontier)`
+    /// without allocating.
+    pub fn find_chase_null(
+        &self,
+        rule_id: usize,
+        exist_idx: usize,
+        frontier: &[u64],
+    ) -> Option<u64> {
+        let mut key = smallvec::SmallVec::<[u8; 64]>::new();
+        key.extend_from_slice(CHASE_NULL);
+        key.extend_from_slice(&(rule_id as u64).to_le_bytes());
+        key.extend_from_slice(&(exist_idx as u64).to_le_bytes());
+        for &a in frontier {
+            key.extend_from_slice(&a.to_le_bytes());
+        }
+        self.locals.read().unwrap().map.get(key.as_slice()).copied()
+    }
+
+    /// A deterministic blank node for existential chase slot `(rule_id, exist_idx)` over
+    /// `frontier`, keyed separately from Jena `makeSkolem` (`\0sk`) and rule blank node
+    /// constants (`\0bn`). Fails when it does not fit the budget.
+    pub fn try_chase_null(
+        &self,
+        rule_id: usize,
+        exist_idx: usize,
+        frontier: &[u64],
+    ) -> Result<u64, BudgetFailure> {
+        if let Some(context) = &self.analysis {
+            let mut key = Vec::with_capacity(frontier.len() + 1);
+            key.push(format!("chase:{rule_id}:{exist_idx}"));
+            key.extend(frontier.iter().map(|id| {
+                self.term(*id)
+                    .map_or_else(|| "unbound".into(), |term| term.to_string())
+            }));
+            return context.witness(key);
+        }
+        let bytes = frontier
+            .len()
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(8))
+            .and_then(|n| n.checked_add(CHASE_NULL.len()))
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        let temporary = Held::try_new_exact(&self.budget(), bytes)?;
+        let mut key = Vec::with_capacity(bytes);
+        key.extend_from_slice(CHASE_NULL);
+        key.extend_from_slice(&(rule_id as u64).to_le_bytes());
+        key.extend_from_slice(&(exist_idx as u64).to_le_bytes());
+        for &a in frontier {
+            key.extend_from_slice(&a.to_le_bytes());
+        }
+        self.local_keyed(Some(temporary), key, LocalTerm::BNode, true)
+    }
+
+    /// Whether an isolated entailment analysis context is attached.
+    #[inline]
+    pub(crate) fn has_analysis(&self) -> bool {
+        self.analysis.is_some()
     }
 
     /// The handle of the tail `cols` of a fact of the relation with key `rel`, interned

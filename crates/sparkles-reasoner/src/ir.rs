@@ -266,6 +266,53 @@ impl Rule {
                 .any(|h| matches!(h, Head::Atom(a) if a.pred != Pred::Triple))
     }
 
+    /// The ordered distinct frontier variables of this rule (bound variables appearing in
+    /// the head, in first-appearance head order), computed from the logical rule before
+    /// physical lowering.
+    pub fn logical_frontier(&self) -> Vec<usize> {
+        let mut frontier = Vec::new();
+        for h in &self.head {
+            let args = match h {
+                Head::Atom(a) => &a.args[..],
+                Head::Action(_, args) => &args[..],
+            };
+            for s in args {
+                if let Slot::Var(v) = *s
+                    && !self.exists.contains(&v)
+                    && !frontier.contains(&v)
+                {
+                    frontier.push(v);
+                }
+            }
+        }
+        frontier
+    }
+
+    /// The ordered distinct existential variables of this rule (in first-appearance head
+    /// order, falling back to `self.exists` order for any declared existential not in a
+    /// head atom).
+    pub fn logical_exists(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.exists.len());
+        for h in &self.head {
+            if let Head::Atom(a) = h {
+                for s in &a.args {
+                    if let Slot::Var(v) = *s
+                        && self.exists.contains(&v)
+                        && !out.contains(&v)
+                    {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        for &v in &self.exists {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
     fn var(&self, v: usize) -> VarName<'_> {
         VarName(self, v)
     }
@@ -670,6 +717,18 @@ impl Program {
         vocab: &Vocab,
         budget: &Arc<Budget>,
     ) -> Result<Program, ProgramError> {
+        Self::new_with_acyclicity(relations, rules, vocab, budget, true)
+    }
+
+    /// [`Program::new`], with optional enforcement of static weak acyclicity for
+    /// existential rules.
+    pub fn new_with_acyclicity(
+        relations: Relations,
+        rules: Vec<Rule>,
+        vocab: &Vocab,
+        budget: &Arc<Budget>,
+        check_acyclicity: bool,
+    ) -> Result<Program, ProgramError> {
         let mut held = Held::new(budget);
         let mut kept = relations.bytes() + rules.capacity() * size_of::<Rule>();
         for r in &rules {
@@ -696,7 +755,7 @@ impl Program {
             drop(strata);
             return Err(refused);
         }
-        if rules.iter().any(|r| !r.exists.is_empty()) {
+        if check_acyclicity && rules.iter().any(|r| !r.exists.is_empty()) {
             match acyclic::check(&rules, vocab, budget) {
                 Ok(()) => {}
                 Err(acyclic::CheckError::Memory(e)) => return Err(e.into()),
@@ -713,6 +772,10 @@ impl Program {
             ordered: false,
             _held: held,
         })
+    }
+
+    pub fn has_existentials(&self) -> bool {
+        self.rules.iter().any(|r| !r.exists.is_empty())
     }
 
     /// Record the included rule set of each rule, charged to the program's budget.

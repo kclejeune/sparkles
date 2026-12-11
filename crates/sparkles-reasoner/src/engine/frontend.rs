@@ -58,6 +58,27 @@ pub(crate) fn compile(
         warnings,
         backward,
         None,
+        true,
+        ConstantMode::new(Control::Uncontrolled),
+    )
+}
+
+/// [`compile`], with configurable static weak-acyclicity enforcement for existential
+/// rules.
+pub(crate) fn compile_with_acyclicity(
+    rules: &[Rule],
+    terms: &Terms,
+    warnings: &mut WorkingWarnings,
+    backward: bool,
+    check_acyclicity: bool,
+) -> anyhow::Result<ProgramInfo> {
+    compile_with(
+        rules,
+        terms,
+        warnings,
+        backward,
+        None,
+        check_acyclicity,
         ConstantMode::new(Control::Uncontrolled),
     )
 }
@@ -77,6 +98,7 @@ pub(crate) fn compile_controlled(
         warnings,
         backward,
         None,
+        true,
         ConstantMode::controlled(check),
     )
 }
@@ -117,6 +139,7 @@ pub(crate) fn compile_checked(
         warnings,
         backward,
         Some(checked),
+        true,
         ConstantMode::controlled(check),
     )
 }
@@ -127,6 +150,7 @@ fn compile_with(
     warnings: &mut WorkingWarnings,
     backward: bool,
     checked: Option<Checked>,
+    check_acyclicity: bool,
     mut mode: ConstantMode<'_>,
 ) -> anyhow::Result<ProgramInfo> {
     mode.poll_anyhow()?;
@@ -234,11 +258,12 @@ fn compile_with(
     let mut occurrence = 0usize;
     for f in &flat {
         mode.poll_anyhow()?;
-        let ir_rule = f
-            .body
-            .iter()
-            .chain(&f.head)
-            .any(|c| matches!(c, Clause::Relation(_) | Clause::Not(_)));
+        let ir_rule = f.datalog
+            || !f.existentials.is_empty()
+            || f.body
+                .iter()
+                .chain(&f.head)
+                .any(|c| matches!(c, Clause::Relation(_) | Clause::Not(_)));
         let compiled = if ir_rule {
             compile_ir_one(f, terms, warnings, &budget, &ids, &mut mode)
         } else {
@@ -287,10 +312,12 @@ fn compile_with(
         None => ir::Vocab::of(terms),
         Some(check) => ir::Vocab::try_of_controlled(terms, check)?,
     };
-    let mut program = ir::Program::new(relations, out, &vocab, &budget).map_err(|e| match e {
-        ir::ProgramError::Memory(m) => mode.fail_memory_anyhow(m),
-        e => anyhow::anyhow!("{e}"),
-    })?;
+    let mut program =
+        ir::Program::new_with_acyclicity(relations, out, &vocab, &budget, check_acyclicity)
+            .map_err(|e| match e {
+                ir::ProgramError::Memory(m) => mode.fail_memory_anyhow(m),
+                e => anyhow::anyhow!("{e}"),
+            })?;
     program.ordered = !program.strata.has_negation && checked.owl;
     if includes.iter().any(Option::is_some) {
         program
@@ -454,6 +481,12 @@ fn compile_ir_one<'a>(
             Literal::Neg(_) => {}
         }
     }
+    let has_rel_or_not = f
+        .body
+        .iter()
+        .chain(&f.head)
+        .any(|c| matches!(c, Clause::Relation(_) | Clause::Not(_)));
+    let implicit_existentials = f.datalog || has_rel_or_not;
     let mut exists = Vec::new();
     for h in &head {
         let args = match h {
@@ -461,12 +494,22 @@ fn compile_ir_one<'a>(
             Head::Action(_, args) => &args[..],
         };
         for s in args {
-            if let Slot::Var(v) = s
-                && !binds[*v]
-                && !exists.contains(v)
-            {
-                exists.push(*v);
+            if let Slot::Var(v) = s {
+                let explicit = f
+                    .existentials
+                    .iter()
+                    .any(|name| vars.get(name.as_str()) == Some(v));
+                if (explicit || (implicit_existentials && !binds[*v])) && !exists.contains(v) {
+                    exists.push(*v);
+                }
             }
+        }
+    }
+    for name in f.existentials {
+        if let Some(&v) = vars.get(name.as_str())
+            && !exists.contains(&v)
+        {
+            exists.push(v);
         }
     }
     let mut names = vec![String::new(); nvars];

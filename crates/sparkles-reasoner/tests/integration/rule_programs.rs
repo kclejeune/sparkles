@@ -12,10 +12,13 @@ use sparkles_reasoner::explain::{
 use sparkles_reasoner::query::QueryReasoner;
 use sparkles_reasoner::whynot::{WhyNot, WhyNotOptions, why_not};
 use sparkles_reasoner::{
-    Cache, Extras, INFERRED_GRAPH, Incremental, Inputs, Method, Profile, ReasonOptions,
-    ReasonReport, materialize_incremental, parse_rules, rules_text,
+    Cache, ChaseMode, Extras, INFERRED_GRAPH, Incremental, InferredLimitExceeded, Inputs,
+    MemoryLimitExceeded, Method, Profile, ReasonOptions, ReasonReport, chasebench, infer,
+    materialize_incremental, parse_rules, rules_text,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const EX: &str = "http://ex.org/";
 const PREFIXES: &str = "@prefix ex: <http://ex.org/> .
@@ -463,8 +466,8 @@ fn rule_text_round_trips() {
     assert_eq!(strip(&parsed), strip(&again));
 }
 
-/// A program that does not stratify, and one with an existential head, are refused with
-/// their reasons.
+/// A program that does not stratify, and a non-weakly-acyclic existential program (C24
+/// §10 A10), are refused with their reasons.
 #[test]
 fn refused_programs() {
     let s = store("ex:a ex:p ex:b .");
@@ -485,21 +488,69 @@ r(?x) :- (?x ex:p ?y), not r(?y).
         msg.contains("not stratified") && msg.contains("'rule@line 3'"),
         "{msg}"
     );
-    let existential = "@prefix ex: <http://ex.org/> .
+    // C24 §10 A10: feeding the existential advisor back into ex:Student is not weakly acyclic
+    let cyclic_tgd = "@prefix ex: <http://ex.org/> .
 .decl advisor(s, a)
 [adv: (?s rdf:type ex:Student) -> advisor(?s, ?a)]
-(?s ex:hasAdvisor ?a) :- advisor(?s, ?a).
+(?a rdf:type ex:Student) :- advisor(?s, ?a).
 ";
     let e = materialize_incremental(
         &s,
-        &rules(existential),
+        &rules(cyclic_tgd),
         &Extras::default(),
         Incremental::default(),
         &ReasonOptions::default(),
     )
     .unwrap_err();
     let msg = format!("{e:#}");
-    assert!(msg.contains("'adv'") && msg.contains("exist"), "{msg}");
+    assert!(
+        msg.contains("'adv'") && msg.contains("not weakly acyclic"),
+        "{msg}"
+    );
+}
+
+/// The `advisor` existential program (C24 §6.5 & §10 A10) materializes one distinct
+/// blank-node advisor per student without leaking internal relation facts.
+#[test]
+fn advisor_existential_materializes() {
+    let s = store("ex:alice a ex:Student . ex:bob a ex:Student .");
+    let existential = "@prefix ex: <http://ex.org/> .
+.decl advisor(s, a)
+[adv: (?s rdf:type ex:Student) -> advisor(?s, ?a)]
+(?s ex:hasAdvisor ?a) :- advisor(?s, ?a).
+";
+    let r = reason(&s, &rules(existential), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.inferred, 2);
+    let q =
+        format!("SELECT ?s ?a WHERE {{ GRAPH <{INFERRED_GRAPH}> {{ ?s <{EX}hasAdvisor> ?a }} }}");
+    let res = query(s.snapshot(), &q, &QueryOptions::default()).unwrap();
+    let pairs: Vec<(Term, Term)> = res
+        .rows()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.values()[0].clone().unwrap(),
+                row.values()[1].clone().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(pairs.len(), 2, "{pairs:?}");
+    let mut by_student: BTreeMap<String, Term> = BTreeMap::new();
+    for (st, adv) in pairs {
+        assert!(matches!(adv, Term::BlankNode(_)), "expected bnode: {adv:?}");
+        by_student.insert(st.to_string(), adv);
+    }
+    assert_eq!(by_student.len(), 2);
+    let adv_a = &by_student[&format!("<{EX}alice>")];
+    let adv_b = &by_student[&format!("<{EX}bob>")];
+    assert_ne!(adv_a, adv_b, "distinct students must get distinct advisors");
+    assert!(
+        inferred(&s)
+            .iter()
+            .all(|row| !row.contains("urn:x-sparkles:rel:"))
+    );
 }
 
 /// Wildcards in every column of relations of arity 3 and 4, in positive and negated atoms,
@@ -865,4 +916,714 @@ fn default_geometries_through_a_program() {
     )
     .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(tree(e).rule.unwrap().name, "geo-default-geometry");
+}
+
+// ==================================================== Existential Chase Tests ====
+
+/// Query `(s, p, o)` triples from `INFERRED_GRAPH` as structured `Triple`s.
+fn inferred_triples(s: &Store) -> Vec<Triple> {
+    let q = format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{INFERRED_GRAPH}> {{ ?s ?p ?o }} }}");
+    let res = query(s.snapshot(), &q, &QueryOptions::default()).unwrap();
+    res.rows()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let s = match row.values()[0].clone().unwrap() {
+                Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+                other => panic!("unexpected subject: {other:?}"),
+            };
+            let Term::NamedNode(p) = row.values()[1].clone().unwrap() else {
+                panic!("unexpected predicate");
+            };
+            let o = row.values()[2].clone().unwrap();
+            Triple::new(s, p, o)
+        })
+        .collect()
+}
+
+/// Triple-only existential Datalog rules (both `?a` and `!a` spellings) materialize and
+/// survive `rules_text` printing and reparsing without falling back to the Jena compiler.
+#[test]
+fn triple_only_existential_and_round_trip() {
+    let data = "ex:alice a ex:Student . ex:bob a ex:Student .";
+    for text in [
+        "@prefix ex: <http://ex.org/> .\n(?s ex:hasAdvisor ?a) :- (?s rdf:type ex:Student).\n",
+        "@prefix ex: <http://ex.org/> .\n(?s ex:hasAdvisor !a) :- (?s rdf:type ex:Student).\n",
+        "@prefix ex: <http://ex.org/> .\n[adv: (?s rdf:type ex:Student) -> (?s ex:hasAdvisor !a)]\n",
+    ] {
+        // Direct run and printed/reparsed round-trip must both materialize 2 triples.
+        let parsed = parse_rules(text).unwrap();
+        let reparsed_text = rules_text(&parsed);
+        for program_text in [text.to_string(), reparsed_text] {
+            let s = store(data);
+            let r = reason(&s, &rules(&program_text), None, None);
+            assert!(r.warnings.is_empty(), "{program_text}: {:?}", r.warnings);
+            assert_eq!(r.inferred, 2, "{program_text}");
+            let ts = inferred_triples(&s);
+            assert_eq!(ts.len(), 2);
+            assert!(ts.iter().all(|tr| matches!(tr.object, Term::BlankNode(_))));
+            assert_ne!(ts[0].object, ts[1].object);
+        }
+    }
+}
+
+/// Conjunctive head sharing an existential variable: two SEPARATE partial witnesses
+/// (`alice hasAdvisor bob` and `carol a Advisor`) must NOT suppress firing! The rule must
+/// fire and emit ONE shared blank node satisfying BOTH head atoms simultaneously.
+#[test]
+fn conjunctive_heads_partial_witnesses_do_not_suppress_firing() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).
+";
+    // alice has bob as advisor (bob is NOT an Advisor), and carol IS an Advisor (not alice's).
+    // dave already has a SINGLE joint witness (eve is both dave's advisor and an Advisor).
+    let s = store(
+        "ex:alice a ex:Student ; ex:hasAdvisor ex:bob .
+         ex:carol a ex:Advisor .
+         ex:dave a ex:Student ; ex:hasAdvisor ex:eve .
+         ex:eve a ex:Advisor .",
+    );
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    // Only alice fires, producing 2 triples sharing one blank node; dave is suppressed!
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    let adv_triple = ts
+        .iter()
+        .find(|tr| tr.predicate == iri("hasAdvisor"))
+        .expect("hasAdvisor triple");
+    let type_triple = ts
+        .iter()
+        .find(|tr| tr.predicate == oxrdf::vocab::rdf::TYPE)
+        .expect("rdf:type triple");
+    assert_eq!(
+        adv_triple.subject,
+        oxrdf::NamedOrBlankNode::NamedNode(iri("alice"))
+    );
+    let Term::BlankNode(b) = &adv_triple.object else {
+        panic!("expected blank node advisor, got {:?}", adv_triple.object);
+    };
+    assert_eq!(
+        type_triple.subject,
+        oxrdf::NamedOrBlankNode::BlankNode(b.clone()),
+        "both head atoms must share the same invented blank node"
+    );
+    assert_eq!(type_triple.object, ex("Advisor"));
+}
+
+/// Witness suppression works uniformly for:
+/// 1. asserted base facts,
+/// 2. facts derived by Datalog rules in the same stratum (Datalog-first), and
+/// 3. facts emitted by an earlier existential rule in program order.
+#[test]
+fn witness_suppression_from_asserted_datalog_and_earlier_rule() {
+    let text = "@prefix ex: <http://ex.org/> .
+# Datalog rule derives advisor + type for ex:bob before existential rules run
+(?s ex:hasAdvisor ?p) :- (?s ex:mentor ?p).
+(?p rdf:type ex:Advisor) :- (?s ex:mentor ?p).
+# Earlier existential rule gives ex:carol an advisor + type (plus a phdAdv tag)
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor), (?s ex:phdAdv ?a) :- (?s rdf:type ex:PhDStudent).
+# Later existential rule over all Students must be suppressed for alice (asserted),
+# bob (Datalog-derived), and carol (earlier existential rule), firing ONLY for dave.
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).
+";
+    let s = store(
+        "ex:alice a ex:Student ; ex:hasAdvisor ex:prof1 . ex:prof1 a ex:Advisor .
+         ex:bob a ex:Student ; ex:mentor ex:prof2 .
+         ex:carol a ex:Student , ex:PhDStudent .
+         ex:dave a ex:Student .",
+    );
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    // alice: 0 inferred triples (asserted witness suppressed the rule)
+    // bob: 2 inferred triples from Datalog (prof2 + Advisor), NO blank-node advisor
+    // carol: 3 inferred triples from earlier PhDStudent rule (hasAdvisor + Advisor + phdAdv),
+    //        NOT a second advisor from the Student rule
+    // dave: 2 inferred triples from Student rule (hasAdvisor + Advisor)
+    assert_eq!(ts.len(), 7, "{ts:?}");
+    let adv_for = |name: &str| -> Vec<&Term> {
+        ts.iter()
+            .filter(|tr| {
+                tr.subject == oxrdf::NamedOrBlankNode::NamedNode(iri(name))
+                    && tr.predicate == iri("hasAdvisor")
+            })
+            .map(|tr| &tr.object)
+            .collect()
+    };
+    assert!(adv_for("alice").is_empty(), "alice must be suppressed");
+    assert_eq!(adv_for("bob"), vec![&ex("prof2")]);
+    assert_eq!(adv_for("carol").len(), 1, "carol must get only one advisor");
+    assert_eq!(adv_for("dave").len(), 1, "dave must get one advisor");
+    assert!(matches!(adv_for("carol")[0], Term::BlankNode(_)));
+    assert!(matches!(adv_for("dave")[0], Term::BlankNode(_)));
+    assert_ne!(adv_for("carol")[0], adv_for("dave")[0]);
+}
+
+/// Repeated frontier variables AND repeated existential variables (`pair(?x, ?e, ?e)`):
+/// a fact with two distinct values `pair(a, u, v)` (`u != v`) must NOT satisfy a repeated
+/// existential `?e`, while `pair(b, u, u)` DOES satisfy it.
+#[test]
+fn repeated_variables_frontier_and_existential() {
+    let text = "@prefix ex: <http://ex.org/> .
+.decl pair(x, a, b)
+pair(?x, ?u, ?v) :- (?x ex:left ?u), (?x ex:right ?v).
+pair(?x, ?e, ?e), (?x ex:same ?x), (?x ex:witness ?e) :- (?x rdf:type ex:Item).
+";
+    let s = store(
+        "ex:a a ex:Item ; ex:left ex:u ; ex:right ex:v .
+         ex:b a ex:Item ; ex:left ex:w ; ex:right ex:w ; ex:same ex:b ; ex:witness ex:w .",
+    );
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    // `ex:b` is completely satisfied (pair(b, w, w), (b same b), (b witness w));
+    // `ex:a` has pair(a, u, v) with u != v so it MUST fire, adding (a same a) and (a witness _:n).
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    assert!(ts.iter().any(
+        |tr| tr.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("a"))
+            && tr.predicate == iri("same")
+            && tr.object == ex("a")
+    ));
+    assert!(ts.iter().any(
+        |tr| tr.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("a"))
+            && tr.predicate == iri("witness")
+            && matches!(tr.object, Term::BlankNode(_))
+    ));
+}
+
+/// Empty frontier TGDs: multiple body triggers collapse to one existential firing, an
+/// asserted witness suppresses firing, and zero-body existential axioms fire once.
+#[test]
+fn empty_frontier_and_axiom_tgd() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?a ex:linked ?b) :- (?x rdf:type ex:Trigger).
+(?c rdf:type ex:Root) :- .
+";
+    // Three triggers -> empty frontier fires ONCE for `ex:linked` and ONCE for `ex:Root`.
+    let s = store("ex:t1 a ex:Trigger . ex:t2 a ex:Trigger . ex:t3 a ex:Trigger .");
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    assert_eq!(
+        ts.iter().filter(|tr| tr.predicate == iri("linked")).count(),
+        1
+    );
+    assert_eq!(
+        ts.iter()
+            .filter(|tr| tr.predicate == oxrdf::vocab::rdf::TYPE && tr.object == ex("Root"))
+            .count(),
+        1
+    );
+
+    // When both heads already have asserted witnesses, neither rule fires.
+    let s2 = store(
+        "ex:t1 a ex:Trigger . ex:t2 a ex:Trigger .
+         ex:u ex:linked ex:v .
+         ex:existingRoot a ex:Root .",
+    );
+    let r2 = reason(&s2, &rules(text), None, None);
+    assert_eq!(r2.inferred, 0);
+}
+
+/// Duplicate body matches projecting onto the same frontier tuple emit only ONE invented
+/// null per frontier tuple in both Restricted and SemiOblivious modes.
+#[test]
+fn duplicate_body_matches_single_null_per_frontier() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:hasAdvisor ?a) :- (?s ex:enrolled ?c).
+";
+    let data = "ex:alice ex:enrolled ex:c1 , ex:c2 , ex:c3 , ex:c4 , ex:c5 .
+                ex:bob ex:enrolled ex:c1 , ex:c2 .";
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let s = store(data);
+        let opts = ReasonOptions {
+            chase_mode: mode,
+            ..Default::default()
+        };
+        let r = reason_with(&s, &rules(text), None, None, &opts);
+        assert!(r.warnings.is_empty(), "{mode:?}: {:?}", r.warnings);
+        assert_eq!(
+            r.inferred, 2,
+            "{mode:?}: 5+2 body matches over 2 students must yield 2 advisors"
+        );
+    }
+}
+
+/// Zero-arity relations participate in existential bodies and heads cleanly.
+#[test]
+fn zero_arity_relations_with_existentials() {
+    let text = "@prefix ex: <http://ex.org/> .
+.decl hasStudent()
+.decl seeded()
+hasStudent() :- (?s rdf:type ex:Student).
+seeded(), (?x rdf:type ex:Cohort) :- hasStudent().
+(?x ex:active ex:yes) :- seeded(), (?x rdf:type ex:Cohort).
+";
+    let s = store("ex:alice a ex:Student . ex:bob a ex:Student .");
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    let cohort = ts
+        .iter()
+        .find(|tr| tr.predicate == oxrdf::vocab::rdf::TYPE && tr.object == ex("Cohort"))
+        .expect("Cohort triple");
+    let active = ts
+        .iter()
+        .find(|tr| tr.predicate == iri("active"))
+        .expect("active triple");
+    assert_eq!(cohort.subject, active.subject);
+}
+
+/// Existential rules stratify cleanly with lower-stratum negation AND feed higher-stratum
+/// negation once their stratum completes.
+#[test]
+fn existential_with_lower_stratum_negation() {
+    let text = "@prefix ex: <http://ex.org/> .
+.decl exempt(s)
+.decl advised(s)
+# Stratum 0
+exempt(?s) :- (?s ex:status ex:Graduated).
+# Stratum 1: existential rule negating Stratum 0
+(?s ex:hasAdvisor ?a) :- (?s rdf:type ex:Student), not exempt(?s).
+advised(?s) :- (?s ex:hasAdvisor ?a).
+# Stratum 2: negating relation derived from Stratum 1's existential output
+(?s ex:needsFollowup ex:no) :- (?s rdf:type ex:Student), not advised(?s).
+";
+    let s = store(
+        "ex:alice a ex:Student .
+         ex:bob a ex:Student ; ex:status ex:Graduated .",
+    );
+    let r = reason(&s, &rules(text), None, None);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let ts = inferred_triples(&s);
+    // alice gets an advisor; bob is exempt so gets no advisor and instead gets needsFollowup=no.
+    assert_eq!(ts.len(), 2, "{ts:?}");
+    assert!(ts.iter().any(
+        |tr| tr.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("alice"))
+            && tr.predicate == iri("hasAdvisor")
+            && matches!(tr.object, Term::BlankNode(_))
+    ));
+    assert!(ts.iter().any(
+        |tr| tr.subject == oxrdf::NamedOrBlankNode::NamedNode(iri("bob"))
+            && tr.predicate == iri("needsFollowup")
+            && tr.object == ex("no")
+    ));
+}
+
+/// Restricted chase suppresses triggers already satisfied by asserted or derived facts,
+/// whereas Semi-Oblivious chase fires for every distinct `(rule_id, frontier_tuple)`
+/// without the witness probe, producing strictly more facts on partially-witnessed data.
+#[test]
+fn restricted_vs_semi_oblivious_differing_fact_counts() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).
+";
+    // alice already has a complete witness; bob does not.
+    let data = "ex:alice a ex:Student ; ex:hasAdvisor ex:prof . ex:prof a ex:Advisor .
+                ex:bob a ex:Student .";
+    let s_rest = store(data);
+    let r_rest = reason_with(
+        &s_rest,
+        &rules(text),
+        None,
+        None,
+        &ReasonOptions {
+            chase_mode: ChaseMode::Restricted,
+            ..Default::default()
+        },
+    );
+    let s_so = store(data);
+    let r_so = reason_with(
+        &s_so,
+        &rules(text),
+        None,
+        None,
+        &ReasonOptions {
+            chase_mode: ChaseMode::SemiOblivious,
+            ..Default::default()
+        },
+    );
+    // Restricted fires only for bob (2 triples); Semi-Oblivious fires for both alice & bob (4 triples).
+    assert_eq!(r_rest.inferred, 2);
+    assert_eq!(r_so.inferred, 4);
+    assert!(r_so.inferred > r_rest.inferred);
+}
+
+/// Multi-thread determinism across 1, 4, and 16 threads in both Restricted and
+/// SemiOblivious modes: identical inferred triples (exact blank node labels from `infer`
+/// and identical materialized graphs).
+#[test]
+fn existential_chase_determinism_across_1_4_16_threads() {
+    let mut ttl = String::new();
+    for i in 0..160 {
+        ttl.push_str(&format!(
+            "ex:s{i} a ex:Student ; ex:dept ex:d{} .\n",
+            i % 13
+        ));
+        if i % 5 == 0 {
+            ttl.push_str(&format!(
+                "ex:s{i} ex:hasAdvisor ex:prof{i} . ex:prof{i} a ex:Advisor .\n"
+            ));
+        }
+    }
+    let text = "@prefix ex: <http://ex.org/> .
+.decl assign(s, d, a)
+assign(?s, ?d, ?a), (?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student), (?s ex:dept ?d).
+(?a ex:inDept ?d) :- assign(?s, ?d, ?a).
+";
+    let p = rules(text);
+    for mode in [ChaseMode::Restricted, ChaseMode::SemiOblivious] {
+        let mut baseline: Option<Vec<String>> = None;
+        for threads in [1usize, 4, 16] {
+            let s = store(&ttl);
+            let opts = ReasonOptions {
+                threads: Some(threads),
+                chase_mode: mode,
+                ..Default::default()
+            };
+            let (triples, rep) = infer(s.snapshot(), &p, &opts).unwrap();
+            assert!(
+                rep.warnings.is_empty(),
+                "{mode:?} t={threads}: {:?}",
+                rep.warnings
+            );
+            let mut rendered: Vec<String> = triples.iter().map(ToString::to_string).collect();
+            rendered.sort();
+            match &baseline {
+                None => baseline = Some(rendered),
+                Some(want) => {
+                    assert_eq!(
+                        &rendered, want,
+                        "non-deterministic output for {mode:?} at threads={threads}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Exact `max_inferred` boundary (succeeds at exact count, refuses at exact - 1 without
+/// mutating the store), tight `max_memory` budget refusal, and cancellation polling during
+/// a long unsuccessful witness probe.
+#[test]
+fn existential_exact_fact_limit_budget_and_cancellation() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).
+";
+    // 3 students * 2 triples = 6 triples exact.
+    let data = "ex:s1 a ex:Student . ex:s2 a ex:Student . ex:s3 a ex:Student .";
+
+    // Exact boundary succeeds.
+    let s_ok = store(data);
+    let r_ok = reason_with(
+        &s_ok,
+        &rules(text),
+        None,
+        None,
+        &ReasonOptions {
+            max_inferred: 6,
+            ..Default::default()
+        },
+    );
+    assert_eq!(r_ok.inferred, 6);
+
+    // One below exact boundary fails with InferredLimitExceeded and changes nothing.
+    let s_fail = store(data);
+    let err = materialize_incremental(
+        &s_fail,
+        &rules(text),
+        &Extras::default(),
+        Incremental::default(),
+        &ReasonOptions {
+            max_inferred: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.is::<InferredLimitExceeded>(),
+        "expected InferredLimitExceeded, got {err:#}"
+    );
+    assert!(
+        inferred(&s_fail).is_empty(),
+        "failed run must not write inferred triples"
+    );
+
+    // Tight memory budget fails cleanly with MemoryLimitExceeded.
+    let mut many = String::new();
+    for i in 0..400 {
+        many.push_str(&format!("ex:s{i} a ex:Student .\n"));
+    }
+    let s_mem = store(&many);
+    let err = materialize_incremental(
+        &s_mem,
+        &rules(text),
+        &Extras::default(),
+        Incremental::default(),
+        &ReasonOptions {
+            max_memory: Some(16 * 1024),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.is::<MemoryLimitExceeded>() || format!("{err:#}").contains("memory"),
+        "expected memory refusal, got {err:#}"
+    );
+
+    // Cancellation during a long unsuccessful witness probe stops promptly!
+    // Build a dense 40-node bipartite graph for `e1` and `e2` with NO completing `e3` edge,
+    // so a 3-hop conjunctive witness probe explores 40 * 40 * 40 = 64,000+ steps per trigger.
+    let mut probe_data = String::from("ex:root a ex:Start .\n");
+    for i in 0..45 {
+        probe_data.push_str(&format!("ex:root ex:e1 ex:a{i} .\n"));
+        for j in 0..45 {
+            probe_data.push_str(&format!("ex:a{i} ex:e2 ex:b{j} .\n"));
+            probe_data.push_str(&format!("ex:b{j} ex:e3 ex:c{i} .\n"));
+        }
+    }
+    let probe_rules = "@prefix ex: <http://ex.org/> .
+(?x ex:e1 ?u), (?u ex:e2 ?v), (?v ex:e3 ?w), (?w ex:goal ex:never) :- (?x rdf:type ex:Start).
+";
+    let s_cancel = store(&probe_data);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cancel_bg.store(true, Ordering::Relaxed);
+    });
+    let err = infer(
+        s_cancel.snapshot(),
+        &rules(probe_rules),
+        &ReasonOptions {
+            cancel: Some(cancel),
+            threads: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    stopper.join().unwrap();
+    assert!(
+        format!("{err:#}").contains("cancelled"),
+        "expected cancellation error, got {err:#}"
+    );
+}
+
+/// Deleting an asserted witness and rerunning `materialize_incremental` falls back to full
+/// re-derivation and synthesizes a replacement blank-node witness.
+#[test]
+fn deletion_of_asserted_witness_triggers_replacement_on_rerun() {
+    let text = "@prefix ex: <http://ex.org/> .
+(?s ex:hasAdvisor ?a), (?a rdf:type ex:Advisor) :- (?s rdf:type ex:Student).
+";
+    let s = store(
+        "ex:alice a ex:Student ; ex:hasAdvisor ex:prof .
+         ex:prof a ex:Advisor .",
+    );
+    let p = rules(text);
+    // Run 1: asserted witness suppresses firing.
+    let r1 = reason(&s, &p, None, None);
+    assert_eq!(r1.inferred, 0);
+    let c1 = commit(&r1);
+
+    // Delete the asserted witness link `(ex:alice ex:hasAdvisor ex:prof)`.
+    change(&s, &[], &[t("alice", "hasAdvisor", "prof")]);
+
+    // Run 2: incremental request falls back to Full and creates a replacement blank node!
+    let r2 = reason(&s, &p, Some(c1), None);
+    assert_eq!(r2.method, Method::Full);
+    assert_eq!(r2.inferred, 2);
+    let ts = inferred_triples(&s);
+    let adv = ts
+        .iter()
+        .find(|tr| tr.predicate == iri("hasAdvisor"))
+        .expect("replacement advisor");
+    assert_eq!(
+        adv.subject,
+        oxrdf::NamedOrBlankNode::NamedNode(iri("alice"))
+    );
+    assert!(matches!(adv.object, Term::BlankNode(_)));
+}
+
+/// Characterization test: existing Jena blank-node facilities (`makeSkolem`, `makeInstance`,
+/// `makeTemp`, `_:label` rule blank constants) and unbound-head Jena bracket rules keep
+/// their exact behavior unchanged.
+#[test]
+fn jena_blank_node_compatibility_characterization() {
+    // 1. makeSkolem & makeInstance produce the SAME blank node for the same arguments.
+    let skolem_rules = "@prefix ex: <http://ex.org/> .
+[sk1: (?x rdf:type ex:A), makeSkolem(?b, ?x) -> (?x ex:s1 ?b)]
+[sk2: (?x rdf:type ex:A), makeInstance(?b, ?x) -> (?x ex:s2 ?b)]
+";
+    let s1 = store("ex:a a ex:A .");
+    let r1 = reason(&s1, &rules(skolem_rules), None, None);
+    assert!(r1.warnings.is_empty(), "{:?}", r1.warnings);
+    let ts1 = inferred_triples(&s1);
+    assert_eq!(ts1.len(), 2);
+    let o1 = &ts1
+        .iter()
+        .find(|t| t.predicate == iri("s1"))
+        .unwrap()
+        .object;
+    let o2 = &ts1
+        .iter()
+        .find(|t| t.predicate == iri("s2"))
+        .unwrap()
+        .object;
+    assert!(matches!(o1, Term::BlankNode(_)));
+    assert_eq!(o1, o2, "makeSkolem and makeInstance share Skolem keying");
+
+    // 2. makeTemp produces fresh blank nodes per output variable and per rule, distinct
+    //    from makeSkolem and rule blank constants.
+    let temp_rules = "@prefix ex: <http://ex.org/> .
+[mt1: (?x rdf:type ex:A), makeTemp(?b1, ?b2) -> (?x ex:t1 ?b1), (?x ex:t2 ?b2)]
+[mt2: (?x rdf:type ex:A), makeTemp(?b) -> (?x ex:t3 ?b)]
+";
+    let s2 = store("ex:a a ex:A .");
+    let r2 = reason(&s2, &rules(temp_rules), None, None);
+    assert!(r2.warnings.is_empty());
+    let ts2 = inferred_triples(&s2);
+    assert_eq!(ts2.len(), 3);
+    let t1 = &ts2
+        .iter()
+        .find(|t| t.predicate == iri("t1"))
+        .unwrap()
+        .object;
+    let t2 = &ts2
+        .iter()
+        .find(|t| t.predicate == iri("t2"))
+        .unwrap()
+        .object;
+    let t3 = &ts2
+        .iter()
+        .find(|t| t.predicate == iri("t3"))
+        .unwrap()
+        .object;
+    assert!(matches!(t1, Term::BlankNode(_)));
+    assert!(matches!(t2, Term::BlankNode(_)));
+    assert!(matches!(t3, Term::BlankNode(_)));
+    assert_ne!(t1, t2);
+    assert_ne!(t1, t3);
+    assert_ne!(t2, t3);
+
+    // 3. `_:label` rule blank constant reuses the same blank node across all instances.
+    let const_rules = "@prefix ex: <http://ex.org/> .
+[rb: (?x rdf:type ex:A) -> (?x ex:tag _:shared)]
+";
+    let s3 = store("ex:a a ex:A . ex:b a ex:A .");
+    let r3 = reason(&s3, &rules(const_rules), None, None);
+    assert!(r3.warnings.is_empty());
+    let ts3 = inferred_triples(&s3);
+    assert_eq!(ts3.len(), 2);
+    assert!(matches!(ts3[0].object, Term::BlankNode(_)));
+    assert_eq!(ts3[0].object, ts3[1].object);
+
+    // 4. Plain Jena bracket rule with unbound head `?z` is skipped with a warning (not chase).
+    let jena_unbound = "@prefix ex: <http://ex.org/> .
+[ju: (?x ex:p ?y) -> (?x ex:q ?z)]
+";
+    let s4 = store("ex:a ex:p ex:b .");
+    let r4 = reason(&s4, &rules(jena_unbound), None, None);
+    assert_eq!(r4.inferred, 0);
+    assert!(
+        r4.warnings
+            .iter()
+            .any(|w| w.contains("ju") && w.contains("not bound")),
+        "{:?}",
+        r4.warnings
+    );
+}
+
+/// End-to-end ChaseBench TGD scenario parsed via `chasebench::parse_tgds`: conjunctive
+/// source-to-target and target TGDs with arity-3 relations and quoted constants, verified
+/// in both Restricted and SemiOblivious modes (including non-weakly-acyclic option).
+#[test]
+fn chasebench_tgd_scenario_end_to_end() {
+    let tgds = r#"
+        # Source-to-target mapping with conjunctive existential head (arity-3 relation)
+        src_patient(P, Name) -> treatment(P, T, "general"), physician(T, Name, Spec) .
+        # Target TGD sharing existential across two heads
+        physician(T, Name, Spec) -> dept_member(T, D), dept_info(D, Spec) .
+    "#;
+    let prog = chasebench::parse_tgds(tgds).unwrap();
+    let extra = "
+        src_patient(?p, ?n) :- (?p rdf:type ex:Patient), (?p ex:name ?n).
+        treatment(?p, ?t, ?k) :- (?p ex:treatedBy ?t), (?t ex:kind ?k).
+        physician(?t, ?n, ?s) :- (?t ex:handles ?n), (?t ex:spec ?s).
+        (?p ex:treatedBy ?t) :- treatment(?p, ?t, ?k).
+        (?t ex:inDept ?d) :- dept_member(?t, ?d).
+        (?d ex:specialty ?s) :- dept_info(?d, ?s).
+    ";
+    let rule_text = prog.to_rule_text("@prefix ex: <http://ex.org/> .", extra);
+
+    // p1 already has a full asserted witness for treatment + physician; p2 does not.
+    let data = r#"
+        ex:p1 a ex:Patient ; ex:name "Alice" ; ex:treatedBy ex:doc1 .
+        ex:doc1 ex:kind "general" ; ex:handles "Alice" ; ex:spec "cardio" .
+        ex:p2 a ex:Patient ; ex:name "Bob" .
+    "#;
+    let s_rest = store(data);
+    let r_rest = reason(&s_rest, &rules(&rule_text), None, None);
+    assert!(r_rest.warnings.is_empty(), "{:?}", r_rest.warnings);
+    let ts_rest = inferred_triples(&s_rest);
+    // p1: treatment/physician already satisfied -> only fires target TGD for doc1 -> 2 triples (inDept + specialty)
+    // p2: fires st-TGD -> treatedBy (1) + fires target TGD -> inDept (1) + specialty (1) => 3 triples
+    // Total: 5 inferred triples.
+    assert_eq!(ts_rest.len(), 5, "{ts_rest:?}");
+
+    // SemiOblivious fires st-TGD for p1 as well -> strictly more inferred triples.
+    let s_so = store(data);
+    let r_so = reason_with(
+        &s_so,
+        &rules(&rule_text),
+        None,
+        None,
+        &ReasonOptions {
+            chase_mode: ChaseMode::SemiOblivious,
+            ..Default::default()
+        },
+    );
+    assert!(
+        r_so.inferred > r_rest.inferred,
+        "{} vs {}",
+        r_so.inferred,
+        r_rest.inferred
+    );
+
+    // Non-weakly-acyclic cycle (`Student -> Course -> Student`) that terminates in 1 round
+    // under Restricted chase because the student who triggered `Course` immediately serves
+    // as the witness for the second rule!
+    let cyclic_terminating = "@prefix ex: <http://ex.org/> .
+(?s ex:takes ?c), (?c rdf:type ex:Course) :- (?s rdf:type ex:Student).
+(?s ex:takes ?c), (?s rdf:type ex:Student) :- (?c rdf:type ex:Course).
+";
+    let s_cyc = store("ex:alice a ex:Student .");
+    // Default (`require_weakly_acyclic: true`) refuses it.
+    assert!(
+        materialize_incremental(
+            &s_cyc,
+            &rules(cyclic_terminating),
+            &Extras::default(),
+            Incremental::default(),
+            &ReasonOptions::default(),
+        )
+        .is_err()
+    );
+    // With `require_weakly_acyclic: false`, Restricted chase terminates cleanly in 2 triples!
+    let r_cyc = reason_with(
+        &s_cyc,
+        &rules(cyclic_terminating),
+        None,
+        None,
+        &ReasonOptions {
+            require_weakly_acyclic: false,
+            ..Default::default()
+        },
+    );
+    assert!(r_cyc.warnings.is_empty(), "{:?}", r_cyc.warnings);
+    assert_eq!(r_cyc.inferred, 2);
 }

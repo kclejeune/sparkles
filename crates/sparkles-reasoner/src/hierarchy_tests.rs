@@ -2217,6 +2217,7 @@ fn cross_domain_transfer_refused_with_foreign_domain() {
             magic: None,
             sampled_planning: false,
             relations: Default::default(),
+            chase_mode: crate::ChaseMode::Restricted,
         };
         let _ = crate::engine::run(&mut closure.graph, &compiled, &closure.terms, &limits, None)
             .unwrap();

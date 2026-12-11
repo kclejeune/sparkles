@@ -21,6 +21,8 @@ fn rules() -> Vec<Rule> {
             direction: Direction::Forward,
             line: i + 1,
             include: None,
+            datalog: false,
+            existentials: Vec::new(),
         })
         .collect()
 }
@@ -32,6 +34,8 @@ fn nested() -> Vec<Rule> {
         direction: Direction::Forward,
         line: 1,
         include: None,
+        datalog: false,
+        existentials: Vec::new(),
     };
     for depth in 0..8 {
         rule = Rule {
@@ -41,6 +45,8 @@ fn nested() -> Vec<Rule> {
             direction: Direction::Forward,
             line: depth + 2,
             include: None,
+            datalog: false,
+            existentials: Vec::new(),
         };
     }
     vec![rule]
@@ -218,6 +224,8 @@ fn compilation_charges_no_unmade_error_messages() {
         direction: Direction::Forward,
         line: 1,
         include: None,
+        datalog: false,
+        existentials: Vec::new(),
     };
     let terms = terms();
     let budget = terms.budget();
@@ -251,6 +259,8 @@ fn a_skipped_rule_charges_its_message() {
         direction: Direction::Forward,
         line: 1,
         include: None,
+        datalog: false,
+        existentials: Vec::new(),
     };
     let terms = terms();
     let budget = terms.budget();
