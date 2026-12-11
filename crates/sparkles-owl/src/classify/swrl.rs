@@ -3152,12 +3152,16 @@ struct Facts<'a, 'm> {
     types: Vec<Vec<String>>,
     /// Entailed named class IRIs as a fast set per individual.
     type_sets: Vec<FxHashSet<String>>,
-    /// Disjoint named-class adjacency `c1 -> {c2, ...}` (symmetric) entailed by the ontology.
-    disjoint_classes: FxHashMap<String, FxHashSet<String>>,
+    /// Inverted index for class disjointness groups: each participating named class IRI
+    /// maps to sorted `(group_id, repeated)` postings, where `repeated == true` means that
+    /// class appeared at least twice in the same `DisjointClasses` / `DisjointUnion` (or
+    /// binary complement/bottom-intersection) group.
+    disjoint_class_groups: FxHashMap<String, Vec<(u32, bool)>>,
     /// Union-find parent array for entailed `SameIndividual` classes.
     same_parent: Vec<usize>,
-    /// Explicitly asserted or disjointness-derived distinct pairs `(min, max)` on canonical reps.
-    explicit_diff: FxHashSet<(usize, usize)>,
+    /// Inverted index for `DifferentIndividuals` groups on canonical representatives
+    /// (built after final equality unions): `diff_ind_groups[rep]` holds sorted group IDs.
+    diff_ind_groups: Vec<Vec<u32>>,
     /// Entailed object property edges: `prop_iri -> sorted Vec<(subj_idx, obj_idx)>`.
     obj_edges: BTreeMap<String, Vec<(usize, usize)>>,
     obj_edge_sets: FxHashMap<String, FxHashSet<(usize, usize)>>,
@@ -3209,29 +3213,138 @@ impl<'a, 'm> Facts<'a, 'm> {
         self.find(a) == self.find(b)
     }
 
+    /// Checks whether two sorted class-disjointness posting lists clash under `same_class`,
+    /// metering every step via `Scratch::spend`.
+    fn class_postings_clash(
+        same_class: bool,
+        pa: &[(u32, bool)],
+        pb: &[(u32, bool)],
+        s: &Scratch<'_>,
+    ) -> Result<Option<bool>, Error> {
+        if same_class {
+            for &(_, rep) in pa {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if rep {
+                    return Ok(Some(true));
+                }
+            }
+            return Ok(Some(false));
+        }
+        if pa.len().saturating_mul(4) < pb.len() {
+            for &(gid, _) in pa {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if pb.binary_search_by_key(&gid, |&(g, _)| g).is_ok() {
+                    return Ok(Some(true));
+                }
+            }
+        } else if pb.len().saturating_mul(4) < pa.len() {
+            for &(gid, _) in pb {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if pa.binary_search_by_key(&gid, |&(g, _)| g).is_ok() {
+                    return Ok(Some(true));
+                }
+            }
+        } else {
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < pa.len() && j < pb.len() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                match pa[i].0.cmp(&pb[j].0) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => return Ok(Some(true)),
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// Checks whether two sorted individual-disjointness group lists share any group ID,
+    /// metering every step via `Scratch::spend`.
+    fn ind_postings_intersect(
+        ga: &[u32],
+        gb: &[u32],
+        s: &Scratch<'_>,
+    ) -> Result<Option<bool>, Error> {
+        if ga.is_empty() || gb.is_empty() {
+            return Ok(Some(false));
+        }
+        if ga.len().saturating_mul(4) < gb.len() {
+            for &gid in ga {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if gb.binary_search(&gid).is_ok() {
+                    return Ok(Some(true));
+                }
+            }
+        } else if gb.len().saturating_mul(4) < ga.len() {
+            for &gid in gb {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if ga.binary_search(&gid).is_ok() {
+                    return Ok(Some(true));
+                }
+            }
+        } else {
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < ga.len() && j < gb.len() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                match ga[i].cmp(&gb[j]) {
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                    std::cmp::Ordering::Equal => return Ok(Some(true)),
+                }
+            }
+        }
+        Ok(Some(false))
+    }
+
     fn diff(&self, a: usize, b: usize, s: &Scratch<'_>) -> Result<Option<bool>, Error> {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
             return Ok(Some(false));
         }
-        let pair = if ra < rb { (ra, rb) } else { (rb, ra) };
-        if self.explicit_diff.contains(&pair) {
-            return Ok(Some(true));
+        if !self.diff_ind_groups.is_empty() {
+            match Self::ind_postings_intersect(
+                &self.diff_ind_groups[ra],
+                &self.diff_ind_groups[rb],
+                s,
+            )? {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => {}
+                None => return Ok(None),
+            }
         }
         // Any disjoint pair of entailed named classes proves `a != b` in every model.
-        // Zero-allocation lookup via adjacency map.
-        for ca in &self.types[a] {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            if let Some(disj) = self.disjoint_classes.get(ca.as_str()) {
-                for cb in &self.types[b] {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if disj.contains(cb.as_str()) {
-                        return Ok(Some(true));
+        if !self.disjoint_class_groups.is_empty() {
+            for ca in &self.types[a] {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if let Some(pa) = self.disjoint_class_groups.get(ca.as_str()) {
+                    for cb in &self.types[b] {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        if let Some(pb) = self.disjoint_class_groups.get(cb.as_str()) {
+                            match Self::class_postings_clash(ca == cb, pa, pb, s)? {
+                                Some(true) => return Ok(Some(true)),
+                                Some(false) => {}
+                                None => return Ok(None),
+                            }
+                        }
                     }
                 }
             }
@@ -3248,13 +3361,17 @@ impl<'a, 'm> Facts<'a, 'm> {
         if cls_iri == crate::vocab::OWL_NOTHING {
             return Ok(Some(true));
         }
-        if let Some(disj) = self.disjoint_classes.get(cls_iri) {
+        if let Some(pc) = self.disjoint_class_groups.get(cls_iri) {
             for ca in &self.types[a] {
                 if !s.spend(1)? {
                     return Ok(None);
                 }
-                if disj.contains(ca.as_str()) {
-                    return Ok(Some(true));
+                if let Some(pa) = self.disjoint_class_groups.get(ca.as_str()) {
+                    match Self::class_postings_clash(ca.as_str() == cls_iri, pa, pc, s)? {
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                        None => return Ok(None),
+                    }
                 }
             }
         }
@@ -3540,9 +3657,10 @@ impl<'a, 'm> Facts<'a, 'm> {
             ts.sort_unstable();
         }
 
-        let mut disjoint_classes: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+        let mut disjoint_class_groups: FxHashMap<String, Vec<(u32, bool)>> = FxHashMap::default();
+        let mut next_class_gid: u32 = 0;
         let mut same_parent: Vec<usize> = (0..n).collect();
-        let mut raw_diffs: Vec<(usize, usize)> = Vec::new();
+        let mut raw_diff_groups: Vec<Vec<usize>> = Vec::new();
         let mut raw_obj: Vec<(ObjectPropertyExpression, usize, usize)> = Vec::new();
         let mut raw_data: Vec<(String, usize, Literal)> = Vec::new();
         let mut sub_op: Vec<(ObjectPropertyExpression, ObjectPropertyExpression)> = Vec::new();
@@ -3562,26 +3680,46 @@ impl<'a, 'm> Facts<'a, 'm> {
         let mut class_has_self: Vec<(String, ObjectPropertyExpression)> = Vec::new();
         let mut def_map: FxHashMap<Datatype, Arc<DataRange>> = FxHashMap::default();
 
-        let add_disjoint_pair = |disjoint: &mut FxHashMap<String, FxHashSet<String>>,
-                                 kept: &mut Held<'m>,
-                                 a: &str,
-                                 b: &str|
-         -> Result<(), Error> {
-            for (k, v) in [(a, b), (b, a)] {
-                if !disjoint.contains_key(k) {
+        let add_class_disjoint_group = |groups: &mut FxHashMap<String, Vec<(u32, bool)>>,
+                                        next_gid: &mut u32,
+                                        kept: &mut Held<'m>,
+                                        members: &mut Vec<&str>|
+         -> Result<Option<()>, Error> {
+            if members.len() < 2 {
+                return Ok(Some(()));
+            }
+            sort(members, s.limits)?;
+            let gid = *next_gid;
+            *next_gid = next_gid.checked_add(1).ok_or(Error::Memory {
+                used: usize::MAX,
+                limit: s.limits.max_memory.unwrap_or(usize::MAX),
+            })?;
+            let mut i = 0usize;
+            while i < members.len() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                let cls = members[i];
+                let mut j = i + 1;
+                while j < members.len() && members[j] == cls {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    j += 1;
+                }
+                let repeated = j - i >= 2;
+                if !groups.contains_key(cls) {
                     kept.grow(
-                        k.len() + size_of::<(String, FxHashSet<String>)>() + 24,
+                        cls.len() + size_of::<(String, Vec<(u32, bool)>)>() + 24,
                         s.limits,
                     )?;
-                    disjoint.insert(k.to_owned(), FxHashSet::default());
+                    groups.insert(cls.to_owned(), Vec::new());
                 }
-                let set = disjoint.get_mut(k).expect("inserted above");
-                if !set.contains(v) {
-                    kept.grow(v.len() + size_of::<String>() + 16, s.limits)?;
-                    set.insert(v.to_owned());
-                }
+                let list = groups.get_mut(cls).expect("inserted above");
+                kept.push(list, (gid, repeated), s.limits)?;
+                i = j;
             }
-            Ok(())
+            Ok(Some(()))
         };
 
         for &ax in axioms {
@@ -3600,58 +3738,41 @@ impl<'a, 'm> Facts<'a, 'm> {
                         def_map.insert(dt.clone(), Arc::new(dr.clone()));
                     }
                 }
-                K::DisjointClasses(cs) => {
-                    let named: Vec<&str> = cs
-                        .iter()
-                        .filter_map(|c| match c {
-                            C::Class(cls) => Some(cls.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    for i in 0..named.len() {
-                        for j in (i + 1)..named.len() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            add_disjoint_pair(
-                                &mut disjoint_classes,
-                                &mut kept_held,
-                                named[i],
-                                named[j],
-                            )?;
+                K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+                    let mut tmp_held = Held::new(s.meter);
+                    let mut named: Vec<&str> = Vec::new();
+                    for c in cs {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        if let C::Class(cls) = c {
+                            tmp_held.push(&mut named, cls.as_str(), s.limits)?;
                         }
                     }
-                }
-                K::DisjointUnion(_, cs) => {
-                    let named: Vec<&str> = cs
-                        .iter()
-                        .filter_map(|c| match c {
-                            C::Class(cls) => Some(cls.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    for i in 0..named.len() {
-                        for j in (i + 1)..named.len() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            add_disjoint_pair(
-                                &mut disjoint_classes,
-                                &mut kept_held,
-                                named[i],
-                                named[j],
-                            )?;
-                        }
+                    if add_class_disjoint_group(
+                        &mut disjoint_class_groups,
+                        &mut next_class_gid,
+                        &mut kept_held,
+                        &mut named,
+                    )?
+                    .is_none()
+                    {
+                        return Ok(None);
                     }
                 }
                 K::SubClassOf(C::Class(a), C::ObjectComplementOf(b)) => {
                     if let C::Class(b) = b.as_ref() {
-                        add_disjoint_pair(
-                            &mut disjoint_classes,
+                        let mut pair = vec![a.as_str(), b.as_str()];
+                        if add_class_disjoint_group(
+                            &mut disjoint_class_groups,
+                            &mut next_class_gid,
                             &mut kept_held,
-                            a.as_str(),
-                            b.as_str(),
-                        )?;
+                            &mut pair,
+                        )?
+                        .is_none()
+                        {
+                            return Ok(None);
+                        }
                     }
                 }
                 K::SubClassOf(C::ObjectIntersectionOf(cs), C::Class(bot))
@@ -3659,12 +3780,17 @@ impl<'a, 'm> Facts<'a, 'm> {
                 {
                     let mut it = cs.iter();
                     if let (Some(C::Class(a)), Some(C::Class(b))) = (it.next(), it.next()) {
-                        add_disjoint_pair(
-                            &mut disjoint_classes,
+                        let mut pair = vec![a.as_str(), b.as_str()];
+                        if add_class_disjoint_group(
+                            &mut disjoint_class_groups,
+                            &mut next_class_gid,
                             &mut kept_held,
-                            a.as_str(),
-                            b.as_str(),
-                        )?;
+                            &mut pair,
+                        )?
+                        .is_none()
+                        {
+                            return Ok(None);
+                        }
                     }
                 }
                 K::SubClassOf(C::Class(c), rhs) => {
@@ -3767,20 +3893,19 @@ impl<'a, 'm> Facts<'a, 'm> {
                     }
                 }
                 K::DifferentIndividuals(is) => {
-                    let ids: Vec<usize> = is
-                        .iter()
-                        .filter_map(|i| match i {
-                            Individual::Named(ni) => ind_idx.get(ni.as_str()).copied(),
-                            _ => None,
-                        })
-                        .collect();
-                    for i in 0..ids.len() {
-                        for j in (i + 1)..ids.len() {
-                            if !s.spend(1)? {
-                                return Ok(None);
-                            }
-                            build_held.push(&mut raw_diffs, (ids[i], ids[j]), s.limits)?;
+                    let mut ids: Vec<usize> = Vec::new();
+                    for i in is {
+                        if !s.spend(1)? {
+                            return Ok(None);
                         }
+                        if let Individual::Named(ni) = i
+                            && let Some(&idx) = ind_idx.get(ni.as_str())
+                        {
+                            build_held.push(&mut ids, idx, s.limits)?;
+                        }
+                    }
+                    if ids.len() >= 2 {
+                        build_held.push(&mut raw_diff_groups, ids, s.limits)?;
                     }
                 }
                 K::ObjectPropertyAssertion(p, Individual::Named(a), Individual::Named(b)) => {
@@ -4297,6 +4422,45 @@ impl<'a, 'm> Facts<'a, 'm> {
             same_groups.entry(r).or_default().push(i);
         }
         if same_groups.values().any(|g| g.len() > 1) {
+            // Propagate entailed named types across final equality aliases.
+            for g in same_groups.values() {
+                if g.len() <= 1 {
+                    continue;
+                }
+                let mut merged_held = Held::new(s.meter);
+                let mut merged: Vec<String> = Vec::new();
+                for &u in g {
+                    for c in &types[u] {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        merged_held.grow(c.len(), s.limits)?;
+                        merged_held.push(&mut merged, c.clone(), s.limits)?;
+                    }
+                }
+                sort(&mut merged, s.limits)?;
+                merged.dedup();
+                for &u in g {
+                    let mut grew = false;
+                    for c in &merged {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        if !type_sets[u].contains(c.as_str()) {
+                            kept_held.grow(
+                                c.len().saturating_mul(2) + size_of::<String>() * 2 + 16,
+                                s.limits,
+                            )?;
+                            type_sets[u].insert(c.clone());
+                            types[u].push(c.clone());
+                            grew = true;
+                        }
+                    }
+                    if grew {
+                        sort(&mut types[u], s.limits)?;
+                    }
+                }
+            }
             for vec in data_map.values_mut() {
                 let mut snap_held = Held::new(s.meter);
                 let snap_bytes: usize = vec
@@ -4340,26 +4504,46 @@ impl<'a, 'm> Facts<'a, 'm> {
             vec.dedup();
         }
 
-        let mut explicit_diff: FxHashSet<(usize, usize)> = FxHashSet::default();
-        for (a, b) in raw_diffs {
-            if !s.spend(1)? {
-                return Ok(None);
-            }
-            let mut ra = a;
-            while same_parent[ra] != ra {
-                ra = same_parent[ra];
-            }
-            let mut rb = b;
-            while same_parent[rb] != rb {
-                rb = same_parent[rb];
-            }
-            if ra != rb {
-                let pair = if ra < rb { (ra, rb) } else { (rb, ra) };
-                if !explicit_diff.contains(&pair) {
-                    kept_held.grow(size_of::<(usize, usize)>() + 16, s.limits)?;
-                    explicit_diff.insert(pair);
+        // Build inverted postings for `DifferentIndividuals` groups on canonical representatives
+        // AFTER all final equality unions have settled.
+        let mut diff_ind_groups: Vec<Vec<u32>> = Vec::new();
+        if !raw_diff_groups.is_empty() {
+            kept_held.grow(n.saturating_mul(size_of::<Vec<u32>>()), s.limits)?;
+            diff_ind_groups = vec![Vec::new(); n];
+            let mut next_ind_gid: u32 = 0;
+            let mut reps_held = Held::new(s.meter);
+            let mut reps: Vec<usize> = Vec::new();
+            for group in raw_diff_groups {
+                reps.clear();
+                for id in group {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    let mut r = id;
+                    while same_parent[r] != r {
+                        r = same_parent[r];
+                    }
+                    reps_held.push(&mut reps, r, s.limits)?;
+                }
+                sort(&mut reps, s.limits)?;
+                reps.dedup();
+                if reps.len() < 2 {
+                    continue;
+                }
+                let gid = next_ind_gid;
+                next_ind_gid = next_ind_gid.checked_add(1).ok_or(Error::Memory {
+                    used: usize::MAX,
+                    limit: s.limits.max_memory.unwrap_or(usize::MAX),
+                })?;
+                for &rep in &reps {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    kept_held.push(&mut diff_ind_groups[rep], gid, s.limits)?;
                 }
             }
+            drop(reps);
+            drop(reps_held);
         }
 
         let data_ranges = RefCell::new(DataRangeCache::new(Defs::new(def_map), s.meter, s.limits)?);
@@ -4370,9 +4554,9 @@ impl<'a, 'm> Facts<'a, 'm> {
             ind_idx,
             types,
             type_sets,
-            disjoint_classes,
+            disjoint_class_groups,
             same_parent,
-            explicit_diff,
+            diff_ind_groups,
             obj_edges,
             obj_edge_sets,
             data_edges: data_map,
@@ -8849,6 +9033,291 @@ mod tests {
         assert!(
             !super::path_axioms_sound_for_owl2_dl(&[&owl_min0], &extra_chain, &scratch).unwrap(),
             "ObjectHasSelf(:r) nested inside ObjectMinCardinality(0, :u, ...) must be rejected"
+        );
+    }
+
+    #[test]
+    fn swrl_disjointness_groups_wide_lists_overlapping_repeated_aliases_and_literals() {
+        // 1. Wide SWRL DisjointClasses (500 classes) + wide DifferentIndividuals (500 individuals)
+        //    under a modest memory cap that would refuse quadratic pairwise tables, verifying
+        //    both linear scaling and exact SWRL rule firing on DifferentIndividuals + complement.
+        let mut wide = String::from("DisjointClasses(");
+        for i in 0..500 {
+            wide.push_str(&format!(":C{i} "));
+        }
+        wide.push_str(")\nDifferentIndividuals(");
+        for i in 0..500 {
+            wide.push_str(&format!(":i{i} "));
+        }
+        wide.push_str(
+            ")\n\
+             ClassAssertion(:C0 :i0)\n\
+             ClassAssertion(:C499 :i499)\n\
+             DLSafeRule(\
+                 Body(\
+                     ClassAtom(:C0 Variable(:x))\
+                     ClassAtom(:C499 Variable(:y))\
+                     DifferentIndividualsAtom(Variable(:x) Variable(:y))\
+                 )\
+                 Head(ClassAtom(:WideDiffHit Variable(:x)))\
+             )\n\
+             DLSafeRule(\
+                 Body(\
+                     ClassAtom(:C0 Variable(:x))\
+                     ClassAtom(ObjectComplementOf(:C499) Variable(:x))\
+                 )\
+                 Head(ClassAtom(:WideComplHit Variable(:x)))\
+             )\n",
+        );
+        let (_, wide_sat) = run_ofn(
+            &wide,
+            Limits {
+                max_memory: Some(32 * 1024 * 1024),
+                ..Limits::default()
+            },
+        );
+        let i0_types = ind_types(&wide_sat, "i0");
+        assert!(
+            i0_types.contains(&ex("WideDiffHit")),
+            "wide DifferentIndividuals group must prove i0 != i499"
+        );
+        assert!(
+            i0_types.contains(&ex("WideComplHit")),
+            "wide DisjointClasses group must prove i0 : ¬C499"
+        );
+
+        // 2. Overlapping groups, equality aliases formed after declaration, entailed disjoint
+        //    types across aliases, and owl:Nothing handling in `ind_disjoint_from_class`.
+        let aliases = r#"
+            Declaration(Class(:GroupA))
+            Declaration(Class(:GroupR))
+            Declaration(Class(:T1))
+            Declaration(Class(:T2))
+            Declaration(Class(:T3))
+            Declaration(Class(:SubT1))
+            Declaration(Class(:DiffFromB))
+            Declaration(Class(:DiffFromC))
+            Declaration(Class(:DiffFromG))
+            Declaration(Class(:NotNothing))
+            Declaration(ObjectProperty(:f))
+            Declaration(NamedIndividual(:root))
+            Declaration(NamedIndividual(:a))
+            Declaration(NamedIndividual(:b))
+            Declaration(NamedIndividual(:c))
+            Declaration(NamedIndividual(:d))
+            Declaration(NamedIndividual(:h))
+            Declaration(NamedIndividual(:e))
+            Declaration(NamedIndividual(:e_alias))
+            Declaration(NamedIndividual(:g))
+            DifferentIndividuals(:a :c :d)
+            DifferentIndividuals(:c :h)
+            SameIndividual(:a :b)
+            FunctionalObjectProperty(:f)
+            ObjectPropertyAssertion(:f :root :e)
+            ObjectPropertyAssertion(:f :root :e_alias)
+            DisjointClasses(:GroupA :GroupR :T1 :T2)
+            DisjointClasses(:T2 :T3)
+            SubClassOf(:SubT1 :T1)
+            ClassAssertion(:GroupR :root)
+            ClassAssertion(:SubT1 :e)
+            ClassAssertion(:T2 :g)
+            ClassAssertion(:GroupA :a)
+            ClassAssertion(:GroupA :b)
+            ClassAssertion(:GroupA :c)
+            ClassAssertion(:GroupA :d)
+            ClassAssertion(:GroupA :h)
+
+            DLSafeRule(
+                Body(ClassAtom(:GroupA Variable(:x)) DifferentIndividualsAtom(:b Variable(:x)))
+                Head(ClassAtom(:DiffFromB Variable(:x)))
+            )
+            DLSafeRule(
+                Body(ClassAtom(:GroupA Variable(:x)) DifferentIndividualsAtom(:c Variable(:x)))
+                Head(ClassAtom(:DiffFromC Variable(:x)))
+            )
+            DLSafeRule(
+                Body(
+                    ClassAtom(:T1 Variable(:x))
+                    ClassAtom(:T2 Variable(:y))
+                    DifferentIndividualsAtom(Variable(:x) Variable(:y))
+                )
+                Head(ClassAtom(:DiffFromG Variable(:x)))
+            )
+            DLSafeRule(
+                Body(
+                    ClassAtom(:GroupA Variable(:x))
+                    ClassAtom(ObjectComplementOf(owl:Nothing) Variable(:x))
+                )
+                Head(ClassAtom(:NotNothing Variable(:x)))
+            )
+        "#;
+        let (alias_cls, alias_sat) = run_ofn(aliases, Limits::default());
+        assert!(
+            alias_cls.complete,
+            "aliases test must complete, excluded={:?}",
+            alias_sat.excluded()
+        );
+        assert_eq!(alias_cls.consistency, Consistency::Consistent);
+        assert!(
+            !ind_types(&alias_sat, "a").contains(&ex("DiffFromB"))
+                && !ind_types(&alias_sat, "b").contains(&ex("DiffFromB")),
+            "equal representatives a == b must preserve diff(a, b) == false"
+        );
+        assert!(
+            ind_types(&alias_sat, "c").contains(&ex("DiffFromB"))
+                && ind_types(&alias_sat, "d").contains(&ex("DiffFromB")),
+            "alias b == a formed after DifferentIndividuals(:a :c :d) must prove b != c and b != d"
+        );
+        assert!(
+            ind_types(&alias_sat, "h").contains(&ex("DiffFromC"))
+                && ind_types(&alias_sat, "b").contains(&ex("DiffFromC")),
+            "overlapping DifferentIndividuals groups (:a :c :d) and (:c :h) must both fire"
+        );
+        assert!(
+            ind_types(&alias_sat, "e_alias").contains(&ex("DiffFromG")),
+            "entailed disjoint types across functional-property alias e == e_alias must prove e_alias != g"
+        );
+        assert!(
+            ind_types(&alias_sat, "a").contains(&ex("NotNothing")),
+            "owl:Nothing complement must hold for every individual"
+        );
+
+        // 3. Equal-valued literals with different lexical forms (`"01"^^xsd:integer`,
+        //    `"1.0"^^xsd:decimal`, `"1"^^xsd:integer`) plus alias propagation.
+        let lits = r#"
+            Declaration(Class(:Tag))
+            Declaration(Class(:HasScoreOne))
+            Declaration(DataProperty(:score))
+            Declaration(NamedIndividual(:e))
+            Declaration(NamedIndividual(:e_alias))
+            Declaration(NamedIndividual(:g))
+            SameIndividual(:e :e_alias)
+            ClassAssertion(:Tag :e)
+            ClassAssertion(:Tag :e_alias)
+            ClassAssertion(:Tag :g)
+            DataPropertyAssertion(:score :e "01"^^xsd:integer)
+            DataPropertyAssertion(:score :g "1.0"^^xsd:decimal)
+            DLSafeRule(
+                Body(
+                    ClassAtom(:Tag Variable(:x))
+                    DataPropertyAtom(:score Variable(:x) "1"^^xsd:integer)
+                )
+                Head(ClassAtom(:HasScoreOne Variable(:x)))
+            )
+        "#;
+        let (lit_cls, lit_sat) = run_ofn(lits, Limits::default());
+        assert!(
+            lit_cls.complete,
+            "literals test must complete, excluded={:?}",
+            lit_sat.excluded()
+        );
+        assert_eq!(lit_cls.consistency, Consistency::Consistent);
+        for who in ["e", "e_alias", "g"] {
+            assert!(
+                ind_types(&lit_sat, who).contains(&ex("HasScoreOne")),
+                "{who} must match \"1\"^^xsd:integer via OWL data-value equality"
+            );
+        }
+
+        // 4. Direct Facts::build check for `DifferentIndividuals(:a :b :c)` combined with
+        //    `SameIndividual(:a :b)`: equal representatives still have `diff(a, b) == false`,
+        //    while both aliases remain distinct from `:c`.
+        {
+            let alias_src = "Prefix(:=<http://ex.org/>)\nOntology(\n\
+                 DifferentIndividuals(:a :b :c)\n\
+                 SameIndividual(:a :b)\n)";
+            let alias_doc = ofn_read::parse(alias_src).unwrap();
+            let kinds: Vec<&K> = alias_doc.axioms.iter().map(|a| &a.kind).collect();
+            let sat = Saturation::new();
+            let inds = vec![
+                NamedIndividual::new(ex("a")),
+                NamedIndividual::new(ex("b")),
+                NamedIndividual::new(ex("c")),
+            ];
+            let meter = super::Meter::new(None);
+            let limits = Limits::default();
+            let scratch = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: std::cell::Cell::new(0),
+            };
+            let facts = super::Facts::build(&inds, &sat, &kinds, &scratch)
+                .unwrap()
+                .expect("Facts::build succeeds");
+            assert_eq!(facts.diff(0, 1, &scratch).unwrap(), Some(false));
+            assert_eq!(facts.diff(0, 2, &scratch).unwrap(), Some(true));
+            assert_eq!(facts.diff(1, 2, &scratch).unwrap(), Some(true));
+        }
+
+        // 5. Repeated classes in DisjointClasses / DisjointUnion set the repeated-position flag
+        //    so `Facts::ind_disjoint_from_class` and `Facts::diff` treat the repeated class as
+        //    self-disjoint, while preserving binary complement and bottom-intersection sources.
+        let rep_src = "Prefix(:=<http://ex.org/>)\nOntology(\n\
+             DisjointClasses(:R :R :S)\n\
+             DisjointUnion(:U :Q :Q :W)\n\
+             SubClassOf(:K ObjectComplementOf(:K))\n\
+             SubClassOf(:P ObjectComplementOf(:V))\n\
+             SubClassOf(ObjectIntersectionOf(:M :N) owl:Nothing)\n\
+             Declaration(NamedIndividual(:u))\n)";
+        let rep_doc = ofn_read::parse(rep_src).unwrap();
+        let kinds: Vec<&K> = rep_doc.axioms.iter().map(|a| &a.kind).collect();
+        let mut sat = Saturation::new();
+        sat.classify(&kinds, None, &Limits::default()).unwrap();
+        let inds = vec![NamedIndividual::new(ex("u"))];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let scratch = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(0),
+        };
+        let facts = super::Facts::build(&inds, &sat, &kinds, &scratch)
+            .unwrap()
+            .expect("Facts::build succeeds");
+        for cls in ["R", "Q", "K"] {
+            let iri = ex(cls);
+            let p = facts
+                .disjoint_class_groups
+                .get(iri.as_str())
+                .expect("repeated class must be indexed");
+            assert_eq!(
+                super::Facts::class_postings_clash(true, p, p, &scratch).unwrap(),
+                Some(true),
+                "repeated class {cls} must self-clash"
+            );
+        }
+        let ps = facts.disjoint_class_groups.get(ex("S").as_str()).unwrap();
+        let pr = facts.disjoint_class_groups.get(ex("R").as_str()).unwrap();
+        let pp = facts.disjoint_class_groups.get(ex("P").as_str()).unwrap();
+        let pv = facts.disjoint_class_groups.get(ex("V").as_str()).unwrap();
+        let pm = facts.disjoint_class_groups.get(ex("M").as_str()).unwrap();
+        let pn = facts.disjoint_class_groups.get(ex("N").as_str()).unwrap();
+        assert_eq!(
+            super::Facts::class_postings_clash(true, ps, ps, &scratch).unwrap(),
+            Some(false),
+            "non-repeated class S must not self-clash"
+        );
+        assert_eq!(
+            super::Facts::class_postings_clash(false, pr, ps, &scratch).unwrap(),
+            Some(true),
+            "distinct members R and S in the same group must clash"
+        );
+        assert_eq!(
+            super::Facts::class_postings_clash(false, pp, pv, &scratch).unwrap(),
+            Some(true),
+            "binary complement source P <= !V must clash"
+        );
+        assert_eq!(
+            super::Facts::class_postings_clash(false, pm, pn, &scratch).unwrap(),
+            Some(true),
+            "binary bottom-intersection source M & N <= owl:Nothing must clash"
+        );
+        assert_eq!(
+            facts
+                .ind_disjoint_from_class(0, crate::vocab::OWL_NOTHING, &scratch)
+                .unwrap(),
+            Some(true),
+            "owl:Nothing must always be reported disjoint from any individual"
         );
     }
 }
