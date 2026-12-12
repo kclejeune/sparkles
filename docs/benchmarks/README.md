@@ -4,26 +4,13 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 # Benchmarks
 
-This directory collects the methodology pages, result reports, charts, and immutable run catalogs for Sparkles. Start with the [benchmark summary](../BENCHMARKS.md) for executive takeaways, measurement coverage, and [known tradeoffs](../BENCHMARKS.md#known-tradeoffs), or inspect the [reference setup](reference/README.md) for shared hardware, engine versions, timing contracts, and answer verification rules.
-
-```mermaid
-flowchart TD
-    runs["Raw Run Records (runs/<id>/record.json)"] --> catalog["Immutable SHA-256 Catalog (RUNS.json)"]
-    catalog --> check["bench-docs.py --check Verification"]
-    check --> generated["Generated Record Tables and Charts (RECORDS.md)"]
-    catalog --> manual["Manually Maintained Reports (RESULTS.md)"]
-```
-
-| Evaluation goal | Start here |
-|---|---|
-| Standard SPARQL query latency and scale (1M to 1.24B triples) | [Core SPARQL suites](#core-sparql-suites) |
-| OWL 2 RL materialization, OWL 2 EL, and native DL classification | [Reasoning and ontologies](#reasoning-and-ontologies) |
-| Full-text, typeahead entity, vector, GeoSPARQL, and shortest-path queries | [Search, spatial and graph](#search-spatial-and-graph) |
-| Bulk loading, durable writes, memory use, bindings, Ask, and Web UI scale | [Storage, writes, bindings and UI](#storage-writes-bindings-and-ui) |
+[Compare results by task](../BENCHMARKS.md) or check the [shared methods](reference/README.md).
 
 ## Workloads
 
 ### Core SPARQL suites
+
+[Compare query workloads](queries.md)
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
@@ -35,12 +22,16 @@ flowchart TD
 
 ### Reasoning and ontologies
 
+[Compare classifiers](ontologies.md)
+
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
 | LUBM and reasoning | Materialized OWL 2 RL query times, Nemo materialization comparisons, and query-time reasoning. | [Methodology](reasoning/README.md) | [Results](reasoning/RESULTS.md) |
 | OWL 2 EL and native DL classification | GO, ChEBI lite, ORE 2015, and generated fixtures covering ELK/Konclude parity, incremental edits, and restart reload. | [Methodology](el-classification/README.md) | [Results](el-classification/RESULTS.md) |
 
 ### Search, spatial and graph
+
+[Compare search latency](search.md)
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
@@ -50,17 +41,17 @@ flowchart TD
 | Spatial queries | Indexed GeoSPARQL queries and GeoSPARQL compliance coverage. | [Methodology](spatial/README.md) | [Results](spatial/RESULTS.md) |
 | Paths and graph algorithms | Shortest-path, weighted-pair, and graph algorithm timings. | [Methodology](graph/README.md) | [Results](graph/RESULTS.md) |
 
-### Storage, writes, bindings and UI
+### Storage, writes and applications
+
+[Storage results](storage.md) · [Client libraries and Ask](applications.md)
 
 | Workload | Scope | Methodology | Results |
 |---|---|---|---|
-| Engine features and overheads | Focused execution, planning, serialization, and rewrite-gate baselines. | [Methodology](engine/README.md) | [Results](engine/RESULTS.md) |
 | Loading and index builds | Bulk loads across suites, compressed inputs, and compaction. | [Methodology](loading/README.md) | [Results](loading/RESULTS.md) |
 | Writes and updates | Durable commits, group commit, mixed read/write load, and incremental views. | [Methodology](writes/README.md) | [Results](writes/RESULTS.md) |
 | Language bindings | Embedded JVM (Jena), Python, and Node.js API comparisons. | [Methodology](bindings/README.md) | [Results](bindings/RESULTS.md) |
 | Natural-language questions | Offline and model-assisted SPARQL generation accuracy and latency. | [Methodology](natural-language/README.md) | [Results](natural-language/RESULTS.md) |
 | Memory and disk | Server RSS, index sizes, block-cache tradeoffs, and spill records. | [Methodology](memory/README.md) | [Results](memory/RESULTS.md) |
-| Web UI at scale | Browser startup, tree scrolling, Explore graph growth, and individuals paging. | [Methodology](web-ui-scale/README.md) | [Results](web-ui-scale/RESULTS.md) |
 
 ## Evidence and generated reports
 

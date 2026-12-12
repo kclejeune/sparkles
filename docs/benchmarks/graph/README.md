@@ -12,7 +12,6 @@ Each sample includes a new HTTP connection and the complete TSV response.
 
 An independent traversal checks reachability, distance, path counts and
 returned edges. The [weighted comparison](RESULTS.md#weighted-pair-searches)
-instead varies the search algorithm across builds with unit or `ex:km` edge
-weights. Its medians cover server execution alone.
+uses unit or `ex:km` edge weights. Its medians cover server execution alone.
 
 [Manual results](RESULTS.md) · [Empty run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Data generator](../../../scripts/gen-data.py) · [Algorithm test](../../../crates/sparkles-core/tests/integration/graph_algorithms_scale.rs)

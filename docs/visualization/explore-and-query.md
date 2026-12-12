@@ -24,7 +24,7 @@ The query editor provides prefix completion, browser formatting and linting, and
 
 ## Explore
 
-Explore inspects resources, nearest vector neighbours, `text:query` hits, and nearby geographic features, opening on a class-and-predicate overview rendered with sigma.js WebGL and ForceAtlas2 (list view `L` for accessibility; Cytoscape fallback without WebGL; [U06](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (switching to WebGL past 1,000 visible nodes), collapses high-fan-out predicates (>25 edges) into paged group nodes, and filters locally via **Filters** (`Shift+G`; [scale measurements](../benchmarks/web-ui-scale/RESULTS.md)).
+Explore inspects resources, nearest vector neighbours, `text:query` hits, and nearby geographic features, opening on a class-and-predicate overview rendered with sigma.js WebGL and ForceAtlas2 (list view `L` for accessibility; Cytoscape fallback without WebGL; [U06](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (switching to WebGL past 1,000 visible nodes), collapses high-fan-out predicates (>25 edges) into paged group nodes, and filters locally via **Filters** (`Shift+G`).
 
 | Panel or overlay | Shortcut and behavior | Reference |
 |---|---|---|

@@ -510,7 +510,8 @@ Help omits the tuning flags `--default-execution`, `--request-cpus`,
 | `--backup-max-tasks N` | `2` | Backup, restore, verify and GC tasks that may run at once. More wait as `queued`. |
 
 Low free space returns `507`. Use `sparkles quota` or `/$/quota/{ds}` to
-override a dataset's limit. A write above the quota also returns `507`.
+override a dataset's limit. Growth beyond the quota returns `507`.
+Deletes and shrinking replacements can bring usage down if the disk has enough free space.
 
 File watching reloads the same files as SIGHUP, including settings, models,
 authentication, backup, rate limits, replication and the peer roster.
@@ -534,7 +535,7 @@ See [configuration reload](#configuration-reload) for mounted files.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--text NAME[=FILE]` | | Enable full-text search for a dataset. `FILE` is a `text.json`-shaped configuration file. |
-| `--validate NAME[=FILE]` | | Validate the whole dataset at startup with stored settings or a [guard file](API.md#write-time-validation). A failed `reject` check stops startup. |
+| `--validate NAME[=FILE]` | | Validate the whole dataset at startup with stored settings or a [guard file](API.md#write-time-validation). |
 | `--rdfs NAME=FILE` | | Save the schema for [RDFS on read](API.md#rdfs-on-read), as with `PUT /$/rdfs/{ds}`. |
 | `--fuseki-config PATH` | | Convert a [Fuseki configuration](#migrating-from-fuseki) at startup. CLI flags take precedence and unsupported entries stop startup. |
 | `--gsp-direct-naming[=NAME[=read\|read-write]]` | off | Interpret request URLs as graph names for all datasets or a [specific dataset](#fuseki-and-jena-clients). |
@@ -545,7 +546,10 @@ See [configuration reload](#configuration-reload) for mounted files.
 
 The `--validate` file uses the `PUT /$/validation/{ds}` request format.
 Shape and schema paths in `source` resolve relative to that file.
-Startup logs the validation result before the dataset becomes available.
+With `--validate NAME=FILE`, a failed `reject` check stops startup. On success,
+the guard also checks subsequent writes. With `--validate NAME`, the server logs
+violations of an existing guard and continues startup. Writes that touch the
+offending data must resolve the violation.
 
 #### Logging and metrics
 

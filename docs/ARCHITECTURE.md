@@ -170,6 +170,9 @@ sequenceDiagram
     participant W as Writer
     A->>W: Stage an update
     alt Preview
+        opt Changed data
+            W->>W: Check candidate state and record any refusal
+        end
         W-->>A: Report and roll back
     else No net change
         W-->>A: Return current head

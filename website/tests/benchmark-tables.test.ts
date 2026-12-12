@@ -54,6 +54,14 @@ describe("benchmarkTables HAST plugin", () => {
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "COMPARISON.md")), false);
   });
 
+  test("keeps microseconds distinct from seconds in collapsed tables", () => {
+    for (const unit of ["µs", "μs", "us"]) {
+      const table = fiveRowTable.replaceAll("(ms)", "(95% CI, " + unit + ")");
+      const html = renderWithFile("## Timing\n\n" + table, "benchmarks/watdiv/README.md", 5);
+      assert.ok(html.includes("Timing (%, " + unit + ") — 5 rows"));
+    }
+  });
+
   test("names disclosures by heading and units while keeping nb-table-scroll", () => {
     const html = renderWithFile("## Latency by query\n\n" + fiveRowTable, "benchmarks/synthetic/README.md", 5);
     assert.match(html, /<details class="sp-table-disclosure" data-sp-table-rows="5">/);

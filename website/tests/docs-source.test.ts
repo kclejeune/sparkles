@@ -9,10 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DOC_PAGES, routeOf, type DocPage } from "../src/lib/docs-manifest.ts";
 import { docsLoader } from "../src/lib/docs-loader.ts";
-import { createDocsSite, DOCS_DIR, docsSite, isRawMarkdownFilenameLabel, PublicationBoundaryError, SITE } from "../src/lib/docs-source.ts";
+import { docsPages } from "../src/lib/docs-markdown.ts";
+import { createDocsSite, DOCS_DIR, docsSite, isRawMarkdownFilenameLabel, PublicationBoundaryError, SITE, workloadLinks } from "../src/lib/docs-source.ts";
 
 const CANARY = "PRIVATE-CANARY-7f3a";
 const roots: string[] = [];
@@ -396,10 +397,19 @@ describe("joined workload pages", () => {
     "docs/CONCEPTS.md": doc("Core concepts", "[W](benchmarks/w/RESULTS.md#detail) and [W results](benchmarks/w/RESULTS.md)."),
   };
 
-  test("the results follow the methodology under one Results heading", () => {
+  test("the report precedes the workload method and keeps the README title and metadata", () => {
     const site = smallSite(files);
     const page = site.preparePage(PAGES[2] as DocPage);
-    assert.match(page.render, /^# W\n[\s\S]*^## Method\n[\s\S]*^## Results\n[\s\S]*^### Method\n[\s\S]*^#### Detail$/m);
+    assert.match(page.render, /^# W$/m);
+    assert.match(page.frontmatter, /description: W page\./);
+    assert.equal(page.filePath, path.join(site.docsDir, "benchmarks/w/README.md"));
+    for (const text of [page.render, page.export]) {
+      assert.deepEqual(text.match(/^#{2,6} .+$/gm)?.map((h) => h.split(" {#")[0]), [
+        "## Results", "### Method", "#### Detail", "## Workload method", "### Method",
+      ]);
+    }
+    assert.doesNotMatch(page.export, /\{#/);
+    assert.match(page.export, /\[Workload method\]\(\/benchmarks\/w\/#workload-method\)/);
     assert.doesNotMatch(page.render, /W results/);
     assert.match(page.render, /# not a heading/, "fenced code keeps its text");
     assert.doesNotMatch(page.export, /^# W$/m);
@@ -412,11 +422,38 @@ describe("joined workload pages", () => {
       "docs/benchmarks/w/RESULTS.md": doc("W results", "See the [report] and [the other][r].\n\n[report]: ../../guide/README.md\n[R]: https://example.com/b"),
     });
     for (const text of [site.preparePage(PAGES[2] as DocPage).render, site.preparePage(PAGES[2] as DocPage).export]) {
-      const [methodology, results] = text.split(/^## Results$/m);
+      const [results, methodology] = text.split(/^## Workload method\b/m);
       assert.match(methodology as string, /\[report\]\(\/concepts\/\) and \[the other\]\(https:\/\/example\.com\/a\)/);
       assert.match(results as string, /\[report\]\(\/guide\/\) and \[the other\]\(https:\/\/example\.com\/b\)/);
       assert.doesNotMatch(text, /^\[(report|r)\]:/im);
     }
+  });
+
+  test("Astro and the table of contents keep published ids when both sources repeat headings", async () => {
+    const site = smallSite({
+      "docs/benchmarks/w/README.md": doc("W", "## Results\n\n## Résumé\n\n## Workload method"),
+      "docs/benchmarks/w/RESULTS.md": doc("W results", "## Résumé\n\n## Résumé"),
+    });
+    const page = site.preparePage(PAGES[2]!);
+    const astro = fs.realpathSync(fileURLToPath(new URL("../node_modules/astro", import.meta.url)));
+    const { createSatteriMarkdownProcessor } = await import(path.join(astro, "../@astrojs/markdown-satteri/dist/index.js"));
+    const renderer = await createSatteriMarkdownProcessor({
+      features: { headingAttributes: true },
+      hastPlugins: [docsPages()],
+      syntaxHighlight: false,
+    });
+    // Use a real manifest path so docsPages removes the README H1 as in production.
+    const fileURL = pathToFileURL(path.join(DOCS_DIR, "benchmarks/watdiv/README.md"));
+    const { code, metadata } = await renderer.render(page.render, { fileURL, frontmatter: {} });
+    const ids = ["results-1", "résumé-1", "résumé-2", "workload-method-1", "results", "résumé", "workload-method"];
+    assert.deepEqual(metadata.headings.map((h: { slug: string }) => h.slug), ids);
+    assert.deepEqual([...(code as string).matchAll(/<h[2-6] id="([^"]+)">/g)].map((m) => m[1]), ids);
+    const [report, method] = metadata.headings.filter((h: { depth: number }) => h.depth === 2);
+    assert.deepEqual(workloadLinks(page.page.id, report.slug, method.slug).map((link) => link.href), [
+      "/benchmarks/w/#results-1", "/benchmarks/w/#workload-method-1", "/benchmarks/reference/", "/benchmarks/methodology/",
+    ]);
+    assert.ok(page.export.includes("[Results](/benchmarks/w/#results-1)"));
+    assert.ok(page.export.includes("[Workload method](/benchmarks/w/#workload-method-1)"));
   });
 
   test("an encoded fragment into RESULTS.md finds the results' duplicate heading", () => {

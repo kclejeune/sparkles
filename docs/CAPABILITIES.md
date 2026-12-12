@@ -34,7 +34,7 @@ and [specs](specs/README.md) define what remains for each contract.
 | [Join estimation and algorithms](internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations) | Partial | The planner considers Leapfrog Triejoin for eligible cycles. It can factor some aggregates but cannot keep arbitrary join results in factorized form. |
 | [Streaming and disk spill](querying/README.md#planning-and-execution) | Partial | Automatic mode normally streams but runs eagerly with initial bindings. Only eligible operators can [spill](querying/README.md#disk-spill). |
 | [Incremental views and live queries](querying/incremental-views.md) | Partial | Clients can follow changes to supported table queries. Graph views, branch views and per-fact provenance remain open. |
-| [Durable commits and dataset identity](storage/README.md#transactions-and-durability) | Complete | A persistent store synchronizes its [write-ahead log](benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path) before acknowledgement. A preview consumes no commit number. |
+| [Durable commits and dataset identity](storage/README.md#transactions-and-durability) | Complete | A persistent store synchronizes its write-ahead log before acknowledgement. A preview consumes no commit number. |
 | [Storage, loading and compaction](storage/README.md#storage-and-indexes) | Core complete | Loads build compressed indexes. Online compaction still needs a brief writer lock to publish the new generation. |
 | [Cold reads](internals/OPTIMIZATIONS.md#cold-reads) | Core complete | Vocabulary lookups use a sparse index when it fits in memory. Dense export costs remain under evaluation. |
 | [History, snapshots and branches](storage/README.md#versioning-and-history) | Core complete | Read, compare and merge retained revisions. A commit can remain in the catalog after the data needed to read it expires. |
@@ -169,8 +169,6 @@ These guides describe the limits that affect adoption. The [engine comparison](C
 covers migration. The [benchmark summary](BENCHMARKS.md#known-tradeoffs)
 covers measured costs, including [reader latency during group commit](benchmarks/writes/RESULTS.md#reader-tail-of-group-commit).
 
-A [query timing study](benchmarks/synthetic/RESULTS.md#query-layout-after-the-classification-batch)
-shows why an unchanged plan and instruction count alone cannot establish latency.
 The roadmap keeps separate records for [query costs](ROADMAP.md#query-costs-and-observations-in-item-1680)
 and [classification costs](ROADMAP.md#classification-costs-in-item-1028).
 

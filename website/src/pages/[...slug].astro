@@ -1,5 +1,6 @@
 ---
 import { DOC_PAGES } from "../lib/docs-manifest";
+import { workloadLinks } from "../lib/docs-source";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
   getDocsStaticPaths,
@@ -12,6 +13,7 @@ import {
   getLastUpdated,
   getTOC,
   stripBase,
+  withBase,
 } from "@cloudflare/nimbus-docs/runtime";
 import { components } from "../components";
 import BenchmarkSection from "../components/BenchmarkSection.astro";
@@ -45,6 +47,9 @@ const editUrl = rawEditUrl && new URL(rawEditUrl).href;
 // The entry points at the methodology. Its timestamp cannot date both sources.
 const sources = DOC_PAGES.find((doc) => doc.id === entry.id)?.sources;
 const results = sources?.[1];
+// Read the two section ids from the rendered headings, including any suffix.
+const [report, method] = results ? headings.filter((h) => h.depth === 2) : [];
+const links = report && method ? workloadLinks(entry.id, report.slug, method.slug) : [];
 const resultsEdit = results && editUrl
   ? await getEditUrl({ ...entry, filePath: `../docs/${results}` })
   : undefined;
@@ -80,9 +85,22 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
   collection={entry.collection}
   entryId={entry.id}
 >
-  {benchmarkCharts && (
-    <BenchmarkSection slot="above-content" section={benchmarkCharts} pageId={entry.id} />
-  )}
+  <Fragment slot="above-content">
+    {links.length > 0 && (
+      <nav
+        aria-label="Benchmark report"
+        class="mb-5 flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium"
+        data-pagefind-ignore
+      >
+        {links.map(({ label, href }) => (
+          <a class="py-1 underline underline-offset-4 hover:text-brand" href={withBase(href, import.meta.env.BASE_URL)}>
+            {label}
+          </a>
+        ))}
+      </nav>
+    )}
+    {benchmarkCharts && <BenchmarkSection section={benchmarkCharts} pageId={entry.id} />}
+  </Fragment>
   <Content components={components} />
   <Fragment slot="content-footer">
     {editUrl && (

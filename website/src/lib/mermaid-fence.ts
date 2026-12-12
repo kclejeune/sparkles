@@ -42,21 +42,24 @@ const summaries = new Map([
   ["Inside a write transaction?", "Execution mode and transaction state determine whether a query can return batches."],
   ["Affected Pattern Filter", "Changes unrelated to a view can skip its update pass."],
   ["Candidate Write State", "Validation checks the proposed state before a write can commit."],
-  ["Embedded Rust Core", "Bindings open the engine in process. Remote clients use the server."],
+  ["UI or HTTP client", "Bindings open the engine in process. Remote clients use the server."],
   ["HTTP, Fuseki, GraphQL", "The server checks identity and access before granting access to graph data."],
   ["Primary Server (Single Binary)", "The primary supplies backups, replicas, monitoring data and notifications."],
   ["participant R as Replica", "A read can wait for the replica to reach the requested commit or time out."],
   ["Documents and Agents", "Documents and agent tools supply evidence for retrieval and answers."],
   ["Source revision and passages", "Review connects a proposed claim to the source passages that support it."],
   ["Dataset · Durable UUID", "A branch identifies a series of commits in a dataset. Its graphs contain RDF statements."],
-  ["LiveGeneration", "Compaction replaces a generation. Retention determines which snapshots remain readable."],
+  ["Switch generations", "Compaction replaces a generation. Retention determines which snapshots remain readable."],
   ["MVCC snapshot", "A SPARQL query reads a snapshot subject to the caller’s access."],
-  ["Above 250,000 quads?", "A large eligible load can build a generation instead of using the ordinary write path."],
-  ["participant G as Guard", "A preview rolls back. The writer publishes an accepted change after the durability step."],
+  ["Multi-operation or nested LOAD?", "A large eligible load can build a generation instead of using the ordinary write path."],
+  ["participant A as Caller", "A preview rolls back. The writer publishes an accepted change after the durability step."],
   ["participant C as Compactor", "Readers keep their snapshots while compaction builds a replacement."],
   ["Cold query", "Prefetching and read hints prepare data for a cold query."],
   ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
 ]);
+
+// Captions change the rendered HTML even when the Markdown is unchanged.
+export const diagramCaptionDigest = JSON.stringify([...summaries]);
 
 export function mermaidFence(): HastPluginDefinition {
   return {

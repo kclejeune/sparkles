@@ -113,7 +113,7 @@ The [Web UI tour](docs/visualization/README.md#web-ui-tour) covers the other vie
 The server, CLI and [embedded libraries](docs/integrations/README.md#libraries-and-bindings)
 share a [Rust storage and query engine](docs/ARCHITECTURE.md).
 The [architecture diagram](docs/images/architecture-overview.svg) shows how embedded applications
-and the server read a snapshot while a new commit arrives. Check [transaction and result handling](docs/integrations/README.md)
+and the server share the query engine and storage layer. Check [transaction and result handling](docs/integrations/README.md)
 when choosing a [library or client](docs/README.md#libraries-and-clients).
 The JVM binding can fall back to Jena ARQ.
 
@@ -130,9 +130,8 @@ Core i5-13500 with 16 GiB of RAM.
 | [Run SPARQL over HTTP](docs/benchmarks/watdiv/RESULTS.md#watdiv) | After warm-up, the geometric mean was **4.63 ms** across 20 WatDiv templates on 10.97 million triples. All five engines agreed on all 88 query instances. |
 | [Build an index from English DBpedia](docs/benchmarks/loading/RESULTS.md#bulk-loading) | One load of [1.24 billion input lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) took **480 s** under a 14 GiB limit. Peak resident memory was **6,059 MiB**. |
 
-The classification time covers the reasoner alone. Separate studies measure
-[reclassification after an edit](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
-and [opening the editor](docs/benchmarks/web-ui-scale/RESULTS.md#opening-the-editor).
+The classification time covers the reasoner alone. A separate study measures
+[reclassification after an edit](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793).
 
 Memory use is one of the [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs).
 With 16 readers on 10.5 million synthetic triples,

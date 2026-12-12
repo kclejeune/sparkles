@@ -12,6 +12,8 @@
  * is the manifest's.
  */
 import path from "node:path";
+import { diagramCaptionDigest } from "./mermaid-fence.ts";
+import { invalidateBenchmarkCharts } from "./benchmark-charts.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Loader, LoaderContext } from "astro/loaders";
 import { titleFromFile } from "@cloudflare/nimbus-docs/content";
@@ -51,7 +53,8 @@ export function docsLoader(site: DocsSite = docsSite, exportIntro?: (id: string)
         const fileUrl = pathToFileURL(prepared.filePath);
         const contents = prepared.frontmatter + prepared.render;
         const markdown = (exportIntro?.(page.id) ?? "") + prepared.export;
-        const digest = generateDigest(JSON.stringify([page, contents, markdown]));
+        const captions = contents.includes("```mermaid") ? diagramCaptionDigest : undefined;
+        const digest = generateDigest(JSON.stringify([page, contents, markdown, captions]));
         const filePath = path.relative(root, prepared.filePath).split(path.sep).join("/");
         const existing = store.get(page.id);
         if (existing && existing.digest === digest && existing.filePath) {
@@ -101,7 +104,10 @@ export function docsLoader(site: DocsSite = docsSite, exportIntro?: (id: string)
         // results point, from this page and from any other, so a change to
         // either of its sources maps them again and refreshes every page.
         const joined = page.sources.length > 1;
-        if (joined) site.invalidateAnchors();
+        if (joined) {
+          site.invalidateAnchors();
+          invalidateBenchmarkCharts();
+        }
         for (const target of joined ? site.pages : [page]) {
           try {
             await sync(target);

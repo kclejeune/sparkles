@@ -1272,8 +1272,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
   const nemoTable = requireTable(tables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
   const lubmTable = requireTable(tables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
-  const demandTable = requireTable(tables, (t) => /Query-time closure operators/i.test(t.heading), "Query-time closure operators");
-
   const makeNemo = (id: string, input: string, profile: string, title: string, derivedLabel: string): BenchmarkChart => {
     const row = requireRow(
       nemoTable,
@@ -1319,20 +1317,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     };
   };
 
-  const dQ2 = requireRow(demandTable, (r) => r[0] === "q2", "demand q2");
-  const dQ7 = requireRow(demandTable, (r) => r[0] === "q7", "demand q7");
-  const joinsCol = colIndex(demandTable, /^Joins$/);
-  const opsCol = colIndex(demandTable, /^Operators$/);
-  const jRssCol = colIndex(demandTable, /Joins, peak RSS/i);
-  const oRssCol = colIndex(demandTable, /Operators, peak RSS/i);
-
-  const q2Joins = parseLeadingNumber(cell(dQ2, joinsCol));
-  const q2Ops = parseLeadingNumber(cell(dQ2, opsCol));
-  const q7Joins = parseLeadingNumber(cell(dQ7, joinsCol));
-  const q7Ops = parseLeadingNumber(cell(dQ7, opsCol));
-  const q2JRss = parseLeadingNumber(cell(dQ2, jRssCol));
-  const q2ORss = parseLeadingNumber(cell(dQ2, oRssCol));
-
   return {
     eyebrow: "LUBM & Reasoning",
     heading: "Materialization speed and materialized query latency",
@@ -1356,49 +1340,8 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
           makeLubmQ("reas-lubm-q14", "q14", "LUBM q14 · undergraduate students"),
         ],
       },
-      {
-        label: "Demand Closure Operators",
-        charts: [
-          {
-            id: "reas-demand-q2",
-            title: "OWL2Bench(1) demand q2 · runtime",
-            subtitle: "Lower is better · unmaterialized store",
-            direction: "lower",
-            headline: fmtSec(q2Ops),
-            badge: `${fmtRatio(speedupRatio(q2Ops, q2Joins, "lower"))} faster`,
-            bars: [
-              { label: "Closure operators", value: q2Ops, display: fmtSec(q2Ops), highlight: true },
-              { label: "Join evaluation", value: q2Joins, display: fmtSec(q2Joins) },
-            ],
-          },
-          {
-            id: "reas-demand-q7",
-            title: "OWL2Bench(1) demand q7 · runtime",
-            subtitle: "Lower is better · unmaterialized store",
-            direction: "lower",
-            headline: fmtSec(q7Ops),
-            badge: `${fmtRatio(speedupRatio(q7Ops, q7Joins, "lower"))} faster`,
-            bars: [
-              { label: "Closure operators", value: q7Ops, display: fmtSec(q7Ops), highlight: true },
-              { label: "Join evaluation", value: q7Joins, display: fmtSec(q7Joins) },
-            ],
-          },
-          {
-            id: "reas-demand-rss",
-            title: "OWL2Bench(1) demand q2 · peak RSS",
-            subtitle: "Lower is better · MiB",
-            direction: "lower",
-            headline: fmtMiB(q2ORss),
-            badge: `${fmtRatio(speedupRatio(q2ORss, q2JRss, "lower"))} less RSS`,
-            bars: [
-              { label: "Closure operators", value: q2ORss, display: fmtMiB(q2ORss), highlight: true },
-              { label: "Join evaluation", value: q2JRss, display: fmtMiB(q2JRss) },
-            ],
-          },
-        ],
-      },
     ],
-    footnote: "LUBM(100) queries and demand operators ran on forge; Nemo comparisons ran on atlas (same Core i5-13500 hardware). Nemo uses less peak memory on 7 of 8 cases.",
+    footnote: "LUBM(100) queries ran on forge. Nemo comparisons ran on atlas. Nemo uses less peak memory on 7 of 8 cases.",
   };
 }
 
@@ -2016,7 +1959,6 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
 function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/graph/RESULTS.md");
   const pathTable = requireTable(tables, (t) => /Path search/i.test(t.heading), "path search");
-  const weightedTable = requireTable(tables, (t) => /Weighted pair searches/i.test(t.heading), "weighted pair");
   const algoTable = requireTable(tables, (t) => /Graph algorithm polling/i.test(t.heading), "graph algorithms");
 
   const med10mCol = colIndex(pathTable, /10\.5M median/i);
@@ -2024,23 +1966,6 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const psPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair", "ps-pair"), med10mCol));
   const psAll = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-all", "ps-pair-all"), med10mCol));
   const psBoth = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
-
-  const oneEndCol = colIndex(weightedTable, /one end/i);
-  const bothEndsCol = colIndex(weightedTable, /both ends/i);
-  const w1 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "all 1", "weighted all 1");
-  const w100 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "1 to 100", "weighted 1..100");
-  const wBoth100 = requireRow(
-    weightedTable,
-    (r) => /path:both/.test(r[0] ?? "") && r[1] === "1 to 100",
-    "weighted both 1..100",
-  );
-
-  const w1One = parseLeadingNumber(cell(w1, oneEndCol));
-  const w1Both = parseLeadingNumber(cell(w1, bothEndsCol));
-  const w100One = parseLeadingNumber(cell(w100, oneEndCol));
-  const w100Both = parseLeadingNumber(cell(w100, bothEndsCol));
-  const wbOne = parseLeadingNumber(cell(wBoth100, oneEndCol));
-  const wbBoth = parseLeadingNumber(cell(wBoth100, bothEndsCol));
 
   const timeCol = colIndex(algoTable, /^Time \(ms\)$/i);
   const threadsCol = colIndex(algoTable, /^Threads$/i);
@@ -2068,7 +1993,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Paths & Graph Algorithms",
     heading: "Bidirectional path search and 1M-node graph algorithms",
-    summary: "Bidirectional search accelerates unweighted pair queries 40× over property-path ASK and default-direction weighted pair searches by 170–234×.",
+    summary: "The path queries return edges. ASK checks reachability alone.",
     tabs: [
       {
         label: "Path Search (10.5M)",
@@ -2080,51 +2005,12 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(psPair),
-            badge: `${fmtRatio(speedupRatio(psPair, askPair, "lower"))} vs ASK`,
+            badge: "HTTP latency",
             bars: [
               { label: "ps-pair-both", value: psBoth, display: fmtMs(psBoth), highlight: true },
               { label: "ps-pair-all", value: psAll, display: fmtMs(psAll), highlight: true },
               { label: "ps-pair", value: psPair, display: fmtMs(psPair), highlight: true },
               { label: "ask-pair (knows+)", value: askPair, display: fmtMs(askPair) },
-            ],
-          },
-          {
-            id: "graph-weighted-100",
-            title: "Weighted Dijkstra pair search (weights 1–100)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(w100Both),
-            badge: `${fmtRatio(speedupRatio(w100Both, w100One, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: w100Both, display: fmtMs(w100Both), highlight: true },
-              { label: "Single-ended", value: w100One, display: fmtMs(w100One) },
-            ],
-          },
-          {
-            id: "graph-weighted-both-100",
-            title: "Weighted path:both search (weights 1–100)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(wbBoth),
-            badge: `${fmtRatio(speedupRatio(wbBoth, wbOne, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: wbBoth, display: fmtMs(wbBoth), highlight: true },
-              { label: "Single-ended", value: wbOne, display: fmtMs(wbOne) },
-            ],
-          },
-          {
-            id: "graph-weighted-unit",
-            title: "Weighted pair search (unit weights)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(w1Both),
-            badge: `${fmtRatio(speedupRatio(w1Both, w1One, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: w1Both, display: fmtMs(w1Both), highlight: true },
-              { label: "Single-ended", value: w1One, display: fmtMs(w1One) },
             ],
           },
         ],
@@ -2161,95 +2047,6 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
       },
     ],
     footnote: "Sparkles-only measurements on forge with deadline/cancellation polling enabled.",
-  };
-}
-
-function buildEngineCharts(docsDir: string): BenchmarkChartSection {
-  const tables = readDocTables(docsDir, "benchmarks/engine/RESULTS.md");
-  const writerTable = requireTable(tables, (t) => /Unified result writers/i.test(t.heading), "unified result writers");
-  const streamTable = requireTable(
-    tables,
-    (t) => /cost of result serialization/i.test(t.heading) && t.headers.some((h) => /Streamed, writing to the buffer/i.test(h)),
-    "streamed serialization wall time",
-  );
-  const predTable = requireTable(tables, (t) => /Predicate patterns/i.test(t.heading), "predicate patterns");
-  const estTable = requireTable(tables, (t) => /Cardinality estimates/i.test(t.heading) && t.headers.includes("Joins"), "cardinality estimates");
-
-  const wExp = requireRow(writerTable, (r) => /export-500k/.test(r[0] ?? ""), "writer export-500k");
-  const wBase = parseTimeMs(cell(wExp, 1));
-  const wTip = parseTimeMs(cell(wExp, 2));
-
-  const sExp = requireRow(streamTable, (r) => /export-500k/.test(r[0] ?? ""), "stream export-500k");
-  const sDirect = parseTimeMs(cell(sExp, 1));
-  const sBuf = parseTimeMs(cell(sExp, 2));
-  const sEager = parseTimeMs(cell(sExp, 3));
-
-  const pDbp = requireRow(predTable, (r) => /COUNT\(DISTINCT \?s\) per predicate over every subject/i.test(r[0] ?? ""), "pred patterns DBpedia");
-  const pWithout = parseTimeMs(cell(pDbp, 1));
-  const pWith = parseTimeMs(cell(pDbp, 2));
-
-  const eWatdiv = requireRow(estTable, (r) => /WatDiv/i.test(r[0] ?? ""), "q-error WatDiv");
-  const gmParts = cell(eWatdiv, 2).split(/\s+to\s+/i);
-  const gmBefore = parseLeadingNumber(gmParts[0] ?? "");
-  const gmAfter = parseLeadingNumber(gmParts[1] ?? gmParts[0] ?? "");
-
-  return {
-    eyebrow: "Engine Features & Overheads",
-    heading: "Impact of key execution, serialization and planning optimizations",
-    summary: "Measured ablations for unified columnar writers, buffered streaming, predicate patterns and correlation-aware cardinality estimates.",
-    charts: [
-      {
-        id: "eng-unified-writers",
-        title: "Unified columnar result writers · export-500k",
-        subtitle: "Lower is better · 10.5M triples, 12 threads (atlas)",
-        direction: "lower",
-        headline: fmtMs(wTip),
-        badge: `${fmtRatio(speedupRatio(wTip, wBase, "lower"))} faster`,
-        bars: [
-          { label: "Unified writer", value: wTip, display: fmtMs(wTip), highlight: true },
-          { label: "Previous writer", value: wBase, display: fmtMs(wBase) },
-        ],
-      },
-      {
-        id: "eng-stream-buf",
-        title: "Buffered streaming serialization · export-500k",
-        subtitle: "Lower is better · 1.05M triples, 12 threads (atlas)",
-        direction: "lower",
-        headline: fmtMs(sBuf),
-        badge: `${fmtRatio(speedupRatio(sBuf, sDirect, "lower"))} vs direct`,
-        bars: [
-          { label: "Streamed (buffered)", value: sBuf, display: fmtMs(sBuf), highlight: true },
-          { label: "Eager", value: sEager, display: fmtMs(sEager) },
-          { label: "Streamed (direct)", value: sDirect, display: fmtMs(sDirect) },
-        ],
-      },
-      {
-        id: "eng-pred-patterns",
-        title: "Predicate patterns · DBpedia 50M distinct subjects",
-        subtitle: "Lower is better · log scale · server execution ms",
-        direction: "lower",
-        scale: "log",
-        headline: fmtMs(pWith),
-        badge: `${fmtRatio(speedupRatio(pWith, pWithout, "lower"))} faster`,
-        bars: [
-          { label: "With patterns", value: pWith, display: fmtMs(pWith), highlight: true },
-          { label: "Without patterns", value: pWithout, display: fmtMs(pWithout) },
-        ],
-      },
-      {
-        id: "eng-qerror",
-        title: "WatDiv join cardinality q-error (geomean)",
-        subtitle: "Lower is better · closer to 1.0 is exact",
-        direction: "lower",
-        headline: fmtNum(gmAfter, 2),
-        badge: `${fmtRatio(speedupRatio(gmAfter, gmBefore, "lower"))} lower error`,
-        bars: [
-          { label: "Correlation-aware", value: gmAfter, display: fmtNum(gmAfter, 2), highlight: true },
-          { label: "Base estimator", value: gmBefore, display: fmtNum(gmBefore, 2) },
-        ],
-      },
-    ],
-    footnote: "Each card retains its own host and measurement contract from the detailed sections below.",
   };
 }
 
@@ -2609,11 +2406,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     };
   });
 
-  const valuesTable = requireTable(tables, (t) => /VALUES tables in the memory reader/i.test(t.heading) && t.headers.includes("Before (ms)"), "VALUES rewrite");
-  const graphUnionRow = requireRow(valuesTable, (r) => /GRAPH \?g/i.test(r[0] ?? ""), "GRAPH ?g UNION");
-  const vBefore = parseLeadingNumber(cell(graphUnionRow, 1));
-  const vAfter = parseLeadingNumber(cell(graphUnionRow, 2));
-
   const globalTable = requireTable(tables, (t) => /Global answering/i.test(t.heading) && t.headers.includes("Comprehensiveness"), "Global answering");
   const gLocal = parseLeadingNumber(cell(requireRow(globalTable, (r) => /Local Ask/i.test(r[0] ?? ""), "vs Local Ask"), 1)) * 100;
   const gBm25 = parseLeadingNumber(cell(requireRow(globalTable, (r) => /BM25/i.test(r[0] ?? ""), "vs BM25"), 1)) * 100;
@@ -2626,7 +2418,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Natural-Language Questions",
     heading: "DBpedia question answering accuracy and cost efficiency",
-    summary: "On 150 held-out QALD-9-plus questions, final scores ranged from 95 to 113 correct. Opus had no baseline. GPT-6 Luna cost $0.0029 per correct answer.",
+    summary: "On 150 held-out QALD-9-plus questions, final scores ranged from 95 to 113 correct. GPT-6 Luna cost $0.0029 per correct answer.",
     tabs: [
       {
         label: "Unseen (150 Qs)",
@@ -2675,24 +2467,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
               { label: "vs BM25 (20 docs)", value: gBm25, display: `${Math.round(gBm25)}%`, highlight: true },
               { label: "vs Local Ask", value: gLocal, display: `${Math.round(gLocal)}%`, highlight: true },
               { label: "vs Coarse Global", value: gCoarse, display: `${Math.round(gCoarse)}%` },
-            ],
-          },
-        ],
-      },
-      {
-        label: "Grounding Query Rewrite",
-        charts: [
-          {
-            id: "nl-values-rewrite",
-            title: "VALUES pushdown into GRAPH ?g UNION",
-            subtitle: "Lower is better · log scale · 10.1M quads (atlas)",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(vAfter),
-            badge: `${fmtRatio(speedupRatio(vAfter, vBefore, "lower"))} faster`,
-            bars: [
-              { label: "With pushdown", value: vAfter, display: fmtMs(vAfter), highlight: true },
-              { label: "Before pushdown", value: vBefore, display: fmtMs(vBefore) },
             ],
           },
         ],
@@ -2847,108 +2621,6 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   };
 }
 
-function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
-  const tables = readDocTables(docsDir, "benchmarks/web-ui-scale/RESULTS.md");
-  const openTable = requireTable(tables, (t) => /Opening the editor/i.test(t.heading) && t.headers.includes("First row"), "UI opening editor");
-  const scrollTable = requireTable(tables, (t) => /Scrolling through 10,000 rows/i.test(t.heading), "UI scrolling");
-  const headTable = requireTable(tables, (t) => /head of the summary/i.test(t.heading), "UI summary head");
-
-  const chebiOld = requireRow(openTable, (r) => /ChEBI lite, older/i.test(r[0] ?? ""), "ChEBI older");
-  const chebiNew = requireRow(openTable, (r) => /ChEBI lite, newer/i.test(r[0] ?? ""), "ChEBI newer");
-  const taxOld = requireRow(openTable, (r) => /300,000 classes, older/i.test(r[0] ?? ""), "300k older");
-  const taxNew = requireRow(openTable, (r) => /300,000 classes, newer/i.test(r[0] ?? ""), "300k newer");
-
-  const firstRowCol = colIndex(openTable, /^First row$/i);
-  const heapCol = colIndex(openTable, /^JS heap$/i);
-
-  const cOldMs = parseTimeMs(cell(chebiOld, firstRowCol));
-  const cNewMs = parseTimeMs(cell(chebiNew, firstRowCol));
-  const tOldMs = parseTimeMs(cell(taxOld, firstRowCol));
-  const tNewMs = parseTimeMs(cell(taxNew, firstRowCol));
-  const cOldHeap = parseLeadingNumber(cell(chebiOld, heapCol));
-  const cNewHeap = parseLeadingNumber(cell(chebiNew, heapCol));
-
-  const domRow = requireRow(scrollTable, (r) => /^DOM nodes$/i.test(r[0] ?? ""), "scroll DOM nodes");
-  const domOld = parseLeadingNumber(cell(domRow, 1));
-  const domNew = parseLeadingNumber(cell(domRow, 2));
-
-  const head1m = requireRow(headTable, (r) => /1 million classes/i.test(r[0] ?? ""), "1M summary head");
-  const fullColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Full summary, cold/i)));
-  const headColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Head, cold/i)));
-
-  return {
-    eyebrow: "Web UI at Scale",
-    heading: "Virtualized Workbench trees and lightweight ontology headers",
-    summary: "Paging hierarchy rows and loading ?view=head cut ChEBI lite startup latency by 11×, JS heap by 28× and 10,000-row DOM nodes by 161×.",
-    charts: [
-      {
-        id: "ui-open-chebi",
-        title: "Editor first row · ChEBI lite",
-        subtitle: "Lower is better · time to first rendered row",
-        direction: "lower",
-        headline: fmtMs(cNewMs),
-        badge: `${fmtRatio(speedupRatio(cNewMs, cOldMs, "lower"))} faster`,
-        bars: [
-          { label: "Newer UI", value: cNewMs, display: fmtMs(cNewMs), highlight: true },
-          { label: "Older UI", value: cOldMs, display: fmtMs(cOldMs) },
-        ],
-      },
-      {
-        id: "ui-open-300k",
-        title: "Editor first row · 300k-class taxonomy",
-        subtitle: "Lower is better · time to first rendered row",
-        direction: "lower",
-        headline: fmtMs(tNewMs),
-        badge: `${fmtRatio(speedupRatio(tNewMs, tOldMs, "lower"))} faster`,
-        bars: [
-          { label: "Newer UI", value: tNewMs, display: fmtMs(tNewMs), highlight: true },
-          { label: "Older UI", value: tOldMs, display: fmtMs(tOldMs) },
-        ],
-      },
-      {
-        id: "ui-chebi-heap",
-        title: "JS heap on open · ChEBI lite",
-        subtitle: "Lower is better · log scale · MB",
-        direction: "lower",
-        scale: "log",
-        headline: `${fmtNum(cNewHeap, 1)} MB`,
-        badge: `${fmtRatio(speedupRatio(cNewHeap, cOldHeap, "lower"))} smaller`,
-        bars: [
-          { label: "Newer UI", value: cNewHeap, display: `${fmtNum(cNewHeap, 1)} MB`, highlight: true },
-          { label: "Older UI", value: cOldHeap, display: `${fmtNum(cOldHeap, 0)} MB` },
-        ],
-      },
-      {
-        id: "ui-scroll-dom",
-        title: "DOM nodes scrolling 10,000 rows",
-        subtitle: "Lower is better · log scale · 300k taxonomy",
-        direction: "lower",
-        scale: "log",
-        headline: `${fmtNum(domNew, 0)} nodes`,
-        badge: `${fmtRatio(speedupRatio(domNew, domOld, "lower"))} fewer`,
-        bars: [
-          { label: "Newer UI (virtualized)", value: domNew, display: fmtNum(domNew, 0), highlight: true },
-          { label: "Older UI", value: domOld, display: fmtNum(domOld, 0) },
-        ],
-      },
-      {
-        id: "ui-summary-head",
-        title: "Ontology summary cold latency · 1M classes",
-        subtitle: "Lower is better · log scale · ?view=head vs full (wally)",
-        direction: "lower",
-        scale: "log",
-        headline: fmtMs(headColdMs),
-        badge: `${fmtRatio(speedupRatio(headColdMs, fullColdMs, "lower"))} faster`,
-        bars: [
-          { label: "Head (?view=head)", value: headColdMs, display: fmtMs(headColdMs), highlight: true },
-          { label: "Full summary", value: fullColdMs, display: fmtMs(fullColdMs) },
-        ],
-      },
-    ],
-    footnote: "Browser measurements compare UI build 4ab93ecb against a199a8ae in headless Chromium; summary head measurements ran on wally.",
-  };
-}
-
 type ChartBuilder = (docsDir: string) => BenchmarkChartSection;
 
 const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
@@ -2965,19 +2637,21 @@ const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
   "benchmarks/vector": buildVectorCharts,
   "benchmarks/spatial": buildSpatialCharts,
   "benchmarks/graph": buildGraphCharts,
-  "benchmarks/engine": buildEngineCharts,
   "benchmarks/loading": buildLoadingCharts,
   "benchmarks/writes": buildWritesCharts,
   "benchmarks/bindings": buildBindingsCharts,
   "benchmarks/natural-language": buildNaturalLanguageCharts,
   "benchmarks/memory": buildMemoryCharts,
-  "benchmarks/web-ui-scale": buildWebUiCharts,
 };
 
 /** Every entry id that has a visual benchmark chart section. */
 export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS);
 
 const cache = new Map<string, BenchmarkChartSection>();
+
+export function invalidateBenchmarkCharts() {
+  cache.clear();
+}
 
 /**
  * Locate the repository's `docs/` directory whether called from unbundled

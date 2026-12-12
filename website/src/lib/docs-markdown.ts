@@ -57,7 +57,7 @@ function tableSubject(table: HastNode, heading: string): string {
     .filter((cell) => cell.tagName === "th" || cell.tagName === "td")
     .map((cell) => textContent(cell).trim());
   const units = new Set(labels.flatMap((label) =>
-    label.match(/\b(?:ns|[µμu]s|ms|s|min|[KMGT]i?B|[a-z]+\/s)\b|%/g) ?? []
+    label.match(/(?<![\p{L}\p{N}_])(?:ns|[µμu]s|ms|s|min|[KMGT]i?B|[a-z]+\/s)(?![\p{L}\p{N}_])|%/gu) ?? []
   ));
   const subject = heading || labels.slice(0, 2).join(" and ") || "Results";
   return units.size ? `${subject} (${[...units].join(", ")})` : subject;

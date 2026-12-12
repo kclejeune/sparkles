@@ -93,8 +93,8 @@ Omitting the graph selects the default graph. Supply the RDF body and
 prior GET as `ifMatch` on PUT.
 
 ```js
-const { data, error, response } = await client.api.GET('/$/datasets/{name}', {
-  params: { path: { name: 'books' } },
+const { data, error, response } = await client.api.GET('/$/datasets/{ds}', {
+  params: { path: { ds: 'books' } },
 });
 if (error) throw new Error(`Dataset lookup failed: ${response.status}`);
 console.log(data);

@@ -172,6 +172,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "SPARQL",
         collapsed: true,
         pages: [
+          page("benchmarks/queries", "Results at a glance", "benchmarks/queries.md"),
           workload("synthetic", "Synthetic"),
           workload("watdiv", "WatDiv"),
           workload("sp2bench", "SP²Bench"),
@@ -183,6 +184,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Reasoning and ontologies",
         collapsed: true,
         pages: [
+          page("benchmarks/ontologies", "Results at a glance", "benchmarks/ontologies.md"),
           workload("reasoning", "LUBM and reasoning"),
           workload("el-classification", "OWL 2 EL & DL Classification"),
         ],
@@ -191,6 +193,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Search, spatial and graph",
         collapsed: true,
         pages: [
+          page("benchmarks/search", "Results at a glance", "benchmarks/search.md"),
           workload("full-text", "Full-text search"),
           workload("entity-search", "Entity search"),
           workload("vector", "Vector search"),
@@ -199,16 +202,22 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         ],
       },
       {
-        label: "Storage, writes, bindings and UI",
+        label: "Loading, writes and memory",
         collapsed: true,
         pages: [
-          workload("engine", "Engine overheads"),
+          page("benchmarks/storage", "Results at a glance", "benchmarks/storage.md"),
           workload("loading", "Loading and index builds"),
           workload("writes", "Writes and updates"),
+          workload("memory", "Memory and disk"),
+        ],
+      },
+      {
+        label: "Client libraries and Ask",
+        collapsed: true,
+        pages: [
+          page("benchmarks/applications", "Results at a glance", "benchmarks/applications.md"),
           workload("bindings", "Language bindings"),
           workload("natural-language", "Natural language"),
-          workload("memory", "Memory and disk"),
-          workload("web-ui-scale", "Web UI at scale"),
         ],
       },
     ],

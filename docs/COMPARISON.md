@@ -31,7 +31,7 @@ explain differences in results and server defaults.
 #### Fuseki migration checklist
 
 Test an existing client against a fresh dataset before changing its production URL.
-The [protocol guide](server/README.md#sparql-protocol-and-fuseki-compatibility)
+The [Fuseki guide](USAGE.md#fuseki-and-jena-clients)
 lists the Jena clients covered by integration tests.
 
 | What carries over | What to configure or test | What needs a replacement |
@@ -143,7 +143,7 @@ Use each report’s answer checks, host, build and workload when interpreting a 
 |---|---|
 | Peer measurements | [SPARQL](benchmarks/synthetic/RESULTS.md#synthetic-suite-at-105m-triples), [full-text](benchmarks/full-text/RESULTS.md#full-text-search) and [bindings](benchmarks/bindings/RESULTS.md#bindings) compare named engines. The text study compares counts alone for two queries. |
 | Measurements within Sparkles | [Vector recall](benchmarks/vector/RESULTS.md#vector-search) uses exact search as its reference. [Typeahead](benchmarks/entity-search/RESULTS.md#typeahead-latency) separates warm queries from [index construction](benchmarks/entity-search/RESULTS.md#index-build-and-memory). |
-| Comparisons between configurations | [Paths](benchmarks/graph/RESULTS.md#path-search) compare query forms. [Spatial queries](benchmarks/spatial/RESULTS.md#spatial-queries) compare index settings. [Browser results](benchmarks/web-ui-scale/RESULTS.md) compare two builds with software WebGL. |
+| Comparisons between configurations | [Paths](benchmarks/graph/RESULTS.md#path-search) compare query forms. [Spatial queries](benchmarks/spatial/RESULTS.md#spatial-queries) compare index settings. |
 | Correctness checks | The [GeoSPARQL 1.0 benchmark](benchmarks/spatial/RESULTS.md#geosparql-compliance-benchmark) checks requirements by configuration. It gives no comparative latency for GeoSPARQL 1.1. |
 | Missing comparisons | The [coverage summary](BENCHMARKS.md#measurement-coverage) identifies unmeasured work, including peer comparisons for evidence and durable jobs. |
 

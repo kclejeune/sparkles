@@ -9,6 +9,7 @@ import {
   BENCHMARK_CHART_PAGE_IDS,
   barWidthPercent,
   getBenchmarkCharts,
+  invalidateBenchmarkCharts,
   parseLeadingNumber,
   parseRangeMidpoint,
   parseSizeMiB,
@@ -20,13 +21,24 @@ import {
 import { DOC_PAGES, routeOf } from "../src/lib/docs-manifest.ts";
 
 describe("benchmark-charts extraction", () => {
-  test("covers /benchmarks/ and all 19 benchmark workload pages in docs-manifest", () => {
+  test("reloads the overview and workload charts together", () => {
+    const pages = ["benchmarks/index", "benchmarks/watdiv"];
+    const original = pages.map((page) => getBenchmarkCharts(page));
+    invalidateBenchmarkCharts();
+    pages.forEach((page, i) => {
+      const refreshed = getBenchmarkCharts(page);
+      assert.notEqual(refreshed, original[i]);
+      assert.deepEqual(refreshed, original[i]);
+    });
+  });
+
+  test("covers /benchmarks/ and all published benchmark workload pages in docs-manifest", () => {
     const workloadPages = DOC_PAGES.filter(
       (p) => p.id === "benchmarks/index" || (p.id.startsWith("benchmarks/") && p.sources.length === 2),
     ).map((p) => p.id);
 
     assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...workloadPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 20);
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 18);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -107,10 +119,9 @@ describe("benchmark-charts extraction", () => {
     assert.equal(knn.bars.find((b) => b.highlight)!.value, 7.2);
     assert.equal(knn.bars.find((b) => !b.highlight)!.value, 492.5);
 
-    const webui = getBenchmarkCharts("benchmarks/web-ui-scale")!;
-    const chebiOpen = webui.charts!.find((c) => c.id === "ui-open-chebi")!;
-    assert.equal(chebiOpen.bars.find((b) => b.highlight)!.value, 902);
-    assert.equal(chebiOpen.bars.find((b) => !b.highlight)!.value, 9892);
+    for (const retired of ["web-ui-scale", "engine"]) {
+      assert.equal(getBenchmarkCharts("benchmarks/" + retired), undefined);
+    }
   });
 
   test("extracts verified OWL 2 DL benchmark charts and keeps el-classification route intact", () => {

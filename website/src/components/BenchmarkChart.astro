@@ -25,7 +25,7 @@ const rowHeight = 30;
 const barHeight = 9;
 const svgHeight = chart.bars.length * rowHeight;
 const gradId = `sp-bar-grad-${chart.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-const ariaDesc = chart.bars.map((b) => `${b.label}${b.note ? ` (${b.note})` : ""}: ${b.display}`).join("; ");
+const titleId = `sp-chart-title-${chart.id}`;
 const tied = chart.badge?.startsWith("Tie with ");
 const badgeTone = tied ? "neutral" : (chart.badgeTone ?? "brand");
 const isWide = wide || chart.bars.length >= 7;
@@ -37,10 +37,11 @@ const isWide = wide || chart.bars.length >= 7;
     isWide && "sp-chart-wide",
   ]}
   data-chart-id={chart.id}
+  aria-labelledby={titleId}
 >
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0">
-      <h3 class="sp-chart-title text-[0.9375rem] font-semibold leading-snug text-foreground">
+      <h3 id={titleId} class="sp-chart-title text-[0.9375rem] font-semibold leading-snug text-foreground">
         {chart.title}
       </h3>
       <p class="mt-0.5 text-xs leading-5 text-muted-foreground">
@@ -66,9 +67,9 @@ const isWide = wide || chart.bars.length >= 7;
     </div>
   </div>
 
-  {/* Aligned label column + percentage-coordinate vector SVG plot + tabular value column */}
-  <div class="sp-chart-grid mt-4 grid items-center gap-x-3">
-    <div class="flex flex-col" aria-hidden="true">
+  {/* The list below pairs each label with its exact value at every width. */}
+  <div class="sp-chart-grid mt-4 grid items-center gap-x-3" aria-hidden="true">
+    <div class="flex flex-col">
       {chart.bars.map((bar) => (
         <div
           class="flex items-center gap-1.5 min-w-0"
@@ -97,11 +98,8 @@ const isWide = wide || chart.bars.length >= 7;
         width="100%"
         height={svgHeight}
         class="sp-chart-svg block overflow-visible"
-        role="img"
-        aria-label={`${chart.title} (${chart.subtitle}): ${ariaDesc}`}
+        focusable="false"
       >
-        <title>{chart.title}</title>
-        <desc>{ariaDesc}</desc>
         <defs>
           <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="0%">
             <stop offset="0%" class="sp-grad-start" />
@@ -144,7 +142,7 @@ const isWide = wide || chart.bars.length >= 7;
       </svg>
     </div>
 
-    <div class="flex flex-col text-right" aria-hidden="true">
+    <div class="flex flex-col text-right">
       {chart.bars.map((bar) => (
         <div
           class:list={[
@@ -185,6 +183,7 @@ const isWide = wide || chart.bars.length >= 7;
 
 <style>
   .sp-chart-card {
+    container-type: inline-size;
     min-width: 0;
     overflow-wrap: anywhere;
     margin: 0;
@@ -201,7 +200,14 @@ const isWide = wide || chart.bars.length >= 7;
     .sp-chart-grid { display: none; }
   }
   @container (width > 27rem) {
-    .sp-chart-values { display: none; }
+    .sp-chart-values {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
   }
   .sp-gridline {
     stroke: var(--nb-border);
