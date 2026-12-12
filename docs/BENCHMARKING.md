@@ -77,7 +77,7 @@ for every binary the query screen builds.
 Unrelated source changes can still move linked query code. Compare both variant
 orders, include a same-binary control, and count user instructions and cycles
 before attributing a timing change to added execution work. The
-[classification-batch diagnostic](benchmarks/synthetic/RESULTS.md#query-layout-after-the-classification-batch)
+[classification-batch diagnostic](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#query-layout-after-the-classification-batch)
 retains the plans, answers, counters and selected disassemblies for such a case.
 
 Server ports belong below the kernel's range of ephemeral client ports, which is 32768 to
@@ -118,16 +118,9 @@ A count on `wally` therefore flags a query outside 1 ± 2% below 2 million instr
 request, or outside 1 ± 0.4% at or above it. Automatic execution streams every query, so
 its counts follow the cursor executor in every process.
 
-Counts are a one-sided screen. A flag sends the change to timing, and counts never size an
-effect. Item 678's slower string floors added 13% to the instructions of `str-pair-lt` and
-29% to `str-pair-names` against 25% and 33% in time on `atlas`, and under streaming the
-counts flagged both and no other query. Item 1039's charged scan added 9.8% to the
-execution time of a root scan and 8.8% to an export of 500,000 rows on `atlas`, and the
-counts of every query stayed within the noise floor, those of the two scans within 0.04%.
-Cycle profiles of its remaining cost on `root-limit` place about 1,300 cycles per block
-in the new build's shared-batch construction, weak block handle and scan checks, which
-retire a few hundred instructions, as the
-[results](benchmarks/engine/RESULTS.md#per-request-instruction-counts) show. The counts
+Use instruction counts to decide when to measure elapsed time. A change in instruction
+count does not predict the size of a timing change. Contention and memory stalls can
+increase latency even if the instruction count stays flat. The counts
 cover user space only, since `kernel.perf_event_paranoid` is 2 on the build hosts, so a
 change in system calls, futex waits or page faults does not show either.
 
@@ -297,7 +290,7 @@ GO within 1%, and runs 3.8% fewer instructions on `ore_ont_3836`. The crate comp
 25 to 27 s instead of 9 to 12 s on atlas. A release build of `sparkles-server` after a
 change to the crate took the same time, 713.5 s against 711.7 s, since its dependents start
 from its metadata, while a build of the `el_classify` example takes about 46 s instead of
-21 s. The [EL classification results](benchmarks/el-classification/RESULTS.md#code-layout)
+21 s. The [EL classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#code-layout)
 have the measurements.
 
 ## Benchmark scripts
@@ -929,8 +922,7 @@ exit status is 1 when anything is reported, so a refresh script can stop on it.
 
 ### Rewrite gates
 
-Five gates guard the engine rewrites of the unified executor, roadmap item 453, and of
-the storage consolidation, item 455. Each gate has a mise task that writes a gate record,
+Five gates check execution and storage changes. Each gate has a mise task that writes a gate record,
 and each has a recorded baseline under `docs/benchmarks`. A change to an executor path,
 an incremental-view path, the reasoner's query path, a vocabulary reader or the WAL
 reader runs the gates it touches, compares their records with the baselines and reports
@@ -988,7 +980,7 @@ its build environment, and a record without it cannot be compared.
 
 The build configuration records Boxington's policy but not whether a build reused learned
 incremental state, which timed binaries leave off, so `compare` cannot refuse a pair in
-which one side reused it. [Item 677](ROADMAP.md) tracks recording it.
+which one side reused it.
 
 `compare` then pairs the metrics by key. Each ratio is oriented so that a value above 1 is
 a loss, and a metric is flagged when its ratio reaches 1 plus the baseline's threshold.
@@ -1437,7 +1429,7 @@ on their own.
 
 `bench:remote-writes` runs `scripts/writes-remote.sh`, which hands its arguments to
 `scripts/nsc-writes.sh`. No write screen on Boat or a local host has been qualified to
-replace the retired Namespace one, and item 1134 tracks it. The script stages write workloads before it starts its timed
+replace the retired Namespace screen. The script stages write workloads before it starts its timed
 runs. Its revision builds use `SPARKLES_NSC_CACHE/writes-v2`, separately from the
 query harness. Each source commit and exact `--cargo-args` string has its own build key,
 target directory and cross-process lock. The lock covers publication, verification and
@@ -1469,7 +1461,7 @@ until the server has them.
 
 `delay-us=4000` adds 4 ms to every synchronization and write-through write, so that a
 machine whose synchronization takes a fraction of a millisecond shows the cost of a slow
-device. Item 1134 calibrates the delay on the write screen's host. Measure reader tails on
+device. Calibrate the delay on the host running the test. Measure reader tails on
 forge.
 
 `scripts/write-bench.rs` is the client of `scripts/nsc-writes.sh`. It sends each update

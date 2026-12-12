@@ -649,7 +649,7 @@ as noise, and 14 sub-0.3 ms queries missed X14's numerical threshold. All four m
 `eager-candidate` process speeds also outside 5% at `0.9574` to `1.0874`), skipped their reruns
 under `--check`, and remain inconclusive diagnostic observations (`all-candidate` 0.8660
 execution geomean across 166 queries; `eager-candidate` 1.0075 across 78 queries). See the
-[synthetic results](docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
 and the
 [isolated run record](docs/benchmarks/synthetic/runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md).
 
@@ -686,7 +686,7 @@ tested configurations and does not establish an underlying cause or rule out unt
 configurations. Roadmap item 534 stays open for the two eager sub-0.3 ms misses,
 reconciliation of the harness store arrangement with X14's plan, valid multi-thread
 confirmation, and item 1680 resolution or maintainer decision. See the
-[synthetic results](docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
 and the
 [sub-0.3 ms gate run record](docs/benchmarks/synthetic/runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md).
 
@@ -728,7 +728,7 @@ streaming samples (`7.00` to `5.00`), and 0.50 to 1.50 fewer context switches on
 predominantly in-place default queries. The confirmed one-thread costs, unresolved
 diagnostic points, and earlier `5369883f..dcdf4726` observations (with `fbe62c12..dcdf4726`
 as an unmeasured candidate range) stay under item 1680. See the
-[synthetic results](docs/benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f)
 and the
 [isolated run record](docs/benchmarks/synthetic/runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md).
 
@@ -910,7 +910,7 @@ threads, `ore_ont_5857` drops from 510,055 to 328,683 (−35.6%), `ore_ont_5184`
 switches drops from 430,437 to 300,452 (−30.2%), and on the diagnostic uncounted route
 `ore_ont_10006` (432,512) and ablated `ore_ont_5502` (232,574) now finish below 524,288 DL
 work units even without opt-in switches. See the
-[development results](docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files).
+[development results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files).
 
 ### Subsumers in the Horn rules with individuals
 
@@ -930,7 +930,7 @@ files. Exact taxonomy parity holds across all 205 ORE 2015 DL development files 
 classify within 5 GiB, `ore_ont_7192` at 13 GiB, GO, ChEBI lite, 900 generated Horn
 ontologies and all 2,714 valid test fixture input pairs, while both builds identically
 reject `ore_ont_9881` and the 5,036 invalid or reference fixture pairs. See the
-[measurements](docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals).
+[measurements](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals).
 
 ### Rooted runs omit stably subsumed conclusions before derivation
 
@@ -949,7 +949,7 @@ from 291,963 to 24,508 (-91.6%), counted work falls from 292,638 to 93,569 (-68.
 matching stored counts (21,975) and HermiT parity, five-run medians improve by 13% on one
 thread and four eager threads, and 4 to 12 more generated ontologies finish within
 524,288 units of counted work. See the
-[measurements](docs/benchmarks/el-classification/RESULTS.md#pre-derivation-subsumption-pruning-in-rooted-runs).
+[measurements](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#pre-derivation-subsumption-pruning-in-rooted-runs).
 
 ### Cheaper probes for universal-property cases
 
@@ -970,7 +970,7 @@ in-fragment generated files (446 exact HermiT matches plus `s2-g2-150` matching 
 both normalized taxonomy and raw taxonomy bytes), 50 `shoi` and 76 `dl1061` fixtures
 complete on one and four eager threads with exact HermiT parity across every previously
 exact input and all 11 recovered baseline panics. See the
-[comparison](docs/benchmarks/el-classification/RESULTS.md#universal-property-cases-in-rooted-classification).
+[comparison](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#universal-property-cases-in-rooted-classification).
 
 ### Rooted classification by default in OWL 2 DL
 
@@ -1434,7 +1434,7 @@ The unified commit path meets the native writes benchmark's 10% p50 and p90 limi
 in all eleven serial cases on `forge`. In the comparison of `3ba8f6d6` and `a599af6a`,
 annotated inserts took 24.3% to 25.4% less time at p50. Item 1490 follows the measured
 costs for commits without messages. See the
-[writes results](docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path).
+[writes results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path).
 
 ### The Horn rules with individuals against Konclude (item 885)
 
@@ -1556,7 +1556,7 @@ streamed wall time on the nine queries under 1 ms, and a streamed answer took 0.
 run failed the same-binary spread diagnostic, so item 534 stays open for a valid
 comparison of fbe62c12 against 5369883f. Item 1680 investigates the slower observations in
 the other modes across the range, and the
-[synthetic results](docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
 give every ratio.
 
 ### Verified source loads and vocabulary policies
@@ -6271,7 +6271,7 @@ and past measurements describe the state at delivery.
 
 - **632.** Web UI shell and design system. Every page shares a top bar with the dataset switcher, an entity search that `Ctrl+K`, `Cmd+K` and `/` focus and that item 631 extends through `launcher.register`, and a rail that shows icons at medium width and becomes a drawer on a phone, where the search expands over the bar. Light and dark tokens meet WCAG AA contrast, the pages share panels, buttons, count badges, tables, form rows and equal-height list and detail panes, and the ontology editor's trees show labels on ontologies larger than its axiom listing. [Web UI](docs/visualization/README.md#app-shell)
 
-- **636.** `sparkles ontology materialize`. It asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for the properties of `--term` and `--term-file`, or every property, with ROBOT 1.9.11's options, validation and exit statuses, from a file or a database and in chains with the other ROBOT-compatible commands. Its outputs equal ROBOT's on GO with part of and ChEBI lite with has role. [Reasoning](docs/reasoning/README.md#owl-2-ontologies)
+- **636.** `sparkles ontology materialize`. It asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for the properties of `--term` and `--term-file`, or every property, with ROBOT 1.9.11's options, validation and exit statuses, from a file or a database and in chains with the other ROBOT-compatible commands. Its outputs equal ROBOT's on GO with part of and ChEBI lite with has role. [Reasoning](docs/reasoning/owl-classification.md#owl-2-ontologies)
 
 - **606.** HermiT on the benchmark host. HermiT 1.4.5.519 classifies GO in 29 s, ChEBI lite in 112 s and the largest ORE 2015 EL ontologies in 30 to 525 s on forge, with taxonomies equal to the classifier's except for the 7 GO edges that come from GO's inverse property, which Konclude gives too.
 

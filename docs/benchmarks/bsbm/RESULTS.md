@@ -4,8 +4,7 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 # BSBM results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Comparison summary
 
@@ -22,15 +21,16 @@ throughput run with answers qualified against the others.
 
 ## BSBM
 
+Explore and BI used 10,095,035 triples, 28,480 products and three fixed
+instances per template. Each latency is a pooled median over 30 HTTP samples
+after two warm-ups per instance. Paired cells use 90 samples after ten warm-ups
+per instance. A dagger excludes unresolved answers from ranking. The driver
+requested 50 warm-up mixes and 500 measured mixes per client count.
+
 ### BSBM Explore at 10M triples
 
-This run used 10,095,035 generated triples and 28,480 products. The configured driver mix
-produced three instances of each of eleven query templates. Each latency below is the
-pooled median of thirty HTTP samples, after two warm-up requests per instance, except
-`q5`'s paired Sparkles, QLever and Fluree cells, which pool ninety samples after ten
-warm-ups per instance. DESCRIBE
-answers are not compared because SPARQL leaves their contents to the engine. A dagger
-marks an unresolved answer disagreement, whose latency is not ranked.
+Explore covers eleven templates. SPARQL leaves DESCRIBE results to each
+engine, so the harness skips their answer checks.
 `SPARKLES_ALLOW_GPL_BENCHMARK=1 mise run bench:bsbm 10m` reproduces the run.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
@@ -49,7 +49,7 @@ marks an unresolved answer disagreement, whose latency is not ranked.
 
 *The paired `q5` cells for Sparkles, QLever and Fluree come from the competitive-query
 paired run, the paired `q7` and `q8` cells for Sparkles and Oxigraph come from the first
-pass of the Wave A run (ninety samples after ten warm-ups per instance), and the remaining
+pass of the Wave A run, and the remaining
 cells and driver status come from the Explore suite record. Revisions and record links
 appear in [Run environment](#run-environment).*
 
@@ -64,8 +64,7 @@ lower pooled q7 and q8 medians in both paired passes against Oxigraph. The secon
 gives 3.83 and 3.63 ms against 4.03 and 3.93 ms, and all six instances return the same
 answers from both engines.
 
-The driver ran fifty warm-up mixes and five hundred measured mixes with each
-client count. The standard mix includes DESCRIBE and CONSTRUCT, which the driver
+The standard mix includes DESCRIBE and CONSTRUCT, which the driver
 requests as RDF/XML. QLever refuses that format. The SELECT-only mix omits those
 queries and is reported separately. An error means the driver failed or its result
 counts failed the comparison. Fluree's throughput is two to three times Sparkles' at
@@ -103,12 +102,8 @@ The 100M scale has not been measured.
 
 ### BSBM BI at 10M triples
 
-This run used the same 10,095,035 triples and 28,480 products. Each template has three
-fixed instances. The paired `q2` cells for Sparkles, QLever and Fluree pool ninety HTTP
-samples after ten warm-ups per instance. The other cells pool thirty samples after
-two warm-ups per instance. A dagger marks an answer that differs from the majority and is
-excluded from ranking. Oxigraph timed out on two q7 instances, so its pooled cell is a
-timeout. `SPARKLES_ALLOW_GPL_BENCHMARK=1 mise run bench:bsbm 10m --usecase bi` reproduces
+Oxigraph timed out on two `q7` instances, so its pooled cell is a timeout.
+`SPARKLES_ALLOW_GPL_BENCHMARK=1 mise run bench:bsbm 10m --usecase bi` reproduces
 the run.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
@@ -124,7 +119,7 @@ the run.
 
 *The paired `q2` cells for Sparkles, QLever and Fluree come from the competitive-query
 paired run, the paired `q3` cells for Sparkles and QLever come from the first final pass
-of the hybrid placement run (ninety samples after ten warm-ups per instance), and the
+of the hybrid placement run, and the
 remaining cells and failures come from the BI suite record. Revisions and record links
 appear in [Run environment](#run-environment).*
 
@@ -165,9 +160,8 @@ Sparkles took 31.46 ms against QLever's 29.18 ms in the same run, as the
 [hybrid placement run](runs/2026-11-02-hybrid-placement-forge/README.md) records. Its two
 q8 instances whose answers differ from the majority carry a dagger.
 
-The driver uses generated parameters beyond the three fixed instances. It requested
-fifty warm-up mixes and five hundred measured mixes at each client count, with a
-1,800 second wall budget per cell.
+The BI driver uses generated parameters beyond the three fixed instances and
+a wall budget of 1,800 s per cell.
 
 | BI QMpH | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
@@ -181,7 +175,7 @@ At sixteen clients, q2 instances of about 450 MB each queued for the pool and so
 the admission wait. The current engine streams that q4 instance and answers it in 15.1 s
 with a peak resident size of 282 MB under the default pool, where eager execution takes
 17.7 s and 8.3 GB, and a request larger than the whole pool answers `507` without
-`Retry-After` ([roadmap](../../ROADMAP.md) item 96). A one-client retry in the error-recovery build first reaches a different budget:
+`Retry-After`. A one-client retry in the error-recovery build first reaches a different budget:
 a generated BI `q6` requests 200,003,584 intermediate rows against the default limit of
 200 million. Enabling spill does not change that row limit. A benchmark-only
 `--max-rows 1000000000` completes that exact query with ten bindings, but the full driver

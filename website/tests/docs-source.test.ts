@@ -386,7 +386,7 @@ describe("link rewriting", () => {
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
     assert.match(overview.render, /\[Run the benchmarks\]\(\/benchmarks\/methodology\/\)/);
-    assert.ok(overview.render.includes("https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md"));
+    assert.ok(overview.render.includes("](/comparison/)"));
   });
 });
 

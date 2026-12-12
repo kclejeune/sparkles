@@ -1429,7 +1429,7 @@ and `subquery-agg` keep their count plans and read 0.955 to 1.021 in both modes,
 the base's spread. Eager `types-grouped` read 1.003, a median of 0.02 µs more in one order
 of the A/B, under the 0.5 µs bound of the Intel rule. Both builds
 returned the same answers. The
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#grouping-operator) keep the run
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#grouping-operator) keep the run
 record.
 
 ### Native search and leaf operators
@@ -1542,7 +1542,7 @@ server time is 1.2% longer, and item 1162 holds both costs. Streamed `q9-star` w
 alone, with 12 server processes per build and mode, put the tip at cde29b37 at 0.966 of
 its merge base with main, 5f3f69c2, streamed and 1.006 eager, so no query is 5% or more
 slower at 12 threads, which is the stage's acceptance gate. The
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#leaf-cursors) list each query.
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#leaf-cursors) list each query.
 
 ### Streamed SERVICE, text and history readers
 
@@ -1785,7 +1785,7 @@ and one reference count, outside the measured time.
 ### Measurements of stage 4
 
 Stage 4 was measured on forge, alone under its benchmark lock, against the record of
-e52937ca that the [synthetic results](../../benchmarks/synthetic/RESULTS.md#forge-record-after-stages-1-and-3)
+e52937ca that the [synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#forge-record-after-stages-1-and-3)
 keep, and in interleaved A/Bs of release builds. Each A/B ran ten rounds of A,B,B,A in
 each order with 12 Rayon threads at 1.05M triples, or four rounds at 10.5M, and the
 latency harness of decision D4 ran the queries under 0.3 ms with 200 requests per round.
@@ -2317,7 +2317,7 @@ under a host or acceptance method that can pass validity, and resolution or expl
 acceptance of the confirmed one-thread costs in item 1680 (which now also tracks the three
 eager gate entries alongside unresolved diagnostic points and earlier `5369883f..dcdf4726`
 observations, with `fbe62c12..dcdf4726` as an unmeasured candidate range). The
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)
 give every ratio and the
 [sub-0.3 ms gate run record](../../benchmarks/synthetic/runs/2026-12-03-sub300us-gate-atlas-fbe62c12/README.md)
 and
@@ -2637,7 +2637,7 @@ the confirmation block below with `DYNAMIC_A=0` and `DYNAMIC_B=0` for NixOS load
 compatibility after a 99.69%-idle preflight check; the
 [isolated run record](../../benchmarks/synthetic/runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md)
 and
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
 preserve every sample and receipt. Every arm and rerun returned identical sorted TSV
 answers with zero errors.
 

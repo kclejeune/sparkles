@@ -42,8 +42,7 @@ the correct answer for a fixed set of questions.
 ## Measurement coverage
 
 The [workload index](benchmarks/README.md) lists the measured cases. Spatial queries
-and query-time reasoning have no peer ranking. The [roadmap](ROADMAP.md) tracks
-open comparisons.
+and query-time reasoning have no peer ranking. The [comparison guide](COMPARISON.md) explains where differences in behavior affect the results.
 
 ## Reading the comparisons
 

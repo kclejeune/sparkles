@@ -1983,7 +1983,7 @@ records' end by decoding the file.
 Campaigns on `forge` measured the fences of commit `4082759b`, which write the records
 through, against those of commit `4bd70845`, which synchronize the file, with four grouped
 writers at 1.05M whose commits all carry a commit message, as the
-[annotation record results](../benchmarks/writes/RESULTS.md#written-through-annotation-records)
+[annotation record results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md#written-through-annotation-records)
 record. A fence that synchronized the file issued one device cache flush, 0.50 to 0.53 per
 commit, and a fence that writes the records through issued 0.001 to 0.005 per commit. The
 writers committed 2.102 times as many transactions/s on the spatial dataset and 2.214 times

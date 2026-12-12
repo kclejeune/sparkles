@@ -269,7 +269,7 @@ no real difference, and streamed `distinct-one` and both class queries took 0.96
 0.975 times as long. Acceptance criterion 4 is therefore not met for the two streamed
 queries, and [roadmap item 1237](../../ROADMAP.md) holds both costs with their recovery.
 Instruction counts per request were not taken for this run. The
-[memory results](../../benchmarks/memory/RESULTS.md#charged-distinct-buffers) give the
+[memory results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/memory/RESULTS.md#charged-distinct-buffers) give the
 table and the [run record](../../benchmarks/memory/records/charged-distinct-2026-11-20/README.md)
 the samples. The charged and DISTINCT unit tests ran on x86-64 only, together with the
 8-byte group rule run through its parameter, and a native ARM64 run waits for the ARM64

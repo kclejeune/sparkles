@@ -4,8 +4,7 @@ description: Published benchmark results for the Sparkles JVM, Python and Node.j
 
 # Language bindings results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Comparison summary
 
@@ -15,12 +14,14 @@ faster than Jena's in-memory store. The Python package is faster than pyoxigraph
 
 ## Bindings
 
-The bindings embed the engine in a JVM, Python or Node.js process. The comparison of
-`mise run bench:bindings` loads 105,302 synthetic triples (10,000 people) into each library
-and runs the suite's 28 queries through each library's own API, consuming every row and
-term. It ran on `atlas` with the processes pinned to CPUs 0–11, two processes per engine
-and mode, one warm-up and five samples per case, and reports medians of the process
-medians. Every engine's answers agree by value on all 33 cases.
+On `atlas`, `mise run bench:bindings` loaded 105,302 triples for 10,000 people into
+each library. Each API consumed every row and term. Two processes per engine and
+mode ran on CPUs 0–11, each with one warm-up and five samples per case. Times are
+medians of the process medians.
+
+The [harness](../../../scripts/bench-bindings/bench.py) checked 28 queries and five
+graph operations. All engines agreed by value on 32 cases. For `export-500k`, which
+uses `LIMIT` without `ORDER BY`, the harness checked only row counts. Those counts agreed.
 
 ### JVM
 
@@ -169,30 +170,6 @@ store took 4.2 ms against TDB2's 3.9 ms, as recorded in the
 instances differed by up to 30%; the native Python figures use the quiet Forge assessment
 (see [Run environment](#run-environment)).*
 
-### Native term validation
-
-Borrowing cached terms during native quad-position validation reduces the cost of hot
-Node operations on Forge, running with six worker threads across matched container builds.
-Three interleaved A/B/B/A blocks give six fresh processes per build over 105,300 unique
-quads. Each process checks two million cached probes with equal hits and misses, writes
-10,000 fresh literals with reused subjects and predicate, and measures 10,000 empty
-dataset creations and closes after warmup.
-
-| Operation | Before | After | Change |
-|---|---:|---:|---:|
-| `has()` through the public API | 0.832 µs | 0.796 µs | 4.3% faster |
-| Native contains call | 0.671 µs | 0.643 µs | 4.2% faster |
-| Add a fresh literal in a transaction | 4.464 µs | 4.280 µs | 4.1% faster |
-| Create and close an empty in-memory dataset | 76.104 µs | 73.897 µs | 2.9% faster |
-
-All three blocks improve these operations. Query and export controls have smaller or
-inconsistent effects. A five-row SELECT changes from 9.6% slower to 4.9% faster in a
-warmed repeat, with wide variation between processes. Fully decoded exports change from
-0.8% faster to 1.5% slower, and count-only exports from 1.0% to 0.4% slower. These small
-export costs are accepted alongside the probe and write gains. Roadmap item 329 tracks
-export variation and the unstable small-query control. Compilers, binary hashes and raw
-samples appear in [Run environment](#run-environment).
-
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
@@ -200,4 +177,3 @@ samples appear in [Run environment](#run-environment).
 | Full 28-query binding comparison (JVM, Python, Node.js) | `atlas` (CPUs 0–11 pinned) | `mise run bench:bindings` | Summary tables above |
 | Python native small-query and per-call assessment | `forge` (6 distinct P-cores pinned) | CPython 3.14.7, pyoxigraph 0.5.11, 2026-10-25 | [2026-10-25-python33-current-source-forge.json](../2026-10-25-python33-current-source-forge.json) |
 | rdflib, Node.js and Jena per-call figures | 8-vCPU AMD EPYC cloud instances | Matched binding builds | [JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md) |
-| Node.js borrowed term validation | `forge` (Intel Core i5-13500, 6 worker threads) | Rust 1.98.1, GCC 12.2.0, Node 22.23.3, 2026-10-25 | [2026-10-25-node33-borrowed-validation-forge.json](../2026-10-25-node33-borrowed-validation-forge.json) |

@@ -6,9 +6,7 @@ description: Published Sparkles results on SP²Bench queries over generated bibl
 
 ## SP2Bench
 
-This report gives complete-response query measurements over the SP²Bench publication
-corpus. Read the [reference setup and answer rules](../reference/README.md) with each
-result. Each record retains its actual host, binary, query and timing settings.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ### SP2Bench at 10M triples
 

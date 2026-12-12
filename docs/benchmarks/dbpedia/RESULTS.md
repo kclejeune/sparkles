@@ -4,25 +4,20 @@ description: Published Sparkles results on the 50M-triple slice and full English
 
 # DBpedia results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Comparison summary
 
-At the 50M slice, among the 27 queries with complete, agreeing content checks across all
-five engines, Sparkles has the lowest median on 25 warm and 27 cold. Fluree is within 5%
-ahead on two small warm queries. After the
-[decimal arithmetic change](#decimal-arithmetic-and-inline-dates), `births-by-decade`
-takes 7.1 ms warm and 37.8 ms cold in the comparative tables, against QLever's 13.5 and
-43.8 ms. The complete-HTTP timer of the
-[cursor assessment](#cursor-expression-reuse-controls) gives 3.9 and 27.5 ms against 17.2
-and 29.3 ms, so the cold result is within 10%.
+On the 50M slice, all five engines agree on 27 content-checked queries.
+Sparkles has the lowest median on 25 warm and all 27 cold. Fluree leads by
+less than 5% on two small warm queries. For `births-by-decade` the
+[paired run](#decimal-arithmetic-and-inline-dates) reports both curl and
+complete-HTTP timings.
 
 At 1.24 billion triples, Sparkles loads English DBpedia in 480 s, against QLever's 1,674 s
 and Fluree's 2,919 s. The comparative tables report lower times than QLever on 29 warm
-queries with agreeing qualified answer checks and on 29 of 31 cold queries. The full-data
-`births-by-decade` guards are internal A/B comparisons and do not establish a peer ranking
-at that scale.
+queries with agreeing qualified answer checks and on 29 of 31 cold queries.
+The full-data `births-by-decade` disagreement precludes a peer ranking.
 
 ## DBpedia
 
@@ -36,14 +31,10 @@ eviction. Both use a 600 second request limit. Answer checks ran separately befo
 timing with a 300 second limit, and their result also qualifies the cold comparison.
 `mise run bench:billion` reproduces the run.
 
-Of the 27 queries with complete, agreeing content checks across all five engines,
-Sparkles has the lowest median on 25 warm and 27 cold. The `births-by-decade` row
-comes from a later paired run of Sparkles and QLever after the
-[decimal arithmetic change](#decimal-arithmetic-and-inline-dates), and its footnote
-gives the details. Fluree's
-warm medians are lower on `inlinks-count-2`, 3.7 against 3.9 ms, and on `place-union-1`,
-3.9 against 4.0 ms, both within 10%. This is agreement between engines, rather than an
-independent oracle. Several small-query medians and throughput rates are within 10%.
+The `births-by-decade` footnote identifies the paired Sparkles and QLever run.
+Fluree's warm medians are lower on `inlinks-count-2`, 3.7 against 3.9 ms, and on `place-union-1`,
+3.9 against 4.0 ms, both within 10%. The slice ranking uses peer agreement. It has no
+independent oracle for the whole suite. Several small-query medians and throughput rates are within 10%.
 `label-regex` is bimodal in Sparkles, near 0.65 ms or near 1.4 ms of server time in a
 given server process.
 
@@ -141,8 +132,7 @@ slice. The other three cells keep the run above. Each engine's warm cell is the 
 50 timed requests from five passes of ten requests after two warm-ups, and its cold cell
 is the median of five restarts with the store evicted from the page cache. Both engines
 return the same 80 groups with one value fingerprint. One of the five Sparkles passes ran
-at about 24 ms for all ten requests, so its 95th percentile is 25.6 ms. The earlier cells
-were 54.4 and 71.4 ms for Sparkles and 11.1 and 41.0 ms for QLever. See
+at about 24 ms for all ten requests, so its 95th percentile is 25.6 ms. See
 [Run environment](#run-environment) for the revision and sample record.
 
 § `export-1m` checks the number of returned rows only. All five returned one million
@@ -323,27 +313,17 @@ Requests for the next chunk overlap the writing of the current one. This holds u
 
 ### Cursor expression reuse controls
 
-A dedicated complete-HTTP JSON comparison over the verified 50M slice gave Sparkles
-50.2 ms and QLever 16.6 ms warm, and 68.1 and 27.6 ms cold, before the
-[decimal arithmetic change](#decimal-arithmetic-and-inline-dates). The paired forge run
-after that change is described under
-[decimal arithmetic and inline dates](#decimal-arithmetic-and-inline-dates). The [assessment record](../2026-10-25-cursor-bind-assessment-forge.json)
-retains the paired samples and settings. Its Python timer and current kernel differ from
-the retained comparative tables' hyperfine and curl contract.
+The [cursor assessment](../2026-10-25-cursor-bind-assessment-forge.json)
+used a Python timer for complete HTTP JSON responses. Its kernel and timer
+differ from the comparative tables. An independent source stream and calendar
+oracle verified all 80 groups and counts on the 50M slice. The full-data check
+preserved 171 groups without independently settling the peer disagreement.
 
-Matching pre-cache and cache builds take 1,210.9 and 164.6 ms on the full-data warm
-guard, and 1,267.1 and 214.4 ms after file-cache eviction. Automatic and forced streaming
-execution keep all 171 groups. Native query-accounted peak memory rises from about
-2.8 to 8.3 MiB. Forced eager execution takes 42.9 ms with about 52.4 MiB of query-accounted
-peak memory. These counters describe query allocations rather than process RSS.
-
-The 50M automatic guard stays near 50 ms. Conservative cache admission forgoes the
-36.7 ms shortcut that slowed cheap near-unique inputs. An independent source stream and
-calendar oracle verifies all 80 slice groups and counts. The full guard checks unchanged
-answers without independently classifying the historical minority result. Generated
-strings, IRIs and dates cover 63 scale and reuse distributions with matching checksums.
-Longer pinned checks clear the coarse flags, while small remaining costs and original
-all-thread flags stay recorded under [item 293](../../ROADMAP.md).
+On the full dataset the cache build took 164.6 ms warm and 214.4 ms after
+file-cache eviction. Automatic and forced streaming kept all 171 groups.
+Query-accounted peak memory was about 8.3 MiB. Forced eager execution took
+42.9 ms at about 52.4 MiB. These counters measure query allocations, excluding
+other process memory.
 
 ### Decimal arithmetic and inline dates
 
@@ -351,24 +331,16 @@ all-thread flags stay recorded under [item 293](../../ROADMAP.md).
 for each of the slice's 40,790 dated people. Products of a decimal and a nonzero
 integer and quotients of two integers now take one 128-bit operation, decimal results
 pack into inline ids without text, and YEAR and the other date parts read an inline
-date's fields. The [X06 Outcome](../../specs/X06-benchmark-coverage.md#decimal-arithmetic-and-inline-date-components)
+date's fields. The [benchmark coverage report](../../specs/X06-benchmark-coverage.md#decimal-arithmetic-and-inline-date-components)
 describes the profile and the tests.
 
-An internal comparison on Atlas ran the before and after Sparkles builds alone over the
-same 50M slice indexes with the complete-HTTP JSON timer of the cursor assessment. Four
-rounds gave each build 80 warm requests and 12 cold restarts after file-cache eviction.
-The baseline build took 48.9 ms warm and 64.5 ms cold, and the decimal-arithmetic build
-took 4.7 and 29.8 ms, with the same 80 groups and counts. The record also keeps a QLever
-run on the same host, which is not a published ranking.
-
-A paired run on Forge then measured the decimal-arithmetic build against QLever 0.5.48
+A paired run on Forge measured the decimal-arithmetic build against QLever 0.5.48
 over freshly loaded stores of the same slice. Each engine ran alone, in alternating order,
 and no other build or benchmark ran on the host. The complete-HTTP timer of the cursor
 assessment ran 20 rounds. In each round every engine took three cold requests, each after
 a restart with the store evicted from the page cache, and then one warm process with three
 untimed and 20 timed requests. Sparkles took 3.9 ms warm and 27.5 ms cold, against 17.2
-and 29.3 ms for QLever, over 400 warm requests and 60 cold restarts each. The same
-contract gave Sparkles 50.2 and 68.1 ms before the change. Every request returned the same
+and 29.3 ms for QLever, over 400 warm requests and 60 cold restarts each. Every request returned the same
 80 groups and counts. The cold medians differ by 6%, which is inside the ten-percent tie
 band, and the cold requests of QLever range from 17 to 62 ms. The hyperfine and curl timer
 of the comparative tables gives 7.1 ms warm and 37.8 ms cold for Sparkles, against 13.5
@@ -379,15 +351,12 @@ took 15.4 ms for the whole process, and one of the five hyperfine passes took ab
 for each request. The medians above include these processes. Such a process answered the
 query as an automatic cursor that evaluated its BIND on one thread. Sparkles now maps
 expensive cursor batches over its query pool and runs each text in whichever of its eager
-and cursor modes has been faster. In twelve rounds of the same complete-HTTP timer on
-Forge, the pre-placement build took 4.73 ms warm with three processes at 13 to 15 ms, and
-the hybrid-placement build took 4.77 ms with every process under 5 ms, against 16.78 ms
-for QLever. The cold medians were 28.7, 26.3 and 35.1 ms.
+and cursor modes has been faster. In twelve rounds with the same timer on
+Forge, the hybrid-placement build took 4.77 ms warm with every process under
+5 ms, against 16.78 ms for QLever. Cold medians were 26.3 and 35.1 ms.
 
-On Forge, the full 1.24-billion-triple store took 161.7 ms warm and 229.0 ms cold on the
-baseline build, against 58.9 and 109.5 ms with decimal arithmetic and inline dates, and
-both kept all 171 groups. The change adds no state, so inputs with many distinct values
-pay no new cost.
+On the full Forge store the decimal-arithmetic build took 58.9 ms warm and
+109.5 ms cold and returned all 171 groups.
 
 ## Run environment
 
@@ -396,6 +365,6 @@ pay no new cost.
 | DBpedia 50M slice comparison | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-20 over 2026-10-19 stores | [2026-10-23-dbpedia-50m-forge.json](../2026-10-23-dbpedia-50m-forge.json) |
 | DBpedia 1.24B full comparison | `forge` (14 GiB systemd scope, no swap) | 2026-10-03 to 2026-10-09 | Summary tables above |
 | Cursor expression reuse controls | `forge` | Pre-decimal complete-HTTP JSON assessment, 2026-10-25 | [2026-10-25-cursor-bind-assessment-forge.json](../2026-10-25-cursor-bind-assessment-forge.json) |
-| Decimal arithmetic internal A/B (50M and 1.24B) | `atlas` (Intel Core i5-13500) and `forge` | Baseline `4196fb84` vs decimal-arithmetic `249f5f35`, 2026-10-30 | [2026-10-30-births-decimal-atlas.json](../2026-10-30-births-decimal-atlas.json) |
+| Decimal arithmetic (50M and 1.24B) | `atlas` (Intel Core i5-13500) and `forge` | Decimal arithmetic `249f5f35`, 2026-10-30 | [2026-10-30-births-decimal-atlas.json](../2026-10-30-births-decimal-atlas.json) |
 | Paired `births-by-decade` recheck (50M) | `forge` | Sparkles `1acdc38a` vs QLever 0.5.48, 2026-10-31 | [record.json](runs/2026-10-31-births-by-decade-forge/record.json) |
-| Hybrid placement `births-by-decade` follow-up (50M) | `forge` | Pre-placement `4bd70845` vs hybrid-placement `bf2b473c` vs QLever, 2026-11-02 | [2026-11-02-hybrid-placement-forge](../bsbm/runs/2026-11-02-hybrid-placement-forge/README.md#final-measurements) |
+| Hybrid placement `births-by-decade` follow-up (50M) | `forge` | Hybrid placement `bf2b473c` vs QLever, 2026-11-02 | [2026-11-02-hybrid-placement-forge](../bsbm/runs/2026-11-02-hybrid-placement-forge/README.md#final-measurements) |

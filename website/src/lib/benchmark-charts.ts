@@ -1713,7 +1713,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: `ELK and ROBOT comparisons ran on forge. Horn, incremental DL and restart runs used atlas. In the separate Phase 8 reference sweep at d8c62b212, ${dlData.phase8.complete} of ${dlData.phase8.inputs} inputs completed. Taxonomy agreement was ${dlData.phase8.koncludeExact} with Konclude and ${dlData.phase8.hermitExact} with HermiT. That sweep recorded ${dlData.phase8.partial} partial results, one timeout and two parse refusals.`,
+    footnote: `ELK and ROBOT comparisons ran on forge. Horn, incremental DL and restart runs used atlas. In the separate held-out and final reference sweep at d8c62b212, ${dlData.phase8.complete} of ${dlData.phase8.inputs} inputs completed. Taxonomy agreement was ${dlData.phase8.koncludeExact} with Konclude and ${dlData.phase8.hermitExact} with HermiT. That sweep recorded ${dlData.phase8.partial} partial results, one timeout and two parse refusals.`,
   };
 }
 

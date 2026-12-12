@@ -1070,7 +1070,7 @@ All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, pa
 p50 rose by 2.4% to 3.8% for commits without messages and fell by 24.3% for annotated
 literal inserts. The newer build includes intervening engine changes. Item 1490 tracks
 isolating and recovering the measured costs. Every receipt matched the reopened history,
-and the [writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+and the [writes results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
 record the full measurements.
 
 [Item 455](../../ROADMAP.md) tracks the remaining work. The plan above replaced

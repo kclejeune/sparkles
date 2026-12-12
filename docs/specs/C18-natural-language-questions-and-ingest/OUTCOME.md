@@ -1485,7 +1485,7 @@ and a UNION under one named GRAPH from 42 ms to 0.08 ms, and a table outside a
 `GRAPH ?g` that holds a UNION from 522 ms to 0.41 ms. Every round gave the same ratio
 within 0.0002, and the answers were the same. The reader's union without a table on its
 graphs, which the earlier rewrite already moved, took 0.15 ms on both builds. The
-[natural-language results](../../benchmarks/natural-language/RESULTS.md#values-tables-in-the-memory-readers-unions)
+[natural-language results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/natural-language/RESULTS.md#values-tables-in-the-memory-readers-unions)
 give the queries and the build.
 
 **Item 15: multimodal ingestion, more transcript adapters and CSV entity linking.**
@@ -1913,7 +1913,7 @@ whole phase with one store and one model configuration, up to `--jobs` questions
 once, and the Anthropic runner uses it with exact per-case cost holds. Caches then stay
 warm across a phase's questions, which lowers latency but leaves the answers unchanged.
 The
-[results](../../benchmarks/natural-language/RESULTS.md#ask-grounding-from-predicate-use)
+[results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/natural-language/RESULTS.md#ask-grounding-from-predicate-use)
 give the secondary scores and the [paid
 record](../../benchmarks/2026-11-01-ask-hillclimb-paid.json) gives the per-case results,
 costs and source digests.

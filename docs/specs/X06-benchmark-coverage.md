@@ -1797,7 +1797,7 @@ The matched-compiler Namespace comparison of
 `aaa6f015d813816e1572a1fd2d021caae570b0cf` returned identical sorted TSV answers
 for all 30 queries at 100,000 generated people. No median server-execution or
 client-wall ratio reached 1.10. The
-[qualified report and immutable run record](../benchmarks/synthetic/RESULTS.md#horn-classification-and-kept-frame-screen-leads)
+[qualified report and immutable run record](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#horn-classification-and-kept-frame-screen-leads)
 retain the exact binaries, compiler identities, four A,B,B,A rounds and samples.
 
 Eight queries have a higher median in at least one measure, led by
@@ -1827,7 +1827,7 @@ The matched `5a7e4238` to `adc2dcbe` integration screen initially flagged `minus
 `star-lookup` and `values-star` on Namespace. A longer rerun brought every change below
 10%, and a quiet pinned Intel control measured −0.7%, −0.3% and +2.8% in server
 execution. Client time stayed within 0.8%. All answers agree, with matching compilers
-and exact retained binary hashes. The [qualified result and immutable samples](../benchmarks/synthetic/RESULTS.md#short-query-integration-control)
+and exact retained binary hashes. The [qualified result and immutable samples](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#short-query-integration-control)
 keep these internal comparisons separate from cross-engine tables.
 
 Item 328 retains the accepted `values-star` drift of about 0.4 microseconds. Recheck
@@ -1846,7 +1846,7 @@ took 1.9% more, about 0.3 microseconds. The spread between server processes of o
 is larger than either change. Five of the six control queries move by at most 5.5% in
 both directions, and `star-join` is about 8% faster in both builds. The flagged batch is not slower on forge, so no per-request lookup change
 was needed. Item 328 keeps the small accepted drift of this query. The
-[qualified result and immutable samples](../benchmarks/synthetic/RESULTS.md#short-query-check-of-the-startup-and-credential-changes)
+[qualified result and immutable samples](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#short-query-check-of-the-startup-and-credential-changes)
 keep the comparison separate from cross-engine tables.
 
 ### Standard capability integration screen
@@ -2024,7 +2024,7 @@ the fix answered `expr-bind-group` as a cursor from its fifth request on, while 
 servers of a build of main answered it eagerly in one A/B on atlas. The fix ran it at
 0.620 of main on atlas and 0.852 on Namespace, with the 30 queries of the screen at a
 geometric mean of 0.956. The
-[synthetic results](../benchmarks/synthetic/RESULTS.md#execution-mode-of-quick-texts-in-fresh-servers)
+[synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#execution-mode-of-quick-texts-in-fresh-servers)
 give the measurements. Item 708 looks for the cold cost of the first query after 454.
 
 ### Request placement under concurrent load
@@ -2334,7 +2334,7 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 452, the benchmark gates an
 
 The matched `765fc956` and `6e696f22` comparison preserves the Namespace screen and
 rerun separately from both source orders and the same-baseline tiny control on forge.
-The [manual report](../benchmarks/synthetic/RESULTS.md#retained-memory-and-optional-feature-comparison)
+The [manual report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#retained-memory-and-optional-feature-comparison)
 retains the surviving flag, complete execution and HTTP-wall statistics, reference
 answer limits and process spreads. Item 759 covers every positive and tiny lead,
 without replacing earlier follow-ups or establishing a cost’s cause. Item 760 covers
