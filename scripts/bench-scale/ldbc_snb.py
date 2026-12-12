@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 LDBC_R2_BASE = "https://datasets.ldbcouncil.org/bi-pre-audit"
 LDBC_PARAMS_URL = "https://datasets.ldbcouncil.org/snb-bi/ldbc-snb-bi-parameters-sf1-to-sf30000.zip"

@@ -18,7 +18,7 @@ if str(SCALE_DIR) not in sys.path:
     sys.path.insert(0, str(SCALE_DIR))
 
 import bench_scale  # noqa: E402
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 import ldbc_snb  # noqa: E402
 import osm_rdf  # noqa: E402
 import scale_classic  # noqa: E402

@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 CLASSIC_SUITES = ("watdiv", "sp2b", "bsbm-explore", "bsbm-bi")
 

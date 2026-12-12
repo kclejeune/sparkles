@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 UNIPROT_RDF_BASE = "https://ftp.uniprot.org/pub/databases/uniprot/current_release/rdf"
 UNIPROT_META4_URL = f"{UNIPROT_RDF_BASE}/RELEASE.meta4"

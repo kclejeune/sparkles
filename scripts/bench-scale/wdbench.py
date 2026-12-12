@@ -23,7 +23,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 WIKIDATA_TRUTHY_URL = "https://dumps.wikimedia.org/wikidatawiki/entities/latest-truthy.nt.bz2"
 WDBENCH_FIGSHARE_URL = "https://figshare.com/s/50b7544ad6b1f51de060"

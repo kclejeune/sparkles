@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 YAGO45_BASE = "https://yago-knowledge.org/data/yago4.5"
 YAGO45_URLS = {

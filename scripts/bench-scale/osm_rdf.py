@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import bench_scale_common as common  # noqa: E402
 
 GEOFABRIK_BASE = "https://download.geofabrik.de"
 PREBUILT_PLANET_URL = "https://osm2rdf.cs.uni-freiburg.de/ttl/planet.osm.ttl.bz2"
