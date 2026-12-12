@@ -81,11 +81,7 @@ garbage collection failures, stale reviews and exhausted token budgets.
 Check [delivery history](../API.md#notifications) for each webhook, ntfy or
 email channel separately. Each has its own retry queue.
 
-![The Notifications section of the Server page showing ntfy and webhook channels, event routes, active conditions and recent deliveries](../images/notifications-settings.png)
-
 Entity and subtree watches monitor ontology edits and batch verified email digests through `watchers` channels alongside the in-app Watches feed ([API.md](../API.md#watches)).
-
-![The Watches page with a subtree watch on Professor expanded to list the commits that modified watched terms](../images/watches.png)
 
 ### Memory and resource limits
 

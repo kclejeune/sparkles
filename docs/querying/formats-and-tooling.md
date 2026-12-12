@@ -57,7 +57,7 @@ The linter checks for undefined or unused prefixes, unused or unbound variables,
 
 In the web UI, the Pattern pane stays synchronized beside the formatted SPARQL text editor so graph patterns, optional blocks, and filters can be inspected and edited visually ([Explore and query guide](../visualization/explore-and-query.md#query-page)).
 
-![The SPARQL query editor beside the Pattern pane showing variable nodes, triple edges, an optional dashed hull, a filter chip, a locked BIND block and result rows](../images/pattern.png)
+[Read the pattern alongside the query and its results](../visualization/explore-and-query.md#query-page).
 
 ## Query frontends beyond SPARQL
 

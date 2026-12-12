@@ -41,8 +41,6 @@ The evaluation suites also pass with `execution=streaming`. See [conformance tes
 
 A per-query cache reuses results of pure, single-variable `BIND` expressions across cursor batches within the memory budget. See [supported formats](formats-and-tooling.md#rdf-12-and-result-formats) for graph and result serialization.
 
-![SPARQL query editor with a grouped SELECT query, timings, and tabular results](../images/query.png)
-
 ### Aggregate errors
 
 When an argument to `MIN`, `MAX`, `AVG`, or `GROUP_CONCAT` evaluates to an error (such as an unbound `OPTIONAL` variable), Sparkles follows one of three modes, defaulting to `jena`. Under all modes, an error makes `SUM`, `AVG`, and `GROUP_CONCAT` unbound, while `COUNT` and `SAMPLE` ignore errors.

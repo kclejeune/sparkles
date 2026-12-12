@@ -30,8 +30,6 @@ Named shapes graphs passed on the profile string are tracked for staleness, and 
 
 The default `shex` feature enables [ShEx 2.2 validation](../specs/G02-shex/SPEC.md) across ShExC, ShExJ, and ShExR in any supported RDF syntax. It supports `EXTENDS`, `ABSTRACT`, `EXTERNAL`, annotations, Test semantic actions, and inline, `--load-dir`, or outbound-policy HTTP imports ([API.md](../API.md#shex-validation)). Compact and JSON shape maps evaluate `{FOCUS p o}` and budgeted `SPARQL` selectors (without `SERVICE`) using stratified greatest-fixed-point typing for recursion and negation. Validation is exposed via `POST /{ds}/shex` (JSON, ShapeMap JSON, compact, or text) and `sparkles shex validate|parse` with Jena-compatible flags.
 
-![The dataset Validate panel running a ShEx schema and shape map against the default graph with nonconformant node details beside OWL 2 RL consistency checks](../images/validate.png)
-
 ## Write-time validation
 
 SHACL and ShEx write guards validate the candidate state a write would commit. Configure local databases with `sparkles settings validation status|set|disable` ([local CLI examples](../USAGE.md#managing-the-write-time-guard)) or configure server guards via [the validation API](../API.md#write-time-validation) and `serve --validate`. Both guards may run together, each carrying its own mode and baseline while preserving configuration order in combined reports.

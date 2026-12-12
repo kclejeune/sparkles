@@ -97,7 +97,7 @@ a second title and repeat the query.
 defines a teacher as a person who teaches a course. The asserted tree lists
 `Professor` under `Employee`. The classifier also places it under `Teacher`.
 
-![The asserted tree places Professor under Employee. The inferred tree also places Professor under Teacher.](docs/images/ontology-inferred.png)
+![Diff highlights Professor under Employee and Teacher. The frame shows the restriction that every professor teaches a course.](docs/images/ontology-diff.png)
 
 With the [web UI](docs/visualization/README.md#web-ui) built, open
 <http://localhost:3030/ui/> and select an ontology dataset. In the

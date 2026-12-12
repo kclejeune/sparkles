@@ -548,8 +548,9 @@ The `--validate` file uses the `PUT /$/validation/{ds}` request format.
 Shape and schema paths in `source` resolve relative to that file.
 With `--validate NAME=FILE`, a failed `reject` check stops startup. On success,
 the guard also checks subsequent writes. With `--validate NAME`, the server logs
-violations of an existing guard and continues startup. Writes that touch the
-offending data must resolve the violation.
+violations of an existing guard and continues startup. Subsequent writes follow the
+stored mode and baseline. A warning allows the write. A reject guard with a
+grandfather baseline can retain existing violations.
 
 #### Logging and metrics
 
@@ -3082,8 +3083,6 @@ Below it, the recent deliveries and the conditions that were notified are listed
 the configuration panel edits every field with its source and lock, as the Models
 section does for the model configuration.
 
-![The Notifications section of the server page with three channels, their routes and recent deliveries](images/notifications-settings.png)
-
 A webhook receives the notification as a JSON body. With `signingSecret`, the request
 carries the `webhook-id`, `webhook-timestamp` and `webhook-signature` headers of
 Standard Webhooks, and the libraries of that specification verify them. A webhook URL
@@ -4063,8 +4062,6 @@ triangles, and the colour channel WCC components, label propagation, Louvain and
 communities. These lenses run the [graph algorithms](#graph-algorithms) without writing
 anything back.
 
-![Explore with nodes sized by PageRank and coloured by Leiden communities](images/explore-algo-lenses.png)
-
 Each algorithm lens has a **scope**.
 
 * **drawn graph** runs over the drawn nodes and the edges among them, as one
@@ -4106,8 +4103,6 @@ that button has focus. The panel shows a derivation tree of the edge from
 such as rdfs9 or cax-sco, and each leaf names the graph that asserts it. A premise that
 appears twice is shown in full once and marked "as above" after that, and a subtree cut at
 the depth limit has an **Expand** button that asks for its own tree.
-
-![Explore with the Why panel explaining an inferred type by two subclass steps, with the premises highlighted on the graph](images/explore-why.png)
 
 **Show on graph** draws every premise of the tree on the canvas and highlights them with
 the explained edge, so the chain that produced the edge can be followed on the picture.

@@ -16,8 +16,6 @@ description: OWL 2 axiom model, functional and Manchester syntax, concurrent EL,
 
 OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into triples across loaders, `LOAD`, and Graph Store writes. The W3C OWL 2 suite has [five known data differences](../../crates/sparkles-owl/tests/w3c_owl_known.txt). `sparkles_owl::manchester` (`POST /$/ontology/{ds}/parse`, CLI, bindings, MCP) parses Manchester expressions and one-line axioms against prefixes, local names, and labels ([API.md](../API.md#ontology), [ontology API design](../specs/F21-ontology-api.md)).
 
-![Ontology editor with the class tree and Manchester-syntax frame of Professor](../images/ontology-editor.png)
-
 ## OWL 2 classification
 
 `sparkles_owl::classify` (`ds.ontology().classify()`, `POST /$/ontology/{ds}/classify`, `sparkles ontology classify`, bindings, and MCP `ontology_classify`) computes named-class taxonomies, equivalences, unsatisfiable classes, and consistency across three tiers ([classification design](../specs/F24-owl-classification/SPEC.md#outcome)).
@@ -141,7 +139,7 @@ properties, individuals and types. A restart restores only the class taxonomy.
 
 Persistent datasets and branches save kept slots in checksummed `SPKCLSF` v1 files for on-demand restart reload. Large ontologies such as SNOMED CT run as durable `classify` server jobs with lease renewal, and `PUT /$/ontology/{ds}/auto` debounces automatic classification after commits without reclassifying its own taxonomy writes ([API: Automatic classification](../API.md#automatic-classification)).
 
-![Ontology editor showing asserted and classifier-inferred class trees side by side](../images/ontology-inferred.png)
+[Compare the asserted and inferred hierarchy in Diff](../visualization/ontology-workbench.md#ontology-editor).
 
 ## DL Query and ROBOT commands
 

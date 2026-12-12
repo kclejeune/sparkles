@@ -34,7 +34,7 @@ Named snapshots pin commits across compaction with optional expiry, schedules, a
 
 The web UI time slider steps queries across retained commits and highlights added or removed rows in compare mode ([USAGE.md](../USAGE.md#the-time-slider)).
 
-![The query page with the time slider in compare mode, marking one team membership as added and one as removed between two retained commits](../images/time-slider.png)
+[Compare two team memberships in Query history](../visualization/README.md#did-lea-join-payments).
 
 ## Diffs, change feeds and history queries
 
@@ -44,8 +44,6 @@ The web UI time slider steps queries across retained commits and highlights adde
 | Timelines and query diffs | `GET /$/commits/{ds}/timeline` buckets commit activity, and `POST /{ds}/sparql/diff` compares `SELECT` results across two states using 128-bit row hashes within query memory budgets ([API.md](../API.md#comparing-a-query-between-two-states)). |
 | Change feed | `GET /{ds}/changes` and `Store::changes` stream commits as JSON or per-commit RDF Patch in bounded pages with long-polling (`wait=`) and SSE resume via `Last-Event-ID`. |
 | History queries | `SERVICE hist:changes`, `GET /{ds}/history`, and `sparkles history` query quad additions and removals with commit metadata, matching RDF 1.2 reifiers over an off-commit-path S/P/O/G change log that survives compaction and enforces access grants ([API.md](../API.md#history-queries)). |
-
-![The diff graph of one commit, drawing a new employee, a new job title and a move to Los Angeles in green and the removed job title, home city and acquaintance as dashed red ghosts](../images/diff-graph.png)
 
 Per-entity history views page the commits that touched a resource, expand individual diffs, and offer single-commit revert controls for branch writers.
 

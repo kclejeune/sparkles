@@ -39,17 +39,13 @@ flowchart TD
 
 The server supports Ollama, OpenAI-compatible, and Anthropic providers configured with named secrets and ordered role lists via `--model-config` and `/$/models` ([API.md](../API.md#model-providers)). Anthropic enables prompt caching by default on system text, grounding, repair prefixes, and vocabularies with separate cache accounting; OpenAI prompt caching sends repairs as follow-up turns.
 
-![Server Models configuration form showing a reorderable allowlist of three models and typed per-model token, temperature, timeout, structured-output and pricing cards](../images/models-settings.png)
-
 Ask balances common and question-matched schema budget, links mentions using popularity, kind hints, and sampled predicates, supplies undeclared standard prefixes, and checks drafts before running. Four repair switches (`explore` default on, plus `shapeCheck`, `drafts`, and `typeHints`) control repair and multi-draft voting ([repair results](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating to stronger roles only on verified signals (`why_empty`, failed repairs, errors, or **Try harder**). `assistant.json` (`/$/assistant/{ds}`) governs egress, budgets, deadlines, and thread retention in `/$/asks/{ds}`.
 
-![The Ask page showing a grounded answer alongside its checked SPARQL query, result rows, first cited row and quoted memory sources](../images/ask-answer.png)
+[Check an answer against its cited rows](../visualization/README.md#who-is-on-the-payments-team).
 
 ### The Ask thread
 
 The web UI embeds one Ask thread at `/ui/ask` and as a `Shift+A` drawer beside any page ([Ask layout](../specs/C18-natural-language-questions-and-ingest/SPEC.md#61-where-it-lives)). Pages attach active resources or queries as `about` chips, and turns show cited answers, expandable SPARQL, result views, live step progress, **Stop**, follow-ups, feedback, and grant-checked **History** ([API.md](../API.md#ask-history)).
-
-![The Ask drawer docked beside the Query page while it works, showing Summarizing after the query results have arrived, with Stop beside the field](../images/ask-steps.png)
 
 ### Ask stage diagnostics
 
@@ -91,8 +87,6 @@ For [HTTP MCP](../USAGE.md#over-http), select the `memory` profile, enable
 | Cited fact writes and review | `assert_facts` and `POST /{ds}/facts` store one named graph per source/session with RDF 1.2 PROV-O reifiers, quotes, idempotency, and supersession. `memory.json` separates unreviewed facts from `reviewedOnly` Ask. | [API.md](../API.md#memory-writes) |
 | Coding-agent sync and briefs | The `import`, `sync` and `setup` subcommands of `sparkles memory` support Claude Code, Codex, Gemini CLI, Cursor, and Copilot files and optional session episodes with redaction and line-span quotes. `sparkles memory brief` outputs ranked, cited briefs. | [USAGE.md](../USAGE.md#agent-memory) |
 | Consolidation and scratch TTL | Consolidation promotes corroborated facts and flags conflicts; retention prunes reviewed graphs, `recall` applies recency decay, and idle scratch branches expire under `memory.scratchBranches.ttl`. | [API.md](../API.md#memory-maintenance) |
-
-![The Memory page showing fact, agent, source and branch counts over a search with fact cards displaying review status, confidence, provenance, quotes and a conflict indicator](../images/memory.png)
 
 Review-inbox counts appear in metrics, UI badges, briefs and `sparkles://{ds}/memory/review`.
 

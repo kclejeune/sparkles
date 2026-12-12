@@ -46,9 +46,7 @@ Rule bodies of three or more atoms use sampled planning when cheaper than static
 | OWL 2 QL rewriting | `owl-ql` rewrites queries with PerfectRef against OWL 2 QL axioms (including reflexive properties, `owl:Thing` left-hand inclusions, and datatype existentials) over named input graphs, falling back to a QL demand program past `budget.maxUnion` ([API.md](../API.md#owl-2-ql-rewriting)). |
 | Hybrid rules | `@hybrid jena .` splits nested backward rules for query-time evaluation ([hybrid rules](../specs/F17-query-time-reasoning.md#52-hybrid-rules)). |
 
-Select modes via HTTP `reasoning`, CLI `--reasoning`, MCP, Rust `ReasoningMode`, or the web UI query **Options** menu. Reasoning reserves memory from the server query pool, and demand tables cache across unrelated commits within `--derived-table-cache-mb` (default 256 MiB, 64 MiB under `--memory-profile small`, `0` disables).
-
-![Query page Options menu with Demand RDFS reasoning and a 322-derived-facts badge](../images/query-reasoning.png)
+Select modes via HTTP `reasoning`, CLI `--reasoning`, MCP, Rust `ReasoningMode`, or the [reasoning selector in Query](../visualization/explore-and-query.md#check-what-reasoning-contributes). Reasoning reserves memory from the server query pool, and demand tables cache across unrelated commits within `--derived-table-cache-mb` (default 256 MiB, 64 MiB under `--memory-profile small`, `0` disables).
 
 Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([Datalog syntax](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally. The limit of inferred triples does not count relation facts, which have a bound of four for each triple of the limit and are charged to the run's memory. Query-time reasoning's `maxDerived` counts relation facts with the triples.
 
@@ -66,8 +64,6 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 | Why and why-not | `POST /$/reason/{ds}/explain` (plus CLI, Rust, MCP, bindings, and UI Explore) returns derivation trees across materialized, RDFS-on-read, and demand modes ([API.md](../API.md#explanations), [explanation semantics](../specs/F18-explanations-and-entailment-diffs.md#outcome)). `mode: "whyNot"` lists blocked rules and missing-fact hypotheses. |
 | Entailment diffs and justifications | Compares commits or branches under one rule program (including write and merge previews; [API.md](../API.md#entailment-diffs)) and computes minimal justifications for inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)). |
 | Opt-in witnesses | `ReasonOptions::witnesses` maintains bounded minimal input-quad witnesses in memory. Witnesses stay off by default because bound 8 adds ~10× runtime for RDFS and ~40× for OWL 2 RL on LUBM(10) ([results](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)). |
-
-![Resource explorer Why panel explaining Alice's inferred Person type and highlighting premises](../images/explore-why.png)
 
 ## Configuration and usage
 
