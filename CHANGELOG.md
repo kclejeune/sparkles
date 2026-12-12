@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Replication design, classification and query execution
+
+- Item 280 settled the [replication design](docs/specs/F10-replication.md#13-replication-and-high-availability-design)
+  for a single writer, mutual TLS enrollment, family captures and continuous archiving.
+  It specifies synchronous quorum, epoch fencing on both sides, read routing,
+  auxiliary indexes, encrypted data, paused jobs and Kubernetes deployment.
+  Item 66 retains the implementation and seven verification gates.
+- Item 793 compared incremental OWL 2 EL classification with ELK 0.6.0 across
+  [300 pinned cases](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+  on Atlas. Item 1725 checked the [incremental classifier and same-tier rebuilds](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+  for item 753 on the same host.
+- Item 1105 made admission use the [cursor's merge key check](docs/specs/X14-unified-executor/SPEC.md#one-join-kernel-library)
+  for OPTIONAL. A concatenated UNION supplies no merge order.
+- Item 570 enabled eligible single-key merge OPTIONAL conditions with EXISTS
+  in automatic execution. On [Forge](docs/benchmarks/memory/RESULTS.md#automatic-exists),
+  the forced streaming to eager time ratio stayed below 1.10 in every round
+  for `knows-fail`, `knows-exists` and `knows-mixed`.
+
 ### SROIQ(D) tableau and coalesced inverse-aware guarded bounds
 
 The Horn bounds tableau (`classify::bounds::tableau`) now covers SROIQ(D) with nominals
