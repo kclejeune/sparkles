@@ -497,6 +497,5 @@ file, medians of 3 runs:
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
 
 <!-- Immutable run records link to these historical fragments. -->
-<a id="charged-distinct-buffers"></a>
 
-[Original analysis for archived runs](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/memory/RESULTS.md).
+Archived analysis · <a id="charged-distinct-buffers"></a>[Memory used by DISTINCT](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/memory/RESULTS.md#charged-distinct-buffers)

@@ -82,7 +82,7 @@ OWL classification and validation limits live in [OWL 2 classification](owl-clas
 | Datalog | Rule heads cannot introduce existential variables. Standalone `?-` queries and proofs for generalized facts are unsupported. A program cannot add its own relations alongside an included OWL rule set. |
 | Incremental materialization | Derived facts go to `urn:x-sparkles:inferred`. Compaction without history forces full recomputation. After fallback, `peakBytes` can omit a higher peak reached during the abandoned incremental update. |
 | OWL 2 QL | The next query rechecks an edited ontology. Rewriting cannot factor hierarchies into `VALUES` with reflexive properties, left-hand `owl:Thing` inclusions or datatype existentials. |
-| Demand derivation | `auto` selects by freshness alone. Demand mode rejects `DESCRIBE` and lacks incremental views. With universal rules, each commit invalidates the demand cache. |
+| Demand derivation | [Automatic reasoning](../API.md#query-time-reasoning) checks compatibility and access without comparing execution costs. Demand mode rejects `DESCRIBE` and lacks incremental views. With universal rules, each commit invalidates the demand cache. |
 | Explanations | Inferred visibility does not follow provenance. Query cells lack **Why?** and `why_empty` omits unbound targets. Witnesses rebuild on reload and may truncate for non-plain lists and some rules. |
 
 ## Roadmap

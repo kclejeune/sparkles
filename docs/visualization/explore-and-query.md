@@ -26,8 +26,10 @@ Run the same read twice against the same snapshot. Choose **Off** beside
 profile and run again. An extra row can reflect a rule, even though nobody
 inserted a triple.
 
-- **Materialized** reads stored inferences. **Auto** uses a fresh materialization
-  when available and otherwise derives facts on demand.
+- **Materialized** reads stored inferences. **Auto** checks the profile,
+  rules, input graphs and read permissions. By default it uses compatible,
+  fresh inferences where they answer the query and derives the rest on demand.
+  The dataset can explicitly allow stale results.
 - **Dataset default** follows the dataset’s setting. Updates have no reasoning selector.
 - **Explain** shows the plan without executing the query. For an OWL 2 QL
   rewrite, open **QL Rewrite Inspector** and check which axioms fell outside

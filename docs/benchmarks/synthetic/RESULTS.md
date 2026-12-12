@@ -433,13 +433,12 @@ threads and at 10.5M triples on `minus` and `not-exists`.
 | Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
 
 <!-- Immutable run records link to these historical fragments. -->
-<a id="horn-classification-and-kept-frame-screen-leads"></a>
-<a id="isolated-confirmation-of-fbe62c12-against-5369883f"></a>
-<a id="isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f"></a>
-<a id="leaf-cursors"></a>
-<a id="matrix-flags-at-batches-49-and-50"></a>
-<a id="pinned-checks-and-drift-at-batch-37"></a>
-<a id="streamed-response-hand-off-on-atlas"></a>
-<a id="sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12"></a>
 
-[Original analysis for archived runs](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md).
+Archived analysis · <a id="horn-classification-and-kept-frame-screen-leads"></a>[Horn classification](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#horn-classification-and-kept-frame-screen-leads) ·
+<a id="isolated-confirmation-of-fbe62c12-against-5369883f"></a>[Isolated timings](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f) ·
+<a id="isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f"></a>[Cursor reuse](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f) ·
+<a id="leaf-cursors"></a>[Leaf cursors](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#leaf-cursors) ·
+<a id="matrix-flags-at-batches-49-and-50"></a>[Flagged queries](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#matrix-flags-at-batches-49-and-50) ·
+<a id="pinned-checks-and-drift-at-batch-37"></a>[Timing drift](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#pinned-checks-and-drift-at-batch-37) ·
+<a id="streamed-response-hand-off-on-atlas"></a>[Response streaming](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas) ·
+<a id="sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12"></a>[Short queries and concurrency](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12)

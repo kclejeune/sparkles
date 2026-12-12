@@ -26,8 +26,10 @@ relationships people entered. **Inferred** puts the classified tree beside them.
 
 In the university example, **Professor** has the explicit parent **Employee**
 and a restriction that every professor teaches some course. The classifier
-also places **Professor** under **Teacher**. Select **Why?** beside the inferred
-parent to request a justification.
+also places **Professor** under **Teacher**. Open **Teacher** and compare its definition
+with the restrictions on **Professor**. A teacher is a person who teaches
+some course. Every employee is a person, and every professor meets the
+teaching requirement.
 
 ![The Diff view marks Professor under Employee and Teacher. Its frame lists the explicit restriction and both inferred direct parents.](../images/ontology-diff.png)
 
@@ -61,7 +63,11 @@ Search for a term in **Browse** and open its definition, synonyms, mappings and
 position in the hierarchy. Class frames use kept classification. A property
 or individual can also show fresh materialized RDFS or OWL RL facts.
 
-With write access, press `E` to edit on a session branch. Choose **Preview change**
+Press `E` to edit on the current branch. On writable `main`, a commit goes
+straight to `main`. To isolate the edit, choose **Start session** first and
+check the branch name before editing. Protected `main` requires a session.
+
+Choose **Preview change**
 and compare the removed definition with its replacement. Expanding the RDF
 changes shows why a single edit can affect several triples.
 
@@ -77,7 +83,7 @@ The **Thesaurus** editor (`/ui/workbench/thesaurus`) manages SKOS concept scheme
 
 **SHACL shapes** (`/ui/workbench/shapes`) edits node and property shapes on a selected branch and shapes graph, covering Core targets, SHACL 1.2 lists, logical constraints, and recursive paths (up to 64 levels). Local drafts keep 30 undo/redo states, **Preview commit** pins up to 50 changed triples to the source commit, and debounced sample validation checks up to 100 targets (5 s server deadline). Graphs cap at 5,000 triples and 2 MiB, preserving unrecognized RDF under **Additional RDF**.
 
-![The Employer property shape selected beside its path and constraints.](../images/shape-editor.png)
+![The Employer shape shows the path from worksFor to organization beside Targets.](../images/shape-editor.png)
 
 ## Nested forms, lists and alternatives
 
@@ -93,7 +99,7 @@ SHACL editing forms open from Explore's **Edit** button or `/datasets/{name}/edi
 |---|---|
 | Forms | Forms support up to 500 targets without a separate SHACL heap cap. They exclude ShEx, graph-reading target filters, blank graph names and lists of blank nodes. |
 | Nested forms | Complex nested paths and node-level `sh:or` or `sh:xone` subforms are unsupported. |
-| Ontology editor | The browser stores the IRI policy locally. Rename skips triple terms. Inferred frames show up to 1,000 rows per part and omit property and individual entailments and explanation links. |
+| Ontology editor | The browser stores the IRI policy locally. Rename skips triple terms. Inferred frames show up to 1,000 rows per part and omit property and individual entailments. **Why?** looks for a triple derivation. It can return no proof for a classified parent. |
 | DL Query | Queries outside OWL 2 EL copy the ontology into memory. |
 | Thesaurus | The editor shows up to 2,000 narrower concepts, 5,000 roots and 100 search hits. Cross-dataset mappings display local IRIs. |
 | SKOS edits | The editor cannot change `skosxl:labelRelation`. Notes and members are read-only across multiple graphs. Installing a SKOS guard replaces any existing guard. |

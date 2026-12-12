@@ -222,8 +222,8 @@ not ranked. The `geo-box` row is the median of 11 warm requests with the
 
 Sparkles is faster than QLever on all 29 queries that both rank. `place-union-1` is within
 10%. Under 16 clients it serves 1,517 `entity-facts-1` requests per second against
-QLever's 1,064, and 830 `place-births-1` requests per second against 231. Fluree is slower
-on the four warm queries it completed.
+QLever's 1,064, and 830 `place-births-1` requests per second against 231. Fluree recorded higher times
+on four warm queries. Three qualify for ranking. Its `births-by-decade` answer differed.
 
 | query (cold) | sparkles (ms) | qlever (ms) | fluree (ms) |
 |---|---:|---:|---:|
@@ -259,9 +259,11 @@ on the four warm queries it completed.
 | sameas-subjects | **9.4** | 38.2 | 772.8 |
 | top-linked | **938.8** | 6538.4 | 57624.6 |
 
-Cold, Sparkles is faster than QLever on 29 of 31 queries. QLever wins
+Sparkles recorded lower cold times on 29 of 31 queries, including two with
+different counts. Among the 29 comparable queries, Sparkles recorded lower
+times on 27. QLever recorded lower times on
 `outlink-classes-2`, at 34.9 against 43.8 ms, and `people-no-birthdate` by less than 10%.
-Fluree is slower than Sparkles on every cold query.
+Fluree recorded higher cold times throughout. The `births-by-decade` result remains unranked.
 
 #### Why `count-all` and `predicate-counts` differ
 
