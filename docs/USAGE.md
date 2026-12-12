@@ -2544,7 +2544,7 @@ server that writes during the check can cause transient warnings, because an in-
 transaction looks like a torn tail, but never errors. A compaction or history upkeep that
 retires a generation during the check is different. The configuration-history check can
 then report the retired generation's vanished files as an error. A check made while no
-compaction or upkeep runs does not report it ([roadmap item 1178](ROADMAP.md)).
+compaction or upkeep runs does not report it ([roadmap item 1178](ROADMAP-DETAILS.md#tier-5-backlog)).
 
 If full-text commits or merges keep replacing files during inspection, the text check
 warns that the index changed and asks for another run. It inspects up to three metadata
@@ -3249,7 +3249,7 @@ Weighted betweenness accepts only finite, strictly positive weights in the store
 including a SERVICE value that rounds to zero or infinity during conversion. A
 refused call returns no score rows. Unweighted betweenness uses unit edges, SSSP
 accepts zero weights, and PageRank keeps its nonnegative weight domain.
-[Roadmap item 79](ROADMAP.md) tracks nonnegative weighted betweenness semantics.
+[Roadmap item 79](ROADMAP-DETAILS.md#tier-5-backlog) tracks nonnegative weighted betweenness semantics.
 
 Some finite positive graphs are also refused during computation. If a competitive
 edge cannot increase the distance at `f64` precision, or a computed distance is
@@ -3257,7 +3257,7 @@ nonfinite, the invocation fails with `Invalid` and publishes no score rows, succ
 statistics or write-back commits. A tiny edge that cannot improve or tie its target
 does not trigger this refusal. Accepted distances and path counts remain approximate,
 and sampling checks only the selected source searches.
-[Roadmap item 80](ROADMAP.md) tracks positive-weight numerical robustness.
+[Roadmap item 80](ROADMAP-DETAILS.md#tier-5-backlog) tracks positive-weight numerical robustness.
 
 The ten most central people of a social graph:
 

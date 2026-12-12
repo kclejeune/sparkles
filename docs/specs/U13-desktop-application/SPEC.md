@@ -82,4 +82,4 @@ Framework support, licensing and platform constraints remain evaluation work.
 ## Outcome
 
 No desktop application has shipped. Initial Tauri or Electron delivery and the later
-GPUI migration remain planned under [item 746](../../ROADMAP.md).
+GPUI migration remain planned under [item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui).

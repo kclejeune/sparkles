@@ -82,9 +82,9 @@ Ingestion, GraphRAG, evidence, and durable-job limits live in [graphrag-and-inge
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Ask evaluation and latency | Contextual namesake resolution, LC-QuAD 2.0, local models, Anthropic cache-hit rates, ~0.5 s cold schema builds, and ChatGPT-plan model access remain open. | [Items 6, 263, 344, 503, 914](../ROADMAP.md) |
-| Ask UI and search | Context chips omit linker seeding, stored Ask answers on pinned states require unrestricted access, embedded-text searches use provider timeouts, and MCP admin refusals return tool errors rather than OAuth scope challenges. | [Items 270, 717, 718, 1030, 1031](../ROADMAP.md) |
-| Memory adapters | Import skips Cursor SQLite and Copilot Chat stores; shape templates, composite tools, framework adapters, in-process memory APIs, and A2A skills remain open. | [Items 15, 462](../ROADMAP.md) |
+| Ask evaluation and latency | Contextual namesake resolution, LC-QuAD 2.0, local models, Anthropic cache-hit rates, ~0.5 s cold schema builds, and ChatGPT-plan model access remain open. | [Items 6, 263, 344, 503, 914](../ROADMAP-DETAILS.md#contents) |
+| Ask UI and search | Context chips omit linker seeding, stored Ask answers on pinned states require unrestricted access, embedded-text searches use provider timeouts, and MCP admin refusals return tool errors rather than OAuth scope challenges. | [Items 270, 717, 718, 1030, 1031](../ROADMAP-DETAILS.md#contents) |
+| Memory adapters | Import skips Cursor SQLite and Copilot Chat stores; shape templates, composite tools, framework adapters, in-process memory APIs, and A2A skills remain open. | [Items 15, 462](../ROADMAP-DETAILS.md#contents) |
 
 On 150 held-out QALD-9-plus questions, Opus 5.5 answers 114 ($0.060/question) and GPT-6 Luna answers 101 ($0.0019/question); see [Ask benchmark results](../benchmarks/natural-language/RESULTS.md#ask-across-providers).
 

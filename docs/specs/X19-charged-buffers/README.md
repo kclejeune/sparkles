@@ -4,7 +4,7 @@
 
 This spec covers buffers whose memory charge is their allocation and one heap audit
 shared by every cursor operator.
-[Roadmap items 1192 and 1193](../../ROADMAP.md) hold the remaining work.
+[Roadmap items 1192 and 1193](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) hold the remaining work.
 
 The `Charged` buffer type and the audit harness are in place, and the audit runs a
 fixture for each cursor operator. The operators whose readings are above the exact

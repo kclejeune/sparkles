@@ -3,7 +3,7 @@
 > **Status:** implemented in part. The quick-fixes phase is built, and the
 > [Outcome](#outcome) records it.
 >
-> **Roadmap:** [item 456](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 456](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase. The [implementation plan](PLAN.md) orders the remaining
 > phases, fixes the representation and maintenance decisions and gives each phase its
@@ -154,7 +154,7 @@ now compare literals by data value as that section describes. The maintained der
 `crates/sparkles-reasoner/src/contract.rs` establishes the shared state identity, delta
 input, typed fallback, budget reporting and exact parity verification surface over the
 reasoner and fixed-point maintenance engines. The other core and convergence phases remain
-under [item 456](../../ROADMAP.md).
+under [item 456](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
 
 ### Columnar derived tier
 

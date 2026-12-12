@@ -15,8 +15,10 @@ curator can see the consequences of an edit while deciding whether to accept
 it, checking those consequences becomes part of editing. We want that to work
 on the full collection, even as it grows.
 
-This is the plan for Sparkles. The [feature guide](FEATURES.md) explains
-what works today and where the limits are.
+The [feature guide](FEATURES.md) explains what works today. Looking for a
+numbered item or an older bookmark? The [engineering index](ROADMAP-DETAILS.md#contents)
+lists the original sections. Existing section links work with
+`ROADMAP-DETAILS.md` in place of `ROADMAP.md`.
 
 [What comes first](#delivery-checks) · [What follows](#delivery-priorities) · [Engineering reference](#engineering-reference)
 

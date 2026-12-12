@@ -23,7 +23,7 @@ flowchart TD
 |---|---|---|
 | NixOS and Home Manager | The Nix flake builds `sparkles` with embedded UI, WASM formatter, completions, and man pages. `services.sparkles` runs a hardened systemd unit; `programs.sparkles` installs the CLI and coding-agent hooks. | [NixOS](../USAGE.md#deploying-on-nixos), [Home Manager](../USAGE.md#home-manager) |
 | Docker and Kubernetes | `Dockerfile` builds an unprivileged server+UI image (with an `ocr` target for PDFium/ONNX), `compose.yaml` binds loopback, and `deploy/helm/sparkles` runs a single-replica StatefulSet with read-only root and live reloads. | [Docker](../USAGE.md#docker), [Helm](../USAGE.md#kubernetes-helm) |
-| Server artifacts | An unpublished GNU `x86_64` candidate workflow bundles the binary, man pages, completions, OpenAPI, licences, and detached symbols. Published releases remain under roadmap [item 59](../ROADMAP.md). | [DEVELOPMENT.md](../DEVELOPMENT.md#server-artifact-candidates) |
+| Server artifacts | An unpublished GNU `x86_64` candidate workflow bundles the binary, man pages, completions, OpenAPI, licences, and detached symbols. Published releases remain under roadmap [item 59](../ROADMAP-DETAILS.md#tier-1-now). | [DEVELOPMENT.md](../DEVELOPMENT.md#server-artifact-candidates) |
 
 ### Settings and notifications
 
@@ -101,7 +101,7 @@ Managed persistent deletes and in-place restores journal intent in `delete.json`
 
 ### API compatibility
 
-The [API compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP routes, CLI commands, and public libraries. OpenAPI descriptions and CLI trees check against a development baseline; library, JSON/exit-code, MCP, metrics, and release-artifact guards remain under roadmap [item 60](../ROADMAP.md).
+The [API compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP routes, CLI commands, and public libraries. OpenAPI descriptions and CLI trees check against a development baseline; library, JSON/exit-code, MCP, metrics, and release-artifact guards remain under roadmap [item 60](../ROADMAP-DETAILS.md#tier-1-now).
 
 ## Configuration and usage
 
@@ -109,7 +109,7 @@ Deployment guides for NixOS, Home Manager, Docker, and Helm, plus CLI references
 
 ## Known gaps
 
-[Replication](#replication) covers single-dataset asynchronous read replicas on `main`; NixOS VM and quiet-Intel benchmark confirmation, branch-family replication, encrypted captures, continuous archiving, synchronous quorum, and lease failover remain under roadmap [item 66](../ROADMAP.md). Backup scope, live encryption, and key management limits live in [Server, access control and operations](../server/README.md#server-access-control-and-operations), and release packaging limits live in [Bindings and packaging](../integrations/README.md#bindings-and-packaging). Degraded derived-index/WAL-replay reporting and full API compatibility checks remain under roadmap [items 60 and 402](../ROADMAP.md).
+[Replication](#replication) covers single-dataset asynchronous read replicas on `main`; NixOS VM and quiet-Intel benchmark confirmation, branch-family replication, encrypted captures, continuous archiving, synchronous quorum, and lease failover remain under roadmap [item 66](../ROADMAP-DETAILS.md#tier-6-later-operational-completion). Backup scope, live encryption, and key management limits live in [Server, access control and operations](../server/README.md#server-access-control-and-operations), and release packaging limits live in [Bindings and packaging](../integrations/README.md#bindings-and-packaging). Degraded derived-index/WAL-replay reporting and full API compatibility checks remain under roadmap [items 60 and 402](../ROADMAP-DETAILS.md#contents).
 
 ## Roadmap
 

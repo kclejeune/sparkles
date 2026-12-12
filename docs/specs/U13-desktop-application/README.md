@@ -2,7 +2,7 @@
 
 > **Status:** specified
 
-[Roadmap item 746](../../ROADMAP.md)
+[Roadmap item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui)
 orders the work after the shared shell and the initial workbench features.
 
 The [design](SPEC.md) calls for a desktop application covering the existing web UI,

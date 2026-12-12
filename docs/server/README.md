@@ -75,7 +75,7 @@ Access control applies uniformly across queries, search, schema reports, diffs, 
 
 ### Read-view preparation limits
 
-Rust callers prepare permission masks under explicit memory, deadline, and cancellation budgets via `GraphAccess::masked_controlled` and `Preparation` ([C29](../specs/C29-bounded-view-preparation/README.md), [ARCHITECTURE.md](../ARCHITECTURE.md#engine-enforced-access-control)). `PreparedView` and `BoundEvidenceView` own their retained reservations and expose non-escaping read sources rather than raw snapshots, while guard providers implement `GuardDecision::exempt_controlled` over scoped handles. Evidence resolution and exact C25 references use controlled preparation; guarded `Dataset` queries and U02 readers remain under roadmap [item 395](../ROADMAP.md).
+Rust callers prepare permission masks under explicit memory, deadline, and cancellation budgets via `GraphAccess::masked_controlled` and `Preparation` ([C29](../specs/C29-bounded-view-preparation/README.md), [ARCHITECTURE.md](../ARCHITECTURE.md#engine-enforced-access-control)). `PreparedView` and `BoundEvidenceView` own their retained reservations and expose non-escaping read sources rather than raw snapshots, while guard providers implement `GuardDecision::exempt_controlled` over scoped handles. Evidence resolution and exact C25 references use controlled preparation; guarded `Dataset` queries and U02 readers remain under roadmap [item 395](../ROADMAP-DETAILS.md#tier-1-now).
 
 ## Configuration and usage
 
@@ -87,11 +87,11 @@ Server flags, hybrid CPU placement, and outbound policies live in [USAGE.md](../
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Fuseki and ARQ parity | Omits JVM metrics, restricts assemblers to single datasets, sets direct GSP naming at startup only, and omits `js:`, `afn:context`, `lfn:`, `JSON` query form, `EXISTS` group elements, and multi-arg `AGG`. | [Items 69, 76](../ROADMAP.md) |
-| Access control | Change feeds refuse callers with data-dependent triple protections; protections hide triples rather than IRIs referenced inside visible triples. | [Item 75](../ROADMAP.md) |
-| GraphQL and stored queries | GraphQL omits mutations, subscriptions, persisted queries, and a UI page; `sparkles queries` is local-only, and Python/JVM omit stored updates (JVM also omits list parameters). | [Items 37, 1355](../ROADMAP.md) |
-| Catalog, licences, and Git sync | Content-addressed mirrors, Croissant export, non-admin catalog access, licence-gated search/OLS4, download resume, and Git sync route/storage-root/memory/webhook limits remain open. | [Items 458, 526, 1138, 1139, 1390, 1391, 1470, 1471, 1600–1604](../ROADMAP.md) |
-| Scheduling, replication, and backups | P-core pinning targets Linux Intel kernels only. Replication covers single-dataset async `main` replicas ([operations](../operations/README.md#replication)); live RDF disk files stay unencrypted, and backups are per-dataset without KMS/Vault or age-recipient repos. | [Items 61, 65, 66, 576](../ROADMAP.md) |
+| Fuseki and ARQ parity | Omits JVM metrics, restricts assemblers to single datasets, sets direct GSP naming at startup only, and omits `js:`, `afn:context`, `lfn:`, `JSON` query form, `EXISTS` group elements, and multi-arg `AGG`. | [Items 69, 76](../ROADMAP-DETAILS.md#contents) |
+| Access control | Change feeds refuse callers with data-dependent triple protections; protections hide triples rather than IRIs referenced inside visible triples. | [Item 75](../ROADMAP-DETAILS.md#tier-5-backlog) |
+| GraphQL and stored queries | GraphQL omits mutations, subscriptions, persisted queries, and a UI page; `sparkles queries` is local-only, and Python/JVM omit stored updates (JVM also omits list parameters). | [Items 37, 1355](../ROADMAP-DETAILS.md#features) |
+| Catalog, licences, and Git sync | Content-addressed mirrors, Croissant export, non-admin catalog access, licence-gated search/OLS4, download resume, and Git sync route/storage-root/memory/webhook limits remain open. | [Items 458, 526, 1138, 1139, 1390, 1391, 1470, 1471, 1600–1604](../ROADMAP-DETAILS.md#tier-3-big-bets) |
+| Scheduling, replication, and backups | P-core pinning targets Linux Intel kernels only. Replication covers single-dataset async `main` replicas ([operations](../operations/README.md#replication)); live RDF disk files stay unencrypted, and backups are per-dataset without KMS/Vault or age-recipient repos. | [Items 61, 65, 66, 576](../ROADMAP-DETAILS.md#contents) |
 
 ## Roadmap
 

@@ -3,7 +3,7 @@
 > **Status:** implemented in part (Phases 1 and 2)
 
 This spec covers a server-level catalog of versioned sources, vocabularies and datasets with a content-addressed source store, recipes and harvesters, load manifests, pinned imports, mirrors, IRI minting and licence records. The [Outcome](SPEC.md#outcome) records both shipped phases and
-[roadmap item 458](../../ROADMAP.md) holds the remaining work.
+[roadmap item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds the remaining work.
 
 Phase 1 keeps versioned resources with pinned references, SPDX licence classes with
 propagated obligations, a NOTICE and a licence gate that warns by default, vocabulary

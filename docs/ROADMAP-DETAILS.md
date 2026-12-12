@@ -168,9 +168,12 @@ redirects, anchors and API claims. Recapture only the workflows that changed.
 
 ### Protect reads and writes
 
-Check failure paths as closely as successful ones. Replace a saved read with an
-update between selection and execution. Recreate a branch between preview and Apply.
-The server must reject either change before it can cause an unintended write.
+Replace a saved read with an update between selection and execution. The
+server must execute the already-bound read or refuse before mutation.
+Separately, recreate a branch between preview and Apply. Reject the stale
+approval atomically at the write boundary, checking both branch identity
+and expected head. Exercise both cases against a real server and in browser
+tests with controlled response order.
 
 #### Reliable operations
 
@@ -193,7 +196,7 @@ The server must reject either change before it can cause an unintended write.
 | Task | Acceptance | Items |
 |---|---|---|
 | Checked query row addresses | Check partition-local row addresses, sort slots, exclusive endpoints and the absent-row sentinel before narrowing. Exercise synthetic lengths around the 32-bit boundary and verify oversized materializations refuse safely while streaming and count-only plans can exceed that total. | 1236, 1238, 1239, 1245 |
-| Composite join keys and bounded counts | Use guaranteed-bound tuple keys in hash, merge and spilled joins, count matching runs with checked arithmetic and avoid pair vectors. Verify bag multiplicity, unbound compatibility, scoped MINUS, OPTIONAL and stable order under collisions and skew with a constant first key. | 1129, 1103, 1245, 454 |
+| Composite join keys and bounded counts | Use guaranteed-bound tuple keys in hash, merge and spilled joins, count matching runs with checked arithmetic and avoid pair vectors. Compare peak memory with the eager fallback retaining both inputs and pair indices. Verify bag multiplicity, unbound compatibility, scoped MINUS, OPTIONAL and stable order under collisions and skew with a constant first key. | 1129, 1103, 1245, 454 |
 | Vector rejoin admission by actual matches | Rejoin ranked vector hits by subject, preserve duplicate inputs and unbound compatibility, and charge actual matching rows and bytes before growth. Verify sparse hits over large input, many vectors for one subject, both join directions and cancellation inside large hit groups. | 1245, 34, 464 |
 | Vocabulary and numeric index width checks | Check both individual sparse vocabulary key lengths and cumulative offsets before writing, and handle numeric rank overflow explicitly. Exercise synthetic limits, preserve lexical identity and exact fallback, and verify any widened disk layout has a version and rejects unknown versions. | 848, 949, 455 |
 | Bounded RL key traversal and chase sorting | Use a charged stack for RL key lists and full and delta matching, and poll during chase consolidation, sorting and nested comparisons. Verify deep, repeated and cyclic keys, shared tails, stable witnesses and bounded cancellation after workers finish. | 839, 837 |
@@ -226,6 +229,11 @@ operation clear before someone builds a workflow around it.
 
 #### Reasoning and validation
 
+Run 1596, 953 and 1010 together on the module-scoped incremental DL
+implementation. Keep any failing clause reuse, derived-work limit or
+fallback case open under its original number. A fresh run alone cannot
+establish incremental parity.
+
 | Task | Acceptance | Items |
 |---|---|---|
 | SWRL equality and property chains | Maintain SWRL facts by equality representative and join transitive paths and role chains through shared endpoints. Verify facts, consistency and completeness under late unions, inverse roles, literal equality, anonymous individuals, positive-length cycles and work exhaustion. | 971 |
@@ -235,6 +243,10 @@ operation clear before someone builds a workflow around it.
 | Graph-scoped reasoning changes and deletion reachability | Share bounded graph-keyed changes across reasoning and validation and traverse only demanded deletion reachability. Verify cross-graph moves, authorized scope, blank nodes, provenance, split cycles and conservative fallback against fresh closure and validation, including cancellation before publication. | 837, 958, 815, 816, 941 |
 | Selective RL matching for multivalued keys | Prune multivalued RL key candidates with property-value postings where exact matching permits it, retaining existing equality checks and a fallback for dense keys. Compare equality and explanations against full derivation on mixed numeric values, late merges, key edits and deletions. | 9, 836, 845 |
 | Bounded reasoning diagnostics and comparisons | Reuse an authorized base with private hypothesis overlays, minimize justifications with true, false and unknown verdicts, merge ordered semantic diffs and page diagnostics through one cursor with batched assertion probes. Verify nonmonotone cases, independent access scopes, cutoffs and diagnostics spanning pages. | 18, 285, 286, 796 |
+
+Check item 1193 on the sorter rewrite first. Measure heap usage during
+each pull and immediately after it. Keep unresolved discrepancies under
+1193. Reuse those measurements for deep offsets and join spill.
 
 #### Storage and execution
 
@@ -319,6 +331,12 @@ operation clear before someone builds a workflow around it.
 Choose a workload where faster execution changes what someone can do. Set a latency
 or memory target, verify the answers and compare both variants under the same
 conditions. Keep the raw evidence and record any cost that needs recovery.
+
+For join planning and the bounded exchange, use an isolated build of the
+existing executor candidate. Pin its revision and compare both variants on
+that build. These measurements inform the design. They neither require nor
+authorize the Wave D merge. After the merge, repeat the comparisons against
+the integrated executor before adopting either change under 454 or 857.
 
 #### Storage and queries
 
@@ -464,8 +482,8 @@ cells. The [native DL milestone](#native-dl-acceptance) records its exit.
    managed integration. F24 classification and F23 reasoning share F21's axiom
    model and have separate engine acceptance.
 4. Close 7 and bring 293 and 534 through their gates before the 453/X14 merge.
-   The existing 469–473 checks still apply. Dependent scale work in 454 follows
-   the merge. Name BSBM BI driver failures and SP²Bench answer gaps separately
+   The existing 469–473 checks still apply. After the merge, confirm the Step 4 results for
+   454 and 857 on the integrated executor. Name BSBM BI driver failures and SP²Bench answer gaps separately
    from engine limits before changing defaults. Item 14 and 455 can design
    workloads independently. Integrate cursor and budget changes in dependency
    order.
@@ -1126,7 +1144,7 @@ shared contracts. Dependent implementation and scale work follow the named owner
 | 1157 | **Exact batch caps near an exhausted budget.** The text reader sizes each batch from the memory the budget has left, and its sizing does not account exactly for the buffer's own overhead, the 192-byte hand-out header or the release of its hit list when the remaining hits are duplicates or skipped. A one-row batch about 200 bytes before the budget runs out can therefore keep the text reader charged where a precise rule would release it, though no answer changes. Size the batches of the text reader and of the other cursor operators from exact amounts, add a fixture whose text index holds physically deleted documents so that the alive filter is tested, and pin in the text heap test that the reader charges before it reserves. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
 | 1173 | **A branch or dataset deleted under a streamed history read.** A streamed history query without a limit reads the change log a page at a time, and the pin it holds keeps retention and disabling from removing its commits, but deleting the branch or the dataset still removes the log's segments. The next pull then fails with an I/O error that a file is not found, after the rows already read. Make deletion wait for or refuse while a read holds a pin, or report a consistency error that names the deletion. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
 | 1175 | **The read-only log's newest-first walk.** A streamed history query newest first over a read-only change log decodes every record of a segment to find its valid prefix before it hands out the newest, as the eager walk does on a damaged tail, so an old record larger than the budget refuses the query with a memory error where eager execution refuses at its row limit. Check the segment's structure without allocating its records, and add regressions for a budget met within one segment and a damaged tail, a query-level test of a read-only history read that holds its retained offsets, and a test of the offsets' growth. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
-| 1129 | **The streamed count of a join on two variables.** Count matching runs directly in the shared multi-key merge and preserve eager work parity in `count_join_counts_a_streamed_join`. Rerun the `foaf:knows` reversal case at 1.81 times eager on one-thread forge (9.58 versus 5.28 ms) and 2.26 times base instructions on stanley. Item 1103 owns the reported-work limit. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#leaf-cursors) | S | 453 |
+| 1129 | **The streamed count of a join on two variables.** Count matching runs directly in the shared multi-key merge and preserve eager work parity in `count_join_counts_a_streamed_join`. Measure both inputs and pair indices against the streamed peak. Rerun the `foaf:knows` reversal case at 1.81 times eager on one-thread forge (9.58 versus 5.28 ms) and 2.26 times base instructions on stanley. Item 1103 owns the reported-work limit. | [Synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#leaf-cursors) | S | 453 |
 | 1160 | **Streamed per-request costs of item 829.** On forge with one thread, 9df856f3 against bccc5f7b makes six streamed synthetic queries 1.3% to 5.2% slower, three of them under 0.3 ms and over the cap of item 1074, and on stanley five of them run 0.6% to 1.9% more instructions, so the cursor adds work that these plans do not need. Profile them and remove what the cursor adds within two batches, since without a profile they count as kept-path costs. | [Synthetic results](benchmarks/synthetic/RESULTS.md#leaf-cursors) | S | 453 |
 | 1161 | **Costs of item 829 at equal instruction counts.** On forge with one thread, 9df856f3 against bccc5f7b makes `lang-filter`, `regex-iri`, `contains` and the eager `distinct-join`, `star-join`, `minus` and `star-lookup` 0.6% to 2.8% slower, and streamed `predicate-counts` 16% slower in curl's wall time alone, while on stanley both builds run the same instructions per request on each, so the costs are likely code layout. Profile them on forge's hardware, move a line to item 696 when its profile places it in a join loop's alignment, and otherwise remove the cost within two batches. | [Synthetic results](benchmarks/synthetic/RESULTS.md#leaf-cursors) | S | 453 |
 | 1162 | **Text, geo and vector costs of item 829.** On forge, 9df856f3 against bccc5f7b leaves 0.1% to 1.6% more server time on the vector searches in twelve rounds of A,B,B,A, and in three rounds of the scripts makes eager `q6-touching-counties` with one thread 1.2% slower and eager `q-ef-64` with one thread 8.0% slower in client wall time, which the [leaf cursors results](benchmarks/synthetic/RESULTS.md#leaf-cursors) list. Profile these queries and remove what the cursor operators add within two batches. | [Synthetic results](benchmarks/synthetic/RESULTS.md#leaf-cursors) | S | 453 |

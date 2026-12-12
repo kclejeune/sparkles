@@ -2,7 +2,7 @@
 
 > **Status:** EL complete under item 580. Native Horn and bounded disjunctive classification, supported incremental edits, and persisted results are available.
 >
-> **Roadmap:** [item 457](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 457](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 >
@@ -498,7 +498,7 @@ it to Horn ontologies without individuals, as [the Horn rules](#the-horn-rules)
 describe, and to ALCHI ontologies without individuals that need case analysis, as
 [the disjunctive rules](#the-disjunctive-rules) describe. The export of inferred axioms and the removal of redundant ones are delivered
 as the ROBOT-compatible commands of items 634, 635 and 637, and the existential
-superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP.md).
+superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 Item 1405 adds [cases over the universal property](#item-1405-cases-over-the-universal-property)
 to small rooted runs. The cases simplify axioms before normalization and share the
@@ -12555,7 +12555,7 @@ sixteen deterministic mixed picks.
 The bounds still decline when simultaneous cross-enumeration picks must be coordinated
 across several properties, when a named individual has two or more successors under a
 positive at-most restriction of two or more, and when an individual holds two values of
-one enumerated data range. [Roadmap item 1745](../../ROADMAP.md) owns these cases.
+one enumerated data range. [Roadmap item 1745](../../ROADMAP-DETAILS.md#tier-3-big-bets) owns these cases.
 
 #### Open classes and the answer
 
@@ -12638,7 +12638,7 @@ automata for regular object property chains, self-loop tracking and merging for 
 properties and `ObjectHasSelf`, irreflexive, asymmetric and disjoint simple properties,
 and local datatype satisfiability checks through `dtcheck`. The tableau declines when a
 module leaves its fragment, exceeds its automaton, node, step or memory bounds, or hits
-cancellation or a deadline. [Roadmap item 1748](../../ROADMAP.md) retains the remaining
+cancellation or a deadline. [Roadmap item 1748](../../ROADMAP-DETAILS.md#tier-3-big-bets) retains the remaining
 four inputs whose Horn runs pass memory before the bounds run.
 
 When the module does not settle the open classes, the round of
@@ -12871,7 +12871,7 @@ same taxonomy, consistency and named types of every individual on `ore_ont_1270`
 `ore_ont_9600` and `ore_ont_12955`, and finds `ore_ont_2669` inconsistent once its
 rules, which it does not parse, are taken out. The
 [run record](../../benchmarks/el-classification/runs/2026-12-09-shape-bounds-forge/record.json)
-holds each comparison, and [roadmap item 1750](../../ROADMAP.md) owns the cases that
+holds each comparison, and [roadmap item 1750](../../ROADMAP-DETAILS.md#tier-3-big-bets) owns the cases that
 decline.
 
 #### DL-safe SWRL rule parsing and classification
@@ -12931,7 +12931,7 @@ rule) certifies inconsistent and complete in 1.32 to 1.38 s (176 unsatisfiable c
 from disjoint department and clinic classes that contradicts `ObjectExactCardinality(0)`.
 `ore_ont_2669.owl` (eight `DLSafeRule` axioms) certifies inconsistent and complete in
 0.23 to 0.24 s (89 unsatisfiable classes). Materialization and query-time execution of
-DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP.md).
+DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP-DETAILS.md#features).
 
 ### Roadmap follow-ups
 

@@ -5,7 +5,7 @@
 The classifier selects EL, Horn and bounded disjunctive rules from the input,
 including rooted nominal handling, counting and datatype attempts. Supported edits
 reuse classifier state, and kept results survive restart in persistent datasets.
-[Roadmap item 603](../../ROADMAP.md) tracks remaining native DL work, and item 457
+[Roadmap item 603](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks remaining native DL work, and item 457
 indexes the external bridge and explanation work.
 
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), its

@@ -80,10 +80,10 @@ Ingestion and GraphRAG guides live in [USAGE.md](../USAGE.md#ingesting-documents
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Document ingestion | Images and audio are unsupported, scanned PDFs need external OCR, Office runs outside the query pool, spreadsheet IRI drafting matches exact/folded labels only, and workbook `confirmTokens` omits extra sheets. | [Item 15](../ROADMAP.md) |
-| Evidence, A01, and valid time | Guarded `Dataset` controlled preparation, foreign-hold release/reconciliation, claims-ingestion refusal coverage, managed A01 integration, corpus review, and valid-time projections/UI remain open. | [Items 340, 341, 395, 396, 407, 1315, 1316](../ROADMAP.md) |
-| GraphRAG | Maintained analyses, per-audience report configurations, budget-delayed `stale` marks, and broader global-question benchmarks remain open. | [Items 100, 260–262, 781, 809](../ROADMAP.md) |
-| Durable jobs | Operators register `quads` and `classify` jobs while Git sync submits imports; analysis/batch publication, binding/MCP/UI handles, queue controls, current-grant checks, terminal retention, and re-keyed clones remain open. | [Items 899–903, 934, 936](../ROADMAP.md) |
+| Document ingestion | Images and audio are unsupported, scanned PDFs need external OCR, Office runs outside the query pool, spreadsheet IRI drafting matches exact/folded labels only, and workbook `confirmTokens` omits extra sheets. | [Item 15](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) |
+| Evidence, A01, and valid time | Guarded `Dataset` controlled preparation, foreign-hold release/reconciliation, claims-ingestion refusal coverage, managed A01 integration, corpus review, and valid-time projections/UI remain open. | [Items 340, 341, 395, 396, 407, 1315, 1316](../ROADMAP-DETAILS.md#contents) |
+| GraphRAG | Maintained analyses, per-audience report configurations, budget-delayed `stale` marks, and broader global-question benchmarks remain open. | [Items 100, 260–262, 781, 809](../ROADMAP-DETAILS.md#contents) |
+| Durable jobs | Operators register `quads` and `classify` jobs while Git sync submits imports; analysis/batch publication, binding/MCP/UI handles, queue controls, current-grant checks, terminal retention, and re-keyed clones remain open. | [Items 899–903, 934, 936](../ROADMAP-DETAILS.md#tier-1-now) |
 
 ## Roadmap
 

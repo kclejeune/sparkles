@@ -2,7 +2,7 @@
 
 > **Status:** specified.
 >
-> **Roadmap:** [item 1223](../../ROADMAP.md) holds this work. Each candidate phase below
+> **Roadmap:** [item 1223](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below
 > gets its own numbered roadmap item when it is ready to start.
 
 The design covers model checking, bounded proofs and mechanized proofs for the parts of
@@ -103,7 +103,7 @@ the reference evaluator on generated queries and data. It serves
 * The commit log and crash recovery phase follows the commit sequence of CI and the
   group commit of X09 as they stand when it starts.
 * The concurrency and format phases follow the shared publish tail and the format cutoff
-  of [item 455](../../ROADMAP.md), so that the models check the consolidated code.
+  of [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), so that the models check the consolidated code.
 * The incremental maintenance and demand phases follow F23's shared maintenance core.
 * The rooted calculus phase follows the paper proof of items 823, 1061, 1075 and 1220.
 
@@ -141,4 +141,4 @@ code from another project is copied.
 
 ## Outcome
 
-Nothing is built. [Item 1223](../../ROADMAP.md) tracks the work.
+Nothing is built. [Item 1223](../../ROADMAP-DETAILS.md#workstreams) tracks the work.

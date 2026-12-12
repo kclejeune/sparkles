@@ -3,7 +3,7 @@
 > Phases 1 through 5, the unified WAL commit path of Phase 6, and items 846, 1062 and
 > 1152 have shipped.
 >
-> [Roadmap item 455](../../ROADMAP.md) tracks the remaining work. The [Phase 6 outcome](#phase-6-outcome)
+> [Roadmap item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work. The [Phase 6 outcome](#phase-6-outcome)
 > records the Intel writes verification.
 > The later candidate phases get their numbers when their prerequisites land.
 
@@ -931,7 +931,7 @@ modes and both metrics, and `optional-chain` within 2.1%. On `stanley`, the batc
 which includes item 1204's ASCII key check, and the same commit with d05e6b9d merged count the same
 user-space instructions per request within the noise floor of the counts, with ratios from 0.9996 to
 1.0012 over the 31 benchmark queries in both modes and eight rounds. These cells therefore point to code
-placement rather than added work, and [item 1246](../../ROADMAP.md) confirms them on the forge matrix
+placement rather than added work, and [item 1246](../../ROADMAP-DETAILS.md#performance-follow-ups) confirms them on the forge matrix
 after the push.
 
 Item 1208 closes a tenth-byte overflow gap in the shared delta-varint decoders of Phase 5
@@ -1073,7 +1073,7 @@ isolating and recovering the measured costs. Every receipt matched the reopened 
 and the [writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
 record the full measurements.
 
-[Item 455](../../ROADMAP.md) tracks the remaining work. The plan above replaced
+[Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work. The plan above replaced
 the earlier candidate list for the first eight phases on 2026-11-09 after an audit of the
 code, which found about 114 twin readers rather than 80, three publish paths with a
 compaction writer rather than three paths alone, a 17-field snapshot rather than 20, and

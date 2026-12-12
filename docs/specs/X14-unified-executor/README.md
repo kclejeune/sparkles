@@ -7,7 +7,7 @@ first stage of deletions, the policy items 480 to 483 of its third stage and the
 accounting model, mode-neutral kernels, decoding twins and hierarchical budget of its
 fourth stage have shipped, as its [Outcome](SPEC.md#outcome) records. The format cutoff
 of item 479 and the commit publish tail of item 484 remain with
-[X16](../X16-storage-consolidation/README.md). [Roadmap item 453](../../ROADMAP.md)
+[X16](../X16-storage-consolidation/README.md). [Roadmap item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
 holds the rest of the work. The [plan](PLAN.md)
 orders the remaining stages into phases, items 825 to 829 first, with their files, gates,
 measurements and the decisions that are open.

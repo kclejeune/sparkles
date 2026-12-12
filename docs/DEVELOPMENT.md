@@ -314,7 +314,7 @@ including their test harnesses. That optimization reduces execution time in comp
 OWL, SPARQL, SHACL, ShEx, reasoner and formatter suites, while Boxington's cache reuses
 their compiled library artifacts across builds. Line tables, debug assertions and overflow
 checks remain enabled, and nextest enforces a ten-minute per-test timeout.
-[Item 190](ROADMAP.md) tracks the remaining reasoning development-build and runtime costs.
+[Item 190](ROADMAP-DETAILS.md#tier-5-backlog) tracks the remaining reasoning development-build and runtime costs.
 
 For debugging an engine crate with unoptimized code and full variable information while
 non-workspace dependencies remain at optimization level 2 without debug info, override

@@ -2,7 +2,7 @@
 
 > **Status:** specified.
 >
-> **Roadmap:** [item 458](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -31,7 +31,7 @@ copying is deferred until fragment composition is measured.
 
 ## Dependencies
 
-* The storage consolidation of [item 455](../../ROADMAP.md) lands first.
+* The storage consolidation of [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) lands first.
 * The resource catalog of [C30](../C30-resource-catalog/README.md) supplies the source
   versions.
 * Item 14 supplies the per-block merge.
@@ -59,4 +59,4 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-Nothing is built. [Item 458](../../ROADMAP.md) tracks the work.
+Nothing is built. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks the work.

@@ -89,5 +89,5 @@ Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| SHACL-AF incremental maintenance | `shacl-af` updates always recompute in full per focus node without query-time reasoning, explanations, or witnesses. | [Items 837, 958](../ROADMAP.md) |
-| Write-time guards and endpoints | Recursive SHACL shapes and unanchored SHACL-SPARQL constraints validate in full on every write. Only a standalone ShEx guard with a copied schema restores its cached typing after a clean shutdown, and validation endpoints refuse graph- or triple-restricted callers. | [Items 75, 78](../ROADMAP.md) |
+| SHACL-AF incremental maintenance | `shacl-af` updates always recompute in full per focus node without query-time reasoning, explanations, or witnesses. | [Items 837, 958](../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) |
+| Write-time guards and endpoints | Recursive SHACL shapes and unanchored SHACL-SPARQL constraints validate in full on every write. Only a standalone ShEx guard with a copied schema restores its cached typing after a clean shutdown, and validation endpoints refuse graph- or triple-restricted callers. | [Items 75, 78](../ROADMAP-DETAILS.md#contents) |

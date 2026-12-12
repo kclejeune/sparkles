@@ -1114,7 +1114,7 @@ and streamed `optional-chain`, and their ratios to the baseline are within 0.04 
 in the [batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). At batch 33, item
 1072 recorded `lang-filter` at about 2.5% slower after item 678. Costs on `regex-iri` and
 streamed `optional-chain` and `optional-count` had no rows. The drift of the four queries
-from the baseline exceeded the costs that [row 1074](../../ROADMAP.md) counted and
+from the baseline exceeded the costs that [row 1074](../../ROADMAP-DETAILS.md#performance-follow-ups) counted and
 prompted the [pinned interleaved run](#pinned-checks-and-drift-at-batch-37). In wall time,
 streamed `export-500k` is 7% to 9% slower than the baseline in all four cells, and
 `lang-filter` and `regex-iri` 9% slower at 10.5M triples with one thread.

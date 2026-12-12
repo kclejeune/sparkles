@@ -216,7 +216,7 @@ All seven inputs give byte-identical taxonomy and realization outputs across one
 four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
 matches all seven strictly on consistency, reduced taxonomy across 189,316 classes with
 zero unentailed and zero missing direct edges, and individual realization.
-[Roadmap item 1748](../../ROADMAP.md) retains the remaining four inputs whose Horn runs
+[Roadmap item 1748](../../ROADMAP-DETAILS.md#tier-3-big-bets) retains the remaining four inputs whose Horn runs
 pass memory before the bounds run.
 
 ## Constructs outside the datatype checker and named data values on the ORE 2015 DL set

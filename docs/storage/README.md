@@ -77,7 +77,7 @@ Group commit batches updates, Graph Store writes, uploads, patches, SHACL guards
 
 ## Encryption at rest
 
-Sparkles encrypts temporary query spill files under `--spill encrypted`, encrypts backup repositories with operator-supplied keys or passphrases ([backups](../operations/README.md#backups)), and seals write-only runtime secrets under `--secrets-key` ([settings](../operations/README.md#settings-and-notifications)). Live RDF index, vocabulary, and WAL files on local disk remain unencrypted (roadmap [item 65](../ROADMAP.md), [F11](../specs/F11-encryption-at-rest.md)); deployments needing encrypted live data rely on filesystem or volume encryption.
+Sparkles encrypts temporary query spill files under `--spill encrypted`, encrypts backup repositories with operator-supplied keys or passphrases ([backups](../operations/README.md#backups)), and seals write-only runtime secrets under `--secrets-key` ([settings](../operations/README.md#settings-and-notifications)). Live RDF index, vocabulary, and WAL files on local disk remain unencrypted (roadmap [item 65](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), [F11](../specs/F11-encryption-at-rest.md)); deployments needing encrypted live data rely on filesystem or volume encryption.
 
 ## Compaction, clones and integrity
 
@@ -104,10 +104,10 @@ Versioning and history gaps live in [versioning.md](versioning.md#known-gaps).
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Scale and format cutoff | Largest measured dataset is 1.24B-triple English DBpedia; pre-cutoff databases require `sparkles dump` and `load` (`sparkles migrate --check` flags obsolete files). | [Item 1](../ROADMAP.md), [X16](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) |
-| Codecs and cold reads | FSST stays off by default (4–12% slower on string-heavy queries). First-query wakeup, framed cold `export-1m`, and warm point-lookup checks carry tracked costs; prewarming caps at 4 GiB. | [Items 160, 516, 572, 573](../ROADMAP.md) |
-| Writes and encryption | Live RDF files stay unencrypted; serial message-free WAL latency, spatial write verification, and small first-load rebuilds remain tracked. | [Items 65, 448, 1097, 1490](../ROADMAP.md) |
-| Execution and memory | Eager fallbacks, non-spilling order-dependent `DISTINCT`, 4,000-level plan cap, allocator overhead (~1.16–1.2×), and graph views remain open. Caller-owned snapshot getters stay unbudgeted; use `WriteTxn::prepare_read_view` for checked reads. | [Items 7, 17, 27, 84, 88, 496–498](../ROADMAP.md) |
+| Scale and format cutoff | Largest measured dataset is 1.24B-triple English DBpedia; pre-cutoff databases require `sparkles dump` and `load` (`sparkles migrate --check` flags obsolete files). | [Item 1](../ROADMAP-DETAILS.md#performance-follow-ups), [X16](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) |
+| Codecs and cold reads | FSST stays off by default (4–12% slower on string-heavy queries). First-query wakeup, framed cold `export-1m`, and warm point-lookup checks carry tracked costs; prewarming caps at 4 GiB. | [Items 160, 516, 572, 573](../ROADMAP-DETAILS.md#performance-follow-ups) |
+| Writes and encryption | Live RDF files stay unencrypted; serial message-free WAL latency, spatial write verification, and small first-load rebuilds remain tracked. | [Items 65, 448, 1097, 1490](../ROADMAP-DETAILS.md#contents) |
+| Execution and memory | Eager fallbacks, non-spilling order-dependent `DISTINCT`, 4,000-level plan cap, allocator overhead (~1.16–1.2×), and graph views remain open. Caller-owned snapshot getters stay unbudgeted; use `WriteTxn::prepare_read_view` for checked reads. | [Items 7, 17, 27, 84, 88, 496–498](../ROADMAP-DETAILS.md#contents) |
 
 ## Roadmap
 

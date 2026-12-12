@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part. Gate suites and required checks are available.
 >
-> **Roadmap:** [item 459](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 459](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -76,7 +76,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 Item 1136 delivered gate suites and required checks. Item 627 delivered the
 separate [governed vocabulary workflow](../U12-ontology-workbench/SPEC.md#outcome).
 Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the
-shared conservativity contract. [Item 459](../../ROADMAP.md) indexes remaining phases.
+shared conservativity contract. [Item 459](../../ROADMAP-DETAILS.md#tier-3-big-bets) indexes remaining phases.
 
 A suite is stored in the named graph whose name is its IRI, and a protected branch pins
 each suite it requires at its revision in `branches.json`. A table that requires suites is
@@ -102,7 +102,7 @@ the gate's default of 5 minutes, with 60 seconds for each check. The checks poll
 task's cancel flag as their queries and validators run, so cancelling a merge task stops
 the running check. A replay into a gated
 branch is refused, since the gate judges one merge commit, and
-[item 1377](../../ROADMAP.md) covers gated replays.
+[item 1377](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers gated replays.
 
 The requirement pins each suite's revision together with the digest of each shapes graph
 it reads, and `PUT /$/gate` computes them from the branch's head under the branch's
@@ -131,7 +131,7 @@ deadline. That read waits for a pending group commit under the same controls and
 the commit's own writer to write it, unless that writer failed before writing it, when
 the read writes it as the next writer would. A budget too small for the compact
 verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
-deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
+deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP-DETAILS.md#tier-3-big-bets) makes
 the bounds configurable. A request merge stops when its client disconnects. A merge's
 dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
 fields describe the same source head. The task of a merge is visible only to callers who may read both branches
@@ -141,31 +141,31 @@ required suites checks that the branch table still lists the incarnation whose w
 holds. A page of run history is bounded in the records it selects and the bytes it
 decodes. It decodes only the properties a record uses and charges each kept term before
 it keeps it, and the staleness pass remembers at most 16 MiB of the suites it read. It still scans the subjects of the whole runs graph, and
-[item 1378](../../ROADMAP.md) covers an index. MCP callers limited to some graphs cannot
+[item 1378](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers an index. MCP callers limited to some graphs cannot
 merge into a gated branch, a refusal that core makes again under the target's writer
-([item 1457](../../ROADMAP.md)), and the UI has no gate view
-([item 1456](../../ROADMAP.md)).
+([item 1457](../../ROADMAP-DETAILS.md#tier-3-big-bets)), and the UI has no gate view
+([item 1456](../../ROADMAP-DETAILS.md#tier-3-big-bets)).
 
 The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
 itself rather than in a second write after it, so a crash cannot leave an overridden merge
 without its record. Three-way merges leave both sides' changes to the runs graph out of
 the plan, so a record never reaches another branch and a source branch cannot forge one.
 An unprotected branch still accepts ordinary writes to that graph, and
-[item 1378](../../ROADMAP.md) registers it as a managed graph. A record keeps the digest of
+[item 1378](../../ROADMAP-DETAILS.md#tier-3-big-bets) registers it as a managed graph. A record keeps the digest of
 each shapes graph its suite read, and a record is stale when the suite's revision or one
 of those digests differs on the branch now, or when a stored query that the suite pins no
 longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
 The run history reads a page of the branch's records by their IRIs without decoding the
 rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
 since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
-would, but the merge preview does not ([item 1375](../../ROADMAP.md)), and the CLI, MCP and bindings run the gate on their
-merges but cannot require suites or override ([item 1376](../../ROADMAP.md)). Commits of
+would, but the merge preview does not ([item 1375](../../ROADMAP-DETAILS.md#tier-3-big-bets)), and the CLI, MCP and bindings run the gate on their
+merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1136 leaves lint out of the gate suites, since lint reads document text and not a
-dataset state, and [item 1138](../../ROADMAP.md) adds a lint check for stored queries and
+dataset state, and [item 1138](../../ROADMAP-DETAILS.md#tier-3-big-bets) adds a lint check for stored queries and
 SHACL-SPARQL literals. Gate results attach to the merge response, the task detail and the
-run record in the merge commit, and [item 1139](../../ROADMAP.md) adds a first-class merge
+run record in the merge commit, and [item 1139](../../ROADMAP-DETAILS.md#tier-3-big-bets) adds a first-class merge
 request.
 
 The Rust gate runner evaluates standalone queries and supported SHACL and ShEx checks
@@ -192,8 +192,8 @@ A suite can name a `chk:UnsatisfiableClassesCheck`, which parses and counts in t
 revision, but no build runs it. Its result is an error with the code `check-unavailable`,
 so a required one fails the suite. The OWL reader cannot yet read a terminology with the
 guarantee that no axiom is lost, and a check that dropped an axiom could pass on a
-terminology with an unsatisfiable class. [Item 1207](../../ROADMAP.md) makes the reader
-fail closed and enables the check, and [item 1163](../../ROADMAP.md) then adds an
+terminology with an unsatisfiable class. [Item 1207](../../ROADMAP-DETAILS.md#tier-3-big-bets) makes the reader
+fail closed and enables the check, and [item 1163](../../ROADMAP-DETAILS.md#tier-3-big-bets) then adds an
 assertion-aware mode.
 
 The storage format of the comments phase is chosen, and the ontology editor's
@@ -217,5 +217,5 @@ A review workflow for governed vocabularies shipped under item 627, as the
 governed release branch takes merges only through approved change requests, which
 `branches.json` records beside the required suites and stamps format 5, and a
 change-request merge meets the branch's gate suites like any other merge. A general
-merge request for every protected branch, which [item 1139](../../ROADMAP.md) tracks,
+merge request for every protected branch, which [item 1139](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks,
 remains open.

@@ -74,7 +74,7 @@ Detailed workflows live in [USAGE.md](../USAGE.md) (covering the [Ask bar](../US
 
 ### Web UI
 
-Workspace-specific limitations are tabulated in [Ontology and shape workbench](ontology-workbench.md#known-gaps) and [Explore, query, maps, and history](explore-and-query.md#known-gaps). A standalone desktop application is planned in [U13](../specs/U13-desktop-application/README.md) ([roadmap item 746](../ROADMAP.md)).
+Workspace-specific limitations are tabulated in [Ontology and shape workbench](ontology-workbench.md#known-gaps) and [Explore, query, maps, and history](explore-and-query.md#known-gaps). A standalone desktop application is planned in [U13](../specs/U13-desktop-application/README.md) ([roadmap item 746](../ROADMAP-DETAILS.md#graph-interaction-ui)).
 
 ## Roadmap
 

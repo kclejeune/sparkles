@@ -2,7 +2,7 @@
 
 > **Status:** specified.
 >
-> **Roadmap:** [item 463](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 463](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -59,4 +59,4 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-Nothing is built. [Item 463](../../ROADMAP.md) tracks the work.
+Nothing is built. [Item 463](../../ROADMAP-DETAILS.md#workstreams) tracks the work.
