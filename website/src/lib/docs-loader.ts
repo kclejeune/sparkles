@@ -35,7 +35,7 @@ interface MarkdownEntryType {
 type InternalContext = LoaderContext & { entryTypes: Map<string, MarkdownEntryType> };
 type InternalStore = LoaderContext["store"] & { addAssetImports(assets: string[], filePath: string): void };
 
-export function docsLoader(site: DocsSite = docsSite): Loader {
+export function docsLoader(site: DocsSite = docsSite, exportIntro?: (id: string) => string): Loader {
   return {
     name: "sparkles-docs",
     async load(context: LoaderContext) {
@@ -50,7 +50,8 @@ export function docsLoader(site: DocsSite = docsSite): Loader {
         const prepared = site.preparePage(page);
         const fileUrl = pathToFileURL(prepared.filePath);
         const contents = prepared.frontmatter + prepared.render;
-        const digest = generateDigest(JSON.stringify([page, contents, prepared.export]));
+        const markdown = (exportIntro?.(page.id) ?? "") + prepared.export;
+        const digest = generateDigest(JSON.stringify([page, contents, markdown]));
         const filePath = path.relative(root, prepared.filePath).split(path.sep).join("/");
         const existing = store.get(page.id);
         if (existing && existing.digest === digest && existing.filePath) {
@@ -71,7 +72,7 @@ export function docsLoader(site: DocsSite = docsSite): Loader {
         store.set({
           id: page.id,
           data: parsed,
-          body: prepared.export,
+          body: markdown,
           filePath,
           digest,
           rendered,

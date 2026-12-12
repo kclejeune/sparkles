@@ -35,6 +35,29 @@ function textOf(node: HastNode): string {
   return (node.children ?? []).map(textOf).join("");
 }
 
+// Match a distinctive node or participant, so moving a diagram does not
+// detach its accessible description. check-dist requires a match for each one.
+const summaries = new Map([
+  ["1. Install", "Load and query the store locally before opening it with the server."],
+  ["Inside a write transaction?", "Execution mode and transaction state determine whether a query can return batches."],
+  ["Affected Pattern Filter", "Changes unrelated to a view can skip its update pass."],
+  ["Candidate Write State", "Validation checks the proposed state before a write can commit."],
+  ["Embedded Rust Core", "Bindings open the engine in process. Remote clients use the server."],
+  ["HTTP, Fuseki, GraphQL", "The server checks identity and access before granting access to graph data."],
+  ["Primary Server (Single Binary)", "The primary supplies backups, replicas, monitoring data and notifications."],
+  ["participant R as Replica", "A read can wait for the replica to reach the requested commit or time out."],
+  ["Documents and Agents", "Documents and agent tools supply evidence for retrieval and answers."],
+  ["Source revision and passages", "Review connects a proposed claim to the source passages that support it."],
+  ["Dataset · Durable UUID", "A branch identifies a series of commits in a dataset. Its graphs contain RDF statements."],
+  ["LiveGeneration", "Compaction replaces a generation. Retention determines which snapshots remain readable."],
+  ["MVCC snapshot", "A SPARQL query reads a snapshot subject to the caller’s access."],
+  ["Above 250,000 quads?", "A large eligible load can build a generation instead of using the ordinary write path."],
+  ["participant G as Guard", "A preview rolls back. The writer publishes an accepted change after the durability step."],
+  ["participant C as Compactor", "Readers keep their snapshots while compaction builds a replacement."],
+  ["Cold query", "Prefetching and read hints prepare data for a cold query."],
+  ["Raw Run Records", "The catalog identifies the raw records behind generated results and manual reports."],
+]);
+
 export function mermaidFence(): HastPluginDefinition {
   return {
     name: "sparkles:mermaid-fence",
@@ -44,11 +67,27 @@ export function mermaidFence(): HastPluginDefinition {
         const pre = node as HastNode;
         const code = pre.children?.find((child) => child.type === "element" && child.tagName === "code");
         if (!code || !classNames(code).includes("language-mermaid")) return;
-        return {
+        const source = textOf(code).trimEnd();
+        const summary = [...summaries].find(([key]) => source.includes(key))?.[1];
+        const diagram = {
           type: "element",
           tagName: "pre",
           properties: { className: ["mermaid"], dataPagefindIgnore: "" },
-          children: [{ type: "text", value: textOf(code).trimEnd() }],
+          children: [{ type: "text", value: source }],
+        };
+        if (!summary) return diagram as never;
+        return {
+          type: "element",
+          tagName: "figure",
+          children: [
+            {
+              type: "element",
+              tagName: "figcaption",
+              properties: { className: ["mermaid-caption"] },
+              children: [{ type: "text", value: summary }],
+            },
+            diagram,
+          ],
         } as never;
       },
     },

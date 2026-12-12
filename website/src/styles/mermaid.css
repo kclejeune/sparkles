@@ -1,44 +1,18 @@
 /* Mermaid diagrams, from the Nimbus `mermaid` registry feature. */
-/* Unprocessed diagrams sit at a compact skeleton height instead of
- * reserving the raw source text's full vertical space, so a page with
- * many diagrams doesn't show towers of empty mermaid source while the
- * runtime is still loading. We hide the text via clip-path and give the
- * box a modest min-height so the layout stays calm. */
-pre.mermaid:not([data-processed]) {
-	min-height: 4rem;
-	max-height: 4rem;
-	overflow: hidden;
-	color: transparent;
-	background: color-mix(
-		in oklch,
-		var(--nb-muted, #f3f4f6) 100%,
-		transparent
-	);
-	border-radius: 0.375rem;
-	position: relative;
+/* Diagram text is the fallback for disabled scripts, pending imports and errors. */
+pre.mermaid:not([data-processed]), pre.mermaid[data-error] {
+  padding: 1rem;
+  background: var(--nb-muted);
+  color: var(--nb-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: 0.875rem;
 }
-pre.mermaid:not([data-processed])::after {
-	content: "";
-	position: absolute;
-	inset: 0;
-	background: linear-gradient(
-		90deg,
-		transparent,
-		color-mix(in oklch, var(--nb-card, #fff) 60%, transparent),
-		transparent
-	);
-	transform: translateX(-100%);
-	animation: nb-mermaid-shimmer 1.4s ease-in-out infinite;
-}
-@keyframes nb-mermaid-shimmer {
-	100% {
-		transform: translateX(100%);
-	}
-}
-@media (prefers-reduced-motion: reduce) {
-	pre.mermaid:not([data-processed])::after {
-		animation: none;
-	}
+.mermaid-caption {
+  color: var(--nb-foreground);
+  font-size: 0.9375rem;
+  line-height: 1.6;
 }
 
 /* Container wrapper for diagram + annotation */
@@ -260,8 +234,7 @@ pre.mermaid[data-error] {
 	margin: 1rem 0;
 	border: 1px solid var(--nb-danger, #dc2626);
 	border-radius: 0.5rem;
-	background: var(--nb-danger-muted, #fef2f2);
-	color: var(--nb-danger, #dc2626);
+
 }
 
 /* Ensure SVG fills the width nicely */

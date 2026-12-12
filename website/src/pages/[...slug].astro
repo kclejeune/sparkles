@@ -1,4 +1,5 @@
 ---
+import { DOC_PAGES } from "../lib/docs-manifest";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
   getDocsStaticPaths,
@@ -41,9 +42,13 @@ const breadcrumbs = await getBreadcrumbs(currentSlug, { collection: entry.collec
 // edit pattern to the file's path in the repository.
 const rawEditUrl = await getEditUrl(entry);
 const editUrl = rawEditUrl && new URL(rawEditUrl).href;
-// Frontmatter wins; git is the fallback.
-const lastUpdated = entry.data.lastUpdated ??
-  await getLastUpdated(entry);
+// The entry points at the methodology. Its timestamp cannot date both sources.
+const sources = DOC_PAGES.find((doc) => doc.id === entry.id)?.sources;
+const results = sources?.[1];
+const resultsEdit = results && editUrl
+  ? await getEditUrl({ ...entry, filePath: `../docs/${results}` })
+  : undefined;
+const lastUpdated = results ? undefined : (entry.data.lastUpdated ?? await getLastUpdated(entry));
 // `tocOn` already implies `tableOfContents !== false`, but TS can't carry
 // that boolean narrowing to the value here — re-check it so `getTOC` only
 // ever sees its options object (or undefined), never `false`.
@@ -67,6 +72,7 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
   noindex={entry.data.noindex}
   markdownUrl={markdownUrl}
   socialImage={socialImage}
+  socialImageAlt={entry.data.socialImage ? undefined : `Sparkles · ${entry.data.title}`}
   lastUpdated={lastUpdated}
   editUrl={editUrl}
   draft={entry.data.draft}
@@ -78,4 +84,12 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
     <BenchmarkSection slot="above-content" section={benchmarkCharts} pageId={entry.id} />
   )}
   <Content components={components} />
+  <Fragment slot="content-footer">
+    {editUrl && (
+      <div class="mt-8 flex flex-wrap gap-5 text-sm underline underline-offset-4" data-pagefind-ignore>
+        <a href={editUrl}>{resultsEdit ? "Edit methodology" : "Edit this page"}</a>
+        {resultsEdit && <a href={new URL(resultsEdit).href}>Edit results</a>}
+      </div>
+    )}
+  </Fragment>
 </DocsLayout>

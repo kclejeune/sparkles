@@ -747,7 +747,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtMs(spWatdiv),
             badge: peerBadge(watdivBars, "lower", { includeSecond: true }),
             bars: watdivBars,
-            href: "/benchmarks/watdiv/",
+            href: featured.report,
             hrefLabel: "WatDiv report",
           },
           {
@@ -970,7 +970,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
 
 function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
-  const catTable = requireTable(tables, (t) => t.headers[0] === "category", "watdiv category");
+  const catTable = requireTable(tables, (t) => t.headers[0] === "category" && t.headers[2] === "sparkles (ms)", "WatDiv category in ms");
+  requireRow(catTable, (r) => r[0] === "all templates" && r[1] === "20 of 20", "WatDiv 20-template cohort");
 
   const makeCat = (
     id: string,
@@ -3008,11 +3009,10 @@ export function getBenchmarkCharts(entryId: string, docsDir?: string): Benchmark
 }
 
 /**
- * Compute bar width percentage in [4, 100] for linear or logarithmic scaling.
- * Zero values render a minimal 2% stub so zero-throughput cells stay visible.
+ * Linear bars start at zero. Log bars start below the smallest positive value.
  */
 export function barWidthPercent(value: number, values: readonly number[], scale: ChartScale = "linear"): number {
-  if (value <= 0) return 2;
+  if (value <= 0) return 0;
   const positives = values.filter((v) => v > 0);
   if (positives.length === 0) return 0;
   const max = Math.max(...positives);
@@ -3029,5 +3029,41 @@ export function barWidthPercent(value: number, values: readonly number[], scale:
     return Math.max(8, Math.min(100, Math.round(pct * 10) / 10));
   }
 
-  return Math.max(4, Math.min(100, Math.round((value / max) * 1000) / 10));
+  return Math.min(100, (value / max) * 100);
+}
+
+/** Editorial selection v1. Both surfaces use the published milliseconds column. */
+const featured = {
+  page: "benchmarks/watdiv",
+  chart: "watdiv-all",
+  report: "/benchmarks/watdiv/#watdiv",
+};
+
+export function featuredMeasurement(docsDir?: string) {
+  const chart = getBenchmarkCharts(featured.page, docsDir)?.charts?.find((c) => c.id === featured.chart);
+  const sparkles = chart?.bars.find((b) => b.label === "Sparkles");
+  if (!sparkles || !chart?.title.includes("20 templates") || !sparkles.display.endsWith(" ms")) {
+    throw new Error("Review the homepage WatDiv cohort and units");
+  }
+  return { value: sparkles.display, href: featured.report };
+}
+
+/** Keep the chart's scope, displayed values and caveats in both Nimbus exports. */
+export function chartMarkdown(section: BenchmarkChartSection): string {
+  const text = (s: string) => s.replace(/([\\`*_[\]<>])/g, "\\$1");
+  const parts = [`**${text(section.heading)}**`, text(section.summary)];
+  for (const tab of section.tabs ?? [{ label: "", charts: section.charts ?? [] }]) {
+    if (tab.label) parts.push(`**${text(tab.label)}**`);
+    for (const chart of tab.charts) {
+      const values = chart.bars.map((bar) =>
+        `- ${text(bar.label)}${bar.note ? ` (${text(bar.note)})` : ""} · ${text(bar.display)}`
+      );
+      const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
+      parts.push(`**${text(chart.title)}** · ${text(chart.subtitle)}`, text(readout), values.join("\n"));
+      if (chart.caption) parts.push(text(chart.caption));
+      if (chart.href) parts.push(`[${text(chart.hrefLabel ?? "Full report")}](${chart.href})`);
+    }
+  }
+  if (section.footnote) parts.push(text(section.footnote));
+  return parts.join("\n\n") + "\n\n";
 }

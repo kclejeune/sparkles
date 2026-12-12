@@ -33,3 +33,9 @@ describe("mermaid fences", () => {
   });
 });
 
+
+test("the accessible summary and original source are present before any script runs", () => {
+  const html = render('```mermaid\nsequenceDiagram\n    participant R as Replica\n```\n');
+  assert.match(html, /<figcaption class="mermaid-caption">A read can wait for the replica/);
+  assert.match(html, /<pre class="mermaid"[^>]*>sequenceDiagram\n    participant R as Replica<\/pre>/);
+});

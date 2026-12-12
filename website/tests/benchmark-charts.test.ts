@@ -59,7 +59,7 @@ describe("benchmark-charts extraction", () => {
         }
 
         if (chart.href) {
-          assert.ok(manifestRoutes.has(chart.href), `chart ${chart.id} links to unknown route ${chart.href}`);
+          assert.ok(manifestRoutes.has(chart.href.split("#")[0]!), `chart ${chart.id} links to unknown route ${chart.href}`);
         }
       }
     }
@@ -255,7 +255,8 @@ describe("benchmark-charts parsing and scaling helpers", () => {
 
     assert.equal(barWidthPercent(100, [10, 100], "linear"), 100);
     assert.equal(barWidthPercent(10, [10, 100], "linear"), 10);
-    assert.equal(barWidthPercent(0, [0, 100], "linear"), 2);
+    assert.equal(barWidthPercent(0, [0, 100], "linear"), 0);
+    assert.equal(barWidthPercent(1.7, [1.7, 239]), (1.7 / 239) * 100);
 
     const logMin = barWidthPercent(3.5, [3.5, 31619], "log");
     const logMax = barWidthPercent(31619, [3.5, 31619], "log");

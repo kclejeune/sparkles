@@ -38,6 +38,8 @@ export interface DocSection {
   readonly collapsed?: boolean;
   readonly pages: readonly DocPage[];
   readonly groups?: readonly DocSection[];
+  /** Additional pages that follow the nested groups in reading order. */
+  readonly afterGroups?: readonly DocPage[];
 }
 
 const page = (
@@ -63,94 +65,111 @@ const workload = (dir: string, label: string): DocPage => ({
   sources: [`benchmarks/${dir}/README.md`, `benchmarks/${dir}/RESULTS.md`],
 });
 
+export const MUSEUM_ID = "examples/museum";
+export const MUSEUM_TASKS = [
+  { label: "Review the identity link", anchor: "review-the-identity-link" },
+  { label: "Test the catalog query", anchor: "test-the-catalog-query" },
+  { label: "Cite a retained attribution", anchor: "cite-a-retained-attribution" },
+] as const;
+
 export const DOC_SECTIONS: readonly DocSection[] = [
   {
-    label: "Getting Started",
-    icon: "ph:rocket-launch",
+    label: "Discover",
+    icon: "ph:compass",
     pages: [
-      page("getting-started", "Quickstart", "GETTING-STARTED.md"),
-      page("features", "Features", "FEATURES.md"),
-      page("capabilities", "Capability Matrix", "CAPABILITIES.md"),
-      page("comparison", "Comparison", "COMPARISON.md"),
+      page("features", "Feature guide", "FEATURES.md"),
+      page("visualization/index", "Web interface", "visualization/README.md"),
+      page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
+      page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
     ],
   },
   {
-    label: "Guides",
+    label: "Get started",
+    icon: "ph:rocket-launch",
+    pages: [
+      page("getting-started", "Install and run Sparkles", "GETTING-STARTED.md"),
+      page("editors", "Set up an editor", "editors.md"),
+    ],
+  },
+  {
+    label: "Learn",
     icon: "ph:book-open-text",
     pages: [
-      page("search/index", "Search and Graph Analysis", "search/README.md"),
-      page("server/index", "Server and Security", "server/README.md"),
-      page("integrations/index", "Libraries and Integrations", "integrations/README.md"),
-      page("operations/index", "Deployment and Operations", "operations/README.md"),
+      page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
+        description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
+      }),
     ],
     groups: [
       {
         label: "Querying",
         pages: [
-          page("querying/index", "SPARQL and Execution", "querying/README.md"),
-          page("querying/incremental-views", "Incremental Views", "querying/incremental-views.md"),
-          page("querying/formats-and-tooling", "Formats and Tooling", "querying/formats-and-tooling.md"),
+          page("querying/index", "SPARQL and execution", "querying/README.md"),
+          page("querying/incremental-views", "Incremental views", "querying/incremental-views.md"),
+          page("querying/formats-and-tooling", "Formats and tooling", "querying/formats-and-tooling.md"),
         ],
       },
       {
-        label: "Storage and History",
+        label: "Reasoning and validation",
         pages: [
-          page("storage/index", "Storage and Durability", "storage/README.md"),
-          page("storage/versioning", "Versioning and Branches", "storage/versioning.md"),
-        ],
-      },
-      {
-        label: "Reasoning and Validation",
-        pages: [
-          page("reasoning/index", "Reasoning and Rules", "reasoning/README.md"),
-          page("reasoning/owl-classification", "OWL 2 Classification", "reasoning/owl-classification.md"),
+          page("reasoning/index", "Reasoning and rules", "reasoning/README.md"),
+          page("reasoning/owl-classification", "OWL 2 classification", "reasoning/owl-classification.md"),
           page("reasoning/validation", "SHACL and ShEx", "reasoning/validation.md"),
         ],
       },
+    ],
+  },
+  {
+    label: "Build",
+    icon: "ph:hammer",
+    pages: [
+      page("integrations/index", "Libraries and clients", "integrations/README.md"),
+      page("search/index", "Search and graph analysis", "search/README.md"),
+      page("server/index", "Server and security", "server/README.md"),
+      page("operations/index", "Deploy and operate", "operations/README.md"),
+    ],
+    groups: [
       {
-        label: "AI and Agents",
+        label: "AI and agents",
         pages: [
-          page("ai/index", "MCP, Ask and Memory", "ai/README.md"),
-          page("ai/graphrag-and-ingestion", "GraphRAG and Ingestion", "ai/graphrag-and-ingestion.md"),
+          page("ai/index", "MCP, Ask and memory", "ai/README.md"),
+          page("ai/graphrag-and-ingestion", "GraphRAG and ingestion", "ai/graphrag-and-ingestion.md"),
         ],
       },
-      {
-        label: "Visualization and Workbench",
-        pages: [
-          page("visualization/index", "Web UI Overview", "visualization/README.md"),
-          page("visualization/ontology-workbench", "Ontology Workbench", "visualization/ontology-workbench.md"),
-          page("visualization/explore-and-query", "Explore, Query and Maps", "visualization/explore-and-query.md"),
-        ],
-      },
+    ],
+  },
+  {
+    label: "Understand",
+    icon: "ph:cpu",
+    pages: [
+      page("concepts", "Core concepts", "CONCEPTS.md"),
+      page("storage/index", "Storage and durability", "storage/README.md"),
+      page("storage/versioning", "Versions and branches", "storage/versioning.md"),
+      page("architecture", "System design", "ARCHITECTURE.md"),
+      page("internals/optimizations", "Query optimizations", "internals/OPTIMIZATIONS.md"),
     ],
   },
   {
     label: "Reference",
     icon: "ph:code",
     pages: [
-      page("usage", "Usage", "USAGE.md"),
+      page("usage", "CLI and configuration", "USAGE.md"),
       page("api", "HTTP API", "API.md"),
-      page("environment", "Environment Variables", "ENVIRONMENT.md"),
-      page("editors", "Editor Integration", "editors.md"),
+      page("environment", "Environment variables", "ENVIRONMENT.md"),
     ],
   },
   {
-    label: "Benchmarks",
+    label: "Evaluate",
     icon: "ph:chart-bar",
     pages: [
-      page("benchmarks/index", "Overview", "BENCHMARKS.md", { title: "Benchmarks" }),
-      page("benchmarks/methodology", "Methodology", "BENCHMARKING.md", {
-        description:
-          "How to measure Sparkles: host selection, pinned comparison engines, release build settings, benchmark harnesses, and record verification.",
-      }),
-      page("benchmarks/workloads", "Workloads Index", "benchmarks/README.md", "Benchmark workloads"),
-      // The shared setup has no measurements of its own. Its RESULTS.md only
-      // points back at the workload index, so the page is the README alone.
-      page("benchmarks/reference", "Reference Setup", "benchmarks/reference/README.md"),
+      page("benchmarks/index", "Benchmark results", "BENCHMARKS.md", { title: "Benchmarks" }),
+      page("capabilities", "Standards and limitations", "CAPABILITIES.md"),
+      page("comparison", "Compare engines", "COMPARISON.md"),
+      page("benchmarks/reference", "How comparisons work", "benchmarks/reference/README.md"),
+      page("benchmarks/workloads", "Choose a workload", "benchmarks/README.md", "Benchmark workloads"),
     ],
     groups: [
       {
-        label: "Workloads",
+        label: "SPARQL",
         collapsed: true,
         pages: [
           workload("synthetic", "Synthetic"),
@@ -158,31 +177,45 @@ export const DOC_SECTIONS: readonly DocSection[] = [
           workload("sp2bench", "SP²Bench"),
           workload("dbpedia", "DBpedia"),
           workload("bsbm", "BSBM"),
-          workload("reasoning", "LUBM and Reasoning"),
+        ],
+      },
+      {
+        label: "Reasoning and ontologies",
+        collapsed: true,
+        pages: [
+          workload("reasoning", "LUBM and reasoning"),
           workload("el-classification", "OWL 2 EL & DL Classification"),
-          workload("full-text", "Full-Text Search"),
-          workload("entity-search", "Entity Search"),
-          workload("vector", "Vector Search"),
+        ],
+      },
+      {
+        label: "Search, spatial and graph",
+        collapsed: true,
+        pages: [
+          workload("full-text", "Full-text search"),
+          workload("entity-search", "Entity search"),
+          workload("vector", "Vector search"),
           workload("spatial", "GeoSPARQL"),
-          workload("graph", "Graph Algorithms"),
-          workload("engine", "Engine Overheads"),
-          workload("loading", "Loading and Index Builds"),
-          workload("writes", "Writes and Updates"),
-          workload("bindings", "Language Bindings"),
-          workload("natural-language", "Natural Language"),
-          workload("memory", "Memory and Disk"),
-          workload("web-ui-scale", "Web UI at Scale"),
+          workload("graph", "Graph algorithms"),
+        ],
+      },
+      {
+        label: "Storage, writes, bindings and UI",
+        collapsed: true,
+        pages: [
+          workload("engine", "Engine overheads"),
+          workload("loading", "Loading and index builds"),
+          workload("writes", "Writes and updates"),
+          workload("bindings", "Language bindings"),
+          workload("natural-language", "Natural language"),
+          workload("memory", "Memory and disk"),
+          workload("web-ui-scale", "Web UI at scale"),
         ],
       },
     ],
-  },
-  {
-    label: "Architecture",
-    icon: "ph:cpu",
-    pages: [
-      page("concepts", "Core Concepts", "CONCEPTS.md"),
-      page("architecture", "System Design", "ARCHITECTURE.md"),
-      page("internals/optimizations", "Query Optimizations", "internals/OPTIMIZATIONS.md"),
+    afterGroups: [
+      page("benchmarks/methodology", "Run the benchmarks", "BENCHMARKING.md", {
+        description: "Choose a host, build comparison engines, run the benchmark harnesses and verify records.",
+      }),
     ],
   },
 ];
@@ -195,7 +228,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
 export const PUBLIC_ASSET_DIRS: readonly string[] = ["images", "benchmarks/synthetic/figures"];
 
 function flatten(section: DocSection): DocPage[] {
-  return [...section.pages, ...(section.groups ?? []).flatMap(flatten)];
+  return [...section.pages, ...(section.groups ?? []).flatMap(flatten), ...(section.afterGroups ?? [])];
 }
 
 /** Every published page, in sidebar order. */
@@ -207,6 +240,15 @@ export function routeOf(id: string): string {
   return slug === "" ? "/" : `/${slug}/`;
 }
 
+/** Use exact routes even when siblings share a URL prefix. */
+export function primaryNavigation(pathname: string) {
+  const current = pathname.replace(/\/?$/, "/");
+  return DOC_SECTIONS.map((section) => {
+    const routes = flatten(section).map(({ id }) => routeOf(id));
+    return { label: section.label, href: routes[0]!, active: routes.includes(current), current: routes[0] === current };
+  });
+}
+
 type SidebarConfigItem = string | { label: string; items: SidebarConfigItem[]; icon?: string; collapsed?: boolean };
 
 function sidebarGroup(section: DocSection): SidebarConfigItem {
@@ -214,7 +256,11 @@ function sidebarGroup(section: DocSection): SidebarConfigItem {
     label: section.label,
     ...(section.icon ? { icon: section.icon } : {}),
     ...(section.collapsed ? { collapsed: true } : {}),
-    items: [...section.pages.map((p) => p.id), ...(section.groups ?? []).map(sidebarGroup)],
+    items: [
+      ...section.pages.map((p) => p.id),
+      ...(section.groups ?? []).map(sidebarGroup),
+      ...(section.afterGroups ?? []).map((p) => p.id),
+    ],
   };
 }
 
@@ -224,11 +270,12 @@ export function sidebarItems(): SidebarConfigItem[] {
 }
 
 function checkManifest(): void {
-  const ids = new Set<string>();
+  const routes = new Set<string>();
   const sources = new Set<string>();
   for (const p of DOC_PAGES) {
-    if (ids.has(p.id)) throw new Error(`docs-manifest: page id "${p.id}" is listed twice`);
-    ids.add(p.id);
+    const route = routeOf(p.id);
+    if (routes.has(route)) throw new Error(`docs-manifest: duplicate route ${route}`);
+    routes.add(route);
     for (const source of p.sources) {
       if (sources.has(source)) throw new Error(`docs-manifest: source "${source}" is listed twice`);
       if (!source.endsWith(".md") || source.startsWith("/") || source.split("/").includes("..")) {

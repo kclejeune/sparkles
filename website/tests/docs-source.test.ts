@@ -368,7 +368,7 @@ describe("link rewriting", () => {
   test("BENCHMARKING.md is published at /benchmarks/methodology/ and linked internally", () => {
     const methodology = DOC_PAGES.find((p) => p.id === "benchmarks/methodology");
     assert.ok(methodology, "benchmarks/methodology must be listed in docs-manifest.ts");
-    assert.equal(methodology.label, "Methodology");
+    assert.equal(methodology.label, "Run the benchmarks");
     assert.deepEqual(methodology.sources, ["BENCHMARKING.md"]);
     assert.equal(routeOf(methodology.id), "/benchmarks/methodology/");
     assert.ok(methodology.description && methodology.description.length > 0);
@@ -384,7 +384,7 @@ describe("link rewriting", () => {
     assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), "https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md");
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
-    assert.match(overview.render, /\[Methodology\]\(\/benchmarks\/methodology\/\)/);
+    assert.match(overview.render, /\[Run the benchmarks\]\(\/benchmarks\/methodology\/\)/);
     assert.ok(overview.render.includes("https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md"));
   });
 });

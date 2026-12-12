@@ -98,7 +98,11 @@ List installable items: `npx @cloudflare/nimbus-docs list`.
 
 ## Sidebar
 
-`sidebar.items` in `astro.config.ts` comes from `sidebarItems()` in `src/lib/docs-manifest.ts`, so the sidebar and the published pages are one list. Each label is the page's `label` in the manifest, which the loader stores as the entry's `sidebar.label`, so labels keep their spelling (`BSBM`, `DBpedia`, `OWL 2 EL Classification`). The Benchmarks group holds the summary (`Overview`), the `Workloads Index`, the `Reference Setup` and a collapsed `Workloads` group with one page per workload. The header's primary links are the same groups (`src/components/Header.astro` reads them from the config).
+The manifest drives the sidebar and the seven primary destinations. Each group opens its first page. The header matches the exact route of every descendant and reserves the current page marker for the destination itself. Keep existing IDs when regrouping. Evaluate places the comparison rules before four workload groups and the operator instructions last.
+
+The museum tutorial at `/examples/museum/` publishes only `docs/examples/museum/README.md`. Its six inputs remain repository links. Keep `MUSEUM_TASKS` aligned with the guide headings. The homepage reads the first shell example and CSV result from the guide. The homepage measurement and benchmark overview use the WatDiv all-templates row in `benchmarks/watdiv/RESULTS.md`. Review the selection, units, cohort and answer checks when changing that report.
+
+Joined workloads have separate edit links and omit the single-file timestamp. The loader includes chart summaries and values in Markdown and agent exports. For each new Mermaid diagram, add a short accessible description in `src/lib/mermaid-fence.ts`. The original source remains readable without scripts.
 
 Everything else: <https://nimbus-docs.com/navigation/sidebar/>.
 

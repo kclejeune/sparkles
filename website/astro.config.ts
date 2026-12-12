@@ -14,10 +14,10 @@ const nimbusConfig = defineNimbusConfig({
   site: "https://sparkles.kclj.io",
   title: "Sparkles",
   description:
-    "Sparkles is a Rust RDF graph database for ontology editing, SPARQL queries and AI memory with citations.",
+    "Edit an RDF graph, test a SPARQL query and trace the answer to its source.",
   locale: "en",
   github: "https://github.com/kclejeune/sparkles",
-  socialImageAlt: "Sparkles RDF graph database and ontology workbench",
+  socialImageAlt: "Sparkles · Edit an RDF graph, test a SPARQL query and trace the answer to its source.",
   // Pages are read from the repository's docs/ folder, so `{path}` is
   // `../docs/<file>.md`; src/pages/[...slug].astro resolves the `..` to give
   // an edit link to the file in docs/.
