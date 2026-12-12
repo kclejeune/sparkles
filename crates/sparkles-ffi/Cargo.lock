@@ -3430,6 +3430,7 @@ dependencies = [
 name = "sparkles-ontology"
 version = "0.1.0"
 dependencies = [
+ "oxilangtag",
  "oxiri",
  "oxrdf",
  "sparkles-budget",
