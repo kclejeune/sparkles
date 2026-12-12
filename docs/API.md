@@ -10713,7 +10713,7 @@ The dataset page's **Write-time validation** panel lets an administrator configu
 disable the guard on a writable server. It shows both sections of a combined guard.
 Its editor configures a standalone SHACL or ShEx guard, with sources taken from named
 graphs, supplied inline, or both. The combined editor is tracked in
-[roadmap item 1350](ROADMAP.md#tier-4-worth-doing-not-urgent). It sets the mode, baseline, data
+[roadmap item 1350](ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent). It sets the mode, baseline, data
 selection, inferences, timeout and report limit. For an in-memory dataset, `GET`
 returns the guard configuration with its inline source, so the settings can be edited
 without supplying the source again. A persistent dataset keeps its copy of the source

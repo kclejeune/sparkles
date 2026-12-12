@@ -1606,7 +1606,7 @@ the 28 confirmed one-thread slower observations across 13 queries (`class-predic
 `export-500k`, `expr-order-key`, `expr-agg-arg`, `optional-count`, `range-topk`,
 `star-join` and `order-by-full`), all of which had zero instruction-increase flags and are
 tracked per query alongside unresolved diagnostic and full-range observations in
-[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+[item 1680's ledger](../../ROADMAP-DETAILS.md#query-costs-and-observations-in-item-1680).
 
 ### Isolated cursor BIND reuse confirmation of ffac23471 against 944f62c4f
 
@@ -1723,7 +1723,7 @@ at `perf_event_paranoid 2`) returned zero flags (`verdict: clean`) on eager `pat
 `types-grouped` (`1.0002` user instructions, `0.999` CPU time, `3.50` vs `3.50` context
 switches) and `minus` (`1.0001` user instructions, `1.005` CPU time, `3.50` vs `3.50`
 context switches). All three eager entries are tracked under
-[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+[item 1680's ledger](../../ROADMAP-DETAILS.md#query-costs-and-observations-in-item-1680).
 
 Seven controlled same-binary (`sparkles-tip` against itself with `SHARE_STORE=1`)
 multi-thread streaming runs on quiet Atlas (6 P-cores with SMT on CPUs 0 to 11, client on

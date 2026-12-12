@@ -13345,6 +13345,14 @@ and building a partial EL or Horn taxonomy, the classifier frees conjunction con
 pending to-do buffers and non-subsumer tables and sets `partial_over` on memory refusal
 so a Horn run preserves its tier rather than silently downgrading to EL.
 
+### Horn memory controls
+
+Keep three controls for item 1748. On Forge, `ore_ont_9835` completed with a
+certified answer in 10.8 s and 17,312 conjunctions. The Horn runs for
+`ore_ont_11196` and `ore_ont_11553` finished within the default 1 GiB in 16.3 s
+and 15.7 s respectively. Only non-Horn axioms left those answers partial.
+Record thread count and budget for matched reruns.
+
 ### Incremental classification checks
 
 For item 1365, compare the patched index and taxonomy with a fresh classifier
@@ -13364,7 +13372,8 @@ regression in another.
   preserve their premises, including runs without `el_only`.
 - **Memory limits.** Admit operands before collection on both incremental and
   fresh paths. Reserve interner growth and overlapping rehash storage before
-  mutation. Test repeated mentions against distinct retained class references. When the
+  mutation. Base admission on distinct retained class references.
+  Test repeated mentions of a single class under a tight budget. When the
   classifier fits without the retained axiom list, evict that list and check
   both the next edit and the next fresh run.
 - **Server handles.** Compare repeated axioms through the server's
@@ -13386,7 +13395,10 @@ until a quiet Intel run confirms the effect.
 | `bx_4xarzecx` | `9621fb27` and `f6afc3bb` | 4 | 1.004–1.29 |
 | `bx_z8s55a5v` | `e45808db` and `c351c8ed` with 8,000 extra assertions | 1 | 1.03–1.30 |
 
-#### Counting overhead on unchanged classifications
+On Atlas, time a fresh classification beside a retained classifier and
+compare it with the same fresh run alone at matching thread counts.
+
+### Counting overhead on unchanged classifications
 
 This item holds one line per file for the costs that the one-thread rounds of item
 896 found above 1 in both rounds on files that make no counting attempt and derive
@@ -13418,7 +13430,7 @@ record the costs that the Intel rule confirms, and recover them through item 722
 recovery of the code layout or a cheaper probe test against the recorded baseline.
 Keep this item open until every confirmed cost passes the Intel rule.
 
-#### Rooted classification on Intel
+### Rooted classification on Intel
 
 Quiet Intel EL qualification of item 823 on `atlas` (13th Gen Intel Core i5-13500,
 same-binary unrooted against default rooted from the `wally` release build on commit

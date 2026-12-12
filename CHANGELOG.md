@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Key matching, OPTIONAL probes and remote calibration
+
+- Item 1527 added selective shared-value postings in `84cfd3bed`. The
+  [key matcher](crates/sparkles-owl/src/classify/world.rs) checks full keys,
+  records dependencies and falls back to dense matching. The spanning forest
+  in `8bb5f5e7d` preserves these checks. Memory-test calibration is separate.
+- Item 494 added per-batch OPTIONAL probes in `fbbf77ae8` with bounded
+  fallback for ineligible inputs. The [cursor cases](crates/sparkles-core/tests/cursor_optional_probe.rs)
+  cover the probe. Items 495 and 854 track separate costs.
+- Item 1133 compared two remote screens. Boat reported geometric means of
+  0.85–0.955 and 0.93 against 1.03–1.05 and 1.03 on Namespace. A Boat run
+  comparing identical builds showed 2% bias. The quiet Intel comparison
+  remains the [screen of record](docs/BENCHMARKING.md#explicit-remote-executors).
+
 ### Replication design, classification and query execution
 
 - Item 280 settled the [replication design](docs/specs/F10-replication.md#13-replication-and-high-availability-design)
