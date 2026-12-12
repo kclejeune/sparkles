@@ -488,7 +488,7 @@ The time to ready stays at 52 ms with and without the prewarm.
 The final build runs `group-avg` and `expr-agg-arg` at 10.5M within 0.5% of main warm and
 no slower cold, with the instructions and cycles of main. Warm point lookups run 1.6% to 2.5%
 more instructions for the check of cold segments, which
-[item 516](../../ROADMAP.md#performance-follow-ups) covers. Revisions, binary hashes,
+[item 516](../../ROADMAP-DETAILS.md#performance-follow-ups) covers. Revisions, binary hashes,
 scripts and compressed samples appear in [Run environment](#run-environment).
 
 ## Separate Wally optional-chain profile

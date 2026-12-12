@@ -370,7 +370,7 @@ run. The new `Stats::shape_certified` and `Stats::shape_runs` report it, and
 `Limits::bounds` turns the step off with the Horn bounds. The bounds run before the
 ontology's own run and take at most half of the time a deadline leaves. An ontology
 whose bounds decline pays for their runs before its own, which
-[roadmap item 1750](docs/ROADMAP.md) tracks with the cases that decline. The
+[roadmap item 1750](docs/ROADMAP-DETAILS.md#tier-3-big-bets) tracks with the cases that decline. The
 `el_classify` example reports an inconsistent ontology as complete beside SWRL rules it
 passed over, since a rule cannot make inconsistent axioms consistent.
 
