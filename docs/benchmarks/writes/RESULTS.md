@@ -615,7 +615,7 @@ changed throughput from 239 to 217 q/s, against QLever's 85 q/s on its changed s
 *Measured on Forge; commit revisions, dates and the 1.05M and 10.5M changed-store suite
 records appear in [Run environment](#run-environment).*
 
-### Automatic compaction, 10.5M triples
+### Automatic compaction, 1.05M triples
 
 This test sends 50,000 single-triple commits, 35,000 inserts and 15,000 deletes, to the
 1.05M store, each as its own HTTP request.
@@ -711,7 +711,7 @@ A new branch writes about 1.4 KB of files and takes about 70 KB on disk once its
 log opens, because it shares its upstream's index files until it compacts. A query on the
 branch reads the same cached blocks as `main` and takes as long.
 
-### Point-in-time reads, 10.5M triples
+### Point-in-time reads, 1.05M triples
 
 A 1,000,000-triple base takes 50,000 single-quad commits in one generation, with history
 retention covering every commit. Request times exclude process startup, and repeated rows
