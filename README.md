@@ -12,9 +12,6 @@ The names match. The engraving credit is wrong.
 curator tests the link on a branch, a developer checks which works appear in
 a SPARQL query, and an AI assistant cites the source behind each answer.
 
-Sparkles aims for state-of-the-art reasoning and query performance so that
-even on a large graph, the consequences of one edit can guide the next.
-
 > [!WARNING]
 > **Sparkles is experimental.** There are no releases or published binding packages.
 > The disk format, CLI, HTTP API and library APIs can change without a migration path.
@@ -110,10 +107,9 @@ The [Web UI tour](docs/visualization/README.md#web-ui-tour) covers the other vie
 
 ### Architecture
 
-The server, CLI and [embedded libraries](docs/integrations/README.md#libraries-and-bindings)
-share a [Rust storage and query engine](docs/ARCHITECTURE.md).
-The [architecture diagram](docs/images/architecture-overview.svg) shows how embedded applications
-and the server share the query engine and storage layer. Check [transaction and result handling](docs/integrations/README.md)
+The [architecture diagram](docs/images/architecture-overview.svg) shows how the server,
+CLI and [embedded libraries](docs/integrations/README.md#libraries-and-bindings) share a
+[Rust storage and query engine](docs/ARCHITECTURE.md). Check [transaction and result handling](docs/integrations/README.md)
 when choosing a [library or client](docs/README.md#libraries-and-clients).
 The JVM binding can fall back to Jena ARQ.
 
@@ -131,7 +127,7 @@ Core i5-13500 with 16 GiB of RAM.
 | [Build an index from English DBpedia](docs/benchmarks/loading/RESULTS.md#bulk-loading) | One load of [1.24 billion input lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) took **480 s** under a 14 GiB limit. Peak resident memory was **6,059 MiB**. |
 
 The classification time covers the reasoner alone. A separate study measures
-[reclassification after an edit](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793).
+[reclassification after an edit](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk).
 
 Memory use is one of the [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs).
 With 16 readers on 10.5 million synthetic triples,
@@ -173,10 +169,6 @@ inform ontology workflows. [HermiT](http://www.hermit-reasoner.com/) and
 
 The [capability matrix](docs/CAPABILITIES.md#capability-status) describes the
 current source tree. The [roadmap](docs/ROADMAP.md) lists remaining work.
-
-AI models wrote much of the code, tests and documentation under the maintainer's
-direction and review.
-Bug reports are welcome.
 
 Sparkles uses the [Apache License 2.0](LICENSE). Vendored `spargebra` retains its
 MIT OR Apache-2.0 license. See the third-party licenses for

@@ -29,7 +29,7 @@ describes the index layout and commit protocol.
 | Term encoding | Maps every RDF term to a 64-bit tagged id. Canonical integers, decimals, doubles, booleans, dates, and dateTimes store inline; all other terms stay in the vocabulary to preserve exact lexical identity. |
 | Seven framed permutations | Stores SPO, SOP, PSO, POS, OSP, OPS, and GSPO in 32,768-row blocks split into 2,048-row frames so lookups decode only touched frames, with versions tracked in `meta.json`. |
 | Vocabulary and numeric column | Memory-maps a front-coded base vocabulary with an append-only delta, optional FSST (`--vocab-codec fsst`, ~30% smaller, off by default), and an 8-byte numeric side column (`vocab.num`) for range filters and aggregates. |
-| Statistics and predicate patterns | Keeps predicate, class, and graph counts plus delta-adjusted per-subject predicate patterns for default and union graphs, accelerating `GROUP BY ?p` and `spk:hasPredicate` ([X11](../specs/X11-index-compression-and-predicate-patterns.md#outcome)). |
+| Statistics and predicate patterns | Sparkles counts predicates, classes and graphs. It adjusts [per-subject predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md#outcome) for changes in the default and union graphs to accelerate `GROUP BY ?p` and `spk:hasPredicate`. |
 
 Readers reject overflowing tenth-byte varints as corruption, and predicate patterns fall back to ordinary permutations under triple protections, RDFS on read, specific named graphs, or large deltas.
 
@@ -50,7 +50,17 @@ A persistent dataset and its branches share one pre-commit storage quota countin
 
 ### Cold reads
 
-Read paths batch constant vocabulary prefetches, grow scan read-ahead from 1 MiB to 4 MiB, and decode join columns in parallel (reading single 2,048-row frames for point lookups and full blocks for wider joins; [X07](../specs/X07-cold-sparse-reads.md), [optimizations](../internals/OPTIMIZATIONS.md#cold-reads)). `serve --prewarm` snapshots cached blocks and resident pages (up to 4 GiB) into `prewarm.json` for low-priority reload after restart, cutting cold `star-lookup` from 11.4 ms to 3.3 ms and `star-join` from 78 ms to 33 ms at 10.5M triples. Startup warm-up maps executable pages before readiness ([USAGE.md](../USAGE.md#memory-and-caches)), and `profile=io` reports per-phase I/O counters ([API.md](../API.md#the-io-profile)).
+For [cold reads](../specs/X07-cold-sparse-reads.md), Sparkles batches vocabulary
+prefetches for constants, grows scan read-ahead from 1 MiB to 4 MiB and decodes
+join columns in parallel. [Point lookups](../internals/OPTIMIZATIONS.md#cold-reads)
+read individual 2,048-row frames. Wider joins read full blocks.
+
+`serve --prewarm` records up to 4 GiB of cached blocks and resident pages in
+`prewarm.json` for low-priority reload after restart. At 10.5M triples, prewarming
+cut cold `star-lookup` from 11.4 ms to 3.3 ms and `star-join` from 78 ms to 33 ms.
+[Startup warm-up](../USAGE.md#memory-and-caches) maps executable pages before
+readiness. [`profile=io`](../API.md#the-io-profile) reports I/O counters for each
+query phase.
 
 ### Loading data
 
@@ -103,14 +113,29 @@ A refusal leaves the old head in place. For a successful rebuild, Sparkles switc
 `CURRENT` atomically. For an ordinary persistent change, it synchronizes the WAL and
 new terms before publishing the snapshot and acknowledging the commit. Concurrent
 writers can share that synchronization. The [commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)
-also covers previews and unchanged data. Readers share persistent delta and control
-maps with the writer ([X16](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)).
+also covers previews and unchanged data. Readers and the writer share
+[persistent delta and control maps](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome).
 
-Group commit batches updates, Graph Store writes, uploads, patches, SHACL guards, and indexed datasets behind one durability fence ([X09](../specs/X09-group-commit-by-default.md), [write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency)); disable via `--no-group-commit` or `SPARKLES_GROUP_COMMIT=off`. Writes up to 64 KiB within preallocated space use write-through handles on FUA drives, falling back to `fdatasync`. Each dataset queues up to 64 commits or 4 MiB (15–21 MiB RSS under 16 concurrent writers at 10.5M triples). Durable jobs checkpoint a 256 MiB-capped control keyspace to `control.bin` alongside WAL v3 and `control.log` ([C26](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility)).
+[Group commit](../specs/X09-group-commit-by-default.md) lets updates, Graph Store
+writes, uploads and patches share a durability fence, including on datasets with
+SHACL guards or secondary indexes. Disable it with `--no-group-commit` or
+`SPARKLES_GROUP_COMMIT=off`. Writes up to 64 KiB within preallocated space use
+write-through handles on FUA drives and fall back to `fdatasync`. Each dataset
+queues up to 64 commits or 4 MiB. The [write benchmarks](../benchmarks/writes/RESULTS.md#durable-commit-latency)
+measured 15–21 MiB RSS with 16 concurrent writers at 10.5M triples.
+
+[Durable jobs](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility)
+checkpoint a control keyspace to `control.bin` alongside WAL v3 and `control.log`.
+The default limit on the keyspace is 256 MiB.
 
 ## Encryption at rest
 
-Sparkles encrypts temporary query spill files under `--spill encrypted`, encrypts backup repositories with operator-supplied keys or passphrases ([backups](../operations/README.md#backups)), and seals write-only runtime secrets under `--secrets-key` ([settings](../operations/README.md#settings-and-notifications)). Live RDF index, vocabulary, and WAL files on local disk remain unencrypted (roadmap [item 65](../ROADMAP.md), [F11](../specs/F11-encryption-at-rest.md)); deployments needing encrypted live data rely on filesystem or volume encryption.
+`--spill encrypted` encrypts temporary query spill files. Operators can encrypt
+[backup repositories](../operations/README.md#backups) with keys or passphrases
+and seal [write-only runtime secrets](../operations/README.md#settings-and-notifications)
+with `--secrets-key`. [Encryption at rest](../specs/F11-encryption-at-rest.md)
+does not cover live RDF indexes, vocabulary files or the WAL. Use filesystem or
+volume encryption to protect those files.
 
 ## Compaction, clones and integrity
 
@@ -135,13 +160,24 @@ Versioning and history gaps live in [versioning.md](versioning.md#known-gaps).
 
 ### Storage and execution
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Scale and format cutoff | Largest measured dataset is 1.24B-triple English DBpedia; pre-cutoff databases require `sparkles dump` and `load` (`sparkles migrate --check` flags obsolete files). | [Item 1](../ROADMAP.md), [X16](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) |
-| Codecs and cold reads | FSST stays off by default (4–12% slower on string-heavy queries). First-query wakeup, framed cold `export-1m`, and warm point-lookup checks carry tracked costs; prewarming caps at 4 GiB. | [Items 160, 516, 572, 573](../ROADMAP.md) |
-| Writes and encryption | Live RDF files stay unencrypted; serial message-free WAL latency, spatial write verification, and small first-load rebuilds remain tracked. | [Items 65, 448, 1097, 1490](../ROADMAP.md) |
-| Execution and memory | Eager fallbacks, non-spilling order-dependent `DISTINCT`, 4,000-level plan cap, allocator overhead (~1.16–1.2×), and graph views remain open. Caller-owned snapshot getters stay unbudgeted; use `WriteTxn::prepare_read_view` for checked reads. | [Items 7, 17, 27, 84, 88, 496–498](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Scale and format compatibility | The largest measured dataset is English DBpedia at 1.24 billion triples. Run `sparkles migrate --check` before changing builds. Databases outside the [format cutoff](../specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479) require a dump and reload. |
+| Codecs and cold reads | FSST is off by default. String-heavy queries measured 4–12% slower with it. Prewarming covers at most 4 GiB. |
+| Read latency | An idle start can delay the first query. Check [dense exports](../specs/X07-cold-sparse-reads.md#dense-reads-at-101b) and [warm point lookups](../specs/X07-cold-sparse-reads.md#phase-4-and-the-join-read) separately. |
+| Writes and encryption | Even a small initial file load can rebuild the index. Check [serial WAL latency](../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path) and [spatial write costs](../benchmarks/writes/RESULTS.md#spatial-index-commit-cost). Live data files are unencrypted. |
+| Execution | Some queries fall back to eager execution. Plans [nest at most 4,000 levels](../API.md#nesting-limits), and some order-dependent `DISTINCT` operations [cannot spill](../API.md#disk-spill). Public incremental views support table results only. |
+| Memory | Allow for allocator overhead of roughly 1.16–1.2× the counted bytes. Caller-owned snapshot getters bypass the memory budget. Use `WriteTxn::prepare_read_view` for checked reads. |
 
 ## Roadmap
 
-Core design specs are [C05](../specs/C05-tabular-imports.md), [C13](../specs/C13-automatic-compaction.md), [C26](../specs/C26-durable-jobs-and-delivery.md), [F11](../specs/F11-encryption-at-rest.md), [F19](../specs/F19-mappings-and-virtual-graphs/README.md), [X07](../specs/X07-cold-sparse-reads.md), [X09](../specs/X09-group-commit-by-default.md), [X11](../specs/X11-index-compression-and-predicate-patterns.md), and [X16](../specs/X16-storage-consolidation/SPEC.md), prioritized in the [central roadmap](../ROADMAP.md#completion-paths-for-partially-complete-specs).
+The storage designs cover [tabular imports](../specs/C05-tabular-imports.md),
+[mappings and virtual graphs](../specs/F19-mappings-and-virtual-graphs/README.md),
+[automatic compaction](../specs/C13-automatic-compaction.md) and
+[storage consolidation](../specs/X16-storage-consolidation/SPEC.md). The
+[read path](../specs/X07-cold-sparse-reads.md) uses
+[compressed indexes and predicate patterns](../specs/X11-index-compression-and-predicate-patterns.md).
+The write path includes [group commit](../specs/X09-group-commit-by-default.md)
+and [durable jobs](../specs/C26-durable-jobs-and-delivery.md). The
+[encryption design](../specs/F11-encryption-at-rest.md) describes which files
+Sparkles protects.

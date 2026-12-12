@@ -4,7 +4,9 @@ description: Incremental RDFS, OWL 2 RL, Jena rules and Datalog, query-time RDFS
 
 # Reasoning and validation
 
-Sparkles derives inferred facts through incremental RDFS, OWL 2 RL, Jena, Datalog, and SHACL or SPIN rules alongside query-time RDFS rewriting, OWL 2 QL rewriting, and demand derivation. It also ships an OWL 2 axiom model and concurrent classifier, SHACL 1.2 and ShEx 2.2 validators with incremental write guards, schema discovery, and openCAESAR/OML support ([capability matrix](../CAPABILITIES.md#capability-status)).
+Sparkles can materialize inferred facts, rewrite queries using RDFS or OWL 2 QL,
+or derive facts as a query runs. See the [capability matrix](../CAPABILITIES.md#capability-status)
+to compare reasoning and validation options.
 
 | Guide | Scope |
 |---|---|
@@ -16,7 +18,7 @@ Sparkles derives inferred facts through incremental RDFS, OWL 2 RL, Jena, Datalo
 
 ## Reasoning, validation and schema
 
-Inferences can be materialized incrementally or derived on demand at query time. OWL 2 classification and shape validation are documented in [OWL 2 classification](owl-classification.md) and [Validation and schema](validation.md).
+Materialization stores derived facts for later queries. Demand derivation computes the facts a query needs as it runs.
 
 ### Reasoning
 
@@ -24,8 +26,10 @@ Inferences can be materialized incrementally or derived on demand at query time.
 
 | Area | Behavior and scale |
 |---|---|
-| Profiles and scale | `sparkles-reasoner`, `/$/reason`, and `sparkles infer run` materialize RDFS, OWL 2 RL, and Jena rules directly from compressed indexes. On 16 cores, LUBM(1000) RDFS (138M triples) runs in 91 s at 15.2 GiB RSS, and OWL2Bench 5-university OWL 2 RL runs in 44 s at 9.5 GiB RSS ([F16](../specs/F16-materialization-at-scale.md#outcome), [results](../benchmarks/reasoning/RESULTS.md#owl2bench)). |
-| OWL 2 RL parity | `owl-rl` covers OWL 2 Profiles §4.3 tables, passes 97 of 102 verdicts across all 70 approved W3C OWL 2 RL cases in both closure and explicit-rule modes (1 known gap, 4 unchecked), and matches Nemo triple for triple across LUBM, OWL2Bench, and checked W3C cases ([reference comparison](../benchmarks/reasoning/README.md#the-owl-2-rl-reference)). `dt-type2`, `dt-eq`, and `dt-diff` run over canonical OWL 2 data values in rules and diagnostics; `eq-ref` stays omitted, and property chains and keys of any length are covered ([F23](../specs/F23-reasoner-core/SPEC.md#outcome)). |
+| Profiles | `sparkles-reasoner`, `/$/reason` and `sparkles infer run` materialize RDFS, OWL 2 RL and Jena rules from compressed indexes. See [materialization at scale](../specs/F16-materialization-at-scale.md#outcome) and [OWL2Bench results](../benchmarks/reasoning/RESULTS.md#owl2bench). |
+| OWL 2 RL coverage | In both closure and explicit-rule modes, `owl-rl` passes 97 of 102 verdicts across 70 approved W3C cases. One verdict differs and four are unchecked. |
+| OWL 2 RL comparison | Sparkles and Nemo derive the same triples on LUBM, OWL2Bench and the checked W3C cases. See the [reference comparison](../benchmarks/reasoning/README.md#the-owl-2-rl-reference). |
+| OWL 2 RL rules | [Rule evaluation](../specs/F23-reasoner-core/SPEC.md#outcome) uses canonical OWL 2 values for `dt-type2`, `dt-eq` and `dt-diff`. It handles property chains and keys of any length but omits `eq-ref`. |
 | Closures and storage | Transitive relations, subclass/subproperty hierarchies, and `owl:sameAs` use SCC-condensation and union-find closures stored in a columnar tier (~52 bytes/fact). Default-on Union-Find canonical `owl:sameAs` compression holds equivalence cliques in O(k) memory during fixpoint evaluation. |
 | Concurrency and updates | Runs in parallel (`--reason-threads`), enforces derived-triple and memory limits (50M default), updates incrementally while retaining only derived facts, and refreshes automatically via `--auto-reason` or `PUT /$/reason/{ds}/auto`. |
 | Imports and diagnostics | Follows `owl:imports` via Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)), reports staleness in `/$/reason/{ds}` and `Sparkles-Inferences`, and runs 19 inconsistency checks at `/$/reason/{ds}/diagnostics`. |
@@ -37,16 +41,16 @@ Rule bodies of three or more atoms use sampled planning when cheaper than static
 | Mode or feature | Behavior and selection |
 |---|---|
 | RDFS on read | Enabled via `/$/rdfs/{ds}`, `serve --rdfs`, or `query --rdfs`, matching Fuseki `--rdfs` and Jena `ja:DatasetRDFS` across 55 fixture queries ([API.md](../API.md#rdfs-on-read)). |
-| Demand derivation | `reasoning=demand` derives needed facts at query time for RDFS, OWL 2 RL, or Jena rules (including backward rules) without materializing, emitting `Derive` plan nodes ([API.md](../API.md#query-time-reasoning), [F17](../specs/F17-query-time-reasoning.md#outcome)). |
-| Automatic (`auto`) | `reasoning=auto` reads fresh materialization or falls back to demand derivation. Fuseki `jr:ruleMode` maps to `auto`, `demand`, or materialized ([G08](../specs/G08-fuseki-configuration.md#rule-modes-and-query-time-reasoning)). |
+| Demand derivation | `reasoning=demand` derives needed facts at query time for RDFS, OWL 2 RL, or Jena rules (including backward rules) without materializing, emitting `Derive` plan nodes ([API.md](../API.md#query-time-reasoning), [demand derivation](../specs/F17-query-time-reasoning.md#outcome)). |
+| Automatic (`auto`) | `reasoning=auto` reads fresh materialization or falls back to demand derivation. Fuseki `jr:ruleMode` maps to `auto`, `demand`, or materialized ([Fuseki rule modes](../specs/G08-fuseki-configuration.md#rule-modes-and-query-time-reasoning)). |
 | OWL 2 QL rewriting | `owl-ql` rewrites queries with PerfectRef against OWL 2 QL axioms (including reflexive properties, `owl:Thing` left-hand inclusions, and datatype existentials) over named input graphs, falling back to a QL demand program past `budget.maxUnion` ([API.md](../API.md#owl-2-ql-rewriting)). |
-| Hybrid rules | `@hybrid jena .` splits nested backward rules for query-time evaluation ([F17 §5.2](../specs/F17-query-time-reasoning.md#52-hybrid-rules)). |
+| Hybrid rules | `@hybrid jena .` splits nested backward rules for query-time evaluation ([hybrid rules](../specs/F17-query-time-reasoning.md#52-hybrid-rules)). |
 
 Select modes via HTTP `reasoning`, CLI `--reasoning`, MCP, Rust `ReasoningMode`, or the web UI query **Options** menu. Reasoning reserves memory from the server query pool, and demand tables cache across unrelated commits within `--derived-table-cache-mb` (default 256 MiB, 64 MiB under `--memory-profile small`, `0` disables).
 
 ![Query page Options menu with Demand RDFS reasoning and a 322-derived-facts badge](../images/query-reasoning.png)
 
-Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([C24 §6.2](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally. The limit of inferred triples does not count relation facts, which have a bound of four for each triple of the limit and are charged to the run's memory. Query-time reasoning's `maxDerived` counts relation facts with the triples.
+Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([Datalog syntax](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally. The limit of inferred triples does not count relation facts, which have a bound of four for each triple of the limit and are charged to the run's memory. Query-time reasoning's `maxDerived` counts relation facts with the triples.
 
 ```text
 .decl chain(x, h, rest, y)
@@ -59,7 +63,7 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 
 | Diagnostic | Behavior and interfaces |
 |---|---|
-| Why and why-not | `POST /$/reason/{ds}/explain` (plus CLI, Rust, MCP, bindings, and UI Explore) returns derivation trees across materialized, RDFS-on-read, and demand modes ([API.md](../API.md#explanations), [F18](../specs/F18-explanations-and-entailment-diffs.md#outcome)). `mode: "whyNot"` lists blocked rules and missing-fact hypotheses. |
+| Why and why-not | `POST /$/reason/{ds}/explain` (plus CLI, Rust, MCP, bindings, and UI Explore) returns derivation trees across materialized, RDFS-on-read, and demand modes ([API.md](../API.md#explanations), [explanation semantics](../specs/F18-explanations-and-entailment-diffs.md#outcome)). `mode: "whyNot"` lists blocked rules and missing-fact hypotheses. |
 | Entailment diffs and justifications | Compares commits or branches under one rule program (including write and merge previews; [API.md](../API.md#entailment-diffs)) and computes minimal justifications for inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)). |
 | Opt-in witnesses | `ReasonOptions::witnesses` maintains bounded minimal input-quad witnesses in memory. Witnesses stay off by default because bound 8 adds ~10× runtime for RDFS and ~40× for OWL 2 RL on LUBM(10) ([results](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)). |
 
@@ -77,13 +81,16 @@ chain(?x, ?h, ?r2, ?z) :- chain(?x, ?h, ?r, ?y), (?r rdf:first ?p), (?r rdf:rest
 
 OWL classification and validation limits live in [OWL 2 classification](owl-classification.md#known-gaps) and [Validation and schema](validation.md#known-gaps).
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Datalog and OWL 2 RL | Existential heads await the restricted chase; standalone `?-` queries belong to item 72. Generalized-fact proofs are absent, and a Datalog program cannot add relations of its own beside an included OWL rule set. `owl-rl` omits `eq-ref` and passes 97 of 102 W3C OWL 2 RL verdicts. | [Items 72, 839, 1108, 1109](../ROADMAP.md) |
-| Incremental materialization | Derived facts write to `urn:x-sparkles:inferred` without a persistent canonical derived layer. Non-monotonic rules, blank nodes, derived or multi-graph lists, and history-free compactions recompute in full; small-update overhead and deletion-fallback accounting remain open. | [Items 9, 53, 815, 816, 837, 938, 941, 942, 944, 945](../ROADMAP.md) |
-| Query-time reasoning and OWL 2 QL | OWL 2 QL does not factor hierarchies into `VALUES` when reflexive properties, `owl:Thing` left-hand inclusions, or datatype existentials are present, and rechecks edited ontologies on the next query. `auto` checks freshness rather than cost, `DESCRIBE` is refused under demand, universal rules invalidate demand caches on every commit, and incremental demand views remain open. | [Items 9, 19, 190, 193, 910, 1222, 1740](../ROADMAP.md) |
-| Explanations and witnesses | Provenance-based inferred visibility is unbuilt, witness builds have high overhead and rebuild on reload, non-plain lists and certain rules truncate witnesses, query cells lack **Why?**, and `why_empty` omits unbound targets. | [Items 18, 285, 286, 555–557](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Datalog | Rule heads cannot introduce existential variables. Standalone `?-` queries and proofs for generalized facts are unsupported. A program cannot add its own relations alongside an included OWL rule set. |
+| Incremental materialization | Derived facts go to `urn:x-sparkles:inferred`. Compaction without history forces full recomputation. After fallback, `peakBytes` can omit a higher peak reached during the abandoned incremental update. |
+| OWL 2 QL | The next query rechecks an edited ontology. Rewriting cannot factor hierarchies into `VALUES` with reflexive properties, left-hand `owl:Thing` inclusions or datatype existentials. |
+| Demand derivation | `auto` selects by freshness alone. Demand mode rejects `DESCRIBE` and lacks incremental views. With universal rules, each commit invalidates the demand cache. |
+| Explanations | Inferred visibility does not follow provenance. Query cells lack **Why?** and `why_empty` omits unbound targets. Witnesses rebuild on reload and may truncate for non-plain lists and some rules. |
 
 ## Roadmap
 
-Core design specifications include [C02](../specs/C02-schema-discovery.md), [C31](../specs/C31-checks-and-protected-merges/SPEC.md), [F16](../specs/F16-materialization-at-scale.md), [F17](../specs/F17-query-time-reasoning.md), [F18](../specs/F18-explanations-and-entailment-diffs.md), [F21](../specs/F21-ontology-api.md), [F23](../specs/F23-reasoner-core/SPEC.md), [F24](../specs/F24-owl-classification/SPEC.md), [G02](../specs/G02-shex/SPEC.md), [G03](../specs/G03-shaclc.md), and [U12](../specs/U12-ontology-workbench/SPEC.md). Priorities live in the [central roadmap](../ROADMAP.md).
+The [roadmap](../ROADMAP.md) covers inference, explanation and classification.
+See the designs for [ontology classification](../specs/F24-owl-classification/SPEC.md)
+and [protected merges](../specs/C31-checks-and-protected-merges/SPEC.md) for their guarantees.

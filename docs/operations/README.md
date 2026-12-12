@@ -30,7 +30,7 @@ flowchart TD
 | [NixOS](../USAGE.md#deploying-on-nixos) and [Home Manager](../USAGE.md#home-manager) | `services.sparkles` runs a systemd service. `programs.sparkles` installs the CLI and agent hooks. |
 | [Docker and Compose](../USAGE.md#docker) | Build the unprivileged server and UI image locally. Compose publishes the port on loopback by default. |
 | [Kubernetes](../USAGE.md#kubernetes-helm) | Supply the image and configure authentication before installing the single-replica StatefulSet. |
-| [Server binary](../DEVELOPMENT.md#building-from-source) | Build from source. The GNU x86_64 [artifact candidates](../DEVELOPMENT.md#server-artifact-candidates) are unpublished. |
+| [Server binary](../DEVELOPMENT.md#building-from-source) | Build from source with the features required by the deployment. |
 
 ### Startup and shutdown
 
@@ -258,8 +258,7 @@ using the dataset before manual recovery.
 ### API compatibility
 
 The [compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP
-routes, CLI commands and public libraries. Development checks compare OpenAPI
-descriptions and the CLI command tree against a baseline. Keep a compatible
+routes, CLI commands and public libraries. Keep a compatible
 build for scripts that depend on specific JSON fields or exit codes.
 
 ## Configuration and usage
@@ -276,8 +275,6 @@ build for scripts that depend on specific JSON fields or exit codes.
 - See [backup and encryption limits](../server/README.md#server-access-control-and-operations)
   before selecting a key management system. See [package availability](../integrations/README.md#bindings-and-packaging)
   before planning an installation.
-- [Items 60, 66 and 402](../ROADMAP.md) cover remaining compatibility checks,
-  replica verification and reporting for degraded indexes and log replay.
 
 ## Roadmap
 

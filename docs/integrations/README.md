@@ -59,7 +59,7 @@ whose outcome is uncertain.
 | Batch quad membership | Tests many quads against one snapshot in input order via `contains_all` (Rust/Python), `containsAll` (JVM), and `hasAll` (Node.js) ([USAGE.md](../USAGE.md#python)). |
 | R2RML, RML, and YARRRML mappings | Rust (`run_mapping_with`, `StoredMappings::run`), JVM (`mappings()`), and Node.js (`mappings`) run stored and inline mappings with cancellation and deadlines (excluding SQLite/Parquet by default). |
 | OWL 2 ontology handles | Python (`Dataset.ontology`), Node.js (`dataset.ontology`), and JVM (`DatasetGraphSparkles.ontology()`) expose summaries, axioms, profile checks, edits, and commit diffs in `/$/ontology` JSON ([API.md](../API.md#ontology)). |
-| Evidence settings and typed writes | Python, Node.js, and JVM expose `.evidence` handles for settings, holds, resolution, proposals, reviews, withdrawals, claim states, identity resolution, and dependent lookups ([C25](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)). |
+| Evidence settings and typed writes | Python, Node.js, and JVM expose `.evidence` handles for settings, holds, resolution, proposals, reviews, withdrawals, claim states, identity resolution, and dependent lookups ([evidence operations](../specs/C25-evidence-and-assessments.md#evidence-operations-in-the-bindings)). |
 
 Python wraps axioms in frozen hashable `Axiom` objects, Node.js streams paged axioms pinned to the first page's commit, and JVM `SparklesOnt.model` bridges into a Jena `OntModel` committing atomically inside the thread's Sparkles write transaction. Native and JVM bindings also expose kept-classification selectors ([OWL 2 ontologies](../reasoning/owl-classification.md#owl-2-ontologies)).
 
@@ -82,21 +82,26 @@ Embedded evidence callers default to `urn:x-sparkles:principal:local`, operate o
 
 ## Known gaps
 
-Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
-
 ### Rust HTTP client
 
-Admin routes without typed methods still use `call_json`. Typed change feeds, clones, merges, search, reasoning, validation, settings, proactive rate-limit pacing, and isolated credential tests remain tracked under roadmap [item 47](../ROADMAP.md).
+Use `call_json` for administrative routes without typed methods. The client
+lacks typed change feeds, clones, merges, search, reasoning, validation and
+settings. Callers must pace requests to stay within rate limits.
 
 ### Bindings and packaging
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Publication and platforms | Packages are unpublished on public registries. Builds target Linux (`x86_64`, `arm64`) and Apple silicon macOS only, omitting Windows, Intel macOS, JVM musl, PyPy, free-threaded Python, and WebAssembly; CLI binaries require host `ca-certificates`. | [Items 44, 58, 59, 60](../ROADMAP.md) |
-| Python and JVM limits | Python mapping runs omit cancellation/timeouts and async admin/bulk ops remain open. Jena Java functions execute in ARQ rather than natively, and JVM algorithm write-backs can leave partial batches on failure. | [Items 8, 25, 58, 404](../ROADMAP.md) |
-| Cross-binding parity | Node.js/JVM omit view and live-query APIs; Python/Node.js/JVM omit durable job handles and query-time reasoning settings; Python/Node.js omit kept-classification selectors; Python/JVM omit stored updates (JVM also omits list params). | [Items 425, 901, 913, 1339, 1355](../ROADMAP.md) |
-| Ownership, plans, and controls | Worker-mediated branch ownership checks, reusable parameterized plans, per-call binding overhead, Node.js query/export controls, and unified control-phase test hooks remain open. | [Items 32, 33, 329, 405, 754](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Platforms | Build from source for Linux on x86-64 or ARM64, or macOS on Apple silicon. The CLI needs host CA certificates. |
+| Runtimes | There are no JVM builds for musl, Python builds for PyPy or free-threaded CPython, or WebAssembly builds of the database. |
+| Python | Mapping runs lack cancellation and timeouts. The asynchronous API excludes administration and bulk operations. |
+| JVM | Jena Java functions run in ARQ. A failed algorithm write-back can leave partial batches. Stored queries cannot take list parameters. |
+| Queries | Node.js and the JVM lack view and live-query APIs. Python and the JVM lack stored updates. Python and Node.js lack typed selectors for kept classifications. |
+| Shared limits | Python, Node.js and the JVM lack durable job handles and query-time reasoning settings. Parameterized plans cannot be reused. |
+| Branch administration | [Transaction ownership checks](../storage/versioning.md#known-gaps) may miss conflicts when a worker performs the operation. |
 
 ## Roadmap
 
-Core design specifications for this area are [P01](../specs/P01-python-bindings.md), [P02](../specs/P02-rust-client.md), [P03](../specs/P03-query-extensions.md), [P04](../specs/P04-jvm-bindings/SPEC.md), [P05](../specs/P05-node-bindings.md), and [P06](../specs/P06-library-admin-api.md). The central [roadmap](../ROADMAP.md#completion-paths-for-partially-complete-specs) owns priorities and dependencies, and binding measurements live in [docs/benchmarks/bindings/RESULTS.md](../benchmarks/bindings/RESULTS.md).
+The [roadmap](../ROADMAP.md) covers client and binding support. See the
+[binding measurements](../benchmarks/bindings/RESULTS.md) for the costs of
+individual and batched calls.

@@ -4,7 +4,9 @@ description: RDF 1.2 and SPARQL serialization formats, CLI database and file too
 
 # Formats, CLI tools, and editor support
 
-Sparkles streams W3C and Apache Jena RDF and SPARQL result formats across its server, CLI, and bindings, ships Jena-compatible command-line tools in a single binary, and shares one formatting and linting engine across the CLI, HTTP API, language server, and browser UI. Return to the [Querying overview](README.md) for SPARQL evaluation and streaming execution.
+The server, CLI and bindings read and write RDF and [SPARQL](README.md)
+results in W3C and Apache Jena formats. The CLI, HTTP API, language server
+and web UI share the same formatter and linter.
 
 ## RDF 1.2 and result formats
 
@@ -14,13 +16,14 @@ Sparkles supports RDF 1.2 triple terms in object position, reification and direc
 |---|---|
 | RDF graph and quad syntaxes | Turtle, TriG, N-Triples, N-Quads, JSON-LD, RDF/XML, TriX, RDF Thrift, RDF Protobuf, RDF/JSON, and OWL 2 Functional-Style Syntax (`.ofn`). |
 | SPARQL result syntaxes | SPARQL Results JSON, XML, CSV, TSV, SPARQL Results Thrift, and `application/x-sparkles+json` (including the executed plan). |
-| Tabular and declarative imports | CSV and TSV import via default rules, W3C CSVW, or Tarql templates (`sparkles load`, `sparkles csv`; [C05](../specs/C05-tabular-imports.md)), plus R2RML, RML, and YARRRML mappings (`sparkles map`; [F19](../specs/F19-mappings-and-virtual-graphs/README.md)). |
+| Tabular and declarative imports | [CSV and TSV imports](../specs/C05-tabular-imports.md) use default rules, CSVW or Tarql templates through `sparkles load` and `sparkles csv`. Use `sparkles map` for [R2RML, RML and YARRRML](../specs/F19-mappings-and-virtual-graphs/README.md). |
 
 Exact media types, content negotiation, and streaming parameters live in [API.md](../API.md) and [USAGE.md](../USAGE.md).
 
 ## Command line
 
-The `sparkles` binary ships the server alongside TDB2-style database subcommands and Jena-compatible file and protocol tools ([G05](../specs/G05-command-line-tools.md), [USAGE.md](../USAGE.md#file-tools)).
+The `sparkles` binary includes the server, [TDB2-style database commands](../specs/G05-command-line-tools.md)
+and [Jena-compatible file and protocol tools](../USAGE.md#file-tools).
 
 | Command group | Subcommands and behavior |
 |---|---|
@@ -45,7 +48,7 @@ The formatter, linter, and language server share one engine across the CLI, HTTP
 | Tool | Scope and entry points |
 |---|---|
 | Formatter (`sparkles-fmt`) | Formats SPARQL queries and updates, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax via `sparkles fmt` and `POST /$/format` (cargo feature `fmt`, on by default; [USAGE.md](../USAGE.md#formatting), [API.md](../API.md#formatting)). |
-| Linter (`sparkles lint`) | Runs 19 rules across SPARQL, RDF, JSON-LD, and SHACLC via CLI, `POST /$/lint`, MCP `lint`, and the web UI editors ([X04](../specs/X04-linter.md), [USAGE.md](../USAGE.md#linting)). |
+| Linter (`sparkles lint`) | Runs 19 rules across SPARQL, RDF, JSON-LD, and SHACLC via CLI, `POST /$/lint`, MCP `lint`, and the web UI editors ([lint rules](../specs/X04-linter.md), [USAGE.md](../USAGE.md#linting)). |
 | Language server and WASM | `sparkles lsp` speaks LSP over stdio with formatting, live syntax and lint diagnostics, prefix completion, and safe quick fixes ([editors.md](../editors.md)). The web UI embeds `sparkles-fmt-wasm` and falls back to `POST /$/format` when absent ([ui/README.md](../../ui/README.md#formatting-in-the-browser)). |
 
 The formatter preserves comments and verifies that every formatted output parses to the identical algebra, dataset, or JSON and is idempotent. `.sparklesfmt.toml` configures line width, indentation, prefix grouping and pruning, `a` shorthand, IRI compaction, quote style, aligned `VALUES`, and `turtle-layout = "conventional"` beside the default diff-friendly layout. Large files above `--max-bytes` format statement by statement in bounded memory unless sorting is requested, and N-Triples and N-Quads also support parallel canonical formatting, external `--sort`, and RDFC-1.0 `--canonicalize`.
@@ -58,20 +61,18 @@ In the web UI, the Pattern pane stays synchronized beside the formatted SPARQL t
 
 ## Query frontends beyond SPARQL
 
-Sparkles pairs SPARQL with additional query and rule interfaces tailored to application developers and ontology engineers.
-
 | Frontend | Status and guide |
 |---|---|
-| GraphQL | Schema-driven GraphQL queries and mutations over RDF datasets through `sparkles graphql` and HTTP ([Integrations guide](../integrations/README.md)). |
+| GraphQL | Install a mapping schema with `sparkles graphql`. The [GraphQL endpoint](../server/README.md#graphql) accepts read-only queries. |
 | Datalog rules | Declared Datalog relations (`.decl`), stratified `not` negation, and `head :- body.` clauses run inside the reasoner across materialization, demand derivation, and explanations ([Reasoning guide](../reasoning/README.md#query-time-reasoning-and-datalog-rules)). |
-| JSON query languages and openCypher | Planned under [C24](../specs/C24-json-query-languages.md); JSON query frontends, standalone Datalog `?-` queries, and openCypher are unavailable (roadmap [items 20 and 72](../ROADMAP.md)). |
 
 ## Known gaps
 
-Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
-
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Linter bounds | `sparkles lint` reads files whole and refuses files above `--max-bytes`. It skips embedded SHACL queries in N-Triples, N-Quads, JSON-LD `@index` maps, JSON-LD documents over 8 MiB, ambiguous blank-node holders, or JSON-LD documents exceeding a 4× expansion budget. | [Item 444](../ROADMAP.md) |
-| Tabular imports and mappings | Mappings do not read PostgreSQL, DuckDB, or object-store Parquet files, and data is imported rather than queried in place as virtual graphs. Function maps cover 20 SPARQL functions, stored mapping runs are not background tasks and have no UI page, CLI/upload CSVW checks run strictly only, template lookups mint fresh blank nodes, and JSON numbers with fractions or exponents lose source lexical form. | [Items 43, 230, 233, 234, 236–239, 450](../ROADMAP.md) |
-| Additional query frontends | openCypher, JSON query languages, and standalone Datalog `?-` queries are unavailable. Server-mode stored-query CLI management also remains open. | [Items 20, 72, 1355](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Linter input | `sparkles lint` reads whole files and refuses inputs above `--max-bytes`. It skips embedded SHACL queries in N-Triples and N-Quads and when the blank node containing the query is ambiguous. |
+| JSON-LD linting | The linter skips embedded SHACL queries in `@index` maps, documents over 8 MiB and documents that expand to more than four times their input size. |
+| Mapping sources | Mappings import data into the store. They cannot query virtual graphs in place or read PostgreSQL, DuckDB or Parquet in object storage. |
+| Mapping runs | Function maps support 20 SPARQL functions. Stored mappings run synchronously and have no page in the web UI. |
+| Tabular and JSON values | CLI and upload imports use strict CSVW checks. Template lookups create fresh blank nodes. JSON numbers with fractions or exponents lose their original spelling. |
+| Query languages and tools | Sparkles lacks openCypher, [JSON query languages](../specs/C24-json-query-languages.md) and standalone Datalog `?-` queries. The CLI manages stored queries only on local datasets. |

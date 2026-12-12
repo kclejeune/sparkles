@@ -4,7 +4,7 @@ description: Overview of the embedded Sparkles SvelteKit browser workbench at /u
 
 # Visualization and editing capabilities
 
-Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and vocabulary authoring with live OWL 2 classification, SHACL 1.2 validation, inference explanations, SPARQL querying, graph exploration, and Git-style branching. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status for each area, and the [ontology curation walkthrough](../GETTING-STARTED.md#browse-and-curate-an-ontology) steps through loading an ontology, branching, running DL Query, and merging.
+Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and vocabulary authoring with live OWL 2 classification, SHACL 1.2 validation, inference explanations, SPARQL querying, graph exploration, and Git-style branching. The [capability matrix](../CAPABILITIES.md#capability-status) lists supported features and limits, and the [ontology curation walkthrough](../GETTING-STARTED.md#browse-and-curate-an-ontology) steps through loading an ontology, branching, running DL Query, and merging.
 
 | Guide | Focus |
 |---|---|
@@ -79,8 +79,10 @@ Detailed workflows live in [USAGE.md](../USAGE.md) (covering the [Ask bar](../US
 
 ### Web UI
 
-Workspace-specific limitations are tabulated in [Ontology and shape workbench](ontology-workbench.md#known-gaps) and [Explore, query, maps, and history](explore-and-query.md#known-gaps). A standalone desktop application is planned in [U13](../specs/U13-desktop-application/README.md) ([roadmap item 746](../ROADMAP.md)).
+The workbench runs in a browser. See the limits for
+[ontology and shape editing](ontology-workbench.md#known-gaps) and [exploration, queries and maps](explore-and-query.md#known-gaps).
 
 ## Roadmap
 
-Remaining UI governance, presence, workbench, forms, and rendering items live in the [central roadmap](../ROADMAP.md) and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs).
+The [roadmap](../ROADMAP.md) covers editing, collaboration and rendering.
+A [standalone desktop application](../specs/U13-desktop-application/README.md) is proposed.

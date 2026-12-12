@@ -343,8 +343,8 @@ serves the result. It loads `ja:data` files into in-memory datasets at each star
 Fuseki does, keeps its persistent datasets in `<data>/fuseki/`, and refuses to start when
 the report has an unsupported item. Flags given on the command line win over the
 converted ones. It suits trying a configuration out, and the files of `config import`
-are the better base for a lasting migration. [Spec G08](specs/G08-fuseki-configuration.md)
-lists how each Fuseki setting converts.
+are the better base for a lasting migration. The [Fuseki configuration guide](specs/G08-fuseki-configuration.md)
+lists the conversion for each setting.
 
 ### Restricting users to some graphs
 
@@ -719,7 +719,7 @@ Every query runs through the one cursor executor, so what the server remembers o
 decides only whether its next run starts on the receiving worker or on the pool. The
 server remembers whether the last run of each text was quick, slow or failed, and that
 record does not age. It remembers up to 4,096 texts and forgets all of them at once when
-a new text arrives after that ([ROADMAP.md](ROADMAP.md), item 577).
+a new text arrives after that.
 
 ### Threads on hybrid processors
 
@@ -1476,11 +1476,10 @@ commands use the same nonzero status for an operational error and a negative res
 
 ### File tools
 
-These commands work on files and endpoints rather than databases. They match Jena's
-`riot`, `qparse`, `uparse`, `rdfdiff`, `rdfcompare`, `iri`, `langtag`, `rsparql`,
-`rupdate`, `rset` and `rdfpatch`, and `convert` and `compare` answer to Jena's names as
-aliases. The design is in [spec G05](specs/G05-command-line-tools.md), and `rdfpatch` is
-in [spec F10](specs/F10-replication.md).
+These [file tools](specs/G05-command-line-tools.md) work on files and endpoints.
+They match Jena's `riot`, `qparse`, `uparse`, `rdfdiff`, `rdfcompare`, `iri`, `langtag`,
+`rsparql`, `rupdate`, `rset` and [`rdfpatch`](specs/F10-replication.md). The `convert`
+and `compare` commands also accept Jena's names as aliases.
 
 ```sh
 sparkles convert data.ttl.gz --output nt      # stream to N-Triples (default output: N-Quads)
@@ -1899,8 +1898,8 @@ filters and the errors.
 ### Loading CSV and TSV
 
 `sparkles load` reads `.csv` and `.tsv` files, compressed or not, next to RDF files, and
-loads them all in one commit. Each table is mapped to triples in one of three ways
-([spec C05](specs/C05-tabular-imports.md)).
+loads them all in one commit. [Tabular imports](specs/C05-tabular-imports.md) map
+each table to triples in one of three ways.
 
 Without options, every row becomes one subject and every column one predicate. `--base`
 sets the namespace of both, and `--key` names the column whose value names the row:
@@ -1965,7 +1964,7 @@ sparkles load --loc db people.csv --template link.rq --lookup
 ```
 
 A lookup links to resources with IRIs. A blank node that the WHERE clause binds becomes a
-new blank node in the load ([roadmap](ROADMAP.md) item 238). On a server, a lookup reads
+new blank node in the load. On a server, a lookup reads
 only the graphs the caller may read.
 
 CSVW's standard mode, with `--csvw-mode standard`, adds a description of the table
@@ -1986,9 +1985,9 @@ A cell that does not match its datatype, or a row with the wrong number of cells
 the load with the file, row and column, and nothing is committed. The library can
 instead follow CSVW's own processing rules with `tabular::Options.lenient`. A property or
 cell that does not conform then gives a warning and takes its default, and a cell that
-fails its datatype stays a plain string. The command line and uploads do not offer this,
-which is [roadmap](ROADMAP.md) item 450. `sparkles csv convert`
-writes the triples without loading them, as N-Triples, N-Quads (`--graph`) or Turtle.
+fails its datatype stays a plain string. The CLI and uploads do not offer lenient mode.
+`sparkles csv convert` writes the triples without loading them, as N-Triples, N-Quads
+(`--graph`) or Turtle.
 Its `--output` file replaces an existing file only when the conversion succeeds, and an
 input given as the output is refused.
 `--server` loads into a running server: the CLI converts the tables and sends the
@@ -1997,11 +1996,10 @@ triples. On a server, `POST /{ds}/upload` takes tables too
 
 ### Mappings (R2RML, RML and YARRRML)
 
-`sparkles map` and `sparkles load --mapping` run R2RML, RML and YARRRML mappings over CSV,
-TSV, JSON, JSON Lines, Parquet and SQLite sources
-([spec F19](specs/F19-mappings-and-virtual-graphs/README.md)). The kind of a mapping file is read
-from its content, and `--mapping-kind` names it when the content does not tell. A
-YARRRML mapping of two CSV files with a join looks like this:
+`sparkles map` and `sparkles load --mapping` run [R2RML, RML and YARRRML mappings](specs/F19-mappings-and-virtual-graphs/README.md)
+over CSV, TSV, JSON, JSON Lines, Parquet and SQLite sources. Sparkles detects the
+mapping language from the file contents. Use `--mapping-kind` when the language
+is ambiguous. This YARRRML mapping joins two CSV files.
 
 ```yaml
 prefixes:
@@ -2107,9 +2105,8 @@ with `--loc`, and `--insecure-http` with `--server`. `map apply --dry-run` requi
 or quota checks. Its counts describe the generated RDF, so some quads may already
 exist in the store. A remote dry run exits with status `2` before sending a request.
 
-`map run` keeps its earlier behaviour for existing scripts. It renders a mapping file when
-neither `--loc` nor `--server` is given, and runs the stored mapping of that name into the
-target when one is given. It accepts the options of both actions and ignores `--format`
+`map run` renders a mapping file when neither `--loc` nor `--server` is given. With
+either option it runs the named stored mapping against the selected target. It accepts the options of both actions and ignores `--format`
 and `-o` on a stored run. When both spellings accept an invocation, `map render` and
 `map apply` give the same output and status as the matching `map run` invocation.
 
@@ -2216,9 +2213,9 @@ The UI formats in the page when it is built with the formatter's WebAssembly mod
 (`.rq`, `.ru`, `.sparql`) and in Turtle (`.ttl`), TriG (`.trig`), N-Triples (`.nt`),
 N-Quads (`.nq`), JSON-LD (`.jsonld`) and SHACL Compact Syntax (`.shaclc`, `.shc`)
 documents. It walks directories and reads ignore files and config files as `sparkles fmt`
-does. The design is in [spec X04](specs/X04-linter.md). RDF/XML is not linted. The
-line formats get the term rules only, and a file over `--max-bytes` is refused, because the
-linter reads a document whole.
+does. The [linter](specs/X04-linter.md) skips RDF/XML and applies only the term rules
+to line formats. It reads a whole document at once and refuses files larger than
+`--max-bytes`.
 
 ```sh
 sparkles lint queries/ shapes/            # path:line:column: severity [rule] message
@@ -2612,12 +2609,11 @@ the newest epoch it has seen for each repository, in memory and in
 `.key-epoch.json` inside the repository's cache directory. After a rotation, a bucket
 writer who holds the old key cannot make Sparkles seal new backups with it again. If a
 whole repository is deliberately restored from an older copy of its bucket, delete that
-file and restart before opening it. Repositories created by earlier builds keep
-opening, and their marker gains the authentication tag on the next
-`backup repo key rotate-master` or `backup repo key retire`. Earlier builds cannot open a
-repository after that step or after `backup repo key add`, because new key slots use a
-newer format. A bucket writer can put back an older backup under its name without Sparkles
-detecting the rollback.
+file and restart before opening it. Sparkles can open a repository whose marker
+lacks an authentication tag. The next `backup repo key rotate-master` or
+`backup repo key retire` adds the tag. These commands and `backup repo key add`
+use a key slot format that older builds cannot read. A bucket writer can put back
+an older backup under its name without Sparkles detecting the rollback.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2739,7 +2735,7 @@ server that writes during the check can cause transient warnings, because an in-
 transaction looks like a torn tail, but never errors. A compaction or history upkeep that
 retires a generation during the check is different. The configuration-history check can
 then report the retired generation's vanished files as an error. A check made while no
-compaction or upkeep runs does not report it ([roadmap item 1178](ROADMAP.md)).
+compaction or upkeep runs does not report it.
 
 If full-text commits or merges keep replacing files during inspection, the text check
 warns that the index changed and asks for another run. It inspects up to three metadata
@@ -2852,7 +2848,7 @@ when the database directory is missing between the two renames. An offline resto
 checks that its lock belongs to the current database directory before it publishes, and
 refuses a stale lock with `dataset-busy`, leaving both directories intact.
 
-The only step today rewrites a legacy update vocabulary (`delta.vocab`) in the framed
+The only migration step rewrites a legacy update vocabulary (`delta.vocab`) in the framed
 format, which the first write to it would also do. A server opens such a database
 without the step.
 
@@ -3267,9 +3263,8 @@ showed, so a branch that moved in the meantime makes the page read both branches
 instead of merging. When the target's write-time validation refuses the result, the page
 shows the guard's report and nothing is written.
 
-The History panel's Graph button draws the commits of every branch in time order, one
-lane per branch, as `git log --graph` does. Each branch's lane starts from the commit
-it was created from, and a merge commit links to the commit it merged. Long runs of
+The History panel's Graph button draws a line of commits for each branch in time
+order, as `git log --graph` does. Each line starts at the branch's original commit, and a merge commit links to the commit it merged. Long runs of
 commits on one branch fold into a segment that opens on a click. Clicking a commit shows
 its changes and a link that opens the query page at that commit.
 
@@ -3282,8 +3277,8 @@ storage quota covers every branch.
 
 A property path tells whether two nodes are connected. A path search returns the
 connections themselves, one row per edge or per path, through the local service
-`SERVICE path:search`. The parameters are in [API.md](API.md#path-search), and the design
-is in [F07](specs/F07-path-search.md).
+[`SERVICE path:search`](specs/F07-path-search.md). The [path search API](API.md#path-search)
+lists the parameters.
 
 The shortest chain of `foaf:knows` between two people, edge by edge:
 
@@ -3428,17 +3423,15 @@ PageRank, betweenness, components, communities, node similarity, triangle counts
 k-cores, breadth-first and shortest-path distances, and two kinds of node embeddings run
 inside the server on a projection of the graph. A query reaches them through
 `SERVICE algo:<name>`, and `sparkles algo` and `POST /$/algo/{ds}/run` run them without
-writing a query. The parameters and outputs of each algorithm are in
-[API.md](API.md#graph-algorithms), and the design is in
-[F14](specs/F14-graph-algorithms.md).
+writing a query. The [API reference](API.md#graph-algorithms) lists the parameters
+and outputs of each [graph algorithm](specs/F14-graph-algorithms.md).
 
 FastRP reads `iterationWeights` and `nodeSelfInfluence` with the meaning they have in
 Neo4j GDS. The list has one weight for each propagation over the graph, and
 `nodeSelfInfluence` weights the random starting vectors. The default propagates three
-times and weights the second and third rounds. Earlier builds propagated twice by default,
-so embeddings written by them differ from new ones and a default call costs about a third
-more. Only the meaning of the parameters matches GDS. The random vectors and the final
-normalization are Sparkles's own, so the numbers differ. A list with no non-zero weight
+times and weights the second and third rounds. Embeddings computed with two rounds
+differ from those computed with the defaults. Sparkles uses its own random vectors
+and final normalization, so its results differ from GDS. A list with no non-zero weight
 and a zero `nodeSelfInfluence` is refused, as is a dimension above 16384, the largest of
 a vector index.
 
@@ -3447,7 +3440,6 @@ Weighted betweenness accepts only finite, strictly positive weights in the store
 including a SERVICE value that rounds to zero or infinity during conversion. A
 refused call returns no score rows. Unweighted betweenness uses unit edges, SSSP
 accepts zero weights, and PageRank keeps its nonnegative weight domain.
-[Roadmap item 79](ROADMAP.md) tracks nonnegative weighted betweenness semantics.
 
 Some finite positive graphs are also refused during computation. If a competitive
 edge cannot increase the distance at `f64` precision, or a computed distance is
@@ -3455,7 +3447,6 @@ nonfinite, the invocation fails with `Invalid` and publishes no score rows, succ
 statistics or write-back commits. A tiny edge that cannot improve or tie its target
 does not trigger this refusal. Accepted distances and path counts remain approximate,
 and sampling checks only the selected source searches.
-[Roadmap item 80](ROADMAP.md) tracks positive-weight numerical robustness.
 
 The ten most central people of a social graph:
 
@@ -3563,9 +3554,8 @@ endpoint that speaks OpenAI's `POST /v1/embeddings` protocol. That covers OpenAI
 hosted providers, and also local models served by Ollama, vLLM, LM Studio, llama.cpp's
 server or Text Embeddings Inference. A build with the `embed-local` feature can also run
 a model in the server process, as [Local embedding models](#local-embedding-models)
-describes. The design is in
-[F08](specs/F08-embeddings-on-write.md), and the fields and endpoints are in
-[API.md](API.md#embeddings-on-write).
+describes. The [embedding API](API.md#embeddings-on-write) lists the fields and
+endpoints for [embeddings on write](specs/F08-embeddings-on-write.md).
 
 With Ollama on the same machine:
 
@@ -3683,9 +3673,9 @@ The architectures are BERT (all-MiniLM, BGE), XLM-RoBERTa (multilingual-e5), Nom
 (nomic-embed-text) and Qwen3 (Qwen3-Embedding), with safetensors weights.
 `"dtype": "bf16"` halves the memory of NomicBERT and Qwen3 models. A provider of the
 `openai` or `ollama` kind works the same way in an index's `embedding`, with the
-provider's endpoint and key, so an index need not repeat them. The fields are in
-[API.md](API.md#model-providers) and the design is in
-[F12](specs/F12-local-embeddings.md).
+provider's endpoint and key, so an index need not repeat them. The [provider API](API.md#model-providers)
+lists the fields for [local embedding models](specs/F12-local-embeddings.md) and
+remote providers.
 
 ## The Explore overview
 
@@ -3794,7 +3784,7 @@ map lists the same markers and arcs with their counts, for a screen reader and f
 a phone's width the controls grow to 44 px and the map takes the page's width.
 
 A map draws at most 20,000 places and 20,000 links before merging, and says when a result
-had more. [U11](specs/U11-linked-views.md#outcome) records the measurements.
+had more. The [map measurements](specs/U11-linked-views.md#outcome) cover rendering at scale.
 
 ## Facets and Use in query
 
@@ -4213,7 +4203,7 @@ terms appear as placeholders such as `?value` that must be filled in before **Pr
 When the guard covers one named graph, the update targets it; for multi-graph guards or
 `--union-default-graph` servers, it wraps triples in `GRAPH ?graph`.
 
-**Preview** runs a dry run ([C15](specs/C15-write-previews.md)), listing changes and
+**Preview** runs a [dry run](specs/C15-write-previews.md), listing changes and
 whether the guard still flags the issue (or noting when partial validation leaves other
 results unchecked). **Run** commits only after previewing the same update text and
 re-validates the drawn nodes; **Open in Query** sends the draft to the query editor
@@ -4230,8 +4220,8 @@ shows the error and no badges.
 
 ## Editing forms
 
-A dataset's SHACL shapes double as editing forms
-([U02](specs/U02-shape-driven-forms/README.md)). When a node shape targets the resource selected
+A dataset's SHACL shapes double as [editing forms](specs/U02-shape-driven-forms/README.md).
+When a node shape targets the resource selected
 in Explore and the caller may save, the side panel shows **Edit**, which turns the
 properties into a form. `/ui/datasets/{name}/edit?iri=…&branch=…` opens the same form on
 a page of its own, for links from other tools. The shapes come from the dataset's
@@ -4851,10 +4841,9 @@ import` writes for that principal.
 dataset, keeps them current, and prints a brief of what the graph knows when a session
 starts. It reads Claude Code's memory files, its `MEMORY.md` index and its `CLAUDE.md`
 files and rules, Codex's `AGENTS.md` files and generated memories, `GEMINI.md`, Cursor
-rules and GitHub Copilot's instructions. Each file becomes one named graph of facts,
-each with a reifier that quotes the line it came from. Imported facts are unreviewed
-until a person promotes them. The design is in
-[C18 §8.10](specs/C18-natural-language-questions-and-ingest/SPEC.md#810-importing-memory-from-coding-agent-harnesses).
+rules and GitHub Copilot's instructions. The [memory importer](specs/C18-natural-language-questions-and-ingest/SPEC.md#810-importing-memory-from-coding-agent-harnesses)
+stores each file in a separate named graph. Each fact has a reifier that quotes
+the source line. Imported facts are unreviewed until a person promotes them.
 
 The commands talk to a server with the token of `sparkles auth login` or
 `SPARKLES_TOKEN`. An administrator prepares the dataset once:
@@ -4981,8 +4970,8 @@ extraction. Against a server it reports the task ids, which
 `GET /$/ingest/{ds}/{task}` follows.
 
 `sparkles memory setup claude-code` prints the hooks, the extraction skill and, for
-Codex, the MCP entry of [C18 §10.4](specs/C18-natural-language-questions-and-ingest/SPEC.md#104-harness-integration),
-and `--write` merges them into `~/.claude/settings.json` (or `.claude/settings.json`
+Codex, the MCP entry for [harness integration](specs/C18-natural-language-questions-and-ingest/SPEC.md#104-harness-integration).
+`--write` merges them into `~/.claude/settings.json` (or `.claude/settings.json`
 with `--scope project`) or `~/.codex/hooks.json`. The hooks sync a memory file when
 Claude writes it, sync the project when a session ends, and print the brief when a
 session starts. A hook never fails a session, because `--if-reachable` exits 0 when the
@@ -5112,10 +5101,9 @@ With `conversationFacts: "review"` for an agent in the memory settings, that age
 writes to `main` land on its branch `proposals.{agent}.inbox` and wait in the inbox.
 `recall` on a review branch reports the facts only that branch asserts as `proposed`.
 
-`scripts/eval-ingest` scores an ingestion of the labelled sample in
-`testsuite/ingest/sample.json` against its gold facts, with fact precision and recall,
-linking accuracy, the duplicate rate and the span failures of
-[C18 §11.2](specs/C18-natural-language-questions-and-ingest/SPEC.md#112-ingestion).
+`scripts/eval-ingest` compares an ingestion of the labelled sample in
+`testsuite/ingest/sample.json` with its gold facts. The [ingestion metrics](specs/C18-natural-language-questions-and-ingest/SPEC.md#112-ingestion)
+include fact precision and recall, linking accuracy, duplicate rate and span failures.
 `scripts/eval-ingest --self-test` runs it against a local server with a scripted agent
 and needs no model.
 
@@ -5160,9 +5148,9 @@ dataset's database directory. With the
 default server data directory, a dataset created through the UI or API keeps it at
 `/var/lib/sparkles/databases/{dataset}/assistant.json`, and a Nix-declared dataset
 with no explicit `path` at `/var/lib/sparkles/declarative/{dataset}/assistant.json`.
-A complete `assistant.json` written by hand or by an earlier version still works and
-sets every field. The server reads the settings for each operation. They are separate
-from the provider file of `--model-config` and the client's
+A complete `assistant.json` sets every field. The server reads the settings for
+each operation. These settings are separate from the provider file of
+`--model-config` and the client's
 `~/.config/sparkles/memory.toml`. A deployment that reinstalls the file replaces later
 runtime settings changes, which the settings file of `--settings` avoids.
 
@@ -5434,9 +5422,8 @@ summary and the usage of each model call, and `--events` prints each step as a J
 as it happens. `--no-run` stops after the check, and `--no-summary` leaves the summary
 out.
 
-`--review-policy POLICY` and `--matching-policy POLICY` pass evidence claim policies to
-the asking pipeline, with the same checks and JSON output as `POST /{ds}/ask`
-([C25](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)). Both options
+`--review-policy POLICY` and `--matching-policy POLICY` apply [evidence claim policies](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)
+with the same checks and JSON output as `POST /{ds}/ask`. Both options
 require a database whose configuration history is activated and refuse `--mode global`,
 unknown policies or wrong policy kinds before any model call. For policy-bearing
 questions, the summary step enforces the dataset's `send`, `sendByProvider` and
@@ -6690,7 +6677,7 @@ RDFS on read calls a registered function only where the query writes it
 ([API.md](API.md#rdfs-on-read)). A schema that declares the predicate a subproperty of
 another, or gives it a domain or range, adds no call, and the seeds of query-time
 reasoning are not read through one. An OWL 2 QL ontology that relates the predicate to
-another property can still add a call ([ROADMAP.md](ROADMAP.md), item 1205). A callback
+another property can still add a call. A callback
 reached from a query that was not prepared for it fails that query with an error.
 
 The default volatility is `Volatile`. Queries that call registered callbacks skip the
@@ -6798,11 +6785,8 @@ operator to the same set of names. `catalog.run_policy` backs up the datasets th
 `dry_run: true` lists what it would delete. The embedding application decides when to
 call these operations.
 
-The [binding surface](../crates/sparkles/bindings.toml) file in the repository records
-each call's Python, JVM and Node name, or the phase in which it is planned. Tests check
-that every library operation in the OpenAPI document has an entry, and that each Python
-name exists in both the extension stub and the native module.
-[Spec P06](specs/P06-library-admin-api.md) describes the remaining binding phases.
+The [binding reference](../crates/sparkles/bindings.toml) lists the Python, JVM and
+Node.js names for each supported [library operation](specs/P06-library-admin-api.md).
 
 `Dataset::store()` and the `store`, `index` and `builder` modules give lower-level
 access: ids, snapshots, raw index scans and the bulk `Builder`. `mise run doc` builds
@@ -6894,9 +6878,9 @@ mise run py:sdist                                  # the source distribution
 nix build .#sparkles-py                            # or the flake's package for nixpkgs' Python
 ```
 
-[Spec P01](specs/P01-python-bindings.md) is the design. The stubs in
-`crates/sparkles-py/python/sparkles/_sparkles.pyi` are the API reference, and editors
-and type checkers read them.
+The API stubs for the [Python bindings](specs/P01-python-bindings.md) are in
+`crates/sparkles-py/python/sparkles/_sparkles.pyi`. Editors and type checkers use
+these signatures.
 
 ### Async datasets and cursors
 
@@ -6945,7 +6929,8 @@ update or commit has already succeeded, its successful result is returned even i
 cancellation races its acknowledgement. Other native errors keep their existing classes
 and fields.
 
-Further async administration and bulk entry points remain under [ROADMAP.md](ROADMAP.md) (item 58).
+The async API covers a subset of administration and bulk operations. For example,
+`clone_to` supports async calls, while `clone_to_memory` requires the synchronous API.
 
 ### Datasets, loading and queries
 
@@ -7415,8 +7400,8 @@ On Java 24 and later, the JVM warns when JNA loads native code unless the progra
 with `--enable-native-access=ALL-UNNAMED`.
 
 The library depends on `jena-arq`, JNA, the Kotlin standard library and JSpecify. The
-TDB2 import also needs `jena-tdb2` on the classpath. [Spec P04](specs/P04-jvm-bindings/README.md)
-is the design, and `jvm/sample-java` is a Java program written against the public API.
+TDB2 import also needs `jena-tdb2` on the classpath. The Java example in
+`jvm/sample-java` uses the public [JVM bindings](specs/P04-jvm-bindings/README.md).
 
 ### Reading a kept classification on the JVM
 
@@ -7750,8 +7735,8 @@ covers RDF/JS integration, standalone parsing, indexes and backup policies.
 `crates/sparkles-client` is a client library for a Sparkles server, and for any server
 that speaks the SPARQL 1.1 Protocol, such as Fuseki, QLever, Oxigraph or Wikidata. It is
 async on tokio and reqwest, with a blocking form for programs without a runtime. It does
-not depend on the engine or the server crate. [Spec P02](specs/P02-rust-client.md) is the
-design, and `cargo doc -p sparkles-client` builds the API reference.
+not depend on the engine or the server crate. `cargo doc -p sparkles-client` builds
+the API reference for the [Rust client](specs/P02-rust-client.md).
 
 ```toml
 [dependencies]
@@ -8160,8 +8145,8 @@ docker compose start
 The Helm chart in `deploy/helm/sparkles` runs the server as a StatefulSet with one pod
 and a ReadWriteOnce data volume. Sparkles keeps each database on local disk with a single
 writer, so the chart never runs a second replica, and an upgrade stops the old pod before
-the new one starts. Read replicas ([F10](specs/F10-replication.md)) are not part of the
-chart. [The chart's README](../deploy/helm/sparkles/README.md) lists every value.
+the new one starts. The chart does not deploy [read replicas](specs/F10-replication.md).
+[The chart's README](../deploy/helm/sparkles/README.md) lists every value.
 
 ### Installing the chart
 

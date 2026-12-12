@@ -176,8 +176,8 @@ read and cancel it through `GraphAccess::masked_controlled` and `Preparation`.
 The prepared view retains its memory reservation while in use. See
 [engine-enforced access control](../ARCHITECTURE.md#engine-enforced-access-control)
 for the lifetime rules and [bounded preparation](../specs/C29-bounded-view-preparation/README.md)
-for coverage. Guarded dataset queries and U02 readers remain under
-[roadmap item 395](../ROADMAP.md).
+for coverage. Guarded `Dataset` queries and reads for [SHACL editing forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
+do not share this preparation budget.
 
 ## Configuration and usage
 
@@ -190,14 +190,14 @@ for coverage. Guarded dataset queries and U02 readers remain under
 
 ### Server, access control and operations
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Fuseki and ARQ parity | Assemblers cover single datasets. Direct Graph Store naming is a startup option. JVM metrics and [some ARQ constructs](../COMPARISON.md) are unavailable. | [Items 69, 76](../ROADMAP.md) |
-| Access control | Change feeds refuse callers with data-dependent triple protections. Visible triples can still reference the same IRIs as hidden triples. | [Item 75](../ROADMAP.md) |
-| GraphQL and stored queries | GraphQL lacks mutations, subscriptions, persisted queries and a UI page. The CLI manages local definitions. Python and JVM lack stored updates and JVM lacks list parameters. | [Items 37, 1355](../ROADMAP.md) |
-| Catalog and Git sync | Open work includes mirrors, Croissant export, non-admin access, licence checks in search and OLS4, resumable downloads and limits on Git sync. | [Items 458, 526, 1138, 1139, 1390, 1391, 1470, 1471, 1600–1604](../ROADMAP.md) |
-| Scheduling and replication | P-core placement targets Linux on hybrid Intel CPUs. [Read replicas](../operations/README.md#replication) follow a single dataset's `main` branch asynchronously. | [Items 65, 66](../ROADMAP.md) |
-| Backup encryption | Backups cover individual datasets. Live RDF files remain unencrypted. Repository keys lack KMS, Vault and age recipient support. | [Items 61, 576](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Fuseki and ARQ parity | Assemblers cover single datasets. Direct Graph Store naming is a startup option. JVM metrics and [some ARQ constructs](../COMPARISON.md) are unavailable. |
+| Access control | Change feeds refuse callers with data-dependent triple protections. Visible triples can still reference the same IRIs as hidden triples. |
+| GraphQL and stored queries | GraphQL lacks mutations, subscriptions, persisted queries and a UI page. The CLI manages local definitions. Python and JVM lack stored updates and JVM lacks list parameters. |
+| Catalog and Git sync | The catalog requires administrator access and lacks mirrors, Croissant export and resumable downloads. Search and OLS4 discovery do not enforce redistribution licences. See [Git sync limits](../storage/versioning.md#known-gaps). |
+| Scheduling and replication | P-core placement targets Linux on hybrid Intel CPUs. [Read replicas](../operations/README.md#replication) follow a single dataset's `main` branch asynchronously. |
+| Backup encryption | Backups cover individual datasets. Live RDF files remain unencrypted. Repository keys lack KMS, Vault and age recipient support. |
 
 Check queries using `js:`, `afn:context`, `lfn:`, the `JSON` query form,
 `EXISTS` group elements or multi-argument `AGG` before migrating. The server

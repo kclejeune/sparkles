@@ -10,7 +10,7 @@ Sparkles validates RDF graphs and materialized inferences in parallel with SHACL
 
 `sparkles-shacl` validates SHACL Core, SHACL-SPARQL, and SHACL 1.2 in parallel over the quad indexes, covering asserted data and materialized inferences via Fuseki's `/{ds}/shacl` (`graph=default|union|<iri>`) and `sparkles shacl validate` (returning Turtle, N-Triples, RDF/XML, JSON-LD, JSON, or text).
 
-SHACL 1.2 support covers `sh:targetWhere`, list constraints (`sh:memberShape`, `sh:minListLength`, `sh:maxListLength`, `sh:uniqueMembers` with `sh:detail`), and `shnex:` node expressions in targets, parameters, `sh:deactivated`, `sh:values`, `sh:defaultValue`, and constraints. SHACL Compact Syntax (`text/shaclc`, [G03](../specs/G03-shaclc.md)) works across `/{ds}/shacl`, write guards, CLI, MCP (`validate_shacl`, `draft_shapes`), Python, and the web UI shapes editor, and `sparkles shacl parse` converts between SHACLC and RDF while refusing inexpressible triples by name ([API.md](../API.md#shacl-compact-syntax-shaclc)).
+SHACL 1.2 support covers `sh:targetWhere`, list constraints (`sh:memberShape`, `sh:minListLength`, `sh:maxListLength`, `sh:uniqueMembers` with `sh:detail`), and `shnex:` node expressions in targets, parameters, `sh:deactivated`, `sh:values`, `sh:defaultValue`, and constraints. [SHACL Compact Syntax](../specs/G03-shaclc.md) (`text/shaclc`) works across `/{ds}/shacl`, write guards, CLI, MCP (`validate_shacl`, `draft_shapes`), Python, and the web UI shapes editor, and `sparkles shacl parse` converts between SHACLC and RDF while refusing inexpressible triples by name ([API.md](../API.md#shacl-compact-syntax-shaclc)).
 
 `sparkles lint`, `POST /$/lint`, MCP `lint`, and the shapes editor lint Turtle, TriG, JSON-LD, and SHACLC shapes, validating embedded SPARQL in `sh:select`, `sh:ask`, `sh:construct`, and `sh:update` using `sh:declare` prefixes and pre-bound SHACL variables ([USAGE.md](../USAGE.md#linting)).
 
@@ -28,7 +28,7 @@ Named shapes graphs passed on the profile string are tracked for staleness, and 
 
 ## ShEx
 
-`sparkles-shex` validates ShEx 2.2 (cargo feature `shex`, enabled by default; [G02](../specs/G02-shex/SPEC.md)) across ShExC, ShExJ, and ShExR in any supported RDF syntax. It supports `EXTENDS`, `ABSTRACT`, `EXTERNAL`, annotations, Test semantic actions, and inline, `--load-dir`, or outbound-policy HTTP imports ([API.md](../API.md#shex-validation)). Compact and JSON shape maps evaluate `{FOCUS p o}` and budgeted `SPARQL` selectors (without `SERVICE`) using stratified greatest-fixed-point typing for recursion and negation. Validation is exposed via `POST /{ds}/shex` (JSON, ShapeMap JSON, compact, or text) and `sparkles shex validate|parse` with Jena-compatible flags.
+The default `shex` feature enables [ShEx 2.2 validation](../specs/G02-shex/SPEC.md) across ShExC, ShExJ, and ShExR in any supported RDF syntax. It supports `EXTENDS`, `ABSTRACT`, `EXTERNAL`, annotations, Test semantic actions, and inline, `--load-dir`, or outbound-policy HTTP imports ([API.md](../API.md#shex-validation)). Compact and JSON shape maps evaluate `{FOCUS p o}` and budgeted `SPARQL` selectors (without `SERVICE`) using stratified greatest-fixed-point typing for recursion and negation. Validation is exposed via `POST /{ds}/shex` (JSON, ShapeMap JSON, compact, or text) and `sparkles shex validate|parse` with Jena-compatible flags.
 
 ![The dataset Validate panel running a ShEx schema and shape map against the default graph with nonconformant node details beside OWL 2 RL consistency checks](../images/validate.png)
 
@@ -72,7 +72,7 @@ In Explore, the validation overlay badges SHACL and ShEx violations directly on 
 
 ## Gate suite validation
 
-The Rust gate runner (`sparkles::gate`) validates candidate changes against pre-change pinned or inline SHACL shapes, ShEx schemas, and standalone SPARQL checks ([C31](../specs/C31-checks-and-protected-merges/SPEC.md#outcome)).
+The Rust gate runner (`sparkles::gate`) validates candidate changes against pre-change pinned or inline SHACL shapes, ShEx schemas, and standalone SPARQL checks ([checks and protected merges](../specs/C31-checks-and-protected-merges/SPEC.md#outcome)).
 
 | Property | Guarantees |
 |---|---|
@@ -84,7 +84,7 @@ The Rust gate runner (`sparkles::gate`) validates candidate changes against pre-
 
 | Capability | Behavior and interfaces |
 |---|---|
-| Exact schema reports and VoID | `GET /$/schema/{ds}`, `sparkles schema`, and `sparkles::schema` count exact per-graph classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, max multiplicity, `subClassOf` roots and cycles, and `detail=subjectClasses`, separate from RDFS/OWL declarations ([C02](../specs/C02-schema-discovery.md), [API.md](../API.md#constraints-layer)). RDF `Accept` headers or `--format void` or `--format turtle` emit VoID descriptions. |
+| Exact schema reports and VoID | `GET /$/schema/{ds}`, `sparkles schema`, and `sparkles::schema` count exact per-graph classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, max multiplicity, `subClassOf` roots and cycles, and `detail=subjectClasses`, separate from RDFS/OWL declarations ([schema discovery](../specs/C02-schema-discovery.md), [API.md](../API.md#constraints-layer)). RDF `Accept` headers or `--format void` or `--format turtle` emit VoID descriptions. |
 | Constraints layer, profiles, and diffs | Pairs each class with active SHACL rules and Manchester-rendered anonymous axioms. `/$/schema/{ds}/profiles` (`--profiles`, MCP `describe_schema`) summarizes incoming and outgoing predicates ([API.md](../API.md#class-profiles)), and `/$/schema/{ds}/diff` (`--diff`, MCP `diff_schema`) compares states ([API.md](../API.md#schema-reports-from-statistics)). |
 | Shape drafting | `GET /$/schema/{ds}/shapes`, `sparkles schema --draft-shapes`, and MCP `draft_shapes` draft SHACL or ShEx shapes (with query shape maps) from caller-visible profiles using cardinalities, node kinds, datatypes, `sh:class`, `sh:in`, languages, patterns, ranges, inverse shapes, 1-hop blank-node paths, and optional `sh:closed` above a support threshold ([API.md](../API.md#drafted-shapes)). |
 
@@ -92,9 +92,8 @@ Cursor pagination on schema endpoints pins one snapshot, budgets fail instead of
 
 ## Known gaps
 
-Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
-
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| SHACL-AF incremental maintenance | `shacl-af` updates always recompute in full per focus node without query-time reasoning, explanations, or witnesses. | [Items 837, 958](../ROADMAP.md) |
-| Write-time guards and endpoints | Recursive SHACL shapes and unanchored SHACL-SPARQL constraints validate in full on every write. Only a standalone ShEx guard with a copied schema restores its cached typing after a clean shutdown, and validation endpoints refuse graph- or triple-restricted callers. | [Items 75, 78](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| `shacl-af` | Updates recompute each focus node in full. This profile lacks query-time reasoning, explanations and witnesses. |
+| Write guards | Recursive SHACL shapes and unanchored SHACL-SPARQL constraints require full validation on every write. Only a standalone ShEx guard with a copied schema restores cached typing after a clean shutdown. |
+| Access | Validation endpoints refuse callers with graph or triple restrictions. |

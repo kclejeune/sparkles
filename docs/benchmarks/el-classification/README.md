@@ -21,7 +21,7 @@ fallback status for each edit before timing. Use matched compiler and release
 profiles and record thread count, rule expansion, resource limits, assertion scope
 and default or EL-only mode. Record whether each arm starts a fresh process or
 uses an already-open store. See the [incremental DL results](RESULTS.md#incremental-native-dl-classification)
-and the [EL comparison with ELK](RESULTS.md#incremental-classification-against-elk-item-793).
+and the [EL comparison with ELK](RESULTS.md#incremental-classification-against-elk).
 
 The [kept assertion comparison](RESULTS.md#kept-classification-with-assertions)
 measures reuse when assertions change. The [restart comparison](RESULTS.md#kept-classification-reload-after-a-restart)

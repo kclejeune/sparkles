@@ -10,7 +10,7 @@ How long does it take to build the class hierarchy after parsing an ontology?
 
 Both classifiers returned the same hierarchy for [51,986 Gene Ontology classes](el-classification/RESULTS.md#against-elk).
 With eight threads the medians fell to 77 ms for Sparkles and 579 ms for ELK.
-For an editor, the more relevant cost may be [reclassifying after an edit](el-classification/RESULTS.md#incremental-classification-against-elk-item-793).
+For an editor, the more relevant cost may be [reclassifying after an edit](el-classification/RESULTS.md#incremental-classification-against-elk).
 
 ## When queries need inferred facts
 

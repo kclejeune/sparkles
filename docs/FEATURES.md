@@ -19,8 +19,8 @@ gives the scope and first limitation of each feature.
 
 Check the [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries)
 before migrating data and the [known gaps](CAPABILITIES.md#known-gaps) before
-choosing a workflow. The [roadmap](ROADMAP.md) orders the remaining work.
-The [design specs](specs/README.md) record the contracts and decisions.
+choosing a workflow. The [roadmap](ROADMAP.md) lists planned features.
+The [design specifications](specs/README.md) describe their behavior.
 
 ## Querying
 

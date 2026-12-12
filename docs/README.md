@@ -64,9 +64,9 @@ For a shorter introduction, choose one exercise below.
 
 [Architecture](ARCHITECTURE.md) explains storage and execution.
 The [query optimization guide](internals/OPTIMIZATIONS.md) records local measurements.
-The [roadmap](ROADMAP.md) orders remaining work. [Design specs](specs/README.md)
-record decisions and outcomes. The [provenance index](specs/PROVENANCE.md)
-and [historical source audit](AUDIT.md) trace design influences.
+The [design specifications](specs/README.md) describe how the components work.
+The [provenance index](specs/PROVENANCE.md) and [source audit](AUDIT.md)
+trace design influences. See the [roadmap](ROADMAP.md) for planned features.
 
 ### Evaluating Sparkles
 
@@ -85,7 +85,7 @@ to identify configuration changes and data conversion steps.
   [synthetic queries](benchmarks/synthetic/RESULTS.md) and [DBpedia](benchmarks/dbpedia/RESULTS.md).
 * For [OWL classification](benchmarks/el-classification/RESULTS.md), distinguish
   [Horn reasoning timings](benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
-  from [coverage and agreement on the ORE sample](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8).
+  from [coverage and agreement on the ORE sample](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set).
 * [Run the benchmarks](BENCHMARKING.md) or review [reverted experiments](PERFORMANCE-EXPERIMENTS.md).
 
 ## Reference
@@ -109,8 +109,5 @@ when choosing a binding.
 
 ## Contributing
 
-Follow the [contributor guide](../CONTRIBUTING.md) and
-[development setup](DEVELOPMENT.md) for Boxington builds and tests.
-See [UI development](../ui/README.md), [website authoring](../website/AGENT.md)
-and [remote executors](REMOTE-EXECUTORS.md) for specialized workflows.
-See [how to update a guide](../CONTRIBUTING.md#keeping-product-documentation-useful) when changing a command or workflow.
+The [contributor guide](../CONTRIBUTING.md) covers [documentation updates](../CONTRIBUTING.md#keeping-product-documentation-useful).
+See [development setup](DEVELOPMENT.md) for building and testing Sparkles.

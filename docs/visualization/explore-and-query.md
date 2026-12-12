@@ -10,7 +10,7 @@ Sparkles pairs its SPARQL query editor and visual pattern builder with WebGL gra
 
 The query editor provides prefix completion, browser formatting and linting, and table, graph, facet, or execution-plan views ([Querying guide](../querying/README.md#sparql-queries-and-updates)). **Options** configures branch, point-in-time reads, history slider, row limits, and reasoning (**Dataset default**, **Off**, **Materialized**, **Demand**, or **Auto**, badging derived counts from `Sparkles-Reasoning`).
 
-`Alt+P` toggles the synchronized **Pattern pane** with schema-fed predicate pickers and **Plan on pattern** row-count overlays ([U08](../specs/U08-visual-query-builder.md), [U04](../specs/U04-live-query-profiling.md)). Graph results switch to WebGL past 2,000 nodes (up to 100,000), the path finder overlays shortest routes on results, and **Facets** writes brushed ranges back into the query as triple patterns and `FILTER` clauses ([USAGE: Facets](../USAGE.md#facets-and-use-in-query)).
+`Alt+P` toggles the synchronized **Pattern pane** with schema-fed predicate pickers and **Plan on pattern** row-count overlays ([visual query builder](../specs/U08-visual-query-builder.md), [plan overlays](../specs/U04-live-query-profiling.md)). Graph results switch to WebGL past 2,000 nodes (up to 100,000), the path finder overlays shortest routes on results, and **Facets** writes brushed ranges back into the query as triple patterns and `FILTER` clauses ([USAGE: Facets](../USAGE.md#facets-and-use-in-query)).
 
 | ![SPARQL query editor with formatting and tabular results](../images/query.png) | ![CONSTRUCT results rendered as a highlighted graph](../images/graph.png) |
 |---|---|
@@ -24,14 +24,14 @@ The query editor provides prefix completion, browser formatting and linting, and
 
 ## Explore
 
-Explore inspects resources, nearest vector neighbours, `text:query` hits, and nearby geographic features, opening on a class-and-predicate overview rendered with sigma.js WebGL and ForceAtlas2 (list view `L` for accessibility; Cytoscape fallback without WebGL; [U06](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (switching to WebGL past 1,000 visible nodes), collapses high-fan-out predicates (>25 edges) into paged group nodes, and filters locally via **Filters** (`Shift+G`).
+Explore inspects resources, nearest vector neighbours, `text:query` hits, and nearby geographic features, opening on a class-and-predicate overview rendered with sigma.js WebGL and ForceAtlas2 (list view `L` for accessibility; Cytoscape fallback without WebGL; [large graph rendering](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (switching to WebGL past 1,000 visible nodes), collapses high-fan-out predicates (>25 edges) into paged group nodes, and filters locally via **Filters** (`Shift+G`).
 
 | Panel or overlay | Shortcut and behavior | Reference |
 |---|---|---|
-| Paths | `Shift+P` finds one, all, or k shortest paths with length, direction, predicate, hub, and reifier-weight filters. | [U09](../specs/U09-path-finder.md), [USAGE.md](../USAGE.md#finding-paths-in-explore) |
-| Lenses | `Shift+L` maps degree, class colour, and dashed inferred edges, or runs PageRank, betweenness, k-core, triangles, WCC, Louvain, Leiden, and GraphRAG communities with **Cancel**. | [U10](../specs/U10-canvas-lenses.md), [USAGE.md](../USAGE.md#algorithm-lenses) |
+| Paths | `Shift+P` finds one, all, or k shortest paths with length, direction, predicate, hub, and reifier-weight filters. | [path finder](../specs/U09-path-finder.md), [USAGE.md](../USAGE.md#finding-paths-in-explore) |
+| Lenses | `Shift+L` maps degree, class colour, and dashed inferred edges, or runs PageRank, betweenness, k-core, triangles, WCC, Louvain, Leiden, and GraphRAG communities with **Cancel**. | [graph lenses](../specs/U10-canvas-lenses.md), [USAGE.md](../USAGE.md#algorithm-lenses) |
 | Why? derivations | Clicking a dashed edge or pressing `W` opens derivation trees, highlights premises via **Show on graph**, cycles up to five proofs, and flags stale inferences. | [USAGE.md](../USAGE.md#why-is-this-inferred) |
-| Facets and Validation | `Shift+F` brushes facet distributions and emits up to 1,000 entities into `VALUES` via **Use in query**. The validation overlay badges SHACL/ShEx findings and previews fixes via **Suggest fix**. | [U11](../specs/U11-linked-views.md#outcome), [U07](../specs/U07-data-quality-and-schema-diagram.md#outcome) |
+| Facets and Validation | `Shift+F` brushes facet distributions and emits up to 1,000 entities into `VALUES` via **Use in query**. The validation overlay badges SHACL/ShEx findings and previews fixes via **Suggest fix**. | [linked views](../specs/U11-linked-views.md#outcome), [validation overlays](../specs/U07-data-quality-and-schema-diagram.md#outcome) |
 
 | ![Resource explorer showing local graph and properties](../images/explore.png) | ![Explore lenses encoding degree, class, and inferred edges](../images/explore-lenses.png) |
 |---|---|
@@ -87,9 +87,11 @@ Grounded **Ask** threads, agent query handoffs, GraphRAG community views, and ci
 
 ## Known gaps
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Pattern pane and profiling | `UNION`, `GRAPH`, inline `VALUES`, `MINUS`, and `FILTER NOT EXISTS` stay locked text blocks without server formatting fallback; **Plan on pattern** shows completed or explained plans rather than live updates. | [Items 27, 101](../ROADMAP.md) |
-| Large-graph rendering | Layouts run client-side without server caching or binary transfer, GPU rates lack GPU-runner coverage, overview omits named-graph grouping, and WebGL drops badge interaction, parallel predicates, and self-loops (validation caps at 1,500 nodes). | [Items 29, 737–739](../ROADMAP.md) |
-| Linked views and maps | Date facets group by whole years, Explore maps/facets read `main` only, and **Use in query** `VALUES` stay locked in Pattern. Embedding map omits kept-Leiden colouring, `Shift+M`, and partial-access support. | [Items 140–142](../ROADMAP.md) |
-| Validation overlay and reasoning | The overlay re-validates drawn nodes instead of reading guard results, lacks partial-grant support, quality timelines, and schema diagrams. Ask checks, empty-result diagnosis, and facets read materialized inferences rather than running query-time derivation. | [Items 31, 75, 120, 121, 986](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Pattern pane | `UNION`, `GRAPH`, inline `VALUES`, `MINUS` and `FILTER NOT EXISTS` stay locked as text, without a server formatting fallback. **Plan on pattern** shows completed or explained plans. |
+| Graph rendering | Layout runs in the browser without server caching or binary transfer. The overview does not group by named graph. WebGL omits interactive badges, parallel predicates and self-loops. |
+| Linked views and maps | Explore maps and facets read only `main`. Date facets group by year. The Pattern pane locks `VALUES` blocks from **Use in query**. |
+| Embedding map | The map lacks colouring by saved Leiden communities and the `Shift+M` shortcut. It requires unrestricted access. |
+| Validation | The overlay revalidates up to 1,500 drawn nodes and requires unrestricted access. It lacks quality timelines and schema diagrams. |
+| Reasoning | Ask checks, empty-result diagnostics and facets read materialized inferences. They do not derive facts at query time. |

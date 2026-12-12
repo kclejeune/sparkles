@@ -4,7 +4,9 @@ description: SPARQL 1.0–1.2 queries and updates, Jena ARQ extensions, federate
 
 # Querying
 
-Sparkles evaluates SPARQL 1.0, 1.1, and 1.2 queries and updates over compressed quad indexes alongside Apache Jena ARQ extensions, federated `SERVICE` clauses, automatic streaming execution with disk spill, incremental views, and formatting and linting tools. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status for each area.
+Sparkles runs SPARQL 1.0, 1.1 and 1.2 queries and updates over compressed quad
+indexes. Check the [capability matrix](../CAPABILITIES.md#capability-status)
+when migrating queries that use Jena ARQ extensions.
 
 | Guide | Scope |
 |---|---|
@@ -18,8 +20,6 @@ Every query compiles through one planner to a single physical plan shape that ex
 
 ## Standards conformance
 
-Conformance suites run via `mise run test:w3c`, `mise run test:shacl`, and `mise run test:shex` ([DEVELOPMENT.md](../DEVELOPMENT.md)), using a vendored `spargebra` parser ([`vendor/spargebra/PATCHED.md`](../../vendor/spargebra/PATCHED.md)).
-
 | Standard | Coverage |
 |---|---|
 | SPARQL 1.0, 1.1, and 1.2 | All 482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 tests pass. |
@@ -27,7 +27,7 @@ Conformance suites run via `mise run test:w3c`, `mise run test:shacl`, and `mise
 | SHACL and ShEx 2.2 | All 98 Core, 20 SPARQL, 8 list, 146 node expression, and SHACLC tests pass; ShEx passes syntax and 99.9% of validation tests. |
 | GeoSPARQL 1.1 and Jena | 37 of 44 Oxigraph GeoSPARQL tests pass (7 documented exceptions), Jena spatial tests pass, and Jena client contract tests pass on `sparkles-jena`. |
 
-Evaluation suites also pass under `execution=streaming` (`mise run test:w3c:streaming`), cross-checked against an algebraic reference evaluator.
+The evaluation suites also pass with `execution=streaming`. See [conformance tests](../DEVELOPMENT.md) and the [SPARQL parser changes](../../vendor/spargebra/PATCHED.md).
 
 ## SPARQL queries and updates
 
@@ -39,7 +39,7 @@ Evaluation suites also pass under `execution=streaming` (`mise run test:w3c:stre
 | RDF 1.2 and SPARQL 1.2 | Triple terms `<<( s p o )>>`, reification `<< >>`, annotations, base-direction literals (`"x"@en--rtl`), and all SPARQL 1.2 functions. |
 | Property paths and built-ins | Breadth-first `p*`/`p+`/`p?` walks, W3C numeric promotion and total `ORDER BY`, XSD casts, ARQ `fn:`/`afn:`/`math:` libraries, and statistical aggregates (`MEDIAN`, `MODE`, `STDEV*`, `VAR*`, `AGG`; [API.md](../API.md#extension-functions-and-aggregates)). |
 
-Pure single-variable `BIND` expressions reuse evaluated values across cursor batches inside a budgeted per-query cache (roadmap [items 293, 1321, and 1322](../ROADMAP.md)). Graph and result serialization formats live in [Formats and tooling](formats-and-tooling.md#rdf-12-and-result-formats).
+A per-query cache reuses results of pure, single-variable `BIND` expressions across cursor batches within the memory budget. See [supported formats](formats-and-tooling.md#rdf-12-and-result-formats) for graph and result serialization.
 
 ![SPARQL query editor with a grouped SELECT query, timings, and tabular results](../images/query.png)
 
@@ -67,14 +67,14 @@ ARQ syntax extensions are enabled by default and verified against Apache Jena 6.
 
 | Extension | Capabilities |
 |---|---|
-| Syntax | `LATERAL`, `p{n,m}` distinct-walk ranges, `CONSTRUCT` with `GRAPH` quad templates, `LET`, `SEMIJOIN`, `ANTIJOIN`, `distinct(…)`, `multi(…)`, and `:p^:q` ([API.md](../API.md#arq-syntax-extensions), [G06](../specs/G06-arq-query-extensions.md)). |
+| Syntax | `LATERAL`, `p{n,m}` distinct-walk ranges, `CONSTRUCT` with `GRAPH` quad templates, `LET`, `SEMIJOIN`, `ANTIJOIN`, `distinct(…)`, `multi(…)`, and `:p^:q` ([API.md](../API.md#arq-syntax-extensions), [ARQ extensions](../specs/G06-arq-query-extensions.md)). |
 | Composite datatypes | `cdt:List` and `cdt:Map` with equality, ordering, all 16 `cdt:` functions, `FOLD`, and `UNFOLD`. |
 | Property functions | `list:member`, `list:index`, `list:length`, `apf:container`/`bag`/`seq`/`alt`, `rdfs:member`, `apf:strSplit`/`concat`/`str`/`splitIRI`/`assign`/`bnode`/`versionARQ` ([API.md](../API.md#arqs-property-functions)). |
 | `DESCRIBE` modes | W3C concise bounded descriptions, `scbd`, and `outgoing` with linked-IRI labels and triple or depth caps ([API.md](../API.md#describe)). |
 
 ### Federated queries
 
-`SERVICE` and `SERVICE SILENT` follow the server outbound network policy, enforcing public-only defaults on `sparkles serve`, host allowlists, DNS pinning, validated redirects, timeouts, and size caps ([USAGE.md](../USAGE.md#outbound-requests-service-and-load)). Jena's service enhancer prefixes work on `SERVICE` clauses ([API.md](../API.md#service-options-loop-bulk-and-cache), [G10](../specs/G10-service-enhancer.md)): `loop:` runs per solution, `bulk+n:` batches remote calls with single-row retry, `cache:` stores caller-partitioned slices on disk with TTL expiry, `parallel+n:` bounds concurrency, `se:cacheLs`/`se:cacheRm` manage entries, and `urn:x-arq:self` queries the local dataset.
+`SERVICE` and `SERVICE SILENT` follow the server outbound network policy, enforcing public-only defaults on `sparkles serve`, host allowlists, DNS pinning, validated redirects, timeouts, and size caps ([USAGE.md](../USAGE.md#outbound-requests-service-and-load)). Jena's service enhancer prefixes work on `SERVICE` clauses ([API.md](../API.md#service-options-loop-bulk-and-cache), [service enhancer](../specs/G10-service-enhancer.md)): `loop:` runs per solution, `bulk+n:` batches remote calls with single-row retry, `cache:` stores caller-partitioned slices on disk with TTL expiry, `parallel+n:` bounds concurrency, `se:cacheLs`/`se:cacheRm` manage entries, and `urn:x-arq:self` queries the local dataset.
 
 ```sparql
 SELECT ?item ?label
@@ -109,7 +109,7 @@ flowchart TD
     cursor --> results
 ```
 
-Eager and streaming modes share join, grouping, and columnar wire-serialization kernels. Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text, history, GeoSPARQL, property paths, and `SERVICE path:search` pull batches under query memory credit and cancel on HTTP client disconnect ([X14](../specs/X14-unified-executor/SPEC.md#outcome)).
+Eager and streaming modes share join, grouping, and columnar wire-serialization kernels. Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text, history, GeoSPARQL, property paths, and `SERVICE path:search` pull batches under query memory credit and cancel on HTTP client disconnect ([execution model](../specs/X14-unified-executor/SPEC.md#outcome)).
 
 In both modes, a merge OPTIONAL tests its condition on chunks of matched pairs. It
 keeps a left row with unbound right variables when none of its pairs pass.
@@ -118,7 +118,7 @@ keeps a left row with unbound right variables when none of its pairs pass.
 
 #### Disk spill
 
-Disk spill enables large `ORDER BY` sorts, hash-partitioned `GROUP BY`/`DISTINCT`, hash joins, merge joins, and over-budget eager operators to finish within memory limits ([X08](../specs/X08-disk-spill-and-server-memory.md)). `sparkles serve` enables spill by default; `--spill off` disables it, and `--spill encrypted` seals CRC-checked, unnamed spill frames with AES-256-GCM. Cap per-query and total spill with `--query-spill-mb`, `spill-mb=`, and `--spill-max-mb`.
+Disk spill enables large `ORDER BY` sorts, hash-partitioned `GROUP BY`/`DISTINCT`, hash joins, merge joins, and over-budget eager operators to finish within memory limits ([spill and memory limits](../specs/X08-disk-spill-and-server-memory.md)). `sparkles serve` enables spill by default; `--spill off` disables it, and `--spill encrypted` seals CRC-checked, unnamed spill frames with AES-256-GCM. Cap per-query and total spill with `--query-spill-mb`, `spill-mb=`, and `--spill-max-mb`.
 
 ### Explaining queries
 
@@ -138,10 +138,16 @@ Plan nodes keep identical IDs and shapes across estimated, eager, and streamed p
 
 ### SPARQL and formats
 
-Sparkles omits ARQ JavaScript functions (`js:`), `afn:context`, Leviathan `lfn:` functions, the `JSON` query form, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` path syntax (roadmap [items 51 and 69](../ROADMAP.md)). `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order. The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight `SERVICE` calls finish only on response or timeout ([items 1340, 1341, 1349](../ROADMAP.md)).
+Sparkles omits ARQ JavaScript functions (`js:`), `afn:context`, Leviathan `lfn:` functions, the `JSON` query form, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` path syntax. `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order. The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight `SERVICE` calls finish only on response or timeout.
 
-Exact integer and decimal arithmetic caps at 4,096 digits (non-terminating division keeps 18 digits; `AVG` rounds repeating quotients to 24 fractional digits). Unprofiled joins fall back to distinct-value estimates ([items 454, 697–699](../ROADMAP.md)), and remaining streaming, `LIMIT` hash-build, and floor-cache costs are tracked under [items 947, 952, 1051, 1088, 1125, and 1237](../ROADMAP.md). View and tooling limits live in [Incremental views](incremental-views.md#known-gaps) and [Formats and tooling](formats-and-tooling.md#known-gaps).
+Exact integer and decimal arithmetic stops at 4,096 digits. Non-terminating
+division keeps 18 digits and `AVG` rounds repeating quotients to 24 fractional
+digits. The planner uses distinct-value estimates for unprofiled joins.
+See [view limits](incremental-views.md#known-gaps) and
+[format and tooling limits](formats-and-tooling.md#known-gaps).
 
 ## Roadmap
 
-Core design specifications include [G05](../specs/G05-command-line-tools.md), [G06](../specs/G06-arq-query-extensions.md), [G10](../specs/G10-service-enhancer.md), [X04](../specs/X04-linter.md), [X05](../specs/X05-streaming-query-execution.md), [X08](../specs/X08-disk-spill-and-server-memory.md), [X19](../specs/X19-charged-buffers/README.md), and [F13](../specs/F13-incremental-views-and-provenance.md). Priorities and acceptance criteria live in the [central roadmap](../ROADMAP.md).
+The [roadmap](../ROADMAP.md) covers ARQ compatibility, join planning and
+streaming execution. See [streaming queries](../specs/X05-streaming-query-execution.md)
+and [memory accounting](../specs/X19-charged-buffers/README.md) for the execution model.

@@ -72,7 +72,7 @@ SELECT ?doc ?score ?textRank ?vecRank WHERE {
 
 ### Path search
 
-`SERVICE path:search` finds one shortest path, all shortest paths, `k` shortest paths (Yen's algorithm), or length-bounded paths over selected predicates, all triples, or nested patterns ([API.md](../API.md#path-search), [U09](../specs/U09-path-finder.md#outcome)). Unweighted single pairs run bidirectional BFS; weighted RDF 1.2 reifier paths run Dijkstra or Pareto-pruned `(node, length)` search under `path:maxLength` (exact sums within a 2²⁸ weight ratio), with `path:excludePredicate`, `path:maxDegree`, and caller grant enforcement.
+`SERVICE path:search` finds one shortest path, all shortest paths, `k` shortest paths (Yen's algorithm), or length-bounded paths over selected predicates, all triples, or nested patterns ([API.md](../API.md#path-search), [path finder](../specs/U09-path-finder.md#outcome)). Unweighted single pairs run bidirectional BFS; weighted RDF 1.2 reifier paths run Dijkstra or Pareto-pruned `(node, length)` search under `path:maxLength` (exact sums within a 2²⁸ weight ratio), with `path:excludePredicate`, `path:maxDegree`, and caller grant enforcement.
 
 Save this query as `path.rq` and run `sparkles query --loc ./freight --query path.rq`
 against the same dataset. The two rows describe the edges from Alice to Bob and
@@ -100,7 +100,7 @@ ORDER BY ?path ?i
 
 ### Graph algorithms
 
-`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js bindings run PageRank, personalized PageRank, betweenness centrality, WCC, SCC, label propagation, Louvain and Leiden communities, node similarity, triangle counting, local clustering coefficient, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [F14](../specs/F14-graph-algorithms.md#outcome)). Runs execute over CSR projections cached per view in `algo.json` under caller grants and memory admission, with batched cancellable write-back and UI algorithm lenses ([USAGE.md](../USAGE.md#algorithm-lenses)).
+`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js bindings run PageRank, personalized PageRank, betweenness centrality, WCC, SCC, label propagation, Louvain and Leiden communities, node similarity, triangle counting, local clustering coefficient, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [algorithm details](../specs/F14-graph-algorithms.md#outcome)). Runs execute over CSR projections cached per view in `algo.json` under caller grants and memory admission, with batched cancellable write-back and UI algorithm lenses ([USAGE.md](../USAGE.md#algorithm-lenses)).
 
 ![The resource explorer with algorithm lenses sizing nodes by PageRank and colouring them by Leiden communities beside a score and community-size legend](../images/explore-algo-lenses.png)
 
@@ -145,17 +145,26 @@ Index CLI tools live in [USAGE.md](../USAGE.md#command-line-tools), environment 
 
 ### Search and graph algorithms
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Entity search | Lives in memory only (built lazily per branch), queries branch heads without `at` or `inferences`, and tokenizes on spaces, punctuation, camel case, and digits. | [Items 657–659](../ROADMAP.md) |
-| Full-text search | Omits `ThaiAnalyzer`, maps only earlier Fuseki language tags, uses jieba for `sparkles index dict` `zh-dict`, indexes single-field quads rather than multi-field BM25F, and uses solo commits during config builds. | [Items 35, 250, 251, 1345](../ROADMAP.md) |
-| Vector and path search | CLI `--quantization` flags, recall gates, and incremental HNSW scan bounds remain open. Unbounded multi-target and cycle-closing Yen spurs run unidirectional search; double-double weights stay exact within 2²⁸. | [Items 34, 82, 491–493](../ROADMAP.md) |
-| Graph algorithms | Graphalytics covers small BFS, WCC, and PageRank examples only. UI autocomplete, write-back deadlines, queue ordering, openCypher procedures, and non-positive weighted betweenness remain open. | [Items 8, 20, 79, 80, 276](../ROADMAP.md) |
+| Area | Current limitation |
+|---|---|
+| Entity search | The in-memory index builds on demand per branch and accepts neither `at` nor `inferences`. Token boundaries include spaces, punctuation, camel case and digits. |
+| Full-text search | Sparkles lacks `ThaiAnalyzer` and recognizes only a subset of Fuseki language tags. The `zh-dict` option in `sparkles index dict` uses jieba. |
+| Text indexing | The store scores individual quads with BM25 and cannot combine fields into a BM25F document. Writes commit individually during configuration builds. |
+| Vector search | The CLI lacks `--quantization`. HNSW catch-up can scan previously indexed rows. Half-precision recall is unmeasured for Euclidean and offset dot-product data. |
+| Weighted paths | Unbounded searches with multiple targets and cycle-closing Yen spurs run from one end. If weights differ by more than a factor of about 2²⁸, rounding can hide tied paths. |
+| Graph algorithms | Weighted betweenness requires finite positive weights. Write-back lacks deadline and queue ordering guarantees. The UI lacks algorithm-name completion and Sparkles has no openCypher procedures. |
+| Graphalytics | Coverage is limited to small breadth-first search, weakly connected components and PageRank examples. |
 
 ### GeoSPARQL
 
-EPSG lookup uses a proj4 table (`geo-epsg`) rather than the full EPSG database, and `--geo-grids DIR` awaits server CLI exposure (roadmap [item 24](../ROADMAP.md)). GML solids, 3D constructions, exact curve arithmetic, intersection-splitting line unions, and a Jena-compatible geometry mode are outside scope ([COMPARISON.md](../COMPARISON.md#geosparql)). Licence-aware catalog search and OLS4 discovery are tracked under roadmap [item 1470](../ROADMAP.md) ([linked-data publishing](../server/README.md#linked-data-publishing)).
+EPSG lookup uses the `geo-epsg` proj4 table, which covers part of the EPSG
+database. The server CLI lacks `--geo-grids DIR`. Sparkles does not support
+GML solids, 3D constructions, exact curve arithmetic, line unions that split
+at intersections or a [Jena-compatible geometry mode](../COMPARISON.md#geosparql).
 
 ## Roadmap
 
-Core design specs are [F03](../specs/F03-full-text-search/SPEC.md), [F04](../specs/F04-vector-search.md), [F07](../specs/F07-path-search.md), [F12](../specs/F12-local-embeddings.md), [F14](../specs/F14-graph-algorithms.md), [G01](../specs/G01-geosparql/SPEC.md), and [U09](../specs/U09-path-finder.md), prioritized in the [central roadmap](../ROADMAP.md#completion-paths-for-partially-complete-specs).
+The [roadmap](../ROADMAP.md) covers search, graph analysis and spatial queries.
+See the designs for [text indexing](../specs/F03-full-text-search/SPEC.md),
+[vector search](../specs/F04-vector-search.md), [path search](../specs/F07-path-search.md)
+and [GeoSPARQL](../specs/G01-geosparql/SPEC.md) for algorithm details.

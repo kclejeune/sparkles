@@ -110,10 +110,10 @@ illustrates why the timing boundary matters. At 1.05M triples, median
 | Translate queries and writes | Use SPARQL, Graph Store or read-only GraphQL. JSON-LD queries and openCypher need translation. [Write previews](storage/versioning.md#commits) roll back without consuming a revision. |
 | Combine sources | Use HTTP `SERVICE` for remote SPARQL. [Mapping imports](storage/README.md#loading-data) load tabular or relational data into the store. They do not expose live virtual SQL graphs. |
 | Preserve annotations | Sparkles supports directional literals and triple terms in object position. The [SPARQL 1.2 suite](querying/README.md#standards-conformance) tests query language coverage. |
-| Replicate data | [Operations](operations/README.md) covers asynchronous replication of a single dataset’s `main` branch and manual promotion. Clustering and automatic failover remain open. |
+| Replicate data | [Operations](operations/README.md) covers asynchronous replication of a single dataset’s `main` branch and manual promotion. Sparkles supports neither clustering nor automatic failover. |
 | Monitor a deployment | Check [metrics and traces](operations/README.md#observability) for the signals used by existing dashboards. Sparkles supports Prometheus and OpenTelemetry. |
 | Port search and inference | Check [hybrid ranking](search/README.md#search), the rule profile and classification coverage independently. Query rewriting and materialized rules affect how an application reads inferred facts. |
-| Connect an assistant | [MCP and Ask](ai/README.md) expose scoped tools and cited memory. Ingestion accepts text and office documents, with optional OCR for PDFs. Audio ingestion remains open. |
+| Connect an assistant | [MCP and Ask](ai/README.md) expose scoped tools and cited memory. Ingestion accepts text and office documents, with optional OCR for PDFs. Audio input is unsupported. |
 
 ### vs. Oxigraph
 
@@ -128,11 +128,9 @@ planner and executor. The shared crates do not imply matching write guarantees.
 | Compare spatial queries | Check [GeoSPARQL](search/README.md#geosparql) functions and coordinate order. Sparkles can build a spatial index per dataset. |
 | Compare writes | The reference Oxigraph configuration wrote the RocksDB log without synchronizing it. Sparkles waits for a [durability fence](storage/README.md#transactions-and-durability), shared by default across concurrent commits. |
 
-In the [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
-at 10.5M triples, unsynchronized Oxigraph took 0.594–0.625 ms and synchronized
-Sparkles took 1.167–1.254 ms. The Sparkles build `4f2e1633` predates write-through
-fences. The [write report](benchmarks/writes/RESULTS.md#writes-and-updates)
-separates those measurements from concurrent commits.
+The [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
+used different synchronization settings and excluded write-through fences.
+See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates) for concurrent commits.
 
 ## What the measurements cover
 

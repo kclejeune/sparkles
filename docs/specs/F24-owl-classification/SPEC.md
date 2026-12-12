@@ -82,7 +82,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 Item 1706 completes bounded native classification on all five development inputs. The [model projection and universal propagation rules](#item-1706-model-projection-and-universal-propagation) cover the four Horn projections and the finite-union certificate.
 
-The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)
 recorded all 197 held-out and 187 final ORE 2015 DL inputs. Konclude agreed with
 all 249 complete results, 126 held-out and 123 final. HermiT agreed with all 236
 complete results for which it returned a taxonomy, with seven timeouts and six
@@ -10797,7 +10797,7 @@ four-thread eager runs (2,182,847 and 2,176,928, HermiT 0/0), and
 `ore_ont_16462` drops from 4,434,826 to 2,444,024 DL work units (HermiT 0/0).
 The [development results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
 record the full table and build provenance. Items 1705, 1410 and 1666 track the remaining development gaps.
-The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) records the separate held-out and final sets.
+The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set) records the separate held-out and final sets.
 
 #### Item 1705: inert negative existentials and orders outside query contexts
 
@@ -13239,7 +13239,7 @@ taxonomy work and recomputes STAR-module coverage on eligible partial
 classifications when `coverage` is enabled (estimated at 798/779 ms on GO and
 955/985 ms on ChEBI lite at one and four threads from comparing the separate
 coverage-on and coverage-off ten-edit cohorts). The
-[ELK incremental report](../../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+[ELK incremental report](../../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk)
 records the full matrix and memory figures, and items 954, 955 and 1365 track
 the remaining index, taxonomy, first-edit and coverage costs.
 

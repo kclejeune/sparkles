@@ -50,7 +50,7 @@ export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-The build writes `target/release/sparkles`. `sparkles help COMMAND` prints subcommand options, `sparkles completions` generates shell completions, and `sparkles man` writes manual pages. Repository contributors build through Mr. Boxington instead, as documented in the [development guide](DEVELOPMENT.md#building-from-source).
+The build writes `target/release/sparkles`. `sparkles help COMMAND` prints subcommand options, `sparkles completions` generates shell completions, and `sparkles man` writes manual pages.
 
 ### Docker, Nix and Kubernetes
 
@@ -204,7 +204,7 @@ Check feature scope, engine differences and measured tradeoffs before migrating 
 
 | Reference | Scope covered |
 |---|---|
-| [Capability status](CAPABILITIES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
+| [Capability status](CAPABILITIES.md#capability-status) | Check which features support the intended workflow and where each has limits. |
 | [Sparkles compared](COMPARISON.md) | Details feature differences and intentional divergences against Apache Jena/Fuseki, QLever, Fluree and Oxigraph. |
 | [Benchmark summary](BENCHMARKS.md) | Reports measured query, load, write and memory performance alongside [measured losses](BENCHMARKS.md#known-tradeoffs) and scale limits. |
 
@@ -224,11 +224,10 @@ Keep the originals, regeneration steps and a compatible build. Backup and spill
 encryption are optional. Use host storage encryption for live indexes, vocabulary
 and write-ahead logs.
 
-
 | Practice | Tooling and verification | Guide |
 |---|---|---|
 | Backups and restore drills | Configure incremental, deduplicated filesystem or S3 repositories and verify restores in the target environment. | [Backup repositories](USAGE.md#backup-repositories) |
 | Integrity checks | Run `sparkles check` to verify WAL checksums and commit sequence continuity. | [Checking a database](USAGE.md#checking-a-database) |
 | Format upgrades | Inspect on-disk format versions and run documented migration commands between compatible builds. | [Upgrading databases](USAGE.md#upgrading-databases) |
 
-Whole-server disaster recovery and a release compatibility contract remain planned. See the [operations guide](operations/README.md#operations) and [production readiness](ROADMAP.md#production-readiness) for remaining operational scope.
+Backups cover one dataset at a time. Sparkles does not guarantee compatibility across builds. Review the [operational limits](operations/README.md#known-gaps) before deployment.
