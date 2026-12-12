@@ -470,7 +470,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
    * fragment such as `r%C3%A9sum%C3%A9` is decoded before the lookup.
    */
   function siteFragment(page: DocPage, part: number, fragment: string): string {
-    if (part === 0) return fragment;
+    if (part === 0) return !fragment && page.sources.length > 1 ? anchors(page).methodId : fragment;
     const { resultsId, map } = anchors(page);
     if (fragment === "") return resultsId;
     let id = fragment;

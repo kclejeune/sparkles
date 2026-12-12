@@ -432,7 +432,8 @@ describe("joined workload pages", () => {
   test("Astro and the table of contents keep published ids when both sources repeat headings", async () => {
     const site = smallSite({
       "docs/benchmarks/w/README.md": doc("W", "## Results\n\n## Résumé\n\n## Workload method"),
-      "docs/benchmarks/w/RESULTS.md": doc("W results", "## Résumé\n\n## Résumé"),
+      "docs/benchmarks/w/RESULTS.md": doc("W results", "[Methodology](README.md)\n\n## Résumé\n\n## Résumé"),
+      "docs/guide/README.md": doc("Guide", "[Methodology](../benchmarks/w/README.md)"),
     });
     const page = site.preparePage(PAGES[2]!);
     const astro = fs.realpathSync(fileURLToPath(new URL("../node_modules/astro", import.meta.url)));
@@ -445,6 +446,11 @@ describe("joined workload pages", () => {
     // Use a real manifest path so docsPages removes the README H1 as in production.
     const fileURL = pathToFileURL(path.join(DOCS_DIR, "benchmarks/watdiv/README.md"));
     const { code, metadata } = await renderer.render(page.render, { fileURL, frontmatter: {} });
+    for (const source of [page, guide(site)]) {
+      for (const text of [source.render, source.export]) {
+        assert.ok(text.includes("[Methodology](/benchmarks/w/#workload-method-1)"));
+      }
+    }
     const ids = ["results-1", "résumé-1", "résumé-2", "workload-method-1", "results", "résumé", "workload-method"];
     assert.deepEqual(metadata.headings.map((h: { slug: string }) => h.slug), ids);
     assert.deepEqual([...(code as string).matchAll(/<h[2-6] id="([^"]+)">/g)].map((m) => m[1]), ids);

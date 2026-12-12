@@ -18,7 +18,7 @@ triples. Medians are over the queries each engine completes.
 | Clear losses | none | none |
 | Ties within 10% | Fluree on `count-all`, `distinct-obj`, `star-lookup` and `employee-docs`, Oxigraph on `path-plus` | Fluree on `count-all` and `distinct-obj`, Oxigraph on `path-plus` and `values-star` |
 | Against QLever | Faster on 28 of 28, median 2.9× | Faster on 28 of 28, median 3.8× |
-| Against Fluree | Lower native endpoint mean on 27 of 28; encoding differs | Faster on 26 of 27 completed; `count-all` is within 10% |
+| Against Fluree | Lower native endpoint mean on 27 of 28; encoding differs | 13 of 27 timings have checked answers. The recovered `count-all` and `distinct-obj` are within 10%. |
 | Against Fuseki | Faster on all 28 completed | Faster on all 28 completed |
 | Against Oxigraph | Faster on all 28, median 24× | Faster on all 28, median 100× |
 | Throughput, 16 clients | **1,205 q/s** (QLever 475, Fluree 241, Fuseki 114, Oxigraph 25) | **239 q/s** (QLever 90, Fluree 22, Fuseki 12, Oxigraph 1.7) |
@@ -431,3 +431,15 @@ threads and at 10.5M triples on `minus` and `not-exists`.
 | Cold first-request warm-up vs. Oxigraph | `forge` | Sparkles `b1f206b9`, 2026-11-02 | [2026-11-02-first-request-forge](runs/2026-11-02-first-request-forge/validation.json) |
 | Separate Wally `optional-chain` profile (10.5M) | `wally` (Core i7-12800H, 26 GiB cap) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json), [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) |
 | Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
+
+<!-- Immutable run records link to these historical fragments. -->
+<a id="horn-classification-and-kept-frame-screen-leads"></a>
+<a id="isolated-confirmation-of-fbe62c12-against-5369883f"></a>
+<a id="isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f"></a>
+<a id="leaf-cursors"></a>
+<a id="matrix-flags-at-batches-49-and-50"></a>
+<a id="pinned-checks-and-drift-at-batch-37"></a>
+<a id="streamed-response-hand-off-on-atlas"></a>
+<a id="sub-03-ms-intel-gate-and-12-thread-diagnostic-for-fbe62c12"></a>
+
+[Original analysis for archived runs](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md).

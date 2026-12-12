@@ -888,7 +888,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       },
     ],
     footnote:
-      "Reference comparisons run alone on an Intel Core i5-13500 (16 GiB RAM, NVMe SSD) with result caches disabled and verified answers. Full raw tables sit in expandable panels below.",
+      "Reference comparisons run alone on an Intel Core i5-13500 (16 GiB RAM, NVMe SSD) with result caches disabled and verified answers. The linked workload reports give the full tables and answer checks. Sparkles starts with loaded data in the reasoning comparison. Nemo includes parsing.",
   };
 }
 
@@ -1112,7 +1112,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "English DBpedia",
     heading: "Billion-triple scale and 50M slice comparisons",
-    summary: "Sparkles loads 1.24B DBpedia lines in 480 s under a 14 GiB cap and leads QLever on all 29 ranked warm queries and 29 of 31 cold queries.",
+    summary: "Sparkles loads 1.24B DBpedia lines in 480 s under a 14 GiB cap and records lower times than QLever on all 29 ranked warm queries. Of 31 cold timings, 29 were lower, including two queries with differing counts.",
     tabs: [
       {
         label: "1.24B English DBpedia",

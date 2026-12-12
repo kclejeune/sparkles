@@ -936,3 +936,8 @@ retained in [Run environment](#run-environment).
 | Aggregates and correlated `EXISTS` in views | `stanley` (Intel Core Ultra X7 358H, 16 threads, `RAYON_NUM_THREADS=12`) | Sparkles `1f051759` | `aggregate_pass_against_recompute-stanley-1f051759.log` |
 | Ordered windows in views (200k people) | `wally` (Intel Core i7-12800H, 20 threads) | Sparkles `1396fa6c`, 2026-11-21 | [2026-11-21-ordered-windows-wally](runs/2026-11-21-ordered-windows-wally/README.md) |
 | Incremental view gate baseline | `forge` (12 Rayon threads) | Sparkles `64391e7f` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-incr-gate-forge-64391e7f/record.json), [run.sh.txt](runs/2026-11-01-incr-gate-forge-64391e7f/run.sh.txt) |
+
+<!-- Immutable run records link to these historical fragments. -->
+<a id="serial-latency-of-the-unified-wal-path"></a>
+
+[Original analysis for archived runs](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md).

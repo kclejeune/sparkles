@@ -495,3 +495,8 @@ file, medians of 3 runs:
 | Conditional merge automatic admission (10.5M) | `forge` (quiet, CPU 2/4 pinned, binaries built on `wally`) | Release build (`rustc 1.99.1`, `mbx 1.31.0`), 2026-12-01 | [conditional-merge-forge-2026-12-01](records/conditional-merge-forge-2026-12-01/README.md) |
 | Bounded spill probe (4 MiB and 16 MiB) | `forge` (8 threads) | Release-on-finish `8ca35daa` | Inline probe output |
 | `serve --spill on` vs. `--spill off` (10.5M) | `forge` (1 Rayon thread) | Sparkles `890c60ef` | Inline A/B output |
+
+<!-- Immutable run records link to these historical fragments. -->
+<a id="charged-distinct-buffers"></a>
+
+[Original analysis for archived runs](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/memory/RESULTS.md).

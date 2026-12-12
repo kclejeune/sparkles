@@ -215,7 +215,7 @@ through `assistant.json`, the ask request and the command line.
 The Anthropic and OpenAI runs shown here enabled exploration and disabled the other
 repair options. OpenAI repairs repeat the first draft's message to use the
 prompt cache. Unseen is 150 QALD-9-plus training questions that no tuning
-step read, disjoint from the fresh set, and it is the primary held-out measure. QALD and
+step read. It is the primary held-out measure. QALD and
 db25 shaped the changes, so they are checks.
 
 | Measurement context | |

@@ -115,9 +115,11 @@ class BenchmarkDocumentationTests(unittest.TestCase):
                     DOCS.prepare_record(record, self.selection)
 
     def test_checked_in_outputs_and_evidence_are_current(self):
-        result = subprocess.run([sys.executable, str(SCRIPTS / "bench-docs.py"), "--check"],
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for script in ("bench-docs.py", "benchmark-figures.py"):
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, str(SCRIPTS / script), "--check"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_source_content_mutation_is_refused(self):
         with tempfile.TemporaryDirectory() as temporary:

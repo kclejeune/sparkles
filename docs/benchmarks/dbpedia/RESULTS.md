@@ -17,7 +17,8 @@ complete-HTTP timings.
 At 1.24 billion triples, Sparkles loads English DBpedia in 480 s, against QLever's 1,674 s
 and Fluree's 2,919 s. The comparative tables report lower times than QLever on 29 warm
 queries with agreeing qualified answer checks and on 29 of 31 cold queries.
-The full-data `births-by-decade` disagreement precludes a peer ranking.
+On `births-by-decade`, Sparkles and QLever returned 171 groups each. Fluree returned
+165 and is unranked for that query. The cold times include two queries with differing counts.
 
 ## DBpedia
 
@@ -213,7 +214,7 @@ terms.
 ‡ Same values as different RDF terms, because QLever returns counts as `xsd:int`.
 § Fluree's server was killed at the 14 GiB limit before it ran these queries warm.
 † The engine's answer differs from the majority, so the query is not ranked for it. On `count-all` and `predicate-counts`, Sparkles and QLever disagree for the reason given [below](RESULTS.md#why-count-all-and-predicate-counts-differ).
-QLever's `count-all` is one triple short of the distinct input, and `predicate-counts` is
+QLever's `count-all` is two triples short of the distinct input, and `predicate-counts` is
 not ranked. The `geo-box` row is the median of 11 warm requests with the
 [numeric column](RESULTS.md#numeric-literals-in-the-vocabulary).
 
