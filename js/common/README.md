@@ -1,15 +1,51 @@
 # @sparkles-rdf/common
 
-Shared RDF/JS terms, data factory, bindings, receipts, errors and the `SparqlDataset` interface for Sparkles embedded and remote clients. This package has no runtime dependency on a native addon or Node.js APIs.
+Use `SparqlDataset` for code that should run against either an
+[embedded Node.js dataset](../engine/README.md#query-a-local-file) or a
+[remote SPARQL endpoint](../client/README.md#query-a-server). Both packages
+re-export these RDF/JS terms, bindings, receipts and errors. The common package
+itself needs neither Node.js APIs nor a native addon at runtime.
+
+## Share a query
 
 ```ts
-import { factory, type SparqlDataset } from '@sparkles-rdf/common';
+import type { SparqlDataset } from '@sparkles-rdf/common';
 
-const number = factory.fromJs(9007199254740993n);
-console.log(number.toJs()); // bigint
-const directional = factory.literal('مرحبا', { language: 'ar', direction: 'rtl' });
+export function hasTitle(dataset: SparqlDataset) {
+  return dataset.ask('ASK { <https://example.org/book> <https://example.org/title> ?title }');
+}
 ```
 
-Factories accept Unicode RDF blank-node labels and foreign RDF/JS terms. Literals preserve their lexical forms; `toJs()` converts supported, valid typed values without losing integer precision. Unsafe integer numbers are rejected; pass a `bigint` instead. Commit receipts likewise expose counts and commit numbers as `bigint`.
+The function resolves to `true` for the book in the embedded example.
+The caller opens the dataset or chooses the server and branch. Pass a handle
+with the right scope before calling the function.
 
-`SparqlDataset` provides `query`, `select`, `ask`, `construct` and `update`. Both `Dataset` from `@sparkles-rdf/engine` and `RemoteDataset` from `@sparkles-rdf/client` implement it and share the same error classes.
+## Keep integer precision
+
+```ts
+import { factory } from '@sparkles-rdf/common';
+
+const id = factory.fromJs(9007199254740993n);
+console.log(id.value); // "9007199254740993"
+console.log(id.toJs()); // 9007199254740993n
+console.log(factory.fromJs(42n).toJs()); // 42
+const label = factory.literal('مرحبا', { language: 'ar', direction: 'rtl' });
+console.log(label.direction); // rtl
+```
+
+An `xsd:integer` keeps its lexical form in `value`. For a valid integer,
+`toJs()` returns a `number` in the safe integer range and a `bigint` outside it.
+Pass large integers as `bigint` from the start. `fromJs()` rejects unsafe integer
+numbers because rounding may already have occurred. Commit numbers and counts
+in typed receipts use `bigint` even for small values.
+
+Factories accept Unicode blank-node labels and terms from other RDF/JS factories.
+
+## Transaction limits
+
+`SparqlDataset` defines `query`, `select`, `ask`, `construct` and `update`.
+A read and a later update through this interface are separate calls. They
+do not guarantee a shared snapshot or an atomic read followed by a write.
+
+- For a decision based on pending changes, use an [embedded transaction](../engine/README.md#transactions).
+- To send several updates together, use a [remote batch](../client/README.md#writes-and-batches). Its synchronous callback collects update text and cannot read pending results.
