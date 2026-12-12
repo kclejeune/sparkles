@@ -1,8 +1,8 @@
 # Sparkles ✨
 
-Sparkles is a graph database and ontology workbench written in Rust. It brings
-the people who define a model and the people who build applications around it
-to the same RDF graph.
+Sparkles is a graph database and ontology workbench written in Rust. Curators
+can try a rule change on a branch and run the same SPARQL queries their
+applications use to see which answers change.
 
 **Who engraved *Salt Marsh*?** A museum links two names for the same artist.
 Suddenly her catalog includes a print made four years after she died.
@@ -108,18 +108,12 @@ With the [web UI](docs/visualization/README.md#web-ui) built, open
 check which axioms the classifier handled before relying on a result.
 The [Web UI tour](docs/visualization/README.md#web-ui-tour) covers the other views.
 
-### Philosophy
-
-A curator should be able to explain why a professor appears in the catalog.
-A developer should be able to reproduce yesterday's answer. Pinning a snapshot
-before editing preserves the data and definitions needed to check both versions.
-
 ### Architecture
 
 The server, CLI and [embedded libraries](docs/integrations/README.md#libraries-and-bindings)
 share a [Rust storage and query engine](docs/ARCHITECTURE.md).
-The [architecture diagram](docs/images/architecture-overview.svg) shows where
-each interface calls the engine. Check [transaction and result handling](docs/integrations/README.md)
+The [architecture diagram](docs/images/architecture-overview.svg) shows how embedded applications
+and the server read a snapshot while a new commit arrives. Check [transaction and result handling](docs/integrations/README.md)
 when choosing a [library or client](docs/README.md#libraries-and-clients).
 The JVM binding can fall back to Jena ARQ.
 
@@ -160,14 +154,7 @@ and [compare engines](docs/COMPARISON.md) against the needs of the application.
 
 ## Documentation
 
-The [documentation index](docs/README.md) links to [tutorials](docs/README.md#learning),
-[how-to guides](docs/README.md#how-to-guides), [explanations](docs/README.md#explanation)
-and [reference material](docs/README.md#reference).
-Check the [feature overview](docs/FEATURES.md) and [known gaps](docs/CAPABILITIES.md#known-gaps).
-The [published guides](https://sparkles.kclj.io/) cover
-[installation and deployment](docs/GETTING-STARTED.md#install-and-try-sparkles),
-[operations](docs/operations/README.md) and the [HTTP API](docs/API.md).
-Contributors use the [development setup](docs/DEVELOPMENT.md) for builds and tests.
+[Guides and examples](docs/README.md) · [HTTP API](docs/API.md) · [Operations](docs/operations/README.md) · [Published documentation](https://sparkles.kclj.io/)
 
 ## Acknowledgments and dependencies
 

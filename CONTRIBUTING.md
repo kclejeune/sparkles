@@ -92,6 +92,7 @@ The website reads the guides from this repository. Register new public pages
 in the [site manifest](website/src/lib/docs-manifest.ts) and follow the
 [publication guide](website/AGENT.md). Check links and source paths locally,
 then verify the rendered site, including its search and Markdown exports.
+Run `mise run test:quickstart` when the README example changes.
 
 ```sh
 python3 scripts/check-doc-links.py

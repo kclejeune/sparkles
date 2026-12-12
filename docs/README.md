@@ -48,15 +48,10 @@ For a shorter introduction, choose one exercise below.
 | [Search and graph analysis](search/README.md) | Combine text and vector results, run a spatial query or find a path. |
 | [Reasoning and validation](reasoning/README.md) | Choose an OWL profile or validate an edit with SHACL or ShEx. |
 | [AI and agents](ai/README.md) | Configure MCP, ingest documents or generate GraphRAG community reports. |
-| [Visualization and editing](visualization/README.md) | Explore results or edit OWL classes, SKOS concepts and SHACL shapes. |
+| [Workbench tour](visualization/README.md#web-ui-tour) | Explore results or edit OWL classes, SKOS concepts and SHACL shapes. |
 | [Libraries and integrations](integrations/README.md) | Compare bindings or map tabular data to RDF. |
 | [Server and security](server/README.md) | Set access grants, query budgets and telemetry. |
 | [Operations](operations/README.md) | Verify backups, check integrity or diagnose startup failures. |
-
-The [Web UI tour](visualization/README.md#web-ui-tour) shows how to
-[edit a query pattern](images/pattern.png), [explore a graph](images/graph.png),
-[review a diff](images/diff-graph.png) and [validate a form](images/forms.png).
-It also covers [maps](images/map-arcs.png) and [GraphRAG communities](images/explore-communities.png).
 
 ## Explanation
 
@@ -118,19 +113,4 @@ Follow the [contributor guide](../CONTRIBUTING.md) and
 [development setup](DEVELOPMENT.md) for Boxington builds and tests.
 See [UI development](../ui/README.md), [website authoring](../website/AGENT.md)
 and [remote executors](REMOTE-EXECUTORS.md) for specialized workflows.
-
-## Maintaining documentation
-
-1. Keep examples in [Usage](USAGE.md), HTTP contracts in [API](API.md) and design in
-   [Architecture](ARCHITECTURE.md). Update the relevant [feature guide](#feature-guides),
-   [status matrix](CAPABILITIES.md), roadmap and spec outcome when behavior changes.
-   Keep benchmark methods, manual reports, generated tables and immutable runs separate.
-2. Use plain Markdown, relative links, a YAML `description` and one H1 for each public
-   page. Preserve heading anchors. Register its route and sidebar label in
-   [`docs-manifest.ts`](../website/src/lib/docs-manifest.ts). The site joins each workload's
-   `README.md` and `RESULTS.md`. Images come from `images/` or `benchmarks/synthetic/figures/`.
-3. Check links in HTML and Markdown exports. Published pages link to site routes.
-   Approved repository references such as specs, setup guides and run records link to
-   GitHub. Other unpublished Markdown links become plain text.
-4. Run `mise run lint:doc-paths` for source paths and entry links, `mise run test:quickstart`
-   for the README example and `mise run website:check` for the site, exports and publication rules.
+See [how to update a guide](../CONTRIBUTING.md#keeping-product-documentation-useful) when changing a command or workflow.
