@@ -4,11 +4,19 @@ description: Sparkles crate boundaries, QLever-style columnar storage, MVCC comm
 
 # Sparkles architecture
 
-Sparkles is an embeddable, single-writer RDF database with optional single-dataset asynchronous read replicas, a Rust storage and query engine, a Fuseki-compatible HTTP server, and Python, JVM and Node.js bindings. It pairs Apache Jena's observable semantics and operational model with QLever-style sorted indexes and columnar execution, adding durable commits, point-in-time history, branches and derived indexes on top.
+A query runs against one snapshot. An embedded application opens the dataset in its
+own process. With HTTP, the server opens it and applies the caller's grants. Both
+paths use the Rust engine to plan the query, read the indexes and enforce the
+access view and resource limits. A writer can publish a new version while the
+query finishes on the one it started with.
 
-Each section links design decisions to their [design specs](specs/README.md), where the Outcome section records what shipped. See [FEATURES.md](FEATURES.md) for current capabilities, [API.md](API.md) for the HTTP contract, [internals/OPTIMIZATIONS.md](internals/OPTIMIZATIONS.md) for operator fast paths, and [BENCHMARKS.md](BENCHMARKS.md) for performance evidence.
+![Embedded applications and the server use the same query engine over versioned RDF](images/architecture-overview.svg)
 
-![Sparkles layered architecture: Access and Interfaces, engine-enforced access views and budgets, collaborating Engine subsystems, and the Storage and Transaction Core](images/architecture-overview.svg)
+[Open the full-size architecture diagram](images/architecture-overview.svg) or
+[choose a library or client](integrations/README.md). The [feature guide](FEATURES.md)
+describes available operations. The [HTTP reference](API.md), [design specs](specs/README.md),
+[operator optimizations](internals/OPTIMIZATIONS.md) and [benchmarks](BENCHMARKS.md)
+cover their contracts and implementation.
 
 | Layer | Primary crates | Responsibility |
 |---|---|---|
@@ -150,32 +158,43 @@ Primary implementations and specifications live in [cursor execution](../crates/
 
 ## The commit boundary: durability, validation and previews
 
-Every write path enters the same transaction boundary, covering SPARQL Update, graph writes, imports, RDF Patch, reasoning output, embedding output and merges.
+Consider an ordinary SPARQL update to a persistent store. Inserting a triple that
+already exists leaves the head unchanged. Inserting a new one can trigger a write
+guard. A guard in reject mode can stop the write. A warning can accompany a
+successful commit. A preview reports the proposed outcome, including a possible
+validation refusal, and discards the candidate.
 
 ```mermaid
 sequenceDiagram
-    participant A as App
+    participant A as Caller
     participant W as Writer
-    participant G as Guard
-    participant D as WAL
-    participant R as Snapshot
-    A->>W: Begin and apply changes
-    W->>G: Check writes and post-state
-    G-->>W: Permit or reject, with summary
-    alt Preview requested
-        W-->>A: Changes and checks, then roll back
-    else Accepted commit with net changes
-        W->>D: Write new terms and commit records
-        W->>D: Sync durability-critical files
-        D-->>W: Durable commit
-        W->>R: Publish snapshot and commit ID
-        W-->>A: Receipt · dataset ID, sequence
+    A->>W: Stage an update
+    alt Preview
+        W-->>A: Report and roll back
+    else No net change
+        W-->>A: Return current head
+    else Changed data
+        W->>W: Check candidate state
+        alt Guard rejects
+            W-->>A: Refuse the update
+        else Accepted
+            W->>W: Write terms and WAL
+            W->>W: Wait for durability
+            W->>W: Publish new snapshot
+            W-->>A: Return commit receipt
+        end
     end
 ```
 
+Only an accepted change in this sequence appends a commit to the write-ahead log
+(WAL). After the durability fence succeeds, publication makes the change visible
+to new readers. Readers already using the old snapshot keep it. A
+[bulk rebuild](storage/README.md#transactions-and-durability) checks a replacement
+generation before switching to it.
+
 ### Durability and group commit
 
-Readers continue reading the prior snapshot until publication completes. Each durable dataset pairs a UUID with a monotonic commit sequence, and transactions with no net change return the unchanged head without allocating a commit. Receipts carry identity, net counts and validation summaries, mirrored in HTTP response headers. Checksummed WAL replay separates committed records from torn tails, while an uncertain write or sync failure poisons the writer to prevent sequence reuse; the commit catalog repairs from durable storage.
+Each durable dataset pairs a UUID with a monotonic commit sequence. Receipts carry identity, net counts and validation summaries, mirrored in HTTP response headers. Checksummed WAL replay separates committed records from torn tails, while an uncertain write or sync failure poisons the writer to prevent sequence reuse; the commit catalog repairs from durable storage.
 
 Bulk loads bypass per-quad WAL logging by building and validating a replacement generation and atomically switching `CURRENT`. For ordinary persistent writes, group commit is enabled by default (`--no-group-commit` disables it) to share one durability fence across admitted writes and publish only the durable prefix. Ineligible writes such as bulk loads, forced commits and writes during full-text rebuilds use the direct commit path. Full-text changes enter the text index only after their durability fence and spatial views travel inside speculative snapshots, so no on-disk index references an unsynchronized commit. In-memory stores share the commit and snapshot model without disk persistence.
 

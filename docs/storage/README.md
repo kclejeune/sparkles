@@ -4,11 +4,21 @@ description: Compressed columnar permutation indexes, MVCC write-ahead log and g
 
 # Storage and history
 
-Sparkles stores RDF quads in sorted, compressed permutation files paired with an MVCC write-ahead log, durable group commit, online compaction, and dataset storage quotas. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status, and [ARCHITECTURE.md](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) details the internal design.
+A persistent dataset needs a writable local filesystem. NFS and read-only mounts are unsupported. One process holds
+`sparkles.lock` across the main store and its branches. While a server owns the
+directory, other processes use [HTTP](../integrations/README.md). Within a store,
+one writer serializes changes and concurrent readers keep their snapshots.
 
-Writes enter through transactional WAL commits or bulk generation builds, compact online into immutable permutation files, and feed the change log and WAL anchors that power [versioning, snapshots, and branches](versioning.md).
+Ordinary writes add a delta to an immutable base. The write-ahead log (WAL)
+protects that delta across restarts. On open, Sparkles trims a torn tail and
+refuses corruption in the middle of the log. Compaction folds the delta into a
+new base. [Snapshots and branches](versioning.md) can keep older versions readable.
 
-![Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background](../images/storage-write-path.svg)
+![An ordinary write publishes a snapshot after the WAL is durable. Compaction builds a replacement base in the background.](../images/storage-write-path.svg)
+
+The [capability matrix](../CAPABILITIES.md#capability-status) tracks storage features.
+[Architecture](../ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)
+describes the index layout and commit protocol.
 
 ## Storage and indexes
 
@@ -46,7 +56,7 @@ Read paths batch constant vocabulary prefetches, grow scan read-ahead from 1 MiB
 
 | Ingest path | Behavior and reference |
 |---|---|
-| Bulk loader and threshold | Streams W3C RDF formats (plain or gzip, xz, bzip2, zstd, brotli, LZ4) plus TriX, Thrift, Protobuf, and RDF/JSON in `sparkles load`. Eligible writes above 250,000 quads build a generation and swap `CURRENT` atomically; guarded, multi-op, or deletion writes stay transactional. |
+| Bulk loader and threshold | `sparkles load` accepts [RDF files](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams. The [write path](#transactions-and-durability) depends on the operation, its restrictions and the input size. |
 | Tabular and RML mappings | Imports CSV/TSV via default keys, W3C CSVW (270/270 tests pass), or Tarql templates, and runs R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)). |
 
 ```sh
@@ -56,22 +66,45 @@ sparkles map apply org-import --loc ./data/org --dry-run
 
 ## Transactions and durability
 
-Writes choose the bulk or transactional path by size and eligibility. Transactional commits acknowledge once their WAL fence makes them durable, sharing one fence across concurrent writers by default.
+A large input alone does not guarantee a bulk rebuild. A SPARQL `LOAD` inside a
+multi-operation update or an open write transaction stays in that transaction.
+For example, a `LOAD` followed by a `DELETE` in one request must succeed or fail
+as a unit.
 
 ```mermaid
 flowchart TD
-    write["Load, upload, patch or update"] --> size{"Above 250,000 quads?"}
-    size -->|"yes, bulk-eligible"| bulk["Bulk path · build a generation"]
-    bulk --> switch["Switch CURRENT atomically"]
-    size -->|"no, or must stay transactional"| txn["Transaction · delta and WAL records"]
-    txn --> group{"Group commit on?"}
-    group -->|"yes, the default"| shared["Concurrent commits share a fence"]
-    group -->|"no"| solo["Each commit takes its own fence"]
-    shared --> durable["Durable · acknowledge and publish"]
-    solo --> durable
+    first["Multi-operation or nested LOAD?"] -->|Yes| txn["Stage in delta"]
+    first -->|No| checks["Patch delete or per-quad checks?"]
+    checks -->|Yes| txn
+    checks -->|No| size["Input qualifies for rebuild?"]
+    size -->|No| txn
+    size -->|Yes| bulk["Build generation"]
+    txn --> guard["Check write guards on changes"]
+    bulk --> guard
+    guard -->|Reject| stop["Keep old head"]
+    guard -->|Allow| publish["Commit change"]
 ```
 
-Readers observe consistent MVCC snapshots sharing persistent delta and control maps with the single serialized writer ([X16](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)). The checksummed WAL trims torn tails on open and refuses mid-log corruption. Persistent datasets lock `sparkles.lock` across main and branch handles and require a writable local filesystem rather than NFS or read-only mounts.
+The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) distinguishes
+three cases for inputs that can take either path.
+
+| Input | When Sparkles rebuilds |
+|---|---|
+| Ordinary load into an empty store | Sparkles rebuilds unless all sources are streams with at most 8 MiB of decompressed input in total. |
+| Load into a populated store, replacement or standalone SPARQL `LOAD` | The file estimate exceeds 250,000 quads or the streams exceed 20,000,000 decompressed bytes at the default threshold. |
+| Staged bulk insert or patch | The batch exceeds 250,000 quads by default and has no triple protections, permission to change managed graphs, control records or patch delete row. |
+
+A source load restricted to particular graphs needs per-quad checks in a
+transaction. A staged batch has already checked graph membership. A patch stays
+transactional once it encounters a delete row, even if the triple was absent.
+
+A validation guard can inspect either candidate, including a newly built generation.
+A refusal leaves the old head in place. For a successful rebuild, Sparkles switches
+`CURRENT` atomically. For an ordinary persistent change, it synchronizes the WAL and
+new terms before publishing the snapshot and acknowledging the commit. Concurrent
+writers can share that synchronization. The [commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)
+also covers previews and unchanged data. Readers share persistent delta and control
+maps with the writer ([X16](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)).
 
 Group commit batches updates, Graph Store writes, uploads, patches, SHACL guards, and indexed datasets behind one durability fence ([X09](../specs/X09-group-commit-by-default.md), [write benchmarks](../benchmarks/writes/RESULTS.md#written-through-annotation-records)); disable via `--no-group-commit` or `SPARKLES_GROUP_COMMIT=off`. Writes up to 64 KiB within preallocated space use write-through handles on FUA drives, falling back to `fdatasync`. Each dataset queues up to 64 commits or 4 MiB (15–21 MiB RSS under 16 concurrent writers at 10.5M triples). Durable jobs checkpoint a 256 MiB-capped control keyspace to `control.bin` alongside WAL v3 and `control.log` ([C26](../specs/C26-durable-jobs-and-delivery.md#7-persistence-recovery-and-compatibility)).
 

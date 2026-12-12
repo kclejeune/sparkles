@@ -4,107 +4,122 @@ description: Datasets, 64-bit term IDs, commits, index generations, snapshots, b
 
 # Core concepts
 
-Sparkles pairs Apache Jena's dataset model and Fuseki's HTTP interface with QLever-style immutable indexes and a transactional overlay. This page introduces each core primitive and links to the reference guide covering it in depth. [Architecture](ARCHITECTURE.md) explains how the engine implements them.
-
-| Primitive | Role | Reference |
-|---|---|---|
-| Dataset and graphs | Stores quads in one default graph and arbitrary named graphs under a durable UUID. | [Datasets and graphs](#datasets-and-graphs) |
-| 64-bit term IDs | Encodes canonical literals inline and dictionary terms in sorted vocabularies across seven permutations. | [Storage](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) |
-| Commits and generations | Serializes writes through a checksummed WAL onto an immutable generation compacted online. | [Commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews) |
-| Snapshots and branches | Reads consistent MVCC or point-in-time states and forks lightweight linked branches. | [Versioning and history](storage/README.md#versioning-and-history) |
-| Derived indexes | Maintains full-text, vector, spatial, schema and inference views with explicit freshness rules. | [Derived data](ARCHITECTURE.md#derived-data-search-schema-and-inference) |
-| Access views and budgets | Filters graphs and triples at the engine layer and bounds memory, rows and time per query. | [Query execution](ARCHITECTURE.md#query-execution-and-where-optimizations-live) |
-
-![64-bit Term ID layout distinguishing inline canonical literals from vocabulary IDs, alongside the MVCC generation, branch, and snapshot timeline](images/term-id-mvcc.svg)
+A museum corrects the artist credited for a work. Which attribution does the
+catalog show now, and which one did a researcher see before the correction?
+The **graph** identifies the catalog. The **commit** identifies its state at
+the time of the query.
 
 ## Datasets and graphs
 
-```mermaid
-flowchart TD
-    ds["Dataset · Durable UUID"] --> br["Branches · Main and forks"]
-    br --> cm["Commits · Monotonic sequence"]
-    cm --> gr["Default and Named Graphs"]
-    gr --> q["Quads and RDF 1.2 Triple Terms"]
-    q --> ev["Reifiers, Annotations and Provenance"]
+A dataset contains a default graph and any number of named graphs. This line
+of N-Quads records the work, the relationship, the artist and the graph, in
+that order.
+
+```text
+<urn:work:7> <urn:artist> <urn:artist:1> <urn:catalog> .
 ```
 
-A dataset stores quads across one default graph and any number of named graphs under the SPARQL dataset model. A server hosts one or more named datasets mounted at `/{name}` with Fuseki endpoints underneath, while embedded applications open one dataset via `Dataset::open` or manage several through a `Catalog`.
+The fourth term makes this a **quad**. A query can select just the catalog,
+even when another graph in the same dataset gives a different attribution.
 
-Each persistent dataset carries a durable UUID and its own directory protected by a process lock while open. Jena's special graph IRIs keep their standard behavior: `urn:x-arq:DefaultGraph` selects the stored default graph and `urn:x-arq:UnionGraph` selects the union of all named graphs.
+```sparql
+SELECT ?artist WHERE {
+  GRAPH <urn:catalog> { <urn:work:7> <urn:artist> ?artist }
+}
+```
 
-## Terms and indexes
-
-Every RDF term maps to a 64-bit ID, turning each quad into four IDs stored across seven sorted, compressed permutations. Any triple or quad pattern resolves through a range scan on the permutation matching its bound positions.
-
-![RDF term encoding into 64-bit inline or vocabulary IDs, forming 4-ID quads indexed across seven sorted permutations](images/term-id-encoding.svg)
-
-| Representation | Stored terms | Identity behavior |
-|---|---|---|
-| Inline ID | Canonical integers, decimals, doubles, booleans and dates that fit in 60 bits without loss. | Enables dictionary-free comparisons and arithmetic; integers above signed 60-bit bounds such as `"1152921504606846976"^^xsd:integer` (2^60) go to the vocabulary. |
-| Vocabulary ID | IRIs, blank nodes, strings, RDF 1.2 triple terms and non-canonical or wide literals. | Preserves exact lexical identity so `"01"^^xsd:integer` and `"1"^^xsd:integer` stay distinct RDF terms while comparing equal as numbers, matching Jena rather than QLever's lossy inlining. |
-
-[Storage](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) covers permutation compression, block frames and vocabulary domains in detail.
+A server mounts each named dataset at `/{name}`. Embedded applications use
+`Dataset::open` or manage several datasets through a `Catalog`. A persistent
+dataset has a durable UUID and a [process lock](integrations/README.md#runtime-ownership-locking-and-recovery).
+Jena’s `urn:x-arq:DefaultGraph` selects the stored default graph and
+`urn:x-arq:UnionGraph` selects the union of all named graphs.
 
 ## Writes, snapshots and history
 
-Writes append to a small delta layered over an immutable index generation. Readers observe one consistent MVCC snapshot at a time, and compaction folds deltas into a replacement generation without pausing writers during the rebuild.
+Suppose commit 5 contains the quad above. A curator pins that state as
+`before`, then replaces the artist with `urn:artist:2` in one update at commit 6.
+The query now returns `urn:artist:2`. The same query with
+`?at=snapshot:before` still returns `urn:artist:1`, as does a reader that
+started at commit 5 and is still running.
 
-```mermaid
-stateDiagram-v2
-    [*] --> LiveGeneration: Bulk load or initial write
-    state LiveGeneration {
-        [*] --> DeltaAndWAL: Serialized commits
-        DeltaAndWAL --> PublishedSnapshot: Atomic MVCC publish
-        PublishedSnapshot --> DeltaAndWAL: Next write
-    }
-    LiveGeneration --> SupersededGeneration: Online compaction or bulk replace
-    SupersededGeneration --> RetainedHistory: Pinned by snapshot, retention window or branch
-    SupersededGeneration --> Reclaimed: No active readers or holds
-    RetainedHistory --> Reclaimed: Pin removed or retention expires
-    Reclaimed --> [*]: 410 History Gone
-```
+![The pinned snapshot keeps the original attribution at commit 5 while the current catalog shows the correction at commit 6](images/term-id-mvcc.svg)
+
+[Open the full-size timeline](images/term-id-mvcc.svg) or
+[try a two-commit example](storage/versioning.md#time-travel-and-snapshots).
 
 ### Commits and receipts
 
-Every write that changes stored quads produces a commit with a gap-free sequence number, timestamp, net insert and delete counts, and an optional message and change digest. Writes return a receipt and HTTP responses expose the commit sequence in the `Sparkles-Commit` header. A write with no net change returns the current head without allocating a new commit.
+Each commit records a sequence number, timestamp and net counts of inserted and
+deleted quads. The correction above inserts one quad and deletes one. A commit
+can also carry a message and a change digest. The write receipt and the HTTP
+`Sparkles-Commit` header identify the commit. An ordinary update with no net
+change returns the current head and consumes no sequence number.
 
-A single writer per store serializes commits through a checksummed write-ahead log while concurrent readers read published MVCC snapshots. [The commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews) details write guards, dry-run previews and durability fences.
+A single writer per persistent store serializes ordinary commits through a checksummed write-ahead log. Concurrent readers each see one consistent snapshot. [The commit boundary](ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews) details write guards, dry-run previews and durability fences.
 
 ### Generations and compaction
 
-Index data resides in an immutable generation (`gen-NNNN`) containing seven sorted, compressed permutations. Ordinary writes land in an in-memory delta backed by the write-ahead log. Online compaction builds a new generation from a snapshot while concurrent writes continue, then switches atomically. Servers trigger compaction automatically when delta size, base-index share or age crosses configured thresholds, while large bulk loads bypass the delta and publish a replacement generation directly.
+A generation holds the immutable base indexes. Ordinary writes add a delta
+backed by the write-ahead log. Compaction builds a replacement while writers
+continue, then briefly takes the writer lock to catch up and switch generations.
+A [bulk load](storage/README.md#transactions-and-durability) can build a generation
+directly. A reader keeps its snapshot through either switch.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active
+    Active --> Active: Publish a delta
+    Active --> Superseded: Switch generations
+    Superseded --> Retained: Reader or retention hold
+    Superseded --> Reclaimed: No holds
+    Retained --> Reclaimed: Last hold released
+    Reclaimed --> [*]
+```
 
 ### History and branches
 
-The `at` selector reads an earlier state from any commit whose generation remains retained so Sparkles can reconstruct it from base indexes and WAL replay:
+A named snapshot pins a commit. A branch starts at a readable commit and
+accepts its own changes. For example, a curator could try the new attribution
+on a branch while the main catalog still lists the original artist. Branches
+share immutable base files and merge through a conflict-checked three-way merge.
 
-| Selector | Format example | Resolves to |
-|---|---|---|
-| Commit sequence | `commit:42` | Exact dataset state at commit 42. |
-| Timestamp | `time:2026-09-30T14:03:11Z` | Latest commit at or before the UTC timestamp. |
-| Named snapshot | `snapshot:NAME` | Pinned commit retained until the snapshot is removed. |
+The HTTP `at` parameter and CLI `--at` option select a readable state.
 
-Without named snapshots or a retention window, only the active generation stays on disk, keeping commits since the last compaction or bulk load readable. Compaction or bulk replacement advances that boundary, and reads before it return `410 History Gone`. Named snapshots and retention windows pin older generations so their commits stay readable.
+| Selector | Selected state |
+|---|---|
+| `commit:5` | The catalog at commit 5, while that commit remains readable. |
+| `snapshot:before` | The pinned commit, even after compaction, until the pin expires or is removed. |
+| `time:2026-09-30T14:03:11Z` | The latest commit at or before the specified UTC time. |
 
-Branches fork from any readable commit, share immutable base files with their parent until compaction and merge back via conflict-checked three-way merges. [Versioning and history](storage/README.md#versioning-and-history) covers selectors, retention policies and merge workflows.
+Without a pin or retention window, a generation switch can make older commits
+unreadable. An HTTP request for expired history returns `410 History Gone`.
+[Versioning and history](storage/versioning.md) explains retention and merges.
+
+## Terms and indexes
+
+Sparkles encodes the four terms of a quad as 64-bit IDs. Seven sorted orders
+let the engine look up a range by the terms a query supplies. In the catalog
+query, the graph, subject and predicate are known, so a graph-first index can
+locate matching objects.
+
+Two literals can represent the same number and still be different RDF terms.
+Sparkles stores the canonical integer `"1"^^xsd:integer` inline. A vocabulary
+entry preserves the leading zero in `"01"^^xsd:integer`. A numeric comparison
+finds them equal, while SPARQL `sameTerm` returns false.
+
+![Two spellings of the integer one get distinct term IDs, one inline and one pointing to the vocabulary](images/term-id-encoding.svg)
+
+[Open the full-size encoding diagram](images/term-id-encoding.svg) or see the
+[index layout](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)
+for tags, vocabulary domains and compression.
 
 ## Queries, reasoning and access views
 
-Every query binds one snapshot through the caller's access view, plans once with statistics and runs under explicit budgets, pulling from derived indexes and stored inferences where applicable.
-
-```mermaid
-flowchart TD
-    sparql["SPARQL query"] --> snap["MVCC snapshot"]
-    snap --> access["Access view"]
-    access --> planner["Cost planner"]
-    derived["Text, vector and spatial indexes"] --> planner
-    inferred["Stored inferences"] --> planner
-    planner --> exec{"Consumer needs collected results, initial bindings or a write transaction?"}
-    exec -->|"Yes"| eager["Default to eager tables"]
-    exec -->|"No"| cursor["Automatic cursor in batches"]
-    eager --> results["Budgeted results"]
-    cursor --> results
-```
+The catalog query reads a single snapshot through the caller’s access view.
+A reader without access to the catalog graph cannot see its attribution.
+The [query planner](querying/README.md#planning-and-execution) uses statistics
+to choose how to evaluate a query. The caller and result format help determine
+whether the engine streams rows or collects them first.
 
 ### Derived indexes
 
