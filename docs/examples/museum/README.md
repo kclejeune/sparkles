@@ -175,9 +175,11 @@ graph `m:plates`. The source and quoted text change.
 | `original` | `m:mv` | `m:register-1` | P3. Salt Marsh. Engraved by M. Vale. |
 | `corrected` | `m:reed` | `m:register-2` | P3. Salt Marsh. Engraved by Theo Reed after a sketch by Mira Vale. |
 
-The corrected response lists the former credit under `superseded`. Its
-`reifier` matches the identifier of the original citation. Both responses
-should say `truncated: false`. A truncated recall may omit evidence.
+Compare `superseded[].reifier` in the corrected response with
+`citations[].reifier` in the original. The matching values identify the
+credit that was replaced. Both responses use citation ID `1` because IDs
+are local to a response. Check that both report `truncated: false`.
+A truncated recall may omit evidence.
 
 The assistant can now explain that the first register credited Vale, while
 the revision credits Reed for engraving and Vale for the sketch. Cite the
