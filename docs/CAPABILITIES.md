@@ -15,15 +15,15 @@ priorities, and the [design specs](specs/README.md) for contracts and decisions.
 
 ## Capability status
 
-Status grades each capability's named scope on a five-tier maturity scale. Writing a spec
+Status describes the source checkout. It grades each capability's named scope on a five-tier maturity scale. Writing a spec
 or running validation does not make a planned capability available, and benchmark coverage
 is tracked separately from implementation status.
 
-* **Complete.** The documented scope is shipped.
-* **Core complete.** Primary workflows and capabilities are shipped, while secondary
+* **Complete.** The documented scope is available.
+* **Core complete.** Primary workflows and capabilities are available, while secondary
   extensions or edge cases remain.
-* **Partial.** A usable core is shipped while major planned phases remain.
-* **Early.** Foundational primitives or an initial phase are shipped, while primary
+* **Partial.** A usable core is available while major planned phases remain.
+* **Early.** Foundational primitives or an initial phase are available, while primary
   end-to-end workflows remain ahead.
 * **Planned.** The design is specified without an implementation.
 
@@ -38,7 +38,7 @@ instruction counts, and the limits of attributing them to layout.
 
 | Capability | Status | Current scope and remaining work |
 |---|---|---|
-| [SPARQL Query, Update and Graph Store protocols](querying/README.md#standards-conformance) | Complete | W3C SPARQL 1.0, 1.1 Query, 1.1 Update and 1.2 suites pass against a reference evaluator, including strict XSD 1.1 numerics, directional strings and automatic federated bound-join pushdown. Unsupported Jena extensions and Java plugins remain outside scope. |
+| [SPARQL Query, Update and Graph Store protocols](querying/README.md#standards-conformance) | Complete | The listed SPARQL suites pass. [Graph Store requests](API.md#per-dataset-sparql-protocol-fuseki-compatible) have a separate HTTP contract. Java plugins are outside scope. |
 | [Durable commits and dataset identity](storage/README.md#storage-and-indexes) | Complete | Transactions produce durable receipts, gap-free commit sequences, change digests, ETags and synchronized acknowledgements. Writers that find an idle group start from the published snapshot. |
 | [Storage, loading and compaction](storage/README.md#storage-and-indexes) | Core complete | Compressed permutations, unified bulk loading, [durable WAL fences](benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path), online compaction, dataset-local codec and predicate-pattern settings and startup prewarm ship. Adaptive compaction, remaining X16 consolidation and larger-scale measurements remain. |
 | [Cold reads](internals/OPTIMIZATIONS.md#cold-reads) | Core complete | Vocabulary lookups use the sparse index in memory when the reader can hold it, and scans use a 4 MiB read-ahead target. Item 513 tracks retiring the I/O hint switch after the dense export measurements in item 573. |
@@ -60,13 +60,13 @@ instruction counts, and the limits of attributing them to layout.
 
 | Capability | Status | Current scope and remaining work |
 |---|---|---|
-| [Reasoning](reasoning/README.md#reasoning) | Partial | Incremental RDFS, OWL 2 RL (W3C conformance suite verified in both closure and explicit-rule modes), Jena and Datalog materialization with `owl:sameAs` compression, query-time RDFS, OWL 2 QL rewriting, cached demand derivation and inconsistency diagnostics that compare literals by data value ship. A persistent canonical derived layer, derivation records, stratified `noValue` and per-pattern `auto` selection remain planned. |
+| [Reasoning](reasoning/README.md#reasoning) | Partial | Sparkles materializes RDFS, OWL 2 RL, Jena and Datalog rules and rewrites QL queries. The [RL roster](DEVELOPMENT.md#conformance-suites) expects 97 of 102 verdicts to pass. |
 | [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | SHACL-AF triple and SPARQL rules plus SPIN rules in `sp:text`, SPIN RDF syntax and SPIN template calls materialize under the `shacl-af` profile. Rules that read only their focus node's edges update incrementally, and other rules recompute in full under item 958. |
 | [Explanations](reasoning/README.md#reasoning-validation-and-schema) | Partial (Phases 1–2) | Derivation trees, bounded why-not hypotheses, entailment diffs, minimal supports and optional bounded witnesses are available. Provenance-based inferred visibility, witness-aware review guards and unbound why-not abduction remain planned. |
 | [Validation and forms](reasoning/README.md#reasoning-validation-and-schema) | Core complete | `settings validation` manages combined local SHACL and ShEx write guards, and nested shape-driven forms commit edits in one previewed transaction. Some node-level alternatives, complex nested paths and target producers remain. |
 | [Schema discovery](reasoning/README.md#reasoning-validation-and-schema) | Complete | Class and predicate profiles, VoID exports, schema diffs and constrained SHACL and ShEx shape drafts are available. Drafts retain the limits in the [compatibility boundaries](#compatibility-boundaries). |
 | [OWL 2 ontology API](reasoning/owl-classification.md#owl-2-ontologies) | Core complete | Axiom reads and edits, entity listings and reports, materialized inferred reads, syntax mappings, profile checks and commit axiom diffs span libraries, HTTP, CLI and MCP. The summary and check reads fetch imports on request. Read budgets and fetching on other reads remain in items 539 and 559. |
-| [OWL 2 classification](reasoning/owl-classification.md#owl-2-classification) | Partial (EL complete; native DL partial) | Classification reads assertions by default across native EL, Horn-SHIQ and bounded counting DL tiers, reusing state on eligible edits ([Atlas comparison](benchmarks/el-classification/RESULTS.md#atlas-confirmation)). EL-only mode matches ELK ([ELK incremental gate](benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)); broader native DL coverage remains under items 603 and 1220. |
+| [OWL 2 classification](reasoning/owl-classification.md#owl-2-classification) | Partial | EL, Horn-SHIQ and bounded DL classification report completeness for the accepted axioms and the full input separately. Some edits reuse [prior results](benchmarks/el-classification/RESULTS.md#atlas-confirmation). |
 | [Durable and automatic classification](API.md#automatic-classification) | Core complete | Long classifications run as durable `classify` jobs, `/$/ontology/{ds}/auto` reclassifies after commits, and kept results survive restarts in all four slots. Operational hardening remains under items 1496 to 1498. |
 | [Ontology editor](visualization/ontology-workbench.md#ontology-editor) | Core complete | Paged entity trees, DL Query, Manchester editing across surfaces, history revert, discussions, watches, bulk edits, import resolution, co-editing and session branches ship. Editable schema diagrams and general classifier-backed inferred frames remain in the visualization guide. |
 | [Thesaurus editor](visualization/ontology-workbench.md#thesaurus-editor) | Core complete | The Thesaurus editor manages SKOS schemes, concepts, collections, SKOS-XL labels, hierarchies and mappings as previewed commits with integrity checks. Larger trees, foreign mapping labels, label relations and graph-scoped forms remain in items 638 to 642. |
@@ -124,10 +124,9 @@ roadmap item as unfinished or promise another implementation.
   predicate. Queries that count triples use the ordinary permutations. Encoded IRIs and
   alternative block codecs are not available because their measured savings did not
   meet the adoption gates in [X11](specs/X11-index-compression-and-predicate-patterns.md#phases-not-built).
-* Databases and backups written before the first release are refused with a message
-  that names `sparkles dump` from the release that wrote them and `sparkles load`, as
-  [X16](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
-  describes. There is no upgrade step for them.
+* This checkout opens supported format versions. [Check compatibility](USAGE.md#upgrading-databases)
+  before changing builds. The planned first release requires a dump and reload of
+  pre-release data. Retain the writer build and original sources.
 * ShEx 2.2 does not support `RESTRICTS` or `EXACTLY` reference syntax. SHACL 1.2 reifier
   constraints, `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`,
   `sh:singleLine` and SHACL 1.2 custom functions are outside the supported scope. The

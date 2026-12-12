@@ -23,8 +23,6 @@ measurements and model evaluations specify their own limits and placement.
 
 ## Methodology and reproduction
 
-<a id="setup"></a>
-
 ### Setup
 
 | Aspect | Contract |

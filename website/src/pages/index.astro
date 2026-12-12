@@ -43,62 +43,75 @@ const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
 const repo = config.github ?? "https://github.com/kclejeune/sparkles";
 
 const quickstart = {
-  cli: `# Build the server and CLI from source
-cargo build --release -p sparkles-server
-export PATH="$PWD/target/release:$PATH"
-
-# Load a Turtle file and query it
+  cli: `# Start in an empty directory with sparkles on PATH.
+echo '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
 sparkles load --loc ./books books.ttl
 sparkles query --loc ./books --results csv \\
-  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
-  server: `# Serve it with Fuseki's protocols on :3030
+  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+# The CSV header is n and the count is 1.`,
+  server: `# Terminal 1, after the CLI example
 sparkles serve --data ./data --loc books=./books
 
-# Any SPARQL 1.1 client works
+# Terminal 2, wait for books to open before querying
+curl --retry 5 -fsS 'http://localhost:3030/$/ready'
 curl -fsS localhost:3030/books/sparql \\
   -H 'Accept: text/csv' \\
-  --data-urlencode 'query=ASK { ?s ?p ?o }'`,
+  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+# Expect n followed by 1. Stop the server before trying MCP.`,
   rust: `use sparkles::Dataset;
 
-let ds = Dataset::open("mydb")?;  // or ::memory()
-ds.load_file("data.ttl.gz")?;     // bulk load
-
-let q = "SELECT ?s ?o { ?s ?p ?o } LIMIT 10";
-for row in &ds.select(q)? {
-    println!("{}", row.get("o").unwrap());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ds = Dataset::open("books-rust")?;
+    ds.load_file("books.ttl")?;
+    for row in &ds.select("SELECT ?o { ?s ?p ?o }")? {
+        println!("{}", row.get("o").unwrap());
+    }
+    Ok(())
 }`,
   python: `from sparkles import Dataset
 
-ds = Dataset("mydb")      # Dataset() is in memory
-ds.load(path="data.ttl.gz")
+ds = Dataset("books-python")
+ds.load(path="books.ttl")
+for row in ds.query("SELECT ?o { ?s ?p ?o }"):
+    print(row["o"])`,
+  node: `import { Dataset } from "@sparkles-rdf/engine";
 
-rows = ds.query("SELECT * { ?s ?p ?o } LIMIT 10")
-for row in rows:
-    print(row["s"], row["o"])`,
-  node: `import { Dataset } from "@sparkles-rdf/sparkles";
-
-const ds = Dataset.open("mydb"); // or Dataset.memory()
-ds.loadFile("data.ttl.gz");
-
-for (const row of ds.query("SELECT ?s ?o { ?s ?p ?o } LIMIT 10")) {
-  console.log(row.s, row.o);
+const ds = await Dataset.open("books-node");
+try {
+  await ds.load({ path: "books.ttl" });
+  const rows = await ds.select("SELECT ?o { ?s ?p ?o }");
+  for await (const row of rows) {
+    console.log(row.get("o")?.value);
+  }
+} finally {
+  await ds.close();
 }`,
-  java: `import io.sparkles.jena.SparklesDataset;
+  java: `import io.github.kclejeune.sparkles.jena.SparklesDatasets;
+import java.nio.file.Path;
+import java.util.List;
 import org.apache.jena.query.*;
+import org.apache.jena.system.Txn;
 
-try (var ds = SparklesDataset.open("mydb")) {
-  ds.loadFile("data.ttl.gz");
-  try (var qe = QueryExecutionFactory.create(
-      "SELECT * { ?s ?p ?o } LIMIT 10", ds)) {
-    ResultSetFormatter.out(qe.execSelect());
+public class Books {
+  public static void main(String[] args) {
+    try (var dsg = SparklesDatasets.open(Path.of("books-java"))) {
+      dsg.loadFiles(List.of(Path.of("books.ttl")));
+      var ds = DatasetFactory.wrap(dsg);
+      Txn.executeRead(ds, () -> {
+        try (var q = QueryExecution.dataset(ds)
+            .query("SELECT ?o { ?s ?p ?o }").build()) {
+          ResultSetFormatter.out(q.execSelect());
+        }
+      });
+    }
   }
 }`,
-  mcp: `# Expose a dataset to Claude, Codex or any MCP client
-sparkles serve --data ./data --loc books=./books --mcp
+  mcp: `# After the CLI example, with the server stopped
+sparkles serve --data ./data --loc books=./books \\
+  --mcp --mcp-dataset books --mcp-profile explore
 
-# MCP endpoint (Streamable HTTP, scoped tool profiles)
-#   http://localhost:3030/$/mcp/books
-# Profiles: explore · memory · admin`,
+# Connect with Streamable HTTP at http://localhost:3030/$/mcp
+# Select books in the tool call. The default profile is all.`,
 };
 
 interface ShowcaseShot {
@@ -388,7 +401,7 @@ const results: readonly HomepageResult[] = [
       { engine: "ELK 0.6.0", value: 5.53, display: "5.53 s" },
       { engine: "Konclude", value: 12.23, display: "12.23 s" },
     ],
-    note: "GO in 77 ms & ChEBI lite in 393 ms vs ELK 0.6.0 · identical taxonomies across 298 ORE EL files",
+    note: "Sparkles and ELK agreed on the taxonomies of 298 ORE EL files.",
   },
   {
     label: "OWL 2 DL · ORE Horn-with-individuals",
@@ -404,7 +417,7 @@ const results: readonly HomepageResult[] = [
       { engine: "Konclude 4T", value: 116.6, display: "116.6 ms" },
       { engine: "HermiT 1.4.5", value: 390.6, display: "390.6 ms" },
     ],
-    note: "All 47 files vs Konclude: 11.5×–12.0× · Phase 8 ORE DL: 249/249 Konclude & 236/236 HermiT exact · up to 39× incremental",
+    note: "On all 47 Horn files, Sparkles was 11.5× faster than Konclude at one thread and 12.0× at four.",
   },
 ];
 
@@ -413,7 +426,7 @@ const pillars = [
     icon: "ph:tree-structure",
     title: "Ontology & vocabulary workbench",
     body: "Sparkles pairs browser-native OWL 2, SKOS, and SHACL editors with live EL/DL classification, DL Query, branch diffs, explanations, and schema-driven forms.",
-    href: "/visualization/",
+    href: "/visualization/ontology-workbench/",
   },
   {
     icon: "ph:plugs-connected",
@@ -424,20 +437,20 @@ const pillars = [
   {
     icon: "ph:lightning",
     title: "High-speed RDF, SPARQL & reasoning",
-    body: "Columnar quad indexes and ACID writes power full SPARQL 1.0–1.2, Fuseki compatibility, Jena DatasetGraph, streaming disk spill, and incremental RDFS and OWL reasoning.",
+    body: "Run SPARQL through Fuseki-compatible endpoints or Jena DatasetGraph. OWL 2 RL rules derive facts and QL rewrites queries.",
     href: "/querying/",
   },
   {
     icon: "ph:magnifying-glass",
     title: "Graph analytics, hybrid search & spatial",
-    body: "Shortest paths, PageRank, Leiden, FastRP, BM25 full-text, quantized HNSW vectors with rank fusion, GeoSPARQL 1.1, and GraphQL execute natively inside queries.",
+    body: "SPARQL combines paths, graph algorithms, spatial joins and hybrid text and vector search. GraphQL has a separate read-only endpoint.",
     href: "/search/",
   },
   {
     icon: "ph:git-branch",
     title: "Versioned graphs, live views & governance",
-    body: "Immutable commits power AS OF time travel, zero-copy branches and merges, Git sync, SSE feeds, incremental views, triple-level grants, encrypted backups, and read replicas.",
-    href: "/storage/#versioning-and-history",
+    body: "Query retained commits, pin snapshots across compaction and merge changes from branches that share immutable base files.",
+    href: "/storage/versioning/",
   },
   {
     icon: "ph:code",
@@ -490,7 +503,7 @@ const architectureLayers = [
 ---
 
 <BaseLayout
-  title="Sparkles: a Rust RDF database with QLever-style indexes"
+  title="Sparkles RDF graph database and ontology workbench"
   description={config.description}
   markdownUrl="/index.md"
 >
@@ -504,23 +517,31 @@ const architectureLayers = [
         <div class="relative mx-auto grid max-w-6xl gap-12 px-4 pt-16 pb-16 sm:px-6 lg:grid-cols-[1.05fr_1fr] lg:items-center lg:pt-24 lg:pb-24">
           <div>
             <a
-              href={href("/getting-started/")}
+              href={`${repo}/blob/main/LICENSE`}
               class="inline-flex items-center gap-2 rounded-full border border-border bg-card/70 px-3 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:border-border-strong hover:text-foreground"
             >
               <span class="size-1.5 rounded-full bg-brand" aria-hidden="true"></span>
               Open source · Apache-2.0
             </a>
             <h1 class="sp-title mt-6 text-foreground">
-              Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
+              One graph for <span class="sp-gradient">knowledge and memory</span>
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Sparkles is a Rust graph database where real ontologies, formal OWL reasoning, SHACL write guards,
-              hybrid search and Git-style branching run in one fast engine, built for knowledge graphs and grounded AI
-              agents.
+              Sparkles is a Rust RDF graph database. Ontologists can
+              <a class="sp-link" href={href("/getting-started/#browse-and-curate-an-ontology")}>review ontology changes</a>
+              on a branch. Developers query the same graph with SPARQL, and AI applications can
+              <a class="sp-link" href={href("/ai/#agent-memory")}>recall facts with citations</a> to retained versions.
+            </p>
+            <p class="mt-4 text-muted-foreground">
+              Our goal is to lead across graph database benchmarks. The reports show where Sparkles
+              leads and where other engines use less memory or finish sooner.
+            </p>
+            <p class="mt-4 text-sm">
+              Sparkles is experimental. Keep the original data, the steps to regenerate it and a compatible build.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
-                href={href("/getting-started/#quickstart")}
+                href={href("/getting-started/#install-and-try-sparkles")}
                 variant="primary"
                 size="lg"
                 icon
@@ -557,14 +578,19 @@ const architectureLayers = [
               <span class="size-2.5 rounded-full bg-border-strong"></span>
             </div>
             <div class="sp-snippets p-3 sm:p-4">
+              <p class="mb-3 text-sm">
+                <a class="sp-link" href={href("/getting-started/#build-from-source")}>Build from source</a>
+                and run the CLI example first. Each binding loads the same books.ttl file into its own store
+                and returns “A book”.
+              </p>
               <Tabs syncKey="sparkles-quickstart">
                 <TabItem label="CLI"><Code code={quickstart.cli} lang="sh" /></TabItem>
                 <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
-                <TabItem label="Rust"><Code code={quickstart.rust} lang="rust" /></TabItem>
-                <TabItem label="Python"><Code code={quickstart.python} lang="python" /></TabItem>
-                <TabItem label="Node.js"><Code code={quickstart.node} lang="ts" /></TabItem>
-                <TabItem label="Java"><Code code={quickstart.java} lang="java" /></TabItem>
-                <TabItem label="MCP"><Code code={quickstart.mcp} lang="sh" /></TabItem>
+                <TabItem label="Rust"><a class="sp-link" href={href("/usage/#embedding-the-library")}>Build the Rust binding</a><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><a class="sp-link" href={href("/usage/#python")}>Build the Python binding</a><Code code={quickstart.python} lang="python" /></TabItem>
+                <TabItem label="Node.js"><a class="sp-link" href={href("/usage/#javascript-and-typescript")}>Build the Node.js binding</a><Code code={quickstart.node} lang="ts" /></TabItem>
+                <TabItem label="Java"><a class="sp-link" href={href("/usage/#jvm-apache-jena")}>Build the Java binding</a><Code code={quickstart.java} lang="java" /></TabItem>
+                <TabItem label="MCP"><a class="sp-link" href={href("/ai/#agent-memory")}>Memory writes require separate opt-in and grants.</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
               </Tabs>
             </div>
           </div>
@@ -646,12 +672,12 @@ const architectureLayers = [
                 <text x="42" y="222" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">owl · reasoner · shacl · shex</text>
 
                 <rect x="40" y="232" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="52" y="250" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">OWL 2 EL / RL / DL Classifier</text>
-                <text x="52" y="266" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">concurrent EL · Horn-SHIQ · DL</text>
+                <text x="52" y="250" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">OWL 2 classification</text>
+                <text x="52" y="266" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">EL · Horn-SHIQ · bounded DL</text>
 
                 <rect x="40" y="282" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
-                <text x="52" y="300" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Stratified Datalog &amp; Rules</text>
-                <text x="52" y="316" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">RDFS · Jena rules · incremental</text>
+                <text x="52" y="300" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">Rules and query rewriting</text>
+                <text x="52" y="316" fill="var(--nb-muted-foreground)" font-size="9.5" font-family="var(--nb-font-mono)">RDFS · RL rules · QL rewriting</text>
 
                 <rect x="40" y="332" width="254" height="44" rx="8" fill="var(--nb-card)" stroke="var(--nb-border)" stroke-width="1" />
                 <text x="52" y="350" fill="var(--nb-foreground)" font-size="11.5" font-weight="600" font-family="var(--nb-font-sans)">SHACL &amp; ShEx Validators</text>
@@ -926,7 +952,7 @@ const architectureLayers = [
                   ...(b.highlight ? { highlight: true } : {}),
                 })),
                 r.metricDirection,
-                { includeSecond: r.includeSecondPeer },
+                { includeSecond: r.includeSecondPeer, featuredValue: r.bars.find((bar) => bar.display === r.headline)?.value },
               );
               return (
                 <a
@@ -980,9 +1006,8 @@ const architectureLayers = [
             })}
           </div>
           <p class="mt-4 max-w-3xl text-[0.8125rem] leading-relaxed text-muted-foreground">
-            Timed runs above execute alone on an Intel Core i5-13500 with 16 GiB of RAM and an NVMe SSD, with result
-            caches disabled and answers checked before timing. The Phase 8 ORE 2015 DL parity sweep ran on a separate
-            worker. Each linked report documents the dataset, build configuration and timing rules for its numbers.
+            Each report identifies the host, build and timing rules. Rankings include only answers
+            that qualify under the workload’s checks.
           </p>
         </div>
       </section>
@@ -1017,11 +1042,10 @@ const architectureLayers = [
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
             <p class="sp-eyebrow">Conformance</p>
-            <h2 id="conformance-heading" class="sp-h2 mt-2">Full conformance with W3C SPARQL and SHACL standards</h2>
+            <h2 id="conformance-heading" class="sp-h2 mt-2">SPARQL and SHACL test coverage</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Sparkles runs the W3C suites in its own harness under both eager and streaming execution, and a
-              reference algebra evaluator checks optimized plans. ShEx 2.2, GeoSPARQL 1.1 and Jena's contract tests
-              run beside them.
+              Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
+              have separate test suites and documented exceptions.
             </p>
             <ul class="mt-5 flex flex-wrap gap-2">
               {conformance.map((c) => (
@@ -1039,8 +1063,8 @@ const architectureLayers = [
             <p class="sp-eyebrow">Interfaces</p>
             <h2 class="sp-h2 mt-2">Run as a server, CLI, or embedded library</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Sparkles core has no HTTP dependency. The server, CLI, web UI, and language-specific bindings call the
-              same public API, so all queries plan and evaluate identically across supported platforms.
+              The bindings share native storage and execution. Transaction handling and result delivery
+              vary by binding. The JVM adapter can also run queries through Jena ARQ.
             </p>
             <ul class="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3">
               {surfaces.map((s) => (
@@ -1071,7 +1095,7 @@ const architectureLayers = [
               </div>
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
-              <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
+              <LinkButton href={href("/getting-started/#install-and-try-sparkles")} variant="primary" size="lg" icon>Quickstart</LinkButton>
               <LinkButton href={href("/comparison/")} variant="secondary" size="lg">Compare engines</LinkButton>
             </div>
           </div>

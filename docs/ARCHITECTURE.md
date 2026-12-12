@@ -129,7 +129,7 @@ All optimizations live inside `sparkles-core` so embedded callers share them. [`
 | Mode | Selection and behavior | Memory and barrier rules |
 |---|---|---|
 | Eager | Explicit with `execution=eager` and for requests with initial bindings; materializes columnar intermediate tables. | Charges engine state against query memory budgets until completion. |
-| Streaming cursor | Runs every query under automatic execution and explicit streaming ([X05](specs/X05-streaming-query-execution.md)). | Pulls bounded batches and shares read-only decoded columns; hash builds, `DISTINCT`, aggregates, top-k heaps, full sorts and `DESCRIBE` retain required state. |
+| Streaming cursor | Runs ordinary automatic reads and explicit streaming queries ([X05](specs/X05-streaming-query-execution.md)). | Pulls bounded batches and shares read-only decoded columns; hash builds, `DISTINCT`, aggregates, top-k heaps, full sorts and `DESCRIBE` retain required state. |
 | Disk spill | Enabled by default on the server ([X08](specs/X08-disk-spill-and-server-memory.md)); disables with `--spill off`. | Writes excess cursor sort, grouping, `DISTINCT`, hash join and merge join runs to disk when memory budgets fill. |
 
 Automatic execution is the default over HTTP, in the CLI, in Node and in the JVM library. Unsupported operators materialize within the same budgets unless the caller sets `RejectMaterialization`.
@@ -295,7 +295,7 @@ The single-writer, local-disk architecture defines these current operational bou
 | Distribution | F10 Phase 1 RDF Patch application and Phase 2a single-dataset asynchronous read replicas on `main` (verified capture or backup bootstrap, persistent commit follow, `minCommit` freshness and manual promotion) are shipped. Branch-family replication, continuous archiving, synchronous quorum and automated failover remain in Phases 2b and 3 (roadmap item 66). |
 | History | Historical reads require retained generations and exclude general full-text search or automatic pin rebasing. Branch backups run per dataset, without whole-server backup. |
 | Encryption | F11 encrypts backup repositories with operator key workflows, `--spill encrypted` encrypts query spill files and `--secrets-key` seals runtime secrets, while live dataset files remain unencrypted. Content-defined chunking and KMS-backed live encryption are absent. |
-| Execution | Automatic mode streams eligible scans while eager operators hold state within budgets. Server sorts, groupings, `DISTINCT` and joins spill to disk by default (`--spill off` disables spill). |
+| Execution | Automatic reads normally use a cursor. Initial bindings select eager execution, as do write transactions and collected results by default. Server sorts, groupings, `DISTINCT` and joins spill to disk by default (`--spill off` disables spill). |
 | Query languages | Read-only GraphQL ships with nested-query cost limits. Cypher remains [specified only](specs/F01-cypher.md) without a property-graph frontend. |
 | Reasoning and shapes | Materialized reasoning, RDFS on read, OWL 2 QL, demand derivation (including Jena backward and hybrid rules) and native OWL 2 EL, Horn-SHIQ and bounded disjunctive DL classification ship without a native Jena `OntModel` API. ShEx 2.2 and SHACL 1.2 follow [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries). |
 | Agents and models | Model clients are tested against mock endpoints without a live-model evaluation matrix; live-model evaluation remains open ([C18](specs/C18-natural-language-questions-and-ingest/README.md)). |

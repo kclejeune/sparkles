@@ -15,8 +15,6 @@ preserves all fourteen answers.
 
 ## LUBM and reasoning
 
-<a id="lubm100"></a>
-
 ### LUBM(100)
 
 LUBM's generator, UBA 1.7, made 13,876,262 triples for 100 universities. Sparkles'
@@ -81,9 +79,7 @@ numbers, not forge numbers.
 [F16's Outcome](../../specs/F16-materialization-at-scale.md#outcome) has the method and the
 comparison with the reasoner that preceded it.
 
-<a id="owl2bench"></a>
-
-### OWL2Bench and closure operators
+### OWL2Bench
 
 Closure operators evaluate transitive and equivalence rules
 ([F23](../../specs/F23-reasoner-core/SPEC.md#closure-operators)). The table compares

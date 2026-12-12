@@ -102,8 +102,10 @@ gaps, and roadmap items for its area.
   Each benchmark workload's `README.md` and `RESULTS.md` appear together as one page.
   Every public page begins with a YAML `description` frontmatter field and an `# H1`
   title, uses plain Markdown without MDX or site components, and uses relative Markdown
-  links that the site rewrites to site routes or GitHub URLs. Embedded images come from
-  `images/` or a workload's generated `figures/`. Run `mise run website:check` to build the
+  links. The site maps published pages to their routes. Approved repository references
+  such as specs, setup guides and run records link to GitHub in HTML and Markdown exports.
+  Other unpublished Markdown links become plain text. Images come from `images/`
+  or `benchmarks/synthetic/figures/`. Run `mise run website:check` to build the
   site and check its links, anchors, Markdown versions and publication boundary.
 * Preserve heading anchors when editing or moving sections, or update every link that
   targets them. Run `mise run lint:doc-paths` to check cited source paths and links on

@@ -1,15 +1,18 @@
 # Sparkles ✨
 
-Sparkles is a Rust RDF database and ontology workbench pairing [Apache Jena](https://jena.apache.org/)
-and Fuseki compatibility with [QLever](https://github.com/ad-freiburg/qlever)-style compressed
-columnar execution. It runs as a single-binary HTTP server, CLI, and embedded web UI, or embeds
-directly in Rust, Python, Node.js, and JVM (`DatasetGraph`) applications. Read the
-[documentation and benchmarks](https://sparkles.kclj.io/).
+Sparkles is a graph database and ontology workbench written in Rust. An ontologist can
+change a class definition on a branch and check the consequences before merging.
+Database developers query the same RDF graph with SPARQL. AI applications can recall
+a fact with its source and cite the version that supplied it.
+
+Sparkles aims to lead graph databases across the [benchmark suite](docs/BENCHMARKS.md),
+from bulk loading and query latency to reasoning, durable writes and memory use.
+Each report gives the workload, answer checks and [tradeoffs](docs/BENCHMARKS.md#known-tradeoffs).
 
 > [!WARNING]
 > Sparkles is experimental and has no releases. The on-disk format, HTTP API, CLI, and
 > library APIs can change in any commit without a migration path, so do not use it for data
-> you cannot regenerate.
+> you cannot regenerate. Keep the originals, the steps to rebuild them and a compatible build.
 >
 > Much of the code, tests, and documentation was written with AI models under the
 > maintainer's direction and review. W3C conformance suites and differential tests guard
@@ -22,14 +25,12 @@ See the [Web UI highlights](#web-ui) below or browse every workflow in the
 
 ## Choose your starting path
 
-| Starting path | Best fit | Where to start |
-|---|---|---|
-| Ontology and vocabulary workbench | Ontologists, taxonomists, and curation teams editing OWL 2, SKOS, and SHACL with live reasoning and branches. | [Browse and curate an ontology](docs/GETTING-STARTED.md#browse-and-curate-an-ontology) |
-| Grounded AI agents and GraphRAG | Agent engineers wiring scoped MCP tools, cited memory, Leiden community reports, and verified SPARQL `ask`. | [AI and agents](docs/ai/README.md) |
-| High-speed RDF, SPARQL, and reasoning | Semantic Web and enterprise RDF engineers running Fuseki protocols, Jena `DatasetGraph`, and formal reasoning. | [Querying](docs/querying/README.md) |
-| Graph analytics, hybrid search, and spatial | Data, ML, search, and geospatial developers combining paths, graph algorithms, BM25, HNSW vectors, and GeoSPARQL. | [Search and graph analysis](docs/search/README.md) |
-| Versioned graphs, live views, and governance | Platform and compliance teams requiring commit history, `AS OF` time travel, branches, SSE views, and access control. | [Storage and history](docs/storage/README.md) |
-| Embedded libraries and operations | Library and platform developers embedding Sparkles in Rust, Python, JVM, or Node.js, or deploying via Docker, NixOS, and Helm. | [Libraries and integrations](docs/integrations/README.md) |
+* [Classify an ontology and review a change](docs/GETTING-STARTED.md#browse-and-curate-an-ontology).
+* [Build the server, load a graph and query it](docs/GETTING-STARTED.md#install-and-try-sparkles).
+* [Store and recall a fact with its source](docs/ai/README.md#agent-memory).
+
+The [documentation site](https://sparkles.kclj.io/) covers deployment, standards and the
+[feature guides](docs/FEATURES.md).
 
 ## Architecture
 
@@ -39,28 +40,13 @@ Every interface calls the same synchronous Rust core, which plans and executes q
 
 ## Philosophy
 
-Sparkles is built around five engineering goals:
+A change to an ontology can affect application queries and the evidence an agent
+retrieves. Keeping the data, schema and history together lets a team inspect those
+effects before publishing a change and revisit a retained version afterwards.
 
-1. **Standards first, pragmatic interoperability.** Full W3C conformance across RDF 1.2,
-   SPARQL 1.0–1.2, SHACL, ShEx, and GeoSPARQL 1.1 pairs with Apache Jena and Fuseki
-   protocol and API compatibility. Existing Fuseki clients keep their request format, and
-   JVM applications keep using Jena's `Model`, RIOT, `Txn`, and `QueryExecution` APIs in
-   process without HTTP.
-2. **Predictable speed without sacrificing correctness.** QLever-style sorted, compressed
-   columnar permutations, 64-bit inline term IDs, cost-based planning, and disk-spilling
-   streaming execution deliver high throughput while preserving exact RDF term identity (no
-   lossy literal folding), durable MVCC commits, and explicit memory and work budgets.
-3. **One engine, every deployment shape.** The core engine is a synchronous library with
-   no HTTP server dependency. The Fuseki-compatible server, CLI, embedded web UI, and Rust,
-   Python, JVM, and Node.js bindings all run on the same public API and query semantics.
-4. **Versioned, explainable knowledge graphs.** Commit history, time travel, branches,
-   conflict-checked merges, write-time shape validation, reasoning with derivations, and
-   grant-checked AI/agent workflows live inside the database rather than in separate
-   layers.
-5. **Software workflows for ontologies and curation.** Ontologies, SKOS vocabularies, and
-   SHACL shapes are authored like code—with browser-native editing, millisecond OWL 2
-   classification, isolated branches, semantic entailment diffs, and protected merges
-   rather than legacy desktop tools or unverified RAG.
+The server, CLI and bindings share native storage and execution. Each binding has its
+own [transaction and result handling](docs/integrations/README.md). The JVM binding
+can fall back to Jena ARQ for queries outside native execution.
 
 ## Highlights
 
@@ -77,29 +63,22 @@ Sparkles is built around five engineering goals:
   ingestion, hybrid BM25 and HNSW vector search with embeddings on write, scratch-branch
   handoffs, `sparql_update` approval queues, and SHACL write guards. See
   [AI and agents](docs/ai/README.md#ai-and-agents).
-* **High-speed RDF, SPARQL, and formal reasoning.** QLever-style compressed columnar
-  permutations and durable ACID writes pair with full W3C SPARQL 1.0, 1.1 Query, 1.1
-  Update, and 1.2 conformance, drop-in Fuseki HTTP and `/$/` admin compatibility, an
-  Apache Jena `DatasetGraph` JVM binding, streaming execution with disk spill, SPARQL and
-  RDF formatting and LSP tooling, and incremental RDFS, OWL 2 RL, OWL 2 QL, OWL 2 EL/DL,
-  Datalog, and SHACL-AF reasoning. See the
-  [querying guide](docs/querying/README.md#sparql-queries-and-updates),
-  [reasoning and validation](docs/reasoning/README.md#reasoning-validation-and-schema),
-  [server guide](docs/server/README.md#server-and-protocols), and
-  [editor integration](docs/editors.md).
+* **SPARQL and reasoning.** Sparkles passes the listed
+  [W3C SPARQL suites](docs/querying/README.md#standards-conformance). SHACL, ShEx 2.2
+  and OGC GeoSPARQL 1.1 have [documented limits](docs/CAPABILITIES.md#compatibility-boundaries).
+  [OWL 2 reasoning](docs/reasoning/README.md) includes RL rule inference, QL query
+  rewriting, EL and Horn-SHIQ classification and bounded DL classification.
 * **Graph analytics, hybrid search, and spatial.** Shortest, k-shortest, and weighted path
   search, PageRank, Leiden communities, node similarity, and FastRP embeddings execute
   alongside Tantivy BM25 full-text search (29 Lucene-compatible analyzers and CJK
   dictionary segmenters), quantized HNSW vector indexes (`sq8`, `f16`, `bq`, `pq`),
   reciprocal rank fusion (`spk:hybridSearch`), OGC GeoSPARQL 1.1 spatial indexes with map
   views, and read-only GraphQL. See the [search guide](docs/search/README.md#search).
-* **Versioned graphs, live views, and governance.** Every write records an immutable commit
-  supporting `AS OF` time travel, zero-copy Git-style branches, conflict-checked three-way
-  merges, canonical Git export and import, SSE change feeds, incremental materialized
-  views, dataset, graph, triple, and endpoint access control, query memory budgets,
-  encrypted storage and backups, and single-dataset asynchronous read replicas. See
-  [storage and history](docs/storage/README.md#versioning-and-history) and the
-  [operations guide](docs/operations/README.md).
+* **Versioned graphs.** A committed change creates a version. Pin a snapshot to
+  keep it readable across compaction. Branches share immutable base files and support
+  conflict-checked merges. Sparkles can encrypt backups and temporary spill files.
+  Live indexes, vocabulary and write-ahead logs need encryption from the host.
+  See [storage and history](docs/storage/README.md#versioning-and-history).
 * **Embedded everywhere and single-binary operations.** The same synchronous Rust core
   embeds directly in Rust, Python, JVM (Jena `DatasetGraph`), and Node.js applications
   alongside native Rust and TypeScript HTTP clients, or deploys as a single binary through
@@ -135,17 +114,18 @@ running alone, result caches disabled, and answer checks qualifying the reported
   ontologies completed by HermiT 1.4.5.519, the geometric mean classification latency is
   9.48 ms for Sparkles on four threads against 116.6 ms for Konclude on four threads and
   390.6 ms for HermiT on one thread, which is 12.3× faster than Konclude and 41.2× faster
-  than HermiT. Across all 47 Horn-with-individuals files, Sparkles is 11.5×–11.9× faster
-  than Konclude on one and four threads. The 384-input ORE 2015 DL held-out and final sweep
-  achieves 249/249 Konclude exact and 236/236 HermiT exact taxonomy parity with zero
-  soundness mismatches and 132 partial inputs remaining
-  ([EL and DL classification](docs/benchmarks/el-classification/RESULTS.md)).
+  than HermiT. The [47-file comparison](docs/benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
+  measured 11.5× and 12.0× against Konclude at one and four threads respectively.
+  The [separate parity study](docs/benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+  at `d8c62b212` obtained complete results on 249 of 384 inputs. Konclude agreed on all 249 and
+  HermiT agreed on the 236 it completed.
 * **Comparison limits.** In the 10.5M synthetic suite, Fluree uses a different TSV
   encoding and exceeds the 12 GiB memory limit on `optional-chain`. The
   [synthetic report](docs/benchmarks/synthetic/RESULTS.md) records the qualification rules
   and raw samples.
 * **Memory tradeoffs.** Sparkles trades memory for speed with a configurable decoded-block
-  cache (default 1 GiB per dataset) and memory-mapped index files. The
+  cache shared across server datasets and memory-mapped index files. On sufficiently
+  large hosts the default cache budget is 1 GiB, or 256 MiB with the small profile. The
   [memory report](docs/benchmarks/memory/RESULTS.md) breaks down cache, execution, and
   index costs.
 * **Measured losses.** Other engines lead on unsynchronized serial writes, writes under
@@ -156,24 +136,11 @@ running alone, result caches disabled, and answer checks qualifying the reported
 
 ## How Sparkles compares
 
-* **vs. Apache Jena / Fuseki.** Replaces JVM/TDB2 B+trees with native Rust columnar
-  permutations and adds built-in versioning, branching, vector search, and an ontology
-  workbench; trades away Java plugin registries and TDB2 on-disk compatibility.
-* **vs. QLever.** Adds exact RDF term identity (no lossy double inlining), durable MVCC
-  writes, Graph Store and Fuseki endpoints, reasoning, SHACL/ShEx validation, and
-  embeddable bindings; QLever scales further on multi-billion-triple static loads and
-  streams every operator lazily.
-* **vs. Fluree.** Adds full W3C SPARQL 1.0–1.2 and SHACL/ShEx conformance, Fuseki
-  compatibility, GeoSPARQL 1.1 spatial joins, and multi-language in-process bindings;
-  Fluree provides JWS-signed commits, Raft clustering, and openCypher/JSON-LD query
-  frontends.
-* **vs. Oxigraph.** Builds on Oxigraph's RDF/SPARQL parser and term crates while replacing
-  RocksDB with compressed columnar permutations and adding reasoning, validation,
-  full-text/vector/spatial indexes, versioning, access control, and a web UI; Oxigraph is
-  lighter to embed and supports WebAssembly.
-
-See [docs/COMPARISON.md](docs/COMPARISON.md) for the full feature-by-feature breakdown and
-intentional divergences from Jena and QLever.
+Existing Fuseki clients can reuse standard SPARQL and Graph Store requests. Migrating
+a TDB2 store requires an RDF export and import. Check the
+[migration checklist](docs/COMPARISON.md#fuseki-migration-checklist) for server settings
+and Java extensions. The [engine comparison](docs/COMPARISON.md) covers Jena,
+QLever, Fluree and Oxigraph.
 
 ## Web UI
 
@@ -222,7 +189,7 @@ terminal.
 sparkles serve --data ./data --loc books=./books
 ```
 
-In another terminal, query the server over HTTP. The response prints the CSV header `n`
+In another terminal, wait for `books` to open in the `/$/ready` report and query the server over HTTP. The response prints the CSV header `n`
 and a row with `1`.
 
 ```sh
@@ -305,7 +272,7 @@ records the current status and remaining scope of each capability, and the
 [roadmap](docs/ROADMAP.md) tracks the remaining correctness, performance, recovery, and
 packaging work.
 
-* RDF and SPARQL support passes the documented W3C conformance suites.
+* Sparkles passes the [listed SPARQL suites](docs/querying/README.md#standards-conformance).
 * Reasoning, incremental views, GeoSPARQL, GraphRAG, language bindings, and the web UI
   are available, with further phases planned.
 * Evidence and valid-time vocabularies, shapes, query resources, authenticated evidence

@@ -6,14 +6,14 @@ description: Representative query, load, write, memory and reasoning results for
 
 Sparkles is measured against Apache Jena/Fuseki, QLever, Fluree, and Oxigraph across SPARQL queries, bulk loading, durable writes, memory use, and embedded language bindings, and against Nemo, ELK, Konclude, Whelk, HermiT, and ROBOT across reasoning and ontology classification.
 
-Reference comparisons run alone on an Intel Core i5-13500 with 16 GiB RAM and an NVMe SSD under a 12 GiB memory cap with result caches disabled and answers verified before timing. Each figure below applies strictly to its linked report's dataset, build revision, and timing contract.
+Reference comparisons run alone on an Intel Core i5-13500 with 16 GiB RAM and an NVMe SSD under a 12 GiB memory cap with result caches disabled and workload-specific answer checks. Each figure below applies strictly to its linked report's dataset, build revision, and timing contract.
 
 | Dimension | Executive takeaway | Primary report |
 |---|---|---|
-| SPARQL queries | Leads 27 of 28 synthetic queries at 10.5M triples (3.8× median speedup over QLever) and posts a 4.63 ms WatDiv geometric mean vs. 6.97 ms for Fluree and 17.9 ms for QLever. | [Synthetic](benchmarks/synthetic/RESULTS.md), [WatDiv](benchmarks/watdiv/RESULTS.md) |
+| SPARQL queries | Records the lowest mean on 27 of 28 synthetic queries at 10.5M triples (3.8× median speedup over QLever) and posts a 4.63 ms WatDiv geometric mean vs. 6.97 ms for Fluree and 17.9 ms for QLever. | [Synthetic](benchmarks/synthetic/RESULTS.md), [WatDiv](benchmarks/watdiv/RESULTS.md) |
 | Bulk loading | Loads 10.5M triples in 3.67 s (vs. 9.35 s QLever, 18.22 s Oxigraph, 45.70 s TDB2) and 1.24B English DBpedia triples in 480 s (vs. 1,674 s QLever, 2,919 s Fluree). | [Loading](benchmarks/loading/RESULTS.md), [DBpedia](benchmarks/dbpedia/RESULTS.md) |
-| Reasoning and OWL 2 | Materializes LUBM-100 OWL 2 RL in 21.1 s on 20 threads vs. 304.3 s for Nemo. Leads ELK on GO (77 ms) and beats Konclude 11.5×–11.9× on 47 ORE Horn DL files. | [Reasoning](benchmarks/reasoning/RESULTS.md), [EL and DL classification](benchmarks/el-classification/RESULTS.md) |
-| Key tradeoffs | Trades RAM for speed via a default 1 GiB decoded-block cache (`--cache-mb`), uses synchronized commits by default, and carries fixed binding overhead on tiny lookups. | [Known tradeoffs](#known-tradeoffs), [Memory](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) |
+| Reasoning and OWL 2 | GO took 77 ms with eight EL threads. On 47 ORE Horn files, the geometric mean speedup over Konclude was 11.5× at one thread and 12.0× at four. | [Reasoning](benchmarks/reasoning/RESULTS.md), [EL and DL classification](benchmarks/el-classification/RESULTS.md) |
+| Key tradeoffs | Trades RAM for speed via a shared, host-sized decoded-block cache (`--cache-mb`), uses synchronized commits by default, and carries fixed binding overhead on tiny lookups. | [Known tradeoffs](#known-tradeoffs), [Memory](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) |
 
 ## Representative results
 
@@ -25,8 +25,8 @@ Individual reports record any exception to the reference hardware, memory cap, o
 |---|---|---|---|
 | Synthetic suite (10.5M triples) | Lowest native mean on 27 of 28 queries; ties Fluree within 10% on `count-all`. | 3.8× median speedup over QLever. | [Synthetic](benchmarks/synthetic/RESULTS.md) |
 | WatDiv (10.97M triples) | 4.63 ms geometric mean across 20 templates (88 instances). | 6.97 ms for Fluree and 17.9 ms for QLever. | [WatDiv](benchmarks/watdiv/RESULTS.md) |
-| SP²Bench (10M triples) | 30.626 s for `q4` and 978.4 ms for `q6` under a 12 GiB server cap. | Complete source-verified answers; other hard queries retain qualified timeouts or failures. | [SP²Bench](benchmarks/sp2bench/RESULTS.md) |
-| LUBM queries (24.3M OWL 2 RL closure) | 26.8 ms paired `q2` mean over the precomputed closure. | 60.6 ms for QLever on the same materialized closure. | [Reasoning](benchmarks/reasoning/RESULTS.md) |
+| SP²Bench (10M triples) | The 12 GiB server cap and 4 GiB response allowance let `q4` finish in 30.626 s. The default response limit is 1 GiB. | Only Sparkles finished `q5a` within 600 s. Fuseki also completed `q6`, which took Sparkles 978.4 ms. | [SP²Bench](benchmarks/sp2bench/RESULTS.md) |
+| LUBM queries (24.3M OWL 2 RL closure) | The query input took 17.8 s to materialize. The paired `q2` mean was 26.8 ms. | 60.6 ms for QLever on the same materialized closure. | [Reasoning](benchmarks/reasoning/RESULTS.md) |
 
 ### Loading and durable writes
 
@@ -34,26 +34,27 @@ Individual reports record any exception to the reference hardware, memory cap, o
 |---|---|---|---|
 | Bulk load (10.5M triples) | 3.67 s end-to-end load. | 9.35 s for QLever, 18.22 s for Oxigraph, and 45.70 s for TDB2. | [Loading](benchmarks/loading/RESULTS.md) |
 | Bulk load (1.24B English DBpedia) | 480 s end-to-end load. | 1,674 s for QLever and 2,919 s for Fluree. | [DBpedia](benchmarks/dbpedia/RESULTS.md) |
-| Serial literal inserts (10.5M triples) | 1.167–1.254 ms per synchronized commit. | 0.594–0.625 ms for unsynchronized Oxigraph commits (different durability contracts). | [Writes](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work) |
+| Serial literal inserts before write-through fences (`4f2e1633`, 10.5M triples) | 1.167–1.254 ms per synchronized commit. | 0.594–0.625 ms for unsynchronized Oxigraph commits (different durability contracts). | [Writes](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work) |
 
 ### Reasoning and ontology classification
 
 | Workload | Sparkles | Reference comparison | Report |
 |---|---|---|---|
-| OWL 2 RL materialization (LUBM-100) | 32.8 s (1 thread) and 21.1 s (20 threads) for the 10.9M-triple closure. | 304.3 s for Nemo 0.10.1; faster on all eight measured inputs, higher memory on seven. | [Against Nemo](benchmarks/reasoning/RESULTS.md#against-nemo) |
+| OWL 2 RL materialization (LUBM-100) | From loaded data, 10.9M derived triples took 32.8 s on one thread or 21.1 s on 20. | Nemo 0.10.1 took 304.3 s on one thread including input parsing. It used less peak memory on seven of eight inputs. | [Against Nemo](benchmarks/reasoning/RESULTS.md#against-nemo) |
 | OWL 2 EL classification (GO, ChEBI lite) | 77 ms on GO and 393 ms on ChEBI lite on 8 threads. | 579 ms and 2,591 ms for ELK 0.6.0; leads every measured ORE 2015 ontology with identical taxonomies. | [Against ELK](benchmarks/el-classification/RESULTS.md#against-elk) |
 | OWL 2 EL single-thread (GO, 981k-class ORE) | 0.28 s on GO and 1.4 s on the 981,151-class ORE 2015 ontology. | 1.3 s and 12.4 s for Konclude 0.7.0-1138 on one thread. | [Reference reasoners](benchmarks/el-classification/RESULTS.md#reference-reasoners) |
-| Native DL classification | 11.5×–11.9× geomean speedup across 47 ORE Horn-with-individuals files on Intel, up to 39× incremental reuse, and 36.2×–50.3× kept restart reload. | Beats Konclude 0.7.0 on all 47 Horn files (44/44 HermiT, 3/3 Konclude exact); Phase 8 ORE DL hits 249/249 Konclude and 236/236 HermiT exact across 384 inputs. | [DL parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8), [Horn vs. Konclude](benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) |
+| Native DL classification | On `atlas`, 47 Horn files gave 11.5× and 12.0× geometric mean speedups over Konclude at one and four threads respectively. | In a separate Phase 8 sweep on `d8c62b212`, 249 of 384 inputs completed. Konclude agreed on 249 and HermiT on the 236 it completed. | [DL parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8), [Horn vs. Konclude](benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) |
 | End-to-end ontology file CLI | Classifies ChEBI lite from functional syntax in 1.13 s. | `ontology classify` is 5.1× faster than `robot reason` on GO; `ontology reason` is 4.1× faster. | [ROBOT workflows](benchmarks/el-classification/RESULTS.md#robot) |
 
 ## Known tradeoffs
 
-Every recorded comparison where another engine leads by about 10% or more appears below, including paired passes where only one pass clears that threshold. Within-10% ties include Fluree on `distinct-obj` (1.05M), `count-all` (10.5M), and two small DBpedia 50M queries, plus Oxigraph on SP²Bench `q12b` (within 8%); Fluree's 1.11× lead on WatDiv `L1-1` in the full run did not recur in three later rounds.
+These selected comparisons cover write durability, cold reads, memory and binding overhead. Within-10% ties include Fluree on `distinct-obj` (1.05M), `count-all` (10.5M), and two small DBpedia 50M queries, plus Oxigraph on SP²Bench `q12b` (within 8%); Fluree's 1.11× lead on WatDiv `L1-1` in the full run did not recur in three later rounds.
 
 | Area | Case | Reference lead | Qualification |
 |---|---|---|---|
+| Writes | [Serial literal inserts](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work) at 10.5M | Oxigraph took 0.594–0.625 ms against 1.167–1.254 ms for Sparkles. | Oxigraph ran unsynchronized. Sparkles synchronized each commit on `4f2e1633`. |
 | Writes | Serial durable commits (1.05M) | Unsynced Oxigraph 1.41× (1 of 4 runs) | Three other runs stayed within 10%; Sparkles leads or ties on 5,000-commit churn. Synchronized commits depend on drive write latency. |
-| Writes | Writes during mixed load | Oxigraph 5.0–5.2× (1.05M), 2.7× (10.5M) | Oxigraph completes 12–16 reads/s at 1.05M and none at 10.5M versus Sparkles' 2,101–2,198 and 197; durability differs ([roadmap item 600](ROADMAP.md)). |
+| Writes | Mixed load on `98f1728d` and `b62d3722` | Oxigraph 5.0–5.2× (1.05M), 2.7× (10.5M) | Oxigraph completes 12–16 reads/s at 1.05M and none at 10.5M versus Sparkles' 2,101–2,198 and 197; durability differs ([roadmap item 600](ROADMAP.md)). |
 | Cold queries | Cold `count-all` (1.05M, after 1 s pause) | Fluree 3.6× (2.8 vs 10.1 ms) | Sparkles wins every cold query run immediately after readiness; after a 1 s pause, one vocabulary read takes ~8 ms ([Cold against Fluree](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m)). |
 | Cold queries | DBpedia cold `outlink-classes-2` | QLever 1.25× | Sparkles wins 29 of 31 cold DBpedia queries. |
 | Memory | Server RSS after run (1.05M) | QLever 1.32× | Without its block cache, Sparkles holds 345 MiB, and Sparkles records the lowest RSS after the run at 10.5M. |
@@ -63,6 +64,7 @@ Every recorded comparison where another engine leads by about 10% or more appear
 | Reasoning | OWL 2 RL / RDFS materialization peak RSS | Nemo 0.10.1 1.3–9.8× (7 of 8 cases) | At 20 threads on LUBM-100 OWL 2 RL, Sparkles uses 3,713 MiB versus Nemo's 4,230 MiB and runs faster on every input ([roadmap item 845](ROADMAP.md)). |
 | Full-text | Text index size on disk | QLever ~1.18× (1.05M), 1.23× (10.5M) | The indexed predicates and features differ across engines. |
 | Bindings | JVM small lookups | TIM 1.3–2.1×, TDB2 1.1–1.4× (`star-lookup`, `values-star`, `employee-docs`) | Fixed per-query overhead through Jena dominates short lookups. |
+| Bindings | [Python plugin lookups](benchmarks/bindings/RESULTS.md) | rdflib Memory took 3.1 µs for `contains` and 5.1 µs for `Graph.value`. | Sparkles took 4.0 µs and 6.7 µs respectively. |
 | Bindings | Python small lookups | pyoxigraph 1.49× (value lookups, `knows-reach`), 1.23× (subject scans) | Gaps are 0.67 µs/value, 20 µs/query, and 2.06 µs/subject; Sparkles leads employee and star lookups. |
 | Bindings | Node.js small lookups and adds | Oxigraph 1.1–1.4× (4 small queries); N3.js 1.2–1.5× (adds, `has()`) | Each add crosses to the transaction's thread. |
 | Bindings | Node.js `export-500k` | N3.js with Comunica 1.44× | Each row's terms cross the native boundary into JavaScript. |
@@ -86,7 +88,7 @@ Implementation delivery and peer measurement coverage are tracked separately; [C
 
 | Rule | Policy |
 |---|---|
-| Tie band | Differences within 10% count as ties rather than statistical significance tests. |
+| Tie band | Two results tie when the larger value divided by the smaller is at most 1.10. A minimum can still be within the tie band. |
 | Correctness first | Answer disagreements report separately and stay unranked unless resolved independently; timeouts and errors are missing comparisons, never fast answers. |
 | No cross-contract pooling | Each report preserves its own host, build revision, units, and statistics. HTTP times, internal execution times, means, and medians are never pooled into one ranking. |
 

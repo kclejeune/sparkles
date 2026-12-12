@@ -270,44 +270,38 @@ describe("link rewriting", () => {
     assert.match(page.export, /`\[code\]\(\.\.\/CONCEPTS\.md\)`/);
   });
 
-  test("unpublished internal .md links unwrap cleanly to plain text while keeping child nodes", () => {
+  test("approved references link to GitHub without publishing private or unlisted files", () => {
     const md = [
-      "Tracked in [roadmap item 293](../ROADMAP.md) and [X14](../specs/X14-unified-executor/SPEC.md#stage-1).",
+      "[Build](../DEVELOPMENT.md#installation) and [spec][spec].",
       "",
-      "Build details live in [DEVELOPMENT.md](../DEVELOPMENT.md) and [`vendor/spargebra/PATCHED.md`](../../vendor/spargebra/PATCHED.md).",
+      "[**Private** *notes*](../plans/notes.md) and [other](../INTERNAL.md).",
       "",
-      "Styled [**spec** *notes*](../specs/C01.md) and reference [plan][p] and [short].",
+      "[Draft](../plans/draft.json) and [directory](../plans/).",
       "",
       "Nested image: [![Graph](../images/graph.png)](../INTERNAL.md).",
       "",
-      'Inline HTML <a href="../ROADMAP.md">roadmap</a> and anchor <a id="keep"></a>.',
+      'Inline HTML <a href="../INTERNAL.md">internal</a> and anchor <a id="keep"></a>.',
       "",
-      "<div><a href=\"../specs/X01.md\">block spec</a></div>",
+      "<div><a href=\"../INTERNAL.md\">block</a></div>",
       "",
-      "[p]: ../PERFORMANCE-EXPERIMENTS.md",
-      "[short]: ../benchmarks/w/RECORDS.md",
+      "[spec]: ../specs/X14/SPEC.md#stage-1",
     ].join("\n");
-
     const site = smallSite({
       "docs/guide/README.md": doc("Guide", md),
-      "docs/ROADMAP.md": doc("Roadmap"),
       "docs/DEVELOPMENT.md": doc("Development"),
-      "docs/PERFORMANCE-EXPERIMENTS.md": doc("Experiments"),
-      "docs/specs/X14-unified-executor/SPEC.md": doc("X14"),
-      "docs/benchmarks/w/RECORDS.md": doc("Records"),
+      "docs/specs/X14/SPEC.md": doc("Spec"),
       "docs/images/graph.png": "png",
-      "vendor/spargebra/PATCHED.md": doc("Patched"),
     });
 
     const page = guide(site);
     for (const out of [page.render, page.export]) {
-      assert.match(out, /Tracked in roadmap item 293 and X14\./);
-      assert.match(out, /Build details live in DEVELOPMENT\.md and `vendor\/spargebra\/PATCHED\.md`\./);
-      assert.match(out, /Styled \*\*spec\*\* \*notes\* and reference plan and short\./);
-      assert.match(out, /Inline HTML roadmap and anchor <a id="keep"><\/a>\./);
-      assert.match(out, /<div>block spec<\/div>/);
-      assert.doesNotMatch(out, /github\.com\/kclejeune\/sparkles\/[^)\s"]+\.md/i);
-      assert.doesNotMatch(out, /^\[(p|short)\]:/m);
+      assert.ok(out.includes("[Build](https://github.com/kclejeune/sparkles/blob/main/docs/DEVELOPMENT.md#installation)"));
+      assert.ok(out.includes("[spec](https://github.com/kclejeune/sparkles/blob/main/docs/specs/X14/SPEC.md#stage-1)"));
+      assert.ok(out.includes("**Private** *notes* and other."));
+      assert.ok(out.includes("Draft and directory."));
+      assert.ok(out.includes('Inline HTML internal and anchor <a id="keep"></a>.'));
+      assert.ok(out.includes("<div>block</div>"));
+      assert.doesNotMatch(out, /plans\/|INTERNAL\.md|^\[spec\]:/m);
     }
     assert.match(page.render, /Nested image: !\[Graph\]\(\.\.\/images\/graph\.png\)\./);
     assert.match(page.export, new RegExp(`Nested image: !\\[Graph\\]\\(${SITE}/docs-assets/images/graph\\.png\\)\\.`));
@@ -387,11 +381,11 @@ describe("link rewriting", () => {
       docsSite.resolveLink("../../BENCHMARKING.md#choosing-a-host", path.join(DOCS_DIR, "benchmarks/writes/README.md")),
       "/benchmarks/methodology/#choosing-a-host",
     );
-    assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), null);
+    assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), "https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md");
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
     assert.match(overview.render, /\[Methodology\]\(\/benchmarks\/methodology\/\)/);
-    assert.doesNotMatch(overview.render, /github\.com\/kclejeune\/sparkles\/[^)\s"]+\.md/i);
+    assert.ok(overview.render.includes("https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md"));
   });
 });
 

@@ -54,12 +54,11 @@ clean file pages it touches count toward its RSS and the kernel can reclaim them
 reads with `pread`, so the file cache does not count toward its RSS. The numeric column
 adds 20.7 MB on disk and 4.3 MB of resident memory to the Sparkles index.
 
-<a id="memory-and-the-speed-it-buys"></a>
-
 ### Memory and the speed it buys
 
-**The decoded-block cache** keeps decompressed index blocks, up to 1 GiB per dataset by
-default (`--cache-mb`). These runs measured the 10.5M suite with four cache sizes. The
+The server shares its decoded-block cache across datasets. The normal budget is
+1 GiB on sufficiently large hosts, or 256 MiB with the small profile. The
+`--cache-mb` option overrides that budget. These runs measured the 10.5M suite with four cache sizes. The
 first three memory columns come from a fresh-server probe that runs all 28 queries once
 and then three rounds of 160 concurrent star joins.
 
@@ -88,17 +87,18 @@ has the runs.
 **The result cache** answers repeated queries from memory, up to 512 MiB per dataset
 (`--result-cache-mb`). It was off in every run on this page.
 
-<a id="streaming-execution"></a>
+#### Streaming execution
 
-**Automatic execution** is the default over HTTP, in the CLI, in Node and in the JVM
-library. Eager execution materializes each operator's result within the query's row and
-memory budgets, and streaming execution returns bounded batches and charges growing
-operator state to the budget, while sorts and some operators still need their full input.
-Automatic execution streams plain scans from an estimated thousand rows, groupings and
-the FILTER EXISTS and NOT EXISTS that a key set answers from an estimated 20,000 input rows,
-and a plan whose eager output would outgrow the memory the query may use while the
-cursor's own state fits. It runs every other plan eagerly, because eager is faster on
-several shapes at 12 threads.
+The [current execution policy](../../querying/README.md#planning-and-execution) normally
+uses a cursor for automatic reads. Eager execution materializes operator results
+within the query budget. Streaming returns bounded batches and charges growing
+operator state to the same budget. Sorts and some other operators still need
+their full input.
+
+The following experiments measured an earlier policy. It selected cursors
+for scans from 1,000 estimated rows, groupings and eligible existence filters
+from 20,000 input rows, and some plans that exceeded the eager memory budget.
+It ran the other plans eagerly.
 
 Each case below is one request to a fresh server process at 10.5M, which reports the
 query's allocation estimate in the native metadata and its peak RSS in `VmHWM`.
@@ -136,8 +136,7 @@ by eager time at 10.5M, where under 1 means streaming is faster
 
 *Measured on Forge (see [Run environment](#run-environment)).*
 
-Small scans stream faster too, which is why automatic execution streams scans from an
-estimated thousand rows. The scans read `foaf:name` with `LIMIT` and `ex:city`, which has
+The measured policy streamed scans from an estimated thousand rows. The scans read `foaf:name` with `LIMIT` and `ex:city`, which has
 20,000 triples. The first table measures the probe binary in one process, and the second
 measures automatic execution over HTTP, each line the median of three rounds of the median
 wall time of 60 TSV requests from curl to a fresh server at 10.5M with one Rayon thread, the
@@ -162,8 +161,6 @@ differences at 1,000 and 5,000 rows.
 | 50,000 rows | 14.007 | 14.004 |
 
 *Measured on forge.*
-
-<a id="batch-kernels-and-disk-spill"></a>
 
 #### Batch kernels and disk spill
 
@@ -194,17 +191,15 @@ of three to five rounds, where under 1 means streaming is faster.
 
 *Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
-Every grouped query streamed faster at every size and thread count, so automatic
-execution streams groupings from an estimated 20,000 input rows, counts over OPTIONAL
-and MINUS included. Joins without a grouping stay eager, because they measured slower or
+Every grouped query streamed faster at every size and thread count, so the measured
+policy streamed groupings from an estimated 20,000 input rows, counts over OPTIONAL
+and MINUS included. Joins without a grouping stayed eager, because they measured slower or
 mixed. The cursor also holds much less. At 10.5M its ledger peaked at 2.2 MB for
 `optional-count` against 19.8 MB eagerly, and 2.6 MB for `distinct-join` against
-102.1 MB. A full sort stays eager by default, because the in-memory cursor sort holds its
+102.1 MB. That policy kept a full sort eager, because the in-memory cursor sort holds its
 whole input with decoded keys, 580 MB in the ledger against 31 MB eagerly.
 
-<a id="charged-distinct-buffers"></a>
-
-#### DISTINCT on charged buffers
+#### Charged DISTINCT buffers
 
 DISTINCT keeps its set in `Charged` buffers, which take their charge from their own
 allocations ([X19](../../specs/X19-charged-buffers/SPEC.md#distinct)). This comparison
@@ -234,9 +229,7 @@ under automatic execution shows no difference. `distinct-obj` and `predicate-sub
 take 4 to 9 µs, below what this harness resolves, and showed no slowdown. See
 [Run environment](#run-environment) for the revisions and sample record.
 
-<a id="automatic-exists"></a>
-
-#### Groupings with EXISTS
+#### Automatic EXISTS
 
 The cursor answers a FILTER EXISTS or NOT EXISTS from a key set
 of its pattern. This comparison of eager and automatic execution ran with one Rayon thread,
@@ -253,7 +246,7 @@ by that of eager execution.
 
 *Measured on a Namespace instance (see [Run environment](#run-environment)).*
 
-At 1.05M `not-exists` and `exists-join` filter fewer than 20,000 estimated rows and stay
+At 1.05M `not-exists` and `exists-join` filter fewer than 20,000 estimated rows and stayed
 eager, so their ratios compare a mode with itself.
 
 Both executors also answer an EXISTS that is a BIND expression or an OPTIONAL condition
@@ -459,8 +452,6 @@ the synthetic suite at 10.5M. Spill on over spill off had server geometric means
 and 0.995 and client geometric means of 1.000 in both runs. No query of 1 ms or more
 changed by more than 1.5%.
 
-<a id="parallel-cursor-filters"></a>
-
 #### Parallel cursor filters
 
 A cursor filter over an index scan reads the scan in morsels
@@ -526,9 +517,7 @@ Most of the cache bytes at `--cache-mb 32` belong to the result cache, which is 
 separately and whose heap stays about 1.2 times the bytes it counts. [Roadmap](../../ROADMAP.md)
 item 88 covers that overhead.
 
-<a id="compression-105m-triples"></a>
-
-### Compression of exports and backups
+### Compression, 10.5M triples
 
 HTTP responses and backups can be compressed. Times are hyperfine means over 5 runs at
 10.5M, including `curl`, and server CPU is the server's user and system time per request.

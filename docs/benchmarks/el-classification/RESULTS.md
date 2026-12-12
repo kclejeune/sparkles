@@ -51,7 +51,7 @@ identifies the outstanding queries.
 ## ORE 2015 DL held-out and final set (item 603 Phase 8)
 
 The sweep recorded all 384 inputs from `ore2015_sample.zip` on a Boat worker
-using a release `el_classify` build. Sparkles used four threads and default
+using a release `el_classify` build of `d8c62b212`. Sparkles used four threads and default
 settings. Each reference received the original functional-style input. Konclude
 used one worker thread and its converted direct hierarchy was transitively
 reduced. The strict comparison checks equivalence and the named-class hierarchy
@@ -103,15 +103,21 @@ See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome
 The [Horn bounds](../../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
 settle an ontology after a bounded run of Tier D falls back. On `forge` the release
 `el_classify` example classified the 384 held-out and final inputs at four threads with
-default settings and a 180-second limit, one input at a time. The Phase 8 table above
-keeps its own figures, which a sweep with both references replaces.
+default settings and a 180-second limit, one input at a time. This coverage
+sweep is separate from the Phase 8 reference comparison.
+The [Horn run](runs/2026-12-09-horn-bounds-konclude-atlas/record.json) identifies
+its final binary by SHA-256 prefix `99dec626`. The [datatype run](runs/2026-12-09-shape-bounds-forge/record.json)
+uses that binary as its 322-input baseline. The [assigned bounds run](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json)
+identifies the guarded baseline as `0e44e211` and the candidate as `ca192c4d`.
+The labels below identify source trees. The records give full binary hashes
+and distinguish sweep builds from final builds.
 
 | Build | Complete | Partial | Timeout | Settled by the bounds | With a module's rows | Inconsistent among them |
 |---|---:|---:|---:|---:|---:|---:|
 | `dc71e3d44`, without the bounds | 266 | 117 | 1 | 0 | 0 | 0 |
-| `d47b5392f` with the bounds | 322 | 61 | 1 | 55 | 21 | 2 |
-| `464ea5551` with the guarded bounds | 335 | 48 | 1 | 68 | 25 | 2 |
-| `18225ae6e` with the assigned picks and the lemmas | 345 | 38 | 1 | 78 | 27 | 3 |
+| `464ea5551` with the bounds | 322 | 61 | 1 | 55 | 21 | 2 |
+| `18225ae6e` with the guarded bounds | 335 | 48 | 1 | 68 | 25 | 2 |
+| `7da47f53c` with the assigned picks and the lemmas | 345 | 38 | 1 | 78 | 27 | 3 |
 
 No input that was complete lost its answer, and the 320 inputs that the first build of
 the bounds completed keep their taxonomy and realization bytes. `ore_ont_1853` completes
@@ -228,7 +234,7 @@ problem whose minimums name their values
 [without its search](../../specs/F24-owl-classification/SPEC.md#the-datatype-checker).
 On `forge` the release `el_classify` example classified the 384 held-out and final
 inputs at four threads with default settings and a 180-second limit, one input at a
-time, against the build of `464ea5551` in the same lane.
+time, against the `464ea5551` baseline identified above.
 
 | Build | Complete | Partial | Timeout | Sweep time |
 |---|---:|---:|---:|---:|
@@ -1362,16 +1368,11 @@ thread against `3e2a34597` and returned identical taxonomy bytes. Both wine abla
 still exhausted the default limit in every combination of one or four threads and
 cautious or eager expansion.
 
-The finite role-state experiment gave the exact named taxonomies against HermiT and
-Konclude for both inputs. Its upper classifications took at most 429,167 DL work units.
-Its lower classifications used only EL rules. Construction and verification took
-place outside those runs. The [work counts and taxonomy comparisons](runs/2026-12-08-rooted-wine-witness/record.json)
-give the eight native configurations, the experimental bounds and the fixture controls.
-The [paired rule counts](runs/2026-12-08-rooted-wine-witness/trace.json) cover the
-counted attempt up to 8,388,608 work units on one cautious thread.
-The [reproduction archive](runs/2026-12-08-rooted-wine-witness/finite-role-experiment.tar.gz)
-contains the input generator, model checks and expected results. Its `projection.md`
-describes the required inputs and the reconstruction.
+The retained [paired rule counts](runs/2026-12-08-rooted-wine-witness/trace.json)
+cover the first counted attempt with a limit of 8,388,608 work units on one
+cautious thread. The comparison record and reproduction archive are unavailable.
+The trace alone cannot verify the reported finite role-state work bounds or
+taxonomy agreement with HermiT and Konclude.
 
 With item 1706's projection, the original `ore_ont_1199`, `ore_ont_8480`,
 `ore_ont_13928` and the pinned `ore_ont_9654` ablation each finish with
@@ -1645,13 +1646,14 @@ base and per-key arms on both worker counts, with merging and equality splitting
 gives HermiT's taxonomy after 3,778,885 conclusions and 303,372 stored clauses in the
 base, per-key and forced factored arms on both worker counts.
 
-## Kept classification reload after a restart
-
-<a id="kept-classification-reload"></a>
+## Kept classification reload
 
 A persistent dataset saves its kept classification to `<store-root>/kept-classification/`
 under version 1 of the binary `SPKCLSF` format so a restart reloads the kept taxonomy,
 provenance, excluded-axiom records and unmapped sample instead of classifying again.
+
+### Kept classification reload after a restart
+
 `crates/sparkles/examples/kept_restart_bench.rs` measured five rounds of cold
 classification against reload after reopening the dataset on `atlas`, running
 on eight classifier threads under a 13 GiB memory scope with no swap and host
@@ -1678,8 +1680,6 @@ holds the host metadata, binary and input hashes and every round's timings.
 
 ## Agreement
 
-<a id="agreement"></a>
-
 The classifier's taxonomies equal ELK 0.6.0's on the Gene Ontology, ChEBI lite and all
 298 ontologies of the ORE 2015 EL classification sample. `scripts/el-oracle.py`
 compared each pair over the same classes and found no class whose node differs, no
@@ -1703,7 +1703,7 @@ The parallel-normalization scaling build gives taxonomies byte for byte equal to
 pre-scaling baseline on GO, ChEBI lite and the 298 ORE ontologies on one and eight
 threads, in two sweeps on `atlas`.
 
-<a id="complete-reasoner"></a>
+### Complete reasoner
 
 HermiT 1.4.5.519, a complete OWL 2 DL reasoner, checked the 36 ORE ontologies where
 either EL reasoner reports axioms it uses in part or possible incompleteness. Its
@@ -1716,7 +1716,7 @@ ELK misses all three, and the classifier derives them. A fourth ontology, where 
 range clashes with a class assertion, is inconsistent for all of them. The tests in
 `crates/sparkles-owl/tests/integration/classify.rs` hold the four cases with HermiT's answers.
 
-<a id="complete-el"></a>
+### Complete EL
 
 The classifier covers OWL 2 EL apart from literals it cannot compare and property chains
 through the top object property, which it uses in part and reports, and it reports no
@@ -1758,7 +1758,7 @@ classifier's direct hierarchy is the transitive reduction of the asserted one.
 
 SNOMED CT is not available to the project and was not used.
 
-<a id="whelk-and-konclude"></a>
+### Whelk and Konclude
 
 Konclude 0.7.0-1138, a complete OWL 2 DL reasoner, gives the classifier's taxonomy on all
 298 ORE ontologies and on ChEBI lite, and finds `ore_ont_6720` inconsistent as the
@@ -1785,14 +1785,15 @@ exceeded the 12 GiB memory cap of the laptop run on `ore_ont_3524`. The
 comparison, the trace of the GO subsumptions and the script that counts entailed
 subsumptions.
 
-## ROBOT workflows
-
-<a id="robot"></a>
+## ROBOT
 
 OBO release pipelines classify with ROBOT's `reason`, `reduce`, `relax` and `materialize`
 commands. `sparkles ontology reason`, `reduce`, `relax` and `materialize` take ROBOT
-1.9.11's options and defaults and chain in one process. ROBOT 1.9.11
-ran each command with its bundled ELK 0.6.0 on GO and ChEBI lite, from the release's
+1.9.11's options and defaults and chain in one process.
+
+### ROBOT workflows
+
+ROBOT 1.9.11 ran each command with its bundled ELK 0.6.0 on GO and ChEBI lite, from the release's
 RDF/XML file to a written functional-style file, and the Sparkles commands ran on the
 same files with their default options. `scripts/elk-compare/ofn-axioms.py --all`
 compared each pair of outputs after expanding prefixed names and sorting the operands of
@@ -1884,8 +1885,6 @@ the host, the binary's checksum and the axiom comparison.
 
 ## File classification
 
-<a id="file-classification"></a>
-
 `sparkles ontology classify FILE` reads a file of one graph into memory without a store,
 and the taxonomy sorts its classes, builds its nodes and looks up a class's node on
 several threads. On forge, five interleaved rounds of the file-path build and of
@@ -1955,12 +1954,14 @@ ran out of memory with five comparisons at once on `atlas` was compared again al
 [run record](runs/2026-11-03-file-classification-forge-62704d5b/record.json) holds every
 time, the binaries' hashes, the environment, the outputs' comparison and these checks.
 
-## The reference reasoners on the benchmark host
-
-<a id="reference-reasoners"></a>
+## Reference reasoners
 
 The classifier, ELK 0.6.0, Konclude 0.7.0-1138, Whelk 1.2.1 and HermiT 1.4.5.519 ran on
-forge, one process at a time under the bench lock. Times are the median classification
+forge, one process at a time under the bench lock.
+
+### The reference reasoners on the benchmark host
+
+Times are the median classification
 in seconds, of five runs in one process on GO and ChEBI lite and three on the ORE
 ontologies, and HermiT ran three times on GO and ChEBI lite and once on each ORE
 ontology. The times exclude reading the file. Konclude starts one process per run, and
@@ -2028,8 +2029,6 @@ the scripts that ran.
 
 ## Against ELK
 
-<a id="against-elk"></a>
-
 ELK 0.6.0 and the scaling-build classifier ran on forge, the benchmark host, which
 the script held under the bench lock for the whole run, so nothing else ran beside it.
 Each process classified GO and ChEBI lite five times and each ORE ontology three times.
@@ -2079,7 +2078,7 @@ ELK's resident memory follows its heap setting more than its live data, as the
 heaps. Its live heap after a full collection is 150 MiB for GO and 688 MiB for ChEBI
 lite there.
 
-<a id="scaling"></a>
+### Scaling
 
 The same run timed the pre-scaling baseline, before roadmap items 644, 645, 648 and
 665, each in its own process just before the newer build's. The newer build is faster on every
@@ -2149,7 +2148,7 @@ and 367 MiB on the same ontologies against counted heaps of 69, 404, 620, 1,085 
 reads those of the open ontology, so the peak resident set above holds one copy of the
 axioms.
 
-<a id="complete-el-cost"></a>
+### Complete EL cost
 
 The rules of item 587 cost little where they have nothing to do. An interleaved A/B on
 forge ran the build the item started from and the item's build, five rounds each on one and eight threads with the bench and heavy locks held
@@ -2176,7 +2175,7 @@ milliseconds of the base.
 | `ore_ont_1559` | 1 | 1,195 | 1,202 | 1.01 |
 | | 8 | 764 | 754 | 0.99 |
 
-<a id="horn-cost"></a>
+### Horn cost
 
 GO's `InverseObjectProperties(part_of has_part)` takes the Horn rules of roadmap item
 603, which give GO's taxonomy the 14 subsumptions that Konclude entails. An interleaved
@@ -2239,9 +2238,7 @@ the compiler partitions the crate. Release builds now compile the crate as one u
 the [next section](#code-layout) describes. ChEBI lite's eight-thread rounds spread from
 411 to 538 ms on every side, which roadmap item 683 follows.
 
-<a id="horn-individuals"></a>
-
-### The Horn rules with individuals
+### Horn individuals
 
 Roadmap item 692 runs the Horn rules on ontologies with individuals, functional data
 properties and top properties, which the rules of item 603 left out, as
@@ -2341,8 +2338,9 @@ The classifier's taxonomy equals HermiT 1.4.5.519's on the 44 files with a refer
 Konclude's on `ore_ont_11311`, `ore_ont_8737` and `ore_ont_16744`, on both thread counts,
 and no run leaves an axiom out. Konclude's taxonomy equals HermiT's on all 44 files. The
 classifier is faster than Konclude on every file in every round on both thread counts. The
-geometric mean of the ratios is 0.087 on one thread and 0.084 on four, and the largest
-ratio is 0.43, for `ore_ont_8737` on one thread. Setting the classifier's internal read
+geometric mean of Sparkles time divided by Konclude time is 0.087 on one thread
+and 0.084 on four. Computing the reciprocal ratios from the [47 raw timings](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json)
+gives speedups of 11.5× and 12.0× respectively. The largest time ratio is 0.43, for `ore_ont_8737` on one thread. Setting the classifier's internal read
 and first-classification timers against Konclude's process wall time from start to exit
 gives a geometric mean ratio of 0.18 on one thread and 0.15 on four, and at most 0.67 on
 `ore_ont_13762`, where both measurements finish within 20 ms. The two large OBO files took 34 and
@@ -2380,8 +2378,6 @@ heap on `ore_ont_8737`. Across the 44 completed files, the geometric mean classi
 latency on `atlas` is 9.48 ms for Sparkles (4T), 9.61 ms for Sparkles (1T), 116.6 ms for
 Konclude (4T), 119.5 ms for Konclude (1T), and 390.6 ms for HermiT (1T) — 40.6× faster than
 HermiT on one thread and 41.2× faster on four threads.
-
-<a id="code-layout"></a>
 
 ### Code layout
 
@@ -2447,9 +2443,7 @@ depend on it start from its metadata and its code generation runs beside theirs.
 of the `el_classify` example after such a change takes about 46 s against 21 s. The
 debug and test builds of `scripts/ci.sh` are unchanged.
 
-<a id="small-files"></a>
-
-### Cold runs of small files
+### Small files
 
 A classification on several threads starts its helper threads only once it needs them.
 The calling thread runs the saturation first. The others start at once when the run has
@@ -2532,8 +2526,6 @@ classes, ran in two chunks instead of eight and took 5.5 ms on eight threads aga
 chunks of 1,024 classes. `ore_ont_16680`, the longest of the six, takes 2.6 s on eight
 threads on every build.
 
-<a id="saturation-memory"></a>
-
 ### Saturation memory
 
 `ore_ont_8737` of the ORE 2015 DL sample has 136,612 classes and 2.5 million existential
@@ -2567,9 +2559,7 @@ item 721. Three other ways to bound the waiting
 messages measured no better and are in
 [PERFORMANCE-EXPERIMENTS.md](../../PERFORMANCE-EXPERIMENTS.md).
 
-<a id="helper-starts"></a>
-
-### Helper starts, one-thread congestion and layout
+### Helper starts
 
 A process's first helper threads take much longer to start than later ones, whose stacks
 it keeps. A saturation of fewer than 4,096 roots on several threads therefore waits 0.5
@@ -3006,9 +2996,7 @@ tier. On one thread the base passed the 900 s timeout on `ore_ont_9663`, whose a
 the item's build equals both builds' answer on eight threads. Neither build answered on
 `ore_ont_7192` within the sweep's limits, and the reader refuses `ore_ont_9881`.
 
-<a id="conjunctions-with-an-individual"></a>
-
-### Conjunctions that hold an individual
+### Conjunctions with an individual
 
 Roadmap item 869 makes R3 and R5 of the Horn rules at a context with an instance send an
 individual what the conjunction of its successor holds, where they made a context for the
@@ -3297,9 +3285,7 @@ On one thread 57 files of the development set change their conclusions. Of them 
 derive fewer, `ore_ont_8941` 34,142 against 180,033, and 5 derive up to 0.6% more. GO,
 ChEBI lite and the EL files derive the same.
 
-<a id="reduced-automata"></a>
-
-### Reduced automata of the Horn rules
+### Reduced automata
 
 Roadmap item 693 reduces each automaton before a run with the Horn rules unfolds a
 universal or a negative existential restriction by it, as
@@ -3833,8 +3819,6 @@ incurs the extra time outside the final saturation even with unchanged
 automata. Item 1090 follows the disjunctive attempt. The four Atlas rounds
 qualify this build separately from the six forge rounds of the reduced
 automata.
-
-<a id="products-of-the-disjunctive-attempt"></a>
 
 ### Products of the disjunctive attempt
 
@@ -4744,18 +4728,18 @@ The table below preserves the execution host, Boat worker identifier, build tool
 | [File classification](#file-classification) | `forge` and `atlas` | Store path `c9b6ebff` vs file path `62704d5b`; parallel taxonomy `e196d28b` | GO, ChEBI lite, 298 ORE EL (904 syntax/error parity files) | [record.json](runs/2026-11-03-file-classification-forge-62704d5b/record.json) |
 | [Reference reasoners & Against ELK](#the-reference-reasoners-on-the-benchmark-host) | `forge` (bench lock) | Scaling `65a7591d` vs `790cffae`; earlier `80644aec`, `8e73284a`, `aa0a41a6`; ELK 0.6.0, Konclude 0.7.0-1138, Whelk 1.2.1, HermiT 1.4.5.519 | GO `2026-07-26`, ChEBI lite 256, largest ORE 2015 EL ontologies | [el-scaling](runs/2026-11-03-el-scaling-forge-65a7591d/record.json), [reasoners](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json), [el-speed](runs/2026-11-03-el-speed-forge-80644aec/record.json), [go-chebi](runs/2026-11-02-go-chebi-forge-8e73284a/record.json), [elk](runs/2026-11-02-elk-forge-aa0a41a6/record.json) |
 | [Classification time and memory](#classification-time-and-memory) | `forge` (bench and heavy locks); Namespace 4T (`--heap`) | Heap-counted `82d64aed`; item 587 `c9b6ebff` vs `c4df06fe`; item 693 Horn `17d04145` vs `320d4708` | GO, ChEBI lite, ORE 2015 EL and DL Uberon files | [el-complete](runs/2026-11-03-el-complete-forge-c4df06fe/record.json), [horn-cost](runs/2026-11-03-horn-cost-forge-320d4708/record.json), [horn-603](runs/2026-11-03-horn-forge-8966216c/record.json) |
-| [Horn rules with individuals & vs Konclude](#the-horn-rules-with-individuals) | `atlas` (13 GiB scope, benchmark and heavy locks) | Item 692 A/B; Konclude comparison `a599af6a` vs Konclude 0.7.0-1138; matched HermiT 1.4.5.519 (`-Xms1g -Xmx10g`) | 47 ORE 2015 DL Horn-with-individuals files, 300 generated Horn cases (seed 692) | [horn-individuals](runs/2026-11-10-horn-individuals-atlas-0f944b5c/record.json), [horn-konclude](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json), [horn-hermit](runs/2026-12-07-horn-hermit-atlas/record.json) |
+| [Horn rules with individuals & vs Konclude](#horn-individuals) | `atlas` (13 GiB scope, benchmark and heavy locks) | Item 692 A/B; Konclude comparison `a599af6a` vs Konclude 0.7.0-1138; matched HermiT 1.4.5.519 (`-Xms1g -Xmx10g`) | 47 ORE 2015 DL Horn-with-individuals files, 300 generated Horn cases (seed 692) | [horn-individuals](runs/2026-11-10-horn-individuals-atlas-0f944b5c/record.json), [horn-konclude](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json), [horn-hermit](runs/2026-12-07-horn-hermit-atlas/record.json) |
 | [Code layout](#code-layout) | `forge` (gate and screen) and `atlas` (instructions and compile times) | Base `aa1b4502` (4 CGUs) vs `f93ad3cb` (1 CGU); reference builds `3acec7c2` and `3bc10115` | GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, 12 small ORE DL files | [record.json](runs/2026-11-04-el-layout-forge-f93ad3cb/record.json) |
-| [Cold runs of small files & Saturation memory](#cold-runs-of-small-files) | `forge` (small files), `atlas` (`ore_ont_8737`, 13 GiB scope) | Base `ddfd453a` vs initial candidate `6b4c8e87` and final commit `47c13a51` | 12 small ORE 2015 DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_8737` | [record.json](runs/2026-11-04-el-small-files-forge-47c13a51/record.json) |
-| [Helper starts, one-thread congestion & layout](#helper-starts-one-thread-congestion-and-layout) | `atlas` (no swap, pinned P-cores) | Base `dbac7667`, candidate `5dca16bd`, earlier candidate `70a5234c` | 12 small ORE DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_7914`, `ore_ont_8737` | [record.json](runs/2026-11-10-el-cost-atlas-5dca16bd/record.json) |
+| [Cold runs of small files & Saturation memory](#small-files) | `forge` (small files), `atlas` (`ore_ont_8737`, 13 GiB scope) | Base `ddfd453a` vs initial candidate `6b4c8e87` and final commit `47c13a51` | 12 small ORE 2015 DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_8737` | [record.json](runs/2026-11-04-el-small-files-forge-47c13a51/record.json) |
+| [Helper starts, one-thread congestion & layout](#helper-starts) | `atlas` (no swap, pinned P-cores) | Base `dbac7667`, candidate `5dca16bd`, earlier candidate `70a5234c` | 12 small ORE DL files, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, `ore_ont_7914`, `ore_ont_8737` | [record.json](runs/2026-11-10-el-cost-atlas-5dca16bd/record.json) |
 | [Link products in runs](#link-products-in-runs) | `atlas` (13 GiB scope, no swap) | Base `321508fe`, `a` (`181e9c95`), `b` (`fb894c98`), landed `b3` (`bd924609`) | `ore_ont_8737`, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482`, Konclude 0.7.0-1138 | [record.json](runs/2026-11-10-el-threads-atlas-bd924609/record.json) |
 | [One copy of each run](#one-copy-of-each-run) | `atlas` (13 GiB scope, no swap) | Base `3a1b9b04`, candidate `1da472f2`, reverted table `79b0c707` | `ore_ont_8737`, GO, ChEBI lite, `ore_ont_3836`, `ore_ont_13482` | [record.json](runs/2026-11-14-el-messages-atlas-1da472f2/record.json) |
 | [Symmetric transitive properties](#symmetric-transitive-properties-with-the-horn-rules) | `atlas` | Item 962 build vs base; reviewed build `2fb430aa` (GO/ChEBI 6 rounds) | `ore_ont_8737`, `ore_ont_16744`, GO, ChEBI lite, ORE 2015 DL dev | [record.json](runs/2026-11-14-horn-symmetric-atlas-78010ca4/record.json) |
 | [Dominated successors and least unions](#dominated-successors-and-least-unions) | `atlas` and laptop (parity sweep) | Base `a22f6a35` vs items 710/969 `a370d073`; parity baseline `efca1c26` | Generated `g04281`/`g15813`, GO, ChEBI lite, ORE 2015 EL/DL | [record.json](runs/2026-11-15-horn-dominance-atlas-a370d073/record.json) |
 | [Bound on the disjunctive attempt](#a-bound-on-the-disjunctive-attempt) | `atlas`, `wally` (Intel Core i7-12800H), laptop | Base `a370d073` vs item 990 build | 12 ORE DL dev files, Uberon files, `ore_ont_3215`, ORE EL/DL | [record.json](runs/2026-11-15-disjunctive-bound-atlas-0decd1de/record.json) |
-| [Conjunctions that hold an individual](#conjunctions-that-hold-an-individual) | `atlas` and laptop | Base `e2709fb7` vs item 869 `3d2d4032` | Assertion-heavy ORE DL files, anonymous-individual files, Uberon, GO, ChEBI lite | [record.json](runs/2026-11-16-horn-nominal-successors-atlas-3d2d4032/record.json) |
+| [Conjunctions that hold an individual](#conjunctions-with-an-individual) | `atlas` and laptop | Base `e2709fb7` vs item 869 `3d2d4032` | Assertion-heavy ORE DL files, anonymous-individual files, Uberon, GO, ChEBI lite | [record.json](runs/2026-11-16-horn-nominal-successors-atlas-3d2d4032/record.json) |
 | [Assertions under a range](#assertions-under-a-range) | `atlas` and laptop | Base `7506edf5` vs items 1025/1026 `c748d5d5`; item 1025 alone `07820015`; pre-item-869 `be684ce5` | Assertion-heavy ORE DL files, 7 changed dev files, Uberon, GO, ChEBI lite | [record.json](runs/2026-11-17-horn-range-successors-atlas-c748d5d5/record.json) |
-| [Reduced automata of the Horn rules](#reduced-automata-of-the-horn-rules) | `forge` and laptop | Base `7e272f4d` vs reductions `7d064abd` (levels 0, 2, 3) | GO, ChEBI lite, 15 ORE 2015 DL dev files | [record.json](runs/2026-11-17-horn-automata-forge-7d064abd/record.json) |
+| [Reduced automata of the Horn rules](#reduced-automata) | `forge` and laptop | Base `7e272f4d` vs reductions `7d064abd` (levels 0, 2, 3) | GO, ChEBI lite, 15 ORE 2015 DL dev files | [record.json](runs/2026-11-17-horn-automata-forge-7d064abd/record.json) |
 | [Guarded Horn rules & Default Uberon attempt](#guarded-horn-rules-with-individuals) | `atlas` (built on `stanley`, Rust 1.99.1; Uberon control built on `wally`) | Guarded Horn `8b311a59` vs `48344bca`; correctness & witness diagnostic `c1619c37`; Uberon control `eda22fce` vs `48344bca` | Assertion-heavy ORE DL files, GO, Uberon, 906 + 369 + 968 witness/generated cases | [guarded Horn](runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json), [witness](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) |
 | [Realness in the Horn rules](#realness-in-the-horn-rules-with-individuals) | Boat `bx_zx96ejd8` (8 vCPU AMD EPYC, 16 GB RAM) | Base `e45808db`, pre-fix `9d15a0b5`, initial candidate `86223126`, final `1d82d008`, Rust 1.99.1, Boxington 1.29.1 | 4 Phenoscape files, 207 ORE DL dev, 600 + 300 generated Horn cases, 1,350 fixtures | [realness](runs/2026-11-29-horn-realness-boat-1d82d008/record.json), [review](runs/2026-11-29-horn-realness-review-boat/record.json) |
 | [Subsumers in the Horn rules](#subsumers-in-the-horn-rules-with-individuals) | Boat `bx_8s6zyqwr` (8 vCPU AMD EPYC, 16 GiB RAM) | Base `99691a71` vs item 1620 candidate (levels 4–8), Rust 1.99.1, Boxington 1.29.1 | 4 Phenoscape files, 207 ORE DL dev (`ore_ont_7192` hash `116564162182aa0f`), 900 generated Horn cases, 3,875 fixture files | [record.json](runs/2026-11-29-horn-subsumers-boat/record.json) |

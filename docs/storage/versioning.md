@@ -19,9 +19,15 @@ Every committed write in Sparkles advances a gap-free commit sequence, keeping h
 
 Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery accept point-in-time `AS OF` selectors (`?at=commit:N`, `time:…`, or `snapshot:NAME`), alongside Memento headers and `Accept-Datetime` on Graph Store routes. The CLI supports `--at` on `query`, `dump`, and `clone`.
 
+In a fresh directory, pin the first version before adding a second title. The
+historical query returns one triple and the current query returns two.
+
 ```sh
-sparkles query --loc ./data/org --at commit:42 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
-sparkles snapshot create --loc ./data/org release-2026
+sparkles update --loc ./books-history 'INSERT DATA { <urn:a> <urn:title> "A book" }'
+sparkles snapshot create --loc ./books-history first
+sparkles update --loc ./books-history 'INSERT DATA { <urn:b> <urn:title> "Another" }'
+sparkles query --loc ./books-history --at snapshot:first 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+sparkles query --loc ./books-history 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
 Named snapshots pin commits across compaction with optional expiry, schedules, and materialization. Retention windows keep recent commits readable within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). Historical states reconstruct from sparse WAL anchors (or expiry-ordered in-memory windows), branch timestamp reads inherit parent history strictly before the fork timestamp, and pruned metadata returns `HistoryGone`. In Rust, `Dataset::history()` prepares historical snapshots under memory, cancellation, and deadline limits.
@@ -53,7 +59,7 @@ Branches provide git-like isolated workspaces over the quad store ([F09](../spec
 |---|---|
 | Zero-copy isolation | Persistent branches fork from any readable commit and share base index files until compacted, writing only a few kilobytes. Each branch keeps independent commits, history, snapshots, write guards, and locks (`?branch=`, `/{ds}@{branch}/…`, `--branch`) with stable blank-node labels. |
 | Three-way merges and replays | Computes merge bases for fast-forward or three-way quad merges with cell- or subject-level conflict reports (`base`, `ours`, `theirs`), resolution policies, squashes, commit replays, exempt predicates, dry runs, and validation. Reverts and cherry-picks run as single-commit merges. |
-| Administration and governance | Managed via `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch|merge`, and the UI. Protected branches enforce pinned SHACL, ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus editor/reviewer/approver [change requests](../API.md#change-requests). |
+| Administration and governance | Managed via `/$/branches`, `/$/merge`, `/$/revert`, `/$/cherry-pick`, `sparkles branch`, `sparkles merge`, and the UI. Protected branches enforce pinned SHACL, ShEx, diagnostic, and query [gate suites](../API.md#required-gate-suites) plus editor/reviewer/approver [change requests](../API.md#change-requests). |
 
 ![A dataset page listing its branches above a commit history graph that includes a merge](../images/branches.png)
 

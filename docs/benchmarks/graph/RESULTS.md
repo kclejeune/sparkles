@@ -87,9 +87,7 @@ A, B, B, A rounds: four rounds of 20 requests per query with all weights 1 (one 
 three for the five cheapest paths), and two rounds of five with weights 1 to 100 (one
 round of three for the five cheapest paths). See [Run environment](#run-environment).*
 
-<a id="graph-algorithm-polling"></a>
-
-### Graph algorithms
+### Graph algorithm polling
 
 The ignored `polling_cost` test of `tests/graph_algorithms_scale.rs` runs each algorithm
 on a random graph with 1,000,000 nodes and 5,000,000 edges, pinned to four cores, under a

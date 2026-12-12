@@ -26,7 +26,8 @@ const barHeight = 9;
 const svgHeight = chart.bars.length * rowHeight;
 const gradId = `sp-bar-grad-${chart.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 const ariaDesc = chart.bars.map((b) => `${b.label}: ${b.display}`).join("; ");
-const badgeTone = chart.badgeTone ?? "brand";
+const tied = chart.badge?.startsWith("Tie with ");
+const badgeTone = tied ? "neutral" : (chart.badgeTone ?? "brand");
 const isWide = wide || chart.bars.length >= 7;
 ---
 
@@ -77,7 +78,7 @@ const isWide = wide || chart.bars.length >= 7;
           <span
             class:list={[
               "truncate text-xs leading-none",
-              bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
+              !tied && bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
             ]}
           >
             {bar.label}
@@ -133,8 +134,8 @@ const isWide = wide || chart.bars.length >= 7;
                 height={barHeight}
                 rx={barHeight / 2}
                 ry={barHeight / 2}
-                fill={bar.highlight ? `url(#${gradId})` : undefined}
-                class:list={["sp-bar-fill", bar.highlight ? "sp-bar-featured" : "sp-bar-peer"]}
+                fill={!tied && bar.highlight ? `url(#${gradId})` : undefined}
+                class:list={["sp-bar-fill", !tied && bar.highlight ? "sp-bar-featured" : "sp-bar-peer"]}
               />
             </g>
           );
@@ -147,7 +148,7 @@ const isWide = wide || chart.bars.length >= 7;
         <div
           class:list={[
             "flex items-center justify-end font-mono text-xs tabular-nums whitespace-nowrap",
-            bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
+            !tied && bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
           ]}
           style={`height: ${rowHeight}px;`}
         >

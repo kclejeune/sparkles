@@ -36,7 +36,8 @@ automatic federated `SERVICE` bound-join pushdown, disk-spilling streaming execu
 sets, worst-case-optimal Leapfrog Triejoin, range and band inequality joins and factorized
 aggregation.
 
-[Standards conformance](querying/README.md#standards-conformance) pairs the W3C suites with
+[Standards conformance](querying/README.md#standards-conformance) lists the SPARQL and SHACL suites,
+ShEx validation coverage and GeoSPARQL exceptions. Sparkles checks query results with
 a reference algebra evaluator and differential checks. The querying guides also cover
 [command-line tools](querying/formats-and-tooling.md#command-line), local
 [update previews](USAGE.md#previewing-a-write),
@@ -79,8 +80,10 @@ The native [OWL 2 ontology API and classifier](reasoning/owl-classification.md#o
 reads, edits and classifies OWL 2 EL, Horn-SHIQ and bounded counting DL ontologies,
 including DL-safe SWRL `DLSafeRule` axioms parsed from functional-style syntax, RDF/XML,
 Turtle, OWL/XML and JSON.
-When a Horn-SHIQ run exceeds its memory budget, it retries with deferred automaton states before falling back to OWL 2 EL. It checks large datatype components on demand. Checked models and proofs can establish class and instance answers for enumerated fillers with counting, and Horn countermodels with bounded locality can certify finite unions with qualified counts. Horn lower and upper bounds with coalesced inverse-aware picks and a native SROIQ(D) tableau settle ontologies after a bounded disjunctive run falls back, covering nominals, assertions, disjointness groups and qualified cardinalities across open-class modules and full-ontology realization. The ontology API supports the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
-Validation covers [SHACL 1.2](reasoning/validation.md#shacl),
+The [classification report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
+distinguishes the axioms handled from the whole input. Strict mode rejects incomplete results.
+The ontology API supports the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
+Validation supports the [documented subset](CAPABILITIES.md#compatibility-boundaries) of [SHACL 1.2](reasoning/validation.md#shacl),
 [ShEx 2.2](reasoning/validation.md#shex), combined write guards and
 [schema discovery with drafted shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes).
 
@@ -136,7 +139,7 @@ write changes as previewed commits.
 Applications embed the engine directly through
 [Rust, Python, JVM (Apache Jena) and Node.js bindings](integrations/README.md#libraries-and-bindings)
 or connect over HTTP through the native Rust and TypeScript clients. The integration guide
-documents Jena compatibility and API parity across bindings.
+covers Jena ARQ fallback, transaction boundaries and differences between bindings.
 
 ### Deployment and operations
 
@@ -144,9 +147,9 @@ Sparkles deploys as a single binary through
 [NixOS, Docker or Kubernetes (Helm)](operations/README.md#deployment) with layered settings,
 shared memory budgets and outbound notifications. The
 [metrics parity contract](specs/C01-observability-and-budgets.md#metrics-parity) spans JSON,
-Prometheus and OTLP, alongside [incremental encrypted backups](operations/README.md#backups),
+Prometheus and OTLP, alongside [optionally encrypted incremental backups](operations/README.md#backups),
 single-dataset asynchronous read replicas on `main`, integrity checks, format migration and
-degraded-safe dataset startup.
+degraded-safe dataset startup. Live data files require host storage encryption.
 
 ## Status, compatibility and gaps
 

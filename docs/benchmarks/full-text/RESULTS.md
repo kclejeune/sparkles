@@ -41,9 +41,7 @@ QLever's lead on `common-count` at 10.5M, which counts 49,837 hits, is within 10
 highlight form returns plain literals in QLever and marked words in Sparkles and Jena.
 Index build times and sizes are under [Index builds](../loading/RESULTS.md#index-builds).
 
-<a id="full-text-index-and-observability-105m-triples"></a>
-
-### Full-text index and observability
+### Full-text index and observability, 10.5M triples
 
 The full-text index commits staged documents when a text query needs them, on a tick of
 about one second, or when about 16,000 changes are staged. It syncs to disk at most once a

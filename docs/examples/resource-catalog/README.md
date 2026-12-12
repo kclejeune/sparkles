@@ -1,7 +1,12 @@
 # Curated resource catalog records
 
 These catalog documents register public RDF releases by URL, version and SHA-256.
-Use a catalog administrator account and a running Sparkles server.
+Work from `docs/examples/resource-catalog` with `SPARKLES_SERVER` set to the server URL.
+Use a catalog administrator with write access to an existing disposable dataset
+named `example-dataset`. Registration adds catalog records. Loading replaces
+`urn:example:dcat`, `urn:example:prov` and `urn:example:skos` in that dataset.
+
+Register the records and check the plan before loading.
 
 ```sh
 sparkles source add --server "$SPARKLES_SERVER" skos.json
@@ -10,11 +15,21 @@ sparkles source add --server "$SPARKLES_SERVER" dcat.json
 sparkles source add --server "$SPARKLES_SERVER" w3c-vocabularies.json
 sparkles source recipe --server "$SPARKLES_SERVER" w3c-vocabularies 1 > w3c-recipe.json
 sparkles source plan --server "$SPARKLES_SERVER" w3c-recipe.json
-sparkles source load --server "$SPARKLES_SERVER" example-dataset w3c-recipe.json
 ```
 
-The target dataset must exist. The last command replaces the three named graphs listed
-in the recipe. To install a vocabulary's named graph and namespaces directly, register
+If the plan names those three graphs, load the recipe and verify that each graph
+has triples.
+
+```sh
+sparkles source load --server "$SPARKLES_SERVER" example-dataset w3c-recipe.json
+sparkles query --server "$SPARKLES_SERVER" --dataset example-dataset \
+  'SELECT ?g (COUNT(*) AS ?n) WHERE {
+    VALUES ?g { <urn:example:dcat> <urn:example:prov> <urn:example:skos> }
+    GRAPH ?g { ?s ?p ?o }
+  } GROUP BY ?g'
+```
+
+To install a vocabulary's named graph and namespaces directly, register
 its record and run `sparkles source bundle example-dataset skos 2009`. The files
 [qudt.json](qudt.json) and [schema.json](schema.json) register QUDT and Schema.org releases.
 

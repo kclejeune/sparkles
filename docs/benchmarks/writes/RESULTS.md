@@ -107,7 +107,7 @@ enabled, the tip recorded 198,000 fences and every fence held one commit.
 
 ### Serial writes with reader work
 
-A bounded write assessment keeps the durability distinction explicit. At 10.5M triples,
+The [bounded assessment](../2026-10-25-durable-write-assessment-forge.json) used `4f2e1633` before write-through fences. At 10.5M triples,
 two process medians for literal inserts are 1.254 and 1.167 ms for Sparkles, against 0.625
 and 0.594 ms for unsynced Oxigraph. Direct synchronization averages about 0.25 ms in these
 Sparkles processes. The remaining serial difference does not justify changing
@@ -160,8 +160,6 @@ ordinary writer does. These serial runs send 5,000 single-triple commits.
 The churn and mixed modes of `scripts/bench.sh` measured within 3% between the two writers
 in the same session.
 
-<a id="group-commit-on-indexed-datasets-on-forge"></a>
-
 ### Group commit on indexed datasets
 
 Datasets with a full-text, spatial or embedding index also group their commits. These runs
@@ -173,6 +171,8 @@ five blocks of four processes in the order ordinary, grouped, grouped, ordinary,
 scenario has ten processes per setting. Every process started from a fresh copy of the
 seed store, checked every acknowledgement and the index answers, and reopened cold to
 check them again.
+
+#### Group commit on indexed datasets on forge
 
 Every gate is met on `forge`. The initial campaigns met 35 of 36 serial checks, all six
 throughput gates, all ten memory gates and three of the four reader gates. The p90 of
@@ -474,9 +474,7 @@ ordinary, grouped, grouped and ordinary cancels a linear drift but not what the 
 process wrote. The embedding cell has no reader gate, and its worker called a
 deterministic local provider.
 
-<a id="bounded-full-text-checkpoint-on-forge"></a>
-
-### Full-text checkpoint
+### Bounded full-text checkpoint on forge
 
 The full-text index checkpoints in the background. A checkpoint synchronizes only the
 files written since its last pass, from eight threads so that ext4 commits them together,
@@ -540,9 +538,7 @@ Readers keep their scheduled rate and see advancing snapshots throughout, so the
 show reads proceeding under write load rather than saturated query throughput. The
 100-quad runs at 1.05M last 41–67 ms and are short-burst observations.
 
-<a id="http-write-snapshot"></a>
-
-### Write throughput with one client
+### HTTP write snapshot
 
 One client sends requests to a server on one logical CPU, starting from a compacted
 1.05M store. Throughput counts effective changes, so it is not interchangeable with
@@ -619,9 +615,7 @@ changed throughput from 239 to 217 q/s, against QLever's 85 q/s on its changed s
 *Measured on Forge; commit revisions, dates and the 1.05M and 10.5M changed-store suite
 records appear in [Run environment](#run-environment).*
 
-<a id="automatic-compaction-105m-triples"></a>
-
-### Automatic compaction
+### Automatic compaction, 10.5M triples
 
 This test sends 50,000 single-triple commits, 35,000 inserts and 15,000 deletes, to the
 1.05M store, each as its own HTTP request.
@@ -642,9 +636,7 @@ compaction does not slow the writes around it.
 *Measured on the development laptop with other builds running, at a load average of about
 38 on 16 cores, so the tails are noisy.*
 
-<a id="other-measurements"></a>
-
-### Validation on writes
+### Other measurements
 
 Write-time validation checks only the focus nodes a write can affect. On 1.05M quads,
 single-triple HTTP inserts take about the same time with validation off, in `warn` mode
@@ -658,8 +650,6 @@ incremental validation rather than a latency difference between modes.
 | SHACL, write of a person, 10,000-change delta | 9.28 ± 2.06 | 8.90 ± 2.55 | 11.02 ± 2.49 | 488 to 489 |
 | ShEx, plain write, no delta | 10.02 ± 2.25 | 10.63 ± 2.28 | 10.13 ± 2.26 | 1,091 to 1,432 |
 | ShEx, write of a person, 10,000-change delta | 8.33 ± 2.84 | 11.37 ± 1.77 | 10.23 ± 2.69 | 1,046 to 1,398 |
-
-<a id="spatial-index-commit-cost"></a>
 
 ### Spatial index commit cost
 
@@ -700,9 +690,7 @@ about half of `imbl`'s time. Worker, toolchain and run-record details appear in
 [Run environment](#run-environment), and item 1246 of the [roadmap](../../ROADMAP.md)
 times the slower cases on an Intel host.
 
-<a id="branches-and-merges-105m-triples"></a>
-
-### Branches and merges
+### Branches and merges, 10.5M triples
 
 A release build served the 10.5M data. Each figure is one request's `time_total`, except
 the queries, which are medians of 15 interleaved requests.
@@ -723,9 +711,7 @@ A new branch writes about 1.4 KB of files and takes about 70 KB on disk once its
 log opens, because it shares its upstream's index files until it compacts. A query on the
 branch reads the same cached blocks as `main` and takes as long.
 
-<a id="point-in-time-reads-105m-triples"></a>
-
-### Point-in-time reads
+### Point-in-time reads, 10.5M triples
 
 A 1,000,000-triple base takes 50,000 single-quad commits in one generation, with history
 retention covering every commit. Request times exclude process startup, and repeated rows
@@ -766,9 +752,7 @@ approximate.*
 Grouping costs about 1.2 µs per change on top of the diff, and it grows with the changes
 rather than with the dataset.
 
-<a id="backup-repositories-105m-triples"></a>
-
-### Backup repositories
+### Backup repositories, 10.5M triples
 
 `mise run bench:backup` ran against the 10.5M database (299.8 MB) with a warm page cache
 and an `fs` repository on the same ext4 file system. Each figure is the median and range

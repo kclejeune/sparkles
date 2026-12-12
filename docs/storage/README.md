@@ -1,5 +1,5 @@
 ---
-description: Compressed columnar permutation indexes, MVCC write-ahead log and group commit, online compaction, encryption at rest, quotas, and bulk loading.
+description: Compressed columnar permutation indexes, MVCC write-ahead log and group commit, online compaction, optional backup and spill encryption, quotas, and bulk loading.
 ---
 
 # Storage and history

@@ -20,7 +20,7 @@ flowchart TD
 
 | Area | Capabilities |
 |---|---|
-| Scoped tool profiles | `--profile` / `--mcp-profile` selects `explore`, `memory`, or `admin` subsets across schemas, bounded SPARQL, plans, paths, hybrid/semantic search (`search_semantic`), `ask`, validation, graph algorithms, GraphQL, OWL 2, stored queries, and catalog tools ([API.md](../API.md#tool-profiles)). |
+| Scoped tool profiles | `--profile` / `--mcp-profile` defaults to `all`. Choose `explore`, `memory` or `admin` to limit tools across schemas, bounded SPARQL, plans, paths, hybrid/semantic search (`search_semantic`), `ask`, validation, graph algorithms, GraphQL, OWL 2, stored queries, and catalog tools ([API.md](../API.md#tool-profiles)). |
 | Grounding and OAuth | `check_query`, `similar_queries`, `link_entities`, and `recall` run bounded verification with `SERVICE` disabled. HTTP runs as the authenticated caller; OAuth 2.1 publishes RFC 9728 metadata and enforces sign-in with `--mcp-require-auth` ([USAGE.md](../USAGE.md#connecting-with-oauth)). |
 | Writes and approval queues | Write tools require opt-in flags and write grants, reject `LOAD`, enforce guards, and support `dryRun`, `ifHead`, and RDF Patch. Setting `sparqlUpdates: "review"` in `memory.json` routes `main` updates to `proposals.{agent}.updates` approval queues. |
 | Scratch branches and handoff | Branch tools create, preview-merge, delete, and hand off workspaces to up to 16 reviewer principals via `PATCH /$/branches/{ds}/{name}`. Idle scratch branches expire under `--mcp-scratch-branch-ttl` or `memory.scratchBranches.ttl` unless marked `keep: true`. |
@@ -28,7 +28,7 @@ flowchart TD
 
 ## Questions in plain language
 
-`sparkles ask`, `POST /{ds}/ask`, MCP `ask`, and the web UI [Ask thread](#the-ask-thread) turn natural-language questions into schema-checked SPARQL queries ([C18](../specs/C18-natural-language-questions-and-ingest/README.md), [API.md](../API.md#natural-language-questions)). On DBpedia's billion-quad graph, an Ask finishes in roughly two seconds under 512 MiB of anonymous memory.
+`sparkles ask`, `POST /{ds}/ask`, MCP `ask`, and the web UI [Ask thread](#the-ask-thread) turn natural-language questions into schema-checked SPARQL queries ([C18](../specs/C18-natural-language-questions-and-ingest/README.md), [API.md](../API.md#natural-language-questions)). [End-to-end measurements](../benchmarks/natural-language/RESULTS.md) include provider latency, which varies with the model and request.
 
 ![Ask verification and repair flow: LLM Draft turns a question and grounded schema into candidate SPARQL, crosses the verification gate running check_query, why_empty diagnostics, and grant and budget checks with a repair loop on failure, and executes on a commit-pinned read-only snapshot to return cited answers](../images/ask-verify-repair.svg)
 
@@ -52,12 +52,43 @@ The web UI embeds one Ask thread at `/ui/ask` and as a `Shift+A` drawer beside a
 
 Setting `RUST_LOG=warn,sparkles::ask::profile=debug` emits bounded JSON stage timings (grounding, schema, linking, community recall, checking, execution, embeddings, vector search) with inclusive nanoseconds and outcome categories, never logging questions, IRIs, prompts, or error text ([ENVIRONMENT.md](../ENVIRONMENT.md#logging-and-opentelemetry)).
 
+In the [second provider study](../benchmarks/natural-language/RESULTS.md#ask-on-the-cheapest-models)
+at `ace00e4b`, Opus 5.5 answered 114 of 150 held-out questions correctly and
+GPT-6 Luna answered 101. Excluding seven possible overlaps gave 110 and 96 of
+143 respectively. Mean cost per question was $0.060 and $0.0019.
+
 ## Agent memory
+
+After the [books quickstart](../GETTING-STARTED.md#quickstart), stop the server
+to release the store. This local example records a title in a separate source
+graph and recalls its citation without a model or API key.
+
+```sh
+cat > fact.json <<'EOF'
+{
+  "source": {"iri": "urn:catalog"},
+  "facts": [{
+    "s": "<https://example.org/book>",
+    "p": "<https://example.org/title>",
+    "o": "\"A book\"",
+    "quote": "Title: A book"
+  }]
+}
+EOF
+sparkles memory assert --loc ./books --file fact.json
+sparkles memory recall --loc ./books --seed https://example.org/book --json
+```
+
+Follow the fact's `citation` to its entry in `citations`. The new entry names
+`urn:catalog` as its source and includes the quote “Title: A book”. The original
+default-graph triple has a separate citation. The response identifies the commit.
+For [HTTP MCP](../USAGE.md#over-http), select the `memory` profile, enable
+`--mcp-allow-update` and give the caller [write grants](../USAGE.md#agent-memory-grants).
 
 | Workflow | Mechanism | Reference |
 |---|---|---|
 | Cited fact writes and review | `assert_facts` and `POST /{ds}/facts` store one named graph per source/session with RDF 1.2 PROV-O reifiers, quotes, idempotency, and supersession. `memory.json` separates unreviewed facts from `reviewedOnly` Ask. | [API.md](../API.md#memory-writes) |
-| Coding-agent sync and briefs | `sparkles memory import|sync|setup` ingests Claude Code, Codex, Gemini CLI, Cursor, and Copilot files and optional session episodes with redaction and line-span quotes. `sparkles memory brief` outputs ranked, cited briefs. | [USAGE.md](../USAGE.md#agent-memory) |
+| Coding-agent sync and briefs | The `import`, `sync` and `setup` subcommands of `sparkles memory` support Claude Code, Codex, Gemini CLI, Cursor, and Copilot files and optional session episodes with redaction and line-span quotes. `sparkles memory brief` outputs ranked, cited briefs. | [USAGE.md](../USAGE.md#agent-memory) |
 | Consolidation and scratch TTL | Consolidation promotes corroborated facts and flags conflicts; retention prunes reviewed graphs, `recall` applies recency decay, and idle scratch branches expire under `memory.scratchBranches.ttl`. | [API.md](../API.md#memory-maintenance) |
 
 ![The Memory page showing fact, agent, source and branch counts over a search with fact cards displaying review status, confidence, provenance, quotes and a conflict indicator](../images/memory.png)
@@ -85,8 +116,6 @@ Ingestion, GraphRAG, evidence, and durable-job limits live in [graphrag-and-inge
 | Ask evaluation and latency | Contextual namesake resolution, LC-QuAD 2.0, local models, Anthropic cache-hit rates, ~0.5 s cold schema builds, and ChatGPT-plan model access remain open. | [Items 6, 263, 344, 503, 914](../ROADMAP.md) |
 | Ask UI and search | Context chips omit linker seeding, stored Ask answers on pinned states require unrestricted access, embedded-text searches use provider timeouts, and MCP admin refusals return tool errors rather than OAuth scope challenges. | [Items 270, 717, 718, 1030, 1031](../ROADMAP.md) |
 | Memory adapters | Import skips Cursor SQLite and Copilot Chat stores; shape templates, composite tools, framework adapters, in-process memory APIs, and A2A skills remain open. | [Items 15, 462](../ROADMAP.md) |
-
-On 150 held-out QALD-9-plus questions, Opus 5.5 answers 114 ($0.060/question) and GPT-6 Luna answers 101 ($0.0019/question); see [Ask benchmark results](../benchmarks/natural-language/RESULTS.md#ask-across-providers).
 
 ## Roadmap
 

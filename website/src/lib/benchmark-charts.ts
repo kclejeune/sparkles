@@ -270,6 +270,9 @@ export function peerBadge(
   if (!first) return undefined;
 
   const firstRatio = speedupRatio(featured, first.value, direction);
+  if (Math.max(featured, first.value) / Math.min(featured, first.value) <= 1.1) {
+    return `Tie with ${first.name}`;
+  }
   if (firstRatio < 1) {
     const behindRatio = speedupRatio(first.value, featured, direction);
     const qualifier = direction === "lower" ? "above" : "below";
@@ -404,8 +407,6 @@ interface RestartReloadRow {
 }
 
 interface NativeDlData {
-  readonly hornRatio1: number;
-  readonly hornRatio4: number;
   readonly hornSpeedup1: number;
   readonly hornSpeedup4: number;
   readonly hornGeomeanSp1Ms: number;
@@ -447,16 +448,6 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const raw = fs.readFileSync(fullPath, "utf8");
   const tables = preParsedTables ?? parseMarkdownTables(raw);
 
-  const geomeanMatch =
-    /The\s+geometric\s+mean\s+of\s+the\s+ratios\s+is\s+(\d+(?:\.\d+)?)\s+on\s+one\s+thread\s+and\s+(\d+(?:\.\d+)?)\s+on\s+four/i.exec(
-      raw,
-    );
-  if (!geomeanMatch) {
-    throw new Error("benchmark-charts: missing Horn-with-individuals geomean ratios in el-classification/RESULTS.md");
-  }
-  const hornRatio1 = Number(geomeanMatch[1]);
-  const hornRatio4 = Number(geomeanMatch[2]);
-
   const hornRecordPath = path.join(
     docsDir,
     "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
@@ -471,6 +462,7 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     >;
   };
   const hornEntries = Object.values(hornRecord.results);
+  if (hornEntries.length !== 47) throw new Error("Expected the 47-file Horn comparison");
   const gmean = (vals: readonly number[]): number =>
     Math.exp(vals.reduce((acc, v) => acc + Math.log(v), 0) / vals.length);
   const hornGeomeanSp1Ms = gmean(hornEntries.map((e) => e.t1.sparkles_ms));
@@ -560,10 +552,8 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const combinedRow = requireRow(phase8Table, (row) => row[0] === "Combined", "Phase 8 Combined");
 
   return {
-    hornRatio1,
-    hornRatio4,
-    hornSpeedup1: 1 / hornRatio1,
-    hornSpeedup4: 1 / hornRatio4,
+    hornSpeedup1: hornGeomeanKon1Ms / hornGeomeanSp1Ms,
+    hornSpeedup4: hornGeomeanKon4Ms / hornGeomeanSp4Ms,
     hornGeomeanSp1Ms,
     hornGeomeanKon1Ms,
     hornGeomeanSp4Ms,
@@ -794,7 +784,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 10.9M derived triples",
             direction: "lower",
             headline: fmtSec(sp20Val),
-            badge: peerBadge(nemoBars, "lower"),
+            badge: peerBadge(nemoBars, "lower", { featuredValue: sp20Val }),
             bars: nemoBars,
             href: "/benchmarks/reasoning/",
             hrefLabel: "Reasoning report",
@@ -840,9 +830,9 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true }),
+            badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true, featuredValue: dlData.hornGeomean44Sp4Ms }),
             bars: overviewDlHornBars,
-            caption: `All 47 files vs Konclude: ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} · HermiT timed out/OOMed on 3 OBO files`,
+            caption: `All 47 files vs Konclude: ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T · HermiT timed out/OOMed on 3 OBO files`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -1008,7 +998,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "WatDiv scale 100",
     heading: "Template category geometric means",
-    summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles leads 19 templates and ties Fluree on S7.",
+    summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles has the lowest displayed mean on 19 templates and shares it on S7. L1, L3 and S7 are among the ties within 10%.",
     charts: [
       makeCat("watdiv-all", /all templates/i, "All 20 templates (geomean)", "Lower is better · 88 instances", true),
       makeCat("watdiv-complex", /complex/i, "Complex templates (C1–C3)", "Lower is better · multi-join + C3 420k rows"),
@@ -1044,7 +1034,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "SP²Bench · 10M triples",
     heading: "Complete-response query latencies on Forge",
-    summary: "Sparkles completes all 17 queries under the 12 GiB server cap, including q4 (30.6 s), q5a (3.95 s) and q6 (978 ms) where peers time out or fail.",
+    summary: "With a 12 GiB server cap and a 4 GiB response limit (default 1 GiB), q4 took 30.6 s. Only Sparkles completed q5a. Fuseki also finished q6.",
     charts: [
       makeQ("sp2b-q2", "q2", "q2 · large OPTIONAL join", "full TSV response"),
       makeQ("sp2b-q5b", "q5b", "q5b · co-author join", "full TSV response"),
@@ -1306,7 +1296,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
       subtitle: `Lower is better · ${derivedLabel}`,
       direction: "lower",
       headline: fmtSec(sp20),
-      badge: peerBadge(bars, "lower"),
+      badge: peerBadge(bars, "lower", { featuredValue: sp20 }),
       bars,
     };
   };
@@ -1345,7 +1335,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "LUBM & Reasoning",
     heading: "Materialization speed and materialized query latency",
-    summary: "Sparkles derives identical OWL 2 RL and RDFS closures 3.3–14.4× faster than Nemo 0.10.1 and leads all 14 materialized LUBM(100) queries.",
+    summary: "Sparkles starts from loaded data. Nemo uses one thread and includes parsing. In a separate study Sparkles recorded the lowest displayed means for 14 LUBM queries, including ties within 10% on q1 and q7.",
     tabs: [
       {
         label: "OWL 2 RL Materialization",
@@ -1532,7 +1522,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: fmtMs(row.sp4),
-      badge: peerBadge(bars, "lower", { includeSecond: true }),
+      badge: peerBadge(bars, "lower", { includeSecond: true, featuredValue: row.sp4 }),
       bars,
       ...(caption ? { caption } : {}),
     };
@@ -1567,7 +1557,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "OWL 2 EL & Native DL Classification",
     heading: "Classification latency and memory against ELK, Konclude, Whelk, HermiT and ROBOT",
-    summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
+    summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
     tabs: [
       {
         label: "OWL 2 EL (8T)",
@@ -1588,9 +1578,9 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: peerBadge(dlHornGeomeanBars, "lower", { includeSecond: true }),
+            badge: peerBadge(dlHornGeomeanBars, "lower", { includeSecond: true, featuredValue: dlData.hornGeomean44Sp4Ms }),
             bars: dlHornGeomeanBars,
-            caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)}) · HermiT timed out/OOMed on 3 OBO files`,
+            caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T) · HermiT timed out/OOMed on 3 OBO files`,
           },
           makeHornKoncludeChart(
             "dl-horn-ore16744",
@@ -1779,7 +1769,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: `ELK, reference-reasoner and ROBOT comparisons ran on forge; Horn-with-individuals, incremental DL and kept-restart runs ran on Intel atlas under host locks. All EL taxonomies match ELK 0.6.0 identically across GO, ChEBI lite and 298 ORE EL ontologies; the Phase 8 ORE 2015 DL sweep (Boat worker) completed ${dlData.phase8.complete}/${dlData.phase8.inputs} inputs with ${dlData.phase8.koncludeExact} Konclude exact and ${dlData.phase8.hermitExact} HermiT exact (0 soundness mismatches; ${dlData.phase8.partial} partial inputs and quiet-Intel full DL speed gating remain under item 603).`,
+    footnote: `ELK and ROBOT comparisons ran on forge. Horn, incremental DL and restart runs used atlas. In the separate Phase 8 reference sweep at d8c62b212, ${dlData.phase8.complete} of ${dlData.phase8.inputs} inputs completed. Taxonomy agreement was ${dlData.phase8.koncludeExact} with Konclude and ${dlData.phase8.hermitExact} with HermiT. That sweep recorded ${dlData.phase8.partial} partial results, one timeout and two parse refusals.`,
   };
 }
 
@@ -2011,7 +2001,7 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "GeoSPARQL Spatial Index",
     heading: "Indexed versus unindexed spatial query latency",
-    summary: "The 13.8 MiB spatial index builds in 0.54 s and accelerates k-NN, containment and distance queries by 11–68×.",
+    summary: "The 13.8 MiB spatial index builds in 0.54 s and accelerates k-NN, containment and distance queries by 26.2–68× on the four queries shown. The nine-query range is 1.3–68×.",
     charts: [
       makeGeo("geo-knn", "geo-q7-knn", "geo-q7-knn · nearest neighbors"),
       makeGeo("geo-within", "geo-q1-within", "geo-q1-within · polygon containment"),
@@ -2026,7 +2016,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/graph/RESULTS.md");
   const pathTable = requireTable(tables, (t) => /Path search/i.test(t.heading), "path search");
   const weightedTable = requireTable(tables, (t) => /Weighted pair searches/i.test(t.heading), "weighted pair");
-  const algoTable = requireTable(tables, (t) => /Graph algorithms/i.test(t.heading), "graph algorithms");
+  const algoTable = requireTable(tables, (t) => /Graph algorithm polling/i.test(t.heading), "graph algorithms");
 
   const med10mCol = colIndex(pathTable, /10\.5M median/i);
   const askPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ask-pair", "ask-pair"), med10mCol));
@@ -2077,7 +2067,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Paths & Graph Algorithms",
     heading: "Bidirectional path search and 1M-node graph algorithms",
-    summary: "Bidirectional search accelerates unweighted pair queries 40× over property-path ASK and weighted Dijkstra searches by 170–234×.",
+    summary: "Bidirectional search accelerates unweighted pair queries 40× over property-path ASK and default-direction weighted pair searches by 170–234×.",
     tabs: [
       {
         label: "Path Search (10.5M)",
@@ -2307,7 +2297,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Loading & Index Builds",
     heading: "Parallel single-pass bulk loading and partial compaction",
-    summary: "Sparkles loads 2.5–3.5× faster than QLever and 8–12× faster than Jena TDB2 across every measured corpus up to 1.24B triples.",
+    summary: "Sparkles loaded the five smaller inputs about 8–12× faster than TDB2. Only QLever and Fluree ran against Sparkles on DBpedia. Each load ran once, with Oxigraph reading standard input where measured.",
     tabs: [
       {
         label: "Cross-Engine Bulk Load",
@@ -2395,7 +2385,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Writes & Updates",
     heading: "Durable commits, mixed read/write load and group commit scaling",
-    summary: "Sparkles synchronizes every acknowledged commit, sustains 2,198 concurrent reads/s under write load at 1.05M, and scales to 18,304 durable tx/s with group commit.",
+    summary: "The 1.05M mixed workload reached 2,198 reads/s across runs at 98f1728d and b62d3722. Separately, 16 writers on 10.5M triples achieved 18,304 durable transactions/s with group commit and 1.445 ms p99 latency on 758a6a25.",
     tabs: [
       {
         label: "Churn & Mixed Load",
@@ -2586,7 +2576,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     return {
       label: model,
       value: pct,
-      display: `${Math.round(pct)}%`,
+      display: `${parseLeadingNumber(strictCell)}/150 (${Math.round(pct)}%)`,
       highlight: /Sol|Opus|Luna/i.test(model),
     };
   });
@@ -2635,7 +2625,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Natural-Language Questions",
     heading: "DBpedia question answering accuracy and cost efficiency",
-    summary: "Predicate-use grounding lifts held-out accuracy across every provider to 63–75% on 150 unseen 1.01B-quad DBpedia questions, at as low as $0.0029 per correct answer.",
+    summary: "On 150 held-out QALD-9-plus questions, final scores ranged from 95 to 113 correct. Opus had no baseline. GPT-6 Luna cost $0.0029 per correct answer.",
     tabs: [
       {
         label: "Unseen (150 Qs)",
@@ -2707,7 +2697,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Model scores depend on providers and prompts. Paid runs executed under explicit spending caps against the 1.01B-quad English DBpedia database.",
+    footnote: "The provider comparison used dfc799dc for Anthropic, 3a138901 for OpenAI and d51f1c0d for Gemini. The later ace00e4b study separately checks seven possible overlaps.",
   };
 }
 

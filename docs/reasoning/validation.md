@@ -43,19 +43,26 @@ flowchart TD
     valid -->|"yes"| local{"Affected focus nodes or typings localized?"}
     local -->|"yes"| inc["Incremental SHACL and ShEx Check"]
     local -->|"no, or shapes changed"| full["Full Graph Validation"]
-    inc --> viol{"Violations found?"}
-    full --> viol
-    viol -->|"no"| commit["Commit Write"]
-    viol -->|"yes, reject mode"| reject["Refuse with HTTP 422"]
-    viol -->|"yes, warn mode"| warn["Commit and Report Findings"]
-    viol -->|"yes, grandfather mode"| base{"New violation vs baseline?"}
-    base -->|"yes"| reject
-    base -->|"no"| commit
+    inc --> baseline{"Grandfather existing violations?"}
+    full --> baseline
+    baseline -->|"yes"| added["Count new violations"]
+    baseline -->|"no"| allResults["Count all violations"]
+    added --> viol{"Any counted violations?"}
+    allResults --> viol
+    viol -->|"no"| commit["Commit write"]
+    viol -->|"yes"| mode{"Guard mode"}
+    mode -->|"reject"| reject["Refuse with HTTP 422"]
+    mode -->|"warn"| warn["Commit and report findings"]
 ```
+
+For example, suppose one person already lacks a required label. With
+`--grandfather`, an unrelated edit passes. Adding a second person without a label
+introduces a violation. The guard refuses that write in `reject` mode and records
+a warning in `warn` mode.
 
 | Guard aspect | Behavior |
 |---|---|
-| Modes and fail-closed safety | `reject` refuses invalid writes with HTTP `422`, `warn` commits with findings, and grandfather mode blocks only new violations relative to a baseline. `--no-validate` marks local writes `unvalidated`, and failed schema loads fail closed. |
+| Local validation | Set the baseline with `--grandfather` and choose `--mode reject` or `--mode warn`. A failed schema load blocks writes. Local `--no-validate` marks writes `unvalidated`. |
 | Incremental checks and digests | Standalone guards store counts in `validation-status.json`, skip unrelated writes, localize affected SHACL focus nodes or ShEx typings, and fall back to full validation when shapes change, computed predicates cannot localize, or impact is large. Copied ShEx schemas verify their digest before install or reuse. |
 | Metrics and browser editing | Metrics and timings appear in `sparkles_validation_*`, access logs, and `sparkles stats`. Shape-driven UI forms edit nested blank-node children, SHACL 1.2 lists, and `sh:or`/`sh:xone` alternatives in one guarded commit ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)). |
 
@@ -77,7 +84,7 @@ The Rust gate runner (`sparkles::gate`) validates candidate changes against pre-
 
 | Capability | Behavior and interfaces |
 |---|---|
-| Exact schema reports and VoID | `GET /$/schema/{ds}`, `sparkles schema`, and `sparkles::schema` count exact per-graph classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, max multiplicity, `subClassOf` roots and cycles, and `detail=subjectClasses`, separate from RDFS/OWL declarations ([C02](../specs/C02-schema-discovery.md), [API.md](../API.md#constraints-layer)). RDF `Accept` headers or `--format void|turtle` emit VoID descriptions. |
+| Exact schema reports and VoID | `GET /$/schema/{ds}`, `sparkles schema`, and `sparkles::schema` count exact per-graph classes, predicates, distinct subjects and objects, node kinds, datatypes, languages, max multiplicity, `subClassOf` roots and cycles, and `detail=subjectClasses`, separate from RDFS/OWL declarations ([C02](../specs/C02-schema-discovery.md), [API.md](../API.md#constraints-layer)). RDF `Accept` headers or `--format void` or `--format turtle` emit VoID descriptions. |
 | Constraints layer, profiles, and diffs | Pairs each class with active SHACL rules and Manchester-rendered anonymous axioms. `/$/schema/{ds}/profiles` (`--profiles`, MCP `describe_schema`) summarizes incoming and outgoing predicates ([API.md](../API.md#class-profiles)), and `/$/schema/{ds}/diff` (`--diff`, MCP `diff_schema`) compares states ([API.md](../API.md#schema-reports-from-statistics)). |
 | Shape drafting | `GET /$/schema/{ds}/shapes`, `sparkles schema --draft-shapes`, and MCP `draft_shapes` draft SHACL or ShEx shapes (with query shape maps) from caller-visible profiles using cardinalities, node kinds, datatypes, `sh:class`, `sh:in`, languages, patterns, ranges, inverse shapes, 1-hop blank-node paths, and optional `sh:closed` above a support threshold ([API.md](../API.md#drafted-shapes)). |
 

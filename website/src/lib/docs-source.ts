@@ -8,9 +8,8 @@
  * - Link and image destinations are found by parsing the Markdown, so code
  *   spans and code blocks are never changed. A link to a public page becomes
  *   its site route (with raw `.md` filename labels replaced by the target
- *   page's title), a link to an unpublished local `.md` file is unwrapped to
- *   plain text so readers stay inside the docs site, and a link to any other
- *   file in the repository becomes its GitHub URL.
+ *   page's title). Public repository references link to GitHub without
+ *   importing their contents. Other local Markdown links become plain text.
  * - Local images must live in an approved asset directory. Any other local
  *   image, such as a screenshot under `docs/plans/` or a raw benchmark run,
  *   fails the build before Astro imports it.
@@ -69,6 +68,34 @@ function inside(dir: string, file: string): boolean {
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+// Outbound references only. This list never adds pages or assets to the site.
+const REPOSITORY_REFERENCES = new Set([
+  "docs/AUDIT.md",
+  "docs/DEVELOPMENT.md",
+  "docs/PERFORMANCE-EXPERIMENTS.md",
+  "docs/REMOTE-EXECUTORS.md",
+  "docs/ROADMAP.md",
+  "docs/benchmarks/synthetic/RECORDS.md",
+  "docs/examples/resource-catalog/README.md",
+  "crates/sparkles/resources/entity-representation/v1/README.md",
+  "crates/sparkles/resources/evidence/v1/README.md",
+  "crates/sparkles/resources/valid-time/v1/README.md",
+  "deploy/helm/sparkles/README.md",
+  "js/client/README.md",
+  "js/engine/README.md",
+  "testsuite/entity-representation/v1/README.md",
+  "testsuite/memory/acceptance/README.md",
+  "testsuite/memory/agent-memory/README.md",
+  "ui/README.md",
+  "vendor/spargebra/PATCHED.md",
+]);
+
+function repositoryReference(repoPath: string): boolean {
+  return REPOSITORY_REFERENCES.has(repoPath)
+    || repoPath.startsWith("docs/specs/")
+    || /^docs\/benchmarks\/[^/]+\/(runs|records)\//.test(repoPath);
+}
+
 const RAW_MD_LABEL = /^(?:(?:\.\.?\/)*[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.md$/i;
 
 /**
@@ -447,8 +474,8 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   /**
    * Classify one link written in `fromFile` (an absolute path inside `docs/`).
    * A relative link to a public page becomes its site route, a relative link
-   * to an unpublished repository `.md` file is marked to unwrap to plain text,
-   * a relative link to any other file in the repository becomes its GitHub URL,
+   * to an approved repository reference or a non-Markdown file goes to GitHub,
+   * unpublished Markdown and private working notes lose their links,
    * and every other link is returned unchanged. In export mode a same-page
    * `#anchor` becomes `/route/#anchor`, which Nimbus makes absolute.
    */
@@ -499,13 +526,14 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
       };
     }
 
-    // Unpublished local Markdown files unwrap to plain text so the docs site
-    // never bounces readers out to raw GitHub `.md` files.
-    if (!isDir && /\.md$/i.test(target)) {
+    const repoPath = toPosix(path.relative(repoRoot, target));
+    if (repoPath === "docs/plans" || repoPath.startsWith("docs/plans/")) {
+      return { kind: "unwrap" };
+    }
+    if (!isDir && /\.md$/i.test(target) && !repositoryReference(repoPath)) {
       return { kind: "unwrap" };
     }
 
-    const repoPath = toPosix(path.relative(repoRoot, target));
     const kind = isDir ? "tree" : "blob";
     return {
       kind: "github",
@@ -515,8 +543,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
 
   /**
    * Rewrite one link written in `fromFile` (an absolute path inside `docs/`).
-   * Returns `null` when the link targets an unpublished local `.md` file that
-   * should unwrap to plain text.
+   * Returns `null` for a link that should unwrap to plain text.
    */
   function resolveLink(href: string, fromFile: string, mode: Mode = "render"): string | null {
     const res = classifyLink(href, fromFile, mode);

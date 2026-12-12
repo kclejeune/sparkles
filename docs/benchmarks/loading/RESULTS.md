@@ -140,9 +140,7 @@ million-vector build from 10.2 GB to 12.6 GB.
 | SHACL, 20 shapes, 48,428 results | 449 ms | 933 ms |
 | ShEx, 152,000 shape associations | 1.532 s | 2.192 s |
 
-<a id="partial-compaction-and-the-spatial-index"></a>
-
-### Compaction
+### Partial compaction and the spatial index
 
 Compaction writes a new generation while writes go on. A partial compaction rewrites only
 the index blocks a delta touches. This test loads the 10.5M data, copies the store for each

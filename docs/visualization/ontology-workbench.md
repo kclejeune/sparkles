@@ -13,8 +13,8 @@ Links cross-navigate between **Browse** and **Workbench** with the active IRI re
 | Address | View |
 |---|---|
 | `/ui/browse?ds=NAME&iri=IRI` | Reference term page (`edit=1` opens inline edit mode; `view=graph` opens the local graph). |
-| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty|DataProperty|AnnotationProperty|NamedIndividual`, `iri`, `view=usage`, `tab=dlquery|header|history`). |
-| `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view=labels|relations|members|notes`, `tab=history|validation`). |
+| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty`, `kind=DataProperty`, `kind=AnnotationProperty`, `kind=NamedIndividual`, `iri`, `view=usage`, `tab=dlquery`, `tab=header`, `tab=history`). |
+| `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view=labels`, `view=relations`, `view=members`, `view=notes`, `tab=history`, `tab=validation`). |
 | `/ui/workbench/shapes?ds=NAME` | Visual SHACL shape editor on the selected branch and shapes graph. |
 
 ## Ontology editor

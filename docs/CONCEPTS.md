@@ -99,9 +99,9 @@ flowchart TD
     access --> planner["Cost planner"]
     derived["Text, vector and spatial indexes"] --> planner
     inferred["Stored inferences"] --> planner
-    planner --> exec{"Execution mode"}
-    exec -->|"Small plan"| eager["Eager · Columnar tables"]
-    exec -->|"Large scan or group"| cursor["Cursor · Batches and spill"]
+    planner --> exec{"Consumer needs collected results, initial bindings or a write transaction?"}
+    exec -->|"Yes"| eager["Default to eager tables"]
+    exec -->|"No"| cursor["Automatic cursor in batches"]
     eager --> results["Budgeted results"]
     cursor --> results
 ```
@@ -126,8 +126,8 @@ When authentication is enabled, grants restrict callers to selected graphs and t
 
 | Mechanism | Default behavior | Bounds and spill |
 |---|---|---|
-| Eager execution | Materializes columnar tables for small and non-streamable plans. | Bounded by per-query memory, row and time limits. |
-| Streaming cursors | Automatic mode streams large scans and groupings in bounded batches over HTTP and in the CLI. | With disk spill enabled, oversized sorts, groupings and joins spill to disk instead of failing. |
+| Eager execution | Collects tables by default for the local CLI text format, initial bindings and write transactions. | Bounded by per-query memory, row and time limits. |
+| Streaming cursors | Automatic execution normally pulls batches regardless of estimated plan size. | With disk spill enabled, oversized sorts, groupings and joins spill to disk instead of failing. |
 | Caller overrides | Clients can tighten query limits per request. | Callers can never raise limits above server-configured ceilings. |
 
 [Query execution](ARCHITECTURE.md#query-execution-and-where-optimizations-live) covers join planning, eager tables, cursors and disk spill in detail.

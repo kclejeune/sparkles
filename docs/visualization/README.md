@@ -14,6 +14,11 @@ Sparkles embeds a SvelteKit browser workbench at `/ui/` that pairs ontology and 
 
 ![Embedded SvelteKit browser workbench overview showing the four workspace groups communicating over Sparkles HTTP and SSE APIs with the dataset engine](../images/workbench-overview.svg)
 
+[Co-editing](../API.md#real-time-co-editing-ontology-workbench) uses
+`/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`.
+[Ask](../API.md#natural-language-questions) submits questions to `/{ds}/ask` and reads
+[history](../API.md#ask-history) from `/$/asks/{ds}`.
+
 ## Web UI tour
 
 Curated screenshots are grouped beside each workspace guide across this section:

@@ -97,9 +97,24 @@ precedence. Every allocation still needs memory admission.
 
 ### Completeness, partial results, and benchmarks
 
-Classification reads assertions alongside terminology by default. `complete` holds when the taxonomy is complete for the whole input (matching HermiT), whereas `completeForTaken` reports completeness for accepted axioms (matching ELK). `--strict` or `strict: true` refuses incomplete runs with HTTP 422 `classification-incomplete`. Passing `--partial` or `partial: true` (CLI exit 2) returns proven subsumptions, `incomplete` class lists, and consistency (`consistent`, `inconsistent`, or `unknown`) on deadline, cancellation, or budget stop without caching or writing to a graph.
+Classification reads assertions alongside terminology by default. `complete` holds when the taxonomy is complete for the whole input, whereas `completeForTaken` reports completeness for accepted axioms. `--strict` or `strict: true` refuses incomplete runs with HTTP 422 `classification-incomplete`. Passing `--partial` or `partial: true` (CLI exit 2) returns proven subsumptions, `incomplete` class lists, and consistency (`consistent`, `inconsistent`, or `unknown`) on deadline, cancellation, or budget stop without caching or writing to a graph.
 
-On the quiet Intel benchmark host `atlas`, GO classifies in 77 ms and ChEBI lite in 393 ms on 8 threads (3.1×–20× faster than ELK and faster than Konclude), 47 ORE 2015 DL Horn-with-individuals ontologies run 11.5× faster than Konclude on 1 thread and 11.9× faster on 4 threads by geometric mean, and `ore_ont_8737` (2.5M existentials) runs in 1.39 s on 4 threads. Across the 384-file ORE 2015 DL parity sweep, all 249 complete runs match Konclude and all 236 HermiT-completed runs match HermiT with zero soundness mismatches ([EL and DL classification results](../benchmarks/el-classification/RESULTS.md)). Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory.
+For example, the [GO comparison](../benchmarks/el-classification/RESULTS.md#whelk-and-konclude)
+found that Konclude inferred seven more direct edges and fourteen more subsumptions
+from an inverse property axiom outside EL. Check `completeForTaken` alongside the
+excluded axioms before treating the result as complete for the input.
+
+* On `forge`, [eight-thread EL classification](../benchmarks/el-classification/RESULTS.md#against-elk)
+  took 77 ms for GO and 393 ms for ChEBI lite. ELK took 579 ms and 2,591 ms.
+* On `atlas`, [47 ORE Horn files](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
+  gave geometric mean speedups over Konclude of 11.5× at one thread and 12.0× at four.
+* In the [Phase 8 reference comparison](../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8),
+  build `d8c62b212` completed 249 of 384 inputs, 132 were partial, one timed out and two failed to parse.
+  Konclude agreed on all 249 and HermiT on all 236 it completed. The
+  [later coverage sweep](../benchmarks/el-classification/RESULTS.md#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set)
+  at `7da47f53c` completed 345 inputs, with 38 partial and one timeout.
+
+Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory.
 
 ### Kept reads, restart reload, and background jobs
 

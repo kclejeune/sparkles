@@ -34,6 +34,15 @@ Sparkles is an unreleased development build. Comparisons reflect documented scop
 
 ### vs. Apache Jena / Fuseki
 
+#### Fuseki migration checklist
+
+| What carries over | What to configure | What needs a replacement |
+|---|---|---|
+| Standard SPARQL Query, Update and Graph Store requests | Set dataset URLs, authentication, CORS origins and request limits in Sparkles. | Export TDB2 data as RDF and load it into a new Sparkles store. |
+| Jena applications using `DatasetGraph` | [Check which queries fall back to ARQ](integrations/README.md) in the JVM binding. | The native server cannot load Java plugins or Fuseki assembler configurations. |
+
+#### Jena and Fuseki feature coverage
+
 | Area | Jena / Fuseki | Sparkles |
 |---|---|---|
 | Full-text search | `jena-text` (Lucene) and `text:query`. | Tantivy BM25 `text:query` with highlighting, 29 Lucene analyzers and CJK segmenters. Multi-field BM25F awaits query wiring ([search](search/README.md#full-text-search)). |
@@ -49,7 +58,7 @@ Sparkles is an unreleased development build. Comparisons reflect documented scop
 | Service description | Fuseki returns `404` for a GET on the query endpoint without a query. | Grant-filtered SPARQL 1.1 Service Description listing endpoints, extensions, aggregates, entailment and default dataset ([API.md](API.md#service-description)). |
 | Extension points | Registries for functions, aggregates, SERVICE, DESCRIBE, algebra transforms and engines. | Per-query Rust scalar, aggregate and property callbacks ([P03](specs/P03-query-extensions.md)) plus three `DESCRIBE` modes. No server plugin API. |
 | SPARQL parser | JavaCC grammar. | Vendored `spargebra` 0.4.8 patched for W3C 1.0–1.2 and ARQ syntax ([PATCHED.md](../vendor/spargebra/PATCHED.md)). |
-| RDF formats | W3C syntaxes plus RDF Thrift, RDF Protobuf, TriX and RDF/JSON. | Same W3C and Jena formats plus OWL functional syntax and SPARQL Results Thrift across all surfaces ([formats](querying/formats-and-tooling.md#rdf-12-and-result-formats)). |
+| RDF formats | W3C syntaxes plus RDF Thrift, RDF Protobuf, TriX and RDF/JSON. | Supports RDF graph and quad formats, OWL functional syntax and SPARQL Results Thrift ([formats](querying/formats-and-tooling.md#rdf-12-and-result-formats)). |
 | Tabular data | No built-in CSV reader; relies on external Tarql or CSVW tools. | Built-in CSV/TSV, CSVW and Tarql imports, plus R2RML/RML/YARRRML over CSV, JSON, Parquet and SQLite ([loading](storage/README.md#loading-data)). |
 | Change logs | RDF Patch (`jena-rdfpatch`) rotating log files; Fuseki `patch` applies text patches. | Text and Thrift RDF Patch for diffs, SSE feeds and `/{ds}/patch` (`prev` checks). No rotating log files ([RDF Patch](storage/versioning.md#rdf-patch)). |
 | Fuseki operations | Shiro auth, `fuseki-access` graph ACLs, `/$/metrics`, `config.ttl`, `/$/validate/*` and prefixes. | Basic, token, OIDC, Cloudflare and proxy auth, rustls HTTPS, graph/triple/branch grants, `/$/metrics` (no JVM) and prefixes ([security](server/README.md#access-control-and-security)). |
@@ -94,7 +103,7 @@ In the other direction, Sparkles adds capabilities outside QLever's scope: exact
 | Verifiability | JWS/`did:key` signed requests, transactions and commits verified by `fluree verify`. | Optional chained SHA-256 commit digests (`--commit-digests`) and WAL audits via `sparkles check`. Commits are unsigned. |
 | Interfaces | SPARQL, JSON-LD query/transaction language, openCypher (Bolt) and GraphQL with NDJSON streaming. | SPARQL 1.2, Graph Store, read-only GraphQL, MCP, web workbench and Rust/Python/JVM/Node.js APIs. No JSON query language or Cypher. |
 | Writes | SPARQL Update plus JSON-LD, Turtle and TriG insert, upsert, sync and staged previews. | SPARQL Update (upserts), Graph Store (`If-Match`, net-change `PUT`), uploads, bulk loads and dry-run previews ([versioning](storage/versioning.md#commits)). |
-| RDF 1.2 | Annotations and reifiers bridged to Cypher; triple terms limited to `rdf:reifies` objects. | Full RDF/SPARQL 1.2 (269/269 W3C tests) across all syntaxes, triple terms anywhere, direction and triple functions. No property-graph view. |
+| RDF 1.2 | Annotations and reifiers bridged to Cypher; triple terms limited to `rdf:reifies` objects. | Supports directional literals and triple terms in object position. The [269 cases](querying/README.md#standards-conformance) test SPARQL 1.2. |
 | Ledgers and datasets | Branched ledgers (`name:branch`) in file, S3 or DynamoDB with reserved config/commit graphs. | Fuseki datasets with UUIDs, branches (`ds@branch`) and `SERVICE hist:changes` queries. No commit catalog view ([API.md](API.md#history-queries)). |
 | Multi-source queries | Multi-ledger `FROM`/local `SERVICE`, Iceberg/Delta Lake and virtual R2RML SQL graphs. | Single-dataset queries federating via HTTP `SERVICE`. R2RML/RML/YARRRML/CSVW import CSV, JSON, Parquet and SQLite at load ([loading](storage/README.md#loading-data)). |
 | Search | Indexed or inline BM25, optional HNSW vectors, point/S2 spatial indexes and `geof:distance`. | Tantivy BM25, quantized filtered HNSW (`sq8`/`f16`/`bq`/`pq`), commit-time embeddings, RRF hybrid search, entity search and GeoSPARQL 1.1 ([search](search/README.md#search)). |
@@ -106,9 +115,9 @@ In the other direction, Sparkles adds capabilities outside QLever's scope: exact
 | Observability | OpenTelemetry traces, structured logs, health/stats endpoints and time/fuel limits; Prometheus planned. | Access/audit logs, Prometheus metrics, readiness checks, OpenTelemetry traces/metrics/logs and memory, row and work budgets ([operations](operations/README.md#observability)). |
 | Embedding | Async Tokio Rust API over memory, file or S3 storage across feature-flagged crates. | Sync Rust library, Python (`sparkles`, `sparkles.aio`), JVM (`sparkles-jena`) and Node.js packages across feature-flagged crates ([libraries](integrations/README.md#libraries-and-bindings)). |
 
-Sparkles leads Fluree in four areas:
+The following differences affect migration from Fluree.
 
-* Sparkles passes W3C SPARQL 1.0, 1.1 and 1.2 in full alongside SHACL Core (98/98), SHACL-SPARQL (20/20) and SHACL 1.2 (8/8 list, 146/146 node expression), whereas Fluree documents unsupported SPARQL 1.1 tests (such as timezone-offset retention) and no SPARQL 1.2 suite run.
+* Sparkles passes the [listed SPARQL and SHACL suites](querying/README.md#standards-conformance). The [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries) list unsupported constraints.
 * Sparkles ships Fuseki endpoints, the `/$/` admin API, Jena-style CLI and rules, an embedded Ontology/SKOS/SHACL workbench and general HTTP `SERVICE` federation, whereas Fluree federates only between its own ledgers and omits remote `LOAD`.
 * Sparkles implements GeoSPARQL 1.1 with a packed R-tree spatial index and spatial joins, native OWL 2 EL/Horn-SHIQ/bounded DL classification and ShEx 2.2 alongside SHACL.
 * Sparkles maintains seven index orders with DP planning, Leapfrog Triejoin WCOJ, range/band inequality joins and factorized aggregation compared to Fluree's four orders and greedy planner, with automatic online compaction ([C13](specs/C13-automatic-compaction.md)).
@@ -170,7 +179,7 @@ Oxigraph omits reasoning, OWL classification, SHACL/ShEx, full-text and vector s
 
 | Decision | Rationale |
 |---|---|
-| `serve` binds `127.0.0.1` and requires `--allow-open-network` without `--auth-config` | Unauthenticated servers grant full admin access, so network exposure must be explicit (unlike Fuseki's all-interface bind). |
+| The default bind is `127.0.0.1`. | Configure authentication before binding externally. Unauthenticated non-loopback binds require `--allow-open-network` because every reachable client has administrative access. |
 | Unauthenticated servers disable CORS without `--cors-origin` and check `Host` | Stops arbitrary web pages or DNS rebinding from reading, writing or loading local files, unlike Fuseki's open CORS default. |
 | `--max-export-mb` defaults to `0`; query results cap at 1 GiB (`--max-result-mb`) | Streams Graph Store `GET` exports without truncation. Exposed servers should set `--max-export-mb` and rate-limit `query`. |
 | Background compaction runs by default (`--no-auto-compact` disables) | Keeps statistics and scans fast as deltas grow ([compaction](storage/README.md#compaction-clones-and-integrity)), pausing writes milliseconds at switch instead of TDB2's blocking compaction. |

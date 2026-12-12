@@ -8,7 +8,7 @@ Sparkles streams W3C and Apache Jena RDF and SPARQL result formats across its se
 
 ## RDF 1.2 and result formats
 
-Every RDF syntax supports RDF 1.2 triple terms, reification, annotations, and base-direction literals across the HTTP endpoints, `LOAD`, CLI commands, and language bindings.
+Sparkles supports RDF 1.2 triple terms in object position, reification and directional literals. Check the format and binding before exchanging these terms. The [SPARQL suite](README.md#standards-conformance) tests the query language separately.
 
 | Category | Supported formats |
 |---|---|
@@ -34,8 +34,8 @@ Target selection for `sparkles update` prefers `--loc DIR` over `SPARKLES_SERVER
 
 ```sh
 sparkles query --loc ./data/org 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
-sparkles update --loc ./data/org --dry-run 'DELETE WHERE { ?s :deprecated true }'
-sparkles qparse --plan 'SELECT ?s WHERE { ?s a :Person }'
+sparkles update --loc ./data/org --dry-run 'DELETE WHERE { ?s <urn:deprecated> true }'
+sparkles qparse --print plan 'SELECT ?s WHERE { ?s a <urn:Person> }'
 ```
 
 ## Formatter and editor support

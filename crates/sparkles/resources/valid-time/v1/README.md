@@ -2,7 +2,7 @@
 
 This installable resource profile represents reported validity independently of recorded
 history. It contains an RDF vocabulary, SHACL shapes and two typed stored-query
-definitions. The [feature guide](../../../../../docs/ai/README.md#valid-time-profile)
+definitions. The [feature guide](../../../../../docs/ai/graphrag-and-ingestion.md#valid-time-profile)
 describes the current capability. [C27](../../../../../docs/specs/C27-valid-time-profiles.md)
 records the full design and its remaining acceptance requirements.
 

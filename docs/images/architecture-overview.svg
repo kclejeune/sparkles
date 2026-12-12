@@ -92,12 +92,12 @@
   <text x="42" y="222" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">owl · reasoner · shacl · shex</text>
 
   <rect x="40" y="232" width="254" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="52" y="250" fill="var(--sp-fg)" font-size="12.5" font-weight="600">OWL 2 EL / RL / DL Classifier</text>
-  <text x="52" y="266" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">concurrent EL · Horn-SHIQ · DL</text>
+  <text x="52" y="250" fill="var(--sp-fg)" font-size="12.5" font-weight="600">OWL 2 classification</text>
+  <text x="52" y="266" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">EL · Horn-SHIQ · bounded DL</text>
 
   <rect x="40" y="282" width="254" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-  <text x="52" y="300" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Stratified Datalog &amp; Rules</text>
-  <text x="52" y="316" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">RDFS · Jena rules · incremental</text>
+  <text x="52" y="300" fill="var(--sp-fg)" font-size="12.5" font-weight="600">Rules and query rewriting</text>
+  <text x="52" y="316" fill="var(--sp-muted-fg)" font-size="10.5" class="mono">RDFS · RL rules · QL rewriting</text>
 
   <rect x="40" y="332" width="254" height="44" rx="8" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
   <text x="52" y="350" fill="var(--sp-fg)" font-size="12.5" font-weight="600">SHACL &amp; ShEx Validators</text>

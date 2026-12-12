@@ -7,8 +7,6 @@ description: Published ontology entity search results for typeahead latency, ind
 This report is a manual import of the retained run record. Read the
 [methodology](README.md) with each result.
 
-<a id="typeahead-latency"></a>
-
 ## Typeahead latency
 
 The typeahead benchmark ran on a quiet Atlas host. Each ontology had 1,560 queries, 60 for
@@ -39,8 +37,6 @@ SKOS-XL forms' graphs gave 8.42 ms and 4.94 ms at the 99th percentile, so the fi
 the latency unchanged within the run-to-run spread (see
 [Run environment](#run-environment) for revisions and records).
 
-<a id="index-build-and-memory"></a>
-
 ## Index build and memory
 
 | Ontology | Quads | Entities | Indexed values | Words | Build | Estimate | Resident growth |
@@ -54,9 +50,7 @@ also holds the allocator's slack. Each branch that is searched holds its own ind
 dataset with several searched branches of the same ontology holds that much memory per
 branch.
 
-<a id="maintenance"></a>
-
-## Maintenance across commits
+## Maintenance
 
 Fifty commits on each ontology were applied to the index by the search after each one,
 with no full build after the first. The search after a commit took 1.10 ms at the

@@ -6,13 +6,14 @@ description: Operational reference for the Sparkles server, CLI tools, embedded 
 
 This reference covers running the Sparkles server, using the CLI tools, embedding the
 libraries, connecting AI agents, and deploying with Docker, Helm or NixOS. Start with
-[GETTING-STARTED.md](GETTING-STARTED.md) for a five-minute quick start, evaluation and
+[GETTING-STARTED.md](GETTING-STARTED.md) for a first load and query, evaluation and
 security checklist. See [API.md](API.md) for exact HTTP contracts,
 [ARCHITECTURE.md](ARCHITECTURE.md) for engine internals, and
 [DEVELOPMENT.md](DEVELOPMENT.md) for building from source and testing.
 
 Sparkles is experimental. The on-disk format, HTTP API and CLI may change between commits
-without a migration path, so keep backups of anything you cannot regenerate.
+without a migration path. Keep the original data, regeneration steps and a compatible
+build. Test restores separately and keep irreplaceable data outside Sparkles.
 
 ## Quick navigation
 
@@ -2559,22 +2560,17 @@ quick one 20 ms (16 cores, warm page cache). The same check is a library call:
 
 ## Upgrading databases
 
-Every file Sparkles keeps records the version of its format, and a release reads the
-versions of the release before it. The registry of file kinds and versions is
-`crates/sparkles-core/src/formats.rs`. `GET /$/server` lists it in its `formats` member,
-and `sparkles migrate --check` prints it with each database's versions. Before 1.0, release
-0.N opens the databases and backups that 0.N and 0.(N-1) wrote. From 1.0, a release opens
-those of its own major version and of the last minor release before it.
+This checkout reads the format versions supported by its
+[registry](../crates/sparkles-core/src/formats.rs). `GET /$/server` lists them under
+`formats`. Run `sparkles migrate --check` offline to compare a database's versions
+with the current build before attempting an upgrade.
 
-Most changes need no step. A release reads the older version, and it writes the new one
-the next time it writes the file or, for a generation's index, at the next compaction.
-A full-text, spatial or vector index in a version the release does not read is rebuilt
-in the background. When a format changes in a way the new release cannot read, the
-release ships an upgrade step and refuses the old files with a message that names
-`sparkles migrate`. A database outside the window is refused with the release that wrote
-it, which `writtenBy` in `dataset.json` records. Dump it with `sparkles dump` from that
-release and load the dump with `sparkles load`. Every database and backup written before
-the first release is outside the window, and the first release ships no upgrade step.
+Sparkles has no released compatibility guarantee. The [proposed release policy](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
+places pre-release databases and backups outside the first release's migration
+window. For an unsupported store, run `sparkles dump` with the build that wrote it,
+then `sparkles load` into a fresh store. Keep the original until the new copy is verified.
+Without `--check`, migration can replace the database directory with an upgraded copy.
+Stop the server and verify a backup before making changes.
 
 ```sh
 sparkles migrate --data /srv/sparkles --check            # every database of a stopped server
@@ -2589,16 +2585,16 @@ while a server holds the data directory, and it upgrades the persistent datasets
 
 `--check` plans without changing anything. It lists each database's `dataset.json`
 versions, the version of every generation's index, log and update vocabulary, whether
-the release opens the database, and the steps an upgrade would run. It does not finish
+the current build opens the database, and the steps an upgrade would run. It does not finish
 or undo an earlier run, which it reports as `interrupted`. The exit status is 1 when a
 database is outside the window or has an interrupted run, which a server refuses until
 `sparkles migrate` runs without `--check`, and 0 otherwise. The JSON report gives both
-answers, `inWindow` for the formats and `opens` for whether this release opens the
+answers, `inWindow` for the formats and `opens` for whether this build opens the
 database now. A generation whose `meta.json` has no usable version is listed as refused,
 and the report goes on with the other generations and databases.
 
-The window covers the root of a database and every branch, and a newer settings file of
-a dataset or of one of its branches puts the database outside it. The informational files
+The format check covers the root of a database and every branch, and a newer settings file of
+a dataset or of one of its branches can prevent opening the database. The informational files
 `origin.json` and `restore.json` are the exception, because a store ignores a newer one
 with a warning. Startup checks the dataset metadata and settings of every active and
 retained branch before it rewrites the root's metadata, and it reads the same branch

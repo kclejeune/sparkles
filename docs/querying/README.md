@@ -88,22 +88,25 @@ WHERE {
 
 The planner combines persisted subject and bidirectional node characteristic sets, key probes, and algebraic rewrites—single-row constant binding, small-BGP and `VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE` and text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, and block-prefix literal comparisons—to prune intermediate rows ([OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
 
-Automatic execution (the default across HTTP, CLI, Node.js, and JVM; [X05](../specs/X05-streaming-query-execution.md)) streams scans of 1,000+ estimated rows, groupings of 20,000+ rows, plans exceeding half the query memory budget with spill enabled, and `ASK` queries, running smaller plans eagerly. Pass `execution=eager` or `execution=streaming` to override.
+Automatic execution normally uses a cursor regardless of estimated row count.
+Initial bindings select eager execution in automatic mode. Without an explicit
+mode, consumers that need the whole answer, such as the local CLI text table,
+also run eagerly. Write transactions default to eager execution and reject
+explicit automatic or streaming requests. See the [execution policy](../../crates/sparkles-core/src/sparql/policy.rs).
 
 ```mermaid
 flowchart TD
-    plan["One plan shape"] --> mode{"execution mode"}
-    mode -->|"eager"| eager["Eager · columnar tables"]
-    mode -->|"streaming"| cursor["Cursor · pulled batches"]
-    mode -->|"auto, the default"| auto{"Large scan, grouping or ASK?"}
-    auto -->|"no"| eager
-    auto -->|"yes"| cursor
-    eager -->|"over budget, spill on"| cursor
-    cursor -->|"outgrows memory"| spill["Spill runs and partitions"]
-    spill --> files["CRC-checked spill files"]
-    files --> results["Results"]
+    start{"Inside a write transaction?"} -->|"yes"| tx{"Requested auto or streaming?"}
+    tx -->|"yes"| refuse["Reject request"]
+    tx -->|"no"| eager["Eager tables"]
+    start -->|"no"| mode{"Execution selection"}
+    mode -->|"Eager or collected by default"| eager
+    mode -->|"Automatic"| bindings{"Initial bindings?"}
+    bindings -->|"yes"| eager
+    bindings -->|"no"| cursor["Cursor batches"]
+    mode -->|"Streaming"| cursor
+    eager --> results["Results"]
     cursor --> results
-    eager --> results
 ```
 
 Eager and streaming modes share join, grouping, and columnar wire-serialization kernels. Under `execution=streaming`, `ASK`, unordered `LIMIT`, non-`SILENT` `SERVICE`, full-text, history, GeoSPARQL, property paths, and `SERVICE path:search` pull batches under query memory credit and cancel on HTTP client disconnect ([X14](../specs/X14-unified-executor/SPEC.md#outcome)).

@@ -82,7 +82,7 @@
   <rect x="40" y="332" width="144" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
   <text x="112" y="348" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">HTTP &amp; SSE APIS</text>
   <text x="198" y="349" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Sparkles Server Endpoints</text>
-  <text x="40" y="380" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">SPARQL · /$/ontology · /$/schema · /$/coedit · /$/asks</text>
+  <text x="40" y="380" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">SPARQL · Ontology · Schema · Co-editing · Ask · Question history</text>
 
   <!-- Bidirectional Connector: Tier 2 <-> Tier 3 -->
   <line x1="340" y1="404" x2="340" y2="420" stroke="var(--sp-brand)" stroke-width="2.2" />

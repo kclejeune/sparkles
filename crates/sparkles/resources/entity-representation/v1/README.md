@@ -1,5 +1,6 @@
 # Shared entity representation profile resources
 
+The [shared entity representation](../../../../../docs/ai/graphrag-and-ingestion.md#shared-entity-representation) describes how to identify and match entities.
 `sparkles::shared_entity::profile(1)` exposes the A01 vocabulary, structural shapes,
 default matching policy and eight competency queries. Unknown versions return `None`.
 Selecting a resource does not open or change a dataset. The manifest fixes the exact

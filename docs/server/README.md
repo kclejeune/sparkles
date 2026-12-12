@@ -40,6 +40,8 @@ Named, parameterized SPARQL queries live per dataset in `queries.json`, survive 
 
 ### Resource catalog
 
+The [catalog example](../examples/resource-catalog/README.md) registers three W3C vocabularies and verifies their named graphs.
+
 Server administrators manage provenance and metadata for external sources, vocabularies, and datasets in `resources.json` at `/$/resources` ([API.md](../API.md#resource-catalog), [C30](../specs/C30-resource-catalog/README.md)).
 
 | Capability | Behaviour |

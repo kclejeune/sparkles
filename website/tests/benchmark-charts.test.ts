@@ -124,6 +124,7 @@ describe("benchmark-charts extraction", () => {
     const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
     assert.equal(geomean.direction, "lower");
     assert.equal(geomean.headline, "9.48 ms");
+    assert.match(geomean.caption!, /11\.5× at 1T and 12\.0× at 4T/);
     assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "9.61 ms");
     assert.equal(geomean.bars.find((b) => b.label === "Konclude (4T)")!.display, "116.6 ms");
     assert.equal(geomean.bars.find((b) => b.label === "HermiT 1.4.5 (1T)")!.display, "390.6 ms");
@@ -306,13 +307,15 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     ];
     assert.equal(peerBadge(tradeoffHigher, "higher"), "5.1× below Oxigraph");
 
-    // Small winning margin stays informative instead of rounding down to 1.0×.
+    // The tie band is symmetric for latency and throughput.
     const smallMargin = [
       { label: "Sparkles", value: 780, display: "780 MiB", highlight: true },
       { label: "QLever", value: 795, display: "795 MiB" },
       { label: "Oxigraph", value: 2074, display: "2,074 MiB" },
     ];
-    assert.equal(peerBadge(smallMargin, "lower"), "1.02× vs QLever");
-    assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "1.02× QLever · 2.7× Oxigraph");
+    assert.equal(peerBadge(smallMargin.slice(0, 2), "higher"), "Tie with QLever");
+    assert.equal(peerBadge(smallMargin, "lower", { featuredValue: 900 }), "1.1× above QLever");
+    assert.equal(peerBadge(smallMargin, "lower"), "Tie with QLever");
+    assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "Tie with QLever");
   });
 });

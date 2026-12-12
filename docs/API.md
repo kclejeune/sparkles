@@ -4,9 +4,9 @@ description: HTTP request and response contracts for Fuseki-compatible SPARQL an
 
 # Sparkles HTTP API
 
-This document is the reference for the Sparkles HTTP API. The server speaks the Fuseki
-protocol, so existing Jena tooling such as `rdfconnection`, `s-query` and YASGUI works
-unchanged. The `/$/…` extensions provide dataset administration, history, search
+Sparkles accepts standard SPARQL and Graph Store requests from Fuseki clients.
+Check the [migration checklist](COMPARISON.md#fuseki-migration-checklist) for
+configuration, limits and unsupported extensions. The `/$/…` extensions provide dataset administration, history, search
 configuration, validation and agent services. The sections below are grouped by area,
 from the server and its datasets through queries, history, search, reasoning and
 validation, to access control and the agent endpoints.
@@ -8442,6 +8442,8 @@ by reciprocal rank fusion (Cormack, Clarke and Büttcher, SIGIR 2009). The desig
 
 ```sparql
 PREFIX spk: <urn:x-sparkles:>
+PREFIX ex: <http://example.org/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 SELECT ?s ?score ?textRank ?vectorRank WHERE {
   (?s ?score ?textRank ?vectorRank) spk:hybridSearch (
       (rdfs:label "brown fox" 100 "lang:en")
