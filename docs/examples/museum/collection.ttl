@@ -1,0 +1,16 @@
+@prefix m: <https://museum.example/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+m:engraver a rdf:Property .
+m:vale rdfs:label "Mira Vale" ; m:died 1948 .
+m:mv   rdfs:label "M. Vale" .
+m:reed rdfs:label "Theo Reed" .
+
+m:p1 rdfs:label "West Pier"  ; m:plateYear 1934 .
+m:p2 rdfs:label "Breakwater" ; m:plateYear 1941 .
+m:p3 rdfs:label "Salt Marsh" ; m:plateYear 1952 .
+
+# Transcriptions from the fictional museum archive.
+m:artists rdf:value "Mira Vale (1908–1948) signed her plates M. Vale." .
+m:ledger  rdf:value "1952. Theo Reed engraved P3 after a sketch by Mira Vale." .
