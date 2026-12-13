@@ -2230,16 +2230,14 @@ pub(super) fn run(
         stats.mode = "all rows";
     }
     let _held = ctx.charge(super::ctx::table_bytes(keys.len(), 1))?;
-    let probe_charge = ctx.charge(0)?;
+    let mut probe_charge = ctx.incremental_charge()?;
     let rs = if left.is_empty() {
         spec.probes
             .iter()
             .map(|p| Table::new(p.scan.cols.iter().map(|c| c.1).collect()))
             .collect()
     } else {
-        read_probes(ctx, spec, &keys, unbound, &mut stats, &mut |b| {
-            probe_charge.resize(b)
-        })?
+        read_probes(ctx, spec, &keys, unbound, &mut stats, &mut probe_charge)?
     };
     let out = combine(ctx, spec, left, kc, &keys, unbound, &rs)?;
     Ok((out.project(vars), stats))
@@ -2319,15 +2317,13 @@ pub(super) fn probe_for(ctx: &Ctx, probe: &Node, left: &Table) -> Result<Option<
         keys: keys.len(),
         ..Stats::default()
     };
-    let probe_charge = ctx.charge(0)?;
+    let mut probe_charge = ctx.incremental_charge()?;
     let mut t = if keys.is_empty() {
         Table::new(scan.cols.iter().map(|c| c.1).collect())
     } else {
-        read_probes(ctx, &spec, &keys, false, &mut stats, &mut |b| {
-            probe_charge.resize(b)
-        })?
-        .pop()
-        .expect("one probe")
+        read_probes(ctx, &spec, &keys, false, &mut stats, &mut probe_charge)?
+            .pop()
+            .expect("one probe")
     };
     drop(held);
     // the probe table's first column is the key, read in key order
@@ -2339,13 +2335,13 @@ pub(super) fn probe_for(ctx: &Ctx, probe: &Node, left: &Table) -> Result<Option<
         .iter()
         .filter(|v| t.col_of(**v).is_none())
         .count();
-    probe_charge.resize(
+    probe_charge(
         table_capacity_bytes(&t)
             .saturating_add(t.len as u64 * extra as u64 * size_of::<Id>() as u64)
             .saturating_add(probe.vars.len() as u64 * 40),
     )?;
     let projected = t.project(&probe.vars);
-    probe_charge.resize(table_capacity_bytes(&projected))?;
+    probe_charge(table_capacity_bytes(&projected))?;
     Ok(Some((projected, stats)))
 }
 
@@ -2941,6 +2937,7 @@ mod dense_ahead_tests {
     #[test]
     fn probe_growth_keeps_one_live_charge_without_rescanning_siblings() {
         use crate::error::BudgetKind;
+        use crate::sparql::query_memory::LEDGER_OPS;
 
         let store = Store::in_memory(StoreOptions::default());
         store
@@ -2995,7 +2992,14 @@ mod dense_ahead_tests {
                 ctx.max_rows = if walk { 8 } else { 6 };
                 let charge = ctx.charge(0).unwrap();
                 PROBE_CAPACITY_SCANS.with(|n| n.set(0));
-                let out = read(&ctx, &mut |bytes| charge.resize(bytes)).unwrap();
+                let mut changes = 0;
+                let out = read(&ctx, &mut |bytes| {
+                    if bytes != charge.bytes() {
+                        changes += 1;
+                    }
+                    charge.resize(bytes)
+                })
+                .unwrap();
                 let scans = PROBE_CAPACITY_SCANS.with(std::cell::Cell::get);
                 assert_eq!([out[0].len(), out[1].len()], [2, 6]);
                 assert_eq!(out[0].vars, [0, 1]);
@@ -3021,6 +3025,45 @@ mod dense_ahead_tests {
                     Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
                 ));
                 assert!(held.bytes() < retained);
+
+                // Run the same star through the real cursor accounting path. Each
+                // changed size needs one lock, including the initial admission.
+                let mut left = Table::new(vec![0]);
+                left.push_row(&[Id(keys[0])]);
+                let join = |ctx: &Ctx| {
+                    let previous = FORCE_WALK.with(|f| f.replace(Some(walk)));
+                    let result = run(ctx, &spec, &left, &[0, 1, 2]);
+                    FORCE_WALK.with(|f| f.set(previous));
+                    result
+                };
+                let mut cursor = Ctx::new(snap.clone());
+                cursor.opt.gallop_index_join = gallop;
+                cursor.enable_cursor_accounting().unwrap();
+                let live = super::super::ctx::table_bytes(1, 1) + retained;
+                cursor.mem_limit = live - 1;
+                assert!(matches!(
+                    join(&cursor),
+                    Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+                        && b.requested == live
+                ));
+                assert!(cursor.has_mem_refusal());
+                assert_eq!(cursor.live_bytes(), 0);
+
+                let mut cursor = Ctx::new(snap.clone());
+                cursor.opt.gallop_index_join = gallop;
+                cursor.enable_cursor_accounting().unwrap();
+                // Combine checks twelve rows with three variables and one extra slot.
+                cursor.mem_limit = live + super::super::ctx::table_bytes(12, 4);
+                let before = LEDGER_OPS.with(std::cell::Cell::get);
+                let (joined, _) = join(&cursor).unwrap();
+                let locks = LEDGER_OPS.with(std::cell::Cell::get) - before;
+                assert_eq!(joined.len(), 12);
+                assert_eq!(cursor.live_bytes(), 0);
+                assert_eq!(cursor.mem_peak(), cursor.mem_limit);
+                assert!(!cursor.has_mem_refusal());
+                // Three locks for keys, two for probe owner lookup and release,
+                // and two per output check in combine.
+                assert!(locks <= changes + 9, "{locks} locks for {changes} changes");
             }
         }
     }

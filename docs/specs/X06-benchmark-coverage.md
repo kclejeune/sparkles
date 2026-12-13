@@ -1638,9 +1638,30 @@ repeat replaces the first measurement for `values-star` only.
 
 The index join now tracks total buffer capacity as each table grows. This
 avoids rescanning the other tables and preserves the memory checks before
-and after each allocation. Item 328 covers remaining execution and HTTP
+and after each allocation.
+
+On Atlas, `3da88a0e` matched all 30 answers from `516bb774`.
+The eight-round repeat measured an 11.0% execution increase on `path-plus`.
+The table uses that repeat for `path-plus` and the four initial rounds for
+the other queries. The same thresholds apply throughout.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `employee-docs` | 0.97 | — |
+| `expr-bind-group` | 2.47 | — |
+| `group-avg` | 19.31 | — |
+| `knows-reach` | 72.92 | 126.50 |
+| `optional-chain` | 57.50 | 334.00 |
+| `order-by-full` | — | 1828.00 |
+| `path-plus` | 1.05 | — |
+| `regex-iri` | 18.07 | 26.00 |
+| `star-join` | 27.25 | 41.00 |
+| `star-lookup` | 5.68 | — |
+| `values-star` | 1.81 | — |
+
+Item 328 covers remaining execution and HTTP
 increases across all 30 queries in the Atlas verification of the commit
-introducing this repair against `516bb774`.
+introducing the path and join changes against `516bb774`.
 
 Before the next batch that changes query execution, repeat the comparison in
 both orders on a quiet Intel host. Bisect persistent execution costs with the same data and query plans.

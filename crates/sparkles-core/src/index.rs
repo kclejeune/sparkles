@@ -614,6 +614,22 @@ impl Block {
     pub fn key_range(&self, lo: &Key, hi: &Key) -> (usize, usize) {
         let n = self.len();
         let d = bound_cols(lo, hi).count_ones() as usize;
+        if d == 2 && lo[..2] == hi[..2] {
+            // A two-column prefix seek only needs the leading pair. On a miss or
+            // a single match, avoid a second binary search over the rest of the block.
+            let pair = (lo[0], lo[1]);
+            let at = |i: usize| (self.cols[0][i], self.cols[1][i]);
+            let start = partition(n, |i| at(i) < pair);
+            if start == n || at(start) != pair {
+                return (start, start);
+            }
+            let next = start + 1;
+            if next == n || at(next) != pair {
+                return (start, next);
+            }
+            let tail = next + 1;
+            return (start, tail + partition(n - tail, |i| at(tail + i) == pair));
+        }
         let lead = |i: usize| -> Key {
             let mut k = [0; 4];
             for (c, x) in k.iter_mut().enumerate().take(d) {
@@ -3285,6 +3301,53 @@ impl PermIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_column_seeks_match_sorted_rows_with_masked_suffixes() {
+        let max = u64::MAX;
+        let pairs = [
+            (0, 0),
+            (1, 0),
+            (1, 2),
+            (1, 2),
+            (1, 2),
+            (1, max),
+            (2, 0),
+            (2, 0),
+            (max, max),
+        ];
+        // Every slice is a potential block or segment, including a split run.
+        for start in 0..=pairs.len() {
+            for end in start..=pairs.len() {
+                let rows = &pairs[start..end];
+                let block = Block::from_cols(
+                    [
+                        rows.iter().map(|p| p.0).collect(),
+                        rows.iter().map(|p| p.1).collect(),
+                        Vec::new(),
+                        Vec::new(),
+                    ],
+                    rows.len(),
+                );
+                for a in [0, 1, 2, 3, max] {
+                    for b in [0, 1, 2, 3, max] {
+                        let lo = [a, b, 0, 0];
+                        let hi = [a, b, max, max];
+                        let first = rows.iter().take_while(|&&p| p < (a, b)).count();
+                        let past = rows.iter().take_while(|&&p| p <= (a, b)).count();
+                        assert_eq!(block.key_range(&lo, &hi), (first, past));
+                    }
+                }
+                // A two-column interval still needs distinct lower and upper bounds.
+                let first = rows.iter().take_while(|&&p| p < (1, 2)).count();
+                let past = rows.iter().take_while(|&&p| p <= (2, 0)).count();
+                assert_eq!(
+                    block.key_range(&[1, 2, 0, 0], &[2, 0, max, max]),
+                    (first, past)
+                );
+            }
+        }
+    }
 
     /// A full column fits its shard of the column cache in budgets from 1 MiB to 4 GiB,
     /// whatever the host's CPU count.

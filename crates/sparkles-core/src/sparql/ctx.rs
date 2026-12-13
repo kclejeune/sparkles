@@ -3508,6 +3508,35 @@ impl Ctx {
         Ok(c)
     }
 
+    /// An initially empty charge for repeated exact resizes. Keep the ledger owner
+    /// from the first growth so later growth needs only the reservation lock.
+    /// A charge started on the fast account follows normal promotion through resize.
+    pub(super) fn incremental_charge(&self) -> Result<impl FnMut(u64) -> Result<()> + '_> {
+        let charge = self.charge(0)?;
+        let ledger = self.memory.get();
+        let mut owner = None;
+        Ok(move |bytes| {
+            let current = charge.bytes();
+            let Some(ledger) = ledger.filter(|_| bytes > current) else {
+                return charge.resize(bytes);
+            };
+            let owner = match &owner {
+                Some(owner) => owner,
+                None => owner.insert(
+                    ledger
+                        .owner(self.grant())
+                        .inspect_err(|e| self.note_mem_refusal(e))?,
+                ),
+            };
+            ledger
+                .reserve(owner, self.mem_limit, bytes - current, false)
+                .inspect_err(|e| self.note_mem_refusal(e))?;
+            charge.owner.set(Some(owner.id));
+            charge.bytes.set(bytes);
+            Ok(())
+        })
+    }
+
     /// Attempt to charge `bytes` for an optional performance cache without recording a
     /// memory refusal when the query budget or pool cannot spare it. Keeps the fast
     /// memory account when the query has no ledger.
