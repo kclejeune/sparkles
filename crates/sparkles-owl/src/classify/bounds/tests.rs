@@ -708,6 +708,178 @@ fn settled_as_whole_dl(body: &str) -> Classification {
     last.unwrap()
 }
 
+// Check the original names independently of both solvers. A missing row in both
+// answers would pass a differential test.
+fn declared_rows(sat: &Saturation, consistent: bool, rows: &[(&str, &[Class])]) {
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(name, types)| {
+            (
+                NamedIndividual::new(format!("urn:bounds:{name}")),
+                types.iter().cloned().collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect();
+    let answer = sat.realization().unwrap();
+    assert_eq!(answer.consistent, consistent);
+    let actual: Vec<_> = answer
+        .types
+        .into_iter()
+        .map(|(name, types)| (name, types.into_iter().collect::<BTreeSet<_>>()))
+        .collect();
+    assert_eq!(actual, expected);
+    let mut visited = Vec::new();
+    assert_eq!(
+        sat.visit_realization(&mut |name, types| {
+            visited.push((
+                NamedIndividual::new(name),
+                types.map(Class::new).collect::<BTreeSet<_>>(),
+            ));
+            true
+        }),
+        Some(Some(consistent))
+    );
+    visited.sort();
+    assert_eq!(visited, expected);
+    assert_eq!(sat.visit_realization(&mut |_, _| false), Some(None));
+    let mut classes = BTreeSet::from([Class::thing(), Class::nothing(), class("Unmet")]);
+    if consistent {
+        for (_, types) in &expected {
+            classes.extend(types.iter().cloned());
+        }
+    } else {
+        classes.extend([class("L"), class("Every")]);
+    }
+    for c in classes {
+        let names: Vec<_> = expected
+            .iter()
+            .filter(|(_, cs)| !consistent || cs.contains(&c))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for _ in 0..2 {
+            let mut instances = sat.describe(&c).unwrap().instances;
+            instances.sort();
+            assert_eq!(instances, names, "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn declared_individual_has_universal_types_with_and_without_bounds() {
+    for extra in [
+        "",
+        "SubClassOf(owl:Thing :Every)",
+        "ClassAssertion(:L :real)",
+    ] {
+        let body = format!(
+            "Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
+             DisjointUnion(:U :L :R) SubClassOf(:X ObjectExactCardinality(2 :r :F)) {extra}"
+        );
+        let input = ontology(&body);
+        let rows: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let mut ghost = vec![Class::thing()];
+        if extra.contains(":Every") {
+            ghost.push(class("Every"));
+        }
+        let real = [Class::thing(), class("L"), class("U")];
+        let mut expected = vec![("ghost", ghost.as_slice())];
+        if extra.contains(":real") {
+            expected.push(("real", &real));
+        }
+        for limits in [
+            Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+            tight(),
+        ] {
+            let (out, sat) = classify(&rows, &limits);
+            assert!(out.complete && out.consistent, "{body}");
+            assert_eq!(out.stats.bounds_certified, limits.bounds);
+            declared_rows(&sat, true, &expected);
+        }
+        settled_as_whole_dl(&body);
+    }
+}
+
+#[test]
+fn declared_individual_in_el_with_aliases_and_in_an_inconsistent_run() {
+    for extra in [
+        "",
+        "SameIndividual(:a :alias) ClassAssertion(:Unmet _:anon)",
+        "ClassAssertion(owl:Nothing :a)",
+    ] {
+        let input = ontology(&format!(
+            "Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
+             ClassAssertion(:L :a) SubClassOf(owl:Thing :Every) {extra}"
+        ));
+        let rows: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        for threads in [1, 4] {
+            let (out, sat) = classify(
+                &rows,
+                &Limits {
+                    threads,
+                    ..Limits::default()
+                },
+            );
+            assert!(out.complete);
+            if extra.contains("Nothing") {
+                declared_rows(&sat, false, &[("a", &[]), ("ghost", &[])]);
+            } else {
+                let a = [Class::thing(), class("Every"), class("L")];
+                let mut expected = vec![("a", a.as_slice())];
+                if extra.contains("alias") {
+                    expected.push(("alias", &a));
+                }
+                let ghost = [Class::thing(), class("Every")];
+                expected.push(("ghost", &ghost));
+                declared_rows(&sat, true, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn declared_individual_memory_refusal_and_retry() {
+    let mut input = Vec::new();
+    for i in 0..128 {
+        input.push(K::Declaration(Entity::NamedIndividual(
+            NamedIndividual::new(format!("urn:bounds:{i}{}", "x".repeat(1024))),
+        )));
+    }
+    let rows: Vec<_> = input.iter().chain(&input).collect();
+    let mut sat = Saturation::new();
+    assert!(matches!(
+        sat.classify(
+            &rows,
+            None,
+            &Limits {
+                max_memory: Some(1),
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Memory { .. })
+    ));
+    assert!(sat.realization().is_none());
+    assert!(sat.visit_realization(&mut |_, _| true).is_none());
+    assert!(sat.describe(&Class::thing()).is_none());
+    let out = sat
+        .classify(
+            &rows,
+            None,
+            &Limits {
+                threads: 4,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+    assert!(out.complete && out.consistent);
+    let types = sat.realization().unwrap().types;
+    assert_eq!(types.len(), input.len());
+    assert!(types.windows(2).all(|w| w[0].0 < w[1].0));
+    assert!(types.iter().all(|(_, cs)| cs == &[Class::thing()]));
+}
+
 #[test]
 fn a_disjunct_that_a_disjointness_rules_out_leaves_the_other() {
     // i is a Q or an R and no Q, so it is an R and an S, which a lemma of the lower

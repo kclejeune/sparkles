@@ -3069,6 +3069,111 @@ fn handbacks() -> usize {
     retained_norm::HANDBACKS.with(|c| c.get())
 }
 
+#[test]
+fn declared_individual_and_assertion_keep_independent_counts() {
+    for threads in [1, 4] {
+        let (mut sat, mut before) = kept(BASE);
+        let name = NamedIndividual::new("urn:norm:z");
+        let b = Class::new("urn:norm:B");
+        for (declared, asserted) in [
+            (true, false),
+            (true, true),
+            (true, false),
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (false, false),
+        ] {
+            let mut lines = vec!["SubClassOf(:H :A)"];
+            if declared {
+                lines.push("Declaration(NamedIndividual(:z))");
+            }
+            if asserted {
+                lines.push("ClassAssertion(:B :z)");
+            }
+            let now = kinds(&with(&lines));
+            edit(&mut sat, &before, &now, threads);
+            let (counts, exact) = sat.retained_norm.as_ref().unwrap().individual_counts();
+            assert!(exact);
+            assert_eq!(
+                counts.iter().sum::<u32>(),
+                u32::from(declared) + u32::from(asserted)
+            );
+            let names = |present: bool| if present { vec![name.clone()] } else { vec![] };
+            for _ in 0..2 {
+                assert_eq!(
+                    sat.describe(&Class::thing()).unwrap().instances,
+                    names(declared || asserted)
+                );
+                assert_eq!(sat.describe(&b).unwrap().instances, names(asserted));
+            }
+            let mut types = vec![Class::thing()];
+            if asserted {
+                types.extend([b.clone(), Class::new("urn:norm:C")]);
+            }
+            let expected: Vec<_> = names(declared || asserted)
+                .into_iter()
+                .map(|n| (n, sorted(&types)))
+                .collect();
+            let actual: Vec<_> = sat
+                .realization()
+                .unwrap()
+                .types
+                .into_iter()
+                .map(|(n, cs)| (n, sorted(&cs)))
+                .collect();
+            assert_eq!(actual, expected);
+            let mut visited = Vec::new();
+            assert_eq!(
+                sat.visit_realization(&mut |n, cs| {
+                    let mut cs: Vec<_> = cs.map(Class::new).collect();
+                    cs.sort();
+                    cs.dedup();
+                    visited.push((NamedIndividual::new(n), cs));
+                    true
+                }),
+                Some(Some(true))
+            );
+            assert_eq!(visited, expected);
+            before = now;
+        }
+    }
+}
+
+#[test]
+fn declared_individual_removal_before_an_unrooted_disjunction() {
+    let declaration = "Declaration(NamedIndividual(:z))";
+    for threads in [1, 4] {
+        for counting in [false, true] {
+            let limits = Limits {
+                rooted: false,
+                bounds: false,
+                counting,
+                ..lim(threads)
+            };
+            let (mut sat, warm) = kept(BASE);
+            let now = kinds(&with(&["SubClassOf(:H :A)", declaration]));
+            edit_with(&mut sat, &warm, &now, &limits).unwrap();
+            edit_with(&mut sat, &now, &warm, &limits).unwrap();
+            let mut lines = vec!["SubClassOf(:H :A)", "SubClassOf(:P ObjectUnionOf(:Q :R))"];
+            if counting {
+                lines.push("SubClassOf(:X ObjectMaxCardinality(2 :t :A))");
+            }
+            let dl = kinds(&with(&lines));
+            let out = edit_with(&mut sat, &warm, &dl, &limits).unwrap();
+            let refs: Vec<_> = dl.iter().collect();
+            let fresh = Saturation::new().classify(&refs, None, &limits).unwrap();
+            assert_eq!(out.stats.tier, fresh.stats.tier);
+            assert_eq!(out.complete, fresh.complete);
+            assert_eq!(out.taxonomy, fresh.taxonomy);
+        }
+    }
+    let d = kinds(declaration);
+    assert!(!tier_neutral(&d[0]));
+    assert!(!horn_neutral(&d[0]));
+}
+
 /// Assertion edits over a base with individuals, keys and data patch the normalized
 /// axioms and the index, give the individuals that go, and invalidate the kept contexts
 /// by the expressions the patch gives, at one and four threads (roadmap item 1365).
@@ -3076,6 +3181,14 @@ fn handbacks() -> usize {
 fn assertion_edits_patch_the_index_and_give_their_changes() {
     let steps = [
         abox_with(&["ClassAssertion(:B :g)"]),
+        abox_with(&["Declaration(NamedIndividual(:z))"]),
+        abox_with(&["Declaration(NamedIndividual(:z))", "ClassAssertion(:B :z)"]),
+        abox_with(&["Declaration(NamedIndividual(:z))"]),
+        ABOX.to_string(),
+        abox_with(&["Declaration(NamedIndividual(:z))"]),
+        abox_with(&["Declaration(NamedIndividual(:z))", "ClassAssertion(:B :z)"]),
+        abox_with(&["ClassAssertion(:B :z)"]),
+        ABOX.to_string(),
         abox_with(&["ClassAssertion(:B :g)", "ObjectPropertyAssertion(:p :g :a)"]),
         abox_with(&["ObjectPropertyAssertion(:p :g :a)", "SameIndividual(:g :h)"]),
         abox_with(&[

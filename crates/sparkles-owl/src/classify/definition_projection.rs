@@ -1516,7 +1516,7 @@ fn build_plan<'a>(
                 EntityRef::NamedIndividual(n) => {
                     if index::is_anonymous(n) {
                         has_anonymous = true;
-                    } else if !is_decl {
+                    } else {
                         admit(meter.push(&mut ind_refs, n), limits)?;
                     }
                 }
@@ -5731,10 +5731,79 @@ Ontology(
         let (sat, out) = assert_differential_eq(ofn, true);
         assert!(out.consistent);
         let real = sat.realization().expect("realization");
-        // Only met individuals (`:i1`, `:i2`) appear in `realization()`, matching baseline.
-        assert_eq!(real.types.len(), 2);
+        let names: Vec<_> = real.types.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(
+            names,
+            ["http://ex.org/i1", "http://ex.org/i2", "http://ex.org/i3"]
+        );
         for (_, ts) in &real.types {
-            assert_eq!(ts, &vec![Class::thing()]);
+            assert_eq!(ts, &[Class::thing()]);
+        }
+    }
+
+    #[test]
+    fn projected_declared_individual_at_the_detachment_threshold() {
+        use std::fmt::Write;
+        let ghost = NamedIndividual::new("urn:decl:ghost");
+        let every = Class::new("urn:decl:Every");
+        let mut ofn = String::from(
+            "Prefix(:=<urn:decl:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(Declaration(NamedIndividual(:ghost)) Declaration(NamedIndividual(:i0))
+             SubClassOf(owl:Thing :Every) ",
+        );
+        for i in 0..1024 {
+            write!(ofn, "ClassAssertion(ObjectSomeValuesFrom(:p :F) :i{i}) ").unwrap();
+            if !matches!(i, 0 | 1022 | 1023) {
+                continue;
+            }
+            let text = format!("{ofn})");
+            let doc = ofn_read::parse(&text).unwrap();
+            let rows: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+            let mut base = Saturation::new();
+            let reference = base.classify(&rows, None, &base_limits(1)).unwrap();
+            assert!(reference.complete && reference.consistent);
+            let mut sat = Saturation::new();
+            let limits = if i == 0 {
+                proj_limits(1)
+            } else {
+                Limits::default()
+            };
+            let out = sat.classify(&rows, None, &limits).unwrap();
+            assert!(out.complete && out.consistent);
+            assert_eq!(sat.projected, i != 1022);
+            assert_eq!(out.taxonomy, reference.taxonomy);
+            assert_eq!(sat.realization(), base.realization());
+            let real = sat.realization().unwrap();
+            assert_eq!(real.types.len(), i + 2);
+            assert!(real.types.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(real.types[0].0, ghost);
+            let mut expected = vec![Class::thing(), every.clone()];
+            expected.sort();
+            assert!(real.types.iter().all(|(_, ts)| ts == &expected));
+            let mut visited = BTreeMap::new();
+            assert_eq!(
+                sat.visit_realization(&mut |name, types| {
+                    let mut ts: Vec<_> = types.map(Class::new).collect();
+                    ts.sort();
+                    ts.dedup();
+                    assert!(visited.insert(name.to_owned(), ts).is_none());
+                    true
+                }),
+                Some(Some(true))
+            );
+            assert_eq!(visited.len(), i + 2);
+            assert_eq!(visited.get(ghost.as_str()), Some(&expected));
+            for c in [Class::thing(), every.clone()] {
+                let names = sat.describe(&c).unwrap().instances;
+                assert_eq!(names.len(), i + 2);
+                assert!(names.contains(&ghost));
+            }
+            assert!(
+                sat.describe(&Class::new("urn:decl:F"))
+                    .unwrap()
+                    .instances
+                    .is_empty()
+            );
         }
     }
 
@@ -6002,6 +6071,8 @@ Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
 Ontology(
   SubClassOf(:A :B)
   SubClassOf(:B ObjectSomeValuesFrom(:r :C))
+  Declaration(NamedIndividual(:ghost))
+  Declaration(NamedIndividual(:ind1))
   ClassAssertion(:A :ind1)
   ClassAssertion(:C :ind2)
   # Projected definitions over core
@@ -6012,6 +6083,20 @@ Ontology(
 "#;
         let (sat, out) = assert_differential_eq(ofn, true);
         assert!(out.consistent);
+        let ghost = NamedIndividual::new("http://ex.org/ghost");
+        assert!(
+            sat.describe(&Class::thing())
+                .unwrap()
+                .instances
+                .contains(&ghost)
+        );
+        assert!(
+            sat.realization()
+                .unwrap()
+                .types
+                .iter()
+                .any(|(n, ts)| *n == ghost && ts == &[Class::thing()])
+        );
         let ind1 = NamedIndividual::new("http://ex.org/ind1");
         let desc = sat
             .describe(&Class::new("http://ex.org/BAndExC"))
@@ -6028,11 +6113,19 @@ Ontology(
   SubClassOf(owl:Thing owl:Nothing)
   SubClassOf(:A :B)
   EquivalentClasses(:ProjEx ObjectSomeValuesFrom(:r :A))
+  Declaration(NamedIndividual(:ghost))
   ClassAssertion(:A :ind1)
 )
 "#;
-        let (_sat, out) = assert_differential_eq(ofn, true);
+        let (sat, out) = assert_differential_eq(ofn, true);
         assert!(!out.consistent);
+        assert!(
+            sat.realization()
+                .unwrap()
+                .types
+                .iter()
+                .any(|(n, ts)| n.as_str() == "http://ex.org/ghost" && ts.is_empty())
+        );
         assert!(out.taxonomy.top().classes.is_empty());
         assert!(
             out.taxonomy

@@ -4388,6 +4388,9 @@ fn normalize_axiom(
             let e = it.class(c);
             out.classes.push(e);
         }
+        K::Declaration(Entity::NamedIndividual(n)) => {
+            it.nominal(n);
+        }
         K::Declaration(_) => {}
         K::SubClassOf(a, b) => {
             let a = ce(a, it, &mut partial)?;

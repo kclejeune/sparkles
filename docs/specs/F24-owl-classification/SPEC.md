@@ -1275,10 +1275,10 @@ refuses inside the patch, after which the run answers as a fresh run does.
 Item 1365 then extends the patch to edits of assertions about named individuals. These are
 class and object property assertions, `SameIndividual`, `DifferentIndividuals`, negative
 object property assertions, declarations of individuals and class axioms with nominals.
-The kept state counts how often the held axioms other than declarations name each named
-individual, where it held one flag for each individual, so the state takes 4 bytes for each
-individual in place of 1, which is the memory this path trades for speed. The individuals
-of assertions are removed from the state by count. The index patch reads the individuals
+The kept state counts each mention of a named individual, including its declaration.
+A declaration gives the individual a nominal context even when no assertion names it.
+Each count replaces a one-byte flag with four bytes. Removing an assertion leaves the
+individual in the state while any mention remains. The index patch reads the individuals
 that the normalization meets after the edit, sets the index's individuals from them, and
 gives those it no longer meets, which the run passes to the invalidation with the changed
 expressions. That read polls and admits what it allocates as the rest of the patch does.

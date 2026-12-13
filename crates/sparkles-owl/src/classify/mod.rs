@@ -4718,8 +4718,8 @@ fn mentions_data(ax: &AxiomKind) -> bool {
 
 /// Whether an edit of `ax` is compatible with keeping a Horn (or data-bearing EL)
 /// interner when no disjunctive axiom is in play: like [`tier_neutral`], plus class
-/// axioms, data property domains, declarations and `DisjointDataProperties` over
-/// non-top, non-bottom data properties (roadmap item 753).
+/// axioms, data property domains, data property declarations and
+/// `DisjointDataProperties` over non-top, non-bottom data properties (roadmap item 753).
 fn horn_neutral(ax: &AxiomKind) -> bool {
     use ClassExpression as C;
     fn named(p: &ObjectPropertyExpression) -> bool {
@@ -4753,6 +4753,7 @@ fn horn_neutral(ax: &AxiomKind) -> bool {
                 *p != ObjectProperty::top() && *p != ObjectProperty::bottom()
             }
             Entity::DataProperty(p) => data_named(p),
+            Entity::NamedIndividual(_) => false,
             _ => true,
         },
         AxiomKind::SubClassOf(a, b) => plain(a) && plain(b),
@@ -4772,9 +4773,10 @@ fn horn_neutral(ax: &AxiomKind) -> bool {
 /// outside OWL 2 EL that a change interns as a premise, could keep Tier D from the
 /// axioms that remain. Class axioms and domains built from classes, intersections,
 /// unions, complements and existential, universal and number restrictions over other
-/// properties are neutral, and so are declarations and annotations. An at-most
-/// restriction also decides the tier, and a run that keeps the contexts of the Horn
-/// rules or of Tier D finds a tier that it moved once its index is built
+/// properties are neutral, and so are annotations. Declarations of individuals intern
+/// nominals. These declarations and those of the top and bottom object properties can
+/// change the tier. An at-most restriction also decides the tier. A run that keeps
+/// the contexts of the Horn rules or of Tier D detects a tier change once its index is built
 /// ([`Saturation::must_restart`]), while a run kept by the EL rules starts again
 /// after every change to an axiom outside OWL 2 EL, which a universal or a number
 /// restriction is.
@@ -4798,6 +4800,7 @@ fn tier_neutral(ax: &AxiomKind) -> bool {
     }
     match ax {
         _ if !logical(ax) => true,
+        AxiomKind::Declaration(Entity::NamedIndividual(_)) => false,
         AxiomKind::Declaration(e) => !matches!(
             e,
             Entity::ObjectProperty(p) if *p == ObjectProperty::top() || *p == ObjectProperty::bottom()

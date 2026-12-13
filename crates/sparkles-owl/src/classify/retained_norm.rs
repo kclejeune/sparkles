@@ -254,7 +254,7 @@ pub(super) struct RetainedNorm {
     rest_bytes: usize,
     /// for each class id, how many held axioms name the class in their signature
     mentions: Vec<u32>,
-    /// for each individual id, how often the held axioms other than declarations name
+    /// for each individual id, how often the held axioms, including declarations, name
     /// the named individual, which makes the normalization meet it, and for an anonymous
     /// individual, which no edit that patches names, 1 when the normalization met it
     /// (roadmap item 1365)
@@ -316,11 +316,10 @@ pub(super) fn each_class(
 /// each occurrence, without the top and bottom classes, which the interner never marks
 /// as met, and `ind`, when given, with the individual id of each named individual that
 /// the signature names, once for each occurrence, through the interner's canonical map
-/// as its normalization reads it, except in a declaration, which the normalization does
-/// not meet (roadmap item 1365). `Ok(false)` when the interner lacks one of them. The
-/// walk allocates nothing and polls every [`POLL_STEP`] occurrences, and it returns at
-/// a failed poll or a missing name, so that a wide axiom does not run past a deadline
-/// or a cancellation.
+/// as its normalization reads it, including in declarations (roadmap item 1365).
+/// The walk returns `Ok(false)` when the interner lacks a name. It allocates nothing,
+/// polls every [`POLL_STEP`] occurrences and stops at a failed poll or a missing name,
+/// so that a wide axiom does not run past a deadline or a cancellation.
 pub(super) fn each_entity(
     k: &AxiomKind,
     it: &Interner,
@@ -328,7 +327,6 @@ pub(super) fn each_entity(
     f: &mut impl FnMut(u32),
     mut ind: Option<&mut dyn FnMut(u32)>,
 ) -> Result<bool, Error> {
-    let declaration = matches!(k, AxiomKind::Declaration(_));
     enum Stop {
         Missing,
         Halt(Error),
@@ -360,7 +358,7 @@ pub(super) fn each_entity(
             }
         },
         &mut |n| {
-            let Some(g) = ind.as_mut().filter(|_| !declaration) else {
+            let Some(g) = ind.as_mut() else {
                 return Ok(());
             };
             tick()?;

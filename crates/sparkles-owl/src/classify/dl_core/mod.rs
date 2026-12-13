@@ -523,9 +523,9 @@ impl Answers {
                 b,
             )?
         }
-        // The Horn normalizer ignores bare role and individual declarations.
         // Materialize tautological rows for names used in logical operands so
-        // these contexts remain visible to realization and hierarchy visitors.
+        // their contexts survive the rewrite. Bare individual declarations
+        // already supply nominal contexts, while role declarations supply none.
         let mut individuals = b.zeros(s.names.len(), false)?;
         let mut roles = b.zeros(s.roles.len(), false)?;
         for &ax in rows {
