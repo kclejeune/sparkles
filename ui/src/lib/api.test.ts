@@ -197,17 +197,17 @@ describe('query', () => {
     expect(api.totalUnknown({ totalRows: 1, status: 'stopped' })).toBe(true);
   });
 
-  it('reads a streamed graph answer, whose statements come as quads, like an eager one', () => {
+  it('keeps mixed quads in wire order and preserves the eager split', () => {
     const t = (v: string): api.Term => ({ type: 'uri', value: v });
     const named = [t('s2'), t('p'), t('o'), t('g')] as [api.Term, api.Term, api.Term, api.Term];
     const r = api.normalizeResult({
       queryType: 'CONSTRUCT',
       triples: [],
-      quads: [[t('s1'), t('p'), t('o'), null], named],
+      quads: [named, [t('s1'), t('p'), t('o'), null]],
       meta: { totalRows: null, sentRows: 2, status: 'stopped' } as never,
     });
-    expect(r.triples).toEqual([[t('s1'), t('p'), t('o')]]);
-    expect(r.quads).toEqual([named]);
+    expect(r.triples).toEqual([]);
+    expect(r.quads).toEqual([named, [t('s1'), t('p'), t('o'), null]]);
     // an eager answer's triples and named-graph quads stay as they are
     const e = api.normalizeResult({
       queryType: 'CONSTRUCT',
@@ -507,5 +507,191 @@ describe('shex', () => {
     const calls = stubFetch(() => jsonResponse([]));
     await api.shexRaw('ds', 's', 'm', 'shapemap');
     expect(new URL(calls[0].url, 'http://x').searchParams.get('format')).toBe('shapemap');
+  });
+});
+
+describe('workbench downloads', () => {
+  const source = {
+    'Sparkles-Dataset-Id': 'dataset',
+    'Sparkles-Branch-Id': 'review-id',
+    'Sparkles-Graph-Scope': 'union=false',
+    'Sparkles-Commit': '41',
+  };
+  const answer = { queryType: 'SELECT', vars: ['s'], rows: [[{ type: 'uri', value: 'urn:a' }]] };
+  const native = (headers: Record<string, string>) =>
+    new Response(JSON.stringify(answer), { headers });
+
+  it('pins the effective text, branch, options and resolved commit while removing only send', async () => {
+    const full = [...answer.rows, [{ type: 'uri', value: 'urn:b' }]];
+    let head = 41;
+    let target = 'ds@review';
+    let text = 'PREFIX ex: <urn:> SELECT ?s WHERE { ?s ex:p ?o }';
+    const opts: api.QueryOptions = {
+      send: 1,
+      at: 'snapshot:old',
+      reasoning: 'demand',
+      reasoningProfile: 'rdfs',
+      execution: 'auto',
+      nocache: true,
+    };
+    const calls = stubFetch((url, init) => {
+      if (new Headers(init.headers).get('Accept') === api.SPARKLES_JSON) return native(source);
+      const at = new URL(url, 'https://example.org').searchParams.get('at');
+      return new Response(JSON.stringify(at === 'commit:41' ? full : [[head]]), {
+        headers: source,
+      });
+    });
+    const run = await api.queryWithReplay(target, text, opts);
+    head++;
+    target = 'ds@main';
+    text = 'PREFIX ex: <urn:new:> ASK {}';
+    opts.reasoning = false;
+    const blob = await run.replay!.download('application/json');
+    expect(JSON.parse(await blob.text())).toEqual(full);
+    expect(calls[1].init.body).toBe(calls[0].init.body);
+    expect(calls[1].init.body).not.toBe(text);
+    expect(calls[1].url).toBe(
+      '/ds@review/sparql?at=commit%3A41&nocache=true&execution=auto&reasoning=demand&reasoningProfile=rdfs',
+    );
+    expect(calls[1].url).not.toContain(target);
+  });
+
+  it('replays the exact repeated protocol selectors even after the options change', async () => {
+    const defaultGraphUris = ['urn:one?a=1&b=2', 'urn:two'];
+    const namedGraphUris = ['urn:n1', 'urn:n2#graph'];
+    const calls = stubFetch(() => native(source));
+    const pending = api.queryWithReplay('ds@review', 'SELECT * {}', {
+      defaultGraphUris,
+      namedGraphUris,
+    });
+    defaultGraphUris.pop();
+    namedGraphUris.reverse();
+    const run = await pending;
+    await run.replay!.download('text/csv');
+    expect(calls).toHaveLength(2);
+    for (const { url } of calls) {
+      const params = new URL(url, 'https://example.org').searchParams;
+      expect(params.getAll('default-graph-uri')).toEqual(['urn:one?a=1&b=2', 'urn:two']);
+      expect(params.getAll('named-graph-uri')).toEqual(['urn:n1', 'urn:n2#graph']);
+    }
+  });
+
+  it('cancels an export when union-default-graph changes at the same commit', async () => {
+    const changed = native({ ...source, 'Sparkles-Graph-Scope': 'union=true' });
+    stubFetch((url) => (url.includes('at=') ? changed : native(source)));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}');
+    expect(run.result.meta.graphScope).toBe('union=false');
+    await expect(run.replay!.download('text/csv')).rejects.toThrow('graph scope');
+    expect(changed.bodyUsed).toBe(true);
+  });
+
+  it('keeps the received rows but disables replay without graph scope evidence', async () => {
+    const headers = new Headers(source);
+    headers.delete('Sparkles-Graph-Scope');
+    stubFetch(() => new Response(JSON.stringify(answer), { headers }));
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}');
+    expect(run.result.rows).toEqual(answer.rows);
+    expect(run.replay).toBeUndefined();
+  });
+
+  it('keeps stored bindings in the POST body and pins the version actually executed', async () => {
+    const stored = { name: 'people', values: { person: 'private & value' } };
+    let current = '7';
+    const calls = stubFetch((url) => {
+      const version = new URL(url, 'https://example.org').searchParams.get('version') ?? current;
+      return native({
+        ...source,
+        'Sparkles-Query-Version': version,
+        'Sparkles-Query-Digest': 'original',
+      });
+    });
+    const pending = api.queryWithReplay('ds@review', stored, { send: 1, execution: 'server' });
+    stored.values.person = 'edited';
+    const run = await pending;
+    current = '8';
+    await run.replay!.download('text/csv');
+    expect(calls[1].url).toBe('/ds@review/queries/people?at=commit%3A41&version=7');
+    expect(calls[1].init.method).toBe('POST');
+    expect(calls[1].init.body).toBe('person=private+%26+value');
+    expect(calls[1].init.body).toBe(calls[0].init.body);
+    expect(new Headers(calls[1].init.headers).get('Accept')).toBe('text/csv');
+    expect(JSON.stringify(run)).not.toContain('private');
+  });
+
+  it.each([...Object.keys(source), 'Sparkles-Query-Version', 'Sparkles-Query-Digest'])(
+    'refuses a changed %s',
+    async (key) => {
+      const headers = {
+        ...source,
+        'Sparkles-Query-Version': '1',
+        'Sparkles-Query-Digest': 'original',
+      };
+      stubFetch((url) => native(url.includes('version=') ? { ...headers, [key]: '2' } : headers));
+      const run = await api.queryWithReplay('ds@review', { name: 'people', values: {} });
+      await expect(run.replay!.download('text/csv')).rejects.toThrow('did not confirm');
+    },
+  );
+
+  it.each(['eager', 'streaming', 'auto'] as const)(
+    'retains graph identity and requests an uncapped %s dataset',
+    async (execution) => {
+      const t = (value: string) => ({ type: 'uri', value });
+      const triple = [t('urn:s'), t('urn:p'), t('urn:o')];
+      const named = [...triple, t('urn:g')];
+      const body =
+        execution === 'eager'
+          ? { triples: [triple], quads: [named] }
+          : { triples: [], quads: [named, [...triple, null]] };
+      const headers = {
+        'Sparkles-Dataset-Id': 'ds-id',
+        'Sparkles-Commit': '42',
+        'Sparkles-Graph-Scope': 'union=false',
+      };
+      const calls = stubFetch((url, init) => {
+        if (new Headers(init.headers).get('Accept') === 'application/n-quads')
+          return new Response('<urn:s> <urn:p> <urn:o> <urn:g> .\n<urn:s> <urn:p> <urn:o> .\n', {
+            headers,
+          });
+        return new Response(
+          JSON.stringify({
+            queryType: 'CONSTRUCT',
+            ...body,
+            meta: { commit: 42, datasetId: 'ds-id', sentRows: 2, totalRows: 2 },
+          }),
+          { headers },
+        );
+      });
+      const run = await api.queryWithReplay(
+        'ds',
+        'CONSTRUCT { GRAPH <urn:g> { ?s ?p ?o } ?s ?p ?o } WHERE { ?s ?p ?o }',
+        { execution, send: 2 },
+      );
+      expect(api.resultLength(run.result)).toBe(2);
+      const blob = await run.replay!.download('application/n-quads');
+      expect((await blob.text()).trim().split('\n')).toEqual([
+        '<urn:s> <urn:p> <urn:o> <urn:g> .',
+        '<urn:s> <urn:p> <urn:o> .',
+      ]);
+      expect(calls[1].url).toBe(`/ds/sparql?execution=${execution}&at=commit%3A42`);
+    },
+  );
+
+  it('refuses to replay a response with conflicting native and HTTP revision evidence', async () => {
+    stubFetch(
+      () => new Response(JSON.stringify({ ...answer, meta: { commit: 42 } }), { headers: source }),
+    );
+    expect((await api.queryWithReplay('ds@review', 'SELECT * {}')).replay).toBeUndefined();
+  });
+
+  it('keeps the received result without replay evidence and never retries expired history at head', async () => {
+    const calls = stubFetch((url) =>
+      url.includes('at=') ? jsonResponse({ error: 'expired' }, 410) : native(source),
+    );
+    const stored = await api.queryWithReplay('ds@review', { name: 'people', values: {} });
+    expect(stored.replay).toBeUndefined();
+    expect(stored.result.rows).toEqual(answer.rows);
+    const run = await api.queryWithReplay('ds@review', 'SELECT * {}');
+    await expect(run.replay!.download('text/csv')).rejects.toMatchObject({ status: 410 });
+    expect(calls).toHaveLength(3);
   });
 });

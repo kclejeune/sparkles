@@ -463,11 +463,14 @@ pub fn demand_view(
     #[cfg(feature = "reasoning")]
     {
         use sparkles::reasoning::ReasoningMode;
-        let profile = match profile {
+        let profile_request = match profile {
             None => None,
-            Some(p) => Some(p.parse::<sparkles_reasoner::Profile>().map_err(|e| {
-                err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string())
-            })?),
+            Some(p) => Some(
+                p.parse::<sparkles_reasoner::ProfileRequest>()
+                    .map_err(|e| {
+                        err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string())
+                    })?,
+            ),
         };
         let setting_max = ds
             .dataset
@@ -478,14 +481,17 @@ pub fn demand_view(
             Some(n) => n.min(st.reason_max_derived),
         };
         let demand = sparkles::reasoning::Demand {
-            profile,
+            profile: None,
             max_derived: Some(max),
         };
         let mode = match mode {
             ReasoningMode::Auto(_) => ReasoningMode::Auto(demand),
             _ => ReasoningMode::Demand(demand),
         };
-        Ok(Some(ds.dataset.inference_view(mode)?))
+        Ok(Some(ds.dataset.inference_view_with_profile_request(
+            mode,
+            profile_request,
+        )?))
     }
     #[cfg(not(feature = "reasoning"))]
     {

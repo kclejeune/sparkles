@@ -2365,3 +2365,276 @@ fn read_config_preserves_io_error_type() {
         .expect("unreadable validation.json should preserve std::io::Error");
     assert_ne!(io.kind(), std::io::ErrorKind::NotFound);
 }
+
+#[test]
+fn i15_guard_hub_refusal_falls_back_to_full_validation() {
+    use std::fmt::Write as _;
+
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("@prefix ex: <http://ex.org/> .\nex:hub ex:ok 1 .\n");
+    for i in 0..MAX_FOCUS {
+        writeln!(data, "ex:n{i} ex:link ex:hub .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let mut config = cfg(
+        "warn",
+        &format!("{P} ex:Root {{ ex:link @ex:Leaf }} ex:Leaf {{ ex:ok [1] }}"),
+        "ex:n0@ex:Root",
+    );
+    config.timeout_seconds = 60.0;
+    let (guard, initial) = installed(set_config(&store, Some(config), &NoImports).unwrap());
+    assert_eq!((initial.blocking, initial.total), (0, 1));
+
+    let deleted = summary(&upd(&store, "DELETE DATA { ex:hub ex:ok 1 }").unwrap());
+    assert_eq!(
+        (
+            deleted.strategy,
+            deleted.fallback.as_deref(),
+            deleted.blocking,
+            deleted.total
+        ),
+        (Strategy::Full, Some("budget"), 1, 1)
+    );
+    assert_eq!(
+        verdicts(&guard, &store.snapshot())[0].2,
+        Status::Nonconformant
+    );
+
+    // Force conservative discovery with the exact counts still known.
+    *guard.typing().lock() = None;
+    let restored = summary(&upd(&store, "INSERT DATA { ex:hub ex:ok 1 }").unwrap());
+    assert_eq!(
+        (
+            restored.strategy,
+            restored.fallback.as_deref(),
+            restored.blocking,
+            restored.total
+        ),
+        (Strategy::Full, Some("budget"), 0, 1)
+    );
+    assert_eq!(verdicts(&guard, &store.snapshot())[0].2, Status::Conformant);
+}
+
+#[test]
+fn i15_pinned_typing_survives_publication_and_stale_generation_is_discarded() {
+    let store = Store::in_memory(StoreOptions::default());
+    let (guard, _) =
+        installed(set_config(&store, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
+    let engine = guard.inner.engine();
+    let pair = (Id(17), PairKind(0));
+    *engine.typing.lock() = Some(Arc::new(HeadTyping::new(
+        5,
+        31,
+        vec![(pair, Verdict::True)],
+    )));
+    let pinned = engine.typing.lock().clone().unwrap();
+    engine.on_committed(
+        6,
+        TypingUpdate::Delta {
+            generation: 31,
+            values: vec![(pair, Verdict::False)],
+        },
+        false,
+        None,
+    );
+    assert_eq!(pinned.commit, 5);
+    assert_eq!(pinned.values.get(&pair), Some(&Verdict::True));
+    let current = engine.typing.lock().clone().unwrap();
+    assert_eq!(current.commit, 6);
+    assert_eq!(current.values.get(&pair), Some(&Verdict::False));
+
+    engine.on_committed(
+        7,
+        TypingUpdate::Delta {
+            generation: 30,
+            values: vec![(pair, Verdict::True)],
+        },
+        false,
+        None,
+    );
+    assert!(engine.typing.lock().is_none());
+    assert_eq!(current.values.get(&pair), Some(&Verdict::False));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValidationCheckpoint {
+    Before,
+    Finish,
+    Publish,
+}
+
+thread_local! {
+    static VALIDATION_STOP: std::cell::Cell<Option<(ValidationCheckpoint, bool)>> = const {
+        std::cell::Cell::new(None)
+    };
+    static WALK_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn walk_focus_limit(default: usize) -> usize {
+    WALK_LIMIT.with(|limit| limit.take().unwrap_or(default))
+}
+
+pub(super) fn validation_checkpoint(
+    mut opts: WriteOptions,
+    checkpoint: ValidationCheckpoint,
+) -> WriteOptions {
+    VALIDATION_STOP.with(|stop| {
+        if let Some((_, cancel)) = stop.get().filter(|(at, _)| *at == checkpoint) {
+            stop.set(None);
+            if cancel {
+                opts.cancel = Some(Arc::new(AtomicBool::new(true)));
+            } else {
+                opts.deadline = Some(Instant::now());
+            }
+        }
+    });
+    opts
+}
+
+#[test]
+fn i15_r2_stopped_full_fallback_does_not_publish() {
+    for (mode, baseline, checkpoint, cancel) in [
+        (
+            "warn",
+            BaselinePolicy::Strict,
+            ValidationCheckpoint::Finish,
+            false,
+        ),
+        (
+            "reject",
+            BaselinePolicy::Grandfather,
+            ValidationCheckpoint::Finish,
+            false,
+        ),
+        (
+            "reject",
+            BaselinePolicy::Grandfather,
+            ValidationCheckpoint::Before,
+            true,
+        ),
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> . ex:root ex:link ex:leaf . ex:leaf ex:ok 1 ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let mut config = cfg(
+            mode,
+            &format!("{P} ex:Root {{ ex:link @ex:Leaf }} ex:Leaf {{ ex:ok [1] }}"),
+            "ex:root@ex:Root",
+        );
+        config.baseline = baseline;
+        let (guard, _) = installed(set_config(&store, Some(config), &NoImports).unwrap());
+        let head = store.snapshot().commit;
+        let pinned = guard.typing().lock().clone().unwrap();
+        let write = "INSERT DATA { ex:a ex:ok 1 . ex:b ex:ok 1 }";
+        VALIDATION_STOP.with(|stop| stop.set(Some((checkpoint, cancel))));
+        WALK_LIMIT.with(|limit| limit.set(Some(1)));
+        let error = upd(&store, write).err().unwrap();
+        assert!(VALIDATION_STOP.with(|stop| stop.get().is_none()));
+        assert!(if cancel {
+            matches!(error, Error::Cancelled)
+        } else {
+            matches!(error, Error::Timeout)
+        });
+        assert_eq!(store.snapshot().commit, head);
+        assert!(Arc::ptr_eq(
+            guard.typing().lock().as_ref().unwrap(),
+            &pinned
+        ));
+
+        WALK_LIMIT.with(|limit| limit.set(Some(1)));
+        let retried = summary(&upd(&store, write).unwrap());
+        assert_eq!(retried.strategy, Strategy::Full);
+        assert_eq!(retried.fallback.as_deref(), Some("budget"));
+        assert_eq!((retried.blocking, retried.total), (0, 1));
+        assert_eq!(store.snapshot().commit, head + 1);
+        assert_eq!(guard.typing().lock().as_ref().unwrap().commit, head + 1);
+    }
+}
+
+#[test]
+fn i15_r3_terminal_stop_preserves_guard_diagnostics() {
+    for (full, cancel) in [(false, false), (true, true)] {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> . ex:root ex:link ex:leaf . ex:leaf ex:ok 1 ."
+                    .to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let config = cfg(
+            "warn",
+            &format!("{P} ex:Root {{ ex:link @ex:Leaf }} ex:Leaf {{ ex:ok [1] }}"),
+            "{FOCUS ex:link _}@ex:Root",
+        );
+        let (guard, _) = installed(set_config(&store, Some(config), &NoImports).unwrap());
+        let head = store.snapshot().commit;
+        let pinned = guard.typing().lock().clone().unwrap();
+        guard.inner.record_full_millis(42);
+        let warnings = vec!["previous validation warning".to_string()];
+        *guard.inner.engine().warnings.lock() = warnings.clone();
+        assert_eq!(guard.status().associations, Some(1));
+
+        let write = "INSERT DATA { ex:a ex:link ex:leaf . ex:b ex:link ex:leaf }";
+        if full {
+            WALK_LIMIT.with(|limit| limit.set(Some(1)));
+        }
+        VALIDATION_STOP.with(|stop| stop.set(Some((ValidationCheckpoint::Publish, cancel))));
+        let error = upd(&store, write).err().unwrap();
+        assert!(VALIDATION_STOP.with(|stop| stop.get().is_none()));
+        assert!(if cancel {
+            matches!(error, Error::Cancelled)
+        } else {
+            matches!(error, Error::Timeout)
+        });
+        let stopped = guard.status();
+        assert_eq!(stopped.associations, Some(1));
+        assert_eq!(stopped.last_full_millis, Some(42));
+        assert_eq!(stopped.warnings, warnings);
+        assert_eq!(stopped.baseline.unwrap().commit, head);
+        assert_eq!(store.snapshot().commit, head);
+        assert!(Arc::ptr_eq(
+            guard.typing().lock().as_ref().unwrap(),
+            &pinned
+        ));
+
+        if full {
+            WALK_LIMIT.with(|limit| limit.set(Some(1)));
+        }
+        let retried = summary(&upd(&store, write).unwrap());
+        let status = guard.status();
+        assert_eq!(
+            retried.strategy,
+            if full {
+                Strategy::Full
+            } else {
+                Strategy::Incremental
+            }
+        );
+        assert_eq!(retried.total, 3);
+        assert_eq!(status.associations, Some(3));
+        if full {
+            assert_eq!(retried.fallback.as_deref(), Some("budget"));
+            assert_eq!(status.last_full_millis, Some(retried.millis));
+            assert!(!status.warnings.contains(&warnings[0]));
+        } else {
+            assert_eq!(status.last_full_millis, Some(42));
+            assert_eq!(status.warnings, warnings);
+        }
+        assert_eq!(store.snapshot().commit, head + 1);
+        assert_eq!(guard.typing().lock().as_ref().unwrap().commit, head + 1);
+    }
+}

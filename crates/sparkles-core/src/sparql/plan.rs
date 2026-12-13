@@ -473,6 +473,14 @@ pub struct PreparedGraphBranches {
     _held: Reservation,
 }
 
+#[derive(Clone)]
+pub enum GroupCountSource {
+    Index,
+    Metadata(Arc<super::stats::Counts>),
+    /// Read the pinned generation and both live GSPO deltas at execution time.
+    GraphSizes,
+}
+
 // `Values` / `Scan` are much larger than the other variants; nodes are few, so this is fine.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
@@ -600,8 +608,7 @@ pub enum Kind {
         spec: ScanSpec,
         key: VarId,
         counts: Vec<VarId>,
-        /// the counts per key from the index statistics (exact for this snapshot)
-        metadata: Option<Arc<super::stats::Counts>>,
+        source: GroupCountSource,
     },
     /// `COUNT(*)` over a join of two scans on one variable: both children are scans
     /// sorted on it, read as (key, run length) pairs; the count is Σ left × right
@@ -900,7 +907,12 @@ impl Node {
             Kind::CountDistinctScan { .. } => "CountDistinctFromIndex",
             Kind::CountFilterScan { .. } => "CountFilterFromRuns",
             Kind::GroupCountScan {
-                metadata: Some(_), ..
+                source: GroupCountSource::GraphSizes,
+                ..
+            } => "GraphSizesFromMetadata",
+            Kind::GroupCountScan {
+                source: GroupCountSource::Metadata(_),
+                ..
             } => "GroupCountFromMetadata",
             Kind::GroupCountScan { .. } => "GroupCountFromIndex",
             Kind::CountJoinRuns { .. } => "CountJoinFromRuns",
@@ -1691,6 +1703,17 @@ impl<'a> Planner<'a> {
     }
 
     pub fn plan(&mut self, gp: &GraphPattern, g: &ActiveGraph, filters: Vec<Expr>) -> Result<Node> {
+        self.plan_inner(gp, g, filters, false)
+    }
+
+    /// Only deterministic filters can pass a distinct count down to its join.
+    fn plan_inner(
+        &mut self,
+        gp: &GraphPattern,
+        g: &ActiveGraph,
+        filters: Vec<Expr>,
+        distinct_count: bool,
+    ) -> Result<Node> {
         self.ctx.check()?;
         use GraphPattern as GP;
         match gp {
@@ -1729,17 +1752,6 @@ impl<'a> Planner<'a> {
             GP::Bgp { .. } | GP::Path { .. } | GP::Join { .. } | GP::Graph { .. } => {
                 // a constant table joined with a UNION goes into each branch, where it
                 // binds the branch's lookups instead of meeting their whole result
-                let calls = |ctx: &Ctx, patterns: &[spargebra::term::TriplePattern]| {
-                    super::propertyext::has_calls(ctx, patterns)
-                        || patterns.iter().any(|t| match &t.predicate {
-                            spargebra::term::NamedNodePattern::NamedNode(p) => {
-                                super::catalog::property_functions()
-                                    .iter()
-                                    .any(|f| f == p.as_str())
-                            }
-                            _ => false,
-                        })
-                };
                 // the named graphs a table moving into `GRAPH ?g` is copied into, one
                 // plan of the inner pattern for each
                 let graphs = || {
@@ -1768,7 +1780,7 @@ impl<'a> Planner<'a> {
                     && self.input_table.is_none()
                     && let Some(pushed) = super::valuespush::rewrite(
                         gp,
-                        &|patterns| calls(self.ctx, patterns),
+                        &|patterns| self.pattern_calls(patterns),
                         &graphs,
                     )
                 {
@@ -1781,6 +1793,21 @@ impl<'a> Planner<'a> {
                     // extension aliases and dynamic calls that might be volatile.
                     && filters.is_empty();
                 let mut items = self.planning_vec()?;
+                if self.path_rewrites()
+                    && matches!(g, ActiveGraph::Default)
+                    && let Some(walks) = super::valuespush::restrict_walks(
+                        self.ctx,
+                        gp,
+                        &|patterns| self.pattern_calls(patterns),
+                        distinct_count,
+                    )?
+                {
+                    for operand in &walks.operands {
+                        self.collect(operand, g, &mut items)?;
+                    }
+                    drop(walks);
+                    return self.plan_group(items, filters);
+                }
                 self.collect(gp, g, &mut items)?;
                 if let Some(t) = &self.input_table {
                     let already_covered = !items.is_empty()
@@ -1797,7 +1824,7 @@ impl<'a> Planner<'a> {
                 if consider_union
                     && super::unionpush::screen(gp, &original)
                     && let Some(candidate) =
-                        super::unionpush::candidate(gp, &|patterns| calls(self.ctx, patterns))
+                        super::unionpush::candidate(gp, &|patterns| self.pattern_calls(patterns))
                     && candidate.worth_planning(&original)
                 {
                     // Planning a small pure anchor does not execute it. Keep broad
@@ -1856,7 +1883,12 @@ impl<'a> Planner<'a> {
                 let compiled = self.compile_in_branch(expr, g)?;
                 if self.branch_payload.borrow().is_none() {
                     fs.extend(compiled.conjuncts());
-                    return self.plan(inner, g, fs);
+                    return self.plan_inner(
+                        inner,
+                        g,
+                        fs,
+                        distinct_count && super::valuespush::fixed_filter(expr),
+                    );
                 }
                 // The conjuncts join the list in place, which grows to its size first.
                 let more = compiled.conjunct_count();
@@ -2454,12 +2486,28 @@ impl<'a> Planner<'a> {
                 variables,
                 aggregates,
             } => {
+                if let Some(n) = self.graph_size_group(inner, variables, aggregates, g)? {
+                    return self.apply_filters(n, filters);
+                }
                 if self.input_table.is_none()
                     && let Some(n) = self.pattern_count(inner, variables, aggregates, g)?
                 {
                     return self.apply_filters(n, filters);
                 }
-                let child = self.plan(inner, g, Vec::new())?;
+                let distinct_count = self.path_rewrites()
+                    && matches!(g, ActiveGraph::Default)
+                    && matches!(
+                        aggregates.as_slice(),
+                        [(
+                            _,
+                            AggregateExpression::FunctionCall {
+                                name: AggregateFunction::Count,
+                                distinct: true,
+                                expr: Expression::Variable(_)
+                            }
+                        )]
+                    );
+                let child = self.plan_inner(inner, g, Vec::new(), distinct_count)?;
                 let keys: Vec<VarId> = variables.iter().map(|v| self.ctx.var(v.as_str())).collect();
                 let aggs: Vec<(VarId, Agg)> = aggregates
                     .iter()
@@ -3724,6 +3772,112 @@ impl<'a> Planner<'a> {
         let mut n = Node::leaf(Kind::TextSearch(Box::new(spec)), vars, est, desc);
         n.cost = est * 4.0;
         Ok(n)
+    }
+
+    /// Recognize the entire group before GRAPH expands into a scan and graph names.
+    fn graph_size_group(
+        &self,
+        inner: &GraphPattern,
+        variables: &[spargebra::term::Variable],
+        aggregates: &[(spargebra::term::Variable, AggregateExpression)],
+        g: &ActiveGraph,
+    ) -> Result<Option<Node>> {
+        let ctx = self.ctx;
+        if !ctx.opt.metadata_counts
+            || !matches!(g, ActiveGraph::Default)
+            || self.input_table.is_some()
+            || !self.subst.is_empty()
+            || self.view_patterns.is_some()
+            || ctx.source_preparation.is_some()
+            || ctx.selector_default_only
+            || ctx.calls_extensions
+            || ctx.local_facts
+            || !ctx.reasoning_inputs.is_empty()
+            || ctx.snap.has_mask()
+            || ctx.graphs.as_ref().is_some_and(|a| a.triples.is_some())
+        {
+            return Ok(None);
+        }
+        let (
+            GraphPattern::Graph {
+                name: NamedNodePattern::Variable(name),
+                inner,
+            },
+            [key],
+            [(count, AggregateExpression::CountSolutions { distinct: false })],
+        ) = (inner, variables, aggregates)
+        else {
+            return Ok(None);
+        };
+        let GraphPattern::Bgp { patterns } = &**inner else {
+            return Ok(None);
+        };
+        let [t] = patterns.as_slice() else {
+            return Ok(None);
+        };
+        let (TermPattern::Variable(s), NamedNodePattern::Variable(p), TermPattern::Variable(o)) =
+            (&t.subject, &t.predicate, &t.object)
+        else {
+            return Ok(None);
+        };
+        if key != name
+            || [s, p, o].contains(&name)
+            || s == p
+            || s == o
+            || p == o
+            || !super::stats::graph_directory_valid(ctx)?
+        {
+            return Ok(None);
+        }
+        let key = ctx.var(name.as_str());
+        let count = ctx.var(count.as_str());
+        let vars = vec![key, count];
+        let active = ActiveGraph::Var(key);
+        let Some((graph, binding)) = self.graph_filter(&active)? else {
+            return Ok(Some(Node::empty(vars)));
+        };
+        if binding != Some(key) {
+            return Ok(None);
+        }
+        let estimate = graph.set_ids().map_or_else(
+            || {
+                ctx.snap
+                    .generation
+                    .stats
+                    .graphs
+                    .len()
+                    .saturating_add(ctx.snap.delta.inserts())
+            },
+            |ids| ids.len(),
+        );
+        let spec = ScanSpec {
+            perm: Perm::Gspo,
+            prefix: Vec::new(),
+            cols: vec![
+                (0, key),
+                (1, ctx.var(s.as_str())),
+                (2, ctx.var(p.as_str())),
+                (3, ctx.var(o.as_str())),
+            ],
+            eqs: Vec::new(),
+            graph,
+            graph_col: 0,
+            dedup: false,
+            src: self.triple(t, &active).src,
+        };
+        let mut node = Node::leaf(
+            Kind::GroupCountScan {
+                spec,
+                key,
+                counts: vec![count],
+                source: GroupCountSource::GraphSizes,
+            },
+            vars,
+            estimate.max(1) as f64,
+            format!("GSPO by {name} [graph statistics]"),
+        );
+        node.sorted = vec![key];
+        Ok(Some(node))
     }
 
     /// A GROUP BY that the predicate patterns answer (see [`super::patternplan`]), if
@@ -5250,6 +5404,28 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------- join groups ------
 
+    fn pattern_calls(&self, patterns: &[TriplePattern]) -> bool {
+        super::propertyext::has_calls(self.ctx, patterns)
+            || patterns.iter().any(|t| match &t.predicate {
+                spargebra::term::NamedNodePattern::NamedNode(p) => {
+                    super::catalog::property_functions()
+                        .iter()
+                        .any(|f| f == p.as_str())
+                }
+                _ => false,
+            })
+    }
+
+    fn path_rewrites(&self) -> bool {
+        self.ctx.opt.batched_paths
+            && self.ctx.source_preparation.is_none()
+            && self.input_table.is_none()
+            && self.view_patterns.is_none()
+            && self.subst.is_empty()
+            && !self.ctx.calls_extensions
+            && self.plan_charge.is_none()
+    }
+
     fn plan_group(&mut self, items: PlanningVec<Item>, filters: Vec<Expr>) -> Result<Node> {
         // The credit for each filter list on the checked route is declared before the
         // list it covers, and the parameter is moved below them, so that every list is
@@ -5270,6 +5446,36 @@ impl<'a> Planner<'a> {
                 Item::Triple(t) => triples.push(t)?,
                 Item::Path(p) => paths.push(p)?,
                 Item::Node(n) => nodes.push(n)?,
+            }
+        }
+
+        // A finite predicate alternative is a bag union. Expose both endpoints
+        // to component discovery so the join search can connect the two sides.
+        let reorder_paths = !paths.is_empty()
+            && self.path_rewrites()
+            && unpacks.is_empty()
+            && nodes.iter().all(|n| matches!(n.kind, Kind::Values(_)))
+            && filters
+                .iter()
+                .all(|e| super::exprcache::observable(self.ctx, e).is_none());
+        if reorder_paths {
+            use PropertyPathExpression as PP;
+            let mut i = 0;
+            while i < paths.len() {
+                let path = &paths[i];
+                if let (PT::V(s), PT::V(o), PP::Alternative(a, b)) = (path.s, path.o, &path.path)
+                    && s != o
+                    && !matches!(path.graph, ActiveGraph::Var(_))
+                    && matches!((&**a, &**b), (PP::NamedNode(_), PP::NamedNode(_)))
+                    && [s, o]
+                        .iter()
+                        .all(|v| triples.iter().any(|t| t.t.contains(&PT::V(*v))))
+                {
+                    let node = self.attach_path(Node::unit(), paths.remove(i))?;
+                    nodes.push(node)?;
+                } else {
+                    i += 1;
+                }
             }
         }
 
@@ -5468,7 +5674,13 @@ impl<'a> Planner<'a> {
             drop(leaves);
             Node::empty(vars)
         } else {
-            self.join_order(leaves, &mut filters, &mut settled, &mut joined_list)?
+            self.join_order(
+                leaves,
+                &mut filters,
+                &mut settled,
+                &mut joined_list,
+                reorder_paths.then_some(&mut paths),
+            )?
         };
         drop(scan_storage);
         drop(leaf_storage);
@@ -5621,11 +5833,12 @@ impl<'a> Planner<'a> {
     /// rest of `settled`, the credit for the grown list goes into `append_credit`, the
     /// caller's slot, which the caller declares before its list.
     fn join_order(
-        &self,
+        &mut self,
         leaves: Vec<Vec<Node>>,
         filters: &mut Vec<Expr>,
         settled: &mut Vec<Expr>,
         append_credit: &mut ListCredit,
+        bridges: Option<&mut PlanningVec<PathItem>>,
     ) -> Result<Node> {
         let n = leaves.len();
         let preparation = self
@@ -5799,6 +6012,9 @@ impl<'a> Planner<'a> {
         }
         // components connected by a spatial conjunct are joined on it
         super::geojoin::spatial_joins(&mut parts, filters, self.ctx)?;
+        if let Some(paths) = bridges {
+            self.join_path_components(&mut parts, paths, filters)?;
+        }
         // cross products between components, smallest first
         parts.sort_by(|a, b| a.est.total_cmp(&b.est));
         let mut it = parts.into_iter();
@@ -5807,6 +6023,74 @@ impl<'a> Planner<'a> {
             acc = self.join_components(acc, p, filters)?;
         }
         Ok(super::indexjoin::fuse_stars(acc, self.ctx))
+    }
+
+    /// Walk from one certain endpoint, then join on the other. A path whose
+    /// endpoints are already connected stays pending as a constraint.
+    fn join_path_components(
+        &mut self,
+        parts: &mut Vec<Node>,
+        paths: &mut PlanningVec<PathItem>,
+        filters: &mut Vec<Expr>,
+    ) -> Result<()> {
+        use PropertyPathExpression as PP;
+        let mut i = 0;
+        while i < paths.len() && parts.len() > 1 {
+            self.ctx.check()?;
+            let p = &paths[i];
+            let (PT::V(s), PT::V(o), PP::ZeroOrMore(inner) | PP::OneOrMore(inner)) =
+                (p.s, p.o, &p.path)
+            else {
+                i += 1;
+                continue;
+            };
+            let predicate = match &**inner {
+                PP::NamedNode(n) => Some((n, false)),
+                PP::Reverse(r) => match &**r {
+                    PP::NamedNode(n) => Some((n, true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let side = |v| parts.iter().position(|n| n.certain.contains(&v));
+            let (Some((pred, reverse)), Some(a), Some(b)) = (predicate, side(s), side(o)) else {
+                i += 1;
+                continue;
+            };
+            if a == b || matches!(p.graph, ActiveGraph::Var(_)) {
+                i += 1;
+                continue;
+            }
+            let stats = self
+                .ctx
+                .snap
+                .lookup_iri(pred.as_str())
+                .and_then(|id| self.ctx.snap.generation.stats.predicate(id.0));
+            // Charge a lookup per distinct start and expansion per incoming row.
+            let work = |n: &Node, v, forward| {
+                let fanout = stats.map_or(1.0, |p| {
+                    let starts = if forward != reverse {
+                        p.distinct_subjects
+                    } else {
+                        p.distinct_objects
+                    };
+                    p.count as f64 / starts.max(1) as f64
+                });
+                n.d(v).min(n.est) + n.est * fanout * (n.vars.len() + 1) as f64
+            };
+            let forward = work(&parts[a], s, true) <= work(&parts[b], o, false);
+            let right = parts.remove(a.max(b));
+            let left = parts.remove(a.min(b));
+            let (driver, other) = if forward == (a < b) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let expanded = self.attach_path(driver, paths.remove(i))?;
+            let joined = super::joinorder::join_admitted(expanded, other, self)?;
+            parts.push(self.place_retained(joined, filters, true)?);
+        }
+        Ok(())
     }
 
     fn choose_checked_scan(&self, options: Vec<Node>, filters: &mut Vec<Expr>) -> Result<Node> {
@@ -9176,7 +9460,7 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
                 spec,
                 key,
                 counts,
-                metadata,
+                source: metadata.map_or(GroupCountSource::Index, GroupCountSource::Metadata),
             },
             vars,
             est,

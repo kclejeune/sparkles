@@ -89,6 +89,13 @@ fn find<'a>(p: &'a PlanInfo, op: &str) -> Option<&'a PlanInfo> {
     p.children.iter().find_map(|c| find(c, op))
 }
 
+fn find_cursor<'a>(p: &'a sparkles_core::sparql::CursorPlan, op: &str) -> Option<&'a PlanInfo> {
+    if p.operator.operator == op {
+        return Some(&p.operator);
+    }
+    p.children.iter().find_map(|c| find_cursor(c, op))
+}
+
 fn warned(r: &QueryResult, code: &str) -> bool {
     r.plan().warnings.iter().any(|w| w.code == code)
 }
@@ -1112,15 +1119,6 @@ fn knn_max_radius_stops_early_with_fewer_qualifying_rows_than_k() {
         cursor_count += batch.len();
     }
     assert_eq!(cursor_count, 10);
-    fn find_cursor<'a>(
-        p: &'a sparkles_core::sparql::CursorPlan,
-        op: &str,
-    ) -> Option<&'a sparkles_core::sparql::PlanInfo> {
-        if p.operator.operator == op {
-            return Some(&p.operator);
-        }
-        p.children.iter().find_map(|c| find_cursor(c, op))
-    }
     let cknn = find_cursor(cursor.plan(), "SpatialKnn").expect("cursor SpatialKnn");
     assert!(
         cknn.counters.as_ref().unwrap()["candidates"]
@@ -1327,6 +1325,79 @@ fn knn_max_radius_preserves_exact_ties_units_and_bounds() {
             "{q}: {:?}",
             spatial.counters
         );
+    }
+}
+
+#[test]
+fn knn_mixed_crs_cutoffs_match_scan() {
+    use sparkles_core::geo::DistanceModel;
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://example.org/> .\n\
+         @prefix geo: <http://www.opengis.net/ont/geosparql#> .\n\
+         ex:utm geo:asWKT \"<http://www.opengis.net/def/crs/EPSG/0/32631> POINT(500000 1500)\"^^geo:wktLiteral .\n",
+    );
+    // The first 16 + 32 + 64 hits fill one evaluation batch at 1500.2 m.
+    // The next bound is about 1500.6 m, but UTM measures just 1500 m.
+    for i in 0..112 {
+        ttl.push_str(&format!(
+            "ex:g{i} geo:asWKT \"POINT(3 0.0135673516)\"^^geo:wktLiteral .\n"
+        ));
+    }
+    load(&s, &ttl);
+    s.enable_geo(GeoConfig {
+        distance: DistanceModel::Geodesic,
+        ..GeoConfig::default()
+    })
+    .unwrap();
+    let snap = s.snapshot();
+    let origin = "\"POINT(3 0)\"^^geo:wktLiteral";
+    for (args, filter, winner) in [
+        (format!("?w, {origin}"), "", "utm"),
+        (format!("?w, {origin}"), "FILTER(?d <= 1600)", "utm"),
+        (format!("?w, {origin}"), "FILTER(?d <= 1500.1)", "utm"),
+        // Constant first measures in CRS84, so the next bound still proves the winner.
+        (format!("{origin}, ?w"), "", "g0"),
+    ] {
+        let q = format!(
+            "SELECT ?s ?d {{ ?s geo:asWKT ?w . BIND(geof:metricDistance({args}) AS ?d) \
+             {filter} }} ORDER BY ?d ?s LIMIT 1"
+        );
+        let scan = run(&snap, &q, &opts(false));
+        assert!(find(scan.plan(), "SpatialKnn").is_none());
+        assert!(find(scan.plan(), "SpatialScan").is_none());
+        let expected = scan.test_application_rows();
+        assert_eq!(expected.len(), 1, "{q}");
+        assert_eq!(term(expected[0][0].clone()), winner, "{q}");
+
+        let eager = run(&snap, &q, &opts(true));
+        let eager_knn = find(eager.plan(), "SpatialKnn").expect("materialized SpatialKnn");
+        let mut cursor = select_cursor(
+            snap.clone(),
+            &format!("{P}{q}"),
+            &opts(true),
+            &CursorOptions {
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut streamed = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                streamed.push(batch.row(i).unwrap().values().to_vec());
+            }
+        }
+        let cursor_knn = find_cursor(cursor.plan(), "SpatialKnn").expect("cursor SpatialKnn");
+        assert_eq!(eager.test_application_rows(), expected, "materialized: {q}");
+        assert_eq!(streamed, expected, "cursor: {q}");
+        if winner == "g0" {
+            for plan in [eager_knn, cursor_knn] {
+                assert_eq!(plan.counters.as_ref().unwrap()["candidates"], 112, "{q}");
+            }
+        }
     }
 }
 

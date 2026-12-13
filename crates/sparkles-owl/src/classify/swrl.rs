@@ -38,7 +38,9 @@
 //! (`Ok(None)`), leaving the rule excluded rather than silently dropped.
 
 use super::certified::{Session, admit, sort};
-use super::dtcheck::range::{Defs, Fail as DtFail, Ranges, Rid};
+use super::dtcheck::range::{
+    Defs, Fail as DtFail, MembershipDefs, RangeBuild, RangeCheck, Ranges, Rid, map_backing_bytes,
+};
 use super::dtcheck::value::{self as dtval, DVal};
 use super::*;
 use crate::transform::Meter;
@@ -48,6 +50,7 @@ use DataRange as R;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,15 +80,76 @@ struct Scratch<'a> {
     work: Cell<usize>,
 }
 
+#[derive(Debug)]
+enum WorkStop {
+    Declined,
+    Error(Error),
+}
+
+impl From<Error> for WorkStop {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
+fn work_result<T>(result: Result<T, WorkStop>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(WorkStop::Declined) => Ok(None),
+        Err(WorkStop::Error(error)) => Err(error),
+    }
+}
+
 impl Scratch<'_> {
+    fn charge(&self, n: usize) -> usize {
+        let now = self.work.get().saturating_add(n);
+        self.work.set(now);
+        now
+    }
+
     fn spend(&self, n: usize) -> Result<bool, Error> {
         let before = self.work.get();
-        let now = before.saturating_add(n);
-        self.work.set(now);
+        let now = self.charge(n);
         if before / RANGE_POLL_STEP != now / RANGE_POLL_STEP {
             poll(self.limits)?;
         }
         Ok(now <= SWRL_WORK_BUDGET)
+    }
+
+    fn tick(&self, units: usize) -> Result<(), WorkStop> {
+        if self.spend(units)? {
+            Ok(())
+        } else {
+            Err(WorkStop::Declined)
+        }
+    }
+
+    fn admit_copy(
+        &self,
+        held: &mut Held<'_>,
+        prepaid: &mut usize,
+        bytes: usize,
+    ) -> Result<(), WorkStop> {
+        if bytes == 0 {
+            poll(self.limits)?;
+        }
+        self.tick(1)?;
+        let covered = bytes.min(*prepaid);
+        *prepaid -= covered;
+        held.grow(bytes - covered, self.limits)
+            .map_err(WorkStop::from)
+    }
+
+    fn copy_class(&self, class: &C, held: &mut Held<'_>) -> Result<C, WorkStop> {
+        let mut prepaid = dl_reduce::ce_retained_bytes_poll(class, &mut |n| self.tick(n))?;
+        held.grow(prepaid, self.limits)?;
+        copy::copy_class_checked(class, |bytes| self.admit_copy(held, &mut prepaid, bytes))
+    }
+
+    fn copy_range(&self, range: &R, held: &mut Held<'_>) -> Result<R, WorkStop> {
+        let mut prepaid = dl_reduce::dr_retained_bytes_poll(range, &mut |n| self.tick(n))?;
+        held.grow(prepaid, self.limits)?;
+        copy::copy_range_checked(range, |bytes| self.admit_copy(held, &mut prepaid, bytes))
     }
 
     fn grow(&self, bytes: usize) -> Result<(), Error> {
@@ -213,6 +277,29 @@ impl<'m> Held<'m> {
         Ok(())
     }
 
+    fn insert_tree<T: Ord>(
+        &mut self,
+        set: &mut BTreeSet<T>,
+        value: T,
+        limits: &Limits,
+    ) -> Result<bool, Error> {
+        if set.contains(&value) {
+            return Ok(false);
+        }
+        self.grow(
+            dl_reduce::btree_set_bytes::<T>(set.len() + 1)
+                - dl_reduce::btree_set_bytes::<T>(set.len()),
+            limits,
+        )?;
+        Ok(set.insert(value))
+    }
+
+    fn take_from(&mut self, source: &mut Self, bytes: usize) {
+        debug_assert!(std::ptr::eq(self.meter, source.meter));
+        source.bytes -= bytes;
+        self.bytes += bytes;
+    }
+
     fn trim_to(&mut self, bytes: usize) {
         debug_assert!(bytes <= self.bytes);
         self.meter.free(self.bytes.saturating_sub(bytes));
@@ -241,46 +328,122 @@ fn nothing() -> C {
     C::Class(Class::nothing())
 }
 
+fn singleton_heap(ind: &NamedIndividual) -> usize {
+    dl_reduce::btree_set_bytes::<Individual>(1).saturating_add(ind.as_str().len())
+}
+
 fn singleton(ind: &NamedIndividual) -> C {
     let mut set = BTreeSet::new();
     set.insert(Individual::Named(ind.clone()));
     C::ObjectOneOf(set)
 }
 
-fn intersect_ces(parts: Vec<C>) -> C {
-    let mut flat = BTreeSet::new();
-    for p in parts {
-        match p {
-            C::Class(c) if c.as_str() == crate::vocab::OWL_THING => {}
-            C::ObjectIntersectionOf(cs) => flat.extend(cs),
-            other => {
-                flat.insert(other);
-            }
-        }
+// The backing set grows while operands are live. Check comparisons as well
+// as insertion counts, since two nested operands can share a long prefix.
+fn insert_intersection_part<T: polled::CopySetKey>(
+    flat: &mut BTreeSet<T>,
+    part: T,
+    steps: &mut usize,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<(), WorkStop> {
+    s.tick(1)?;
+    let len = flat.len();
+    let before = held.bytes;
+    held.grow(
+        dl_reduce::btree_set_bytes::<T>(len + 1) - dl_reduce::btree_set_bytes::<T>(len),
+        s.limits,
+    )?;
+    polled::insert_checked(flat, part, steps, || {
+        poll(s.limits)?;
+        s.tick(1)
+    })?;
+    if flat.len() == len {
+        held.trim_to(before);
     }
-    match flat.len() {
-        0 => thing(),
-        1 => flat.into_iter().next().expect("len 1"),
-        _ => C::ObjectIntersectionOf(flat),
-    }
+    Ok(())
 }
 
-fn intersect_drs(parts: Vec<R>) -> R {
+fn intersect_ces(parts: Vec<C>, held: &mut Held<'_>, s: &Scratch<'_>) -> Result<C, WorkStop> {
     let mut flat = BTreeSet::new();
+    let mut steps = 0;
     for p in parts {
+        s.tick(1)?;
         match p {
-            R::Datatype(d) if d.as_str() == crate::vocab::RDFS_LITERAL => {}
-            R::IntersectionOf(rs) => flat.extend(rs),
-            other => {
-                flat.insert(other);
+            C::Class(c) if c.as_str() == crate::vocab::OWL_THING => {}
+            C::ObjectIntersectionOf(cs) => {
+                for member in cs {
+                    insert_intersection_part(&mut flat, member, &mut steps, held, s)?;
+                }
             }
+            other => insert_intersection_part(&mut flat, other, &mut steps, held, s)?,
         }
     }
-    match flat.len() {
-        0 => R::Datatype(Datatype::literal()),
-        1 => flat.into_iter().next().expect("len 1"),
-        _ => R::IntersectionOf(flat),
+    Ok(match flat.len() {
+        0 => {
+            held.grow(crate::vocab::OWL_THING.len(), s.limits)?;
+            thing()
+        }
+        1 => {
+            let member = flat.into_iter().next().expect("len 1");
+            held.trim_to(held.bytes - dl_reduce::btree_set_bytes::<C>(1));
+            member
+        }
+        _ => C::ObjectIntersectionOf(flat),
+    })
+}
+
+fn intersect_drs<'a>(
+    parts: impl IntoIterator<Item = Cow<'a, R>>,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<R, WorkStop> {
+    let mut flat = BTreeSet::new();
+    let mut steps = 0;
+    let mut insert = |member: Cow<'_, R>| {
+        let before = held.bytes;
+        let len = flat.len();
+        let member = match member {
+            Cow::Borrowed(range) => s.copy_range(range, held)?,
+            Cow::Owned(range) => range,
+        };
+        insert_intersection_part(&mut flat, member, &mut steps, held, s)?;
+        if flat.len() == len {
+            held.trim_to(before);
+        }
+        Ok::<(), WorkStop>(())
+    };
+    for p in parts {
+        s.tick(1)?;
+        if matches!(p.as_ref(), R::Datatype(d) if d.as_str() == crate::vocab::RDFS_LITERAL) {
+            continue;
+        }
+        match p {
+            Cow::Borrowed(R::IntersectionOf(rs)) => {
+                for member in rs {
+                    insert(Cow::Borrowed(member))?;
+                }
+            }
+            Cow::Owned(R::IntersectionOf(rs)) => {
+                for member in rs {
+                    insert(Cow::Owned(member))?;
+                }
+            }
+            other => insert(other)?,
+        }
     }
+    Ok(match flat.len() {
+        0 => {
+            held.grow(crate::vocab::RDFS_LITERAL.len(), s.limits)?;
+            R::Datatype(Datatype::literal())
+        }
+        1 => {
+            let member = flat.into_iter().next().expect("len 1");
+            held.trim_to(held.bytes - dl_reduce::btree_set_bytes::<R>(1));
+            member
+        }
+        _ => R::IntersectionOf(flat),
+    })
 }
 
 fn same_taxonomy(a: &Taxonomy, b: &Taxonomy, s: &Scratch<'_>) -> Result<Option<bool>, Error> {
@@ -723,19 +886,16 @@ mod builtins {
         Unknown,
     }
 
-    fn parse_special_f64(lex: &str) -> Option<f64> {
-        match lex {
-            "INF" | "+INF" => Some(f64::INFINITY),
-            "-INF" => Some(f64::NEG_INFINITY),
-            "NaN" => Some(f64::NAN),
-            _ => None,
-        }
+    fn number(lit: &Literal, s: &Scratch<'_>) -> Result<ParseNum, WorkStop> {
+        Ok(match literal_value(lit, s)? {
+            Some(value) => parse_num(lit, &value),
+            None => ParseNum::Unknown,
+        })
     }
 
-    fn parse_num(lit: &Literal) -> ParseNum {
-        let dval = match dtval::of_literal(lit) {
-            Ok(v) => v,
-            Err(_) => return ParseNum::Unknown,
+    fn parse_num(lit: &Literal, value: &LiteralValue<'_>) -> ParseNum {
+        let LiteralValue::Decoded(dval) = value else {
+            return ParseNum::NotNumeric;
         };
         if lit.language().is_some() {
             return ParseNum::NotNumeric;
@@ -768,26 +928,14 @@ mod builtins {
                 Some(d) => ParseNum::Ok(Num::Decimal(d)),
                 None => ParseNum::Unknown,
             },
-            "float" => {
-                let v = match parse_special_f64(lex) {
-                    Some(f) => f as f32,
-                    None => match lex.parse::<f32>() {
-                        Ok(f) => f,
-                        Err(_) => return ParseNum::Unknown,
-                    },
-                };
-                ParseNum::Ok(Num::Float(v))
-            }
-            "double" => {
-                let v = match parse_special_f64(lex) {
-                    Some(f) => f,
-                    None => match lex.parse::<f64>() {
-                        Ok(f) => f,
-                        Err(_) => return ParseNum::Unknown,
-                    },
-                };
-                ParseNum::Ok(Num::Double(v))
-            }
+            "float" => match dval {
+                DVal::Float(key) => ParseNum::Ok(Num::Float(dtval::float_from_key(*key))),
+                _ => ParseNum::Unknown,
+            },
+            "double" => match dval {
+                DVal::Double(key) => ParseNum::Ok(Num::Double(dtval::double_from_key(*key))),
+                _ => ParseNum::Unknown,
+            },
             _ => ParseNum::NotNumeric,
         }
     }
@@ -910,18 +1058,260 @@ mod builtins {
         Some(if neg { -mag } else { mag })
     }
 
-    enum ParseStr {
-        Ok(String),
+    enum ParseStr<'a> {
+        Ok(&'a str),
         NotString,
         Unknown,
     }
 
-    fn parse_string(lit: &Literal) -> ParseStr {
-        match dtval::of_literal(lit) {
-            Ok(DVal::Str(s)) => ParseStr::Ok(s),
-            Ok(_) => ParseStr::NotString,
-            Err(_) => ParseStr::Unknown,
+    use dtval::{BorrowedSpelling, borrowed_spelling};
+
+    enum LiteralValue<'a> {
+        String(&'a str),
+        Xml(&'a str),
+        Decoded(DVal),
+    }
+
+    fn literal_value<'a>(
+        lit: &'a Literal,
+        s: &Scratch<'_>,
+    ) -> Result<Option<LiteralValue<'a>>, WorkStop> {
+        let limits = s.limits;
+        match borrowed_spelling(lit) {
+            Some(BorrowedSpelling::Xml(xml)) => {
+                use sparkles_ontology::xml_literal::{lexical_checked, lexical_scratch_checked};
+                // Intake prepays one spelling. The estimator makes one linear scan.
+                // Recognition reports its actual work, including repeated key and scope
+                // operations. Charge only the part beyond the prepaid spelling.
+                let bytes = lexical_scratch_checked(xml, &mut |_| poll(limits))?;
+                let mut parser = Held::new(s.meter);
+                parser.grow(bytes, limits)?;
+                let mut prepaid = xml.len();
+                let valid = lexical_checked(xml, &mut |units| {
+                    poll(limits)?;
+                    let covered = units.min(prepaid);
+                    prepaid -= covered;
+                    if s.charge(units - covered) > SWRL_WORK_BUDGET {
+                        Err(WorkStop::Declined)
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                Ok(valid.then_some(LiteralValue::Xml(xml)))
+            }
+            Some(BorrowedSpelling::String { kind, text }) => {
+                Ok(dtval::valid_string(kind, text, &mut |_| poll(limits))?
+                    .then_some(LiteralValue::String(text)))
+            }
+            // Callers precharge the lexical payload. The decoder uses a bounded number
+            // of passes over it and polls within each pass.
+            None => {
+                Ok(dtval::of_literal_checked(lit, &mut |_| poll(limits))?
+                    .map(LiteralValue::Decoded))
+            }
         }
+    }
+
+    fn parse_string<'a>(lit: &'a Literal, s: &Scratch<'_>) -> Result<ParseStr<'a>, WorkStop> {
+        Ok(match literal_value(lit, s)? {
+            Some(LiteralValue::String(text)) => ParseStr::Ok(text),
+            Some(_) => ParseStr::NotString,
+            None => ParseStr::Unknown,
+        })
+    }
+
+    fn copy_text(text: &str, limits: &Limits) -> Result<String, Error> {
+        dtval::copy_text(text, &mut |_| poll(limits))
+    }
+
+    // Rust's only contextual default case mapping is capital sigma. Probe
+    // the standard mapping with a cased prefix and with/without a cased
+    // suffix to distinguish cased, uncased and case-ignorable neighbours.
+    // This keeps the Unicode tables in sync with str::to_lowercase.
+    fn cased_neighbour(chars: impl Iterator<Item = char>, limits: &Limits) -> Result<bool, Error> {
+        for (i, ch) in chars.enumerate() {
+            if i != 0 && i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if format!("AΣ{ch}").to_lowercase().starts_with("aσ") {
+                return Ok(true);
+            }
+            if format!("AΣ{ch}A").to_lowercase().starts_with("aς") {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    fn change_case(text: &str, upper: bool, limits: &Limits) -> Result<String, Error> {
+        if text.len() <= RANGE_POLL_STEP {
+            return Ok(if upper {
+                text.to_uppercase()
+            } else {
+                text.to_lowercase()
+            });
+        }
+        let mut out = String::with_capacity(text.len());
+        for (i, (pos, ch)) in text.char_indices().enumerate() {
+            if i.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            if upper {
+                out.extend(ch.to_uppercase());
+            } else if ch == 'Σ'
+                && cased_neighbour(text[..pos].chars().rev(), limits)?
+                && !cased_neighbour(text[pos + ch.len_utf8()..].chars(), limits)?
+            {
+                out.push('ς');
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        }
+        Ok(out)
+    }
+
+    fn cmp_bytes(a: &[u8], b: &[u8], limits: &Limits) -> Result<CmpOrdering, Error> {
+        let common = a.len().min(b.len());
+        for (left, right) in a[..common]
+            .chunks(RANGE_POLL_STEP)
+            .zip(b[..common].chunks(RANGE_POLL_STEP))
+        {
+            let order = left.cmp(right);
+            if order != CmpOrdering::Equal {
+                return Ok(order);
+            }
+            if left.len() == RANGE_POLL_STEP {
+                poll(limits)?;
+            }
+        }
+        Ok(a.len().cmp(&b.len()))
+    }
+
+    fn equal_bytes(a: &[u8], b: &[u8], limits: &Limits) -> Result<bool, Error> {
+        Ok(a.len() == b.len() && cmp_bytes(a, b, limits)? == CmpOrdering::Equal)
+    }
+
+    // Compute one maximal suffix for the Two-Way critical factorization.
+    // Opposite byte orders find the two candidates in linear time.
+    fn maximal_suffix<E>(
+        pattern: &[u8],
+        smaller: CmpOrdering,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(usize, usize), E> {
+        let (mut cut, mut candidate, mut offset, mut period) = (0, 1, 0, 1);
+        while candidate + offset < pattern.len() {
+            tick()?;
+            let order = pattern[candidate + offset].cmp(&pattern[cut + offset]);
+            if order == smaller {
+                candidate += offset + 1;
+                offset = 0;
+                period = candidate - cut;
+            } else if order == CmpOrdering::Equal {
+                if offset + 1 == period {
+                    candidate += period;
+                    offset = 0;
+                } else {
+                    offset += 1;
+                }
+            } else {
+                cut = candidate;
+                candidate += 1;
+                offset = 0;
+                period = 1;
+            }
+        }
+        Ok((cut, period))
+    }
+
+    // Two-Way substring search uses constant scratch space and skips the known
+    // periodic overlap after a shift. Byte matches of valid UTF-8 start at
+    // character boundaries. Poll both factorization and the matching loops.
+    fn contains(text: &str, pattern: &str, limits: &Limits) -> Result<bool, Error> {
+        if pattern.is_empty() || pattern.len() > text.len() {
+            return Ok(pattern.is_empty());
+        }
+        if text.len() <= RANGE_POLL_STEP {
+            return Ok(text.contains(pattern));
+        }
+        let text = text.as_bytes();
+        let pattern = pattern.as_bytes();
+        let mut steps = 0usize;
+        let mut tick = || {
+            steps += 1;
+            if steps.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            Ok::<(), Error>(())
+        };
+        let forward = maximal_suffix(pattern, CmpOrdering::Less, &mut tick)?;
+        let reverse = maximal_suffix(pattern, CmpOrdering::Greater, &mut tick)?;
+        let (cut, period) = if forward.0 >= reverse.0 {
+            forward
+        } else {
+            reverse
+        };
+        let (shift, overlap) =
+            if equal_bytes(&pattern[..cut], &pattern[period..period + cut], limits)? {
+                (period, pattern.len() - period)
+            } else {
+                (cut.max(pattern.len() - cut + 1), 0)
+            };
+        let (mut start, mut memory) = (0, 0);
+        while start <= text.len() - pattern.len() {
+            let window = &text[start..start + pattern.len()];
+            let mut right = cut.max(memory);
+            while right < pattern.len() {
+                tick()?;
+                if pattern[right] != window[right] {
+                    break;
+                }
+                right += 1;
+            }
+            if right < pattern.len() {
+                start += right - cut + 1;
+                memory = 0;
+                continue;
+            }
+            let mut left = cut;
+            while left > memory {
+                tick()?;
+                if pattern[left - 1] != window[left - 1] {
+                    break;
+                }
+                left -= 1;
+            }
+            if left <= memory {
+                return Ok(true);
+            }
+            start += shift;
+            memory = overlap;
+        }
+        Ok(false)
+    }
+
+    // Borrowed operands need no payload grant here. XML recognition owns its parser grant.
+    pub(super) fn value_scratch(lit: &Literal, limits: &Limits) -> Result<usize, Error> {
+        if borrowed_spelling(lit).is_none() {
+            dtval::decoder_scratch(lit, &mut |_| poll(limits))
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub(super) fn metered_eq(
+        a: &Literal,
+        b: &Literal,
+        s: &Scratch<'_>,
+    ) -> Result<Option<bool>, Error> {
+        if !s.spend(literal_payload(a).saturating_add(literal_payload(b)))? {
+            return Ok(None);
+        }
+        let mut held = Held::new(s.meter);
+        held.grow(
+            value_scratch(a, s.limits)?.saturating_add(value_scratch(b, s.limits)?),
+            s.limits,
+        )?;
+        Ok(work_result(literal_eq(a, b, s))?.flatten())
     }
 
     enum ParseBool {
@@ -930,24 +1320,47 @@ mod builtins {
         Unknown,
     }
 
-    fn parse_bool(lit: &Literal) -> ParseBool {
-        match dtval::of_literal(lit) {
-            Ok(DVal::Bool(b)) => ParseBool::Ok(b),
-            Ok(_) => ParseBool::NotBool,
-            Err(_) => ParseBool::Unknown,
+    fn parse_bool(lit: &Literal, s: &Scratch<'_>) -> Result<ParseBool, WorkStop> {
+        Ok(match literal_value(lit, s)? {
+            Some(LiteralValue::Decoded(DVal::Bool(b))) => ParseBool::Ok(b),
+            Some(_) => ParseBool::NotBool,
+            None => ParseBool::Unknown,
+        })
+    }
+
+    impl LiteralValue<'_> {
+        fn equal(&self, other: &Self, limits: &Limits) -> Result<bool, Error> {
+            match (self, other) {
+                (Self::String(a), Self::String(b)) | (Self::Xml(a), Self::Xml(b)) => {
+                    equal_bytes(a.as_bytes(), b.as_bytes(), limits)
+                }
+                (Self::Decoded(a), Self::Decoded(b)) => a.eq_checked(b, &mut |_| poll(limits)),
+                _ => Ok(false),
+            }
         }
     }
 
-    /// Exact OWL 2 value-space identity using `dtcheck::value::of_literal`.
-    ///
-    /// Keeps `owl:real`/`xsd:decimal`/`xsd:integer` strictly disjoint from `xsd:double`
-    /// and `xsd:float`, respects string/dateTime/PlainLiteral subtype chains, and returns
-    /// `None` whenever either literal is ill-typed, uses an unknown datatype, or exceeds
-    /// the checker's exact-digit cap.
+    fn literal_eq(a: &Literal, b: &Literal, s: &Scratch<'_>) -> Result<Option<bool>, WorkStop> {
+        let (Some(a), Some(b)) = (literal_value(a, s)?, literal_value(b, s)?) else {
+            return Ok(None);
+        };
+        Ok(Some(a.equal(&b, s.limits)?))
+    }
+
+    #[cfg(test)]
     pub(super) fn owl_literal_eq(a: &Literal, b: &Literal) -> Option<bool> {
-        let va = dtval::of_literal(a).ok()?;
-        let vb = dtval::of_literal(b).ok()?;
-        Some(va == vb)
+        let meter = Meter::new(None);
+        let limits = Limits::default();
+        literal_eq(
+            a,
+            b,
+            &Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            },
+        )
+        .unwrap()
     }
 
     fn same_num_family(a: &Num, b: &Num) -> bool {
@@ -998,13 +1411,19 @@ mod builtins {
         }
     }
 
-    fn eval_comparison(op: &str, a: &Literal, b: &Literal) -> EvalResult {
-        let (Ok(va), Ok(vb)) = (dtval::of_literal(a), dtval::of_literal(b)) else {
-            return EvalResult::Unknown;
+    fn eval_comparison(
+        op: &str,
+        a: &Literal,
+        b: &Literal,
+        s: &Scratch<'_>,
+    ) -> Result<EvalResult, WorkStop> {
+        let limits = s.limits;
+        let (Some(va), Some(vb)) = (literal_value(a, s)?, literal_value(b, s)?) else {
+            return Ok(EvalResult::Unknown);
         };
-        if let (ParseNum::Ok(na), ParseNum::Ok(nb)) = (parse_num(a), parse_num(b)) {
+        if let (ParseNum::Ok(na), ParseNum::Ok(nb)) = (parse_num(a, &va), parse_num(b, &vb)) {
             let cmp = xpath_cmp_num(&na, &nb);
-            return match op {
+            return Ok(match op {
                 "equal" => match cmp {
                     NumCmp::Ord(CmpOrdering::Equal) => {
                         if same_num_family(&na, &nb) {
@@ -1050,51 +1469,61 @@ mod builtins {
                     NumCmp::Unknown => EvalResult::Unknown,
                 },
                 _ => EvalResult::Unknown,
-            };
+            });
         }
+        use LiteralValue::{Decoded, String};
         let ord = match (&va, &vb) {
-            (DVal::Real(qa), DVal::Real(qb)) => Some(qa.cmp(qb)),
+            (Decoded(DVal::Real(qa)), Decoded(DVal::Real(qb))) => Some(qa.cmp(qb)),
             (
-                DVal::Real(_) | DVal::Float(_) | DVal::Double(_),
-                DVal::Real(_) | DVal::Float(_) | DVal::Double(_),
+                Decoded(DVal::Real(_) | DVal::Float(_) | DVal::Double(_)),
+                Decoded(DVal::Real(_) | DVal::Float(_) | DVal::Double(_)),
             ) => {
                 // A numeric operand (such as an owl:rational) could not be promoted.
-                return EvalResult::Unknown;
+                return Ok(EvalResult::Unknown);
             }
-            (DVal::Str(sa), DVal::Str(sb)) => Some(sa.cmp(sb)),
-            (DVal::Lang(sa, ta), DVal::Lang(sb, tb)) if ta == tb => Some(sa.cmp(sb)),
-            (DVal::Bool(ba), DVal::Bool(bb)) => Some(ba.cmp(bb)),
-            (DVal::Time(qa, oa), DVal::Time(qb, ob)) => {
+            (String(a), String(b)) => Some(cmp_bytes(a.as_bytes(), b.as_bytes(), limits)?),
+            (Decoded(DVal::Lang(sa, ta)), Decoded(DVal::Lang(sb, tb)))
+                if equal_bytes(ta.as_bytes(), tb.as_bytes(), limits)? =>
+            {
+                Some(cmp_bytes(sa.as_bytes(), sb.as_bytes(), limits)?)
+            }
+            (Decoded(DVal::Bool(ba)), Decoded(DVal::Bool(bb))) => Some(ba.cmp(bb)),
+            (Decoded(DVal::Time(qa, oa)), Decoded(DVal::Time(qb, ob))) => {
                 if oa.is_some() == ob.is_some() {
                     Some(qa.cmp(qb))
                 } else {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
             }
             _ => None,
         };
+        let equal = match ord {
+            Some(order) => order == CmpOrdering::Equal,
+            None => va.equal(&vb, limits)?,
+        };
         let holds = match op {
-            "equal" => ord.map_or(va == vb, |o| o == CmpOrdering::Equal),
-            "notEqual" => ord.map_or(va != vb, |o| o != CmpOrdering::Equal),
-            "lessThanOrEqual" | "greaterThanOrEqual" if va == vb => true,
+            "equal" => equal,
+            "notEqual" => !equal,
+            "lessThanOrEqual" | "greaterThanOrEqual" if equal => true,
             _ if matches!(
                 (&va, &vb),
-                (DVal::Lang(..), DVal::Lang(..) | DVal::Str(_)) | (DVal::Str(_), DVal::Lang(..))
+                (Decoded(DVal::Lang(..)), Decoded(DVal::Lang(..)) | String(_))
+                    | (String(_), Decoded(DVal::Lang(..)))
             ) && ord.is_none() =>
             {
-                return EvalResult::Unknown;
+                return Ok(EvalResult::Unknown);
             }
             "lessThan" => ord == Some(CmpOrdering::Less),
             "lessThanOrEqual" => matches!(ord, Some(CmpOrdering::Less | CmpOrdering::Equal)),
             "greaterThan" => ord == Some(CmpOrdering::Greater),
             "greaterThanOrEqual" => matches!(ord, Some(CmpOrdering::Greater | CmpOrdering::Equal)),
-            _ => return EvalResult::Unknown,
+            _ => return Ok(EvalResult::Unknown),
         };
-        if holds {
+        Ok(if holds {
             EvalResult::True
         } else {
             EvalResult::False
-        }
+        })
     }
 
     /// Outcome of evaluating a `swrlb:*` built-in atom given currently bound data arguments.
@@ -1143,126 +1572,200 @@ mod builtins {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn eval(iri: &str, args: &[Option<&Literal>]) -> EvalResult {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        evaluate(iri, args, &s, &mut Held::new(&meter)).unwrap()
+    }
+
+    pub(super) fn evaluate(
+        iri: &str,
+        args: &[Option<&Literal>],
+        scratch: &Scratch<'_>,
+        held: &mut Held<'_>,
+    ) -> Result<EvalResult, WorkStop> {
         let Some(local) = iri.strip_prefix(SWRLB) else {
-            return EvalResult::Unknown;
+            return Ok(EvalResult::Unknown);
         };
-        let check_or_bind = |slot0: Option<&Literal>, computed: Literal| -> EvalResult {
-            match slot0 {
-                Some(existing) => {
-                    if let (ParseNum::Ok(ne), ParseNum::Ok(nc)) =
-                        (parse_num(existing), parse_num(&computed))
-                    {
-                        match xpath_cmp_num(&ne, &nc) {
-                            NumCmp::Ord(CmpOrdering::Equal) => {
-                                if same_num_family(&ne, &nc)
-                                    && owl_literal_eq(existing, &computed) == Some(true)
-                                {
-                                    EvalResult::True
-                                } else {
-                                    // Cross-family numeric equality (e.g. xsd:double vs xsd:integer)
-                                    // or OWL/XPath disagreement (e.g. -0.0 vs +0.0): decline cleanly.
-                                    EvalResult::Unknown
-                                }
-                            }
-                            NumCmp::Ord(CmpOrdering::Less | CmpOrdering::Greater) => {
-                                EvalResult::False
-                            }
-                            NumCmp::Unordered => {
-                                // NaN: XPath op:numeric-equal is false, while OWL 2 identity
-                                // equates NaN with NaN in the same floating-point family.
-                                if owl_literal_eq(existing, &computed) == Some(false) {
-                                    EvalResult::False
-                                } else {
-                                    EvalResult::Unknown
-                                }
-                            }
-                            NumCmp::Unknown => EvalResult::Unknown,
-                        }
-                    } else {
-                        match owl_literal_eq(existing, &computed) {
-                            Some(true) => EvalResult::True,
-                            Some(false) => EvalResult::False,
-                            None => EvalResult::Unknown,
-                        }
-                    }
+        // Include both buffers during geometric growth. Lowercasing a final
+        // Greek sigma is contextual, but its two spellings have equal byte
+        // length. The conversion polls independently of this sizing pass.
+        let case_bytes = |index: usize| -> Result<usize, Error> {
+            let Some(Some(lit)) = args.get(index) else {
+                return Ok(0);
+            };
+            let text = lit.value();
+            let mut bytes = 0usize;
+            for (idx, ch) in text.chars().enumerate() {
+                if idx.is_multiple_of(RANGE_POLL_STEP) {
+                    poll(scratch.limits)?;
                 }
-                None => {
-                    if matches!(
-                        parse_num(&computed),
-                        ParseNum::Ok(Num::Float(f)) if f.is_nan()
-                    ) || matches!(
-                        parse_num(&computed),
-                        ParseNum::Ok(Num::Double(d)) if d.is_nan()
-                    ) {
-                        EvalResult::Unknown
-                    } else {
-                        EvalResult::BindFirst(computed)
-                    }
-                }
+                let mapped = if local == "upperCase" {
+                    ch.to_uppercase().map(char::len_utf8).sum::<usize>()
+                } else {
+                    ch.to_lowercase().map(char::len_utf8).sum::<usize>()
+                };
+                bytes = bytes.saturating_add(mapped);
             }
+            Ok(bytes.max(text.len()).saturating_mul(3).saturating_add(16))
         };
-        match local {
+        let mut concat_bytes = 0usize;
+        let output = match local {
+            "stringConcat" => {
+                for (idx, lit) in args.iter().skip(1).enumerate() {
+                    if idx.is_multiple_of(RANGE_POLL_STEP) {
+                        poll(scratch.limits)?;
+                    }
+                    let Some(lit) = lit else {
+                        return Ok(EvalResult::Defer);
+                    };
+                    concat_bytes = concat_bytes.saturating_add(lit.value().len());
+                }
+                concat_bytes
+            }
+            "normalizeSpace" | "substring" => args
+                .get(1)
+                .copied()
+                .flatten()
+                .map_or(0, |l| l.value().len()),
+            "upperCase" | "lowerCase" => case_bytes(1)?,
+            "stringEqualIgnoreCase" | "containsIgnoreCase" => {
+                case_bytes(0)?.saturating_add(case_bytes(1)?)
+            }
+            "booleanNot" | "stringLength" => 64,
+            // A decimal digit takes more than three bits. Allow the sign,
+            // decimal point, zero padding and overlapping formatting buffers.
+            _ if binds_first(iri) => 4 * (MAX_NUM_BITS.div_ceil(3).max(MAX_DEC_SCALE as usize) + 4),
+            _ => 0,
+        };
+        // check_or_bind can compare the generated value with an existing slot.
+        let copies = if binds_first(iri) && args.first().is_some_and(Option::is_some) {
+            2
+        } else {
+            1
+        };
+        held.grow(
+            output.saturating_mul(copies).saturating_add(128),
+            scratch.limits,
+        )?;
+        let mut capacity = 0usize;
+        let mut string_literal = |text: String| {
+            capacity = text.capacity();
+            Literal::simple(text)
+        };
+        let check_or_bind = |slot0: Option<&Literal>,
+                             computed: Literal|
+         -> Result<EvalResult, WorkStop> {
+            let limits = scratch.limits;
+            let Some(existing) = slot0 else {
+                if computed.datatype() != crate::vocab::XSD_STRING {
+                    let nan = match number(&computed, scratch)? {
+                        ParseNum::Ok(Num::Float(f)) => f.is_nan(),
+                        ParseNum::Ok(Num::Double(d)) => d.is_nan(),
+                        _ => false,
+                    };
+                    if nan {
+                        return Ok(EvalResult::Unknown);
+                    }
+                }
+                return Ok(EvalResult::BindFirst(computed));
+            };
+            let (Some(ve), Some(vc)) = (
+                literal_value(existing, scratch)?,
+                literal_value(&computed, scratch)?,
+            ) else {
+                return Ok(EvalResult::Unknown);
+            };
+            let equal = ve.equal(&vc, limits)?;
+            Ok(
+                if let (ParseNum::Ok(ne), ParseNum::Ok(nc)) =
+                    (parse_num(existing, &ve), parse_num(&computed, &vc))
+                {
+                    match xpath_cmp_num(&ne, &nc) {
+                        NumCmp::Ord(CmpOrdering::Equal) if same_num_family(&ne, &nc) && equal => {
+                            EvalResult::True
+                        }
+                        NumCmp::Ord(CmpOrdering::Less | CmpOrdering::Greater) => EvalResult::False,
+                        NumCmp::Unordered if !equal => EvalResult::False,
+                        // Decline when XPath promotion or NaN semantics disagree with OWL identity.
+                        _ => EvalResult::Unknown,
+                    }
+                } else if equal {
+                    EvalResult::True
+                } else {
+                    EvalResult::False
+                },
+            )
+        };
+        let result = match local {
             "equal" | "notEqual" | "lessThan" | "lessThanOrEqual" | "greaterThan"
             | "greaterThanOrEqual" => {
                 if args.len() != 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let (Some(a), Some(b)) = (args[0], args[1]) else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                eval_comparison(local, a, b)
+                eval_comparison(local, a, b, scratch)?
             }
             "add" | "multiply" => {
                 if args.len() < 3 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 if args[1..].iter().any(Option::is_none) {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 }
                 let mut iter = args[1..].iter().flatten();
                 let first = iter.next().expect("args.len() >= 3");
-                let mut acc = match parse_num(first) {
+                let mut acc = match number(first, scratch)? {
                     ParseNum::Ok(n) => n,
-                    ParseNum::NotNumeric => return EvalResult::False,
-                    ParseNum::Unknown => return EvalResult::Unknown,
+                    ParseNum::NotNumeric => return Ok(EvalResult::False),
+                    ParseNum::Unknown => return Ok(EvalResult::Unknown),
                 };
-                for lit in iter {
-                    let n = match parse_num(lit) {
+                for (idx, lit) in iter.enumerate() {
+                    if idx.is_multiple_of(RANGE_POLL_STEP) {
+                        poll(scratch.limits)?;
+                    }
+                    let n = match number(lit, scratch)? {
                         ParseNum::Ok(n) => n,
-                        ParseNum::NotNumeric => return EvalResult::False,
-                        ParseNum::Unknown => return EvalResult::Unknown,
+                        ParseNum::NotNumeric => return Ok(EvalResult::False),
+                        ParseNum::Unknown => return Ok(EvalResult::Unknown),
                     };
                     let Some(next) = binop_add_mul(local, acc, n) else {
-                        return EvalResult::Unknown;
+                        return Ok(EvalResult::Unknown);
                     };
                     acc = next;
                 }
-                check_or_bind(args[0], num_literal(acc))
+                check_or_bind(args[0], num_literal(acc))?
             }
             "subtract" | "divide" | "integerDivide" | "mod" => {
                 if args.len() != 3 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let (Some(a), Some(b)) = (args[1], args[2]) else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                let na = match parse_num(a) {
+                let na = match number(a, scratch)? {
                     ParseNum::Ok(n) => n,
-                    ParseNum::NotNumeric => return EvalResult::False,
-                    ParseNum::Unknown => return EvalResult::Unknown,
+                    ParseNum::NotNumeric => return Ok(EvalResult::False),
+                    ParseNum::Unknown => return Ok(EvalResult::Unknown),
                 };
-                let nb = match parse_num(b) {
+                let nb = match number(b, scratch)? {
                     ParseNum::Ok(n) => n,
-                    ParseNum::NotNumeric => return EvalResult::False,
-                    ParseNum::Unknown => return EvalResult::Unknown,
+                    ParseNum::NotNumeric => return Ok(EvalResult::False),
+                    ParseNum::Unknown => return Ok(EvalResult::Unknown),
                 };
                 let res = match local {
                     "subtract" => match (na, nb) {
                         (Num::Int(x), Num::Int(y)) => {
                             let r = x - y;
                             if (r.bits() as usize) > MAX_NUM_BITS {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             }
                             Num::Int(r)
                         }
@@ -1271,22 +1774,22 @@ mod builtins {
                             b @ (Num::Int(_) | Num::Decimal(_)),
                         ) => {
                             let (Some(da), Some(db)) = (to_decimal(&a), to_decimal(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             let Some(r) = da.sub(&db) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             Num::Decimal(r)
                         }
                         (a @ Num::Double(_), b) | (a, b @ Num::Double(_)) => {
                             let (Some(da), Some(db)) = (to_f64(&a), to_f64(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             Num::Double(da - db)
                         }
                         (a @ Num::Float(_), b) | (a, b @ Num::Float(_)) => {
                             let (Some(fa), Some(fb)) = (to_f32(&a), to_f32(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             Num::Float(fa - fb)
                         }
@@ -1297,23 +1800,23 @@ mod builtins {
                             b @ (Num::Int(_) | Num::Decimal(_)),
                         ) => {
                             let (Some(da), Some(db)) = (to_decimal(&a), to_decimal(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             match da.div(&db) {
                                 Ok(Some(r)) => Num::Decimal(r),
-                                Ok(None) => return EvalResult::Unknown,
-                                Err(()) => return EvalResult::False,
+                                Ok(None) => return Ok(EvalResult::Unknown),
+                                Err(()) => return Ok(EvalResult::False),
                             }
                         }
                         (a @ Num::Double(_), b) | (a, b @ Num::Double(_)) => {
                             let (Some(da), Some(db)) = (to_f64(&a), to_f64(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             Num::Double(da / db)
                         }
                         (a @ Num::Float(_), b) | (a, b @ Num::Float(_)) => {
                             let (Some(fa), Some(fb)) = (to_f32(&a), to_f32(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             Num::Float(fa / fb)
                         }
@@ -1321,7 +1824,7 @@ mod builtins {
                     "integerDivide" => match (na, nb) {
                         (Num::Int(x), Num::Int(y)) => {
                             if y.is_zero() {
-                                return EvalResult::False;
+                                return Ok(EvalResult::False);
                             }
                             Num::Int(x / y)
                         }
@@ -1330,42 +1833,42 @@ mod builtins {
                             b @ (Num::Int(_) | Num::Decimal(_)),
                         ) => {
                             let (Some(da), Some(db)) = (to_decimal(&a), to_decimal(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             match da.idiv(&db) {
                                 Ok(Some(q)) => Num::Int(q),
-                                Ok(None) => return EvalResult::Unknown,
-                                Err(()) => return EvalResult::False,
+                                Ok(None) => return Ok(EvalResult::Unknown),
+                                Err(()) => return Ok(EvalResult::False),
                             }
                         }
                         (a @ Num::Double(_), b) | (a, b @ Num::Double(_)) => {
                             let (Some(da), Some(db)) = (to_f64(&a), to_f64(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             if !da.is_finite() || db.is_nan() || db == 0.0 {
-                                return EvalResult::False;
+                                return Ok(EvalResult::False);
                             }
                             if db.is_infinite() {
                                 Num::Int(BigInt::zero())
                             } else {
                                 let Some(q) = f64_to_bigint_trunc(da / db) else {
-                                    return EvalResult::Unknown;
+                                    return Ok(EvalResult::Unknown);
                                 };
                                 Num::Int(q)
                             }
                         }
                         (a @ Num::Float(_), b) | (a, b @ Num::Float(_)) => {
                             let (Some(fa), Some(fb)) = (to_f32(&a), to_f32(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             if !fa.is_finite() || fb.is_nan() || fb == 0.0 {
-                                return EvalResult::False;
+                                return Ok(EvalResult::False);
                             }
                             if fb.is_infinite() {
                                 Num::Int(BigInt::zero())
                             } else {
                                 let Some(q) = f64_to_bigint_trunc(f64::from(fa / fb)) else {
-                                    return EvalResult::Unknown;
+                                    return Ok(EvalResult::Unknown);
                                 };
                                 Num::Int(q)
                             }
@@ -1374,7 +1877,7 @@ mod builtins {
                     "mod" => match (na, nb) {
                         (Num::Int(x), Num::Int(y)) => {
                             if y.is_zero() {
-                                return EvalResult::False;
+                                return Ok(EvalResult::False);
                             }
                             Num::Int(x % y)
                         }
@@ -1383,17 +1886,17 @@ mod builtins {
                             b @ (Num::Int(_) | Num::Decimal(_)),
                         ) => {
                             let (Some(da), Some(db)) = (to_decimal(&a), to_decimal(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             match da.rem(&db) {
                                 Ok(Some(r)) => Num::Decimal(r),
-                                Ok(None) => return EvalResult::Unknown,
-                                Err(()) => return EvalResult::False,
+                                Ok(None) => return Ok(EvalResult::Unknown),
+                                Err(()) => return Ok(EvalResult::False),
                             }
                         }
                         (a @ Num::Double(_), b) | (a, b @ Num::Double(_)) => {
                             let (Some(da), Some(db)) = (to_f64(&a), to_f64(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             let r = if da.is_nan() || db.is_nan() || da.is_infinite() || db == 0.0 {
                                 f64::NAN
@@ -1406,7 +1909,7 @@ mod builtins {
                         }
                         (a @ Num::Float(_), b) | (a, b @ Num::Float(_)) => {
                             let (Some(fa), Some(fb)) = (to_f32(&a), to_f32(&b)) else {
-                                return EvalResult::Unknown;
+                                return Ok(EvalResult::Unknown);
                             };
                             let r = if fa.is_nan() || fb.is_nan() || fa.is_infinite() || fb == 0.0 {
                                 f32::NAN
@@ -1418,21 +1921,21 @@ mod builtins {
                             Num::Float(r)
                         }
                     },
-                    _ => return EvalResult::Unknown,
+                    _ => return Ok(EvalResult::Unknown),
                 };
-                check_or_bind(args[0], num_literal(res))
+                check_or_bind(args[0], num_literal(res))?
             }
             "unaryPlus" | "unaryMinus" | "abs" | "ceiling" | "floor" | "round" => {
                 if args.len() != 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let Some(a) = args[1] else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                let na = match parse_num(a) {
+                let na = match number(a, scratch)? {
                     ParseNum::Ok(n) => n,
-                    ParseNum::NotNumeric => return EvalResult::False,
-                    ParseNum::Unknown => return EvalResult::Unknown,
+                    ParseNum::NotNumeric => return Ok(EvalResult::False),
+                    ParseNum::Unknown => return Ok(EvalResult::Unknown),
                 };
                 let res = match local {
                     "unaryPlus" => na,
@@ -1454,7 +1957,7 @@ mod builtins {
                         Num::Int(x) => Num::Int(x),
                         Num::Decimal(d) => match d.ceil_int() {
                             Some(i) => Num::Decimal(Decimal::from_int(i)),
-                            None => return EvalResult::Unknown,
+                            None => return Ok(EvalResult::Unknown),
                         },
                         Num::Float(f) => Num::Float(f.ceil()),
                         Num::Double(d) => Num::Double(d.ceil()),
@@ -1463,7 +1966,7 @@ mod builtins {
                         Num::Int(x) => Num::Int(x),
                         Num::Decimal(d) => match d.floor_int() {
                             Some(i) => Num::Decimal(Decimal::from_int(i)),
-                            None => return EvalResult::Unknown,
+                            None => return Ok(EvalResult::Unknown),
                         },
                         Num::Float(f) => Num::Float(f.floor()),
                         Num::Double(d) => Num::Double(d.floor()),
@@ -1472,14 +1975,14 @@ mod builtins {
                         Num::Int(x) => Num::Int(x),
                         Num::Decimal(d) => match d.round_half_pos_inf() {
                             Some(i) => Num::Decimal(Decimal::from_int(i)),
-                            None => return EvalResult::Unknown,
+                            None => return Ok(EvalResult::Unknown),
                         },
                         Num::Float(f) => Num::Float(xpath_round_f32(f)),
                         Num::Double(d) => Num::Double(xpath_round_f64(d)),
                     },
-                    _ => return EvalResult::Unknown,
+                    _ => return Ok(EvalResult::Unknown),
                 };
-                check_or_bind(args[0], num_literal(res))
+                check_or_bind(args[0], num_literal(res))?
             }
             "stringEqualIgnoreCase"
             | "contains"
@@ -1487,28 +1990,42 @@ mod builtins {
             | "startsWith"
             | "endsWith" => {
                 if args.len() != 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let (Some(a), Some(b)) = (args[0], args[1]) else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                let sa = match parse_string(a) {
+                let sa = match parse_string(a, scratch)? {
                     ParseStr::Ok(s) => s,
-                    ParseStr::NotString => return EvalResult::False,
-                    ParseStr::Unknown => return EvalResult::Unknown,
+                    ParseStr::NotString => return Ok(EvalResult::False),
+                    ParseStr::Unknown => return Ok(EvalResult::Unknown),
                 };
-                let sb = match parse_string(b) {
+                let sb = match parse_string(b, scratch)? {
                     ParseStr::Ok(s) => s,
-                    ParseStr::NotString => return EvalResult::False,
-                    ParseStr::Unknown => return EvalResult::Unknown,
+                    ParseStr::NotString => return Ok(EvalResult::False),
+                    ParseStr::Unknown => return Ok(EvalResult::Unknown),
                 };
                 let holds = match local {
-                    "stringEqualIgnoreCase" => sa.to_lowercase() == sb.to_lowercase(),
-                    "contains" => sa.contains(&sb),
-                    "containsIgnoreCase" => sa.to_lowercase().contains(&sb.to_lowercase()),
-                    "startsWith" => sa.starts_with(&sb),
-                    "endsWith" => sa.ends_with(&sb),
-                    _ => return EvalResult::Unknown,
+                    "stringEqualIgnoreCase" | "containsIgnoreCase" => {
+                        let a = change_case(sa, false, scratch.limits)?;
+                        let b = change_case(sb, false, scratch.limits)?;
+                        if local == "containsIgnoreCase" {
+                            contains(&a, &b, scratch.limits)?
+                        } else {
+                            equal_bytes(a.as_bytes(), b.as_bytes(), scratch.limits)?
+                        }
+                    }
+                    "contains" => contains(sa, sb, scratch.limits)?,
+                    "startsWith" | "endsWith" => {
+                        let start = if local == "startsWith" {
+                            0
+                        } else {
+                            sa.len().saturating_sub(sb.len())
+                        };
+                        let end = (start + sb.len()).min(sa.len());
+                        equal_bytes(&sa.as_bytes()[start..end], sb.as_bytes(), scratch.limits)?
+                    }
+                    _ => return Ok(EvalResult::Unknown),
                 };
                 if holds {
                     EvalResult::True
@@ -1518,139 +2035,183 @@ mod builtins {
             }
             "stringConcat" => {
                 if args.len() < 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
-                if args[1..].iter().any(Option::is_none) {
-                    return EvalResult::Defer;
-                }
-                let mut out = String::new();
-                for lit in args[1..].iter().flatten() {
-                    let s = match parse_string(lit) {
+                let mut out = String::with_capacity(concat_bytes);
+                for (idx, lit) in args[1..].iter().flatten().enumerate() {
+                    if idx.is_multiple_of(RANGE_POLL_STEP) {
+                        poll(scratch.limits)?;
+                    }
+                    let s = match parse_string(lit, scratch)? {
                         ParseStr::Ok(s) => s,
-                        ParseStr::NotString => return EvalResult::False,
-                        ParseStr::Unknown => return EvalResult::Unknown,
+                        ParseStr::NotString => return Ok(EvalResult::False),
+                        ParseStr::Unknown => return Ok(EvalResult::Unknown),
                     };
-                    out.push_str(&s);
+                    let mut rest = s;
+                    while rest.len() > RANGE_POLL_STEP {
+                        poll(scratch.limits)?;
+                        let (chunk, tail) =
+                            rest.split_at(rest.floor_char_boundary(RANGE_POLL_STEP));
+                        out.push_str(chunk);
+                        rest = tail;
+                    }
+                    out.push_str(rest);
                 }
-                check_or_bind(args[0], Literal::simple(out))
+                check_or_bind(args[0], string_literal(out))?
             }
             "stringLength" | "upperCase" | "lowerCase" | "normalizeSpace" => {
                 if args.len() != 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let Some(a) = args[1] else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                let s = match parse_string(a) {
+                let s = match parse_string(a, scratch)? {
                     ParseStr::Ok(s) => s,
-                    ParseStr::NotString => return EvalResult::False,
-                    ParseStr::Unknown => return EvalResult::Unknown,
+                    ParseStr::NotString => return Ok(EvalResult::False),
+                    ParseStr::Unknown => return Ok(EvalResult::Unknown),
                 };
                 let lit = match local {
                     "stringLength" => {
-                        Literal::typed(s.chars().count().to_string(), crate::vocab::XSD_INTEGER)
+                        let mut count = 0usize;
+                        for (idx, _) in s.chars().enumerate() {
+                            if idx.is_multiple_of(RANGE_POLL_STEP) {
+                                poll(scratch.limits)?;
+                            }
+                            count = idx + 1;
+                        }
+                        Literal::typed(count.to_string(), crate::vocab::XSD_INTEGER)
                     }
-                    "upperCase" => Literal::simple(s.to_uppercase()),
-                    "lowerCase" => Literal::simple(s.to_lowercase()),
-                    "normalizeSpace" => Literal::simple(
-                        s.split([' ', '\t', '\r', '\n'])
-                            .filter(|part| !part.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                    _ => return EvalResult::Unknown,
+                    "upperCase" | "lowerCase" => {
+                        string_literal(change_case(s, local == "upperCase", scratch.limits)?)
+                    }
+                    "normalizeSpace" => {
+                        let mut out = String::with_capacity(s.len());
+                        let mut space = false;
+                        for (idx, ch) in s.chars().enumerate() {
+                            if idx.is_multiple_of(RANGE_POLL_STEP) {
+                                poll(scratch.limits)?;
+                            }
+                            if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+                                space = !out.is_empty();
+                            } else {
+                                if space {
+                                    out.push(' ');
+                                }
+                                out.push(ch);
+                                space = false;
+                            }
+                        }
+                        string_literal(out)
+                    }
+                    _ => return Ok(EvalResult::Unknown),
                 };
-                check_or_bind(args[0], lit)
+                check_or_bind(args[0], lit)?
             }
             "substring" => {
                 if args.len() != 3 && args.len() != 4 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let (Some(s_lit), Some(start_lit)) = (args[1], args[2]) else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
                 let len_opt = if args.len() == 4 {
                     let Some(l) = args[3] else {
-                        return EvalResult::Defer;
+                        return Ok(EvalResult::Defer);
                     };
                     Some(l)
                 } else {
                     None
                 };
-                let s = match parse_string(s_lit) {
+                let s = match parse_string(s_lit, scratch)? {
                     ParseStr::Ok(s) => s,
-                    ParseStr::NotString => return EvalResult::False,
-                    ParseStr::Unknown => return EvalResult::Unknown,
+                    ParseStr::NotString => return Ok(EvalResult::False),
+                    ParseStr::Unknown => return Ok(EvalResult::Unknown),
                 };
-                let start_num = match parse_num(start_lit) {
+                let start_num = match number(start_lit, scratch)? {
                     ParseNum::Ok(n) => n,
-                    ParseNum::NotNumeric => return EvalResult::False,
-                    ParseNum::Unknown => return EvalResult::Unknown,
+                    ParseNum::NotNumeric => return Ok(EvalResult::False),
+                    ParseNum::Unknown => return Ok(EvalResult::Unknown),
                 };
                 let Some(start_d) = to_f64(&start_num) else {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 };
-                let chars: Vec<char> = s.chars().collect();
-                let n = chars.len();
                 let start_r = xpath_round_f64(start_d);
-                let sub = if let Some(len_lit) = len_opt {
-                    let len_num = match parse_num(len_lit) {
+                let end_r = if let Some(len_lit) = len_opt {
+                    let len_num = match number(len_lit, scratch)? {
                         ParseNum::Ok(n) => n,
-                        ParseNum::NotNumeric => return EvalResult::False,
-                        ParseNum::Unknown => return EvalResult::Unknown,
+                        ParseNum::NotNumeric => return Ok(EvalResult::False),
+                        ParseNum::Unknown => return Ok(EvalResult::Unknown),
                     };
                     let Some(len_d) = to_f64(&len_num) else {
-                        return EvalResult::Unknown;
+                        return Ok(EvalResult::Unknown);
                     };
-                    let len_r = xpath_round_f64(len_d);
-                    let end_r = start_r + len_r;
-                    if start_r.is_nan() || len_r.is_nan() || end_r.is_nan() {
-                        String::new()
-                    } else {
-                        // XPath fn:substring selects 1-based positions p with start_r <= p < start_r + len_r
-                        let mut out = String::new();
-                        for (idx, &ch) in chars.iter().enumerate() {
-                            let p = (idx + 1) as f64;
-                            if p >= start_r && p < end_r {
-                                out.push(ch);
-                            }
-                        }
-                        out
-                    }
-                } else if start_r.is_nan() {
-                    String::new()
+                    start_r + xpath_round_f64(len_d)
                 } else {
-                    let mut out = String::new();
-                    for (idx, &ch) in chars.iter().enumerate() {
-                        let p = (idx + 1) as f64;
-                        if p >= start_r {
-                            out.push(ch);
-                        }
-                    }
-                    let _ = n;
-                    out
+                    f64::INFINITY
                 };
-                check_or_bind(args[0], Literal::simple(sub))
+                // XPath selects one-based character positions. NaN selects none.
+                let mut sub = String::with_capacity(s.len());
+                for (idx, ch) in s.chars().enumerate() {
+                    if idx.is_multiple_of(RANGE_POLL_STEP) {
+                        poll(scratch.limits)?;
+                    }
+                    let p = (idx + 1) as f64;
+                    if p >= start_r && p < end_r {
+                        sub.push(ch);
+                    }
+                }
+                check_or_bind(args[0], string_literal(sub))?
             }
             "booleanNot" => {
                 if args.len() != 2 {
-                    return EvalResult::Unknown;
+                    return Ok(EvalResult::Unknown);
                 }
                 let Some(a) = args[1] else {
-                    return EvalResult::Defer;
+                    return Ok(EvalResult::Defer);
                 };
-                let b = match parse_bool(a) {
+                let b = match parse_bool(a, scratch)? {
                     ParseBool::Ok(b) => b,
-                    ParseBool::NotBool => return EvalResult::False,
-                    ParseBool::Unknown => return EvalResult::Unknown,
+                    ParseBool::NotBool => return Ok(EvalResult::False),
+                    ParseBool::Unknown => return Ok(EvalResult::Unknown),
                 };
                 check_or_bind(
                     args[0],
                     Literal::typed(if !b { "true" } else { "false" }, crate::vocab::XSD_BOOLEAN),
-                )
+                )?
             }
             _ => EvalResult::Unknown,
+        };
+        if output >= RANGE_POLL_STEP {
+            poll(scratch.limits)?;
         }
+        if let EvalResult::BindFirst(lit) = &result {
+            // Short substrings and normalized values can retain the input capacity.
+            let stored = if lit.datatype() == crate::vocab::XSD_STRING {
+                capacity
+            } else {
+                lit.value().len().saturating_mul(2).max(16)
+            };
+            held.trim_to(stored.saturating_add(lit.datatype().len()));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn range_value(
+        lit: &Literal,
+        s: &Scratch<'_>,
+        admit_copy: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<Option<DVal>, WorkStop> {
+        let Some(value) = literal_value(lit, s)? else {
+            return Ok(None);
+        };
+        let (text, wrap): (&str, fn(String) -> DVal) = match value {
+            LiteralValue::String(text) => (text, DVal::Str),
+            LiteralValue::Xml(text) => (text, DVal::Xml),
+            LiteralValue::Decoded(value) => return Ok(Some(value)),
+        };
+        admit_copy(text.len())?;
+        Ok(Some(wrap(copy_text(text, s.limits)?)))
     }
 
     /// Evaluates whether a concrete literal belongs to an OWL `DataRange` using the
@@ -1663,7 +2224,14 @@ mod builtins {
         cache: &RefCell<DataRangeCache<'_>>,
         s: &Scratch<'_>,
     ) -> Result<Option<bool>, Error> {
-        let Ok(val) = dtval::of_literal(lit) else {
+        let mut held = Held::new(s.meter);
+        if !s.spend(literal_payload(lit))? {
+            return Ok(None);
+        }
+        held.grow(value_scratch(lit, s.limits)?, s.limits)?;
+        let Some(val) =
+            work_result(range_value(lit, s, |bytes| held.grow(bytes, s.limits)))?.flatten()
+        else {
             return Ok(None);
         };
         eval_data_range_val(dr, &val, cache, s)
@@ -1680,7 +2248,8 @@ mod builtins {
         }
         let compiled = cache.borrow_mut().compile(dr, s)?;
         if let Some(rid) = compiled {
-            return Ok(Some(cache.borrow().ranges.contains(rid, val)));
+            let cache = cache.borrow();
+            return work_result(cache.contains_checked(rid, val, s));
         }
         // Fallback for compound ranges containing an unsupported branch (e.g. IntersectionOf
         // with xsd:pattern or an unknown datatype): short-circuit on definite false/true.
@@ -1723,133 +2292,343 @@ mod builtins {
     /// data properties or decline cleanly.
     pub(super) fn unary_to_data_range(
         iri: &str,
-        _var_is_first: bool,
         constant: &Literal,
-    ) -> Option<DataRange> {
-        let local = iri.strip_prefix(SWRLB)?;
-        if !matches!(
-            dtval::of_literal(constant).ok()?,
-            DVal::Str(_) | DVal::Bool(_)
-        ) {
-            return None;
+        held: &mut Held<'_>,
+        s: &Scratch<'_>,
+    ) -> Result<Option<DataRange>, Error> {
+        let negate = match iri.strip_prefix(SWRLB) {
+            Some("equal") => false,
+            Some("notEqual") => true,
+            _ => return Ok(None),
+        };
+        if !s.spend(literal_payload(constant))? {
+            return Ok(None);
         }
-        match local {
-            "equal" => Some(R::OneOf(BTreeSet::from([constant.clone()]))),
-            "notEqual" => Some(R::ComplementOf(Box::new(R::OneOf(BTreeSet::from([
-                constant.clone(),
-            ]))))),
-            _ => None,
-        }
+        let mut decoded = Held::new(s.meter);
+        decoded.grow(value_scratch(constant, s.limits)?, s.limits)?;
+        let is_string = match work_result(literal_value(constant, s))?.flatten() {
+            Some(LiteralValue::String(_)) => true,
+            Some(LiteralValue::Decoded(DVal::Bool(_))) => false,
+            _ => return Ok(None),
+        };
+        held.grow(
+            dl_reduce::btree_set_bytes::<Literal>(1)
+                .saturating_add(literal_bytes(constant))
+                .saturating_add(if negate { size_of::<R>() } else { 0 }),
+            s.limits,
+        )?;
+        let constant = if is_string {
+            Literal::typed(copy_text(constant.value(), s.limits)?, constant.datatype())
+        } else {
+            constant.clone()
+        };
+        let range = R::OneOf(BTreeSet::from([constant]));
+        Ok(Some(if negate {
+            R::ComplementOf(Box::new(range))
+        } else {
+            range
+        }))
     }
 }
 
-/// Metered `dtcheck::range::Ranges` + `Defs` cache owned by [`Facts`] for exact OWL 2
+type RangeMemoEntry = (DataRange, Option<Rid>);
+
+/// Metered ranges and datatype definitions owned by [`Facts`] for exact OWL 2
 /// `DataRange` membership evaluation.
 struct DataRangeCache<'m> {
     ranges: Ranges,
-    defs: Defs,
-    memo: FxHashMap<DataRange, Option<Rid>>,
+    defs: MembershipDefs,
+    memo: BTreeMap<u64, Vec<RangeMemoEntry>>,
     held: Held<'m>,
 }
 
 impl<'m> DataRangeCache<'m> {
-    fn new(defs: Defs, meter: &'m Meter<'m>, limits: &Limits) -> Result<Self, Error> {
-        let mut held = Held::new(meter);
-        let base = defs.bytes().saturating_add(size_of::<Ranges>());
-        held.grow(base, limits)?;
-        Ok(Self {
-            ranges: Ranges::new(),
+    fn new(defs: Defs, s: &Scratch<'m>) -> Result<Self, WorkStop> {
+        let mut held = Held::new(s.meter);
+        let source_bytes = defs.map_bytes_poll(&mut || s.tick(1))?;
+        let table_bytes = map_backing_bytes(defs.map());
+        let base = source_bytes
+            .saturating_add(MembershipDefs::storage_bytes(defs.map().len()))
+            .saturating_add(size_of::<Ranges>())
+            .saturating_add(Ranges::membership_bytes());
+        held.grow(base, s.limits)?;
+        let defs = MembershipDefs::from_defs(
             defs,
-            memo: FxHashMap::default(),
+            |n| s.tick(n),
+            |bytes| {
+                // Names and ASTs move into stable entries. The source map backing
+                // retires before the collision table is allocated.
+                held.trim_to(base - table_bytes);
+                Ok(held.grow(bytes, s.limits)?)
+            },
+        )?;
+        Ok(Self {
+            ranges: Ranges::membership(),
+            defs,
+            memo: BTreeMap::new(),
             held,
         })
     }
 
-    fn compile(&mut self, dr: &DataRange, s: &Scratch<'_>) -> Result<Option<Rid>, Error> {
-        if let Some(&cached) = self.memo.get(dr) {
-            return Ok(cached);
-        }
-        let before = self.ranges.bytes().saturating_add(self.defs.bytes());
-        let stopped = || poll(s.limits).is_err();
-        let mem_failed = Cell::new(false);
-        let admit_fn = |extra: usize| -> bool {
-            let live = s.meter.mark();
-            if extra == 0 {
-                return true;
-            }
-            if !s.meter.grow(extra) {
-                mem_failed.set(true);
-                return false;
-            }
-            s.meter.free(extra);
-            let _ = live;
-            true
+    fn contains_checked(&self, rid: Rid, val: &DVal, s: &Scratch<'_>) -> Result<bool, WorkStop> {
+        let scratch = RefCell::new(Held::new(s.meter));
+        let check = RangeCheck {
+            work: &|n| s.tick(n),
+            admit: &|bytes| Ok(scratch.borrow_mut().grow(bytes, s.limits)?),
+            release: &|bytes| {
+                let mut held = scratch.borrow_mut();
+                let kept = held.bytes - bytes;
+                held.trim_to(kept);
+            },
         };
-        let res = self
-            .ranges
-            .of_defined_bounded(dr, &mut self.defs, &stopped, &admit_fn);
-        let after = self.ranges.bytes().saturating_add(self.defs.bytes());
-        if after > before {
-            self.held.grow(after - before, s.limits)?;
+        self.ranges.contains_checked(rid, val, &check)
+    }
+
+    fn compile(&mut self, dr: &DataRange, s: &Scratch<'_>) -> Result<Option<Rid>, Error> {
+        Ok(work_result(self.compile_checked(dr, s))?.flatten())
+    }
+
+    fn compile_checked(
+        &mut self,
+        dr: &DataRange,
+        s: &Scratch<'_>,
+    ) -> Result<Option<Rid>, WorkStop> {
+        let before_hash = s.work.get();
+        let memo_key = dtcheck::range::memo_key_checked(dr, &mut |n| s.tick(n))?;
+        let hash = memo_key.hash;
+        let key_work = s.work.get() - before_hash;
+        let mut steps = 0;
+        if let Some(entries) = self.memo.get(&hash) {
+            for (key, cached) in entries {
+                // Equality can spend up to another traversal of the lookup key.
+                s.tick(key_work)?;
+                if polled::data_range_eq_checked(dr, key, &mut steps, &|| poll(s.limits))? {
+                    return Ok(*cached);
+                }
+            }
         }
-        match res {
-            Ok(rid) => {
-                let entry_bytes = dtcheck::range::data_range_bytes(dr)
-                    .saturating_add(size_of::<(DataRange, Option<Rid>)>() + 16);
-                self.held.grow(entry_bytes, s.limits)?;
-                self.memo.insert(dr.clone(), Some(rid));
-                Ok(Some(rid))
+        let before = self.ranges.bytes();
+        let interrupted = RefCell::new(None);
+        let native = RefCell::new(Held::new(self.held.meter));
+        let work = |units| {
+            s.tick(units).map_err(|error| {
+                interrupted.replace(Some(error));
+                DtFail::Stopped
+            })
+        };
+        let stopped = || {
+            if let Err(error) = poll(s.limits) {
+                interrupted.replace(Some(WorkStop::from(error)));
+                true
+            } else {
+                work(1).is_err()
             }
-            Err(DtFail::Unsupported(_)) => {
-                let entry_bytes = dtcheck::range::data_range_bytes(dr)
-                    .saturating_add(size_of::<(DataRange, Option<Rid>)>() + 16);
-                self.held.grow(entry_bytes, s.limits)?;
-                self.memo.insert(dr.clone(), None);
-                Ok(None)
+        };
+        let admit_fn = |extra| native.borrow_mut().grow(extra, s.limits).is_ok();
+        let release = |bytes| {
+            let mut held = native.borrow_mut();
+            let kept = held.bytes - bytes;
+            held.trim_to(kept);
+        };
+        let read_literal = |lit: &Literal| {
+            let result = (|| -> Result<_, WorkStop> {
+                s.tick(literal_payload(lit))?;
+                let bytes = builtins::value_scratch(lit, s.limits)?;
+                let mut decoded = Held::new(self.held.meter);
+                decoded.grow(dtval::enumeration_scratch(lit, bytes), s.limits)?;
+                // XML estimation and recognition hold their own parser grant.
+                // Admit the validated copy here and transfer it to native storage.
+                let value = builtins::range_value(lit, s, |bytes| decoded.grow(bytes, s.limits))?;
+                if let Some(value) = &value {
+                    let kept = value.bytes() - size_of::<DVal>();
+                    native.borrow_mut().take_from(&mut decoded, kept);
+                }
+                Ok(value)
+            })();
+            match result {
+                Ok(Some(value)) => Ok(value),
+                Ok(None) => Err(DtFail::Unsupported(dtval::Unsupported::IllTyped)),
+                Err(error) => {
+                    interrupted.replace(Some(error));
+                    Err(DtFail::Stopped)
+                }
             }
+        };
+        let build = RangeBuild::membership(&stopped, &admit_fn, &release, &read_literal, &work)
+            .with_memo_key(memo_key);
+        let res = self.ranges.of_membership(dr, &mut self.defs, &build);
+        let after = self.ranges.bytes();
+        // Every successful native allocation was admitted while earlier storage
+        // was live. Keep the retained delta even when conversion stops or refuses.
+        let mut native = native.into_inner();
+        self.held
+            .take_from(&mut native, after.saturating_sub(before));
+        drop(native);
+        let rid = match res {
+            Ok(rid) => Some(rid),
+            Err(DtFail::Unsupported(_)) => None,
             Err(DtFail::Stopped) => {
-                poll(s.limits)?;
-                Ok(None)
+                return Err(interrupted.into_inner().unwrap_or(WorkStop::Declined));
             }
             Err(DtFail::Memory) => {
-                let _ = mem_failed.get();
-                Err(Error::Memory {
+                return Err(Error::Memory {
                     limit: s.limits.max_memory.unwrap_or(usize::MAX),
                     used: s.meter.mark(),
-                })
+                }
+                .into());
             }
+        };
+        let before_key = self.held.bytes;
+        if let Err(error) = self.memoize(hash, dr, rid, s) {
+            self.held.trim_to(before_key);
+            return Err(error);
         }
+        Ok(rid)
+    }
+
+    fn memoize(
+        &mut self,
+        hash: u64,
+        dr: &DataRange,
+        rid: Option<Rid>,
+        s: &Scratch<'_>,
+    ) -> Result<(), WorkStop> {
+        let key = s.copy_range(dr, &mut self.held)?;
+        if let Some(entries) = self.memo.get_mut(&hash) {
+            self.held.push(entries, (key, rid), s.limits)?;
+        } else {
+            let mut entries = Vec::new();
+            self.held.push(&mut entries, (key, rid), s.limits)?;
+            let len = self.memo.len();
+            self.held.grow(
+                dl_reduce::btree_map_bytes::<u64, Vec<RangeMemoEntry>>(len + 1)
+                    - dl_reduce::btree_map_bytes::<u64, Vec<RangeMemoEntry>>(len),
+                s.limits,
+            )?;
+            self.memo.insert(hash, entries);
+        }
+        Ok(())
     }
 }
 
 // ------------------------------------------------------------------ rule classification ------
 
-fn rule_is_supported(rule: &DlSafeRule) -> bool {
-    if !rule.is_dl_safe() {
-        return false;
-    }
-    for atom in &rule.body {
-        if let SwrlAtom::BuiltInAtom(bi, args) = atom
-            && !builtins::is_supported(bi.as_str(), args.len())
-        {
-            return false;
-        }
-    }
-    true
+struct RuleSupport {
+    has_ind_var: bool,
 }
 
-fn rule_has_ind_var(rule: &DlSafeRule) -> bool {
-    let has = |a: &SwrlIArg| matches!(a, SwrlIArg::Variable(_));
-    rule.body
-        .iter()
-        .chain(rule.head.iter())
-        .any(|atom| match atom {
-            SwrlAtom::ClassAtom(_, a) | SwrlAtom::DataPropertyAtom(_, a, _) => has(a),
-            SwrlAtom::ObjectPropertyAtom(_, a, b)
-            | SwrlAtom::SameIndividualAtom(a, b)
-            | SwrlAtom::DifferentIndividualsAtom(a, b) => has(a) || has(b),
-            SwrlAtom::DataRangeAtom(..) | SwrlAtom::BuiltInAtom(..) => false,
-        })
+/// Check the same range restriction as DlSafeRule::is_dl_safe, but visit
+/// each functional input once even when its producer occurs later in the body.
+fn rule_support(rule: &DlSafeRule, s: &Scratch<'_>) -> Result<Option<RuleSupport>, Error> {
+    let mut held = Held::new(s.meter);
+    let mut individuals = BTreeSet::new();
+    let mut bound = BTreeSet::new();
+    let mut ready = Vec::new();
+    let mut waiting = BTreeMap::new();
+    let mut producers = Vec::new();
+    for atom in &rule.body {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let SwrlAtom::BuiltInAtom(bi, args) = atom {
+            if !builtins::is_supported(bi.as_str(), args.len()) {
+                return Ok(None);
+            }
+            if builtins::binds_first(bi.as_str())
+                && let SwrlDArg::Variable(out) = &args[0]
+            {
+                let mut missing = 0usize;
+                for arg in &args[1..] {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if let SwrlDArg::Variable(v) = arg {
+                        rollup_push(&mut waiting, v.as_str(), producers.len(), &mut held, s)?;
+                        missing += 1;
+                    }
+                }
+                if missing == 0 {
+                    held.push(&mut ready, out.as_str(), s.limits)?;
+                } else {
+                    held.push(&mut producers, (out.as_str(), missing), s.limits)?;
+                }
+            }
+            continue;
+        }
+        let (inds, data) = ordinary_args(atom);
+        for a in inds.into_iter().flatten() {
+            match a {
+                SwrlIArg::Variable(v) => {
+                    held.insert_tree(&mut individuals, v.as_str(), s.limits)?;
+                }
+                SwrlIArg::Individual(Individual::Anonymous(_)) => return Ok(None),
+                _ => {}
+            }
+        }
+        if let Some(SwrlDArg::Variable(v)) = data {
+            held.push(&mut ready, v.as_str(), s.limits)?;
+        }
+    }
+    while let Some(v) = ready.pop() {
+        if !s.spend(1)? || individuals.contains(v) {
+            return Ok(None);
+        }
+        if held.insert_tree(&mut bound, v, s.limits)? {
+            for &i in waiting.get(v).into_iter().flatten() {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                let (output, missing) = &mut producers[i];
+                *missing -= 1;
+                if *missing == 0 {
+                    held.push(&mut ready, *output, s.limits)?;
+                }
+            }
+        }
+    }
+    // Include predicate-only inputs and cycles with no external seed.
+    for atom in &rule.body {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let SwrlAtom::BuiltInAtom(_, args) = atom {
+            for arg in args {
+                if !s.spend(1)?
+                    || matches!(arg, SwrlDArg::Variable(v) if !bound.contains(v.as_str()))
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    for atom in &rule.head {
+        if !s.spend(1)? || matches!(atom, SwrlAtom::BuiltInAtom(..)) {
+            return Ok(None);
+        }
+        let (inds, data) = ordinary_args(atom);
+        if inds.into_iter().flatten().any(|a| match a {
+            SwrlIArg::Variable(v) => !individuals.contains(v.as_str()),
+            SwrlIArg::Individual(i) => matches!(i, Individual::Anonymous(_)),
+        }) || matches!(data, Some(SwrlDArg::Variable(v)) if !bound.contains(v.as_str()))
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(RuleSupport {
+        has_ind_var: !individuals.is_empty(),
+    }))
+}
+
+fn ordinary_args(atom: &SwrlAtom) -> ([Option<&SwrlIArg>; 2], Option<&SwrlDArg>) {
+    match atom {
+        SwrlAtom::ClassAtom(_, a) => ([Some(a), None], None),
+        SwrlAtom::DataRangeAtom(_, d) => ([None, None], Some(d)),
+        SwrlAtom::DataPropertyAtom(_, a, d) => ([Some(a), None], Some(d)),
+        SwrlAtom::ObjectPropertyAtom(_, a, b)
+        | SwrlAtom::SameIndividualAtom(a, b)
+        | SwrlAtom::DifferentIndividualsAtom(a, b) => ([Some(a), Some(b)], None),
+        SwrlAtom::BuiltInAtom(..) => unreachable!(),
+    }
 }
 
 // ------------------------------------------------------------------ Stage 2: rolled-up upper bound ------
@@ -2917,15 +3696,23 @@ fn rollup_rules_with_guard<'m>(
     s: &Scratch<'m>,
 ) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
     let mut guard_held = Held::new(s.meter);
-    if let Some(inds) = guard {
-        let bytes = inds.iter().fold(
+    let guard_ce = if let Some(inds) = guard {
+        guard_held.grow(
             dl_reduce::btree_set_bytes::<Individual>(inds.len()),
-            |sum, ind| sum.saturating_add(ind.as_str().len()),
-        );
-        guard_held.grow(bytes, s.limits)?;
-    }
-    let guard_ce =
-        guard.map(|inds| C::ObjectOneOf(inds.iter().cloned().map(Individual::Named).collect()));
+            s.limits,
+        )?;
+        let mut members = BTreeSet::new();
+        for ind in inds {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            guard_held.grow(ind.as_str().len(), s.limits)?;
+            members.insert(Individual::Named(ind.clone()));
+        }
+        Some(C::ObjectOneOf(members))
+    } else {
+        None
+    };
     let mut held = Held::new(s.meter);
     let mut out = Vec::new();
     let mut used_guard_prop = false;
@@ -2941,10 +3728,15 @@ fn rollup_rules_with_guard<'m>(
         let mut data_ranges: BTreeMap<&str, Vec<&R>> = BTreeMap::new();
         let mut data_props: Vec<(&str, &DataProperty, &SwrlDArg)> = Vec::new();
         for atom in &rule.body {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             let (var, ce) = match atom {
                 SwrlAtom::ClassAtom(ce, SwrlIArg::Variable(v)) => {
-                    body_held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
-                    (v, ce.clone())
+                    let Some(ce) = work_result(s.copy_class(ce, &mut body_held))? else {
+                        return Ok(None);
+                    };
+                    (v, ce)
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(a), SwrlIArg::Variable(b)) => {
                     if a == b {
@@ -2997,6 +3789,9 @@ fn rollup_rules_with_guard<'m>(
             rollup_push(&mut class_atoms, var.as_str(), ce, &mut body_held, s)?;
         }
         for (a, dp, darg) in data_props {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             let ce = match darg {
                 SwrlDArg::Literal(lit) => {
                     body_held.grow(data_value_heap(dp, lit), s.limits)?;
@@ -3004,7 +3799,10 @@ fn rollup_rules_with_guard<'m>(
                 }
                 SwrlDArg::Variable(dv) => {
                     let rs = data_ranges.get(dv.as_str()).map_or(&[][..], Vec::as_slice);
-                    let dr = rollup_data_range(rs, &mut body_held, s)?;
+                    let parts = rs.iter().copied().map(Cow::Borrowed);
+                    let Some(dr) = work_result(intersect_drs(parts, &mut body_held, s))? else {
+                        return Ok(None);
+                    };
                     body_held.grow(size_of::<DataProperty>() + dp.as_str().len(), s.limits)?;
                     C::DataSomeValuesFrom(vec![dp.clone()], dr)
                 }
@@ -3014,11 +3812,16 @@ fn rollup_rules_with_guard<'m>(
         drop((data_ranges, data_held));
 
         for head_atom in &rule.head {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             let before = held.bytes;
             let (root_var, rhs) = match head_atom {
                 SwrlAtom::ClassAtom(ce, SwrlIArg::Variable(v)) => {
-                    held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
-                    (v.as_str(), ce.clone())
+                    let Some(ce) = work_result(s.copy_class(ce, &mut held))? else {
+                        return Ok(None);
+                    };
+                    (v.as_str(), ce)
                 }
                 SwrlAtom::ObjectPropertyAtom(p, SwrlIArg::Variable(v), SwrlIArg::Individual(b)) => {
                     held.grow(has_value_heap(p, b), s.limits)?;
@@ -3093,7 +3896,8 @@ fn rollup_rules_with_guard<'m>(
 
             let mut visited_held = Held::new(s.meter);
             let mut visited = BTreeSet::new();
-            let mut lhs = rollup_tree(
+            let Some(mut lhs) = rollup_tree(
+                0,
                 root_var,
                 &class_atoms,
                 &edges,
@@ -3101,17 +3905,32 @@ fn rollup_rules_with_guard<'m>(
                 &mut visited_held,
                 &mut held,
                 s,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             drop((visited, visited_held));
             if let Some(g) = &guard_ce {
-                held.grow(dl_reduce::ce_retained_bytes(g), s.limits)?;
+                let Some(guard) = work_result(s.copy_class(g, &mut held))? else {
+                    return Ok(None);
+                };
                 let mut parts_held = Held::new(s.meter);
                 parts_held.grow(2 * size_of::<C>(), s.limits)?;
-                lhs = rollup_intersection(vec![g.clone(), lhs], &mut held, s)?;
+                let Some(guarded) = work_result(intersect_ces(vec![guard, lhs], &mut held, s))?
+                else {
+                    return Ok(None);
+                };
+                lhs = guarded;
             }
             let ax = K::SubClassOf(lhs, rhs);
-            let kept = before.saturating_add(dl_reduce::axiom_retained_heap_bytes(&ax));
-            held.trim_to(kept);
+            let Some(heap) =
+                work_result(dl_reduce::axiom_retained_heap_bytes_poll(&ax, &mut |n| {
+                    s.tick(n)
+                }))?
+            else {
+                return Ok(None);
+            };
+            held.trim_to(before.saturating_add(heap));
             held.push(&mut out, ax, s.limits)?;
         }
     }
@@ -3157,43 +3976,11 @@ fn data_value_heap(prop: &DataProperty, lit: &Literal) -> usize {
         .saturating_add(dl_reduce::lit_retained_bytes(lit))
 }
 
-fn rollup_data_range(parts: &[&R], held: &mut Held<'_>, s: &Scratch<'_>) -> Result<R, Error> {
-    let before = held.bytes;
-    let mut entries = 0usize;
-    let mut bytes = parts.len().saturating_mul(size_of::<R>());
-    for &part in parts {
-        entries = entries.saturating_add(match part {
-            R::IntersectionOf(rs) => rs.len(),
-            _ => 1,
-        });
-        bytes = bytes.saturating_add(dl_reduce::dr_retained_bytes(part));
-    }
-    held.grow(
-        bytes.saturating_add(
-            dl_reduce::btree_set_bytes::<R>(entries).max(crate::vocab::RDFS_LITERAL.len()),
-        ),
-        s.limits,
-    )?;
-    let range = intersect_drs(parts.iter().map(|&r| r.clone()).collect());
-    held.trim_to(before.saturating_add(dl_reduce::dr_retained_bytes(&range)));
-    Ok(range)
-}
-
-fn rollup_intersection(parts: Vec<C>, held: &mut Held<'_>, s: &Scratch<'_>) -> Result<C, Error> {
-    let entries = parts.iter().fold(0usize, |n, part| {
-        n.saturating_add(match part {
-            C::ObjectIntersectionOf(cs) => cs.len(),
-            _ => 1,
-        })
-    });
-    held.grow(
-        dl_reduce::btree_set_bytes::<C>(entries).max(crate::vocab::OWL_THING.len()),
-        s.limits,
-    )?;
-    Ok(intersect_ces(parts))
-}
-
+// Both later OWL passes and drop recurse through the constructed fillers.
+// Keep this optional strengthening shallow and let exact grounding handle long paths.
+#[allow(clippy::too_many_arguments)]
 fn rollup_tree<'a>(
+    depth: usize,
     node: &'a str,
     class_atoms: &BTreeMap<&'a str, Vec<C>>,
     edges: &BTreeMap<&'a str, Vec<(ObjectPropertyExpression, &'a str)>>,
@@ -3201,18 +3988,41 @@ fn rollup_tree<'a>(
     visited_held: &mut Held<'_>,
     held: &mut Held<'_>,
     s: &Scratch<'_>,
-) -> Result<C, Error> {
-    visited_held.grow(dl_reduce::btree_set_bytes::<&str>(1), s.limits)?;
-    visited.insert(node);
+) -> Result<Option<C>, Error> {
+    visited_held.insert_tree(visited, node, s.limits)?;
     let mut parts_held = Held::new(s.meter);
     let mut parts = Vec::new();
     for ce in class_atoms.get(node).into_iter().flatten() {
-        held.grow(dl_reduce::ce_retained_bytes(ce), s.limits)?;
-        parts_held.push(&mut parts, ce.clone(), s.limits)?;
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let Some(ce) = work_result(s.copy_class(ce, held))? else {
+            return Ok(None);
+        };
+        parts_held.push(&mut parts, ce, s.limits)?;
     }
     for (prop, next) in edges.get(node).into_iter().flatten() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         if !visited.contains(next) {
-            let child = rollup_tree(next, class_atoms, edges, visited, visited_held, held, s)?;
+            const MAX_ROLLUP_EDGES: usize = 16;
+            if depth >= MAX_ROLLUP_EDGES {
+                return Ok(None);
+            }
+            let Some(child) = rollup_tree(
+                depth + 1,
+                next,
+                class_atoms,
+                edges,
+                visited,
+                visited_held,
+                held,
+                s,
+            )?
+            else {
+                return Ok(None);
+            };
             held.grow(
                 prop.named().as_str().len().saturating_add(size_of::<C>()),
                 s.limits,
@@ -3224,13 +4034,20 @@ fn rollup_tree<'a>(
             )?;
         }
     }
-    rollup_intersection(parts, held, s)
+    work_result(intersect_ces(parts, held, s))
 }
 
 // ------------------------------------------------------------------ Stage 3: entailed ABox facts ------
 
+fn literal_payload(l: &Literal) -> usize {
+    l.value()
+        .len()
+        .saturating_add(l.datatype().len())
+        .saturating_add(l.language().map_or(0, str::len))
+}
+
 fn literal_bytes(l: &Literal) -> usize {
-    size_of::<Literal>() + l.value().len() + l.datatype().len() + l.language().map_or(0, str::len)
+    size_of::<Literal>().saturating_add(literal_payload(l))
 }
 
 /// Soundly entailed ABox facts over the ontology's named individuals `0..n`.
@@ -3665,7 +4482,7 @@ impl<'a, 'm> Facts<'a, 'm> {
                 if !s.spend(1)? {
                     return Ok(None);
                 }
-                if *u == a && builtins::owl_literal_eq(l, lit) == Some(true) {
+                if *u == a && builtins::metered_eq(l, lit, s)? == Some(true) {
                     return Ok(Some(true));
                 }
             }
@@ -4633,7 +5450,12 @@ impl<'a, 'm> Facts<'a, 'm> {
             drop(reps_held);
         }
 
-        let data_ranges = RefCell::new(DataRangeCache::new(Defs::new(def_map), s.meter, s.limits)?);
+        let Some(data_ranges) =
+            work_result(DataRangeCache::new(Defs::from_non_reserved(def_map), s))?
+        else {
+            return Ok(None);
+        };
+        let data_ranges = RefCell::new(data_ranges);
         drop(build_held);
 
         Ok(Some(Facts {
@@ -4718,17 +5540,19 @@ fn collect_rhs_value_implications(
 
 // ------------------------------------------------------------------ Stage 3: forward chaining join ------
 
-#[derive(Clone)]
-struct Binding<'a> {
-    ind: BTreeMap<&'a str, usize>,
-    data: BTreeMap<&'a str, Literal>,
+struct BoundData<'a> {
+    value: std::borrow::Cow<'a, Literal>,
+    // A borrowed fact already has a grant. Computed values keep theirs until unbound.
+    _held: Held<'a>,
 }
 
-fn resolve_iarg<'a>(
-    arg: &'a SwrlIArg,
-    binding: &Binding<'a>,
-    facts: &Facts<'_, '_>,
-) -> Option<usize> {
+#[derive(Default)]
+struct Binding<'a> {
+    ind: FxHashMap<&'a str, usize>,
+    data: FxHashMap<&'a str, BoundData<'a>>,
+}
+
+fn resolve_iarg(arg: &SwrlIArg, binding: &Binding<'_>, facts: &Facts<'_, '_>) -> Option<usize> {
     match arg {
         SwrlIArg::Variable(v) => binding.ind.get(v.as_str()).copied(),
         SwrlIArg::Individual(Individual::Named(n)) => facts.ind_idx.get(n.as_str()).copied(),
@@ -4736,15 +5560,279 @@ fn resolve_iarg<'a>(
     }
 }
 
-fn resolve_darg<'a>(arg: &'a SwrlDArg, binding: &'a Binding<'a>) -> Option<&'a Literal> {
+fn resolve_darg<'a>(arg: &'a SwrlDArg, binding: &'a Binding<'_>) -> Option<&'a Literal> {
     match arg {
-        SwrlDArg::Variable(v) => binding.data.get(v.as_str()),
+        SwrlDArg::Variable(v) => binding.data.get(v.as_str()).map(|d| d.value.as_ref()),
         SwrlDArg::Literal(l) => Some(l),
     }
 }
 
-/// Evaluates `rule` over `facts` via selectivity-ordered backtracking join, appending
-/// entailed ground head axioms into `out` up to `max_out` total entries.
+/// All three evaluation sites borrow their arguments. The argument slots and
+/// conversion scratch die here. A newly bound result carries its own grant.
+fn eval_builtin<'m>(
+    bi: &Iri,
+    args: &[SwrlDArg],
+    binding: &Binding<'_>,
+    s: &Scratch<'m>,
+) -> Result<Option<(builtins::EvalResult, Held<'m>)>, Error> {
+    let mut temporary = Held::new(s.meter);
+    let mut refs = Vec::new();
+    let mut scratch_bytes = 0usize;
+    for arg in args {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let value = resolve_darg(arg, binding);
+        if let Some(lit) = value {
+            if !s.spend(literal_payload(lit))? {
+                return Ok(None);
+            }
+            scratch_bytes = scratch_bytes.saturating_add(builtins::value_scratch(lit, s.limits)?);
+        }
+        temporary.push(&mut refs, value, s.limits)?;
+    }
+    temporary.grow(scratch_bytes.saturating_mul(2), s.limits)?;
+    let mut grant = Held::new(s.meter);
+    Ok(
+        work_result(builtins::evaluate(bi.as_str(), &refs, s, &mut grant))?
+            .map(|result| (result, grant)),
+    )
+}
+
+/// One suspended scan. Only variables introduced by this frame are undone on resumption.
+struct JoinFrame<'a> {
+    atom: usize,
+    next: Option<usize>,
+    ind: [Option<&'a str>; 2],
+    data: Option<&'a str>,
+}
+
+enum JoinStep {
+    Matched,
+    Exhausted,
+    Stopped,
+}
+
+impl<'a> JoinFrame<'a> {
+    fn bind_ind(
+        &mut self,
+        slot: usize,
+        arg: &'a SwrlIArg,
+        i: usize,
+        binding: &mut Binding<'a>,
+        held: &mut Held<'_>,
+        s: &Scratch<'_>,
+    ) -> Result<(), Error> {
+        if let SwrlIArg::Variable(v) = arg
+            && !binding.ind.contains_key(v.as_str())
+        {
+            held.insert_map_with(&mut binding.ind, 0, s.limits, || (v.as_str(), i))?;
+            self.ind[slot] = Some(v.as_str());
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        atom: &'a SwrlAtom,
+        binding: &mut Binding<'a>,
+        facts: &'a Facts<'_, '_>,
+        held: &mut Held<'_>,
+        s: &Scratch<'a>,
+    ) -> Result<JoinStep, Error> {
+        use JoinStep::*;
+        for slot in &mut self.ind {
+            if let Some(v) = slot.take() {
+                binding.ind.remove(v);
+            }
+        }
+        if let Some(v) = self.data.take() {
+            binding.data.remove(v);
+        }
+        let Some(start) = self.next.take() else {
+            return Ok(Exhausted);
+        };
+        let check = |pass| match pass {
+            Some(true) => Matched,
+            Some(false) => Exhausted,
+            None => Stopped,
+        };
+        match atom {
+            SwrlAtom::ClassAtom(ce, a) => {
+                if let Some(i) = resolve_iarg(a, binding, facts) {
+                    return Ok(check(facts.has_class_expr(i, ce, s)?));
+                }
+                if matches!(a, SwrlIArg::Variable(_)) {
+                    for i in start..facts.inds.len() {
+                        match facts.has_class_expr(i, ce, s)? {
+                            Some(true) => {
+                                self.bind_ind(0, a, i, binding, held, s)?;
+                                self.next = Some(i + 1);
+                                return Ok(Matched);
+                            }
+                            None => return Ok(Stopped),
+                            Some(false) => {}
+                        }
+                    }
+                }
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                let x = resolve_iarg(a, binding, facts);
+                let y = resolve_iarg(b, binding, facts);
+                if let (Some(i), Some(j)) = (x, y) {
+                    return Ok(check(Some(facts.has_obj_edge(p, i, j))));
+                }
+                // Scan physical edges in subject order, including for inverse properties.
+                let (a, b, x, y) = if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
+                    (b, a, y, x)
+                } else {
+                    (a, b, x, y)
+                };
+                if (x.is_none() && !matches!(a, SwrlIArg::Variable(_)))
+                    || (y.is_none() && !matches!(b, SwrlIArg::Variable(_)))
+                {
+                    return Ok(Exhausted);
+                }
+                let Some(edges) = facts.obj_edges.get(p.named().as_str()) else {
+                    return Ok(Exhausted);
+                };
+                let start = match (start, x) {
+                    (0, Some(i)) => edges.partition_point(|&(u, _)| u < i),
+                    _ => start,
+                };
+                for (pos, &(i, j)) in edges.iter().enumerate().skip(start) {
+                    if !s.spend(1)? {
+                        return Ok(Stopped);
+                    }
+                    if x.is_some_and(|v| v != i) {
+                        break;
+                    }
+                    if y.is_some_and(|v| v != j) || (a == b && i != j) {
+                        continue;
+                    }
+                    self.bind_ind(0, a, i, binding, held, s)?;
+                    self.bind_ind(1, b, j, binding, held, s)?;
+                    self.next = Some(pos + 1);
+                    return Ok(Matched);
+                }
+            }
+            SwrlAtom::DataPropertyAtom(p, a, b) => {
+                let x = resolve_iarg(a, binding, facts);
+                let y = resolve_darg(b, binding);
+                if let (Some(i), Some(lit)) = (x, y) {
+                    return Ok(check(facts.has_data_edge(p.as_str(), i, lit, s)?));
+                }
+                if x.is_none() && !matches!(a, SwrlIArg::Variable(_)) {
+                    return Ok(Exhausted);
+                }
+                let Some(edges) = facts.data_edges.get(p.as_str()) else {
+                    return Ok(Exhausted);
+                };
+                for (pos, (i, lit)) in edges.iter().enumerate().skip(start) {
+                    if !s.spend(1)? {
+                        return Ok(Stopped);
+                    }
+                    if x.is_some_and(|v| v != *i) {
+                        continue;
+                    }
+                    if let Some(value) = y
+                        && builtins::metered_eq(lit, value, s)? != Some(true)
+                    {
+                        continue;
+                    }
+                    let bind_value = y.is_none();
+                    self.bind_ind(0, a, *i, binding, held, s)?;
+                    if bind_value && let SwrlDArg::Variable(v) = b {
+                        held.insert_map_with(&mut binding.data, 0, s.limits, || {
+                            (
+                                v.as_str(),
+                                BoundData {
+                                    value: std::borrow::Cow::Borrowed(lit),
+                                    _held: Held::new(s.meter),
+                                },
+                            )
+                        })?;
+                        self.data = Some(v.as_str());
+                    }
+                    self.next = Some(pos + 1);
+                    return Ok(Matched);
+                }
+            }
+            SwrlAtom::SameIndividualAtom(a, b) | SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                let x = resolve_iarg(a, binding, facts);
+                let y = resolve_iarg(b, binding, facts);
+                if (x.is_none() && !matches!(a, SwrlIArg::Variable(_)))
+                    || (y.is_none() && !matches!(b, SwrlIArg::Variable(_)))
+                {
+                    return Ok(Exhausted);
+                }
+                let rows = if x.is_some() { 1 } else { facts.inds.len() };
+                let cols = if y.is_some() { 1 } else { facts.inds.len() };
+                let Some(count) = rows.checked_mul(cols) else {
+                    return Ok(Stopped);
+                };
+                for pos in start..count {
+                    if !s.spend(1)? {
+                        return Ok(Stopped);
+                    }
+                    let i = x.unwrap_or(pos / cols);
+                    let j = y.unwrap_or(pos % cols);
+                    if a == b && i != j {
+                        continue;
+                    }
+                    let matches = if matches!(atom, SwrlAtom::SameIndividualAtom(..)) {
+                        facts.same(i, j)
+                    } else if let Some(diff) = facts.diff(i, j, s)? {
+                        diff
+                    } else {
+                        return Ok(Stopped);
+                    };
+                    if matches {
+                        self.bind_ind(0, a, i, binding, held, s)?;
+                        self.bind_ind(1, b, j, binding, held, s)?;
+                        self.next = Some(pos + 1);
+                        return Ok(Matched);
+                    }
+                }
+            }
+            SwrlAtom::DataRangeAtom(dr, a) => {
+                if let Some(lit) = resolve_darg(a, binding)
+                    && facts.eval_data_range(dr, lit, s)? == Some(true)
+                {
+                    return Ok(Matched);
+                }
+            }
+            SwrlAtom::BuiltInAtom(bi, args) => {
+                let Some((result, grant)) = eval_builtin(bi, args, binding, s)? else {
+                    return Ok(Stopped);
+                };
+                match result {
+                    builtins::EvalResult::True => return Ok(Matched),
+                    builtins::EvalResult::BindFirst(val) => {
+                        if let Some(SwrlDArg::Variable(v)) = args.first() {
+                            held.insert_map_with(&mut binding.data, 0, s.limits, || {
+                                (
+                                    v.as_str(),
+                                    BoundData {
+                                        value: std::borrow::Cow::Owned(val),
+                                        _held: grant,
+                                    },
+                                )
+                            })?;
+                            self.data = Some(v.as_str());
+                            return Ok(Matched);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Exhausted)
+    }
+}
+
+/// Depth-first selectivity-ordered join. The heap stack retains one cursor per
+/// selected atom, independent of the number of candidate matches.
 fn eval_rule_forward(
     rule: &DlSafeRule,
     facts: &Facts<'_, '_>,
@@ -4753,25 +5841,78 @@ fn eval_rule_forward(
     out_held: &mut Held<'_>,
     max_out: usize,
 ) -> Result<bool, Error> {
-    let mut binding = Binding {
-        ind: BTreeMap::new(),
-        data: BTreeMap::new(),
-    };
-    let mut remaining: Vec<usize> = (0..rule.body.len()).collect();
-    // Pre-check ground atoms first for instant pruning.
-    fc_join(
-        rule,
-        &mut remaining,
-        &mut binding,
-        facts,
-        s,
-        out,
-        out_held,
-        max_out,
-    )
+    let mut held = Held::new(s.meter);
+    let mut binding = Binding::default();
+    let mut remaining = Vec::new();
+    let mut stack = Vec::new();
+    for idx in 0..rule.body.len() {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        held.push(&mut remaining, idx, s.limits)?;
+    }
+    loop {
+        if !s.spend(1)? || out.len() >= max_out {
+            return Ok(false);
+        }
+        if remaining.is_empty() {
+            if !emit_head(rule, &binding, facts, s, out, out_held, max_out)? {
+                return Ok(false);
+            }
+        } else {
+            let mut best = (u8::MAX, usize::MAX);
+            let mut best_pos = 0;
+            for (pos, &idx) in remaining.iter().enumerate() {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                let Some(key) = atom_priority(&rule.body[idx], &binding, facts, s)? else {
+                    return Ok(false);
+                };
+                if key < best {
+                    best = key;
+                    best_pos = pos;
+                    if key == (0, 0) {
+                        break;
+                    }
+                }
+            }
+            held.push(
+                &mut stack,
+                JoinFrame {
+                    atom: remaining.swap_remove(best_pos),
+                    next: Some(0),
+                    ind: [None; 2],
+                    data: None,
+                },
+                s.limits,
+            )?;
+        }
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                return Ok(true);
+            };
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            match frame.advance(&rule.body[frame.atom], &mut binding, facts, &mut held, s)? {
+                JoinStep::Matched => break,
+                JoinStep::Stopped => return Ok(false),
+                JoinStep::Exhausted => {
+                    remaining.push(frame.atom);
+                    stack.pop();
+                }
+            }
+        }
+    }
 }
 
-fn atom_priority(atom: &SwrlAtom, binding: &Binding<'_>, facts: &Facts<'_, '_>) -> (u8, usize) {
+fn atom_priority(
+    atom: &SwrlAtom,
+    binding: &Binding<'_>,
+    facts: &Facts<'_, '_>,
+    s: &Scratch<'_>,
+) -> Result<Option<(u8, usize)>, Error> {
     let i_bound = |a: &SwrlIArg| match a {
         SwrlIArg::Variable(v) => binding.ind.contains_key(v.as_str()),
         SwrlIArg::Individual(_) => true,
@@ -4780,7 +5921,7 @@ fn atom_priority(atom: &SwrlAtom, binding: &Binding<'_>, facts: &Facts<'_, '_>) 
         SwrlDArg::Variable(v) => binding.data.contains_key(v.as_str()),
         SwrlDArg::Literal(_) => true,
     };
-    match atom {
+    Ok(Some(match atom {
         SwrlAtom::ClassAtom(_, a) if i_bound(a) => (0, 0),
         SwrlAtom::ObjectPropertyAtom(_, a, b) if i_bound(a) && i_bound(b) => (0, 1),
         SwrlAtom::DataPropertyAtom(_, a, b) if i_bound(a) && d_bound(b) => (0, 2),
@@ -4790,15 +5931,22 @@ fn atom_priority(atom: &SwrlAtom, binding: &Binding<'_>, facts: &Facts<'_, '_>) 
             (0, 3)
         }
         SwrlAtom::DataRangeAtom(_, a) if d_bound(a) => (0, 4),
-        SwrlAtom::BuiltInAtom(_, args) if args.iter().all(d_bound) => (0, 5),
-        // Built-in whose inputs (args[1..]) are all bound can bind args[0] uniquely!
-        SwrlAtom::BuiltInAtom(bi, args)
-            if args.len() >= 2
-                && !d_bound(&args[0])
-                && args[1..].iter().all(d_bound)
-                && builtins::binds_first(bi.as_str()) =>
-        {
-            (1, 0)
+        SwrlAtom::BuiltInAtom(bi, args) => {
+            for a in args.iter().skip(1) {
+                if !s.spend(1)? {
+                    return Ok(None);
+                }
+                if !d_bound(a) {
+                    return Ok(Some((7, usize::MAX)));
+                }
+            }
+            if args.first().is_some_and(d_bound) {
+                (0, 5)
+            } else if args.len() >= 2 && builtins::binds_first(bi.as_str()) {
+                (1, 0)
+            } else {
+                (7, usize::MAX)
+            }
         }
         // Object/Data property atoms with 1 bound end are very selective.
         SwrlAtom::ObjectPropertyAtom(p, a, b) if i_bound(a) || i_bound(b) => {
@@ -4823,572 +5971,8 @@ fn atom_priority(atom: &SwrlAtom, binding: &Binding<'_>, facts: &Facts<'_, '_>) 
         SwrlAtom::ClassAtom(_, _) => (4, facts.inds.len()),
         SwrlAtom::SameIndividualAtom(..) => (5, facts.inds.len()),
         SwrlAtom::DifferentIndividualsAtom(..) => (6, facts.inds.len()),
-        SwrlAtom::DataRangeAtom(..) | SwrlAtom::BuiltInAtom(..) => (7, usize::MAX),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fc_join<'a>(
-    rule: &'a DlSafeRule,
-    remaining: &mut Vec<usize>,
-    binding: &mut Binding<'a>,
-    facts: &Facts<'_, '_>,
-    s: &Scratch<'_>,
-    out: &mut Vec<K>,
-    out_held: &mut Held<'_>,
-    max_out: usize,
-) -> Result<bool, Error> {
-    if !s.spend(1)? || out.len() >= max_out {
-        return Ok(false);
-    }
-    if remaining.is_empty() {
-        return emit_head(rule, binding, facts, s, out, out_held, max_out);
-    }
-    // Pick most selective remaining atom.
-    let mut best_pos = 0;
-    let mut best_key = atom_priority(&rule.body[remaining[0]], binding, facts);
-    for (pos, &idx) in remaining.iter().enumerate().skip(1) {
-        let key = atom_priority(&rule.body[idx], binding, facts);
-        if key < best_key {
-            best_key = key;
-            best_pos = pos;
-        }
-    }
-    let atom_idx = remaining.swap_remove(best_pos);
-    let atom = &rule.body[atom_idx];
-    let ok = match atom {
-        SwrlAtom::ClassAtom(ce, arg) => {
-            if let Some(ia) = resolve_iarg(arg, binding, facts) {
-                match facts.has_class_expr(ia, ce, s)? {
-                    Some(true) => {
-                        fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                    }
-                    Some(false) => true,
-                    None => false,
-                }
-            } else if let SwrlIArg::Variable(v) = arg {
-                let mut ok = true;
-                for ia in 0..facts.inds.len() {
-                    if !s.spend(1)? {
-                        ok = false;
-                        break;
-                    }
-                    match facts.has_class_expr(ia, ce, s)? {
-                        Some(true) => {
-                            binding.ind.insert(v.as_str(), ia);
-                            ok = fc_join(
-                                rule, remaining, binding, facts, s, out, out_held, max_out,
-                            )?;
-                            binding.ind.remove(v.as_str());
-                            if !ok {
-                                break;
-                            }
-                        }
-                        Some(false) => {}
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                ok
-            } else {
-                true
-            }
-        }
-        SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
-            let r1 = resolve_iarg(a1, binding, facts);
-            let r2 = resolve_iarg(a2, binding, facts);
-            match (r1, r2) {
-                (Some(i1), Some(i2)) => {
-                    if facts.has_obj_edge(p, i1, i2) {
-                        fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                    } else {
-                        true
-                    }
-                }
-                (Some(i1), None) => {
-                    let SwrlIArg::Variable(v2) = a2 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    match p {
-                        ObjectPropertyExpression::Property(op) => {
-                            if let Some(edges) = facts.obj_edges.get(op.as_str()) {
-                                let start = edges.partition_point(|&(u, _)| u < i1);
-                                for &(u, i2) in &edges[start..] {
-                                    if u != i1 {
-                                        break;
-                                    }
-                                    if !s.spend(1)? {
-                                        ok = false;
-                                        break;
-                                    }
-                                    binding.ind.insert(v2.as_str(), i2);
-                                    ok = fc_join(
-                                        rule, remaining, binding, facts, s, out, out_held, max_out,
-                                    )?;
-                                    binding.ind.remove(v2.as_str());
-                                    if !ok {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ObjectPropertyExpression::InverseOf(op) => {
-                            if let Some(edges) = facts.obj_edges.get(op.as_str()) {
-                                for &(i2, v) in edges {
-                                    if !s.spend(1)? {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if v == i1 {
-                                        binding.ind.insert(v2.as_str(), i2);
-                                        ok = fc_join(
-                                            rule, remaining, binding, facts, s, out, out_held,
-                                            max_out,
-                                        )?;
-                                        binding.ind.remove(v2.as_str());
-                                        if !ok {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, Some(i2)) => {
-                    let SwrlIArg::Variable(v1) = a1 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    match p {
-                        ObjectPropertyExpression::Property(op) => {
-                            if let Some(edges) = facts.obj_edges.get(op.as_str()) {
-                                for &(i1, v) in edges {
-                                    if !s.spend(1)? {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if v == i2 {
-                                        binding.ind.insert(v1.as_str(), i1);
-                                        ok = fc_join(
-                                            rule, remaining, binding, facts, s, out, out_held,
-                                            max_out,
-                                        )?;
-                                        binding.ind.remove(v1.as_str());
-                                        if !ok {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ObjectPropertyExpression::InverseOf(op) => {
-                            if let Some(edges) = facts.obj_edges.get(op.as_str()) {
-                                let start = edges.partition_point(|&(u, _)| u < i2);
-                                for &(u, i1) in &edges[start..] {
-                                    if u != i2 {
-                                        break;
-                                    }
-                                    if !s.spend(1)? {
-                                        ok = false;
-                                        break;
-                                    }
-                                    binding.ind.insert(v1.as_str(), i1);
-                                    ok = fc_join(
-                                        rule, remaining, binding, facts, s, out, out_held, max_out,
-                                    )?;
-                                    binding.ind.remove(v1.as_str());
-                                    if !ok {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, None) => {
-                    let (SwrlIArg::Variable(v1), SwrlIArg::Variable(v2)) = (a1, a2) else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    if let Some(edges) = facts.obj_edges.get(p.named().as_str()) {
-                        let inv = matches!(p, ObjectPropertyExpression::InverseOf(_));
-                        for &(a, b) in edges {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            let (i1, i2) = if inv { (b, a) } else { (a, b) };
-                            if v1 == v2 && i1 != i2 {
-                                continue;
-                            }
-                            binding.ind.insert(v1.as_str(), i1);
-                            binding.ind.insert(v2.as_str(), i2);
-                            ok = fc_join(
-                                rule, remaining, binding, facts, s, out, out_held, max_out,
-                            )?;
-                            binding.ind.remove(v1.as_str());
-                            binding.ind.remove(v2.as_str());
-                            if !ok {
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-            }
-        }
-        SwrlAtom::DataPropertyAtom(dp, a1, a2) => {
-            let r1 = resolve_iarg(a1, binding, facts);
-            let r2 = resolve_darg(a2, binding).cloned();
-            match (r1, r2) {
-                (Some(i1), Some(lit)) => match facts.has_data_edge(dp.as_str(), i1, &lit, s)? {
-                    Some(true) => {
-                        fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                    }
-                    Some(false) => true,
-                    None => false,
-                },
-                (Some(i1), None) => {
-                    let SwrlDArg::Variable(v2) = a2 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    if let Some(edges) = facts.data_edges.get(dp.as_str()) {
-                        for (u, lit) in edges {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            if *u == i1 {
-                                binding.data.insert(v2.as_str(), lit.clone());
-                                ok = fc_join(
-                                    rule, remaining, binding, facts, s, out, out_held, max_out,
-                                )?;
-                                binding.data.remove(v2.as_str());
-                                if !ok {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, Some(lit)) => {
-                    let SwrlIArg::Variable(v1) = a1 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    if let Some(edges) = facts.data_edges.get(dp.as_str()) {
-                        for (u, l) in edges {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            if builtins::owl_literal_eq(l, &lit) == Some(true) {
-                                binding.ind.insert(v1.as_str(), *u);
-                                ok = fc_join(
-                                    rule, remaining, binding, facts, s, out, out_held, max_out,
-                                )?;
-                                binding.ind.remove(v1.as_str());
-                                if !ok {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, None) => {
-                    let (SwrlIArg::Variable(v1), SwrlDArg::Variable(v2)) = (a1, a2) else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    if let Some(edges) = facts.data_edges.get(dp.as_str()) {
-                        for (u, lit) in edges {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            binding.ind.insert(v1.as_str(), *u);
-                            binding.data.insert(v2.as_str(), lit.clone());
-                            ok = fc_join(
-                                rule, remaining, binding, facts, s, out, out_held, max_out,
-                            )?;
-                            binding.ind.remove(v1.as_str());
-                            binding.data.remove(v2.as_str());
-                            if !ok {
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-            }
-        }
-        SwrlAtom::SameIndividualAtom(a1, a2) => {
-            let r1 = resolve_iarg(a1, binding, facts);
-            let r2 = resolve_iarg(a2, binding, facts);
-            match (r1, r2) {
-                (Some(i1), Some(i2)) => {
-                    if facts.same(i1, i2) {
-                        fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                    } else {
-                        true
-                    }
-                }
-                (Some(i1), None) => {
-                    let SwrlIArg::Variable(v2) = a2 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i2 in 0..facts.inds.len() {
-                        if !s.spend(1)? {
-                            ok = false;
-                            break;
-                        }
-                        if facts.same(i1, i2) {
-                            binding.ind.insert(v2.as_str(), i2);
-                            ok = fc_join(
-                                rule, remaining, binding, facts, s, out, out_held, max_out,
-                            )?;
-                            binding.ind.remove(v2.as_str());
-                            if !ok {
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, Some(i2)) => {
-                    let SwrlIArg::Variable(v1) = a1 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i1 in 0..facts.inds.len() {
-                        if !s.spend(1)? {
-                            ok = false;
-                            break;
-                        }
-                        if facts.same(i1, i2) {
-                            binding.ind.insert(v1.as_str(), i1);
-                            ok = fc_join(
-                                rule, remaining, binding, facts, s, out, out_held, max_out,
-                            )?;
-                            binding.ind.remove(v1.as_str());
-                            if !ok {
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, None) => {
-                    let (SwrlIArg::Variable(v1), SwrlIArg::Variable(v2)) = (a1, a2) else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i1 in 0..facts.inds.len() {
-                        for i2 in 0..facts.inds.len() {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            if v1 == v2 && i1 != i2 {
-                                continue;
-                            }
-                            if facts.same(i1, i2) {
-                                binding.ind.insert(v1.as_str(), i1);
-                                binding.ind.insert(v2.as_str(), i2);
-                                ok = fc_join(
-                                    rule, remaining, binding, facts, s, out, out_held, max_out,
-                                )?;
-                                binding.ind.remove(v1.as_str());
-                                binding.ind.remove(v2.as_str());
-                                if !ok {
-                                    break;
-                                }
-                            }
-                        }
-                        if !ok {
-                            break;
-                        }
-                    }
-                    ok
-                }
-            }
-        }
-        SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
-            let r1 = resolve_iarg(a1, binding, facts);
-            let r2 = resolve_iarg(a2, binding, facts);
-            match (r1, r2) {
-                (Some(i1), Some(i2)) => match facts.diff(i1, i2, s)? {
-                    Some(true) => {
-                        fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                    }
-                    Some(false) => true,
-                    None => false,
-                },
-                (Some(i1), None) => {
-                    let SwrlIArg::Variable(v2) = a2 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i2 in 0..facts.inds.len() {
-                        if !s.spend(1)? {
-                            ok = false;
-                            break;
-                        }
-                        match facts.diff(i1, i2, s)? {
-                            Some(true) => {
-                                binding.ind.insert(v2.as_str(), i2);
-                                ok = fc_join(
-                                    rule, remaining, binding, facts, s, out, out_held, max_out,
-                                )?;
-                                binding.ind.remove(v2.as_str());
-                                if !ok {
-                                    break;
-                                }
-                            }
-                            Some(false) => {}
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, Some(i2)) => {
-                    let SwrlIArg::Variable(v1) = a1 else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i1 in 0..facts.inds.len() {
-                        if !s.spend(1)? {
-                            ok = false;
-                            break;
-                        }
-                        match facts.diff(i1, i2, s)? {
-                            Some(true) => {
-                                binding.ind.insert(v1.as_str(), i1);
-                                ok = fc_join(
-                                    rule, remaining, binding, facts, s, out, out_held, max_out,
-                                )?;
-                                binding.ind.remove(v1.as_str());
-                                if !ok {
-                                    break;
-                                }
-                            }
-                            Some(false) => {}
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-                (None, None) => {
-                    let (SwrlIArg::Variable(v1), SwrlIArg::Variable(v2)) = (a1, a2) else {
-                        remaining.push(atom_idx);
-                        return Ok(true);
-                    };
-                    let mut ok = true;
-                    for i1 in 0..facts.inds.len() {
-                        for i2 in 0..facts.inds.len() {
-                            if !s.spend(1)? {
-                                ok = false;
-                                break;
-                            }
-                            if v1 == v2 {
-                                continue;
-                            }
-                            match facts.diff(i1, i2, s)? {
-                                Some(true) => {
-                                    binding.ind.insert(v1.as_str(), i1);
-                                    binding.ind.insert(v2.as_str(), i2);
-                                    ok = fc_join(
-                                        rule, remaining, binding, facts, s, out, out_held, max_out,
-                                    )?;
-                                    binding.ind.remove(v1.as_str());
-                                    binding.ind.remove(v2.as_str());
-                                    if !ok {
-                                        break;
-                                    }
-                                }
-                                Some(false) => {}
-                                None => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if !ok {
-                            break;
-                        }
-                    }
-                    ok
-                }
-            }
-        }
-        SwrlAtom::DataRangeAtom(dr, arg) => {
-            if let Some(lit) = resolve_darg(arg, binding) {
-                if facts.eval_data_range(dr, lit, s)? == Some(true) {
-                    fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                } else {
-                    true
-                }
-            } else {
-                // Unbound data variable cannot be enumerated safely in forward chaining.
-                true
-            }
-        }
-        SwrlAtom::BuiltInAtom(bi, args) => {
-            let resolved: Vec<Option<Literal>> = args
-                .iter()
-                .map(|a| resolve_darg(a, binding).cloned())
-                .collect();
-            let refs: Vec<Option<&Literal>> = resolved.iter().map(Option::as_ref).collect();
-            match builtins::eval(bi.as_str(), &refs) {
-                builtins::EvalResult::True => {
-                    fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?
-                }
-                builtins::EvalResult::False
-                | builtins::EvalResult::Defer
-                | builtins::EvalResult::Unknown => true,
-                builtins::EvalResult::BindFirst(val) => {
-                    if let Some(SwrlDArg::Variable(v0)) = args.first() {
-                        binding.data.insert(v0.as_str(), val);
-                        let ok =
-                            fc_join(rule, remaining, binding, facts, s, out, out_held, max_out)?;
-                        binding.data.remove(v0.as_str());
-                        ok
-                    } else {
-                        true
-                    }
-                }
-            }
-        }
-    };
-    remaining.push(atom_idx);
-    Ok(ok)
+        SwrlAtom::DataRangeAtom(..) => (7, usize::MAX),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5414,7 +5998,7 @@ fn emit_head<'a>(
         return Ok(out.len() < max_out);
     }
     for atom in &rule.head {
-        if out.len() >= max_out {
+        if !s.spend(1)? || out.len() >= max_out {
             return Ok(false);
         }
         match atom {
@@ -5453,22 +6037,15 @@ fn emit_head<'a>(
                 }
             }
             SwrlAtom::DataPropertyAtom(dp, a1, a2) => {
-                let (Some(i1), Some(lit)) = (
-                    resolve_iarg(a1, binding, facts),
-                    resolve_darg(a2, binding).cloned(),
-                ) else {
+                let (Some(i1), Some(lit)) =
+                    (resolve_iarg(a1, binding, facts), resolve_darg(a2, binding))
+                else {
                     continue;
                 };
-                match facts.has_data_edge(dp.as_str(), i1, &lit, s)? {
+                match facts.has_data_edge(dp.as_str(), i1, lit, s)? {
                     Some(true) => {}
                     Some(false) => {
-                        let ax = K::DataPropertyAssertion(
-                            dp.clone(),
-                            Individual::Named(facts.inds[i1].clone()),
-                            lit,
-                        );
-                        out_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-                        out_held.push(out, ax, s.limits)?;
+                        push_data_head(dp, &facts.inds[i1], lit, out, out_held, s)?;
                     }
                     None => return Ok(false),
                 }
@@ -5530,6 +6107,20 @@ fn emit_head<'a>(
     Ok(out.len() < max_out)
 }
 
+fn push_data_head(
+    dp: &DataProperty,
+    ind: &NamedIndividual,
+    lit: &Literal,
+    out: &mut Vec<K>,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<(), Error> {
+    let bytes = data_value_heap(dp, lit).saturating_add(ind.as_str().len());
+    held.push_with(out, bytes, s.limits, || {
+        K::DataPropertyAssertion(dp.clone(), Individual::Named(ind.clone()), lit.clone())
+    })
+}
+
 // ------------------------------------------------------------------ Stage 4: exact OWL 2 DL grounding ------
 
 /// A ground SWRL condition reduced to `(subject_ind_idx, class_expression)`.
@@ -5554,96 +6145,129 @@ enum FoldedBodyAtom<'a> {
     Same(&'a SwrlIArg, &'a SwrlIArg),
     Diff(&'a SwrlIArg, &'a SwrlIArg),
     GroundDataRange(&'a DataRange, &'a Literal),
-    GroundBuiltIn(&'a Iri, Vec<Literal>),
+    GroundBuiltIn(&'a Iri, &'a [SwrlDArg]),
 }
 
 /// Folds unary data variables in `rule.body` into exact OWL `DataSomeValuesFrom` atoms.
 /// Returns `None` if the rule contains multi-variable data joins or data variables in the head
 /// that cannot be folded without functional grounding.
-fn fold_unary_data_vars<'a>(rule: &'a DlSafeRule) -> Option<Vec<FoldedBodyAtom<'a>>> {
+fn fold_unary_data_vars<'a>(
+    rule: &'a DlSafeRule,
+    held: &mut Held<'_>,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<FoldedBodyAtom<'a>>>, Error> {
     // Reject data variables in the head (those require functional grounding instead).
     for atom in &rule.head {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         match atom {
             SwrlAtom::DataPropertyAtom(_, _, SwrlDArg::Variable(_))
             | SwrlAtom::DataRangeAtom(_, SwrlDArg::Variable(_))
-            | SwrlAtom::BuiltInAtom(..) => return None,
+            | SwrlAtom::BuiltInAtom(..) => return Ok(None),
             _ => {}
         }
     }
     // Count how many DataPropertyAtoms introduce each data variable.
     let mut dp_source: BTreeMap<&'a str, (&'a DataProperty, &'a SwrlIArg)> = BTreeMap::new();
-    let mut extra_ranges: BTreeMap<&'a str, Vec<DataRange>> = BTreeMap::new();
+    let mut extra_ranges: BTreeMap<&'a str, Vec<Cow<'a, R>>> = BTreeMap::new();
     let mut out = Vec::new();
     for atom in &rule.body {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         match atom {
             SwrlAtom::DataPropertyAtom(dp, iarg, SwrlDArg::Variable(dv)) => {
                 // If the same data variable appears in two DataPropertyAtoms, cannot fold as unary.
+                let n = dp_source.len();
+                held.grow(
+                    dl_reduce::btree_map_bytes::<&str, (&DataProperty, &SwrlIArg)>(n + 1)
+                        .saturating_sub(dl_reduce::btree_map_bytes::<
+                            &str,
+                            (&DataProperty, &SwrlIArg),
+                        >(n)),
+                    s.limits,
+                )?;
                 if dp_source.insert(dv.as_str(), (dp, iarg)).is_some() {
-                    return None;
+                    return Ok(None);
                 }
             }
             SwrlAtom::DataPropertyAtom(dp, iarg, SwrlDArg::Literal(lit)) => {
-                out.push(FoldedBodyAtom::DataVal(dp, iarg, lit));
+                held.push(&mut out, FoldedBodyAtom::DataVal(dp, iarg, lit), s.limits)?;
             }
             SwrlAtom::DataRangeAtom(dr, SwrlDArg::Variable(dv)) => {
-                extra_ranges
-                    .entry(dv.as_str())
-                    .or_default()
-                    .push(dr.clone());
+                rollup_push(&mut extra_ranges, dv.as_str(), Cow::Borrowed(dr), held, s)?;
             }
             SwrlAtom::DataRangeAtom(dr, SwrlDArg::Literal(lit)) => {
-                out.push(FoldedBodyAtom::GroundDataRange(dr, lit));
+                held.push(&mut out, FoldedBodyAtom::GroundDataRange(dr, lit), s.limits)?;
             }
             SwrlAtom::BuiltInAtom(bi, args) => {
                 let mut var_pos: Option<(usize, &'a str)> = None;
                 let mut var_count = 0usize;
                 for (idx, a) in args.iter().enumerate() {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
                     if let SwrlDArg::Variable(v) = a {
                         var_count += 1;
                         var_pos = Some((idx, v.as_str()));
                     }
                 }
                 if var_count == 0 {
-                    let lits: Vec<Literal> = args
-                        .iter()
-                        .filter_map(|a| match a {
-                            SwrlDArg::Literal(l) => Some(l.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    out.push(FoldedBodyAtom::GroundBuiltIn(bi, lits));
+                    held.push(&mut out, FoldedBodyAtom::GroundBuiltIn(bi, args), s.limits)?;
                 } else if var_count == 1 && args.len() == 2 {
-                    let (vidx, vname) = var_pos?;
+                    let Some((vidx, vname)) = var_pos else {
+                        return Ok(None);
+                    };
                     let other_lit = match &args[1 - vidx] {
                         SwrlDArg::Literal(l) => l,
-                        _ => return None,
+                        _ => return Ok(None),
                     };
-                    let dr = builtins::unary_to_data_range(bi.as_str(), vidx == 0, other_lit)?;
-                    extra_ranges.entry(vname).or_default().push(dr);
+                    let Some(dr) = builtins::unary_to_data_range(bi.as_str(), other_lit, held, s)?
+                    else {
+                        return Ok(None);
+                    };
+                    rollup_push(&mut extra_ranges, vname, Cow::Owned(dr), held, s)?;
                 } else {
-                    return None;
+                    return Ok(None);
                 }
             }
-            SwrlAtom::ClassAtom(ce, a) => out.push(FoldedBodyAtom::Class(ce, a)),
-            SwrlAtom::ObjectPropertyAtom(p, a, b) => out.push(FoldedBodyAtom::ObjProp(p, a, b)),
-            SwrlAtom::SameIndividualAtom(a, b) => out.push(FoldedBodyAtom::Same(a, b)),
-            SwrlAtom::DifferentIndividualsAtom(a, b) => out.push(FoldedBodyAtom::Diff(a, b)),
+            SwrlAtom::ClassAtom(ce, a) => {
+                held.push(&mut out, FoldedBodyAtom::Class(ce, a), s.limits)?
+            }
+            SwrlAtom::ObjectPropertyAtom(p, a, b) => {
+                held.push(&mut out, FoldedBodyAtom::ObjProp(p, a, b), s.limits)?
+            }
+            SwrlAtom::SameIndividualAtom(a, b) => {
+                held.push(&mut out, FoldedBodyAtom::Same(a, b), s.limits)?
+            }
+            SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                held.push(&mut out, FoldedBodyAtom::Diff(a, b), s.limits)?
+            }
         }
     }
     // Every data variable mentioned in extra_ranges must have a DataPropertyAtom source.
     for dv in extra_ranges.keys() {
-        if !dp_source.contains_key(dv) {
-            return None;
+        if !s.spend(1)? || !dp_source.contains_key(dv) {
+            return Ok(None);
         }
     }
     for (dv, (dp, iarg)) in dp_source {
-        let dr = match extra_ranges.remove(dv) {
-            Some(rs) => intersect_drs(rs),
-            None => R::Datatype(Datatype::literal()),
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let rs = extra_ranges.remove(dv).unwrap_or_default();
+        let Some(dr) = work_result(intersect_drs(rs, held, s))? else {
+            return Ok(None);
         };
-        out.push(FoldedBodyAtom::DataExists(dp.clone(), iarg, dr));
+        held.grow(dp.as_str().len(), s.limits)?;
+        held.push(
+            &mut out,
+            FoldedBodyAtom::DataExists(dp.clone(), iarg, dr),
+            s.limits,
+        )?;
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn fresh_aux_property(rows: &[&K], s: &Scratch<'_>) -> Result<Option<ObjectProperty>, Error> {
@@ -5781,6 +6405,38 @@ fn fresh_property_with_base<'a>(
     }
 }
 
+type IndividualVariables<'a, 'm> = (Vec<&'a str>, Held<'m>);
+
+fn individual_variables<'a, 'm>(
+    rule: &'a DlSafeRule,
+    s: &Scratch<'m>,
+) -> Result<Option<IndividualVariables<'a, 'm>>, Error> {
+    let mut tree = Held::new(s.meter);
+    let mut names = BTreeSet::new();
+    for atom in &rule.body {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if !matches!(atom, SwrlAtom::BuiltInAtom(..)) {
+            for arg in ordinary_args(atom).0.into_iter().flatten() {
+                if let SwrlIArg::Variable(v) = arg {
+                    tree.insert_tree(&mut names, v.as_str(), s.limits)?;
+                }
+            }
+        }
+    }
+    let mut held = Held::new(s.meter);
+    held.grow(names.len().saturating_mul(size_of::<&str>()), s.limits)?;
+    let mut vars = Vec::with_capacity(names.len());
+    for name in names {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        vars.push(name);
+    }
+    Ok(Some((vars, held)))
+}
+
 type IndividualDomains<'m> = (Vec<Vec<usize>>, Held<'m>);
 
 /// Computes sound candidate named-individual domains for each individual variable of `rule`.
@@ -5790,18 +6446,19 @@ fn candidate_domains<'a, 'm>(
     facts: &Facts<'_, '_>,
     s: &Scratch<'m>,
 ) -> Result<Option<IndividualDomains<'m>>, Error> {
-    let (mut doms, held) = all_domains(vars.len(), facts.inds.len(), s)?;
-    let var_pos: FxHashMap<&str, usize> = vars.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let Some((mut doms, held)) = all_domains(vars.len(), facts.inds.len(), s)? else {
+        return Ok(None);
+    };
 
     fn filter_by_class(
         doms: &mut [Vec<usize>],
-        var_pos: &FxHashMap<&str, usize>,
+        vars: &[&str],
         facts: &Facts<'_, '_>,
         v: &str,
         cls_iri: &str,
         s: &Scratch<'_>,
     ) -> Result<bool, Error> {
-        let Some(&idx) = var_pos.get(v) else {
+        let Ok(idx) = vars.binary_search(&v) else {
             return Ok(true);
         };
         if !s.spend(1 + doms[idx].len())? {
@@ -5853,19 +6510,25 @@ fn candidate_domains<'a, 'm>(
         }
         match atom {
             FoldedBodyAtom::Class(C::Class(c), SwrlIArg::Variable(v)) => {
-                if !filter_by_class(&mut doms, &var_pos, facts, v.as_str(), c.as_str(), s)? {
+                if !filter_by_class(&mut doms, vars, facts, v.as_str(), c.as_str(), s)? {
                     return Ok(None);
                 }
             }
             FoldedBodyAtom::Class(C::ObjectOneOf(is), SwrlIArg::Variable(v)) => {
-                if let Some(&idx) = var_pos.get(v.as_str()) {
-                    let members: Vec<usize> = is
-                        .iter()
-                        .filter_map(|i| match i {
-                            Individual::Named(ni) => facts.ind_idx.get(ni.as_str()).copied(),
-                            _ => None,
-                        })
-                        .collect();
+                if let Ok(idx) = vars.binary_search(&v.as_str()) {
+                    let mut member_held = Held::new(s.meter);
+                    member_held.grow(is.len().saturating_mul(size_of::<usize>()), s.limits)?;
+                    let mut members = Vec::with_capacity(is.len());
+                    for ind in is {
+                        if !s.spend(1)? {
+                            return Ok(None);
+                        }
+                        if let Individual::Named(ni) = ind
+                            && let Some(&idx) = facts.ind_idx.get(ni.as_str())
+                        {
+                            members.push(idx);
+                        }
+                    }
                     if members.len() == is.len() {
                         if !s.spend(1 + doms[idx].len().saturating_mul(members.len()))? {
                             return Ok(None);
@@ -5898,7 +6561,7 @@ fn candidate_domains<'a, 'm>(
                     && let Some(ds) = facts.op_domains.get(op.as_str())
                 {
                     for d in ds {
-                        if !filter_by_class(&mut doms, &var_pos, facts, v.as_str(), d, s)? {
+                        if !filter_by_class(&mut doms, vars, facts, v.as_str(), d, s)? {
                             return Ok(None);
                         }
                     }
@@ -5907,7 +6570,7 @@ fn candidate_domains<'a, 'm>(
                     && let Some(rs) = facts.op_ranges.get(op.as_str())
                 {
                     for r in rs {
-                        if !filter_by_class(&mut doms, &var_pos, facts, v.as_str(), r, s)? {
+                        if !filter_by_class(&mut doms, vars, facts, v.as_str(), r, s)? {
                             return Ok(None);
                         }
                     }
@@ -5916,7 +6579,7 @@ fn candidate_domains<'a, 'm>(
             FoldedBodyAtom::DataVal(dp, SwrlIArg::Variable(v), _) => {
                 if let Some(ds) = facts.dp_domains.get(dp.as_str()) {
                     for d in ds {
-                        if !filter_by_class(&mut doms, &var_pos, facts, v.as_str(), d, s)? {
+                        if !filter_by_class(&mut doms, vars, facts, v.as_str(), d, s)? {
                             return Ok(None);
                         }
                     }
@@ -5925,7 +6588,7 @@ fn candidate_domains<'a, 'm>(
             FoldedBodyAtom::DataExists(dp, SwrlIArg::Variable(v), _) => {
                 if let Some(ds) = facts.dp_domains.get(dp.as_str()) {
                     for d in ds {
-                        if !filter_by_class(&mut doms, &var_pos, facts, v.as_str(), d, s)? {
+                        if !filter_by_class(&mut doms, vars, facts, v.as_str(), d, s)? {
                             return Ok(None);
                         }
                     }
@@ -5939,9 +6602,10 @@ fn candidate_domains<'a, 'm>(
                 SwrlIArg::Individual(Individual::Named(ni)),
                 SwrlIArg::Variable(v),
             ) => {
-                if let (Some(&idx), Some(&target)) =
-                    (var_pos.get(v.as_str()), facts.ind_idx.get(ni.as_str()))
-                {
+                if let (Ok(idx), Some(&target)) = (
+                    vars.binary_search(&v.as_str()),
+                    facts.ind_idx.get(ni.as_str()),
+                ) {
                     if !s.spend(1 + doms[idx].len())? {
                         return Ok(None);
                     }
@@ -5969,13 +6633,36 @@ fn all_domains<'m>(
     vars: usize,
     individuals: usize,
     s: &Scratch<'m>,
-) -> Result<IndividualDomains<'m>, Error> {
+) -> Result<Option<IndividualDomains<'m>>, Error> {
     let mut held = Held::new(s.meter);
     let per_var =
         size_of::<Vec<usize>>().saturating_add(individuals.saturating_mul(size_of::<usize>()));
     held.grow(vars.saturating_mul(per_var), s.limits)?;
-    let domains = (0..vars).map(|_| (0..individuals).collect()).collect();
-    Ok((domains, held))
+    if vars.saturating_mul(individuals.saturating_add(1))
+        > SWRL_WORK_BUDGET.saturating_sub(s.work.get())
+    {
+        return Ok(None);
+    }
+    let mut domains = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let mut domain = Vec::with_capacity(individuals);
+        for i in 0..individuals {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            domain.push(i);
+        }
+        domains.push(domain);
+    }
+    Ok(Some((domains, held)))
+}
+
+struct AuxLinks<'m> {
+    pairs: BTreeSet<(usize, usize)>,
+    held: Held<'m>,
 }
 
 /// Encodes all supported rules into exact, sound and complete pure OWL 2 DL axioms.
@@ -5988,11 +6675,19 @@ fn ground_rules_exact<'m>(
 ) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
     let mut out: Vec<K> = Vec::new();
     let mut out_held = Held::new(s.meter);
-    let mut aux_links: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut aux_links = AuxLinks {
+        pairs: BTreeSet::new(),
+        held: Held::new(s.meter),
+    };
 
     for rule in rules {
         // First check if rule can be folded via unary data variables (exact for all open-world models).
-        let Some(folded_body) = fold_unary_data_vars(rule) else {
+        let mut body_held = Held::new(s.meter);
+        let Some(folded_body) = fold_unary_data_vars(rule, &mut body_held, s)? else {
+            drop(body_held);
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             // Check functional-data-property fallback: if every data variable in body is
             // bound by a FunctionalDataProperty with an asserted concrete literal for every
             // candidate grounding (or by a constant-input functional built-in), ground it
@@ -6013,29 +6708,9 @@ fn ground_rules_exact<'m>(
             continue;
         };
 
-        // Collect distinct individual variables in deterministic order.
-        let mut var_set: BTreeSet<&str> = BTreeSet::new();
-        for atom in &folded_body {
-            match atom {
-                FoldedBodyAtom::Class(_, SwrlIArg::Variable(v))
-                | FoldedBodyAtom::DataVal(_, SwrlIArg::Variable(v), _)
-                | FoldedBodyAtom::DataExists(_, SwrlIArg::Variable(v), _) => {
-                    var_set.insert(v.as_str());
-                }
-                FoldedBodyAtom::ObjProp(_, a, b)
-                | FoldedBodyAtom::Same(a, b)
-                | FoldedBodyAtom::Diff(a, b) => {
-                    if let SwrlIArg::Variable(v) = a {
-                        var_set.insert(v.as_str());
-                    }
-                    if let SwrlIArg::Variable(v) = b {
-                        var_set.insert(v.as_str());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let vars: Vec<&str> = var_set.into_iter().collect();
+        let Some((vars, _vars_held)) = individual_variables(rule, s)? else {
+            return Ok(None);
+        };
         let Some((doms, _domains_held)) = candidate_domains(&vars, &folded_body, facts, s)? else {
             return Ok(None);
         };
@@ -6050,96 +6725,94 @@ fn ground_rules_exact<'m>(
             return Ok(None);
         }
 
-        let mut assign: Vec<usize> = vec![0; vars.len()];
-        let mut binding = Binding {
-            ind: BTreeMap::new(),
-            data: BTreeMap::new(),
-        };
-        if !enumerate_groundings(
-            0,
-            &vars,
-            &doms,
-            &mut assign,
-            &mut binding,
-            &folded_body,
-            &rule.head,
-            facts,
-            aux,
-            &mut aux_links,
-            &mut out,
-            &mut out_held,
-            s,
-        )? {
+        if !enumerate_groundings(&vars, &doms, s, |binding, _| {
+            if out.len() >= MAX_GROUND_CLAUSES {
+                return Ok(false);
+            }
+            emit_ground_clause(
+                &folded_body,
+                &rule.head,
+                binding,
+                facts,
+                aux,
+                &mut aux_links,
+                &mut out,
+                &mut out_held,
+                s,
+            )
+        })? {
             return Ok(None);
         }
     }
 
-    // Prepend deduplicated auxiliary link assertions.
-    let aux_ope = ObjectPropertyExpression::Property(aux.clone());
-    let mut final_axioms: Vec<K> = Vec::new();
-    let mut final_held = Held::new(s.meter);
-    for (h, b) in aux_links {
-        let ax = K::ObjectPropertyAssertion(
-            aux_ope.clone(),
-            Individual::Named(facts.inds[h].clone()),
-            Individual::Named(facts.inds[b].clone()),
-        );
-        final_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-        final_held.push(&mut final_axioms, ax, s.limits)?;
+    // Append then rotate to preserve link order without copying or charging
+    // the already admitted conclusions a second time.
+    let conclusions = out.len();
+    for (h, b) in aux_links.pairs {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        let bytes = aux
+            .as_str()
+            .len()
+            .saturating_add(facts.inds[h].as_str().len())
+            .saturating_add(facts.inds[b].as_str().len());
+        out_held.push_with(&mut out, bytes, s.limits, || {
+            K::ObjectPropertyAssertion(
+                ObjectPropertyExpression::Property(aux.clone()),
+                Individual::Named(facts.inds[h].clone()),
+                Individual::Named(facts.inds[b].clone()),
+            )
+        })?;
     }
-    for ax in out {
-        final_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-        final_held.push(&mut final_axioms, ax, s.limits)?;
-    }
-    drop(out_held);
-    Ok(Some((final_axioms, final_held)))
+    out.rotate_left(conclusions);
+    Ok(Some((out, out_held)))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Stream the Cartesian product in variable order. Even a product of size
+/// one can have arbitrarily many singleton domains. The empty product visits
+/// the rule once, with no individual variables bound.
 fn enumerate_groundings<'a>(
-    depth: usize,
     vars: &[&'a str],
     doms: &[Vec<usize>],
-    assign: &mut [usize],
-    binding: &mut Binding<'a>,
-    body: &[FoldedBodyAtom<'a>],
-    head: &[SwrlAtom],
-    facts: &Facts<'_, '_>,
-    aux: &ObjectProperty,
-    aux_links: &mut BTreeSet<(usize, usize)>,
-    out: &mut Vec<K>,
-    out_held: &mut Held<'_>,
     s: &Scratch<'_>,
+    mut emit: impl FnMut(&mut Binding<'a>, &mut Held<'_>) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
-    if !s.spend(1)? || out.len() >= MAX_GROUND_CLAUSES {
-        return Ok(false);
-    }
-    if depth == vars.len() {
-        return emit_ground_clause(body, head, binding, facts, aux, aux_links, out, out_held, s);
-    }
-    for &cand in &doms[depth] {
-        assign[depth] = cand;
-        binding.ind.insert(vars[depth], cand);
-        if !enumerate_groundings(
-            depth + 1,
-            vars,
-            doms,
-            assign,
-            binding,
-            body,
-            head,
-            facts,
-            aux,
-            aux_links,
-            out,
-            out_held,
-            s,
-        )? {
+    let mut held = Held::new(s.meter);
+    let mut binding = Binding::default();
+    let mut positions = Vec::new();
+    for (&var, domain) in vars.iter().zip(doms) {
+        if !s.spend(1)? {
             return Ok(false);
         }
+        let Some(&first) = domain.first() else {
+            return Ok(true);
+        };
+        held.push(&mut positions, 0usize, s.limits)?;
+        held.insert_map_with(&mut binding.ind, 0, s.limits, || (var, first))?;
     }
-    binding.ind.remove(vars[depth]);
-    Ok(true)
+    loop {
+        if !s.spend(1)? || !emit(&mut binding, &mut held)? {
+            return Ok(false);
+        }
+        binding.data.clear();
+        let mut depth = vars.len();
+        loop {
+            if depth == 0 {
+                return Ok(true);
+            }
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            depth -= 1;
+            let pos = &mut positions[depth];
+            *pos = (*pos + 1) % doms[depth].len();
+            *binding.ind.get_mut(vars[depth]).unwrap() = doms[depth][*pos];
+            if *pos != 0 {
+                break;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6149,13 +6822,17 @@ fn emit_ground_clause<'a>(
     binding: &Binding<'a>,
     facts: &Facts<'_, '_>,
     aux: &ObjectProperty,
-    aux_links: &mut BTreeSet<(usize, usize)>,
+    aux_links: &mut AuxLinks<'_>,
     out: &mut Vec<K>,
     out_held: &mut Held<'_>,
     s: &Scratch<'_>,
 ) -> Result<bool, Error> {
+    let mut cond_held = Held::new(s.meter);
     let mut conds: Vec<(usize, C)> = Vec::new();
     for atom in body {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
         let ga = match atom {
             FoldedBodyAtom::Class(ce, arg) => {
                 let Some(ia) = resolve_iarg(arg, binding, facts) else {
@@ -6167,13 +6844,15 @@ fn emit_ground_clause<'a>(
                     Some(false) => {
                         if let C::Class(c) = ce {
                             match facts.ind_disjoint_from_class(ia, c.as_str(), s)? {
-                                Some(true) => GroundAtom::False,
-                                Some(false) => GroundAtom::Cond(ia, (*ce).clone()),
+                                Some(true) => return Ok(true),
+                                Some(false) => {}
                                 None => return Ok(false),
                             }
-                        } else {
-                            GroundAtom::Cond(ia, (*ce).clone())
                         }
+                        let Some(ce) = work_result(s.copy_class(ce, &mut cond_held))? else {
+                            return Ok(false);
+                        };
+                        GroundAtom::Cond(ia, ce)
                     }
                 }
             }
@@ -6187,6 +6866,13 @@ fn emit_ground_clause<'a>(
                 if facts.has_obj_edge(p, i1, i2) {
                     GroundAtom::True
                 } else {
+                    cond_held.grow(
+                        p.named()
+                            .as_str()
+                            .len()
+                            .saturating_add(facts.inds[i2].as_str().len()),
+                        s.limits,
+                    )?;
                     GroundAtom::Cond(
                         i1,
                         C::ObjectHasValue((*p).clone(), Individual::Named(facts.inds[i2].clone())),
@@ -6208,7 +6894,7 @@ fn emit_ground_clause<'a>(
                                 if !s.spend(1)? {
                                     return Ok(false);
                                 }
-                                if *u == i1 && builtins::owl_literal_eq(l, lit) == Some(false) {
+                                if *u == i1 && builtins::metered_eq(l, lit, s)? == Some(false) {
                                     functional_false = true;
                                     break;
                                 }
@@ -6217,6 +6903,7 @@ fn emit_ground_clause<'a>(
                         if functional_false {
                             GroundAtom::False
                         } else {
+                            cond_held.grow(data_value_heap(dp, lit), s.limits)?;
                             GroundAtom::Cond(i1, C::DataHasValue((*dp).clone(), (*lit).clone()))
                         }
                     }
@@ -6254,7 +6941,11 @@ fn emit_ground_clause<'a>(
                 } else if functional_false {
                     GroundAtom::False
                 } else {
-                    GroundAtom::Cond(i1, C::DataSomeValuesFrom(vec![dp.clone()], dr.clone()))
+                    let Some(range) = work_result(s.copy_range(dr, &mut cond_held))? else {
+                        return Ok(false);
+                    };
+                    cond_held.grow(size_of::<DataProperty>() + dp.as_str().len(), s.limits)?;
+                    GroundAtom::Cond(i1, C::DataSomeValuesFrom(vec![dp.clone()], range))
                 }
             }
             FoldedBodyAtom::Same(a1, a2) => {
@@ -6269,7 +6960,10 @@ fn emit_ground_clause<'a>(
                 } else {
                     match facts.diff(i1, i2, s)? {
                         Some(true) => GroundAtom::False,
-                        Some(false) => GroundAtom::Cond(i1, singleton(&facts.inds[i2])),
+                        Some(false) => {
+                            cond_held.grow(singleton_heap(&facts.inds[i2]), s.limits)?;
+                            GroundAtom::Cond(i1, singleton(&facts.inds[i2]))
+                        }
                         None => return Ok(false),
                     }
                 }
@@ -6287,6 +6981,10 @@ fn emit_ground_clause<'a>(
                         if facts.same(i1, i2) {
                             GroundAtom::False
                         } else {
+                            cond_held.grow(
+                                singleton_heap(&facts.inds[i2]).saturating_add(size_of::<C>()),
+                                s.limits,
+                            )?;
                             GroundAtom::Cond(
                                 i1,
                                 C::ObjectComplementOf(Box::new(singleton(&facts.inds[i2]))),
@@ -6301,9 +6999,11 @@ fn emit_ground_clause<'a>(
                 Some(false) => GroundAtom::False,
                 None => return Ok(false),
             },
-            FoldedBodyAtom::GroundBuiltIn(bi, lits) => {
-                let refs: Vec<Option<&Literal>> = lits.iter().map(Some).collect();
-                match builtins::eval(bi.as_str(), &refs) {
+            FoldedBodyAtom::GroundBuiltIn(bi, args) => {
+                let Some((result, _grant)) = eval_builtin(bi, args, binding, s)? else {
+                    return Ok(false);
+                };
+                match result {
                     builtins::EvalResult::True => GroundAtom::True,
                     builtins::EvalResult::False => GroundAtom::False,
                     builtins::EvalResult::Unknown
@@ -6315,18 +7015,20 @@ fn emit_ground_clause<'a>(
         match ga {
             GroundAtom::False => return Ok(true),
             GroundAtom::True => {}
-            GroundAtom::Cond(ind, ce) => conds.push((ind, ce)),
+            GroundAtom::Cond(ind, ce) => cond_held.push(&mut conds, (ind, ce), s.limits)?,
         }
     }
 
-    let aux_ope = ObjectPropertyExpression::Property(aux.clone());
     let anchor = conds.first().map(|(i, _)| *i).unwrap_or(0);
-
     if head.is_empty() {
+        if out.len() >= MAX_GROUND_CLAUSES {
+            return Ok(false);
+        }
+        out_held.grow(crate::vocab::OWL_NOTHING.len(), s.limits)?;
         if conds.is_empty() && facts.inds.is_empty() {
-            let ax = K::SubClassOf(thing(), nothing());
-            out_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-            out_held.push(out, ax, s.limits)?;
+            out_held.push_with(out, crate::vocab::OWL_THING.len(), s.limits, || {
+                K::SubClassOf(thing(), nothing())
+            })?;
             return Ok(true);
         }
         return emit_encoded_implication(
@@ -6334,7 +7036,7 @@ fn emit_ground_clause<'a>(
             nothing(),
             &conds,
             facts,
-            &aux_ope,
+            aux,
             aux_links,
             out,
             out_held,
@@ -6342,8 +7044,13 @@ fn emit_ground_clause<'a>(
         );
     }
 
+    // Construct only the form needed. A direct assertion goes to the output
+    // immediately. A conditional head keeps its reservation as the RHS.
     for hatom in head {
-        let (h_ind, h_ce, direct_ax) = match hatom {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let (h_ind, h_ce) = match hatom {
             SwrlAtom::ClassAtom(ce, a) => {
                 let Some(ia) = resolve_iarg(a, binding, facts) else {
                     return Ok(false);
@@ -6353,11 +7060,19 @@ fn emit_ground_clause<'a>(
                     Some(false) => {}
                     None => return Ok(false),
                 }
-                (
-                    ia,
-                    ce.clone(),
-                    K::ClassAssertion(ce.clone(), Individual::Named(facts.inds[ia].clone())),
-                )
+                if out.len() >= MAX_GROUND_CLAUSES {
+                    return Ok(false);
+                }
+                let Some(ce) = work_result(s.copy_class(ce, out_held))? else {
+                    return Ok(false);
+                };
+                if conds.is_empty() {
+                    out_held.push_with(out, facts.inds[ia].as_str().len(), s.limits, || {
+                        K::ClassAssertion(ce, Individual::Named(facts.inds[ia].clone()))
+                    })?;
+                    continue;
+                }
+                (ia, ce)
             }
             SwrlAtom::ObjectPropertyAtom(p, a1, a2) => {
                 let (Some(i1), Some(i2)) = (
@@ -6369,18 +7084,35 @@ fn emit_ground_clause<'a>(
                 if facts.has_obj_edge(p, i1, i2) {
                     continue;
                 }
+                if out.len() >= MAX_GROUND_CLAUSES {
+                    return Ok(false);
+                }
+                out_held.grow(
+                    p.named()
+                        .as_str()
+                        .len()
+                        .saturating_add(facts.inds[i2].as_str().len()),
+                    s.limits,
+                )?;
+                if conds.is_empty() {
+                    out_held.push_with(out, facts.inds[i1].as_str().len(), s.limits, || {
+                        K::ObjectPropertyAssertion(
+                            p.clone(),
+                            Individual::Named(facts.inds[i1].clone()),
+                            Individual::Named(facts.inds[i2].clone()),
+                        )
+                    })?;
+                    continue;
+                }
                 (
                     i1,
                     C::ObjectHasValue(p.clone(), Individual::Named(facts.inds[i2].clone())),
-                    K::ObjectPropertyAssertion(
-                        p.clone(),
-                        Individual::Named(facts.inds[i1].clone()),
-                        Individual::Named(facts.inds[i2].clone()),
-                    ),
                 )
             }
-            SwrlAtom::DataPropertyAtom(dp, a1, SwrlDArg::Literal(lit)) => {
-                let Some(i1) = resolve_iarg(a1, binding, facts) else {
+            SwrlAtom::DataPropertyAtom(dp, a1, a2) => {
+                let (Some(i1), Some(lit)) =
+                    (resolve_iarg(a1, binding, facts), resolve_darg(a2, binding))
+                else {
                     return Ok(false);
                 };
                 match facts.has_data_edge(dp.as_str(), i1, lit, s)? {
@@ -6388,86 +7120,108 @@ fn emit_ground_clause<'a>(
                     Some(false) => {}
                     None => return Ok(false),
                 }
-                (
-                    i1,
-                    C::DataHasValue(dp.clone(), lit.clone()),
-                    K::DataPropertyAssertion(
-                        dp.clone(),
-                        Individual::Named(facts.inds[i1].clone()),
-                        lit.clone(),
-                    ),
-                )
-            }
-            SwrlAtom::SameIndividualAtom(a1, a2) => {
-                let (Some(i1), Some(i2)) = (
-                    resolve_iarg(a1, binding, facts),
-                    resolve_iarg(a2, binding, facts),
-                ) else {
+                if out.len() >= MAX_GROUND_CLAUSES {
                     return Ok(false);
-                };
-                if facts.same(i1, i2) {
+                }
+                if conds.is_empty() {
+                    push_data_head(dp, &facts.inds[i1], lit, out, out_held, s)?;
                     continue;
                 }
-                let mut set = BTreeSet::new();
-                set.insert(Individual::Named(facts.inds[i1].clone()));
-                set.insert(Individual::Named(facts.inds[i2].clone()));
-                (i1, singleton(&facts.inds[i2]), K::SameIndividual(set))
+                out_held.grow(data_value_heap(dp, lit), s.limits)?;
+                (i1, C::DataHasValue(dp.clone(), lit.clone()))
             }
-            SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
+            SwrlAtom::SameIndividualAtom(a1, a2) | SwrlAtom::DifferentIndividualsAtom(a1, a2) => {
                 let (Some(i1), Some(i2)) = (
                     resolve_iarg(a1, binding, facts),
                     resolve_iarg(a2, binding, facts),
                 ) else {
                     return Ok(false);
                 };
-                match facts.diff(i1, i2, s)? {
+                let same = matches!(hatom, SwrlAtom::SameIndividualAtom(..));
+                if same {
+                    if facts.same(i1, i2) {
+                        continue;
+                    }
+                } else {
+                    match facts.diff(i1, i2, s)? {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return Ok(false),
+                    }
+                }
+                if out.len() >= MAX_GROUND_CLAUSES {
+                    return Ok(false);
+                }
+                if conds.is_empty() {
+                    let storage = if same {
+                        dl_reduce::btree_set_bytes::<Individual>(2)
+                    } else {
+                        2 * size_of::<Individual>()
+                    };
+                    let bytes = storage
+                        .saturating_add(facts.inds[i1].as_str().len())
+                        .saturating_add(facts.inds[i2].as_str().len());
+                    out_held.push_with(out, bytes, s.limits, || {
+                        let pair = [
+                            Individual::Named(facts.inds[i1].clone()),
+                            Individual::Named(facts.inds[i2].clone()),
+                        ];
+                        if same {
+                            K::SameIndividual(BTreeSet::from(pair))
+                        } else {
+                            K::DifferentIndividuals(Multiset::from(pair))
+                        }
+                    })?;
+                    continue;
+                }
+                out_held.grow(singleton_heap(&facts.inds[i2]), s.limits)?;
+                let ce = singleton(&facts.inds[i2]);
+                if same {
+                    (i1, ce)
+                } else {
+                    out_held.grow(size_of::<C>(), s.limits)?;
+                    (i1, C::ObjectComplementOf(Box::new(ce)))
+                }
+            }
+            SwrlAtom::DataRangeAtom(dr, arg) => {
+                let Some(lit) = resolve_darg(arg, binding) else {
+                    return Ok(false);
+                };
+                match facts.eval_data_range(dr, lit, s)? {
                     Some(true) => continue,
                     Some(false) => {}
                     None => return Ok(false),
                 }
-                let ms = Multiset::from(vec![
-                    Individual::Named(facts.inds[i1].clone()),
-                    Individual::Named(facts.inds[i2].clone()),
-                ]);
-                (
-                    i1,
-                    C::ObjectComplementOf(Box::new(singleton(&facts.inds[i2]))),
-                    K::DifferentIndividuals(ms),
-                )
-            }
-            SwrlAtom::DataRangeAtom(dr, SwrlDArg::Literal(lit)) => {
-                match facts.eval_data_range(dr, lit, s)? {
-                    Some(true) => continue,
-                    Some(false) => {
-                        if conds.is_empty() && facts.inds.is_empty() {
-                            let ax = K::SubClassOf(thing(), nothing());
-                            out_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-                            out_held.push(out, ax, s.limits)?;
-                            continue;
-                        }
-                        (
-                            anchor,
-                            nothing(),
-                            K::ClassAssertion(
-                                nothing(),
-                                Individual::Named(facts.inds[anchor].clone()),
-                            ),
-                        )
-                    }
-                    None => return Ok(false),
+                if out.len() >= MAX_GROUND_CLAUSES {
+                    return Ok(false);
                 }
+                out_held.grow(crate::vocab::OWL_NOTHING.len(), s.limits)?;
+                if conds.is_empty() {
+                    if facts.inds.is_empty() {
+                        out_held.push_with(out, crate::vocab::OWL_THING.len(), s.limits, || {
+                            K::SubClassOf(thing(), nothing())
+                        })?;
+                    } else {
+                        out_held.push_with(
+                            out,
+                            facts.inds[anchor].as_str().len(),
+                            s.limits,
+                            || {
+                                K::ClassAssertion(
+                                    nothing(),
+                                    Individual::Named(facts.inds[anchor].clone()),
+                                )
+                            },
+                        )?;
+                    }
+                    continue;
+                }
+                (anchor, nothing())
             }
             _ => return Ok(false),
         };
-        if conds.is_empty() {
-            if out.len() >= MAX_GROUND_CLAUSES {
-                return Ok(false);
-            }
-            out_held.grow(dl_reduce::axiom_retained_heap_bytes(&direct_ax), s.limits)?;
-            out_held.push(out, direct_ax, s.limits)?;
-        } else if !emit_encoded_implication(
-            h_ind, h_ce, &conds, facts, &aux_ope, aux_links, out, out_held, s,
-        )? {
+        if !emit_encoded_implication(h_ind, h_ce, &conds, facts, aux, aux_links, out, out_held, s)?
+        {
             return Ok(false);
         }
     }
@@ -6480,29 +7234,63 @@ fn emit_encoded_implication(
     h_ce: C,
     conds: &[(usize, C)],
     facts: &Facts<'_, '_>,
-    aux_ope: &ObjectPropertyExpression,
-    aux_links: &mut BTreeSet<(usize, usize)>,
+    aux: &ObjectProperty,
+    aux_links: &mut AuxLinks<'_>,
     out: &mut Vec<K>,
     out_held: &mut Held<'_>,
     s: &Scratch<'_>,
 ) -> Result<bool, Error> {
-    if out.len() >= MAX_GROUND_CLAUSES {
-        return Ok(false);
-    }
+    // The caller has admitted the head. Keep every cloned LHS payload and
+    // intersection node covered until flattening and deduplication finish.
+    let before = out_held.bytes;
+    let mut parts_held = Held::new(s.meter);
+    parts_held.grow(
+        conds.len().saturating_add(1).saturating_mul(size_of::<C>()),
+        s.limits,
+    )?;
     let mut lhs_parts = Vec::with_capacity(conds.len() + 1);
+    out_held.grow(singleton_heap(&facts.inds[h_ind]), s.limits)?;
     lhs_parts.push(singleton(&facts.inds[h_ind]));
     for (b_ind, b_ce) in conds {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let Some(body) = work_result(s.copy_class(b_ce, out_held))? else {
+            return Ok(false);
+        };
         if *b_ind == h_ind {
-            lhs_parts.push(b_ce.clone());
+            lhs_parts.push(body);
         } else {
-            aux_links.insert((h_ind, *b_ind));
-            let inner = intersect_ces(vec![singleton(&facts.inds[*b_ind]), b_ce.clone()]);
-            lhs_parts.push(C::ObjectSomeValuesFrom(aux_ope.clone(), Box::new(inner)));
+            aux_links
+                .held
+                .insert_tree(&mut aux_links.pairs, (h_ind, *b_ind), s.limits)?;
+            let mut inner_parts = Held::new(s.meter);
+            inner_parts.grow(2 * size_of::<C>(), s.limits)?;
+            out_held.grow(singleton_heap(&facts.inds[*b_ind]), s.limits)?;
+            let Some(inner) = work_result(intersect_ces(
+                vec![singleton(&facts.inds[*b_ind]), body],
+                out_held,
+                s,
+            ))?
+            else {
+                return Ok(false);
+            };
+            out_held.grow(aux.as_str().len().saturating_add(size_of::<C>()), s.limits)?;
+            lhs_parts.push(C::ObjectSomeValuesFrom(
+                ObjectPropertyExpression::Property(aux.clone()),
+                Box::new(inner),
+            ));
         }
     }
-    let ax = K::SubClassOf(intersect_ces(lhs_parts), h_ce);
-    out_held.grow(dl_reduce::axiom_retained_heap_bytes(&ax), s.limits)?;
-    out_held.push(out, ax, s.limits)?;
+    let Some(lhs) = work_result(intersect_ces(lhs_parts, out_held, s))? else {
+        return Ok(false);
+    };
+    let Some(heap) = work_result(dl_reduce::ce_retained_bytes_poll(&lhs, &mut |n| s.tick(n)))?
+    else {
+        return Ok(false);
+    };
+    out_held.trim_to(before.saturating_add(heap));
+    out_held.push(out, K::SubClassOf(lhs, h_ce), s.limits)?;
     Ok(true)
 }
 
@@ -6515,40 +7303,24 @@ fn ground_functional_data_rule<'m>(
     rule: &DlSafeRule,
     facts: &Facts<'_, '_>,
     aux: &ObjectProperty,
-    aux_links: &mut BTreeSet<(usize, usize)>,
+    aux_links: &mut AuxLinks<'_>,
     s: &Scratch<'m>,
 ) -> Result<Option<(Vec<K>, Held<'m>)>, Error> {
     // Verify every data variable in body/head comes from a FunctionalDataProperty or a
     // functional swrlb built-in whose inputs are all bound.
     let mut dp_sources: Vec<(&str, &DataProperty, &SwrlIArg)> = Vec::new();
-    let mut ind_vars: BTreeSet<&str> = BTreeSet::new();
     let mut has_builtins = false;
+    let mut rule_held = Held::new(s.meter);
     for atom in &rule.body {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         match atom {
-            SwrlAtom::ClassAtom(_, SwrlIArg::Variable(v)) => {
-                ind_vars.insert(v.as_str());
-            }
-            SwrlAtom::ObjectPropertyAtom(_, a, b)
-            | SwrlAtom::SameIndividualAtom(a, b)
-            | SwrlAtom::DifferentIndividualsAtom(a, b) => {
-                if let SwrlIArg::Variable(v) = a {
-                    ind_vars.insert(v.as_str());
-                }
-                if let SwrlIArg::Variable(v) = b {
-                    ind_vars.insert(v.as_str());
-                }
-            }
             SwrlAtom::DataPropertyAtom(dp, a, SwrlDArg::Variable(dv)) => {
                 if !facts.functional_dp.contains(dp.as_str()) {
                     return Ok(None);
                 }
-                if let SwrlIArg::Variable(v) = a {
-                    ind_vars.insert(v.as_str());
-                }
-                dp_sources.push((dv.as_str(), dp, a));
-            }
-            SwrlAtom::DataPropertyAtom(_, SwrlIArg::Variable(v), _) => {
-                ind_vars.insert(v.as_str());
+                rule_held.push(&mut dp_sources, (dv.as_str(), dp, a), s.limits)?;
             }
             SwrlAtom::BuiltInAtom(..) => {
                 has_builtins = true;
@@ -6561,10 +7333,17 @@ fn ground_functional_data_rule<'m>(
     }
     // Check that every individual in the domain of those functional data properties has
     // a concrete value, otherwise an open-world model could invent arbitrary values.
-    let vars: Vec<&str> = ind_vars.into_iter().collect();
-    let (mut doms, _domains_held) = all_domains(vars.len(), facts.inds.len(), s)?;
+    let Some((vars, _vars_held)) = individual_variables(rule, s)? else {
+        return Ok(None);
+    };
+    let Some((mut doms, _domains_held)) = all_domains(vars.len(), facts.inds.len(), s)? else {
+        return Ok(None);
+    };
     for (i, &v) in vars.iter().enumerate() {
         for atom in &rule.body {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             if let SwrlAtom::ClassAtom(C::Class(c), SwrlIArg::Variable(av)) = atom
                 && av.as_str() == v
             {
@@ -6593,7 +7372,7 @@ fn ground_functional_data_rule<'m>(
     for (_, dp, subj) in &dp_sources {
         let subjects: &[usize] = match subj {
             SwrlIArg::Variable(v) => {
-                let pos = vars.iter().position(|&x| x == v.as_str()).unwrap();
+                let pos = vars.binary_search(&v.as_str()).unwrap();
                 &doms[pos]
             }
             SwrlIArg::Individual(Individual::Named(ni)) => facts
@@ -6633,196 +7412,178 @@ fn ground_functional_data_rule<'m>(
 
     let mut out = Vec::new();
     let mut out_held = Held::new(s.meter);
-    let mut ind_bind: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    while !stack.is_empty() {
-        if !s.spend(1)? {
-            return Ok(None);
-        }
-        let depth = stack.len() - 1;
-        if depth == vars.len() {
-            // Resolve all functional data values for this individual assignment.
-            let mut data_bind: BTreeMap<&str, Literal> = BTreeMap::new();
-            let mut body_false = false;
-            for &(dv, dp, subj) in &dp_sources {
-                let u = match subj {
-                    SwrlIArg::Variable(v) => ind_bind[v.as_str()],
-                    SwrlIArg::Individual(Individual::Named(ni)) => facts.ind_idx[ni.as_str()],
-                    _ => return Ok(None),
-                };
-                let mut found_lit = None;
-                for (x, l) in &facts.data_edges[dp.as_str()] {
-                    if !s.spend(1)? {
-                        return Ok(None);
-                    }
-                    if *x == u {
-                        found_lit = Some(l.clone());
+    if !enumerate_groundings(&vars, &doms, s, |binding, map_held| {
+        let mut body_false = false;
+        for &(dv, dp, subj) in &dp_sources {
+            let u = match subj {
+                SwrlIArg::Variable(v) => binding.ind[v.as_str()],
+                SwrlIArg::Individual(Individual::Named(ni)) => facts.ind_idx[ni.as_str()],
+                _ => return Ok(false),
+            };
+            let mut found_lit = None;
+            for (x, l) in &facts.data_edges[dp.as_str()] {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if *x == u {
+                    found_lit = Some(l);
+                    break;
+                }
+            }
+            let lit = found_lit.unwrap();
+            if let Some(prev) = binding.data.get(dv) {
+                match builtins::metered_eq(&prev.value, lit, s)? {
+                    Some(true) => {}
+                    Some(false) => {
+                        body_false = true;
                         break;
                     }
+                    None => return Ok(false),
                 }
-                let lit = found_lit.unwrap();
-                if let Some(prev) = data_bind.get(dv) {
-                    match builtins::owl_literal_eq(prev, &lit) {
+            } else {
+                map_held.insert_map_with(&mut binding.data, 0, s.limits, || {
+                    (
+                        dv,
+                        BoundData {
+                            value: std::borrow::Cow::Borrowed(lit),
+                            _held: Held::new(s.meter),
+                        },
+                    )
+                })?;
+            }
+        }
+        if !body_false {
+            // Evaluate built-ins in passes until all bind/evaluate.
+            let mut pending_held = Held::new(s.meter);
+            let mut pending_bi = Vec::new();
+            for (i, atom) in rule.body.iter().enumerate() {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if matches!(atom, SwrlAtom::BuiltInAtom(..)) {
+                    pending_held.push(&mut pending_bi, i, s.limits)?;
+                }
+            }
+            let mut progress = true;
+            while progress && !pending_bi.is_empty() && !body_false {
+                progress = false;
+                let mut write = 0;
+                for read in 0..pending_bi.len() {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    let bi_idx = pending_bi[read];
+                    let SwrlAtom::BuiltInAtom(bi, args) = &rule.body[bi_idx] else {
+                        unreachable!()
+                    };
+                    let Some((result, grant)) = eval_builtin(bi, args, binding, s)? else {
+                        return Ok(false);
+                    };
+                    match result {
+                        builtins::EvalResult::True => progress = true,
+                        builtins::EvalResult::False => {
+                            body_false = true;
+                            break;
+                        }
+                        builtins::EvalResult::BindFirst(val) => {
+                            if let Some(SwrlDArg::Variable(v0)) = args.first() {
+                                map_held.insert_map_with(&mut binding.data, 0, s.limits, || {
+                                    (
+                                        v0.as_str(),
+                                        BoundData {
+                                            value: std::borrow::Cow::Owned(val),
+                                            _held: grant,
+                                        },
+                                    )
+                                })?;
+                                progress = true;
+                            } else {
+                                return Ok(false);
+                            }
+                        }
+                        builtins::EvalResult::Defer => {
+                            pending_bi[write] = bi_idx;
+                            write += 1;
+                        }
+                        builtins::EvalResult::Unknown => return Ok(false),
+                    }
+                }
+                pending_bi.truncate(write);
+            }
+            if !body_false && !pending_bi.is_empty() {
+                return Ok(false);
+            }
+        }
+        if !body_false {
+            // Check DataRangeAtoms
+            for atom in &rule.body {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if let SwrlAtom::DataRangeAtom(dr, darg) = atom {
+                    let Some(lit) = resolve_darg(darg, binding) else {
+                        return Ok(false);
+                    };
+                    match facts.eval_data_range(dr, lit, s)? {
                         Some(true) => {}
                         Some(false) => {
                             body_false = true;
                             break;
                         }
-                        None => return Ok(None),
-                    }
-                } else {
-                    data_bind.insert(dv, lit);
-                }
-            }
-            if !body_false {
-                // Evaluate built-ins in passes until all bind/evaluate.
-                let mut pending_bi: Vec<usize> = rule
-                    .body
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, a)| matches!(a, SwrlAtom::BuiltInAtom(..)).then_some(i))
-                    .collect();
-                let mut progress = true;
-                while progress && !pending_bi.is_empty() && !body_false {
-                    progress = false;
-                    let mut next = Vec::new();
-                    for bi_idx in pending_bi {
-                        let SwrlAtom::BuiltInAtom(bi, args) = &rule.body[bi_idx] else {
-                            unreachable!()
-                        };
-                        let lits: Vec<Option<Literal>> = args
-                            .iter()
-                            .map(|a| match a {
-                                SwrlDArg::Variable(v) => data_bind.get(v.as_str()).cloned(),
-                                SwrlDArg::Literal(l) => Some(l.clone()),
-                            })
-                            .collect();
-                        let refs: Vec<Option<&Literal>> = lits.iter().map(Option::as_ref).collect();
-                        match builtins::eval(bi.as_str(), &refs) {
-                            builtins::EvalResult::True => progress = true,
-                            builtins::EvalResult::False => {
-                                body_false = true;
-                                break;
-                            }
-                            builtins::EvalResult::BindFirst(val) => {
-                                if let Some(SwrlDArg::Variable(v0)) = args.first() {
-                                    data_bind.insert(v0.as_str(), val);
-                                    progress = true;
-                                } else {
-                                    return Ok(None);
-                                }
-                            }
-                            builtins::EvalResult::Defer => next.push(bi_idx),
-                            builtins::EvalResult::Unknown => return Ok(None),
-                        }
-                    }
-                    pending_bi = next;
-                }
-                if !body_false && !pending_bi.is_empty() {
-                    return Ok(None);
-                }
-            }
-            if !body_false {
-                // Check DataRangeAtoms
-                for atom in &rule.body {
-                    if let SwrlAtom::DataRangeAtom(dr, darg) = atom {
-                        let lit = match darg {
-                            SwrlDArg::Variable(v) => match data_bind.get(v.as_str()) {
-                                Some(l) => l,
-                                None => return Ok(None),
-                            },
-                            SwrlDArg::Literal(l) => l,
-                        };
-                        match facts.eval_data_range(dr, lit, s)? {
-                            Some(true) => {}
-                            Some(false) => {
-                                body_false = true;
-                                break;
-                            }
-                            None => return Ok(None),
-                        }
+                        None => return Ok(false),
                     }
                 }
             }
-            if !body_false {
-                // Build non-data folded body + grounded head and emit via emit_ground_clause!
-                let binding = Binding {
-                    ind: ind_bind.clone(),
-                    data: data_bind.clone(),
-                };
-                let mut folded_body = Vec::new();
-                for atom in &rule.body {
-                    match atom {
-                        SwrlAtom::ClassAtom(c, a) => folded_body.push(FoldedBodyAtom::Class(c, a)),
-                        SwrlAtom::ObjectPropertyAtom(p, a, b) => {
-                            folded_body.push(FoldedBodyAtom::ObjProp(p, a, b))
-                        }
-                        SwrlAtom::SameIndividualAtom(a, b) => {
-                            folded_body.push(FoldedBodyAtom::Same(a, b))
-                        }
-                        SwrlAtom::DifferentIndividualsAtom(a, b) => {
-                            folded_body.push(FoldedBodyAtom::Diff(a, b))
-                        }
-                        SwrlAtom::DataPropertyAtom(dp, a, SwrlDArg::Literal(l)) => {
-                            folded_body.push(FoldedBodyAtom::DataVal(dp, a, l))
-                        }
-                        SwrlAtom::DataPropertyAtom(..)
-                        | SwrlAtom::DataRangeAtom(..)
-                        | SwrlAtom::BuiltInAtom(..) => {}
-                    }
-                }
-                // Ground any data variables in rule.head
-                let mut ground_head = Vec::with_capacity(rule.head.len());
-                for hatom in &rule.head {
-                    match hatom {
-                        SwrlAtom::DataPropertyAtom(dp, a, SwrlDArg::Variable(v)) => {
-                            let Some(lit) = data_bind.get(v.as_str()) else {
-                                return Ok(None);
-                            };
-                            ground_head.push(SwrlAtom::DataPropertyAtom(
-                                dp.clone(),
-                                a.clone(),
-                                SwrlDArg::Literal(lit.clone()),
-                            ));
-                        }
-                        SwrlAtom::DataRangeAtom(dr, SwrlDArg::Variable(v)) => {
-                            let Some(lit) = data_bind.get(v.as_str()) else {
-                                return Ok(None);
-                            };
-                            ground_head.push(SwrlAtom::DataRangeAtom(
-                                dr.clone(),
-                                SwrlDArg::Literal(lit.clone()),
-                            ));
-                        }
-                        other => ground_head.push(other.clone()),
-                    }
-                }
-                if !emit_ground_clause(
-                    &folded_body,
-                    &ground_head,
-                    &binding,
-                    facts,
-                    aux,
-                    aux_links,
-                    &mut out,
-                    &mut out_held,
-                    s,
-                )? {
-                    return Ok(None);
-                }
-            }
-            stack.pop();
-            continue;
         }
-        let pos = stack[depth].1;
-        if pos >= doms[depth].len() {
-            ind_bind.remove(vars[depth]);
-            stack.pop();
-        } else {
-            ind_bind.insert(vars[depth], doms[depth][pos]);
-            stack[depth].1 = pos + 1;
-            stack.push((depth + 1, 0));
+        if !body_false {
+            let mut body_held = Held::new(s.meter);
+            let mut folded_body = Vec::new();
+            for atom in &rule.body {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                match atom {
+                    SwrlAtom::ClassAtom(c, a) => {
+                        body_held.push(&mut folded_body, FoldedBodyAtom::Class(c, a), s.limits)?
+                    }
+                    SwrlAtom::ObjectPropertyAtom(p, a, b) => body_held.push(
+                        &mut folded_body,
+                        FoldedBodyAtom::ObjProp(p, a, b),
+                        s.limits,
+                    )?,
+                    SwrlAtom::SameIndividualAtom(a, b) => {
+                        body_held.push(&mut folded_body, FoldedBodyAtom::Same(a, b), s.limits)?
+                    }
+                    SwrlAtom::DifferentIndividualsAtom(a, b) => {
+                        body_held.push(&mut folded_body, FoldedBodyAtom::Diff(a, b), s.limits)?
+                    }
+                    SwrlAtom::DataPropertyAtom(dp, a, SwrlDArg::Literal(l)) => body_held.push(
+                        &mut folded_body,
+                        FoldedBodyAtom::DataVal(dp, a, l),
+                        s.limits,
+                    )?,
+                    SwrlAtom::DataPropertyAtom(..)
+                    | SwrlAtom::DataRangeAtom(..)
+                    | SwrlAtom::BuiltInAtom(..) => {}
+                }
+            }
+            if !emit_ground_clause(
+                &folded_body,
+                &rule.head,
+                binding,
+                facts,
+                aux,
+                aux_links,
+                &mut out,
+                &mut out_held,
+                s,
+            )? {
+                return Ok(false);
+            }
         }
+        Ok(true)
+    })? {
+        return Ok(None);
     }
     Ok(Some((out, out_held)))
 }
@@ -6860,6 +7621,7 @@ pub(super) fn classify(
     let mut owl_rows: Vec<&K> = Vec::new();
     let mut supported_rules: Vec<&DlSafeRule> = Vec::new();
     let mut unsupported_rules: Vec<&DlSafeRule> = Vec::new();
+    let mut all_have_ind_vars = true;
     let mut classes: Vec<Class> = Vec::new();
     let mut individuals: Vec<NamedIndividual> = Vec::new();
     let mut rule_mentioned_classes: Vec<Class> = Vec::new();
@@ -6873,16 +7635,25 @@ pub(super) fn classify(
             continue;
         }
         let is_rule = matches!(ax, K::DlSafeRule(_));
+        let mut rule_leaves = 0usize;
         visit_axiom_entities(ax, &mut |e| {
+            if is_rule {
+                rule_leaves += 1;
+                if rule_leaves.is_multiple_of(RANGE_POLL_STEP) {
+                    poll(limits)?;
+                }
+            }
             match e {
                 EntityRef::Class(c) => {
                     if is_rule {
+                        s.grow(c.as_str().len().saturating_mul(2))?;
                         s.push(&mut rule_mentioned_classes, c.clone())?;
                     }
                     s.push(&mut classes, c.clone())?;
                 }
                 EntityRef::NamedIndividual(n) => {
                     if is_rule {
+                        s.grow(n.as_str().len().saturating_mul(2))?;
                         s.push(&mut rule_mentioned_inds, n.clone())?;
                     }
                     s.push(&mut individuals, n.clone())?;
@@ -6893,7 +7664,8 @@ pub(super) fn classify(
         })?;
         match ax {
             K::DlSafeRule(r) => {
-                if rule_is_supported(r) {
+                if let Some(support) = rule_support(r, &s)? {
+                    all_have_ind_vars &= support.has_ind_var;
                     s.push(&mut supported_rules, r)?;
                 } else {
                     s.push(&mut unsupported_rules, r)?;
@@ -7042,10 +7814,7 @@ pub(super) fn classify(
     };
 
     // Fast path: no named individuals and every rule has an individual variable (vacuous under DL-safe).
-    if unsupported_rules.is_empty()
-        && individuals.is_empty()
-        && supported_rules.iter().all(|r| rule_has_ind_var(r))
-    {
+    if unsupported_rules.is_empty() && individuals.is_empty() && all_have_ind_vars {
         let Some(((low, consistent, low_tax, low_stats, low_with), _)) = run(&[], false)? else {
             return Ok(None);
         };
@@ -7138,6 +7907,9 @@ pub(super) fn classify(
             // Drop Facts before inserting derived facts and before calling the next run().
             drop(facts);
             if !fc_ok {
+                if s.work.get() > SWRL_WORK_BUDGET {
+                    return Ok(None);
+                }
                 break;
             }
             let mut added_any = false;
@@ -7382,6 +8154,3089 @@ mod tests {
 
     fn cls(local: &str) -> Class {
         Class::new(ex(local))
+    }
+
+    #[test]
+    fn swrl_flat_join_and_singleton_grounding_on_bounded_stack() {
+        const CHILD: &str = "SPARKLES_SWRL_STACK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = format!(
+                "{}::swrl_flat_join_and_singleton_grounding_on_bounded_stack",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "child failed: {output:?}"
+            );
+            return;
+        }
+        std::thread::Builder::new()
+            .stack_size(4 << 20)
+            .spawn(|| {
+                use crate::model::{DlSafeRule, ObjectProperty, SwrlAtom, SwrlVariable};
+                const DEPTH: usize = 16_384;
+                let body = "ClassAtom(:C :a) ".repeat(DEPTH);
+                let doc = ofn_read::parse(&format!(
+                    "Prefix(:=<http://ex.org/>) Ontology(ClassAssertion(:C :a)
+                DLSafeRule(Body({body}) Head(ClassAtom(:D :a))))"
+                ))
+                .unwrap();
+                let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+                let mut sat = Saturation::new();
+                let limits = Limits {
+                    threads: 1,
+                    ..Limits::default()
+                };
+                // saturate runs without taxonomy and cannot take the Stage 2 shortcut.
+                assert!(sat.saturate(&kinds, None, &limits).unwrap().consistent);
+                assert!(sat.excluded().is_empty());
+                assert!(ind_types(&sat, "a").contains(&ex("D")));
+
+                // Exercise Stage 4 independently of join cost and upper-bound shortcuts.
+                let inds = [NamedIndividual::new(ex("a"))];
+                let meter = super::Meter::new(None);
+                let s = super::Scratch {
+                    meter: &meter,
+                    limits: &limits,
+                    work: Default::default(),
+                };
+                let facts = super::Facts::build(&inds, &sat, &[], &s).unwrap().unwrap();
+                let rule = DlSafeRule::new(
+                    (0..DEPTH)
+                        .map(|i| {
+                            SwrlAtom::ClassAtom(
+                                super::C::Class(cls("C")),
+                                SwrlVariable::new(ex(&format!("x{i}"))).into(),
+                            )
+                        })
+                        .collect(),
+                    vec![SwrlAtom::ClassAtom(
+                        super::C::Class(cls("E")),
+                        inds[0].clone().into(),
+                    )],
+                );
+                let aux = ObjectProperty::new(ex("aux"));
+                let (out, held) = super::ground_rules_exact(&[&rule], &facts, &aux, &s)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    out,
+                    [K::ClassAssertion(
+                        super::C::Class(cls("E")),
+                        super::Individual::Named(inds[0].clone())
+                    )]
+                );
+                drop((out, held));
+                let before = meter.live();
+                s.work.set(super::SWRL_WORK_BUDGET - 1);
+                assert!(
+                    super::ground_rules_exact(&[&rule], &facts, &aux, &s)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(meter.live(), before);
+
+                // A class head takes the tree rollup in both taxonomy stages.
+                // With a single named individual every edge grounds to p(a,a).
+                let var = |i: usize| SwrlVariable::new(ex(&format!("x{i}")));
+                let chain = DlSafeRule::new(
+                    (0..DEPTH)
+                        .map(|i| {
+                            SwrlAtom::ObjectPropertyAtom(
+                                ObjectProperty::new(ex("p")).into(),
+                                var(i).into(),
+                                var(i + 1).into(),
+                            )
+                        })
+                        .collect(),
+                    vec![SwrlAtom::ClassAtom(
+                        super::C::Class(cls("D")),
+                        var(0).into(),
+                    )],
+                );
+                s.work.set(0);
+                for guard in [None, Some(&inds[..])] {
+                    assert!(super::rollup_rules(&[&chain], guard, &s).unwrap().is_none());
+                    assert_eq!(meter.live(), before);
+                }
+                let mut tax_sat = Saturation::new();
+                let chain = K::DlSafeRule(chain);
+                let assertion = K::ClassAssertion(
+                    super::C::Class(cls("C")),
+                    super::Individual::Named(inds[0].clone()),
+                );
+                let c = tax_sat
+                    .classify(&[&assertion, &chain], None, &limits)
+                    .unwrap();
+                assert!(c.complete);
+                assert_eq!(c.consistency, Consistency::Consistent);
+                assert!(!ind_types(&tax_sat, "a").contains(&ex("D")));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn swrl_plain_literal_tag_controls_exact_grounding() {
+        use crate::model::{DlSafeRule, Iri, ObjectProperty, SwrlAtom};
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let facts = super::Facts::build(&[], &Saturation::new(), &[], &s)
+            .unwrap()
+            .unwrap();
+        let before = meter.live();
+        let contains = Iri::new(format!("{}contains", crate::vocab::SWRLB)).unwrap();
+        let aux = ObjectProperty::new(ex("aux"));
+        for (lex, expected) in [("s@a", None), ("s@", Some(true)), ("s@en", Some(false))] {
+            let args = vec![
+                Literal::typed(lex, crate::vocab::RDF_PLAIN_LITERAL).into(),
+                Literal::simple("s").into(),
+            ];
+            let (value, grant) =
+                super::eval_builtin(&contains, &args, &super::Binding::default(), &s)
+                    .unwrap()
+                    .unwrap();
+            let actual = match value {
+                builtins::EvalResult::Unknown => None,
+                builtins::EvalResult::True => Some(true),
+                builtins::EvalResult::False => Some(false),
+                _ => panic!("unexpected predicate result"),
+            };
+            assert_eq!(actual, expected, "{lex}");
+            drop(grant);
+            let rule = DlSafeRule::new(vec![SwrlAtom::BuiltInAtom(contains.clone(), args)], vec![]);
+            let result = super::ground_rules_exact(&[&rule], &facts, &aux, &s).unwrap();
+            match expected {
+                None => assert!(result.is_none()),
+                Some(true) => assert_eq!(
+                    result.unwrap().0,
+                    [K::SubClassOf(super::thing(), super::nothing())]
+                ),
+                Some(false) => assert!(result.unwrap().0.is_empty()),
+            }
+            assert_eq!(meter.live(), before);
+        }
+    }
+
+    #[test]
+    fn swrl_folded_condition_admits_all_live_copies() {
+        use crate::model::{DlSafeRule, Iri, ObjectProperty, SwrlAtom, SwrlVariable};
+        const MIB: usize = 1 << 20;
+        let inds = [NamedIndividual::new(ex("a"))];
+        let limits = Limits::default();
+        let fact_meter = super::Meter::new(None);
+        let fact_s = super::Scratch {
+            meter: &fact_meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let facts = super::Facts::build(&inds, &Saturation::new(), &[], &fact_s)
+            .unwrap()
+            .unwrap();
+        let var = SwrlVariable::new(ex("v"));
+        let prop = DataProperty::new(ex("p"));
+        let lit = Literal::simple("a".repeat(MIB));
+        let rule = DlSafeRule::new(
+            vec![
+                SwrlAtom::DataPropertyAtom(
+                    prop.clone(),
+                    inds[0].clone().into(),
+                    var.clone().into(),
+                ),
+                SwrlAtom::BuiltInAtom(
+                    Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap(),
+                    vec![var.into(), lit.clone().into()],
+                ),
+            ],
+            vec![SwrlAtom::ClassAtom(
+                super::C::Class(cls("D")),
+                inds[0].clone().into(),
+            )],
+        );
+        let aux = ObjectProperty::new(ex("aux"));
+        for cap in [5 * MIB / 2, 8 * MIB] {
+            let admit = |bytes| bytes <= cap;
+            let meter = super::Meter::new(Some(&admit));
+            let s = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            };
+            let result = super::ground_rules_exact(&[&rule], &facts, &aux, &s);
+            if cap < 3 * MIB {
+                assert!(matches!(result, Err(super::Error::Memory { .. })));
+                assert!(meter.peak() >= 2 * MIB);
+                drop(result);
+            } else {
+                let (out, held) = result.unwrap().unwrap();
+                let expected = K::SubClassOf(
+                    super::C::ObjectIntersectionOf(BTreeSet::from([
+                        super::singleton(&inds[0]),
+                        super::C::DataSomeValuesFrom(
+                            vec![prop.clone()],
+                            super::R::OneOf(BTreeSet::from([lit.clone()])),
+                        ),
+                    ])),
+                    super::C::Class(cls("D")),
+                );
+                assert!(out == [expected]);
+                assert!(meter.peak() >= 3 * MIB);
+                assert_eq!(
+                    meter.live(),
+                    super::vec_bytes(&out) + dl_reduce::axiom_retained_heap_bytes(&out[0])
+                );
+                drop((out, held));
+            }
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_literal_paths_poll_and_release_grants() {
+        use crate::model::{DlSafeRule, Iri, SwrlAtom, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let meter = super::Meter::new(None);
+        let binding = super::Binding::default();
+        let builtin = |name: &str| Iri::new(format!("{}{name}", crate::vocab::SWRLB)).unwrap();
+        let cancel_on = |invocation| {
+            let polls = AtomicUsize::new(0);
+            Limits {
+                cancelled: Some(Arc::new(move || {
+                    polls.fetch_add(1, Ordering::Relaxed) + 1 >= invocation
+                })),
+                ..Limits::default()
+            }
+        };
+        let tag = format!("x{}-a", "-a".repeat(1 << 19));
+        let tagged = [
+            Literal::lang("s", &tag).unwrap().into(),
+            Literal::simple("s").into(),
+        ];
+        let size = 1 << 20;
+        let equal_args = [
+            Literal::simple("a".repeat(size)).into(),
+            Literal::simple(format!("{}b", "a".repeat(size - 1))).into(),
+        ];
+        let bound = [
+            Literal::simple("a".repeat(size)).into(),
+            Literal::simple("b").into(),
+        ];
+        for (op, args, invocation) in [
+            // An argument work poll covers the tag. The next check is at the decoder.
+            ("contains", &tagged, 2),
+            ("equal", &equal_args, 3),
+            // Two argument work polls and the string validation polls precede comparison.
+            (
+                "equal",
+                &equal_args,
+                2 * (size / super::RANGE_POLL_STEP) + 1,
+            ),
+            ("stringConcat", &bound, 4),
+        ] {
+            let limits = cancel_on(invocation);
+            let s = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            };
+            assert!(
+                matches!(
+                    super::eval_builtin(&builtin(op), args, &binding, &s),
+                    Err(super::Error::Cancelled)
+                ),
+                "{op} cancellation at poll {invocation}"
+            );
+            assert_eq!(meter.live(), 0);
+        }
+
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let (tagged_result, grant) =
+            super::eval_builtin(&builtin("contains"), &tagged, &binding, &s)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(tagged_result, builtins::EvalResult::False));
+        assert!(s.work.get() >= tag.len());
+        drop(grant);
+        let (compared, grant) =
+            super::eval_builtin(&builtin("lessThan"), &equal_args, &binding, &s)
+                .unwrap()
+                .unwrap();
+        assert!(matches!(compared, builtins::EvalResult::True));
+        drop(grant);
+        assert_eq!(meter.live(), 0);
+
+        let x = SwrlVariable::new(ex("x"));
+        let v = SwrlVariable::new(ex("v"));
+        let fold = DlSafeRule::new(
+            vec![
+                SwrlAtom::DataPropertyAtom(
+                    DataProperty::new(ex("p")),
+                    x.clone().into(),
+                    v.clone().into(),
+                ),
+                SwrlAtom::BuiltInAtom(builtin("equal"), vec![v.into(), equal_args[0].clone()]),
+            ],
+            vec![SwrlAtom::ClassAtom(super::C::Class(cls("D")), x.into())],
+        );
+        let limits = cancel_on(2);
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        {
+            let mut held = super::Held::new(&meter);
+            assert!(matches!(
+                super::fold_unary_data_vars(&fold, &mut held, &s),
+                Err(super::Error::Cancelled)
+            ));
+        }
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_long_literal_values_remain_decidable() {
+        use crate::model::Iri;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let hex = |lex| Literal::typed(lex, &format!("{}hexBinary", crate::vocab::XSD));
+        let b64 = |lex| Literal::typed(lex, &format!("{}base64Binary", crate::vocab::XSD));
+        let uri = |lex| Literal::typed(lex, &format!("{}anyURI", crate::vocab::XSD));
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        let size = super::dtval::MAX_DIGITS;
+        let text = "a".repeat(size + 1);
+        let lang = Literal::lang(&text, "en").unwrap();
+        let tagged_plain = Literal::typed(format!("{text}@EN"), crate::vocab::RDF_PLAIN_LITERAL);
+        let base64 = "AQID".repeat(size / 4);
+        let spaced = "A Q I D ".repeat(size / 4);
+        let cases = [
+            (
+                hex("aB".repeat(size / 2 + 1)),
+                hex("Ab".repeat(size / 2 + 1)),
+                Some(true),
+            ),
+            (
+                b64(format!("{base64}AQ==")),
+                b64(format!("{spaced}A Q = =")),
+                Some(true),
+            ),
+            (
+                b64(format!("{base64}AR==")),
+                b64(format!("{base64}AQ==")),
+                None,
+            ),
+            (
+                b64(format!("{base64}  AQ==")),
+                b64(format!("{base64}AQ==")),
+                None,
+            ),
+            (
+                b64(format!("{base64}AQ==AAAA")),
+                b64(format!("{base64}AQ==")),
+                None,
+            ),
+            (lang.clone(), tagged_plain, Some(true)),
+            (lang, Literal::lang(&text, "fr").unwrap(), Some(false)),
+            (uri(text.clone()), uri(format!("{text}b")), Some(false)),
+            (
+                Literal::typed(format!("<a>{text}</a>"), crate::vocab::RDF_XML_LITERAL),
+                Literal::typed(format!("<a>{text}</a>"), crate::vocab::RDF_XML_LITERAL),
+                Some(true),
+            ),
+        ];
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let binding = super::Binding::default();
+        for (left, right, expected) in cases {
+            let s = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            };
+            let args = [left.into(), right.into()];
+            let (result, grant) = super::eval_builtin(&equal, &args, &binding, &s)
+                .unwrap()
+                .unwrap();
+            let actual = match result {
+                builtins::EvalResult::True => Some(true),
+                builtins::EvalResult::False => Some(false),
+                builtins::EvalResult::Unknown => None,
+                _ => panic!("unexpected result"),
+            };
+            assert_eq!(actual, expected);
+            drop(grant);
+            assert_eq!(meter.live(), 0);
+        }
+
+        let large_hex = hex("ab".repeat(size));
+        let args = [large_hex.clone().into(), large_hex.into()];
+        let polls = AtomicUsize::new(0);
+        let limits = Limits {
+            // Two argument intake checks, then two checkpoints inside the first decoder.
+            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 3)),
+            ..Limits::default()
+        };
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::eval_builtin(&equal, &args, &binding, &s),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(meter.live(), 0);
+
+        for pairs in [size / 2, size / 2 + 1] {
+            let left = "aB".repeat(pairs);
+            let right = "Ab".repeat(pairs);
+            for atom in [
+                format!(
+                    r#"BuiltInAtom(swrlb:equal "{left}"^^xsd:hexBinary "{right}"^^xsd:hexBinary)"#
+                ),
+                format!(r#"DataRangeAtom(xsd:hexBinary "{left}"^^xsd:hexBinary)"#),
+            ] {
+                let (classify, excluded) = run_ofn_ex(
+                    &format!("DLSafeRule(Body({atom}) Head())"),
+                    Limits::default(),
+                );
+                assert!(classify.complete);
+                assert_eq!(classify.consistency, Consistency::Inconsistent);
+                assert!(excluded.is_empty());
+            }
+        }
+    }
+
+    fn scratch<'a>(meter: &'a super::Meter<'a>, limits: &'a Limits) -> super::Scratch<'a> {
+        super::Scratch {
+            meter,
+            limits,
+            work: Default::default(),
+        }
+    }
+
+    #[test]
+    fn swrl_float_enumeration_and_comparison_agree_with_parser() {
+        use crate::model::Iri;
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        let dt = format!("{}double", crate::vocab::XSD);
+        let lex = format!("0.{}1e655360", "0".repeat(655_359));
+        assert_eq!(lex.parse::<f64>().unwrap(), 0.0);
+        let long = Literal::typed(lex, &dt);
+        let point = super::R::OneOf(BTreeSet::from([long.clone()]));
+        let cache = std::cell::RefCell::new(
+            super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap(),
+        );
+        for (spelling, expected) in [("0", true), ("1", false)] {
+            let lit = Literal::typed(spelling, &dt);
+            let s = scratch(&meter, &limits);
+            assert_eq!(
+                builtins::eval_data_range(&point, &lit, &cache, &s).unwrap(),
+                Some(expected)
+            );
+            let baseline = meter.live();
+            let args = [long.clone().into(), lit.into()];
+            let (result, grant) =
+                super::eval_builtin(&equal, &args, &super::Binding::default(), &s)
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(
+                (result, expected),
+                (builtins::EvalResult::True, true) | (builtins::EvalResult::False, false)
+            ));
+            drop(grant);
+            assert_eq!(meter.live(), baseline);
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_xml_strict_value_parity() {
+        use sparkles_ontology::xml_literal::{lexical, xml_literal_value};
+        let xml = |s: &str| Literal::typed(s, crate::vocab::RDF_XML_LITERAL);
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        for spelling in [
+            "",
+            "<a></a>",
+            r#"<é xmlns="urn:n" a="1"></é>"#,
+            "&lt;",
+            "<a/>",
+            "<a></b>",
+            r#"<a xmlns="relative"></a>"#,
+            "&#60;",
+            "\u{1}",
+        ] {
+            let valid = lexical(spelling);
+            let lit = xml(spelling);
+            let s = scratch(&meter, &limits);
+            assert_eq!(
+                super::dtval::of_literal(&lit).ok(),
+                valid.then(|| super::DVal::Xml(spelling.to_owned()))
+            );
+            if valid {
+                assert!(
+                    matches!(xml_literal_value(spelling),Some(std::borrow::Cow::Borrowed(s)) if s==spelling)
+                );
+            }
+            assert_eq!(
+                builtins::metered_eq(&lit, &lit, &s).unwrap(),
+                valid.then_some(true)
+            );
+            assert_eq!(
+                builtins::metered_eq(&lit, &Literal::simple(spelling), &s).unwrap(),
+                valid.then_some(false)
+            );
+            let point = super::R::OneOf(BTreeSet::from([lit.clone()]));
+            let cache = std::cell::RefCell::new(
+                super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap(),
+            );
+            assert_eq!(
+                builtins::eval_data_range(&point, &xml("<miss></miss>"), &cache, &s).unwrap(),
+                valid.then_some(false)
+            );
+            assert_eq!(
+                builtins::eval_data_range(&point, &lit, &cache, &s).unwrap(),
+                valid.then_some(true)
+            );
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    fn check_xml_cancellation(one_of: bool) {
+        use crate::model::{Datatype, Iri};
+        use sparkles_ontology::xml_literal::{lexical_checked, lexical_scratch_checked};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        };
+        // The empty tag after the long comment fails only in the canonical pass.
+        let text = format!("<!--{}--><a/>", "x".repeat(96 << 10));
+        let mut estimate_polls = 0;
+        let bytes = lexical_scratch_checked(&text, &mut |_| {
+            estimate_polls += 1;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let mut lexical_polls = 0;
+        assert!(
+            !lexical_checked(&text, &mut |_| {
+                lexical_polls += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+        );
+        assert!(estimate_polls > 32 && lexical_polls > 32);
+        let lit = Literal::typed(text, crate::vocab::RDF_XML_LITERAL);
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        for (cut, parser_started) in [
+            (12, false),
+            (estimate_polls + 12, true),
+            (estimate_polls + lexical_polls - 12, true),
+        ] {
+            let admitted = AtomicBool::new(false);
+            let admit = |amount| {
+                if amount >= bytes {
+                    admitted.store(true, Relaxed);
+                }
+                true
+            };
+            let meter = super::Meter::new(Some(&admit));
+            let calls = AtomicUsize::new(0);
+            let limits = Limits {
+                cancelled: Some(Arc::new(move || calls.fetch_add(1, Relaxed) == cut)),
+                ..Default::default()
+            };
+            let s = scratch(&meter, &limits);
+            let retry = Limits::default();
+            if one_of {
+                let name = Datatype::new(ex("xml"));
+                let defs = super::Defs::new(
+                    [(
+                        name.clone(),
+                        Arc::new(super::R::OneOf(BTreeSet::from([lit.clone()]))),
+                    )]
+                    .into_iter()
+                    .collect(),
+                );
+                let mut cache = super::DataRangeCache::new(defs, &scratch(&meter, &retry)).unwrap();
+                let range = super::R::Datatype(name);
+                let baseline = meter.live();
+                assert!(matches!(
+                    cache.compile(&range, &s),
+                    Err(super::Error::Cancelled)
+                ));
+                assert_eq!(meter.live(), baseline);
+                assert_eq!(admitted.load(Relaxed), parser_started);
+                assert!(
+                    cache
+                        .compile(&range, &scratch(&meter, &retry))
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                let args = [lit.clone().into(), Literal::simple("other").into()];
+                assert!(matches!(
+                    super::eval_builtin(&equal, &args, &Default::default(), &s),
+                    Err(super::Error::Cancelled)
+                ));
+                assert_eq!(admitted.load(Relaxed), parser_started);
+                assert_eq!(meter.live(), 0);
+                let (result, grant) = super::eval_builtin(
+                    &equal,
+                    &args,
+                    &Default::default(),
+                    &scratch(&meter, &retry),
+                )
+                .unwrap()
+                .unwrap();
+                assert!(matches!(result, builtins::EvalResult::Unknown));
+                drop(grant);
+            }
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_xml_builtin_stops_inside_estimate_and_recognition() {
+        check_xml_cancellation(false);
+    }
+
+    #[test]
+    fn swrl_xml_one_of_stops_inside_estimate_and_recognition() {
+        check_xml_cancellation(true);
+    }
+
+    #[test]
+    fn swrl_xml_scratch_is_serial_and_released_on_refusal() {
+        use crate::model::{Datatype, Iri};
+        use sparkles_ontology::xml_literal::lexical_scratch_checked;
+        use std::{cell::Cell, sync::Arc};
+        let text = format!("<a>{}</a>", "x".repeat(64 << 10));
+        let xml = Literal::typed(&text, crate::vocab::RDF_XML_LITERAL);
+        let bytes = lexical_scratch_checked(&text, &mut |_| Ok::<_, ()>(())).unwrap();
+        let cap = Cell::new(bytes - 1);
+        let admit = |n| n <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        let args = [xml.clone().into(), xml.clone().into()];
+        assert!(matches!(
+            super::eval_builtin(
+                &equal,
+                &args,
+                &Default::default(),
+                &scratch(&meter, &limits)
+            ),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(meter.live(), 0);
+        cap.set(bytes + 1024);
+        let (result, grant) = super::eval_builtin(
+            &equal,
+            &args,
+            &Default::default(),
+            &scratch(&meter, &limits),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(result, builtins::EvalResult::True));
+        drop(grant);
+        assert_eq!(meter.live(), 0);
+
+        let second = Literal::typed(text.replace('x', "y"), crate::vocab::RDF_XML_LITERAL);
+        let name = Datatype::new(ex("xml"));
+        let defs = super::Defs::new(
+            [(
+                name.clone(),
+                Arc::new(super::R::OneOf(BTreeSet::from([
+                    xml.clone(),
+                    second,
+                    Literal::simple("other"),
+                ]))),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let range = super::R::Datatype(name);
+        cap.set(usize::MAX);
+        let cache = std::cell::RefCell::new(
+            super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap(),
+        );
+        let baseline = meter.live();
+        // Room for the first point and parser individually, but not the next
+        // parser beside the first retained payload.
+        cap.set(baseline + bytes + text.len() / 2);
+        assert!(matches!(
+            cache
+                .borrow_mut()
+                .compile(&range, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(meter.live(), baseline);
+        cap.set(usize::MAX);
+        cache
+            .borrow_mut()
+            .compile(&range, &scratch(&meter, &limits))
+            .unwrap()
+            .unwrap();
+        let steady = meter.live();
+        assert_eq!(
+            builtins::eval_data_range(&range, &xml, &cache, &scratch(&meter, &limits)).unwrap(),
+            Some(true)
+        );
+        assert_eq!(meter.live(), steady);
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_xml_point_grant_spans_membership_storage_growth() {
+        use super::dtcheck::range::Nf;
+        use crate::model::Datatype;
+        use std::{cell::Cell, sync::Arc};
+
+        // Character data without tags validates with zero parser heap. That
+        // isolates the overlap of the decoded XML and the growing range vector.
+        let xml = Literal::typed("a".repeat(64 << 10), crate::vocab::RDF_XML_LITERAL);
+        let payload = xml.value().len();
+        assert_eq!(
+            sparkles_ontology::xml_literal::lexical_scratch_checked(xml.value(), &mut |_| {
+                Ok::<_, ()>(())
+            })
+            .unwrap(),
+            0
+        );
+        let name = Datatype::new(ex("xmlPoint"));
+        let defs = super::Defs::new(
+            [(
+                name.clone(),
+                Arc::new(super::R::OneOf(BTreeSet::from([xml.clone()]))),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let cap = Cell::new(usize::MAX);
+        let last_admitted = Cell::new(0);
+        let refused = Cell::new(0);
+        let admit = |bytes| {
+            if bytes > cap.get() {
+                refused.set(bytes);
+                false
+            } else {
+                last_admitted.set(bytes);
+                true
+            }
+        };
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let cache = std::cell::RefCell::new(
+            super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap(),
+        );
+        let baseline = meter.live();
+        let forms = cache.borrow().ranges.bytes();
+        let staging = size_of::<super::DVal>() + 5;
+        cap.set(baseline + staging + payload + size_of::<Nf>());
+        let range = super::R::Datatype(name);
+        assert!(matches!(
+            cache
+                .borrow_mut()
+                .compile(&range, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        assert!(last_admitted.get() >= baseline + payload);
+        assert_eq!(refused.get() - last_admitted.get(), 4 * size_of::<Nf>());
+        assert_eq!(cache.borrow().ranges.bytes(), forms);
+        assert!(cache.borrow().memo.is_empty());
+        assert_eq!(meter.live(), baseline);
+
+        cap.set(usize::MAX);
+        assert_eq!(
+            builtins::eval_data_range(&range, &xml, &cache, &scratch(&meter, &limits)).unwrap(),
+            Some(true)
+        );
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_xml_work_decline_retries_without_memoizing_a_negative() {
+        use crate::model::{Datatype, Iri};
+        use std::sync::Arc;
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let xml = Literal::typed(
+            format!("<a>{}</a>", "Ω".repeat(32 << 10)),
+            crate::vocab::RDF_XML_LITERAL,
+        );
+        let name = Datatype::new(ex("xml"));
+        let defs = super::Defs::new(
+            [(
+                name.clone(),
+                Arc::new(super::R::OneOf(BTreeSet::from([xml.clone()]))),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let range = super::R::Datatype(name);
+        let mut cache = super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap();
+        let before = meter.live();
+        let s = scratch(&meter, &limits);
+        // Intake fits. Recognition crosses the remaining budget while revisiting the spelling.
+        s.work
+            .set(super::SWRL_WORK_BUDGET - super::literal_payload(&xml) - 4096);
+        assert!(cache.compile(&range, &s).unwrap().is_none());
+        assert!(s.work.get() > super::SWRL_WORK_BUDGET);
+        assert!(cache.memo.is_empty());
+        assert_eq!(meter.live(), before);
+        assert!(
+            cache
+                .compile(&range, &scratch(&meter, &limits))
+                .unwrap()
+                .is_some()
+        );
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+        let plain = Literal::simple("a");
+        let ceiling = super::SWRL_WORK_BUDGET
+            - super::literal_payload(&xml)
+            - super::literal_payload(&plain)
+            - 4096;
+        let args = [xml.into(), plain.into()];
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        let s = scratch(&meter, &limits);
+        s.work.set(ceiling);
+        assert!(
+            super::eval_builtin(&equal, &args, &Default::default(), &s)
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.work.get() > super::SWRL_WORK_BUDGET);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_indexed_warm_points_share_work_budget() {
+        use crate::model::Datatype;
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let prefix = "a".repeat(8188);
+        let probe = Literal::simple(format!("{prefix}00ff"));
+        let miss = Literal::simple(format!("{prefix}0100"));
+        for exclude in [false, true] {
+            let points = super::R::OneOf(
+                (0..256)
+                    .map(|i| Literal::simple(format!("{prefix}{i:04x}")))
+                    .collect(),
+            );
+            let definition = if exclude {
+                super::R::ComplementOf(Box::new(points))
+            } else {
+                points
+            };
+            let name = Datatype::new(ex("points"));
+            let defs = super::Defs::new(
+                [(name.clone(), std::sync::Arc::new(definition))]
+                    .into_iter()
+                    .collect(),
+            );
+            let range = super::R::Datatype(name);
+            let cache = std::cell::RefCell::new(
+                super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap(),
+            );
+            cache
+                .borrow_mut()
+                .compile(&range, &scratch(&meter, &limits))
+                .unwrap()
+                .unwrap();
+            let baseline = meter.live();
+            let s = scratch(&meter, &limits);
+            for _ in 0..8 {
+                assert_eq!(
+                    builtins::eval_data_range(&range, &probe, &cache, &s).unwrap(),
+                    Some(!exclude)
+                );
+            }
+            assert_eq!(
+                builtins::eval_data_range(&range, &miss, &cache, &s).unwrap(),
+                Some(exclude)
+            );
+            // At most nine comparisons per probe plus the input and string-cell scans.
+            assert!(s.work.get() < 9 * 12 * 8192);
+            let fresh = scratch(&meter, &limits);
+            assert_eq!(
+                builtins::eval_data_range(&range, &probe, &cache, &fresh).unwrap(),
+                Some(!exclude)
+            );
+            assert_eq!(meter.live(), baseline);
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_cold_range_refusal_keeps_only_admitted_forms() {
+        let cap = std::cell::Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache =
+            super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap();
+        let baseline = meter.live();
+        let native = |cache: &super::DataRangeCache<'_>| cache.ranges.bytes();
+        let before = native(&cache);
+        let prefix = "a".repeat((128 << 10) - 1);
+        let range = super::R::IntersectionOf(
+            (0..8)
+                .map(|i| super::R::OneOf(BTreeSet::from([Literal::simple(format!("{prefix}{i}"))])))
+                .collect(),
+        );
+
+        cap.set(baseline + (768 << 10));
+        let (refused, allocated) =
+            super::a1_probe_alloc::measure(|| cache.compile(&range, &scratch(&meter, &limits)));
+        assert!(matches!(refused, Err(super::Error::Memory { .. })));
+        assert!(allocated.peak <= cap.get() - baseline, "{allocated:?}");
+        let kept = native(&cache) - before;
+        assert!(kept >= 128 << 10);
+        assert_eq!(meter.live(), baseline + kept);
+        assert!(meter.live() <= cap.get());
+        assert!(cache.memo.is_empty());
+
+        cap.set(usize::MAX);
+        assert_eq!(
+            cache.compile(&range, &scratch(&meter, &limits)).unwrap(),
+            Some(super::Ranges::EMPTY)
+        );
+        assert!(meter.live() >= baseline + native(&cache) - before);
+        let warm = meter.live();
+        assert_eq!(
+            cache.compile(&range, &scratch(&meter, &limits)).unwrap(),
+            Some(super::Ranges::EMPTY)
+        );
+        assert_eq!(meter.live(), warm);
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_cold_named_points_charge_comparison_work() {
+        use crate::model::Datatype;
+
+        let prefix = "a".repeat(8188);
+        let range = super::R::OneOf(
+            (0..1024)
+                .map(|i| Literal::simple(format!("{prefix}{i:04x}")))
+                .collect(),
+        );
+        let name = Datatype::new(ex("widePoints"));
+        let defs = super::Defs::new(
+            [(name.clone(), std::sync::Arc::new(range))]
+                .into_iter()
+                .collect(),
+        );
+        let range = super::R::Datatype(name);
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let mut cache = super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap();
+        let baseline = meter.live();
+        let form_bytes = cache.ranges.bytes();
+        for _ in 0..2 {
+            let s = scratch(&meter, &limits);
+            assert!(matches!(
+                cache.compile_checked(&range, &s),
+                Err(super::WorkStop::Declined)
+            ));
+            assert!(s.work.get() > super::SWRL_WORK_BUDGET);
+            assert!(cache.memo.is_empty());
+            assert_eq!(cache.ranges.bytes(), form_bytes);
+            assert_eq!(meter.live(), baseline);
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_collision_storage_refusal_releases_constructor_grants() {
+        use crate::model::Datatype;
+        use std::cell::Cell;
+        use std::sync::Arc;
+
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let defs = super::Defs::new(
+            (0..56)
+                .map(|i| {
+                    let name = format!("urn:membership:{}{i:02}{}", "a".repeat(48), "z".repeat(48));
+                    (Datatype::new(name), Arc::clone(&boolean))
+                })
+                .collect(),
+        );
+        // Refuse the collision arrays only, after admission of the source and entries.
+        let initial = defs.map_bytes()
+            + super::MembershipDefs::storage_bytes(defs.map().len())
+            + size_of::<super::Ranges>()
+            + super::Ranges::membership_bytes();
+        let cap = Cell::new(initial);
+        let admit = |n| n <= cap.get();
+        let limits = Limits::default();
+        let meter = super::Meter::new(Some(&admit));
+        let s = scratch(&meter, &limits);
+        assert!(matches!(
+            super::DataRangeCache::new(defs.clone(), &s),
+            Err(super::WorkStop::Error(super::Error::Memory { .. }))
+        ));
+        assert_eq!(meter.peak(), initial);
+        assert_eq!(meter.live(), 0);
+        cap.set(usize::MAX);
+        let mut cache = super::DataRangeCache::new(defs, &s).unwrap();
+        assert!(meter.live() > initial);
+        let name = Datatype::new(format!(
+            "urn:membership:{}52{}",
+            "a".repeat(48),
+            "z".repeat(48)
+        ));
+        let rid = cache
+            .compile_checked(&super::R::Datatype(name), &s)
+            .unwrap()
+            .unwrap();
+        assert!(
+            cache
+                .contains_checked(rid, &super::DVal::Bool(true), &s)
+                .unwrap()
+        );
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_two_label_splits_share_one_work_budget() {
+        check_sparse_labels(720, 32, 96, 0);
+    }
+
+    #[test]
+    fn swrl_uniform_misses_leave_work_for_supported_hits() {
+        check_sparse_labels(5200, 9, 72, 3);
+    }
+
+    fn check_sparse_labels(groups: usize, count: usize, width: usize, misses: usize) {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let mut definitions = Vec::new();
+        let mut probes = Vec::new();
+        for g in 0..groups {
+            let mut template = vec![b'A'; width];
+            template[..15].copy_from_slice(b"urn:membership:");
+            template[16..20].copy_from_slice(format!("{g:04}").as_bytes());
+            let name = |offset: usize, byte: u8| {
+                let mut bytes = template.clone();
+                bytes[offset] = byte;
+                Datatype::new(String::from_utf8(bytes).unwrap())
+            };
+            for i in 0..misses {
+                probes.push((super::R::Datatype(name(32 + i, b'C')), false));
+            }
+            for i in 0..count {
+                let member = if misses == 0 {
+                    name(32 + i, b'C')
+                } else if i == 0 {
+                    name(35, b'C')
+                } else {
+                    name(36, b'A' + i as u8)
+                };
+                if misses == 0 || i == 0 {
+                    probes.push((super::R::Datatype(member.clone()), true));
+                }
+                definitions.push((member, Arc::clone(&boolean)));
+            }
+        }
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        for (i, (probe, exists)) in probes.iter().enumerate() {
+            let result = cache
+                .compile_checked(probe, &s)
+                .unwrap_or_else(|err| panic!("probe {i}, {} work units: {err:?}", s.work.get()));
+            assert_eq!(result.is_some(), *exists);
+            if let Some(rid) = result {
+                assert!(
+                    cache
+                        .contains_checked(rid, &super::DVal::Bool(true), &s)
+                        .unwrap()
+                );
+            }
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_skewed_uniform_misses_leave_work_for_supported_hits() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let mut definitions = Vec::new();
+        let mut probes = Vec::new();
+        for g in 0..100 {
+            let name = |i: usize, miss: bool| {
+                let mut b = vec![b'A'; 72];
+                b[..15].copy_from_slice(b"urn:membership:");
+                b[16..20].copy_from_slice(format!("{g:04}").as_bytes());
+                b[35..40].copy_from_slice(format!("{i:05}").as_bytes());
+                if miss {
+                    b[if i % 4 == 1 { 33 } else { 32 }] = b'C';
+                }
+                Datatype::new(String::from_utf8(b).unwrap())
+            };
+            for i in 0..11 {
+                definitions.push((name(i, false), Arc::clone(&boolean)));
+            }
+            for i in 0..960 {
+                probes.push((super::R::Datatype(name(i, true)), false));
+            }
+            probes.push((super::R::Datatype(name(0, false)), true));
+        }
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        for (i, (probe, exists)) in probes.iter().enumerate() {
+            let result = cache
+                .compile_checked(probe, &s)
+                .unwrap_or_else(|err| panic!("probe {i}, {} work units: {err:?}", s.work.get()));
+            assert_eq!(result.is_some(), *exists);
+            if let Some(rid) = result {
+                assert!(
+                    cache
+                        .contains_checked(rid, &super::DVal::Bool(true), &s)
+                        .unwrap()
+                );
+            }
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_interleaved_hits_leave_room_for_nested_union_fallback() {
+        // A hit every 16 misses interrupts partial progress. On the
+        // seventeenth miss the next hit lands exactly when a scan is due.
+        for period in [16, 17] {
+            use crate::model::Datatype;
+            use std::sync::Arc;
+
+            let name = |i: usize, offset: usize| {
+                let mut b = vec![b'A'; 512];
+                b[..15].copy_from_slice(b"urn:membership:");
+                b[35..40].copy_from_slice(format!("{i:05}").as_bytes());
+                if offset != 0 {
+                    b[offset] = b'C';
+                }
+                Datatype::new(String::from_utf8(b).unwrap())
+            };
+            let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+            let short = Datatype::new("urn:alpha");
+            let mut definitions = vec![(short.clone(), Arc::clone(&boolean))];
+            for i in 0..9 {
+                definitions.push((name(i, 0), Arc::clone(&boolean)));
+            }
+            let limits = Limits::default();
+            let meter = super::Meter::new(None);
+            let s = scratch(&meter, &limits);
+            let cache = std::cell::RefCell::new(
+                super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                    .unwrap(),
+            );
+            let lit = Literal::typed("true", crate::vocab::XSD_BOOLEAN);
+            for i in 0usize..16_000 {
+                let offset = if i < 96 { [32, 33, 32, 34][i % 4] } else { 33 };
+                let hit = if i >= 96 && (i - 96) % period == 0 {
+                    name(0, 0)
+                } else {
+                    short.clone()
+                };
+                let range = super::R::UnionOf(BTreeSet::from([
+                    super::R::Datatype(hit),
+                    super::R::Datatype(name(i, offset)),
+                ]));
+                assert_eq!(
+                    builtins::eval_data_range(&range, &lit, &cache, &s).unwrap(),
+                    Some(true),
+                    "period {period}, probe {i}, {} units",
+                    s.work.get()
+                );
+            }
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    fn check_nested_rotation(
+        count: usize,
+        digits: usize,
+        stride: usize,
+        probe: impl Fn(usize) -> (usize, bool),
+    ) {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let name = |i: usize, offset: usize| {
+            let mut b = vec![b'A'; 512];
+            b[..15].copy_from_slice(b"urn:membership:");
+            b[digits..digits + 5].copy_from_slice(format!("{i:05}").as_bytes());
+            if offset != 0 {
+                b[offset] = b'C';
+            }
+            Datatype::new(String::from_utf8(b).unwrap())
+        };
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let short = Datatype::new("urn:alpha");
+        let mut definitions = vec![(short.clone(), Arc::clone(&boolean))];
+        for i in 0..count {
+            definitions.push((name(i * stride, 0), Arc::clone(&boolean)));
+        }
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = scratch(&meter, &limits);
+        let cache = std::cell::RefCell::new(
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap(),
+        );
+        let lit = Literal::typed("true", crate::vocab::XSD_BOOLEAN);
+        for i in 0usize..16_000 {
+            let (offset, member) = probe(i);
+            let hit = if member { name(0, 0) } else { short.clone() };
+            let range = super::R::UnionOf(BTreeSet::from([
+                super::R::Datatype(hit),
+                super::R::Datatype(name(i, offset)),
+            ]));
+            assert_eq!(
+                builtins::eval_data_range(&range, &lit, &cache, &s).unwrap(),
+                Some(true),
+                "count {count}, digits {digits}, probe {i}, {} units",
+                s.work.get()
+            );
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_rotating_blocks_leave_room_for_nested_union_fallback() {
+        // A block lasts just long enough to replace the proof needed next.
+        // Also shift the entire rotation away from the promotion pair.
+        for (digits, offsets) in [
+            (35, &[33, 32, 34][..]),
+            (475, &[35, 36, 37, 38, 39, 40][..]),
+        ] {
+            check_nested_rotation(9, digits, 1, |i| {
+                if i < 96 {
+                    return ([32, 33, 32, 34][i % 4], false);
+                }
+                (
+                    offsets[((i - 96) / 19) % offsets.len()],
+                    i.is_multiple_of(16),
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn swrl_skewed_nested_rotation_keeps_the_dominant_proof() {
+        // The two rare offsets coincide with the full checks. Retaining
+        // their proofs lets the dominant offset earn a check of its own.
+        for interleave in [false, true] {
+            check_nested_rotation(15, 37, 1, |i| {
+                if i < 141 {
+                    return (if i % 10 == 4 { 34 } else { 32 + i % 2 }, false);
+                }
+                let phase = (i - 141) % 35;
+                let offset = match phase {
+                    17 => 35,
+                    34 => 36,
+                    _ => 34,
+                };
+                (offset, interleave && phase == 1)
+            });
+        }
+    }
+
+    #[test]
+    fn swrl_saved_rejection_before_variable_misses() {
+        // The saved proof at 33 removes one hash or one per block.
+        // Every seventeenth remaining miss differs at a variable digit,
+        // while the other sixteen differ at the uniform byte just before it.
+        for repeat in [false, true] {
+            check_nested_rotation(31, 36, 1000, |i| {
+                let offset = match i {
+                    0..=224 => 32 + i % 2,
+                    225..=242 => 34,
+                    _ if repeat => match (i - 243) % 18 {
+                        0 => 36,
+                        1 => 33,
+                        _ => 35,
+                    },
+                    243 => 33,
+                    _ if (i - 244).is_multiple_of(17) => 36,
+                    _ => 35,
+                };
+                (offset, false)
+            });
+        }
+    }
+
+    #[test]
+    fn swrl_periodic_groups_share_the_recovery_budget() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let name = |g: usize, i: usize, offset: usize| {
+            let mut b = vec![b'A'; 512];
+            b[..15].copy_from_slice(b"urn:membership:");
+            b[16..18].copy_from_slice(format!("{g:02}").as_bytes());
+            b[36..41].copy_from_slice(format!("{i:05}").as_bytes());
+            if offset != 0 {
+                b[offset] = b'C';
+            }
+            Datatype::new(String::from_utf8(b).unwrap())
+        };
+        // Every group pays for its own recovery from a variable first
+        // digit. The 34-probe period can put the rising checks on the
+        // same burst in every group under the shared evaluator cap.
+        // Also delay the periodic stream until after the run of four.
+        for (burst, phase, delay) in [
+            (8usize, 0usize, 0usize),
+            (9, 0, 0),
+            (8, 17, 0),
+            (9, 17, 0),
+            (9, 17, 225),
+        ] {
+            let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+            let short = Datatype::new("urn:alpha");
+            let mut defs = vec![(short.clone(), Arc::clone(&boolean))];
+            for g in 0..12 {
+                for i in 0..31 {
+                    defs.push((name(g, i * 1000, 0), Arc::clone(&boolean)));
+                }
+            }
+            let limits = Limits::default();
+            let meter = super::Meter::new(None);
+            let s = scratch(&meter, &limits);
+            let cache = std::cell::RefCell::new(
+                super::DataRangeCache::new(super::Defs::new(defs.into_iter().collect()), &s)
+                    .unwrap(),
+            );
+            let lit = Literal::typed("true", crate::vocab::XSD_BOOLEAN);
+            for p in 0usize..16_000 {
+                let (g, i) = (p % 12, p / 12);
+                let offset = match i {
+                    0..=224 => 32 + i % 2,
+                    225..=242 => 34,
+                    243 => 33,
+                    _ if i < 244 + delay || (i - 244 + 34 - phase) % 34 < burst => 36,
+                    _ => 35,
+                };
+                let range = super::R::UnionOf(BTreeSet::from([
+                    super::R::Datatype(short.clone()),
+                    super::R::Datatype(name(g, i, offset)),
+                ]));
+                assert_eq!(
+                    builtins::eval_data_range(&range, &lit, &cache, &s).unwrap(),
+                    Some(true),
+                    "burst {burst}, phase {phase}, delay {delay}, probe {p}, {} units",
+                    s.work.get()
+                );
+            }
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_sparse_hits_in_many_collision_groups_share_one_work_budget() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let mut definitions = Vec::new();
+        let mut probes = Vec::new();
+        for g in 0..48 {
+            for i in 0..1000 {
+                let mut bytes = vec![b'A'; 256];
+                bytes[..15].copy_from_slice(b"urn:membership:");
+                bytes[16..18].copy_from_slice(format!("{g:02}").as_bytes());
+                // Each requested spelling has its own bit before the numeric ID.
+                if i < 40 {
+                    bytes[40 + i] = b'C';
+                }
+                bytes[100..103].copy_from_slice(format!("{i:03}").as_bytes());
+                let name = Datatype::new(String::from_utf8(bytes).unwrap());
+                if i < 40 {
+                    probes.push(super::R::Datatype(name.clone()));
+                }
+                definitions.push((name, Arc::clone(&boolean)));
+            }
+        }
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        for (i, probe) in probes.iter().enumerate() {
+            let rid = cache
+                .compile_checked(probe, &s)
+                .unwrap_or_else(|err| panic!("probe {i}, {} work units: {err:?}", s.work.get()))
+                .unwrap();
+            assert!(
+                cache
+                    .contains_checked(rid, &super::DVal::Bool(true), &s)
+                    .unwrap()
+            );
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_sparse_spelling_differences_share_one_work_budget() {
+        for width in [896, 1120] {
+            check_spelling_groups(1, 4000, width, |bytes, i| {
+                bytes[64 + i / 5] ^= 1 << (1 + i % 5);
+            });
+        }
+    }
+
+    #[test]
+    fn swrl_dense_aliases_across_chunk_boundaries() {
+        for offset in [64, 1024] {
+            check_spelling_groups(80, 32, 2048, |bytes, i| bytes[offset + i] = b'C');
+        }
+    }
+
+    fn check_spelling_groups(
+        groups: usize,
+        count: usize,
+        width: usize,
+        mark: impl Fn(&mut [u8], usize),
+    ) {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let mut definitions = Vec::new();
+        let mut aliases = Vec::new();
+        for i in 0..groups * count {
+            let mut spelling = vec![b'A'; width];
+            spelling[..15].copy_from_slice(b"urn:membership:");
+            if groups > 1 {
+                spelling[16..18].copy_from_slice(format!("{:02}", i / count).as_bytes());
+            }
+            mark(&mut spelling, i % count);
+            let name = Datatype::new(String::from_utf8(spelling).unwrap());
+            let alias = Datatype::new(format!("urn:alias:{i:04}"));
+            definitions.push((name.clone(), Arc::clone(&boolean)));
+            definitions.push((alias.clone(), Arc::new(super::R::Datatype(name))));
+            aliases.push(super::R::Datatype(alias));
+        }
+        let definitions = super::Defs::new(definitions.into_iter().collect());
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        for probe in 0..3 {
+            let s = scratch(&meter, &limits);
+            let mut cache = super::DataRangeCache::new(definitions.clone(), &s).unwrap();
+            for j in 0..aliases.len() {
+                let i = match probe {
+                    0 => j,
+                    1 => aliases.len() - j - 1,
+                    _ => j * 977 % aliases.len(),
+                };
+                let rid = cache
+                    .compile_checked(&aliases[i], &s)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{groups} × {count} × {width}, order {probe}, alias {j}, {} work units: {err:?}",
+                            s.work.get()
+                        )
+                    })
+                    .unwrap();
+                assert!(
+                    cache
+                        .contains_checked(rid, &super::DVal::Bool(true), &s)
+                        .unwrap()
+                );
+            }
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_sparse_lookups_in_a_wide_group_leave_unused_tails_unread() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let mut definitions = Vec::new();
+        let mut probes = Vec::new();
+        for i in 0..80 {
+            let mut bytes = vec![b'A'; 512 << 10];
+            bytes[..15].copy_from_slice(b"urn:membership:");
+            bytes[64 + i] = b'C';
+            let name = Datatype::new(String::from_utf8(bytes).unwrap());
+            if i < 64 {
+                definitions.push((name.clone(), Arc::clone(&boolean)));
+            }
+            if i % 16 == 0 || i >= 64 {
+                let alias = Datatype::new(format!("urn:alias:{i}"));
+                definitions.push((alias.clone(), Arc::new(super::R::Datatype(name))));
+                probes.push((super::R::Datatype(alias), i < 64));
+            }
+        }
+        let limits = Limits::default();
+        let meter = super::Meter::new(None);
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        for (probe, exists) in probes.iter().rev() {
+            let result = cache.compile_checked(probe, &s).unwrap();
+            assert_eq!(result.is_some(), *exists);
+            if let Some(rid) = result {
+                assert!(
+                    cache
+                        .contains_checked(rid, &super::DVal::Bool(true), &s)
+                        .unwrap()
+                );
+            }
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_colliding_long_definitions_share_one_work_budget() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let width = 256 << 10;
+        let mut definitions = Vec::new();
+        let mut aliases = Vec::new();
+        for i in 0..12u8 {
+            let mut spelling = vec![b'a'; width];
+            spelling[..15].copy_from_slice(b"urn:membership:");
+            spelling[width - 64] = b'b' + i;
+            let name = Datatype::new(String::from_utf8(spelling).unwrap());
+            let alias = Datatype::new(ex(&format!("alias-{i}")));
+            let literal = Literal::simple(format!("value-{i}"));
+            definitions.push((
+                name.clone(),
+                Arc::new(super::R::OneOf(BTreeSet::from([literal.clone()]))),
+            ));
+            definitions.push((alias.clone(), Arc::new(super::R::Datatype(name))));
+            aliases.push((super::R::Datatype(alias), literal));
+        }
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        for (alias, literal) in &aliases {
+            let rid = cache.compile_checked(alias, &s).unwrap().unwrap();
+            let value = super::dtval::of_literal(literal).unwrap();
+            assert!(cache.contains_checked(rid, &value, &s).unwrap());
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_lookup_leaves_unused_colliding_name_tails_unread() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let boolean = Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN)));
+        let alias = Datatype::new(ex("wanted"));
+        let mut definitions = Vec::new();
+        for i in 0..20 {
+            let mut spelling = vec![b'a'; 1 << 20];
+            spelling[..15].copy_from_slice(b"urn:membership:");
+            spelling[73] = b'b' + i;
+            let name = Datatype::new(String::from_utf8(spelling).unwrap());
+            if i == 11 {
+                definitions.push((alias.clone(), Arc::new(super::R::Datatype(name.clone()))));
+            }
+            definitions.push((name, Arc::clone(&boolean)));
+        }
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        let mut cache =
+            super::DataRangeCache::new(super::Defs::new(definitions.into_iter().collect()), &s)
+                .unwrap();
+        let rid = cache
+            .compile_checked(&super::R::Datatype(alias), &s)
+            .unwrap()
+            .unwrap();
+        assert!(
+            cache
+                .contains_checked(rid, &super::DVal::Bool(true), &s)
+                .unwrap()
+        );
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_unused_long_definitions_leave_work_for_queries() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let boolean = super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN));
+        let wanted = Datatype::new(ex("used"));
+        let unused = "a".repeat(6 << 20);
+        let defs = super::Defs::new(
+            (0..3)
+                .map(|i| {
+                    (
+                        Datatype::new(ex(&format!("{unused}{i}"))),
+                        Arc::new(boolean.clone()),
+                    )
+                })
+                .chain([(wanted.clone(), Arc::new(boolean.clone()))])
+                .collect(),
+        );
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        // Forward-chaining rounds share one Scratch, even though each builds new facts.
+        for definitions in [defs.clone(), defs] {
+            let mut cache = super::DataRangeCache::new(definitions, &s)
+                .expect("unused definition names should leave work for the rule round");
+            assert!(cache.compile_checked(&boolean, &s).unwrap().is_some());
+            let rid = cache
+                .compile_checked(&super::R::Datatype(wanted.clone()), &s)
+                .unwrap()
+                .unwrap();
+            assert!(
+                cache
+                    .contains_checked(rid, &super::DVal::Bool(true), &s)
+                    .unwrap()
+            );
+            drop(cache);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    fn swrl_large_rational() -> super::DVal {
+        let denominator = num_bigint::BigInt::from(1) << 12_000usize;
+        super::dtval::of_literal(&Literal::typed(
+            format!("1/{denominator}"),
+            crate::vocab::OWL_RATIONAL,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn swrl_warm_unrestricted_rationals_do_not_exhaust_work() {
+        use crate::model::Datatype;
+
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        let mut cache = super::DataRangeCache::new(Default::default(), &s).unwrap();
+        let value = swrl_large_rational();
+        let ids = [
+            crate::vocab::RDFS_LITERAL,
+            crate::vocab::OWL_REAL,
+            crate::vocab::OWL_RATIONAL,
+        ]
+        .map(|iri| {
+            cache
+                .compile(&super::R::Datatype(Datatype::new(iri)), &s)
+                .unwrap()
+                .unwrap()
+        });
+        let s = scratch(&meter, &limits);
+        for rid in ids.into_iter().cycle().take(4) {
+            assert!(cache.contains_checked(rid, &value, &s).unwrap());
+        }
+    }
+
+    #[test]
+    fn swrl_warm_unrestricted_rationals_need_no_scratch() {
+        use crate::model::Datatype;
+        use std::cell::Cell;
+
+        let cap = Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        let mut cache = super::DataRangeCache::new(Default::default(), &s).unwrap();
+        let value = swrl_large_rational();
+        let ids = [
+            crate::vocab::RDFS_LITERAL,
+            crate::vocab::OWL_REAL,
+            crate::vocab::OWL_RATIONAL,
+        ]
+        .map(|iri| {
+            cache
+                .compile(&super::R::Datatype(Datatype::new(iri)), &s)
+                .unwrap()
+                .unwrap()
+        });
+        let decimal = cache
+            .compile(
+                &super::R::Datatype(Datatype::new(format!("{}decimal", crate::vocab::XSD))),
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+        let baseline = meter.live();
+        cap.set(baseline);
+        for rid in ids {
+            let (result, allocated) = super::a1_probe_alloc::measure(|| {
+                cache.contains_checked(rid, &value, &scratch(&meter, &limits))
+            });
+            assert!(result.unwrap());
+            assert_eq!(allocated.alloc_events + allocated.realloc_events, 0);
+        }
+        assert!(matches!(
+            cache.contains_checked(decimal, &value, &scratch(&meter, &limits)),
+            Err(super::WorkStop::Error(super::Error::Memory { .. }))
+        ));
+        assert_eq!(meter.live(), baseline);
+        cap.set(usize::MAX);
+        let s = scratch(&meter, &limits);
+        s.work.set(super::SWRL_WORK_BUDGET - (1 << 20));
+        assert!(matches!(
+            cache.contains_checked(decimal, &value, &s),
+            Err(super::WorkStop::Declined)
+        ));
+        assert_eq!(meter.live(), baseline);
+        let s = scratch(&meter, &limits);
+        assert!(cache.contains_checked(decimal, &value, &s).unwrap());
+        let third =
+            super::dtval::of_literal(&Literal::typed("1/3", crate::vocab::OWL_RATIONAL)).unwrap();
+        assert!(!cache.contains_checked(decimal, &third, &s).unwrap());
+        assert_eq!(meter.live(), baseline);
+    }
+
+    #[test]
+    fn swrl_named_definition_retries_keep_completed_native_credit() {
+        use crate::model::Datatype;
+        use std::{cell::Cell, sync::Arc};
+
+        let first = Datatype::new(ex("aChild"));
+        let later = Datatype::new(ex("zChild"));
+        let parent = Datatype::new(ex(&"p".repeat(256 << 10)));
+        let boolean = super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN));
+        let spelling = "x".repeat(32 << 10);
+        let parent_range = super::R::Datatype(parent.clone());
+        let defs = super::Defs::new(
+            [
+                (first.clone(), Arc::new(boolean)),
+                (
+                    later.clone(),
+                    Arc::new(super::R::OneOf(BTreeSet::from([Literal::simple(
+                        &spelling,
+                    )]))),
+                ),
+                (
+                    parent,
+                    Arc::new(super::R::UnionOf(
+                        [first.clone(), later]
+                            .into_iter()
+                            .map(super::R::Datatype)
+                            .collect(),
+                    )),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let cap = Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache = super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap();
+        let baseline = meter.live();
+        let original_forms = cache.ranges.bytes();
+
+        cap.set(baseline + (16 << 10));
+        assert!(matches!(
+            cache.compile(&parent_range, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        let child_forms = cache.ranges.bytes();
+        assert!(child_forms > original_forms);
+        assert!(cache.memo.is_empty());
+        assert_eq!(meter.live(), baseline + child_forms - original_forms);
+        assert!(
+            cache
+                .compile(&super::R::Datatype(first), &scratch(&meter, &limits))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.ranges.bytes(), child_forms);
+
+        let with_child_key = meter.live();
+        cap.set(with_child_key + (192 << 10));
+        assert!(matches!(
+            cache.compile(&parent_range, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        let parent_forms = cache.ranges.bytes();
+        assert!(parent_forms > child_forms);
+        assert_eq!(cache.memo.len(), 1);
+        assert_eq!(meter.live(), with_child_key + parent_forms - child_forms);
+
+        cap.set(usize::MAX);
+        let rid = cache
+            .compile(&parent_range, &scratch(&meter, &limits))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache.ranges.bytes(), parent_forms);
+        assert!(cache.ranges.contains(rid, &super::DVal::Bool(true)));
+        assert!(cache.ranges.contains(rid, &super::DVal::Str(spelling)));
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_cold_boolean_meet_keeps_retained_capacity_on_later_refusal() {
+        use crate::model::{Datatype, FacetRestriction, iri};
+
+        let decimal = |number: usize| {
+            let value = Literal::typed(
+                format!("{number}.5"),
+                &format!("{}decimal", crate::vocab::XSD),
+            );
+            super::R::DatatypeRestriction(
+                Datatype::new(format!("{}decimal", crate::vocab::XSD)),
+                ["minInclusive", "maxInclusive"]
+                    .into_iter()
+                    .map(|facet| FacetRestriction {
+                        facet: iri(format!("{}{facet}", crate::vocab::XSD)),
+                        value: value.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        let boolean = super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN));
+        let union = super::R::UnionOf(
+            std::iter::once(boolean.clone())
+                .chain((0..24).map(|i| decimal(2 * i)))
+                .collect(),
+        );
+        let name = Datatype::new(ex("booleanMeet"));
+        let range = super::R::Datatype(name.clone());
+        let definitions = super::Defs::new(
+            [(
+                name,
+                std::sync::Arc::new(super::R::IntersectionOf(
+                    [boolean, union].into_iter().collect(),
+                )),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let cap = std::cell::Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache = super::DataRangeCache::new(definitions, &scratch(&meter, &limits)).unwrap();
+        let native_before = cache.ranges.bytes();
+        let cache_before = meter.live();
+        let rid = cache
+            .compile(&range, &scratch(&meter, &limits))
+            .unwrap()
+            .unwrap();
+        assert!(cache.ranges.contains(rid, &super::DVal::Bool(true)));
+        let retained = cache.ranges.bytes();
+        let charged = meter.live();
+        assert!(charged >= cache_before + retained - native_before);
+
+        let later = super::R::OneOf(BTreeSet::from([Literal::simple("x".repeat(1 << 20))]));
+        cap.set(meter.peak());
+        assert!(matches!(
+            cache.compile(&later, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(cache.ranges.bytes(), retained);
+        assert_eq!(meter.live(), charged);
+        assert!(cache.ranges.contains(rid, &super::DVal::Bool(true)));
+
+        cap.set(usize::MAX);
+        assert!(
+            cache
+                .compile(&later, &scratch(&meter, &limits))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            cache.compile(&range, &scratch(&meter, &limits)).unwrap(),
+            Some(rid)
+        );
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_nested_definition_lookup_stops_and_retries() {
+        use crate::model::Datatype;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let name = Datatype::new(ex("outer"));
+        let next = Datatype::new(ex("next"));
+        let inner = Datatype::new(ex(&"a".repeat(6 << 20)));
+        let boolean = super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN));
+        let long_reference = super::R::Datatype(inner.clone());
+        let mut definitions = vec![
+            (name.clone(), Arc::new(long_reference.clone())),
+            (next.clone(), Arc::new(long_reference)),
+            (inner, Arc::new(boolean)),
+        ];
+        for i in 0..64 {
+            definitions.push((
+                Datatype::new(ex(&format!("sibling-{i:02}"))),
+                Arc::new(super::R::Datatype(Datatype::new(crate::vocab::XSD_BOOLEAN))),
+            ));
+        }
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let mut cache = super::DataRangeCache::new(
+            super::Defs::new(definitions.into_iter().collect()),
+            &scratch(&meter, &limits),
+        )
+        .unwrap();
+
+        let outer = super::R::Datatype(name);
+        let s = scratch(&meter, &limits);
+        s.work.set(super::SWRL_WORK_BUDGET - (3 << 20));
+        let baseline = meter.live();
+        assert!(matches!(
+            cache.compile_checked(&outer, &s),
+            Err(super::WorkStop::Declined)
+        ));
+        assert!(cache.memo.is_empty());
+        assert_eq!(meter.live(), baseline);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let cancel = Limits {
+            // Stop while comparing the full name in its digest bucket.
+            cancelled: Some(Arc::new(move || count.fetch_add(1, Relaxed) == 3500)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            cache.compile(&outer, &scratch(&meter, &cancel)),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(calls.load(Relaxed), 3501);
+        assert!(cache.memo.is_empty());
+        assert_eq!(meter.live(), baseline);
+
+        let s = scratch(&meter, &limits);
+        let rid = cache.compile(&outer, &s).unwrap().unwrap();
+        assert!(cache.ranges.contains(rid, &super::DVal::Bool(true)));
+        // Populate more entries than the original memo's first growth boundary.
+        for i in 0..64 {
+            let sibling = super::R::Datatype(Datatype::new(ex(&format!("sibling-{i:02}"))));
+            assert!(cache.compile(&sibling, &s).unwrap().is_some());
+        }
+        let baseline = meter.live();
+        let forms = cache.ranges.bytes();
+        let s = scratch(&meter, &limits);
+        s.work.set(super::SWRL_WORK_BUDGET - (3 << 20));
+        let next = super::R::Datatype(next);
+        assert!(matches!(
+            cache.compile_checked(&next, &s),
+            Err(super::WorkStop::Declined)
+        ));
+        assert_eq!(meter.live(), baseline);
+        assert_eq!(
+            cache.compile(&next, &scratch(&meter, &limits)).unwrap(),
+            Some(rid)
+        );
+        assert_eq!(cache.ranges.bytes(), forms);
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_cold_named_decimal_meet_retries_after_exact_work_decline() {
+        use crate::model::Datatype;
+        use std::sync::Arc;
+
+        let denominator = num_bigint::BigInt::from(1) << 12_000usize;
+        let literals = [1, 3]
+            .map(|n| Literal::typed(format!("{n}/{denominator}"), crate::vocab::OWL_RATIONAL));
+        let points_name = Datatype::new(ex("rationalPoints"));
+        let points = super::R::Datatype(points_name.clone());
+        let name = Datatype::new(ex("decimalMeet"));
+        let range = super::R::Datatype(name.clone());
+        let defs = super::Defs::new(
+            [
+                (
+                    points_name,
+                    Arc::new(super::R::OneOf(BTreeSet::from(literals.clone()))),
+                ),
+                (
+                    name,
+                    Arc::new(super::R::IntersectionOf(
+                        [
+                            super::R::Datatype(Datatype::new(format!(
+                                "{}decimal",
+                                crate::vocab::XSD
+                            ))),
+                            points.clone(),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = scratch(&meter, &limits);
+        let mut cache = super::DataRangeCache::new(defs, &s).unwrap();
+        cache.compile(&points, &s).unwrap().unwrap();
+        let baseline = meter.live();
+        let forms = cache.ranges.bytes();
+        let s = scratch(&meter, &limits);
+        s.work.set(super::SWRL_WORK_BUDGET - (6 << 20));
+        assert!(matches!(
+            cache.compile_checked(&range, &s),
+            Err(super::WorkStop::Declined)
+        ));
+        assert_eq!(cache.memo.len(), 1);
+        assert_eq!(meter.live(), baseline + cache.ranges.bytes() - forms);
+        let s = scratch(&meter, &limits);
+        let rid = cache.compile(&range, &s).unwrap().unwrap();
+        for literal in &literals {
+            let value = super::dtval::of_literal(literal).unwrap();
+            assert!(cache.contains_checked(rid, &value, &s).unwrap());
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_warm_exact_exception_search_admits_and_charges_comparisons() {
+        let cap = std::cell::Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache =
+            super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap();
+        let points = super::R::OneOf(
+            (0..256)
+                .map(|i| Literal::typed(format!("{}/3", 3 * i + 1), crate::vocab::OWL_RATIONAL))
+                .collect(),
+        );
+        let miss =
+            super::dtval::of_literal(&Literal::typed("537/5", crate::vocab::OWL_RATIONAL)).unwrap();
+        for (range, expected) in [
+            (points.clone(), false),
+            (super::R::ComplementOf(Box::new(points)), true),
+        ] {
+            let rid = cache
+                .compile(&range, &scratch(&meter, &limits))
+                .unwrap()
+                .unwrap();
+            let baseline = meter.live();
+            cap.set(baseline);
+            let (result, allocated) = super::a1_probe_alloc::measure(|| {
+                cache.contains_checked(rid, &miss, &scratch(&meter, &limits))
+            });
+            assert!(matches!(
+                result,
+                Err(super::WorkStop::Error(super::Error::Memory { .. }))
+            ));
+            assert_eq!(allocated.alloc_events, 0);
+            assert_eq!(allocated.realloc_events, 0);
+            assert_eq!(meter.live(), baseline);
+
+            cap.set(usize::MAX);
+            let s = scratch(&meter, &limits);
+            s.work.set(super::SWRL_WORK_BUDGET - 1);
+            assert!(matches!(
+                cache.contains_checked(rid, &miss, &s),
+                Err(super::WorkStop::Declined)
+            ));
+            assert_eq!(meter.live(), baseline);
+            let s = scratch(&meter, &limits);
+            assert_eq!(cache.contains_checked(rid, &miss, &s).unwrap(), expected);
+            assert!((16..96).contains(&s.work.get()), "work {}", s.work.get());
+            assert_eq!(meter.live(), baseline);
+        }
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_cold_oversized_exact_point_declines_under_cap() {
+        use crate::model::Datatype;
+
+        let name = Datatype::new(ex("oversizedInteger"));
+        let integer = Literal::typed("1".repeat(64 << 10), crate::vocab::XSD_INTEGER);
+        let defs = super::Defs::new(
+            [(
+                name.clone(),
+                std::sync::Arc::new(super::R::OneOf(BTreeSet::from([integer]))),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let cap = std::cell::Cell::new(usize::MAX);
+        let admit = |bytes| bytes <= cap.get();
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache = super::DataRangeCache::new(defs, &scratch(&meter, &limits)).unwrap();
+        cap.set(meter.live() + (8 << 10));
+        let range = super::R::Datatype(name);
+        assert_eq!(
+            cache.compile(&range, &scratch(&meter, &limits)).unwrap(),
+            None
+        );
+        assert!(meter.live() <= cap.get());
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_declined_decoder_does_not_reserve_input() {
+        use crate::model::{Datatype, Iri};
+        let cap = 8 << 10;
+        let admit = |bytes| bytes <= cap;
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        };
+        let cache = std::cell::RefCell::new(
+            super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap(),
+        );
+        let baseline = meter.live();
+        let dt = format!("{}integer", crate::vocab::XSD);
+        let range = super::R::Datatype(Datatype::new(&dt));
+        let equal = Iri::new(format!("{}equal", crate::vocab::SWRLB)).unwrap();
+        let binding = super::Binding::default();
+        for lit in [
+            Literal::typed("1".repeat(64 << 10), &dt),
+            Literal::typed(
+                "1".repeat(64 << 10),
+                &format!("{}dateTime", crate::vocab::XSD),
+            ),
+            Literal::typed("1", &format!("http://example.org/{}", "a".repeat(64 << 10))),
+            Literal::typed("a".repeat(64 << 10), crate::vocab::RDF_PLAIN_LITERAL),
+            Literal::simple(format!("{}\u{1}", "a".repeat(64 << 10))),
+        ] {
+            let s = scratch(&meter, &limits);
+            let args = [lit.clone().into(), Literal::simple("short").into()];
+            let (result, grant) = super::eval_builtin(&equal, &args, &binding, &s)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, builtins::EvalResult::Unknown));
+            drop(grant);
+            assert_eq!(meter.live(), baseline);
+            assert_eq!(
+                builtins::eval_data_range(&range, &lit, &cache, &s).unwrap(),
+                None
+            );
+            assert_eq!(meter.live(), baseline);
+        }
+        let hex = Literal::typed(
+            "ab".repeat(64 << 10),
+            &format!("{}hexBinary", crate::vocab::XSD),
+        );
+        assert!(matches!(
+            builtins::eval_data_range(&range, &hex, &cache, &scratch(&meter, &limits)),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(meter.live(), baseline);
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_memo_collision_and_cold_key_refusal_release_grants() {
+        use crate::model::Datatype;
+        use std::cell::Cell;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let cap = Cell::new(usize::MAX);
+        let interrupt_copy = Cell::new(false);
+        let admitted = Arc::new(AtomicBool::new(false));
+        let admit = |bytes| {
+            if bytes > cap.get() {
+                return false;
+            }
+            if interrupt_copy.get() {
+                admitted.store(true, Ordering::Relaxed);
+            }
+            true
+        };
+        let meter = super::Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let mut cache =
+            super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap();
+        let positive = super::R::Datatype(Datatype::new(crate::vocab::XSD_STRING));
+        let negative = super::R::Datatype(Datatype::new(ex("unrecognized")));
+        let digest = |range| {
+            super::dtcheck::range::memo_key_checked(range, &mut |_| Ok::<_, ()>(()))
+                .unwrap()
+                .hash
+        };
+        // Install an opposite answer under each digest. Only the structural key can match.
+        let s = scratch(&meter, &limits);
+        cache
+            .memoize(digest(&positive), &negative, None, &s)
+            .unwrap_or_else(|_| panic!("could not seed negative key"));
+        cache
+            .memoize(digest(&negative), &positive, Some(super::Ranges::FULL), &s)
+            .unwrap_or_else(|_| panic!("could not seed positive key"));
+        let id = cache.compile(&positive, &s).unwrap().unwrap();
+        assert_ne!(id, super::Ranges::FULL);
+        assert!(cache.compile(&negative, &s).unwrap().is_none());
+        let baseline = meter.live();
+        for _ in 0..2 {
+            assert_eq!(cache.compile(&positive, &s).unwrap(), Some(id));
+            assert_eq!(cache.compile(&negative, &s).unwrap(), None);
+            assert_eq!(meter.live(), baseline);
+        }
+        // The unknown name needs no native form. Copying its negative memo key
+        // requires the spelling plus the admission already held by these entries.
+        let wide = super::R::Datatype(Datatype::new(ex(&"x".repeat(64 << 10))));
+        cap.set(baseline + 8192);
+        assert!(matches!(
+            cache.compile(&wide, &s),
+            Err(super::Error::Memory { .. })
+        ));
+        assert!(!cache.memo.contains_key(&digest(&wide)));
+        assert_eq!(meter.live(), baseline);
+        cap.set(usize::MAX);
+        interrupt_copy.set(true);
+        let cancelled = Limits {
+            cancelled: Some(Arc::new({
+                let admitted = Arc::clone(&admitted);
+                move || admitted.load(Ordering::Relaxed)
+            })),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            cache.compile(&wide, &scratch(&meter, &cancelled)),
+            Err(super::Error::Cancelled)
+        ));
+        assert!(admitted.load(Ordering::Relaxed));
+        assert!(!cache.memo.contains_key(&digest(&wide)));
+        assert_eq!(meter.live(), baseline);
+        interrupt_copy.set(false);
+        let fresh = scratch(&meter, &limits);
+        assert_eq!(cache.compile(&wide, &fresh).unwrap(), None);
+        let with_key = meter.live();
+        assert!(with_key > baseline);
+        assert_eq!(cache.compile(&wide, &fresh).unwrap(), None);
+        assert_eq!(meter.live(), with_key);
+        drop(cache);
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_warm_range_membership_polls_and_releases() {
+        use crate::model::Datatype;
+        use std::cell::RefCell;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let chunks = 8;
+        let prefix = "a".repeat(chunks * super::RANGE_POLL_STEP - 1);
+        let exact = format!("{prefix}b");
+        let near = format!("{prefix}c");
+        let point = super::R::OneOf(BTreeSet::from([Literal::simple(&exact)]));
+        let datatype = super::R::Datatype(Datatype::new(crate::vocab::XSD_STRING));
+        let cancel_at = |invocation| {
+            let polls = AtomicUsize::new(0);
+            Limits {
+                cancelled: Some(Arc::new(move || {
+                    polls.fetch_add(1, Ordering::Relaxed) + 1 == invocation
+                })),
+                ..Limits::default()
+            }
+        };
+
+        {
+            let cache = RefCell::new(
+                super::DataRangeCache::new(Default::default(), &scratch(&meter, &limits)).unwrap(),
+            );
+            cache
+                .borrow_mut()
+                .compile(&datatype, &scratch(&meter, &limits))
+                .unwrap()
+                .unwrap();
+            let baseline = meter.live();
+            let literal = Literal::simple(&near);
+            let cancel = cancel_at(2 * chunks);
+            assert!(matches!(
+                builtins::eval_data_range(&datatype, &literal, &cache, &scratch(&meter, &cancel)),
+                Err(super::Error::Cancelled)
+            ));
+            assert_eq!(meter.live(), baseline);
+            assert_eq!(
+                builtins::eval_data_range(&datatype, &literal, &cache, &scratch(&meter, &limits))
+                    .unwrap(),
+                Some(true)
+            );
+            assert_eq!(meter.live(), baseline);
+
+            let rid = cache
+                .borrow_mut()
+                .compile(&point, &scratch(&meter, &limits))
+                .unwrap()
+                .unwrap();
+            let baseline = meter.live();
+            let cancel = cancel_at(2);
+            let s = scratch(&meter, &cancel);
+            let near_val = super::DVal::Str(near);
+            let exact_val = super::DVal::Str(exact);
+            assert!(matches!(
+                super::work_result(cache.borrow().contains_checked(rid, &near_val, &s)),
+                Err(super::Error::Cancelled)
+            ));
+            assert_eq!(meter.live(), baseline);
+            let s = scratch(&meter, &limits);
+            let cache_ref = cache.borrow();
+            for (value, expected) in [(&near_val, false), (&exact_val, true)] {
+                assert_eq!(
+                    super::work_result(cache_ref.contains_checked(rid, value, &s)).unwrap(),
+                    Some(expected)
+                );
+            }
+            drop(cache_ref);
+            assert_eq!(meter.live(), baseline);
+
+            let cancel = cancel_at(2);
+            assert!(matches!(
+                cache
+                    .borrow_mut()
+                    .compile(&point, &scratch(&meter, &cancel)),
+                Err(super::Error::Cancelled)
+            ));
+            assert_eq!(meter.live(), baseline);
+            assert_eq!(
+                cache
+                    .borrow_mut()
+                    .compile(&point, &scratch(&meter, &limits))
+                    .unwrap(),
+                Some(rid)
+            );
+            assert_eq!(meter.live(), baseline);
+
+            let wide = super::R::IntersectionOf(
+                (0..2 * super::RANGE_POLL_STEP)
+                    .map(|i| super::R::Datatype(Datatype::new(ex(&format!("unsupported{i}")))))
+                    .collect(),
+            );
+            assert!(
+                cache
+                    .borrow_mut()
+                    .compile(&wide, &scratch(&meter, &limits))
+                    .unwrap()
+                    .is_none()
+            );
+            let baseline = meter.live();
+            let cancel = cancel_at(3);
+            assert!(matches!(
+                cache.borrow_mut().compile(&wide, &scratch(&meter, &cancel)),
+                Err(super::Error::Cancelled)
+            ));
+            assert_eq!(meter.live(), baseline);
+            assert!(
+                cache
+                    .borrow_mut()
+                    .compile(&wide, &scratch(&meter, &limits))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(meter.live(), baseline);
+        }
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_long_contains_under_cap() {
+        use crate::model::{Iri, SwrlDArg};
+        const MIB: usize = 1 << 20;
+        let cap = |bytes| bytes <= 4 * MIB;
+        let meter = super::Meter::new(Some(&cap));
+        let limits = Limits {
+            max_memory: Some(4 * MIB),
+            ..Limits::default()
+        };
+        let binding = super::Binding::default();
+        let contains = Iri::new(format!("{}contains", crate::vocab::SWRLB)).unwrap();
+        let haystack = SwrlDArg::Literal(Literal::simple("a".repeat(2 * MIB)));
+        for (needle, expected) in [
+            ("a".repeat(MIB), true),
+            (format!("{}b", "a".repeat(MIB - 1)), false),
+            (String::new(), true),
+            ("a".repeat(2 * MIB + 1), false),
+        ] {
+            let s = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            };
+            let args = [haystack.clone(), Literal::simple(needle).into()];
+            let (result, grant) = super::eval_builtin(&contains, &args, &binding, &s)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                (result, expected),
+                (builtins::EvalResult::True, true) | (builtins::EvalResult::False, false)
+            ));
+            drop(grant);
+            assert_eq!(meter.live(), 0);
+        }
+        assert!(meter.peak() < 64 << 10);
+    }
+
+    #[test]
+    fn swrl_wide_intersections_poll_and_spend_during_construction() {
+        use crate::model::{Datatype, DlSafeRule, SwrlAtom, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let width = 2 * super::RANGE_POLL_STEP;
+        let x = SwrlVariable::new(ex("x"));
+        let v = SwrlVariable::new(ex("v"));
+        let source = SwrlAtom::DataPropertyAtom(
+            DataProperty::new(ex("p")),
+            x.clone().into(),
+            v.clone().into(),
+        );
+        let head = SwrlAtom::ClassAtom(super::C::Class(cls("D")), x.into());
+        let ranges: BTreeSet<_> = (0..width)
+            .map(|i| super::R::Datatype(Datatype::new(ex(&format!("range{i}")))))
+            .collect();
+        let mut flat_body = vec![source.clone()];
+        flat_body.extend(
+            ranges
+                .iter()
+                .map(|range| SwrlAtom::DataRangeAtom(range.clone(), v.clone().into())),
+        );
+        let flat_rule = DlSafeRule::new(flat_body, vec![head.clone()]);
+        let wide_rule = DlSafeRule::new(
+            vec![
+                source,
+                SwrlAtom::DataRangeAtom(super::R::IntersectionOf(ranges.clone()), v.into()),
+            ],
+            vec![head],
+        );
+        let meter = super::Meter::new(None);
+        let polls = AtomicUsize::new(0);
+        let limits = Limits {
+            // The body scans cross two work boundaries. Cancel inside construction.
+            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 2)),
+            ..Limits::default()
+        };
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::rollup_rules(&[&flat_rule], None, &s),
+            Err(super::Error::Cancelled)
+        ));
+        assert!(s.work.get() > width + 1);
+        assert_eq!(meter.live(), 0);
+
+        let limits = Limits {
+            cancelled: Some(Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        {
+            let mut held = super::Held::new(&meter);
+            assert!(matches!(
+                super::fold_unary_data_vars(&wide_rule, &mut held, &s),
+                Err(super::Error::Cancelled)
+            ));
+        }
+        assert_eq!(meter.live(), 0);
+        let classes = super::C::ObjectIntersectionOf(
+            (0..width)
+                .map(|i| super::C::Class(cls(&format!("Class{i}"))))
+                .collect(),
+        );
+        {
+            let mut held = super::Held::new(&meter);
+            held.grow(dl_reduce::ce_retained_bytes(&classes), &limits)
+                .unwrap();
+            assert!(matches!(
+                super::work_result(super::intersect_ces(vec![classes], &mut held, &s)),
+                Err(super::Error::Cancelled)
+            ));
+        }
+        assert_eq!(meter.live(), 0);
+
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: std::cell::Cell::new(super::SWRL_WORK_BUDGET - width - 32),
+        };
+        assert!(
+            super::rollup_rules(&[&flat_rule], None, &s)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(meter.live(), 0);
+
+        let s = super::Scratch {
+            work: Default::default(),
+            ..s
+        };
+        let (out, held) = super::rollup_rules(&[&flat_rule], None, &s)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &out[0],
+            K::SubClassOf(super::C::DataSomeValuesFrom(_, super::R::IntersectionOf(actual)), _)
+                if actual == &ranges
+        ));
+        drop((out, held));
+        assert_eq!(meter.live(), 0);
+
+        let mut held = super::Held::new(&meter);
+        let out = super::fold_unary_data_vars(&wide_rule, &mut held, &s)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            out.as_slice(),
+            [super::FoldedBodyAtom::DataExists(_, _, super::R::IntersectionOf(actual))]
+                if actual == &ranges
+        ));
+        drop((out, held));
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_long_predicates_poll_and_preserve_unicode() {
+        use crate::model::{Iri, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let meter = super::Meter::new(None);
+        let binding = super::Binding::default();
+        let builtin = |name: &str| Iri::new(format!("{}{name}", crate::vocab::SWRLB)).unwrap();
+        let contains = builtin("contains");
+        let args = [
+            Literal::simple("a".repeat(8 << 20)).into(),
+            Literal::simple("b").into(),
+        ];
+        // Cancel during XML validation and again inside the subsequent search.
+        for cancel_after in [1, (8 << 20) / super::RANGE_POLL_STEP] {
+            let polls = AtomicUsize::new(0);
+            let limits = Limits {
+                cancelled: Some(Arc::new(move || {
+                    polls.fetch_add(1, Ordering::Relaxed) >= cancel_after
+                })),
+                ..Limits::default()
+            };
+            let s = super::Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Default::default(),
+            };
+            assert!(matches!(
+                super::eval_builtin(&contains, &args, &binding, &s),
+                Err(super::Error::Cancelled)
+            ));
+            assert_eq!(meter.live(), 0);
+        }
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let marks = "\u{301}".repeat(super::RANGE_POLL_STEP + 1);
+        let text = format!("A{marks}Σ{marks}終 AΣ{marks}Β ΣΣ. İß 🌍");
+        for (op, expected) in [
+            ("lowerCase", text.to_lowercase()),
+            ("upperCase", text.to_uppercase()),
+        ] {
+            let args = [
+                SwrlVariable::new(ex("out")).into(),
+                Literal::simple(text.clone()).into(),
+            ];
+            let (result, held) = super::eval_builtin(&builtin(op), &args, &binding, &s)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(&result, builtins::EvalResult::BindFirst(l) if l.value() == expected));
+            drop((result, held));
+            assert_eq!(meter.live(), 0);
+        }
+        for (op, pattern, expected) in [
+            ("contains", format!("{marks}Β"), true),
+            ("contains", format!("{marks}ΣΣ"), false),
+            ("containsIgnoreCase", "i\u{307}ß".to_owned(), true),
+            ("stringEqualIgnoreCase", text.to_lowercase(), true),
+            ("startsWith", format!("A{marks}"), true),
+            ("endsWith", "🌍".to_owned(), true),
+        ] {
+            let args = [
+                Literal::simple(text.clone()).into(),
+                Literal::simple(pattern).into(),
+            ];
+            let (result, held) = super::eval_builtin(&builtin(op), &args, &binding, &s)
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(
+                    (result, expected),
+                    (builtins::EvalResult::True, true) | (builtins::EvalResult::False, false)
+                ),
+                "{op}"
+            );
+            drop(held);
+            assert_eq!(meter.live(), 0);
+        }
+    }
+
+    #[test]
+    fn swrl_reverse_bindings_poll_during_preparation() {
+        use crate::model::{DlSafeRule, Iri, SwrlAtom, SwrlDArg, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let concat = Iri::new(format!("{}stringConcat", crate::vocab::SWRLB)).unwrap();
+        let var = |i: usize| SwrlDArg::Variable(SwrlVariable::new(ex(&format!("v{i}"))));
+        let count = 2 * super::RANGE_POLL_STEP;
+        let mut rule = DlSafeRule::new(
+            (0..count)
+                .rev()
+                .map(|i| {
+                    let input = if i == 0 {
+                        Literal::simple("x").into()
+                    } else {
+                        var(i - 1)
+                    };
+                    SwrlAtom::BuiltInAtom(concat.clone(), vec![var(i), input])
+                })
+                .collect(),
+            vec![],
+        );
+        let meter = super::Meter::new(None);
+        let polls = AtomicUsize::new(0);
+        // Each body atom and its input spend one unit. Poll five is in propagation.
+        let cancelled = Limits {
+            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 4)),
+            ..Limits::default()
+        };
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &cancelled,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::rule_support(&rule, &s),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(meter.live(), 0);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(super::rule_support(&rule, &s).unwrap().is_some());
+        assert!(s.work.get() <= 8 * count);
+        assert_eq!(meter.live(), 0);
+        let admit = |bytes| bytes <= 1024;
+        let limited = super::Meter::new(Some(&admit));
+        let small = super::Scratch {
+            meter: &limited,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::rule_support(&rule, &small),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(limited.live(), 0);
+        // A cycle with no seed cannot bind any of its variables.
+        *rule.body.last_mut().unwrap() =
+            SwrlAtom::BuiltInAtom(concat.clone(), vec![var(0), var(count - 1)]);
+        assert!(super::rule_support(&rule, &s).unwrap().is_none());
+        rule.body.push(SwrlAtom::BuiltInAtom(
+            concat.clone(),
+            vec![var(0), Literal::simple("x").into()],
+        ));
+        rule.body.push(SwrlAtom::BuiltInAtom(
+            concat,
+            vec![var(count), var(0), var(0)],
+        ));
+        assert!(super::rule_support(&rule, &s).unwrap().is_some());
+        rule.body.push(SwrlAtom::ClassAtom(
+            super::C::Class(cls("C")),
+            SwrlVariable::new(ex("v0")).into(),
+        ));
+        assert!(super::rule_support(&rule, &s).unwrap().is_none());
+        assert_eq!(meter.live(), 0);
+    }
+
+    #[test]
+    fn swrl_domain_preparation_polls_and_admits_variables() {
+        use crate::model::{DlSafeRule, SwrlAtom, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let polls = AtomicUsize::new(0);
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 1)),
+            ..Limits::default()
+        };
+        let meter = super::Meter::new(None);
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::all_domains(1, 4 * super::RANGE_POLL_STEP, &s),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(meter.live(), 0);
+        let rule = DlSafeRule::new(
+            (0..1024)
+                .map(|i| {
+                    SwrlAtom::ClassAtom(
+                        super::C::Class(cls("C")),
+                        SwrlVariable::new(ex(&format!("v{i}"))).into(),
+                    )
+                })
+                .collect(),
+            vec![],
+        );
+        let limits = Limits::default();
+        let cap = dl_reduce::btree_set_bytes::<&str>(rule.body.len());
+        let admit = |bytes| bytes <= cap;
+        let limited = super::Meter::new(Some(&admit));
+        let s = super::Scratch {
+            meter: &limited,
+            limits: &limits,
+            work: Default::default(),
+        };
+        assert!(matches!(
+            super::individual_variables(&rule, &s),
+            Err(super::Error::Memory { .. })
+        ));
+        assert_eq!(limited.peak(), cap);
+        assert_eq!(limited.live(), 0);
+    }
+
+    #[test]
+    fn swrl_priority_scan_polls_and_releases_frames() {
+        use crate::model::{DlSafeRule, SwrlAtom, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counter = polls.clone();
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed) >= 2
+            })),
+            ..Limits::default()
+        };
+        let meter = super::Meter::new(None);
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let inds = [NamedIndividual::new(ex("a"))];
+        let facts = super::Facts::build(&inds, &Saturation::new(), &[], &s)
+            .unwrap()
+            .unwrap();
+        let var = SwrlVariable::new(ex("x"));
+        let atom = SwrlAtom::ClassAtom(super::C::Class(cls("Missing")), var.into());
+        let rule = DlSafeRule::new(vec![atom; 2 * super::RANGE_POLL_STEP], vec![]);
+        let before = meter.live();
+        s.work.set(0);
+        polls.store(0, Ordering::Relaxed);
+        // Two polls build the index list, the third falls inside the first priority scan.
+        assert!(matches!(
+            super::eval_rule_forward(
+                &rule,
+                &facts,
+                &s,
+                &mut Vec::new(),
+                &mut super::Held::new(&meter),
+                10
+            ),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(meter.live(), before);
+    }
+
+    #[test]
+    fn swrl_string_chain_admission_and_release_in_both_stages() {
+        use crate::model::ObjectProperty;
+        use std::fmt::Write;
+        let mut body = String::from(r#"BuiltInAtom(swrlb:stringConcat Variable(:v1) "ab" "ab") "#);
+        for i in 2..=16 {
+            let prev = i - 1;
+            write!(body, "BuiltInAtom(swrlb:stringConcat Variable(:v{i}) Variable(:v{prev}) Variable(:v{prev})) ").unwrap();
+        }
+        // A tiny class head keeps the final assertion charge independent of the
+        // 128 KiB intermediate. A refusal must come from evaluation itself.
+        let doc = ofn_read::parse(&format!(
+            r#"
+            Prefix(:=<http://ex.org/>)
+            Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+            Prefix(swrlb:=<http://www.w3.org/2003/11/swrlb#>)
+            Ontology(DLSafeRule(Body({body}
+                BuiltInAtom(swrlb:stringLength "131072"^^xsd:integer Variable(:v16)))
+                Head(ClassAtom(:Hit :a))))"#
+        ))
+        .unwrap();
+        let K::DlSafeRule(rule) = &doc.axioms[0].kind else {
+            panic!()
+        };
+        assert!(rule.is_dl_safe());
+        let inds = [NamedIndividual::new(ex("a"))];
+        let aux = ObjectProperty::new(ex("aux"));
+        let limits = Limits::default();
+        let fact_meter = super::Meter::new(None);
+        let fact_s = super::Scratch {
+            meter: &fact_meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let facts = super::Facts::build(&inds, &Saturation::new(), &[], &fact_s)
+            .unwrap()
+            .unwrap();
+        for forward in [true, false] {
+            for cap in [32 << 10, 2 << 20] {
+                let admit = |bytes| bytes <= cap;
+                let meter = super::Meter::new(Some(&admit));
+                let s = super::Scratch {
+                    meter: &meter,
+                    limits: &limits,
+                    work: Default::default(),
+                };
+                let result = if forward {
+                    let mut out = Vec::new();
+                    let mut held = super::Held::new(&meter);
+                    super::eval_rule_forward(rule, &facts, &s, &mut out, &mut held, 10)
+                        .map(|ok| ok.then_some((out, held)))
+                } else {
+                    super::ground_rules_exact(&[rule], &facts, &aux, &s)
+                };
+                if cap < 131_072 {
+                    assert!(matches!(result, Err(super::Error::Memory { .. })));
+                    drop(result);
+                } else {
+                    let (out, held) = result.unwrap().expect("complete evaluation");
+                    assert_eq!(
+                        out,
+                        [K::ClassAssertion(
+                            super::C::Class(cls("Hit")),
+                            super::Individual::Named(inds[0].clone())
+                        )]
+                    );
+                    assert!(meter.peak() >= 2 * 131_072 - 4);
+                    assert_eq!(meter.live(), held.bytes);
+                    drop((out, held));
+                }
+                assert_eq!(meter.live(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn swrl_backtracking_rebinds_generated_data_heads() {
+        use crate::model::{Individual, ObjectProperty};
+        let doc = ofn_read::parse(
+            r#"
+            Prefix(:=<http://ex.org/>)
+            Prefix(swrlb:=<http://www.w3.org/2003/11/swrlb#>)
+            Ontology(
+                FunctionalDataProperty(:source)
+                DataPropertyAssertion(:source :a "  one ")
+                DataPropertyAssertion(:source :b "two  ")
+                DLSafeRule(Body(
+                    BuiltInAtom(swrlb:stringConcat Variable(:z) Variable(:y) "!")
+                    DataPropertyAtom(:source Variable(:x) Variable(:v))
+                    BuiltInAtom(swrlb:normalizeSpace Variable(:y) Variable(:v)))
+                    Head(DataPropertyAtom(:target Variable(:x) Variable(:z))))
+            )"#,
+        )
+        .unwrap();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        let rule = kinds
+            .iter()
+            .find_map(|k| match k {
+                K::DlSafeRule(rule) => Some(rule),
+                _ => None,
+            })
+            .unwrap();
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let inds = [NamedIndividual::new(ex("a")), NamedIndividual::new(ex("b"))];
+        let facts = super::Facts::build(&inds, &Saturation::new(), &kinds, &s)
+            .unwrap()
+            .unwrap();
+        let before = meter.live();
+        let expected = [("a", "one!"), ("b", "two!")].map(|(i, v)| {
+            K::DataPropertyAssertion(
+                DataProperty::new(ex("target")),
+                Individual::Named(NamedIndividual::new(ex(i))),
+                Literal::simple(v),
+            )
+        });
+        let mut held = super::Held::new(&meter);
+        let mut out = Vec::new();
+        assert!(super::eval_rule_forward(rule, &facts, &s, &mut out, &mut held, 10).unwrap());
+        out.sort();
+        assert_eq!(out, expected);
+        drop((out, held));
+        assert_eq!(meter.live(), before);
+
+        let aux = ObjectProperty::new(ex("aux"));
+        let (mut out, held) = super::ground_rules_exact(&[rule], &facts, &aux, &s)
+            .unwrap()
+            .unwrap();
+        out.sort();
+        assert_eq!(out, expected);
+        drop((out, held));
+        assert_eq!(meter.live(), before);
+    }
+
+    #[test]
+    fn swrl_string_buffers_keep_capacity_and_poll() {
+        use crate::model::{Iri, SwrlDArg, SwrlVariable};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let meter = super::Meter::new(None);
+        let limits = Limits::default();
+        let s = super::Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Default::default(),
+        };
+        let binding = super::Binding::default();
+        let out = SwrlDArg::Variable(SwrlVariable::new(ex("out")));
+        let text = format!("   β{}🌍  ", " \t".repeat(4096));
+        let input = SwrlDArg::Literal(Literal::simple(text.clone()));
+        let normalize = Iri::new(format!("{}normalizeSpace", crate::vocab::SWRLB)).unwrap();
+        let args = [out.clone(), input];
+        let (result, held) = super::eval_builtin(&normalize, &args, &binding, &s)
+            .unwrap()
+            .unwrap();
+        let builtins::EvalResult::BindFirst(lit) = result else {
+            panic!()
+        };
+        assert_eq!(lit.value(), "β 🌍");
+        assert!(meter.live() >= text.len());
+        drop((lit, held));
+        assert_eq!(meter.live(), 0);
+        let substring = Iri::new(format!("{}substring", crate::vocab::SWRLB)).unwrap();
+        let args = [
+            out,
+            Literal::simple("λ🌍終").into(),
+            Literal::typed("2", crate::vocab::XSD_INTEGER).into(),
+            Literal::typed("1", crate::vocab::XSD_INTEGER).into(),
+        ];
+        let (result, held) = super::eval_builtin(&substring, &args, &binding, &s)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&result, builtins::EvalResult::BindFirst(lit) if lit.value() == "🌍"));
+        drop((result, held));
+        assert_eq!(meter.live(), 0);
+
+        let polls = AtomicUsize::new(0);
+        let cancelled = Limits {
+            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= 3)),
+            ..Limits::default()
+        };
+        let s = super::Scratch {
+            limits: &cancelled,
+            ..s
+        };
+        let args = [args[0].clone(), Literal::simple(text).into()];
+        assert!(matches!(
+            super::eval_builtin(&normalize, &args, &binding, &s),
+            Err(super::Error::Cancelled)
+        ));
+        assert_eq!(meter.live(), 0);
     }
 
     #[test]

@@ -37,6 +37,8 @@
     sameAsMembers?: string[];
   };
   export type GEdge = {
+    /** Canonical named graph key, or null for a default graph statement. */
+    graph?: string | null;
     id: string;
     source: string;
     target: string;
@@ -1152,7 +1154,6 @@
     background: var(--text-2);
   }
   .vbadge:focus-visible {
-    outline: 2px solid var(--focus);
     outline-offset: 1px;
   }
   .empty-overlay {

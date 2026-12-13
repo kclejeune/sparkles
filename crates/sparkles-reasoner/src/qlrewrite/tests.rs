@@ -474,6 +474,106 @@ fn rewritten_patterns_read_the_named_input_graphs() {
     assert_eq!(branches(&r), vec![2]);
 }
 
+#[test]
+fn factored_graph_names_are_admitted_per_pattern_and_released() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX;
+
+    let t = tbox(&format!(
+        "{PREFIXES} ex:A a owl:Class . ex:B a owl:Class . ex:C a owl:Class .
+         ex:A1 a owl:Class ; rdfs:subClassOf ex:A .
+         ex:B1 a owl:Class ; rdfs:subClassOf ex:B .
+         ex:C1 a owl:Class ; rdfs:subClassOf ex:C ."
+    ));
+    let short = NamedNode::new_unchecked("urn:g");
+    let long = NamedNode::new_unchecked(format!("urn:{}", "g".repeat(64 * 1024)));
+    // Three independent VALUES shapes, then the flat two-branch single-atom path.
+    for (body, copies, tables) in [("?x a ex:A, ex:B, ex:C", 3, 3), ("?x a ex:A", 2, 0)] {
+        let query = parse(&format!("PREFIX ex: <{EX}> SELECT ?x {{ {body} }}"));
+        let rewrite = |graph: &NamedNode, budget: &Arc<crate::budget::Budget>| {
+            rewrite_query_in_budget_with_extensions(
+                &query,
+                &[],
+                &t,
+                std::slice::from_ref(graph),
+                DEFAULT_MAX_UNION,
+                budget,
+                None,
+                None,
+                &|| Ok(()),
+            )
+        };
+        let pool = QueryPool::new(2 << 20);
+        let budget = crate::budget::Budget::with_parent(Some(2 << 20), Some(pool.work_parent()));
+        let guarded = rewrite(&long, &budget).unwrap().unwrap();
+        let algebra = guarded.rewritten.query.to_sse();
+        assert_eq!(algebra.matches("(table ").count(), tables);
+        assert_eq!(algebra.matches(INPUT_GRAPH_PREFIX).count(), copies);
+        assert_eq!(
+            guarded.rewritten.inputs.as_slice(),
+            std::slice::from_ref(&long)
+        );
+        let payload =
+            copies * (INPUT_GRAPH_PREFIX.len() + long.as_str().len()) + long.as_str().len();
+        assert!(budget.used() >= payload);
+        assert!(pool.granted() >= payload as u64);
+        drop(guarded);
+        assert_eq!(budget.used(), 0);
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+
+        // Enough for a retained long name and one expansion, too little for all.
+        let pool = QueryPool::new(160 * 1024);
+        let budget = crate::budget::Budget::with_parent(Some(2 << 20), Some(pool.work_parent()));
+        drop(rewrite(&short, &budget).unwrap().unwrap());
+        assert_eq!(budget.used(), 0);
+        let err = rewrite(&long, &budget).unwrap_err();
+        assert!(matches!(err, sparkles_core::Error::BudgetExceeded(b)
+            if b.kind == sparkles_core::BudgetKind::ServerMemory));
+        assert_eq!(budget.used(), 0);
+        drop(budget);
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn factored_graph_names_cover_witness_copies_and_live_originals() {
+    use sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX;
+
+    let t = tbox(&format!(
+        "{PREFIXES} ex:A a owl:Class . ex:B a owl:Class . ex:p a owl:ObjectProperty .
+         ex:W a owl:Class ; rdfs:subClassOf [ a owl:Restriction ;
+             owl:onProperty ex:p ; owl:someValuesFrom ex:B ] ."
+    ));
+    let q = parse(&format!(
+        "PREFIX ex: <{EX}> SELECT ?x {{ ?x a ex:A . ?y a ex:B }}"
+    ));
+    let graph = NamedNode::new_unchecked(format!("urn:{}", "g".repeat(64 * 1024)));
+    let budget = crate::budget::Budget::new(Some(2 << 20));
+    let guarded = rewrite_query_in_budget_with_extensions(
+        &q,
+        &[],
+        &t,
+        std::slice::from_ref(&graph),
+        DEFAULT_MAX_UNION,
+        &budget,
+        None,
+        None,
+        &|| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    let algebra = guarded.rewritten.query.to_sse();
+    assert!(algebra.contains("(antijoin"));
+    let names = algebra.matches(INPUT_GRAPH_PREFIX).count();
+    let name_bytes = INPUT_GRAPH_PREFIX.len() + graph.as_str().len();
+    assert!(budget.used() >= names * name_bytes + graph.as_str().len());
+    // At least the B and W branches coexist with their own emitted copies.
+    assert!(budget.peak() >= budget.used() + 2 * name_bytes);
+    drop(guarded);
+    assert_eq!(budget.used(), 0);
+}
+
 /// Item 985: the fallback's rules are the inclusions of the OWL 2 QL axioms, and no
 /// axiom outside the profile gives one.
 #[test]
@@ -520,7 +620,7 @@ fn the_profile_check_runs_again_on_each_ontology_change() {
     );
     let _kept = KEPT_TEST_LOCK.lock();
     let pinned = s.snapshot();
-    let at = |snap: Arc<sparkles_core::store::Snapshot>| SessionRequest {
+    let at = |snap: Arc<sparkles_core::store::Snapshot>| SessionRead {
         snap,
         readable: None,
         stop: Arc::new(|| Ok(())),
@@ -678,7 +778,8 @@ fn temporary_branch_is_admitted_before_rendering_or_fresh_var_allocation() {
         extensions: None,
         bound: FxHashMap::default(),
         counts,
-        graphs: Vec::new(),
+        graphs: &[],
+        graph_bytes: 0,
         fresh: 0,
         path_warned: false,
         derive: Vec::new(),
@@ -2259,36 +2360,38 @@ fn the_kept_tboxes_stay_bounded_with_one_entry_per_key() {
     let _kept = KEPT_TEST_LOCK.lock();
     clear();
     let tbox = Arc::new(Tbox::default());
-    let entry = |key: &str, commit: u64| Kept {
-        key: key.to_string(),
+    let entry = |graph: usize, commit: u64| Kept {
+        generation: 1,
+        graphs: Arc::from([Id(graph as u64)]),
         commit,
         delta: Default::default(),
         tbox: tbox.clone(),
+        bytes: 0,
     };
     for i in 0..KEPT_TBOXES {
-        keep(entry(&format!("k{i}"), 1));
+        keep(entry(i, 1));
     }
     // a copy checked meanwhile, kept again twice, and an older copy after a newer one
-    keep(entry("k3", 5));
-    keep(entry("k3", 5));
-    keep(entry("k3", 2));
+    keep(entry(3, 5));
+    keep(entry(3, 5));
+    keep(entry(3, 2));
     {
         let kept = TBOXES.lock();
         assert_eq!(kept.len(), KEPT_TBOXES);
         let k3: Vec<u64> = kept
             .iter()
-            .filter(|e| e.key == "k3")
+            .filter(|e| e.matches(1, &[Id(3)]))
             .map(|e| e.commit)
             .collect();
         assert_eq!(k3, vec![5]);
     }
     // a new key drops the oldest entry
-    keep(entry("new", 1));
+    keep(entry(KEPT_TBOXES, 1));
     {
         let kept = TBOXES.lock();
         assert_eq!(kept.len(), KEPT_TBOXES);
-        assert!(!kept.iter().any(|e| e.key == "k0"));
-        let mut keys: Vec<&str> = kept.iter().map(|e| e.key.as_str()).collect();
+        assert!(!kept.iter().any(|e| e.matches(1, &[Id(0)])));
+        let mut keys: Vec<_> = kept.iter().map(|e| e.graphs.as_ref()).collect();
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), KEPT_TBOXES);
@@ -2299,14 +2402,14 @@ fn the_kept_tboxes_stay_bounded_with_one_entry_per_key() {
             let entry = &entry;
             scope.spawn(move || {
                 for i in 0..64u64 {
-                    keep(entry(&format!("k{}", (t + i) % 12), i));
+                    keep(entry(((t + i) % 12) as usize, i));
                 }
             });
         }
     });
     let kept = TBOXES.lock();
     assert!(kept.len() <= KEPT_TBOXES);
-    let mut keys: Vec<&str> = kept.iter().map(|e| e.key.as_str()).collect();
+    let mut keys: Vec<_> = kept.iter().map(|e| e.graphs.as_ref()).collect();
     keys.sort_unstable();
     keys.dedup();
     assert_eq!(keys.len(), kept.len());
@@ -3939,4 +4042,478 @@ fn factored_property_function_with_named_reasoning_graphs_matches_flat() {
         assert_eq!(got, want, "{q}");
         assert_eq!(got, vec![format!("\"{EX}a\""), format!("\"{EX}b\"")], "{q}");
     }
+}
+
+#[test]
+fn recovered_subproperty_pays_for_both_symbol_copies() {
+    let mut ontology = sparkles_owl::read::Ontology::default();
+    ontology.triples.push(oxrdf::Triple::new(
+        NamedNode::new_unchecked(format!("urn:p{}", "a".repeat(4096))),
+        NamedNode::new_unchecked(RDFS_SUB_PROPERTY_OF),
+        NamedNode::new_unchecked(format!("urn:q{}", "b".repeat(4096))),
+    ));
+    ontology.unmapped.push(0);
+    let tight = crate::budget::Budget::new(Some(256));
+    let error = Tbox::from_ontology_checked_with_budget(&ontology, &tight, &|| Ok(())).unwrap_err();
+    assert!(error.is::<crate::MemoryLimitExceeded>(), "{error:#}");
+    assert_eq!(tight.used(), 0);
+    let budget = crate::budget::Budget::new(None);
+    let t = Tbox::from_ontology_checked_with_budget(&ontology, &budget, &|| Ok(())).unwrap();
+    assert_eq!((t.untyped, t.unmapped, t.roles.len()), (1, 0, 1));
+    assert!(budget.used() >= 4 * 4096);
+    drop(t);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn disjoint_subclass_accounting_is_linear_and_polled() {
+    use sparkles_owl::model::{Axiom, Class};
+    let run = |n| {
+        let mut ontology = sparkles_owl::read::Ontology::default();
+        for i in 0..n {
+            ontology.axioms.insert(
+                Axiom::sub_class_of(
+                    Class::new(format!("urn:a{i}")),
+                    Class::new(format!("urn:b{i}")),
+                ),
+                Vec::new(),
+            );
+        }
+        let budget = crate::budget::Budget::new(None);
+        BUILD_VISITS.set(0);
+        let previous = std::cell::Cell::new(0);
+        let t = Tbox::from_ontology_checked_with_budget(&ontology, &budget, &|| {
+            let visits = BUILD_VISITS.get();
+            assert!(visits - previous.replace(visits) <= 32);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(t.concepts.len(), n);
+        let visits = BUILD_VISITS.get();
+        assert!(visits >= 3 * n && visits <= 12 * n);
+        visits
+    };
+    assert_eq!(run(1024), 2 * run(512));
+}
+
+#[test]
+fn datatype_closure_admits_and_polls_inside_the_nested_walk() {
+    fn fixture() -> Tbox {
+        let mut t = Tbox {
+            names: vec![Some(format!("{XSD}integer")), Some(format!("{XSD}int"))],
+            ..Default::default()
+        };
+        t.concepts
+            .insert(Basic::Class(2), vec![Basic::DataExists(3, 0)]);
+        for p in 4..68 {
+            t.concepts
+                .insert(Basic::DataExists(p, 1), vec![Basic::Class(2)]);
+        }
+        t
+    }
+    let run = |t: &mut Tbox, limit, stop: &dyn Fn() -> anyhow::Result<()>| {
+        let budget = crate::budget::Budget::new(limit);
+        t.close_datatypes_polled(&mut BuildControl {
+            held: Some(crate::budget::Held::new(&budget)),
+            steps: 0,
+            stop,
+            map_oom: &anyhow::Error::from,
+        })
+    };
+    let mut t = fixture();
+    run(&mut t, None, &|| Ok(())).unwrap();
+    assert_eq!(t.narrower.len(), 64);
+    let mut t = fixture();
+    let err = run(&mut t, Some(6144), &|| Ok(())).unwrap_err();
+    assert!(err.is::<crate::MemoryLimitExceeded>(), "{err:#}");
+    assert!(!t.narrower.is_empty() && t.narrower.len() < 64);
+    let mut t = fixture();
+    let polls = std::cell::Cell::new(0);
+    let err = run(&mut t, None, &|| {
+        polls.set(polls.get() + 1);
+        anyhow::ensure!(polls.get() < 5, "inside closure");
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "inside closure");
+    assert!(!t.narrower.is_empty() && t.narrower.len() < 64);
+}
+
+#[test]
+fn wide_axiom_streams_grammar_entities_and_capped_diagnostics() {
+    use sparkles_owl::model::{Axiom, Class};
+    for invalid in [false, true] {
+        let mut ontology = sparkles_owl::read::Ontology::default();
+        let ax = Axiom::disjoint_classes((0..4096).map(|i| {
+            let class = Ce::Class(Class::new(format!("urn:c{i}")));
+            if invalid {
+                Ce::ObjectComplementOf(Box::new(class))
+            } else {
+                class
+            }
+        }));
+        ontology.axioms.insert(ax, Vec::new());
+        let budget = crate::budget::Budget::new(Some(256));
+        let (result, peak) = crate::alloc_probe::peak_of(|| {
+            Tbox::from_ontology_checked_with_budget(&ontology, &budget, &|| Ok(()))
+        });
+        assert!(peak <= 256, "uncontrolled signature or diagnostics: {peak}");
+        if invalid {
+            assert!(result.unwrap_err().is::<crate::MemoryLimitExceeded>());
+        } else {
+            let t = result.unwrap();
+            assert_eq!(t.axioms, 1);
+            drop(t);
+        }
+        assert_eq!(budget.used(), 0);
+
+        let budget = crate::budget::Budget::new(Some(16 << 10));
+        BUILD_VISITS.set(0);
+        let err = Tbox::from_ontology_checked_with_budget(&ontology, &budget, &|| {
+            anyhow::ensure!(BUILD_VISITS.get() < 32, "operand");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "operand");
+        assert_eq!(BUILD_VISITS.get(), 32);
+        assert_eq!(budget.used(), 0);
+        let (t, peak) = crate::alloc_probe::peak_of(|| {
+            Tbox::from_ontology_checked_with_budget(&ontology, &budget, &|| Ok(())).unwrap()
+        });
+        assert!(peak < 16 << 10);
+        assert_eq!(t.outside_count, usize::from(invalid));
+        assert_eq!(t.outside.len(), if invalid { MAX_LISTED } else { 0 });
+        drop(t);
+        assert_eq!(budget.used(), 0);
+
+        let mut events = 0;
+        let ax = ontology.axioms.keys().next().unwrap();
+        let err = sparkles_owl::profiles::visit_rl_axiom(ax, &mut |_| {
+            events += 1;
+            if events == 32 {
+                Err("rl operand")
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, "rl operand");
+        if !invalid {
+            let mut work = BuildControl {
+                held: Some(crate::budget::Held::new(&budget)),
+                steps: 0,
+                stop: &|| Err("rendering"),
+                map_oom: &|_| "unexpected refusal",
+            };
+            assert_eq!(work.unused_text(&ax.kind), Err("rendering"));
+            assert_eq!(work.steps, 32);
+            assert_eq!(budget.used(), 0);
+            let result = sparkles_owl::profiles::ql_global_violation(
+                &ontology,
+                || Err("global operand"),
+                |_| Ok(()),
+            );
+            assert_eq!(result, Err("global operand"));
+            let (bad, peak) = crate::alloc_probe::peak_of(|| {
+                sparkles_owl::profiles::ql_global_violation(
+                    &ontology,
+                    || Ok::<_, ()>(()),
+                    |_| Ok(()),
+                )
+                .unwrap()
+            });
+            assert!(!bad);
+            assert!(peak < 16 << 10, "global signature allocated {peak}");
+        }
+    }
+}
+
+#[test]
+fn cold_selected_ql_refuses_before_decoding_large_structural_terms() {
+    use sparkles_core::id::Tag;
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::sparql::reasoning::SessionRequest;
+    let store = test_store("ex:A a owl:Class .");
+    let iri = format!("urn:large:{}", "z".repeat(1 << 20));
+    sparkles_core::sparql::update::update(
+        &store,
+        &format!("INSERT DATA {{ <{iri}> <{RDFS_SUB_CLASS_OF}> <{EX}A> }}"),
+        &Default::default(),
+    )
+    .unwrap();
+    let ql = crate::query::QueryReasoner::new(
+        crate::Profile::OwlQl,
+        &crate::Extras::default(),
+        Inputs::default(),
+    )
+    .unwrap();
+    let pool = QueryPool::new(64 << 20);
+    for tag in [Tag::Delta, Tag::Vocab] {
+        if tag == Tag::Vocab {
+            store.compact().unwrap();
+        }
+        let snap = store.snapshot();
+        assert_eq!(snap.lookup_iri(&iri).unwrap().tag(), tag);
+        let req = SessionRequest {
+            snap,
+            readable: None,
+            stop: Arc::new(|| Ok(())),
+            max_memory: Some(768 << 10),
+            no_cache: true,
+            memory_parent: Some(pool.work_parent()),
+        };
+        let (result, _, largest) =
+            crate::alloc_probe::peak_and_largest_of(|| ql.owl_ql_tbox_guarded(&req));
+        assert!(matches!(result, Err(sparkles_core::Error::Component(e))
+            if e.code == crate::query::BUDGET_CODE));
+        assert!(
+            largest < iri.len(),
+            "allocated {largest} before term admission"
+        );
+        assert_eq!(pool.granted(), 0);
+    }
+}
+
+#[test]
+fn cold_selected_ql_polls_construction_and_keeps_the_build_credit() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let store = test_store("ex:A a owl:Class .");
+    let mut ttl = String::new();
+    for i in 0..128 {
+        use std::fmt::Write;
+        write!(
+            ttl,
+            "<urn:c{i}> a <{OWL}Class> ; <{RDFS_SUB_CLASS_OF}> <{EX}A> . "
+        )
+        .unwrap();
+    }
+    store
+        .load(&[sparkles_core::io::Source::from_bytes(
+            ttl.into_bytes(),
+            sparkles_core::io::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let ql = crate::query::QueryReasoner::new(
+        crate::Profile::OwlQl,
+        &crate::Extras::default(),
+        Inputs::default(),
+    )
+    .unwrap();
+    let pool = QueryPool::new(32 << 20);
+    let mut read = SessionRead {
+        snap: store.snapshot(),
+        readable: None,
+        stop: Arc::new(|| {
+            if BUILD_VISITS.get() >= 32 {
+                Err(sparkles_core::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        }),
+        max_memory: Some(16 << 20),
+        no_cache: true,
+        memory_parent: Some(pool.work_parent()),
+    };
+    BUILD_VISITS.set(0);
+    assert!(matches!(
+        ql.owl_ql_tbox_for_read(&read),
+        Err(sparkles_core::Error::Cancelled)
+    ));
+    assert_eq!(BUILD_VISITS.get(), 32);
+    assert_eq!(pool.granted(), 0);
+
+    read.stop = Arc::new(|| Ok(()));
+    RESIZED_TABLE.set((0, 0, 0));
+    let tbox = ql.owl_ql_tbox_for_read(&read).unwrap().unwrap();
+    let (old, new, charged) = RESIZED_TABLE.get();
+    assert!(old > 0 && charged > new);
+    assert!(tbox.lookup("urn:c127").is_some());
+    assert!(pool.granted() >= tbox._held.bytes() as u64);
+    assert!(tbox._held.bytes() > 0);
+    drop(tbox);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn table_growth_keeps_old_credit_until_physical_reserve_returns() {
+    use sparkles_budget::sizes::{table_bytes_for, table_grown};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    type Entry = (String, u32);
+    let released = Arc::new(AtomicBool::new(false));
+    let observed = released.clone();
+    let parent = sparkles_budget::MemoryDomain::unpooled().parent(
+        |_| Ok(()),
+        move |bytes| {
+            if bytes > 1 << 20 && RESIZED_TABLE.get().0 >= 32_768 {
+                observed.store(true, Ordering::SeqCst);
+            }
+        },
+    );
+    let budget = crate::budget::Budget::with_parent(None, Some(parent));
+    let mut builder = TboxBuilder {
+        t: Tbox::default(),
+        work: BuildControl {
+            held: Some(crate::budget::Held::new(&budget)),
+            steps: 0,
+            stop: &|| Ok::<_, anyhow::Error>(()),
+            map_oom: &anyhow::Error::from,
+        },
+    };
+    while builder.t.index.capacity() < 32_768 || builder.t.index.len() < builder.t.index.capacity()
+    {
+        let n = builder.t.index.len();
+        builder.sym(&format!("urn:s{n}")).unwrap();
+    }
+    while builder.t.names.len() < builder.t.names.capacity() {
+        builder.fresh().unwrap();
+    }
+    let old = builder.t.index.capacity();
+    let next = table_bytes_for::<Entry>(table_grown(old, old, 1));
+    assert!(table_bytes_for::<Entry>(old) > (1 << 20) + (64 << 10));
+    let before = builder.work.held.as_ref().unwrap().bytes();
+    RESIZED_TABLE.set((0, 0, 0));
+    released.store(false, Ordering::SeqCst);
+    let name = "urn:last";
+    builder.sym(name).unwrap();
+    assert_eq!(
+        RESIZED_TABLE.get(),
+        (old, next, before + 2 * name.len() + next)
+    );
+    assert_eq!(table_bytes_for::<Entry>(builder.t.index.capacity()), next);
+    assert!(released.load(Ordering::SeqCst));
+    drop(builder);
+    assert_eq!(budget.used(), 0);
+
+    let pool = sparkles_core::sparql::pool::QueryPool::new(256);
+    let budget = crate::budget::Budget::with_parent(None, Some(pool.work_parent()));
+    let mut builder = TboxBuilder {
+        t: Tbox::default(),
+        work: BuildControl {
+            held: Some(crate::budget::Held::new(&budget)),
+            steps: 0,
+            stop: &|| Ok::<_, anyhow::Error>(()),
+            map_oom: &anyhow::Error::from,
+        },
+    };
+    for name in ["a", "b", "c"] {
+        builder.sym(name).unwrap();
+    }
+    builder.fresh().unwrap();
+    let old = builder.t.index.capacity();
+    assert!(builder.sym("d").is_err());
+    assert_eq!(builder.t.index.capacity(), old);
+    drop(builder);
+    drop(budget);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn ql_global_admits_and_polls_xml_literal_scratch() {
+    use sparkles_owl::model::{
+        Annotation, AnnotationProperty, AnnotationValue, Axiom, Class, Literal,
+    };
+    use sparkles_owl::profiles::{
+        Profile, ql_global_violation_with_scratch, visit_violations_polled,
+    };
+    use std::fmt::Write;
+    let mut xml = String::from("<a");
+    for i in 0..4096 {
+        write!(xml, " a{i:04}=\"v\"").unwrap();
+    }
+    xml.push_str("></a>");
+    let typed = |value| {
+        Annotation::new(
+            AnnotationProperty::new(sparkles_owl::vocab::RDFS_COMMENT),
+            AnnotationValue::Literal(Literal::typed(value, sparkles_owl::vocab::RDF_XML_LITERAL)),
+        )
+    };
+    let mut o = sparkles_owl::read::Ontology::default();
+    o.header.annotations.insert(typed(xml.clone()));
+    let mut outer = Annotation::comment("wrapper");
+    outer.annotations.insert(typed(xml));
+    o.axioms.insert(
+        Axiom::sub_class_of(Class::new("urn:a"), Class::new("urn:b")).annotated(outer),
+        Vec::new(),
+    );
+
+    let tiny = crate::budget::Budget::new(Some(4096));
+    let (refused, _, largest) = crate::alloc_probe::peak_and_largest_of(|| {
+        ql_global_violation_with_scratch(
+            &o,
+            || Ok(()),
+            |_| Ok(()),
+            |n| crate::budget::Held::try_new_exact(&tiny, n),
+        )
+    });
+    assert!(matches!(
+        refused,
+        Err(crate::budget::BudgetFailure::Local(_))
+    ));
+    assert!(largest < 4096, "XML allocated {largest} before admission");
+    assert_eq!(tiny.used(), 0);
+
+    let budget = crate::budget::Budget::new(Some(16 << 20));
+    let mut admissions = 0;
+    let mut legacy_bad = false;
+    visit_violations_polled(
+        &o,
+        Profile::Ql,
+        || Ok::<_, ()>(()),
+        |rule, axiom, _| {
+            legacy_bad |= rule != "OWL 2 Mapping to RDF Graphs §3.1.2"
+                && !(rule == "OWL 2 Structural Specification §5.8.1" && axiom.is_some());
+            Ok(true)
+        },
+    )
+    .unwrap();
+    let bad = ql_global_violation_with_scratch(
+        &o,
+        || Ok(()),
+        |_| Ok(()),
+        |n| {
+            assert_eq!(
+                budget.used(),
+                0,
+                "the previous literal's scratch must have dropped"
+            );
+            admissions += 1;
+            crate::budget::Held::try_new_exact(&budget, n)
+        },
+    )
+    .unwrap();
+    assert!(!bad);
+    assert_eq!(bad, legacy_bad);
+    assert_eq!(admissions, 2);
+    assert_eq!(budget.used(), 0);
+
+    let mut parse_checks = 0;
+    let err = ql_global_violation_with_scratch(
+        &o,
+        || {
+            if budget.used() > 0 {
+                parse_checks += 1;
+                anyhow::ensure!(parse_checks < 2, "inside XML");
+            }
+            Ok(())
+        },
+        |_| Ok(()),
+        |n| crate::budget::Held::try_new_exact(&budget, n).map_err(anyhow::Error::from),
+    );
+    assert_eq!(err.unwrap_err().to_string(), "inside XML");
+    assert_eq!(parse_checks, 2);
+    assert_eq!(budget.used(), 0);
+
+    o.header.annotations.clear();
+    o.header.annotations.insert(typed("<a/>".to_owned()));
+    assert!(
+        ql_global_violation_with_scratch(
+            &o,
+            || Ok(()),
+            |_| Ok(()),
+            |n| crate::budget::Held::try_new_exact(&budget, n),
+        )
+        .unwrap()
+    );
+    assert_eq!(budget.used(), 0);
 }

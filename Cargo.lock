@@ -6252,6 +6252,7 @@ dependencies = [
  "sparkles-core",
  "sparkles-incremental",
  "sparkles-owl",
+ "sparkles-reasoner",
  "sparkles-shacl",
  "tempfile",
  "thiserror 2.0.21",

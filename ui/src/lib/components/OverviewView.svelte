@@ -663,7 +663,7 @@
       if (e instanceof DOMException && e.name === 'AbortError') return;
       const gone = timeFailure(e);
       if (gone) {
-        slider?.reject({ seq: gone.seq, readable: gone.readable });
+        slider?.reject(gone);
         timeNote = `${gone.title}. ${gone.detail}`;
       } else if (e instanceof ApiError && e.status === 507) {
         slider?.fail();

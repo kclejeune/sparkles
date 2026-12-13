@@ -2,6 +2,24 @@
 // visible and its panel is on screen, polls fast while something is in progress, backs
 // off while nothing changes, and stops with the component that started it.
 
+/** One retry schedule, shared by the requests it issues. A refusal defers only
+ * that source's automatic retries. Explicit refreshes always run. */
+export class PollRetry {
+  #check: Promise<void> | null = null;
+
+  get deferred() {
+    return this.#check !== null;
+  }
+
+  deferUntil(check: Promise<void>) {
+    this.#check = check;
+    const resume = () => {
+      if (this.#check === check) this.#check = null;
+    };
+    void check.then(resume, resume);
+  }
+}
+
 export type PollOptions = {
   /** The delay after a run that reported activity (work in progress, or changed data). */
   interval: number;
@@ -37,6 +55,7 @@ export type PollEnv = {
 };
 
 /**
+ * Pass the retry handle to the API requests made by `fn` so a 401 defers the next tick.
  * Calls `fn` repeatedly. `fn` returns true when something is in progress or the data
  * changed (the next run comes after `interval`), and false or nothing when the data is
  * quiet (the next run comes after the backoff delay). A failed run counts as quiet.
@@ -46,7 +65,7 @@ export type PollEnv = {
  * rest of the delay.
  */
 export function poll(
-  fn: () => unknown,
+  fn: (retry: PollRetry) => unknown,
   opts: PollOptions,
   env: PollEnv = {
     document: typeof document === 'undefined' ? undefined : document,
@@ -59,6 +78,7 @@ export function poll(
   const doc = env.document;
 
   let stopped = false;
+  const retry = new PollRetry();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | null = null;
   /** The next quiet delay. */
@@ -84,7 +104,7 @@ export function poll(
   function tick() {
     timer = undefined;
     if (!active()) return;
-    if (opts.when && !opts.when()) {
+    if (retry.deferred || (opts.when && !opts.when())) {
       // nothing to follow: look again later, without a request
       schedule(opts.interval);
       return;
@@ -98,7 +118,7 @@ export function poll(
     running = (async () => {
       let busy = false;
       try {
-        busy = (await fn()) === true;
+        busy = (await fn(retry)) === true;
       } catch {
         busy = false;
       }

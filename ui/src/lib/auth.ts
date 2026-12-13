@@ -45,6 +45,21 @@ export type Whoami = {
   tokensPolicy?: { defaultTtlSeconds: number; maxTtlSeconds: number };
 };
 
+/** Stable across permission refreshes and distinct for a replacement browser session. */
+export function callerSessionKey(who: Whoami | null): string | null {
+  if (!who) return null;
+  const { authEnabled, method, principal, tokenId, csrfToken } = who;
+  return JSON.stringify([
+    authEnabled,
+    method,
+    principal.kind,
+    principal.name,
+    principal.owner,
+    tokenId,
+    csrfToken,
+  ]);
+}
+
 export const LEVELS: Level[] = ['read', 'write', 'admin'];
 export const SERVER_PERMS: ServerPerm[] = ['metrics', 'federate', 'server-admin'];
 

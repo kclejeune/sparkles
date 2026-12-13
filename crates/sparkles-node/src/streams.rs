@@ -7,6 +7,8 @@ use oxrdfio::RdfParser;
 use std::io::{Read, Write};
 use tokio::sync::{mpsc, oneshot};
 
+mod dump_file;
+
 const CHUNK: usize = 64 << 10;
 enum StreamResult {
     Eager(Box<QueryResult>),
@@ -756,35 +758,7 @@ impl NativeDataset {
         let v = parse(&options)?;
         let flag = cancel.flag.clone();
         blocking(move || {
-            let mut v = v;
-            if v["format"].is_null() {
-                let f = sparkles::io::RdfSyntax::from_path(Path::new(&path))
-                    .ok_or_else(|| EngineError::invalid("cannot infer dump format"))?;
-                v["format"] = f.media_type().into();
-                if v["compression"].is_null() {
-                    v["compression"] = sparkles::codec::Codec::from_extension(Path::new(&path))
-                        .unwrap_or(sparkles::codec::Codec::None)
-                        .name()
-                        .into()
-                }
-            }
-            let f = std::fs::File::create(&path)?;
-            let mut writer = codec(&v)?.writer(f, None, 1)?;
-            let fmt = syntax(&v)?;
-            let n = if let Some(graph) = v["fromGraph"].as_str() {
-                let graph = oxrdf::NamedNode::new(graph)
-                    .map_err(|e| EngineError::invalid(e.to_string()))?;
-                shared
-                    .ds
-                    .dump_graph(graph.as_ref().into(), &mut writer, fmt)?
-            } else {
-                shared.ds.dump(&mut writer, fmt)?
-            };
-            if flag.load(Ordering::Relaxed) {
-                return Err(EngineError::Cancelled);
-            }
-            writer.finish()?;
-            Ok(n.to_string())
+            dump_file::run(&shared.ds, Path::new(&path), &v, &flag).map(|n| n.to_string())
         })
         .await
     }

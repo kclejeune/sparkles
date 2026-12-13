@@ -72,7 +72,7 @@ open('A10 and A11: badges, and a fix previewed and run', async ({ page, request 
   await expect(panel).toContainText('The preview cannot tell whether this resolves the result.');
   // nothing committed by the preview
   const before = await (await request.get('/$/commits/overlay?limit=1')).json();
-  await panel.getByRole('button', { name: 'Run' }).click();
+  await panel.getByRole('button', { name: 'Apply to overlay / main' }).click();
   await expect.poll(async () => (await badgesOf(page))[`<${EX}p2>`]).toBeUndefined();
   expect((await badgesOf(page))[`<${EX}p3>`]).toBe('✕1');
   const after = await (await request.get('/$/commits/overlay?limit=1')).json();
@@ -152,4 +152,68 @@ anonymous('A13: a caller limited to some graphs gets no overlay', async ({ brows
   ).toHaveCount(0);
   expect(await badgesOf(page)).toEqual({});
   await ctx.close();
+});
+
+open('Apply refuses a replacement branch after the last list check', async ({ page, request }) => {
+  const ds = 'overlay-recreate';
+  await dataset(request, ds);
+  const branches = `/$/branches/${ds}`;
+  const fork = async () => {
+    const response = await request.post(branches, { data: { name: 'draft' } });
+    expect(response.ok(), await response.text()).toBe(true);
+    return response.json();
+  };
+  const original = await fork();
+  const guard = await request.put(`/$/validation/${ds}?branch=draft`, {
+    data: { mode: 'warn', shapes: { inline: SHAPES } },
+  });
+  expect(guard.ok(), await guard.text()).toBe(true);
+  const { datasetId } = await (await request.get(branches)).json();
+  await page.goto(exploreUrl(ds, EX + 'p1', '&branch=draft'));
+  await page.getByRole('button', { name: /p2, 1 violation/ }).press('Enter');
+  const panel = validationResultsDialog(page);
+  await panel.getByRole('button', { name: 'Suggest fix' }).click();
+  const editor = panel.getByRole('textbox', { name: 'Suggested update' });
+  const text = (await editor.inputValue()).replace('?value .', '"A&update=B" .');
+  await editor.fill(text);
+  const preview = page.waitForRequest(`**/${ds}@draft/update?changes=20`);
+  await panel.getByRole('button', { name: 'Preview' }).click();
+  const sent = await preview;
+  expect(sent.method()).toBe('POST');
+  expect(sent.headers()['content-type']).toBe('application/vnd.sparkles.update-preview+json');
+  expect(sent.postData()).not.toContain('&');
+  expect(sent.postDataJSON()).toEqual({ previewUpdate: text });
+  const url = `**/${ds}@draft/update?receipt=true`;
+  const writes: string[] = [];
+  await page.route(url, async (route) => {
+    const req = route.request();
+    writes.push(req.url());
+    expect(req.method()).toBe('POST');
+    expect(req.headers()['content-type']).toBe('application/vnd.sparkles.update-apply+json');
+    expect(req.headers()['if-match']).toBe(`W/"${original.id}:${original.head}:ttl"`);
+    expect(req.postData()).not.toContain('&');
+    expect(req.postDataJSON()).toEqual({ applyUpdate: text, datasetId });
+    expect((await request.delete(branches + '/draft?force=true')).ok()).toBe(true);
+    const replacement = await fork();
+    expect(replacement.id).not.toBe(original.id);
+    expect(replacement.head).toBe(original.head);
+    await route.continue();
+  });
+  const response = page.waitForResponse(url);
+  const apply = panel.getByRole('button', { name: /Apply to/ });
+  await apply.click();
+  const refusal = await response;
+  expect(refusal.status()).toBe(412);
+  expect(await refusal.json()).toMatchObject({ code: 'precondition-failed' });
+  await expect(panel.getByRole('alert')).toContainText('Refresh');
+  await expect(apply).toBeDisabled();
+  expect(writes).toHaveLength(1);
+  for (const branch of ['draft', 'main']) {
+    expect((await (await request.get(`${branches}/${branch}`)).json()).head).toBe(original.head);
+    const ask = await request.get(`/${ds}${branch === 'main' ? '' : '@draft'}/sparql`, {
+      params: { query: `ASK { <${EX}p2> <${EX}name> ?v }` },
+      headers: { Accept: 'application/sparql-results+json' },
+    });
+    expect((await ask.json()).boolean).toBe(false);
+  }
 });

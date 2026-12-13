@@ -21,6 +21,12 @@ function publicPath(path: string) {
   return path === '/ui/login' || path.startsWith('/ui/login/');
 }
 
+// A superseded read resolves immediately with no caller, even if its response stalls.
+type CallerLoad = PromiseWithResolvers<Whoami | null> & {
+  refused: boolean;
+  repeat: boolean;
+};
+
 class AuthStore {
   config = $state<AuthConfig | null>(null);
   who = $state<Whoami | null>(null);
@@ -30,7 +36,7 @@ class AuthStore {
   constructor() {
     setAuthHooks({
       csrf: () => this.who?.csrfToken,
-      unauthorized: () => void this.unauthorized(),
+      unauthorized: () => this.unauthorized(),
       ready: () => this.ensure(),
     });
   }
@@ -59,36 +65,84 @@ class AuthStore {
     return this.#first;
   }
 
-  async load() {
-    try {
-      const [config, who] = await Promise.all([authApi.authConfig(), authApi.whoami()]);
-      this.config = config;
-      this.who = who;
-      this.error = null;
-    } catch (e) {
-      this.error = e instanceof Error ? e.message : String(e);
-    } finally {
-      this.loaded = true;
-    }
+  #session = 0;
+  #pending = $state.raw<CallerLoad | null>(null);
+
+  get rechecking() {
+    return this.#pending !== null;
   }
 
-  #recheck: Promise<void> | null = null;
+  /** An explicit load (including after sign-in) replaces any earlier caller check. */
+  async load() {
+    this.#session++;
+    await this.#start(false);
+  }
+
+  /** A name check needs its own fresh evidence. Never borrow an older read. */
+  recheck() {
+    return this.#pending || this.error !== null ? Promise.resolve(null) : this.#start(false);
+  }
 
   /**
-   * A request was refused with 401. The caller is loaded again before anything else,
-   * since the session may have ended (it expired, or the user signed out elsewhere), and
-   * the sign-in page decides from that state. Without the reload it would see the caller
-   * still signed in and send the user straight back to a page that gets 401 again, in a
-   * loop. When the server still knows the caller as signed in, the 401 was about
-   * something else and the page stays where it is.
+   * A 401 supersedes a name check. Refusals during a refusal check share one
+   * follow-up read, started after them, without releasing the pending gate.
    */
   async unauthorized() {
     if (!this.enabled) return;
-    const wasSignedIn = signedIn(this.who);
-    this.#recheck ??= this.load().finally(() => (this.#recheck = null));
-    await this.#recheck;
-    if (wasSignedIn && signedIn(this.who)) return;
-    this.toLogin();
+    const active = this.#pending;
+    if (active?.refused) {
+      active.repeat = true;
+      await active.promise;
+    } else await this.#start(true);
+  }
+
+  #invalidate() {
+    this.#pending?.resolve(null);
+    this.#pending = null;
+  }
+
+  #start(refused: boolean) {
+    this.#invalidate();
+    const load = { ...Promise.withResolvers<Whoami | null>(), refused, repeat: false };
+    this.#pending = load;
+    // Refusals in the same turn can share the first request too.
+    queueMicrotask(() => {
+      if (this.#pending === load) void this.#read(load);
+    });
+    return load.promise;
+  }
+
+  async #read(load: CallerLoad) {
+    const wasSignedIn = this.signedIn;
+    for (;;) {
+      load.repeat = false;
+      const result = await Promise.all([authApi.authConfig(), authApi.whoami()]).then(
+        ([config, who]) => ({ config, who }),
+        (error: unknown) => ({ error }),
+      );
+      // Only the current load can publish state, release the gate or navigate.
+      if (this.#pending !== load) return;
+      if (load.repeat) continue;
+      this.#pending = null;
+      this.loaded = true;
+      if ('error' in result) {
+        const e = result.error;
+        const message = e instanceof Error ? e.message : String(e);
+        this.error = message.trim() || 'The server did not provide an error message.';
+        load.resolve(null);
+        // An anonymous visitor can still sign in with the last known config.
+        if (load.refused && !wasSignedIn) this.toLogin();
+        return;
+      }
+      this.config = result.config;
+      this.who = result.who;
+      this.error = null;
+      load.resolve(this.who);
+      // Publish the refreshed caller first, so login cannot redirect an expired
+      // session straight back to the page that received the 401.
+      if (load.refused && !(wasSignedIn && this.signedIn)) this.toLogin();
+      return;
+    }
   }
 
   /** Go to the sign-in page (and come back here afterwards). */
@@ -107,13 +161,19 @@ class AuthStore {
   }
 
   async logout() {
+    const session = this.#session;
     const r = await authApi.logout();
+    if (this.#session !== session) return;
+    const signedOut = ++this.#session;
+    this.#invalidate();
+    this.who = null;
+    this.error = null;
     if (r.redirect) {
       window.location.href = r.redirect;
       return;
     }
-    await this.load();
-    await goto(loginHref('/ui/'));
+    await this.#start(false);
+    if (this.#session === signedOut) await goto(loginHref('/ui/'));
   }
 }
 

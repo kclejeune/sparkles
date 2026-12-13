@@ -1,6 +1,10 @@
 //! Partial classification answers for EL (`Plain`, `Full`) and Horn (`Horn`, `HornFull`)
 //! tiers (roadmap item 714).
 
+use super::super::{
+    admission_test::{MergePhase, Point, cancel_in_saturation, with_merge_probe, with_point_hook},
+    saturate::STOP_CANCEL,
+};
 use sparkles_owl::classify::{
     Classification, Classifier, Consistency, Error, Limits, Tier, Unmapped,
 };
@@ -8,7 +12,7 @@ use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const EX: &str = "http://ex.org/";
@@ -1060,21 +1064,19 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
             ..Limits::default()
         })
         .unwrap();
-    let total = polls_of(&horn_ax, 1, true);
-    let mut saw_el_partial = false;
-    for k in (0..total).step_by((total / 30).max(1)) {
-        if let Ok(out) = Classifier::of(&horn_ax).classify(&cancelled_at(k, 1, true)) {
-            assert_eq!(out.stats.tier, Tier::Horn); // ontology's syntactic tier
-            check_partial(&out, &el_full, &cs);
-            if !out.complete_for_taken {
-                saw_el_partial = true;
-            }
-        }
-    }
-    assert!(
-        saw_el_partial,
-        "el_only + partial produced no partial answer"
-    );
+    let out = cancel_in_saturation(1, |cancelled| {
+        Classifier::of(&horn_ax).classify(&Limits {
+            threads: 1,
+            el_only: true,
+            partial: true,
+            cancelled: Some(cancelled),
+            ..Limits::default()
+        })
+    })
+    .expect("cancelling EL saturation must return a partial answer");
+    assert_eq!(out.stats.tier, Tier::Horn); // ontology's syntactic tier
+    assert!(!out.complete_for_taken);
+    check_partial(&out, &el_full, &cs);
 
     // 2. Tier D Stop::Work fallback to Horn + subsequent Horn cancel produces sound partial Horn.
     let mut dl_horn_body = horn_plain_ontology(35, false);
@@ -1086,57 +1088,26 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
     let dl_ax = axioms(&dl_horn_body);
     let dl_cs = classes(&dl_ax);
     // Reference: Horn fallback with tiny dl_attempt_work so Tier D falls back to Horn.
-    let horn_ref = Classifier::of(&dl_ax)
-        .classify(&Limits {
-            threads: 1,
-            dl_attempt_work: Some(1),
-            // the attempt bound is a run without counting
-            counting: false,
-            ..Limits::default()
-        })
-        .unwrap();
-    assert!(horn_ref.stats.dl_over_budget);
-    let polls = Arc::new(AtomicUsize::new(0));
-    let p = polls.clone();
-    Classifier::of(&dl_ax)
-        .classify(&Limits {
-            threads: 1,
-            dl_attempt_work: Some(1),
-            // the attempt bound is a run without counting
-            counting: false,
-            cancelled: Some(Arc::new(move || {
-                p.fetch_add(1, Ordering::Relaxed);
-                false
-            })),
-            ..Limits::default()
-        })
-        .unwrap();
-    let total = polls.load(Ordering::Relaxed);
-    let mut saw_fallback_partial = false;
-    for k in (0..total).step_by((total / 40).max(1)) {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let res = Classifier::of(&dl_ax).classify(&Limits {
-            threads: 1,
+    let fallback = Limits {
+        threads: 1,
+        dl_attempt_work: Some(1),
+        counting: false,
+        rooted: false,
+        ..Limits::default()
+    };
+    let horn_ref = Classifier::of(&dl_ax).classify(&fallback).unwrap();
+    assert!(horn_ref.stats.dl_attempt_over);
+    let out = cancel_in_saturation(2, |cancelled| {
+        Classifier::of(&dl_ax).classify(&Limits {
             partial: true,
-            dl_attempt_work: Some(1),
-            // the attempt bound is a run without counting
-            counting: false,
-            cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) >= k)),
-            ..Limits::default()
-        });
-        if let Ok(out) = res
-            && out.stats.dl_over_budget
-            && !out.complete_for_taken
-        {
-            check_partial(&out, &horn_ref, &dl_cs);
-            saw_fallback_partial = true;
-            break;
-        }
-    }
-    assert!(
-        saw_fallback_partial,
-        "Tier D Stop::Work fallback to Horn + partial produced no partial Horn answer"
-    );
+            cancelled: Some(cancelled),
+            ..fallback
+        })
+    })
+    .expect("cancelling Horn fallback saturation must return a partial answer");
+    assert!(out.stats.dl_attempt_over && out.stats.dl_over_budget);
+    assert!(!out.complete_for_taken);
+    check_partial(&out, &horn_ref, &dl_cs);
 
     // 3. Saturation::saturate (`with_taxonomy == false`) never returns partial state.
     let el_ax = axioms(&el_plain_ontology(80, false));
@@ -1159,20 +1130,52 @@ fn el_only_and_tier_d_fallback_to_horn_and_non_partial_saturate() {
     let top_full = Classifier::of(&top_ax)
         .classify(&Limits::default())
         .unwrap();
-    let top_total = polls_of(&top_ax, 1, false);
-    let mut saw_top_partial = false;
-    for k in (0..top_total).step_by((top_total / 30).max(1)) {
-        if let Ok(out) = Classifier::of(&top_ax).classify(&cancelled_at(k, 1, false)) {
-            check_partial(&out, &top_full, &top_cs);
-            if !out.complete_for_taken {
-                saw_top_partial = true;
+    assert!(top_full.taxonomy.is_subclass(
+        &Class::new(format!("{EX}A0")),
+        &Class::new(format!("{EX}TopDom"))
+    ));
+    let queued = Arc::new(AtomicBool::new(false));
+    let queued_at_hook = queued.clone();
+    let cancelled = queued.clone();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped_at_hook = stopped.clone();
+    let limits = Limits {
+        threads: 1,
+        partial: true,
+        cancelled: Some(Arc::new(move || cancelled.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let out = with_merge_probe(
+        move |phase| {
+            if let MergePhase::SatStop {
+                stop: STOP_CANCEL, ..
+            } = phase
+            {
+                stopped_at_hook.store(true, Ordering::Relaxed);
             }
-        }
-    }
+        },
+        || {
+            with_point_hook(
+                move |point| {
+                    if matches!(point, Point::TopChainGlobalQueued { .. }) {
+                        queued_at_hook.store(true, Ordering::Relaxed);
+                    }
+                },
+                || Classifier::of(&top_ax).classify(&limits),
+            )
+        },
+    )
+    .expect("cancelling EL saturation after queuing a projection must return a partial answer");
     assert!(
-        saw_top_partial,
-        "top_chain EL ontology produced no partial answer"
+        queued.load(Ordering::Relaxed),
+        "a projected message must be queued"
     );
+    assert!(
+        stopped.load(Ordering::Relaxed),
+        "saturation must observe cancellation"
+    );
+    assert!(!out.complete_for_taken);
+    check_partial(&out, &top_full, &top_cs);
 
     // 5. Deadline stop on EL and Horn returns valid partial answers.
     for (body, tier) in [

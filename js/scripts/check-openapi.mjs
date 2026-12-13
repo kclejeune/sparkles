@@ -76,6 +76,7 @@ try {
       '--target',
       'es2022',
       'scripts/explanation-contract.ts',
+      'scripts/update-preview-contract.ts',
     ],
     { cwd: JS_DIR },
   );

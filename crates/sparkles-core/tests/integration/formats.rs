@@ -729,7 +729,11 @@ fn a_refused_open_changes_no_files() {
             "rdfs.json",
             serde_json::json!({"rdfsFormat": 2, "graph": "default"}),
         ),
-        ("reasoning.json", serde_json::json!({"reasoningFormat": 3})),
+        ("reasoning.json", serde_json::json!({"reasoningFormat": 4})),
+        (
+            "query-reasoning.json",
+            serde_json::json!({"queryReasoningFormat": 3}),
+        ),
     ];
     let mut failures = Vec::new();
     for (name, content) in newer {

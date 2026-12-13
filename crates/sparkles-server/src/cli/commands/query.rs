@@ -529,16 +529,18 @@ fn query_reasoning_options(
         ReasoningMode::Demand(_) | ReasoningMode::Auto(_) => {
             #[cfg(feature = "reasoning")]
             {
-                let profile = match (profile, rules) {
-                    (_, Some(f)) => Some(sparkles_reasoner::Profile::Rules(
-                        std::fs::read_to_string(&f)
-                            .with_context(|| format!("--rules {}", f.display()))?,
+                let profile_request = match (profile, rules) {
+                    (_, Some(f)) => Some(sparkles_reasoner::ProfileRequest::Explicit(
+                        sparkles_reasoner::Profile::Rules(
+                            std::fs::read_to_string(&f)
+                                .with_context(|| format!("--rules {}", f.display()))?,
+                        ),
                     )),
-                    (Some(p), None) => Some(p.parse::<sparkles_reasoner::Profile>()?),
+                    (Some(p), None) => Some(p.parse::<sparkles_reasoner::ProfileRequest>()?),
                     (None, None) => None,
                 };
                 let demand = sparkles::reasoning::Demand {
-                    profile,
+                    profile: None,
                     // zero lifts the limit
                     max_derived: max_derived.map(|n| if n == 0 { usize::MAX } else { n }),
                 };
@@ -546,7 +548,8 @@ fn query_reasoning_options(
                     ReasoningMode::Auto(_) => ReasoningMode::Auto(demand),
                     _ => ReasoningMode::Demand(demand),
                 };
-                ds.inference_view(mode)?.apply(&mut qopts);
+                ds.inference_view_with_profile_request(mode, profile_request)?
+                    .apply(&mut qopts);
                 Ok(qopts)
             }
             #[cfg(not(feature = "reasoning"))]

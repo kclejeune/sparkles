@@ -10920,7 +10920,10 @@ impl Saturation {
             // saturation round stopped on memory. Retry once fresh with optional
             // tracking disabled to give mandatory classification the full budget.
             #[cfg(test)]
-            el_test_hooks::hit_no_track_retry();
+            {
+                admission_test::hit(admission_test::Point::NoTrackRetry);
+                el_test_hooks::hit_no_track_retry();
+            }
             self.reset_empty();
             #[cfg(test)]
             {
@@ -17218,7 +17221,7 @@ impl Saturation {
             Stop::Timeout => Error::Timeout,
             // the bound on derived conclusions goes back as the memory error that the
             // fallback chain of `run_with` takes
-            Stop::Memory { used } | Stop::Work { used } => Error::Memory {
+            Stop::Memory { used } | Stop::Work { peak: used, .. } => Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
                 used,
             },
@@ -17954,6 +17957,8 @@ impl Saturation {
                 };
                 #[cfg(test)]
                 let is_later_round = !first_round;
+                #[cfg(test)]
+                let merge_pairs = pending_merges.len();
                 let facts_len = if first_round { 0 } else { pending_facts.len() };
                 let mut seed_count: usize = 0;
                 let mut woken_slots: usize = 0;
@@ -18080,7 +18085,30 @@ impl Saturation {
                         }
                         Some(used)
                     };
+                    #[cfg(test)]
+                    if first_round && admission_test::has_hook() {
+                        for &(target, parent) in &reseed_real {
+                            let parent_real = get_ctx(parent).is_some_and(|c| {
+                                let st = c.st.lock();
+                                st.init && st.real && !st.bottom
+                            });
+                            admission_test::hit(admission_test::Point::Phase2ReseedSource {
+                                target,
+                                parent,
+                                parent_real,
+                            });
+                        }
+                    }
                     let mut transfer_used = try_admit_transfer(totals.memory, &mut totals.paid);
+                    #[cfg(test)]
+                    if first_round {
+                        admission_test::hit(
+                            admission_test::Point::Phase2InitialTransferAdmission {
+                                reseeds: reseed_real.len(),
+                                admitted: transfer_used.is_some(),
+                            },
+                        );
+                    }
                     if transfer_used.is_none()
                         && !disj
                         && (track_el
@@ -18097,6 +18125,11 @@ impl Saturation {
                     }
                     let admitted_transfer = match transfer_used {
                         Some(used) => {
+                            #[cfg(test)]
+                            admission_test::hit(admission_test::Point::Phase2TransferReserve {
+                                later: is_later_round,
+                                used,
+                            });
                             let mut ok = woken.try_reserve_exact(woken_slots).is_ok();
                             #[cfg(test)]
                             let mut todo_reserve_idx = 0usize;
@@ -18353,6 +18386,11 @@ impl Saturation {
                     for (e, p) in reseed_real.drain(..) {
                         if let Some(x) = get_ctx(e) {
                             x.todo.lock().push(saturate::Concl::Real(p));
+                            #[cfg(test)]
+                            admission_test::hit(admission_test::Point::Phase2ReseedQueued {
+                                target: e,
+                                parent: p,
+                            });
                         }
                     }
                     if reseed_real_bytes > 0 {
@@ -18466,6 +18504,16 @@ impl Saturation {
                         None
                     },
                 );
+                #[cfg(test)]
+                admission_test::hit(admission_test::Point::Phase2Marking {
+                    tracked: track_el,
+                    sheddable: phase2_has_sheddable_el,
+                    later: is_later_round,
+                    merge_pairs,
+                    before: round.peak_memory,
+                    peak: more.peak,
+                    stop,
+                });
                 drop(woken);
                 let pre_round_peak = totals.peak;
                 totals = saturate::Totals {
@@ -18877,6 +18925,8 @@ impl Saturation {
                             }
                         };
                     let key_bound = |delta: isize| key_budget.tell(delta);
+                    #[cfg(test)]
+                    let optional_refusals_before = el_test_hooks::opt_dep_refusals();
                     let res = if track_el && !key_retry_plain {
                         world::key_merges_with_deps(&ix, &view, &key_bound, &key_budget)
                     } else if !key_retry_plain {
@@ -18889,6 +18939,18 @@ impl Saturation {
                         Ok((m, opt_deps)) => {
                             let (merges_vec, merges_bytes) = m.into_vec();
                             key_budget.finish(&mut totals);
+                            #[cfg(test)]
+                            if !merges_vec.is_empty() {
+                                admission_test::hit(admission_test::Point::Phase2KeyMerges {
+                                    before: pre_key_peak,
+                                    peak: totals.peak,
+                                    tracked: track_el && !key_retry_plain,
+                                    kept_deps: opt_deps.is_some(),
+                                    optional_refused: el_test_hooks::opt_dep_refusals()
+                                        > optional_refusals_before,
+                                    merges: merges_vec.len(),
+                                });
+                            }
                             #[cfg(test)]
                             if !facts.is_empty() && totals.peak > pre_key_peak {
                                 el_test_hooks::record_phase2_key_peak(totals.peak);
@@ -26476,6 +26538,13 @@ impl<'a> WorldBudget<'a> {
             el_test_hooks::hit_opt_dep_refusal();
             return OptionalAdmit::Refused;
         };
+        #[cfg(test)]
+        if admission_test::has_hook() {
+            let held = self.held.load(Ordering::Relaxed).saturating_add(delta);
+            admission_test::hit(admission_test::Point::WorldOptionalAdmission {
+                proposed: self.base.saturating_add(held.max(0) as usize),
+            });
+        }
         let max = self.limits.max_memory;
         if self.charge.is_none() {
             loop {
@@ -27180,6 +27249,14 @@ pub(super) mod el_test_hooks {
                 p.no_track_retries.fetch_add(1, Ordering::Relaxed);
             }
         });
+    }
+
+    pub(super) fn opt_dep_refusals() -> usize {
+        ACTIVE_PROBE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map_or(0, |p| p.opt_dep_refusals.load(Ordering::Relaxed))
+        })
     }
 
     pub(super) fn hit_opt_dep_refusal() {
@@ -36372,42 +36449,24 @@ Ontology(
         dl_horn.push(')');
         let doc = crate::ofn_read::parse(&dl_horn).unwrap();
         let kinds: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
-        let polls = Arc::new(AtomicUsize::new(0));
-        let p = polls.clone();
-        Saturation::new()
-            .classify(
-                &kinds,
-                None,
-                &Limits {
-                    threads: 1,
-                    dl_attempt_work: Some(1),
-                    cancelled: Some(Arc::new(move || {
-                        p.fetch_add(1, Ordering::Relaxed);
-                        false
-                    })),
-                    ..Limits::default()
-                },
-            )
-            .unwrap();
-        let total_polls = polls.load(Ordering::Relaxed);
-        let mut checked_fallback = false;
-        for k in (0..total_polls).step_by((total_polls / 40).max(1)) {
-            let p = Arc::new(AtomicUsize::new(0));
-            let charged = Arc::new(AtomicUsize::new(0));
-            let charge_calls = Arc::new(AtomicUsize::new(0));
-            let refuse_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let c = charged.clone();
-            let cc = charge_calls.clone();
-            let ra = refuse_after.clone();
-            let mut sat = Saturation::new();
-            let res = sat.classify_admitted(
+        let charged = Arc::new(AtomicUsize::new(0));
+        let charge_calls = Arc::new(AtomicUsize::new(0));
+        let refuse_after = Arc::new(AtomicBool::new(false));
+        let c = charged.clone();
+        let cc = charge_calls.clone();
+        let ra = refuse_after.clone();
+        let mut sat = Saturation::new();
+        let mut admitted = admission_test::cancel_in_saturation(2, |cancelled| {
+            sat.classify_admitted(
                 &kinds,
                 None,
                 &Limits {
                     threads: 1,
                     partial: true,
+                    counting: false,
+                    rooted: false,
                     dl_attempt_work: Some(1),
-                    cancelled: Some(Arc::new(move || p.fetch_add(1, Ordering::Relaxed) >= k)),
+                    cancelled: Some(cancelled),
                     charge: Some(Arc::new(move |bytes| {
                         cc.fetch_add(1, Ordering::Relaxed);
                         if ra.load(Ordering::Relaxed) {
@@ -36418,39 +36477,28 @@ Ontology(
                     })),
                     ..Limits::default()
                 },
-            );
-            if let Ok(mut admitted) = res
-                && admitted.classification().stats.dl_over_budget
-                && !admitted.classification().complete_for_taken
-            {
-                let out = admitted.classification();
-                assert!(!out.complete);
-                assert_eq!(out.consistency, Consistency::Unknown);
-                assert!(out.has_all_taxonomy_classes());
-                let paid = charged.load(Ordering::Relaxed);
-                assert!(paid <= out.stats.peak_memory);
-                assert!(out.stats.memory <= out.stats.peak_memory);
-                // Re-running coverage or unmapped-triple fallback on the same admitted
-                // handle must reuse the already admitted full list without asking the
-                // originating pool grant for a single extra byte.
-                refuse_after.store(true, Ordering::Relaxed);
-                let calls_before = charge_calls.load(Ordering::Relaxed);
-                admitted.cover(&kinds, sat.excluded(), None).unwrap();
-                let unmapped = Unmapped {
-                    count: 1,
-                    triples: Vec::new(),
-                    truncated: false,
-                };
-                admitted.leave_out_unmapped(unmapped).unwrap();
-                assert_eq!(charge_calls.load(Ordering::Relaxed), calls_before);
-                checked_fallback = true;
-                break;
-            }
-        }
-        assert!(
-            checked_fallback,
-            "expected a partial Horn stop after Tier D work-limit fallback"
-        );
+            )
+        })
+        .expect("expected a partial Horn stop after Tier D work-limit fallback");
+        let out = admitted.classification();
+        assert!(out.stats.dl_attempt_over && out.stats.dl_over_budget);
+        assert!(!out.complete_for_taken && !out.complete);
+        assert_eq!(out.consistency, Consistency::Unknown);
+        assert!(out.has_all_taxonomy_classes());
+        let paid = charged.load(Ordering::Relaxed);
+        assert!(paid <= out.stats.peak_memory);
+        assert!(out.stats.memory <= out.stats.peak_memory);
+        // Both coverage entry points reuse the full list admitted by the partial run.
+        refuse_after.store(true, Ordering::Relaxed);
+        let calls_before = charge_calls.load(Ordering::Relaxed);
+        admitted.cover(&kinds, sat.excluded(), None).unwrap();
+        let unmapped = Unmapped {
+            count: 1,
+            triples: Vec::new(),
+            truncated: false,
+        };
+        admitted.leave_out_unmapped(unmapped).unwrap();
+        assert_eq!(charge_calls.load(Ordering::Relaxed), calls_before);
 
         // Part B: With `cover_later: true`, expanding a strict subset `incomplete` list to
         // the full signature via `AdmittedClassification` must enforce `max_memory` and
@@ -38809,12 +38857,24 @@ Ontology(
         // Phase 2/3 (not only at assembly/taxonomy) and complete with exact taxonomy.
         let mut ofn = String::from(
             "Prefix(:=<http://ex.org/p3shed#>) Ontology(\n\
-             HasKey(:P (:r) ())\n\
              SubClassOf(:W ObjectOneOf(:w))\n\
              SubClassOf(:W :WTag)\n\
              SubClassOf(ObjectIntersectionOf(ObjectOneOf(:w) :WTag) :WHit)\n",
         );
-        for i in 0..8 {
+        // 64 shared key properties expand each linear spanning-forest `KeyMergeDep`
+        // record so Phase 2 optional tracking peaks above assembly/taxonomy while
+        // keeping axiom count and mandatory memory small.
+        ofn.push_str("HasKey(:P (:r");
+        for j in 0..64 {
+            ofn.push_str(&format!(" :kp{j}"));
+        }
+        ofn.push_str(") ())\n");
+        for j in 0..64 {
+            ofn.push_str(&format!(
+                "SubClassOf(:P ObjectSomeValuesFrom(:kp{j} ObjectOneOf(:kv)))\n"
+            ));
+        }
+        for i in 0..16 {
             ofn.push_str(&format!(
                 "ClassAssertion(:P :k{i})\n\
                  ObjectPropertyAssertion(:r :k{i} :v)\n"
@@ -39606,8 +39666,7 @@ Ontology(
              ClassAssertion(:Seed :s0)\n\
              SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :InitSeed) :InitU)\n",
         );
-        // 48 base key-merged individuals produce 1,128 retained `KeyMergeDep` entries
-        // (~190 KB) for only 96 axioms (tiny `old_ix_bytes`), plus 8 conditional worlds.
+        // The key bucket supplies up to 47 retained forest edges alongside the worlds.
         for i in 0..48 {
             ofn.push_str(&format!(
                 "ClassAssertion(:P :b{i})\n\
@@ -39631,6 +39690,221 @@ Ontology(
         crate::ofn_read::parse(&ofn).unwrap().axioms
     }
 
+    fn phase2_marking_peak(
+        classify: impl FnOnce() -> Result<Classification, Error>,
+    ) -> (Classification, usize, usize) {
+        use admission_test::Point::Phase2Marking;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let observed = Rc::new(Cell::new(None));
+        let record = observed.clone();
+        let out = admission_test::with_point_hook(
+            move |point| {
+                if let Phase2Marking {
+                    tracked: true,
+                    sheddable: true,
+                    later: true,
+                    before,
+                    peak,
+                    stop: None,
+                    ..
+                } = point
+                    && peak > before
+                {
+                    record.set(record.get().max(Some((peak, before))));
+                }
+            },
+            classify,
+        )
+        .unwrap();
+        assert!(out.complete && out.incomplete.is_empty());
+        let (peak, before) = observed
+            .get()
+            .expect("a tracked marking round must grow past its entry peak");
+        (out, peak, before)
+    }
+
+    fn reserve_key_dep_bytes(sat: &mut Saturation, bytes: usize) -> usize {
+        let before = sat.el_deps.bytes();
+        let deps = &mut sat.el_deps.key_merges;
+        if bytes > 0 {
+            let slots = bytes.div_ceil(std::mem::size_of::<world::KeyMergeDep>());
+            deps.reserve_exact(deps.capacity() - deps.len() + slots);
+        }
+        let added = sat.el_deps.bytes() - before;
+        assert!(added >= bytes);
+        added
+    }
+
+    fn run_phase2_marking_retry(
+        base: &[&AxiomKind],
+        edited: &[&AxiomKind],
+        changes: Changes<'_>,
+        limits: &Limits,
+        expect_horn: bool,
+    ) {
+        use admission_test::Point::{
+            HornPhase2Memory, KeptRetry, KeptSaturationStart, NoTrackRetry, Phase2Marking,
+            SaturationStart,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (fresh, cold_peak, cold_before) =
+            phase2_marking_peak(|| Saturation::new().classify(edited, None, limits));
+        if expect_horn {
+            assert_eq!(fresh.stats.tier, Tier::Horn);
+        }
+        let plain =
+            el_test_hooks::with_force_no_track(|| Saturation::new().classify(edited, None, limits))
+                .unwrap();
+        assert!(plain.complete && plain.incomplete.is_empty());
+        assert_eq!(plain.taxonomy, fresh.taxonomy);
+        assert_eq!(plain.consistency, fresh.consistency);
+        let cap = cold_peak - 1;
+        assert!(
+            cold_before <= cap && plain.stats.peak_memory <= cap,
+            "cold tracked marking peak={cold_peak} entry={cold_before} plain peak={}",
+            plain.stats.peak_memory,
+        );
+
+        let prepare = || {
+            let mut sat = Saturation::new();
+            sat.classify(base, None, limits).unwrap();
+            assert!(sat.el_deps.phase2_ran && !sat.el_deps.key_merges.is_empty());
+            sat
+        };
+        let mut kept = prepare();
+        let (kept_out, kept_peak, kept_before) =
+            phase2_marking_peak(|| kept.classify(edited, Some(changes), limits));
+        assert!(kept_out.stats.incremental);
+        assert_eq!(kept_out.taxonomy, fresh.taxonomy);
+        assert_eq!(kept_out.consistency, fresh.consistency);
+
+        // In the kept run, the key pairs have already been applied. The cold run
+        // processes them alongside the new universal fact, so its marking peak is
+        // higher. Use real retained vector capacity to put both stops under one cap.
+        let mut sat = prepare();
+        let added_bytes = reserve_key_dep_bytes(&mut sat, cap.saturating_sub(kept_peak - 1));
+        assert!(
+            kept_before + added_bytes <= cap && kept_peak + added_bytes > cap,
+            "kept marking peak={kept_peak} entry={kept_before} extra={added_bytes} cap={cap}",
+        );
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let observed = events.clone();
+        let (out, counts) = admission_test::with_point_hook(
+            move |point| {
+                if matches!(
+                    point,
+                    KeptSaturationStart
+                        | SaturationStart
+                        | Phase2Marking { .. }
+                        | HornPhase2Memory
+                        | KeptRetry { .. }
+                        | NoTrackRetry
+                ) {
+                    observed.borrow_mut().push(point);
+                }
+            },
+            || {
+                el_test_hooks::with_counts(|| {
+                    sat.classify(
+                        edited,
+                        Some(changes),
+                        &Limits {
+                            max_memory: Some(cap),
+                            ..limits.clone()
+                        },
+                    )
+                })
+            },
+        );
+        let events = events.borrow();
+        let kept_start = events
+            .iter()
+            .position(|p| *p == KeptSaturationStart)
+            .unwrap_or_else(|| panic!("kept saturation was not reached: {events:?}"));
+        let kept_retry = events
+            .iter()
+            .position(|p| matches!(p, KeptRetry { .. }))
+            .unwrap_or_else(|| panic!("kept attempt did not retry: {events:?}"));
+        let plain_retry = events
+            .iter()
+            .position(|p| *p == NoTrackRetry)
+            .unwrap_or_else(|| panic!("cold tracked attempt did not retry: {events:?}"));
+        assert!(
+            kept_start < kept_retry && kept_retry < plain_retry,
+            "{events:?}"
+        );
+        for attempt in [
+            &events[kept_start..kept_retry],
+            &events[kept_retry..plain_retry],
+        ] {
+            assert_eq!(
+                attempt.iter().filter(|p| **p == SaturationStart).count(),
+                1,
+                "{events:?}"
+            );
+            let marked = attempt
+                .iter()
+                .position(|p| {
+                    matches!(
+                        p,
+                        Phase2Marking {
+                            tracked: true,
+                            later: false,
+                            stop: None,
+                            ..
+                        }
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!("tracked marking did not admit its first round: {events:?}")
+                });
+            let stopped = attempt
+                .iter()
+                .position(|p| {
+                    matches!(p, Phase2Marking {
+                tracked: true, sheddable: true, later: true, before,
+                stop: Some(Stop::Memory { used }), ..
+            } if *before <= cap && *used > cap)
+                })
+                .unwrap_or_else(|| {
+                    panic!("tracked later marking did not refuse cap {cap}: {events:?}")
+                });
+            assert!(marked < stopped, "{events:?}");
+            if expect_horn {
+                assert_eq!(
+                    attempt.get(stopped + 1),
+                    Some(&HornPhase2Memory),
+                    "{events:?}"
+                );
+            }
+        }
+        assert!(
+            events[plain_retry..].iter().any(|p| matches!(
+                p,
+                Phase2Marking {
+                    tracked: false,
+                    later: true,
+                    stop: None,
+                    ..
+                }
+            )),
+            "plain marking did not finish: {events:?}"
+        );
+        assert_eq!(counts.no_track_retries, 1);
+        let out = out.unwrap();
+        assert!(out.complete && out.incomplete.is_empty());
+        assert!(out.stats.peak_memory <= cap);
+        assert!(sat.el_deps.is_empty());
+        assert_eq!(out.stats.tier, fresh.stats.tier);
+        assert_eq!(out.taxonomy, fresh.taxonomy);
+        assert_eq!(out.consistency, fresh.consistency);
+    }
+
     #[test]
     fn horn_phase2_retries_required_marking_without_tracking() {
         let base = phase2_retained_metadata_axioms(true);
@@ -39652,69 +39926,60 @@ Ontology(
             partial: true,
             ..Limits::default()
         };
-        let fresh = Saturation::new()
-            .classify(&edited, None, &unrestricted)
-            .unwrap();
-        assert_eq!(fresh.stats.tier, Tier::Horn);
-        assert!(fresh.complete);
-
-        let mut cal = Saturation::new();
-        cal.classify(&held, None, &unrestricted).unwrap();
-        assert!(cal.el_deps.phase2_ran && !cal.el_deps.key_merges.is_empty());
-        let wide = Limits {
-            max_memory: Some(usize::MAX),
-            ..unrestricted.clone()
-        };
-        let kept = cal.classify(&edited, Some(changes), &wide).unwrap();
-        assert!(kept.stats.incremental);
-        let plain =
-            el_test_hooks::with_force_no_track(|| Saturation::new().classify(&edited, None, &wide))
-                .unwrap();
-        let low = plain.stats.peak_memory;
-        let high = kept.stats.peak_memory.max(fresh.stats.peak_memory);
-        let step = (high.saturating_sub(low) / 128).max(16);
-        let mut marking_stop = None;
-        for cap in (low..high).step_by(step) {
-            let mut sat = Saturation::new();
-            sat.classify(&held, None, &unrestricted).unwrap();
-            let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
-            let captured = stopped.clone();
-            let (out, counts) = admission_test::with_point_hook(
-                move |point| {
-                    if point == admission_test::Point::HornPhase2Memory {
-                        captured.set(true);
-                    }
-                },
-                || {
-                    el_test_hooks::with_counts(|| {
-                        sat.classify(
-                            &edited,
-                            Some(changes),
-                            &Limits {
-                                max_memory: Some(cap),
-                                ..unrestricted.clone()
-                            },
-                        )
-                    })
-                },
-            );
-            if stopped.get() {
-                marking_stop = Some((cap, counts.no_track_retries));
-                if counts.no_track_retries > 0 {
-                    let out = out.unwrap();
-                    assert_eq!(out.stats.tier, Tier::Horn);
-                    assert!(out.complete && out.incomplete.is_empty(), "cap {cap}");
-                    assert!(out.stats.peak_memory <= cap);
-                    assert!(sat.el_deps.is_empty());
-                    assert_eq!(out.taxonomy, fresh.taxonomy);
-                    assert_eq!(out.consistency, fresh.consistency);
-                    return;
-                }
-            }
-        }
-        panic!(
-            "no Horn Phase 2 tracking-disabled retry between {low} and {high}; last marking stop: {marking_stop:?}"
+        run_phase2_marking_retry(
+            &held,
+            &edited,
+            changes,
+            &Limits {
+                max_memory: Some(usize::MAX),
+                ..unrestricted
+            },
+            true,
         );
+    }
+
+    fn search_phase2_key_caps(
+        floor: usize,
+        tracked: usize,
+        requests: std::collections::BTreeSet<usize>,
+        mut attempt: impl FnMut(usize) -> (std::collections::BTreeSet<usize>, bool),
+    ) -> Option<usize> {
+        // A posting refusal can change the matcher's storage. Only try exact
+        // one-byte-lower boundaries and consider lower requests from failed runs.
+        let ceilings = |requests: std::collections::BTreeSet<usize>, above| {
+            requests.into_iter().filter_map(move |used| {
+                used.checked_sub(1)
+                    .filter(|&cap| floor <= cap && cap < above)
+            })
+        };
+        let mut candidates: std::collections::BTreeSet<_> = ceilings(requests, tracked).collect();
+        candidates.insert(tracked - 1);
+        while let Some(cap) = candidates.pop_last() {
+            let (requests, accepted) = attempt(cap);
+            if accepted {
+                return Some(cap);
+            }
+            candidates.extend(ceilings(requests, cap));
+        }
+        None
+    }
+
+    #[test]
+    fn el_phase2_key_cap_search_continues_after_refusal_without_a_viable_window() {
+        use std::collections::BTreeSet;
+        let mut attempted = Vec::new();
+        let result = search_phase2_key_caps(100, 130, BTreeSet::from([130]), |cap| {
+            attempted.push(cap);
+            match cap {
+                // Key refusal at this cap is followed by a marking memory stop.
+                129 => (BTreeSet::from([100, 120, 130]), false),
+                // A request reached on the first path provides a viable cap.
+                119 => (BTreeSet::new(), true),
+                _ => panic!("unexpected probe at {cap}"),
+            }
+        });
+        assert_eq!(attempted, [129, 119]);
+        assert_eq!(result, Some(119));
     }
 
     #[test]
@@ -39728,7 +39993,33 @@ Ontology(
         //  (B) when Phase 2's subsequent marking round itself hits `Stop::Memory` while
         //      retained `el_deps`/`worlds` are held, the retry gate triggers `el_no_track`
         //      (`no_track_retries >= 1`) and returns a complete answer instead of truncating.
-        let base_ax = phase2_retained_metadata_axioms(false);
+        let mut base_ax = phase2_retained_metadata_axioms(false);
+        let marker_axiom = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/p2retain#>) Ontology(ClassAssertion(:Marker :n0))",
+        )
+        .unwrap()
+        .axioms
+        .pop()
+        .unwrap();
+        base_ax.push(marker_axiom);
+        let marker = Class::new("http://ex.org/p2retain#Marker");
+        let cohort = [0, 1, 2, 3, 4, 5, 6, 31];
+        let has_marker = |sat: &Saturation, member| {
+            let individual = NamedIndividual::new(format!("http://ex.org/p2retain#n{member}"));
+            let id = sat.interner.individuals.get(&individual).unwrap();
+            let nominal = sat.interner.get(&Node::Nominal(id)).unwrap();
+            sat.raw_has_subsumer(nominal, sat.interner.class_ex(&marker).unwrap())
+        };
+        let assert_cohort = |sat: &Saturation, merged, stage: &str| {
+            for member in cohort {
+                assert_eq!(
+                    has_marker(sat, member),
+                    merged || member == 0,
+                    "{stage}: unexpected Marker membership for n{member}",
+                );
+            }
+            assert!(!has_marker(sat, 7), "{stage}: n7 must stay outside Marker");
+        };
         let base_kinds: Vec<&AxiomKind> = base_ax.iter().map(|a| &a.kind).collect();
 
         let unrestricted = Limits {
@@ -39737,13 +40028,12 @@ Ontology(
             ..Limits::default()
         };
 
-        // Part A: linking `:n0..:n31` to `:v1` triggers 496 new key merges whose optional
-        // `KeyMergeDep` records (~85 KB) push tracked Phase 2 well above `CompareAdmit`,
-        // while shedding the ~190 KB of retained `el_deps`/`worlds` frees far more headroom
-        // than the mandatory Round 2 merge (~45 KB) needs, letting Round 2 finish
-        // incrementally (`stats.incremental == true`, `phase2_shed >= 1`, `complete`).
+        // Adding the second key bucket supplies new optional dependency records.
+        // Calibrate the mandatory path on the same kept incremental edit.
         let mut edit_a_ofn = String::from("Prefix(:=<http://ex.org/p2retain#>) Ontology(\n");
-        for i in 0..32 {
+        // Eight members bound the cost of mandatory marking after the refusal.
+        // The remaining individuals and the retained 48-member bucket still exercise key scanning.
+        for i in cohort {
             edit_a_ofn.push_str(&format!("ObjectPropertyAssertion(:r :n{i} :v1)\n"));
         }
         edit_a_ofn.push_str(")\n");
@@ -39752,82 +40042,250 @@ Ontology(
         let mut next_a = base_kinds.clone();
         next_a.extend_from_slice(&edit_a_refs);
 
-        let mut fresh_a = Saturation::new();
-        let fresh_a_out = fresh_a.classify(&next_a, None, &unrestricted).unwrap();
-        let mut plain_a = Saturation::new();
-        let plain_a_out =
-            el_test_hooks::with_force_no_track(|| plain_a.classify(&next_a, None, &unrestricted))
-                .unwrap();
+        let changes_a = Changes {
+            added: &edit_a_refs,
+            removed: &[],
+        };
+        let mut fresh_sat = Saturation::new();
+        let fresh_a = fresh_sat.classify(&next_a, None, &unrestricted).unwrap();
+        assert!(fresh_a.complete && fresh_a.complete_for_taken && fresh_a.incomplete.is_empty());
+        assert_cohort(&fresh_sat, true, "fresh");
+        let wide = Limits {
+            max_memory: Some(usize::MAX),
+            partial: true,
+            ..unrestricted.clone()
+        };
+        use admission_test::Point::{
+            KeptRetry, KeptSaturationStart, Phase2KeyMerges, Phase2Marking, WorldOptionalAdmission,
+        };
+        use std::cell::RefCell;
+        use std::collections::BTreeSet;
+        use std::rc::Rc;
 
-        let mut cal_a = Saturation::new();
-        cal_a.classify(&base_kinds, None, &unrestricted).unwrap();
-        assert!(!cal_a.worlds.is_empty() && !cal_a.el_deps.is_empty());
-        let cal_a_inc = cal_a
-            .classify(
-                &next_a,
-                Some(Changes {
-                    added: &edit_a_refs,
-                    removed: &[],
-                }),
-                &Limits {
-                    max_memory: Some(usize::MAX),
-                    ..unrestricted.clone()
-                },
-            )
-            .unwrap();
-        assert!(cal_a_inc.stats.incremental);
-
-        let high_a = cal_a_inc.stats.peak_memory;
-        // Fresh `plain_a` merges all 80 base+new individuals at once (holding their full
-        // `woken` buffer in `Bounds::base_memory`), which sits slightly above incremental
-        // Round 1's `key_merges_with_deps` peak (~514 KB) even though post-shed incremental
-        // Round 2 only needs ~350 KB; include the incremental shedding window below it.
-        let low_a = plain_a_out.stats.peak_memory.saturating_sub(64 * 1024);
-        let step_a = ((high_a.saturating_sub(low_a)) / 40).max(256);
-        let mut cap = high_a.saturating_sub(step_a);
-        let mut saw_phase2_shed_inc = false;
-        while cap >= low_a {
+        let prepare = |spare| {
             let mut sat = Saturation::new();
             sat.classify(&base_kinds, None, &unrestricted).unwrap();
-            let lim = Limits {
-                max_memory: Some(cap),
-                partial: true,
-                ..unrestricted.clone()
+            assert!(!sat.worlds.is_empty() && !sat.el_deps.key_merges.is_empty());
+            assert_cohort(&sat, false, "base");
+            reserve_key_dep_bytes(&mut sat, spare);
+            sat
+        };
+        let plain_peak = |spare| {
+            let mut plain = prepare(spare);
+            FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
+            let out = plain.classify(&next_a, Some(changes_a), &wide).unwrap();
+            assert!(!FORCE_REFUSE_REAL_PARENT.with(|c| c.get()));
+            assert!(out.stats.incremental && out.complete && out.incomplete.is_empty());
+            assert_eq!(out.taxonomy, fresh_a.taxonomy);
+            assert_eq!(out.consistency, fresh_a.consistency);
+            assert_cohort(&plain, true, "forced shed");
+            out.stats.peak_memory
+        };
+        #[derive(Default)]
+        struct KeyProbe {
+            key: Option<admission_test::Point>,
+            requests: BTreeSet<usize>,
+            marking: Option<admission_test::Point>,
+        }
+
+        let run_kept = |spare, cap| {
+            let mut sat = prepare(spare);
+            let probe = Rc::new(RefCell::new(KeyProbe::default()));
+            let observed = probe.clone();
+            let mut kept = false;
+            let (out, counts) = admission_test::with_point_hook(
+                move |point| {
+                    let mut report = observed.borrow_mut();
+                    match point {
+                        KeptSaturationStart => kept = true,
+                        KeptRetry { .. } => kept = false,
+                        WorldOptionalAdmission { proposed } if kept && report.key.is_none() => {
+                            report.requests.insert(proposed);
+                        }
+                        Phase2KeyMerges { tracked: true, .. } if kept && report.key.is_none() => {
+                            report.key = Some(point);
+                        }
+                        Phase2Marking {
+                            tracked: false,
+                            later: true,
+                            ..
+                        } if kept
+                            && report.marking.is_none()
+                            && matches!(
+                                report.key,
+                                Some(Phase2KeyMerges {
+                                    kept_deps: false,
+                                    optional_refused: true,
+                                    ..
+                                })
+                            ) =>
+                        {
+                            report.marking = Some(point);
+                        }
+                        _ => {}
+                    }
+                },
+                || {
+                    el_test_hooks::with_counts(|| {
+                        sat.classify(
+                            &next_a,
+                            Some(changes_a),
+                            &Limits {
+                                max_memory: Some(cap),
+                                ..wide.clone()
+                            },
+                        )
+                    })
+                },
+            );
+            (sat, out, counts, probe.take())
+        };
+
+        let tracked_peak = |spare| {
+            let (sat, out, _, probe) = run_kept(spare, usize::MAX);
+            let out = out.unwrap();
+            assert!(out.stats.incremental && out.complete);
+            assert_eq!(out.taxonomy, fresh_a.taxonomy);
+            assert_eq!(out.consistency, fresh_a.consistency);
+            assert_cohort(&sat, true, "tracked calibration");
+            let Some(Phase2KeyMerges {
+                before,
+                peak,
+                merges,
+                kept_deps: true,
+                ..
+            }) = probe.key
+            else {
+                panic!("the tracked edit must retain its new key dependencies");
             };
-            let (res, counts) = el_test_hooks::with_counts(|| {
-                sat.classify(
-                    &next_a,
-                    Some(Changes {
-                        added: &edit_a_refs,
-                        removed: &[],
-                    }),
-                    &lim,
-                )
-            });
-            if let Ok(out) = res
-                && out.stats.incremental
-                && counts.phase2_shed >= 1
+            assert!(
+                peak > before,
+                "key peak {peak} must exceed the earlier peak {before}"
+            );
+            (before, peak, merges, probe.requests)
+        };
+        let plain = plain_peak(0);
+        let (before, peak, merges, requests) = tracked_peak(0);
+        // Retained key buffer capacity is live before and during the optional key
+        // request and freed before marking. Size its spare capacity from the measured
+        // gap so the key admission window can lie above the mandatory marking peak.
+        let last_optional = requests
+            .last()
+            .copied()
+            .expect("key dependencies must request storage");
+        let spare = if plain >= peak.min(last_optional) {
+            plain.saturating_sub(before)
+        } else {
+            0
+        };
+        let ((before, tracked, tracked_merges, requests), plain) = if spare > 0 {
+            (tracked_peak(spare), plain_peak(spare))
+        } else {
+            ((before, peak, merges, requests), plain)
+        };
+        let floor = before.max(plain);
+        assert!(
+            floor < tracked,
+            "Part A has no numeric window: tracked key peak {tracked}, entry peak {before}, plain kept peak {plain}, spare bytes {spare}",
+        );
+
+        let mut attempts = Vec::new();
+        let found = search_phase2_key_caps(floor, tracked, requests, |cap| {
+            let (sat, out, counts, probe) = run_kept(spare, cap);
+            let answer = out
+                .as_ref()
+                .map(|out| (out.complete, out.stats.incremental, out.stats.peak_memory));
+            attempts.push(format!(
+                "cap={cap} key={:?} marking={:?} requests={:?} answer={answer:?} counts={counts:?}",
+                probe.key, probe.marking, probe.requests,
+            ));
+            if let Some(Phase2Marking {
+                stop: Some(stop), ..
+            }) = probe.marking
             {
                 assert!(
-                    out.complete && out.incomplete.is_empty(),
-                    "Part A incremental partial run that shed retained metadata in Phase 2 under cap {cap} (low={low_a}, high={high_a}) must complete: peak={}, counts={counts:?}, incomplete={}",
-                    out.stats.peak_memory,
-                    out.incomplete.len(),
+                    matches!(stop, Stop::Memory { .. }),
+                    "non-memory marking stop: {attempts:#?}"
                 );
-                assert_eq!(out.taxonomy, fresh_a_out.taxonomy);
-                assert!(out.stats.peak_memory <= cap);
-                assert!(sat.el_deps.is_empty() && sat.entangled);
-                saw_phase2_shed_inc = true;
-                break;
             }
-            if cap == low_a {
-                break;
+
+            let out = match out {
+                Err(Error::Memory { .. }) => return (probe.requests, false),
+                Err(error) => {
+                    panic!("unexpected classification failure at cap {cap}: {error}; {attempts:#?}")
+                }
+                Ok(out) => out,
+            };
+            if !out.complete {
+                assert!(
+                    sat.partial_memory && !out.complete_for_taken,
+                    "incomplete answer without a memory stop at cap {cap}: {attempts:#?}"
+                );
+                assert!(
+                    out.consistency == Consistency::Unknown
+                        || out.consistency == fresh_a.consistency,
+                    "partial consistency disagrees with the fresh answer at cap {cap}",
+                );
+                let thing = Class::thing();
+                let nothing = Class::nothing();
+                for sub in out.taxonomy.classes().chain([&thing, &nothing]) {
+                    for sup in out.taxonomy.classes().chain([&thing, &nothing]) {
+                        if out.taxonomy.is_subclass(sub, sup) {
+                            assert!(
+                                fresh_a.taxonomy.is_subclass(sub, sup),
+                                "unsound partial subsumption at cap {cap}: {sub:?} ⊑ {sup:?}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    !has_marker(&sat, 7),
+                    "partial answer must keep n7 outside Marker"
+                );
+                return (probe.requests, false);
             }
-            cap = cap.saturating_sub(step_a).max(low_a);
-        }
-        assert!(
-            saw_phase2_shed_inc,
-            "Part A: expected incremental partial run to shed retained metadata in Phase 2 (`phase2_shed >= 1`) and complete incrementally between low={low_a} and high={high_a}"
+
+            // Validate each complete answer before allowing the search to skip
+            // a cap that missed the required incremental shedding path.
+            assert!(
+                out.complete_for_taken && out.incomplete.is_empty(),
+                "cap {cap}"
+            );
+            assert_eq!(out.taxonomy, fresh_a.taxonomy, "cap {cap}");
+            assert_eq!(out.consistency, fresh_a.consistency, "cap {cap}");
+            assert_cohort(&sat, true, &format!("cap {cap}"));
+            let winner = match (probe.key, probe.marking) {
+                (
+                    Some(Phase2KeyMerges {
+                        kept_deps: false,
+                        optional_refused: true,
+                        merges,
+                        ..
+                    }),
+                    Some(Phase2Marking {
+                        merge_pairs,
+                        stop: None,
+                        ..
+                    }),
+                ) if out.stats.incremental && counts.no_track_retries == 0 => {
+                    assert_eq!(merges, tracked_merges, "tracked merge count at cap {cap}");
+                    assert_eq!(merge_pairs, merges, "marked merge count at cap {cap}");
+                    assert!(counts.opt_dep_refusals >= 1 && counts.phase2_shed >= 1);
+                    assert!(out.stats.peak_memory <= cap);
+                    assert!(sat.el_deps.is_empty() && sat.entangled);
+                    true
+                }
+                _ => false,
+            };
+            (probe.requests, winner)
+        });
+        let cap = found.unwrap_or_else(|| {
+            panic!(
+                "Part A found no viable optional dependency refusal in {floor}..{tracked} with {spare} spare retained bytes: {attempts:#?}",
+            )
+        });
+        eprintln!(
+            "Part A: entry peak {before}, tracked key peak {tracked}, plain kept peak {plain}, spare bytes {spare}, winning cap {cap}; {attempts:#?}",
         );
 
         // Part B: 1 universal axiom `:Seed -> :M0` whose optional support fits, followed by
@@ -39844,73 +40302,15 @@ Ontology(
         let mut next_b = base_kinds.clone();
         next_b.extend_from_slice(&edit_b_refs);
 
-        let mut fresh_b = Saturation::new();
-        let fresh_b_out = fresh_b.classify(&next_b, None, &unrestricted).unwrap();
-        let mut plain_b = Saturation::new();
-        let plain_b_out =
-            el_test_hooks::with_force_no_track(|| plain_b.classify(&next_b, None, &unrestricted))
-                .unwrap();
-        let mut cal_b = Saturation::new();
-        cal_b.classify(&base_kinds, None, &unrestricted).unwrap();
-        let cal_b_inc = cal_b
-            .classify(
-                &next_b,
-                Some(Changes {
-                    added: &edit_b_refs,
-                    removed: &[],
-                }),
-                &Limits {
-                    max_memory: Some(usize::MAX),
-                    ..unrestricted.clone()
-                },
-            )
-            .unwrap();
-        assert!(cal_b_inc.stats.incremental);
-
-        let high_b = cal_b_inc.stats.peak_memory;
-        let low_b = plain_b_out.stats.peak_memory;
-        let step_b = ((high_b.saturating_sub(low_b)) / 32).max(128);
-        let mut cap_b = high_b.saturating_sub(step_b);
-        let mut saw_marking_retry_complete = false;
-        while cap_b >= low_b {
-            let mut sat = Saturation::new();
-            sat.classify(&base_kinds, None, &unrestricted).unwrap();
-            let lim = Limits {
-                max_memory: Some(cap_b),
-                partial: true,
-                ..unrestricted.clone()
-            };
-            let (res, counts) = el_test_hooks::with_counts(|| {
-                sat.classify(
-                    &next_b,
-                    Some(Changes {
-                        added: &edit_b_refs,
-                        removed: &[],
-                    }),
-                    &lim,
-                )
-            });
-            if let Ok(out) = res {
-                assert!(
-                    out.complete && out.incomplete.is_empty(),
-                    "Part B incremental partial run under cap {cap_b} must complete instead of truncating"
-                );
-                assert_eq!(out.taxonomy, fresh_b_out.taxonomy);
-                if counts.no_track_retries >= 1 {
-                    assert!(out.stats.peak_memory <= cap_b);
-                    assert!(sat.el_deps.is_empty());
-                    saw_marking_retry_complete = true;
-                    break;
-                }
-            }
-            if cap_b == low_b {
-                break;
-            }
-            cap_b = cap_b.saturating_sub(step_b).max(low_b);
-        }
-        assert!(
-            saw_marking_retry_complete,
-            "Part B: expected Phase 2 marking-round memory stop with retained metadata to trigger `no_track_retries >= 1` and complete between low={low_b} and high={high_b}"
+        run_phase2_marking_retry(
+            &base_kinds,
+            &next_b,
+            Changes {
+                added: &edit_b_refs,
+                removed: &[],
+            },
+            &wide,
+            false,
         );
     }
 
@@ -40275,6 +40675,104 @@ Ontology(
 
     #[test]
     fn el_phase2_reseed_transfer_preadmits_cap_and_pool() {
+        use admission_test::{Attempt, Point};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Copy, Debug, Default)]
+        struct ReseedHandoff {
+            kept: bool,
+            kept_retry: bool,
+            sources: usize,
+            first_admitted: Option<bool>,
+            reserved_at: Option<usize>,
+            queued: usize,
+            marking_before_retry: usize,
+            freed_after_attempt: Option<usize>,
+            freed_before_reserve: Option<usize>,
+        }
+
+        impl ReseedHandoff {
+            fn assert_transfer(&self, expected: usize, first_admitted: bool, reserved: bool) {
+                assert_eq!(self.sources, expected, "{self:?}");
+                assert_eq!(self.first_admitted, Some(first_admitted), "{self:?}");
+                assert_eq!(self.reserved_at.is_some(), reserved, "{self:?}");
+                assert_eq!(self.queued, if reserved { expected } else { 0 }, "{self:?}");
+            }
+        }
+
+        fn observe_reseed_handoff<T>(
+            expected: Rc<Vec<(Ex, Ex)>>,
+            observe_marking: bool,
+            run: impl FnOnce() -> T,
+        ) -> (T, ReseedHandoff) {
+            let handoff = Rc::new(RefCell::new(ReseedHandoff::default()));
+            let observed = handoff.clone();
+            let marking = handoff.clone();
+            let result = admission_test::with_point_hook(
+                move |point| {
+                    let mut seen = observed.borrow_mut();
+                    match point {
+                        Point::KeptSaturationStart => seen.kept = true,
+                        Point::KeptRetry { .. } if seen.kept => {
+                            seen.kept = false;
+                            seen.kept_retry = true;
+                        }
+                        Point::Phase2ReseedSource {
+                            target,
+                            parent,
+                            parent_real,
+                        } if seen.kept => {
+                            assert!(seen.first_admitted.is_none(), "{seen:?}");
+                            assert!(parent_real, "alternate parent {parent} lost its real mark");
+                            assert_eq!(expected.get(seen.sources), Some(&(target, parent)));
+                            seen.sources += 1;
+                        }
+                        Point::Phase2InitialTransferAdmission { reseeds, admitted }
+                            if seen.kept =>
+                        {
+                            assert_eq!(reseeds, expected.len());
+                            assert_eq!(seen.sources, reseeds, "{seen:?}");
+                            assert!(seen.first_admitted.replace(admitted).is_none(), "{seen:?}");
+                            seen.freed_after_attempt = numeric::tests::watched_deallocations();
+                        }
+                        Point::Phase2TransferReserve { later: false, used } if seen.kept => {
+                            assert!(seen.first_admitted.is_some(), "{seen:?}");
+                            assert!(seen.reserved_at.replace(used).is_none(), "{seen:?}");
+                            seen.freed_before_reserve = numeric::tests::watched_deallocations();
+                        }
+                        Point::Phase2ReseedQueued { target, parent } if seen.kept => {
+                            assert!(seen.reserved_at.is_some(), "{seen:?}");
+                            assert_eq!(expected.get(seen.queued), Some(&(target, parent)));
+                            seen.queued += 1;
+                        }
+                        _ => {}
+                    }
+                },
+                || {
+                    if observe_marking {
+                        admission_test::with_attempt(
+                            None,
+                            true,
+                            move |attempt| {
+                                if matches!(attempt, Attempt::Marking { .. }) {
+                                    let mut seen = marking.borrow_mut();
+                                    if seen.kept {
+                                        seen.marking_before_retry += 1;
+                                    }
+                                }
+                            },
+                            run,
+                        )
+                    } else {
+                        run()
+                    }
+                },
+            );
+            let observed = *handoff.borrow();
+            (result, observed)
+        }
+
         // Regression for R5-1 (Sol P2): a broad alternative-parent `reseed_real` frontier
         // entering Phase 2 must not copy into an unadmitted overlapping `seeds` vector and
         // must pre-admit the remaining transfer staging (`woken` + queued `Concl` messages)
@@ -40283,7 +40781,7 @@ Ontology(
         // across `saturate_counted_tracked`.
         const FRONTIER: usize = 400;
         const PHASE1_CHAIN: usize = 260;
-        const SHED_KEY_CLIQUE: usize = 28;
+        const SHED_KEY_MEMBERS: usize = 28;
         // The kept normalized axioms of roadmap item 1254 count in the memory that the
         // later stages hold beside their own, and would move the peaks that this test
         // calibrates on, so the runs here keep none.
@@ -40297,25 +40795,24 @@ Ontology(
             "Prefix(:=<http://ex.org/reseedxfer#>) Ontology(\n\
              ClassAssertion(:R1Root :r1_root)\n\
              ClassAssertion(:R2Root :r2_root)\n\
-             SubClassOf(:S0 ObjectSomeValuesFrom(:s :T0))\n\
+             ClassAssertion(ObjectSomeValuesFrom(:s :T0) :probe_root)\n\
              SubClassOf(:T0 ObjectOneOf(:b))\n\
              SubClassOf(:T0 :Extra)\n\
              SubClassOf(:Probe ObjectOneOf(:b))\n\
              Declaration(Class(:Probe))\n\
              Declaration(Class(:Extra))\n",
         );
-        // Two parent existential links per frontier class `:S{i}`:
-        // index `8 + 2*i` is `:R1Root ⊑ ∃:r1.:S{i}`, index `8 + 2*i + 1` is `:R2Root ⊑ ∃:r2.:S{i}`.
+        // Each frontier class has two real predecessors. The probe uses a separate
+        // nominal component so invalidating its members cannot clear either parent.
         for i in 0..FRONTIER {
             base_ofn.push_str(&format!(
                 "SubClassOf(:R1Root ObjectSomeValuesFrom(:r1 :S{i}))\n\
                  SubClassOf(:R2Root ObjectSomeValuesFrom(:r2 :S{i}))\n"
             ));
         }
-        // Retained base key-merge dependency clique whose optional `el_deps` storage is
-        // shed at Phase 2 transfer admission without inflating post-shed taxonomy peak.
+        // One key bucket supplies retained dependencies for the natural-shedding arm.
         base_ofn.push_str("HasKey(:ShedK (:sk) ())\n");
-        for i in 0..SHED_KEY_CLIQUE {
+        for i in 0..SHED_KEY_MEMBERS {
             base_ofn.push_str(&format!(
                 "ClassAssertion(:ShedK :sk{i})\n\
                  ObjectPropertyAssertion(:sk :sk{i} :skv)\n"
@@ -40325,8 +40822,10 @@ Ontology(
         let base_ax = crate::ofn_read::parse(&base_ofn).unwrap().axioms;
         let base_kinds: Vec<&AxiomKind> = base_ax.iter().map(|a| &a.kind).collect();
 
-        // Run 1: identify each `:S{i}`'s recorded causal `real_parent` so Run 2 removes
-        // EVERY recorded parent link while keeping the alternative already-real parent.
+        // Remove only the class assertion of the parent with more recorded children.
+        // Its children lose their recorded source while the other nominal and both
+        // sets of TBox links remain. This yields at least half of the frontier even
+        // if the initial run splits its recorded parents between the two roots.
         let mut probe_sat = Saturation::new();
         let probe_out1 = probe_sat
             .classify(&base_kinds, None, &unrestricted)
@@ -40359,7 +40858,7 @@ Ontology(
                     .position(|n| *n == Node::Nominal(id))
             })
             .unwrap() as Ex;
-        let mut remove_indices: Vec<usize> = Vec::with_capacity(FRONTIER);
+        let mut children = [Vec::new(), Vec::new()];
         for i in 0..FRONTIER {
             let s_cls = Class::new(format!("http://ex.org/reseedxfer#S{i}"));
             let s_ex = probe_sat.interner.class_ex(&s_cls).unwrap();
@@ -40368,13 +40867,29 @@ Ontology(
                 rp == r1_ex || rp == r2_ex,
                 "expected :S{i} real_parent to be :r1_root ({r1_ex}) or :r2_root ({r2_ex}), got {rp}"
             );
-            let ax_idx = 8 + 2 * i + usize::from(rp == r2_ex);
-            remove_indices.push(ax_idx);
+            let parent_index = usize::from(rp == r2_ex);
+            let alternate = [r2_ex, r1_ex][parent_index];
+            children[parent_index].push((s_ex, alternate));
         }
+        let removed_parent = usize::from(children[1].len() > children[0].len());
+        let mut expected = std::mem::take(&mut children[removed_parent]);
+        assert!(expected.len() >= FRONTIER.div_ceil(2));
+        expected.sort_unstable();
+        let expected = Rc::new(expected);
+        let prepare = || {
+            let mut sat = Saturation::new();
+            sat.classify(&base_kinds, None, &unrestricted).unwrap();
+            for &(target, _) in expected.iter() {
+                assert_eq!(
+                    sat.el_deps.real_parent[target as usize],
+                    [r1_ex, r2_ex][removed_parent],
+                );
+            }
+            sat
+        };
 
-        // Add a Phase 1 chain in Run 2 so `totals.memory` entering Phase 2 is well above
-        // `CompareAdmit` + `el_invalidation_scratch_peak`, making the Phase 2 `reseed_real`
-        // handoff strictly the global peak.
+        // The Phase 1 chain raises live memory entering Phase 2 above the
+        // comparison and invalidation peak so the transfer sets a new high-water mark.
         let mut add_ofn = String::from("Prefix(:=<http://ex.org/reseedxfer#>) Ontology(\n");
         for i in 0..PHASE1_CHAIN {
             add_ofn.push_str(&format!("SubClassOf(:P{i} :P{})\n", i + 1));
@@ -40382,17 +40897,26 @@ Ontology(
         add_ofn.push_str(")\n");
         let add_ax = crate::ofn_read::parse(&add_ofn).unwrap().axioms;
         let added_refs: Vec<&AxiomKind> = add_ax.iter().map(|a| &a.kind).collect();
-        let removed_refs: Vec<&AxiomKind> = remove_indices
-            .iter()
-            .map(|&idx| &base_ax[idx].kind)
-            .collect();
+        let removed_refs = [&base_ax[removed_parent].kind];
         let mut next_kinds: Vec<&AxiomKind> = base_ax
             .iter()
             .enumerate()
-            .filter(|&(idx, _)| !remove_indices.contains(&idx))
+            .filter(|&(idx, _)| idx != removed_parent)
             .map(|(_, a)| &a.kind)
             .collect();
         next_kinds.extend_from_slice(&added_refs);
+        let classify_edit = |sat: &mut Saturation, limits: &Limits| {
+            el_test_hooks::with_counts(|| {
+                sat.classify(
+                    &next_kinds,
+                    Some(Changes {
+                        added: &added_refs,
+                        removed: &removed_refs,
+                    }),
+                    limits,
+                )
+            })
+        };
 
         let mut fresh = Saturation::new();
         let fresh_out = fresh.classify(&next_kinds, None, &unrestricted).unwrap();
@@ -40400,27 +40924,22 @@ Ontology(
         let extra_cls = Class::new("http://ex.org/reseedxfer#Extra");
         assert!(fresh_out.taxonomy.is_subclass(&probe_cls, &extra_cls));
 
-        // 1. Calibration run with `FORCE_REFUSE_REAL_PARENT = true` (leaving `reseed_real`
-        //    live and charged while optional tracking is dropped): confirm Phase 2 transfer
-        //    is strictly the global peak, actual heap is covered, and all 400 contexts
-        //    are re-marked real with exact fresh parity.
-        let mut cal = Saturation::new();
-        cal.classify(&base_kinds, None, &unrestricted).unwrap();
+        // Forced calibration drops optional tracking before Phase 1. Check the new
+        // transfer peak, actual heap coverage, real marks and fresh taxonomy parity.
+        let mut cal = prepare();
         FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
-        let ((cal_res, cal_counts), cal_sample) = numeric::tests::measure(|| {
-            el_test_hooks::with_counts(|| {
-                cal.classify(
-                    &next_kinds,
-                    Some(Changes {
-                        added: &added_refs,
-                        removed: &removed_refs,
-                    }),
-                    &unrestricted,
-                )
-            })
-        });
+        let (((cal_res, cal_counts), cal_sample), handoff) =
+            observe_reseed_handoff(expected.clone(), false, || {
+                numeric::tests::measure(|| classify_edit(&mut cal, &unrestricted))
+            });
+        handoff.assert_transfer(expected.len(), true, true);
+        assert!(!handoff.kept_retry);
         assert!(!FORCE_REFUSE_REAL_PARENT.with(|c| c.get()));
         let cal_out = cal_res.unwrap();
+        assert_eq!(
+            handoff.reserved_at,
+            Some(cal_counts.phase2_transfer_admitted_used)
+        );
         assert!(cal_out.stats.incremental);
         assert!(cal.el_deps.is_empty() && cal.entangled);
         assert_eq!(cal_out.taxonomy, fresh_out.taxonomy);
@@ -40443,7 +40962,7 @@ Ontology(
                 cal.ctx[s_ex as usize]
                     .get()
                     .is_some_and(|c| c.st.lock().real),
-                ":S{i} must be re-marked real through its surviving alternative parent"
+                ":S{i} must be real after the edited run"
             );
         }
 
@@ -40451,86 +40970,50 @@ Ontology(
         let accept_cap = cal_out.stats.peak_memory;
         let refuse_cap = handoff_peak - 1;
 
-        // 2. With pre-Phase-1 real-parent refusal preserving `reseed_real`, test the exact
-        //    handoff boundary (`refuse_cap` refuses BEFORE pushing to `x.todo`, `handoff_peak`
-        //    accepts incrementally) under BOTH a numeric `max_memory` cap and a refusing pool.
-        // 2a. Numeric `max_memory` refusal at `refuse_cap`.
-        {
-            let mut sat = Saturation::new();
-            sat.classify(&base_kinds, None, &unrestricted).unwrap();
-            let lim = Limits {
-                max_memory: Some(refuse_cap),
-                ..unrestricted.clone()
-            };
-            let saw_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let marking_before_retry = std::sync::Arc::new(AtomicUsize::new(0));
-            let saw_retry_cb = saw_retry.clone();
-            let marking_cb = marking_before_retry.clone();
+        // Test refusal before pushing to `x.todo` at `refuse_cap` and incremental
+        // completion at `accept_cap`, with both a numeric cap and a refusing pool.
+        let check_refusal = |limits: &Limits| {
+            let mut sat = prepare();
             FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
-            let (res, counts) = el_test_hooks::with_counts(|| {
-                admission_test::with_hook(
-                    move |pt| {
-                        if matches!(pt, admission_test::Point::KeptRetry { .. }) {
-                            saw_retry_cb.store(true, Ordering::Release);
-                        }
-                    },
-                    || {
-                        admission_test::with_attempt(
-                            None,
-                            true,
-                            move |attempt| {
-                                if matches!(attempt, admission_test::Attempt::Marking { .. })
-                                    && !saw_retry.load(Ordering::Acquire)
-                                {
-                                    marking_cb.fetch_add(1, Ordering::Relaxed);
-                                }
-                            },
-                            || {
-                                sat.classify(
-                                    &next_kinds,
-                                    Some(Changes {
-                                        added: &added_refs,
-                                        removed: &removed_refs,
-                                    }),
-                                    &lim,
-                                )
-                            },
-                        )
-                    },
-                )
-            });
+            let ((result, counts), handoff) =
+                observe_reseed_handoff(expected.clone(), true, || classify_edit(&mut sat, limits));
+            assert!(!FORCE_REFUSE_REAL_PARENT.with(|c| c.get()));
+            handoff.assert_transfer(expected.len(), false, false);
+            assert!(handoff.kept_retry, "{handoff:?}");
             assert!(
                 counts.phase2_transfer_refusals >= 1,
-                "cap {refuse_cap} must refuse at Phase 2 transfer handoff (counts={counts:?})"
+                "ceiling {refuse_cap} must refuse Phase 2 transfer: {counts:?}"
             );
             assert!(
                 counts.phase2_transfer_attempted > refuse_cap,
-                "transfer attempted ({}) must exceed cap {refuse_cap}",
+                "transfer attempted ({}) must exceed {refuse_cap}",
                 counts.phase2_transfer_attempted
             );
             assert_eq!(
-                marking_before_retry.load(Ordering::Acquire),
-                0,
-                "cap refusal must happen BEFORE pushing seeds to x.todo"
+                handoff.marking_before_retry, 0,
+                "refusal must happen before pushing seeds"
             );
-            match res {
+            match result {
                 Ok(out) => {
                     assert!(!out.stats.incremental);
                     assert!(out.stats.peak_memory <= refuse_cap);
                     assert_eq!(out.taxonomy, fresh_out.taxonomy);
                 }
                 Err(Error::Memory { .. }) => {}
-                Err(e) => panic!("unexpected error under cap {refuse_cap}: {e:?}"),
+                Err(e) => panic!("unexpected error under ceiling {refuse_cap}: {e:?}"),
             }
-        }
+        };
+        // 2a. Numeric `max_memory` refusal at `refuse_cap`.
+        check_refusal(&Limits {
+            max_memory: Some(refuse_cap),
+            ..unrestricted.clone()
+        });
 
         // 2b. Refusing `charge` pool at `refuse_cap`.
         {
-            let mut sat = Saturation::new();
-            sat.classify(&base_kinds, None, &unrestricted).unwrap();
             let paid = std::sync::Arc::new(AtomicUsize::new(0));
             let paid_cb = paid.clone();
-            let lim = Limits {
+            let lim_pool = Limits {
                 charge: Some(std::sync::Arc::new(move |more| {
                     let mut cur = paid_cb.load(Ordering::Relaxed);
                     loop {
@@ -40551,97 +41034,32 @@ Ontology(
                 })),
                 ..unrestricted.clone()
             };
-            let saw_retry = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let marking_before_retry = std::sync::Arc::new(AtomicUsize::new(0));
-            let saw_retry_cb = saw_retry.clone();
-            let marking_cb = marking_before_retry.clone();
-            FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
-            let (res, counts) = el_test_hooks::with_counts(|| {
-                admission_test::with_hook(
-                    move |pt| {
-                        if matches!(pt, admission_test::Point::KeptRetry { .. }) {
-                            saw_retry_cb.store(true, Ordering::Release);
-                        }
-                    },
-                    || {
-                        admission_test::with_attempt(
-                            None,
-                            true,
-                            move |attempt| {
-                                if matches!(attempt, admission_test::Attempt::Marking { .. })
-                                    && !saw_retry.load(Ordering::Acquire)
-                                {
-                                    marking_cb.fetch_add(1, Ordering::Relaxed);
-                                }
-                            },
-                            || {
-                                sat.classify(
-                                    &next_kinds,
-                                    Some(Changes {
-                                        added: &added_refs,
-                                        removed: &removed_refs,
-                                    }),
-                                    &lim,
-                                )
-                            },
-                        )
-                    },
-                )
-            });
+            check_refusal(&lim_pool);
             assert!(paid.load(Ordering::Acquire) <= refuse_cap);
-            assert!(
-                counts.phase2_transfer_refusals >= 1,
-                "pool {refuse_cap} must refuse at Phase 2 transfer handoff (counts={counts:?})"
-            );
-            assert!(
-                counts.phase2_transfer_attempted > refuse_cap,
-                "pool transfer attempted ({}) must exceed {refuse_cap}",
-                counts.phase2_transfer_attempted
-            );
-            assert_eq!(
-                marking_before_retry.load(Ordering::Acquire),
-                0,
-                "pool refusal must happen BEFORE pushing seeds to x.todo"
-            );
-            match res {
-                Ok(out) => {
-                    assert!(!out.stats.incremental);
-                    assert!(out.stats.peak_memory <= refuse_cap);
-                    assert_eq!(out.taxonomy, fresh_out.taxonomy);
-                }
-                Err(Error::Memory { .. }) => {}
-                Err(e) => panic!("unexpected error under pool {refuse_cap}: {e:?}"),
-            }
         }
 
         // 2c. Exact acceptance under both cap and pool at `accept_cap`.
         {
-            let mut sat_cap = Saturation::new();
-            sat_cap.classify(&base_kinds, None, &unrestricted).unwrap();
+            let mut sat_cap = prepare();
             let lim_cap = Limits {
                 max_memory: Some(accept_cap),
                 ..unrestricted.clone()
             };
             FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
-            let (out_cap, counts_cap) = el_test_hooks::with_counts(|| {
-                sat_cap
-                    .classify(
-                        &next_kinds,
-                        Some(Changes {
-                            added: &added_refs,
-                            removed: &removed_refs,
-                        }),
-                        &lim_cap,
-                    )
-                    .unwrap()
-            });
+            let ((out_cap, counts_cap), handoff) =
+                observe_reseed_handoff(expected.clone(), false, || {
+                    classify_edit(&mut sat_cap, &lim_cap)
+                });
+            assert!(!FORCE_REFUSE_REAL_PARENT.with(|c| c.get()));
+            handoff.assert_transfer(expected.len(), true, true);
+            assert!(!handoff.kept_retry);
+            let out_cap = out_cap.unwrap();
             assert!(out_cap.stats.incremental);
             assert!(out_cap.stats.peak_memory <= accept_cap);
             assert_eq!(counts_cap.phase2_transfer_refusals, 0);
             assert_eq!(out_cap.taxonomy, fresh_out.taxonomy);
 
-            let mut sat_pool = Saturation::new();
-            sat_pool.classify(&base_kinds, None, &unrestricted).unwrap();
+            let mut sat_pool = prepare();
             let paid = std::sync::Arc::new(AtomicUsize::new(0));
             let paid_cb = paid.clone();
             let lim_pool = Limits {
@@ -40666,18 +41084,14 @@ Ontology(
                 ..unrestricted.clone()
             };
             FORCE_REFUSE_REAL_PARENT.with(|c| c.set(true));
-            let (out_pool, counts_pool) = el_test_hooks::with_counts(|| {
-                sat_pool
-                    .classify(
-                        &next_kinds,
-                        Some(Changes {
-                            added: &added_refs,
-                            removed: &removed_refs,
-                        }),
-                        &lim_pool,
-                    )
-                    .unwrap()
-            });
+            let ((out_pool, counts_pool), handoff) =
+                observe_reseed_handoff(expected.clone(), false, || {
+                    classify_edit(&mut sat_pool, &lim_pool)
+                });
+            assert!(!FORCE_REFUSE_REAL_PARENT.with(|c| c.get()));
+            handoff.assert_transfer(expected.len(), true, true);
+            assert!(!handoff.kept_retry);
+            let out_pool = out_pool.unwrap();
             assert!(out_pool.stats.incremental);
             assert!(out_pool.stats.peak_memory <= accept_cap);
             assert!(paid.load(Ordering::Acquire) <= accept_cap);
@@ -40690,21 +41104,28 @@ Ontology(
         //    all earlier phases, and cap at `tracked_handoff - 1` under both cap and pool
         //    so Phase 2 transfer sheds optional tracking while preserving `reseed_real` and
         //    admits the post-shed transfer with zero handoff refusals.
-        let mut cal_tracked = Saturation::new();
-        cal_tracked
-            .classify(&base_kinds, None, &unrestricted)
-            .unwrap();
-        let (tracked_res, tracked_counts) = el_test_hooks::with_counts(|| {
-            cal_tracked.classify(
-                &next_kinds,
-                Some(Changes {
-                    added: &added_refs,
-                    removed: &removed_refs,
-                }),
-                &unrestricted,
-            )
-        });
+        let prepare_tracked = || {
+            let mut sat = prepare();
+            assert!(!sat.el_deps.key_merges.is_empty());
+            // Keep a real spare backing buffer beside the mandatory reseed frontier.
+            // Its bytes belong to the retained metadata until the classifier sheds it.
+            // The amount is independent of the number of key witnesses in the forest.
+            const SPARE_DEP_BYTES: usize = 64 * 1024;
+            reserve_key_dep_bytes(&mut sat, SPARE_DEP_BYTES);
+            sat
+        };
+        let mut cal_tracked = prepare_tracked();
+        let ((tracked_res, tracked_counts), handoff) =
+            observe_reseed_handoff(expected.clone(), false, || {
+                classify_edit(&mut cal_tracked, &unrestricted)
+            });
+        handoff.assert_transfer(expected.len(), true, true);
+        assert!(!handoff.kept_retry);
         let tracked_out = tracked_res.unwrap();
+        assert_eq!(
+            handoff.reserved_at,
+            Some(tracked_counts.phase2_transfer_admitted_used)
+        );
         assert!(tracked_out.stats.incremental);
         assert!(
             tracked_counts.phase2_transfer_pre_peak < tracked_counts.phase2_transfer_admitted_used,
@@ -40717,39 +41138,62 @@ Ontology(
             shed_cap >= accept_cap,
             "natural shed cap ({shed_cap}) must cover post-shed incremental peak ({accept_cap})"
         );
-        {
-            let mut sat_cap = Saturation::new();
-            sat_cap.classify(&base_kinds, None, &unrestricted).unwrap();
-            let lim_cap = Limits {
-                max_memory: Some(shed_cap),
-                ..unrestricted.clone()
-            };
-            let (res_cap, counts_cap) = el_test_hooks::with_counts(|| {
-                sat_cap.classify(
-                    &next_kinds,
-                    Some(Changes {
-                        added: &added_refs,
-                        removed: &removed_refs,
-                    }),
-                    &lim_cap,
-                )
-            });
-            let out_cap = res_cap.expect("natural cap shed at transfer handoff must succeed");
-            assert!(
-                out_cap.stats.incremental,
-                "natural cap shed must complete incrementally (counts={counts_cap:?})"
+        let run_natural = |limits: &Limits| {
+            let mut sat = prepare_tracked();
+            let deps = &sat.el_deps.key_merges;
+            numeric::tests::watch_deallocation(
+                deps.as_ptr().addr(),
+                std::alloc::Layout::array::<world::KeyMergeDep>(deps.capacity()).unwrap(),
             );
-            assert!(out_cap.stats.peak_memory <= shed_cap);
+            struct ClearWatch;
+            impl Drop for ClearWatch {
+                fn drop(&mut self) {
+                    let _ = numeric::tests::take_watched_deallocations();
+                }
+            }
+            let _watch = ClearWatch;
+            let ((result, counts), handoff) =
+                observe_reseed_handoff(expected.clone(), false, || classify_edit(&mut sat, limits));
+            handoff.assert_transfer(expected.len(), false, true);
+            assert!(!handoff.kept_retry);
+            assert!(handoff.reserved_at.unwrap() <= shed_cap, "{handoff:?}");
+            let out = result.expect("natural shed at transfer handoff must succeed");
             assert!(
-                counts_cap.phase2_transfer_shed >= 1,
-                "natural cap shed must occur at Phase 2 transfer admission (counts={counts_cap:?})"
+                out.stats.incremental,
+                "natural shed must stay incremental: {counts:?}"
             );
-            assert_eq!(counts_cap.phase2_transfer_refusals, 0);
-            assert!(sat_cap.el_deps.is_empty() && sat_cap.entangled);
-            assert_eq!(out_cap.taxonomy, fresh_out.taxonomy);
+            assert!(out.stats.peak_memory <= shed_cap);
+            assert_eq!(counts.phase2_transfer_shed, 1, "{counts:?}");
+            assert_eq!(counts.phase2_later_transfer_shed, 0, "{counts:?}");
+            assert_eq!(counts.phase2_transfer_refusals, 0);
+            assert_eq!(
+                handoff.freed_after_attempt,
+                Some(0),
+                "retained key buffer must outlive the first admission attempt"
+            );
+            assert_eq!(
+                handoff.freed_before_reserve,
+                Some(1),
+                "retained key buffer must be freed before the first transfer reservation"
+            );
+            assert!(sat.el_deps.is_empty() && sat.entangled);
+            for &(target, _) in expected.iter() {
+                assert!(
+                    sat.ctx[target as usize]
+                        .get()
+                        .is_some_and(|c| c.st.lock().real),
+                    "reseeded context {target} must stay real after the initial handoff"
+                );
+            }
+            assert_eq!(out.taxonomy, fresh_out.taxonomy);
+            assert!(out.taxonomy.is_subclass(&probe_cls, &extra_cls));
+        };
 
-            let mut sat_pool = Saturation::new();
-            sat_pool.classify(&base_kinds, None, &unrestricted).unwrap();
+        run_natural(&Limits {
+            max_memory: Some(shed_cap),
+            ..unrestricted.clone()
+        });
+        {
             let paid = std::sync::Arc::new(AtomicUsize::new(0));
             let paid_cb = paid.clone();
             let lim_pool = Limits {
@@ -40773,30 +41217,8 @@ Ontology(
                 })),
                 ..unrestricted.clone()
             };
-            let (res_pool, counts_pool) = el_test_hooks::with_counts(|| {
-                sat_pool.classify(
-                    &next_kinds,
-                    Some(Changes {
-                        added: &added_refs,
-                        removed: &removed_refs,
-                    }),
-                    &lim_pool,
-                )
-            });
-            let out_pool = res_pool.expect("natural pool shed at transfer handoff must succeed");
-            assert!(
-                out_pool.stats.incremental,
-                "natural pool shed must complete incrementally (counts={counts_pool:?})"
-            );
-            assert!(out_pool.stats.peak_memory <= shed_cap);
+            run_natural(&lim_pool);
             assert!(paid.load(Ordering::Acquire) <= shed_cap);
-            assert!(
-                counts_pool.phase2_transfer_shed >= 1,
-                "natural pool shed must occur at Phase 2 transfer admission (counts={counts_pool:?})"
-            );
-            assert_eq!(counts_pool.phase2_transfer_refusals, 0);
-            assert!(sat_pool.el_deps.is_empty() && sat_pool.entangled);
-            assert_eq!(out_pool.taxonomy, fresh_out.taxonomy);
         }
     }
 

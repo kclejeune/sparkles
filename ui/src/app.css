@@ -70,28 +70,36 @@
   --surface-3: #e6e9ef;
   --border: #dcdfe6;
   --border-strong: #c5cad4;
+  --control-edge: #737e91;
   --text: #1a1f2b;
-  --text-2: #525b6d;
-  --text-3: #626a7c;
+  --text-2: #495365;
+  --text-3: #606879;
   --hover: rgba(26, 31, 43, 0.05);
   --active: rgba(26, 31, 43, 0.08);
 
   --spark: #e5a117;
-  --spark-ink: #8a5a00;
+  --spark-ink: #805300;
   --spark-soft: rgba(229, 161, 23, 0.14);
   --on-spark: #1a1300;
 
-  --iri: #2459c7;
-  --literal: #0a7462;
-  --bnode: #7d45c9;
-  --var: #b23a72;
+  --iri: #1548b5;
+  --literal: #065e50;
+  --bnode: #692eaf;
+  --var: #942255;
   --kw: #34436b;
-  --num: #a35b00;
-  --comment: #8a93a3;
+  --num: #7b4300;
+  --comment: var(--text-2);
+  --inferred-soft: color-mix(in srgb, var(--inferred) 16%, transparent);
 
-  --ok: #187a48;
-  --warn: #975a00;
-  --danger: #bf3434;
+  --ok: #126b40;
+  --warn: #864f00;
+  --danger: #af282d;
+  --inferred: #4a4a94;
+  --danger-fill: #bf3434;
+  --danger-hover: #aa252b;
+  --danger-pressed: #941e24;
+  --on-danger: #ffffff;
+  --warn-soft: rgba(206, 131, 0, 0.12);
   --danger-soft: rgba(201, 60, 60, 0.1);
   --ok-soft: rgba(31, 143, 85, 0.12);
   /* the time slider's compare mode: what a later state added, and what it removed */
@@ -118,9 +126,34 @@
   --shadow-pop: 0 10px 30px -8px rgba(20, 26, 40, 0.25), 0 0 0 1px rgba(20, 26, 40, 0.06);
   --shadow-overlay: 0 24px 64px -12px rgba(20, 26, 40, 0.35), 0 0 0 1px rgba(20, 26, 40, 0.06);
   --scrim: rgba(20, 26, 40, 0.32);
-  --focus: 0 0 0 2px var(--surface), 0 0 0 4px rgba(36, 89, 199, 0.55);
+  --focus-ring: var(--iri);
+  /* Existing composite widgets use this as a box-shadow. New controls use outlines. */
+  --focus: 0 0 0 2px var(--surface), 0 0 0 4px var(--focus-ring);
+
+  /* Compatibility for existing views. New styles use the tokens on the right. */
+  --accent: var(--iri);
+  --accent-fg: var(--surface);
+  --bg-muted: var(--surface-2);
+  --bg-subtle: var(--surface-2);
+  --fg: var(--text);
+  --font-sans: var(--font-ui);
+  --font-sm: var(--fs-sm);
+  --link: var(--iri);
+  --lit: var(--literal);
+  --muted: var(--text-2);
+  --radius: var(--r);
+  --shadow: var(--shadow-pop);
+  --shadow-md: var(--shadow-pop);
+  --space-2: var(--sp-2);
+  --space-3: var(--sp-3);
+  --success: var(--ok);
+  --text-muted: var(--text-2);
+  --warn-bg: var(--warn-soft);
+  --warn-fg: var(--warn);
+  --warning: var(--warn);
 }
 
+/* Generated from the explicit dark theme by node ui/scripts/sync-dark-theme.mjs. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     color-scheme: dark;
@@ -130,24 +163,30 @@
     --surface-3: #282e3a;
     --border: #2c3240;
     --border-strong: #3a4252;
+    --control-edge: #76849c;
     --text: #e3e6ed;
-    --text-2: #9ba3b4;
+    --text-2: #b8c1d0;
     --text-3: #9098aa;
     --hover: rgba(227, 230, 237, 0.05);
     --active: rgba(227, 230, 237, 0.09);
     --spark: #f2b233;
     --spark-ink: #f5c25a;
     --spark-soft: rgba(242, 178, 51, 0.14);
-    --iri: #7ea8ff;
-    --literal: #4fcfb2;
-    --bnode: #b996ff;
-    --var: #f07fb3;
-    --kw: #aebbd9;
-    --num: #f0a95b;
-    --comment: #6c7486;
+    --iri: #99c1ff;
+    --literal: #51d5b6;
+    --bnode: #d0b4ff;
+    --var: #ffa8cb;
+    --kw: #b6c5e3;
+    --num: #fbb567;
     --ok: #4cc987;
     --warn: #f0a44b;
-    --danger: #ff7a70;
+    --danger: #ff8076;
+    --inferred: #b5baff;
+    --danger-fill: #ff7a70;
+    --danger-hover: #ff948a;
+    --danger-pressed: #f2635a;
+    --on-danger: #2b0807;
+    --warn-soft: rgba(240, 164, 75, 0.12);
     --danger-soft: rgba(255, 122, 112, 0.12);
     --ok-soft: rgba(76, 201, 135, 0.12);
     --lens-1: #6ea8ff;
@@ -166,7 +205,6 @@
     --shadow-pop: 0 14px 40px -10px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06);
     --shadow-overlay: 0 24px 64px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.08);
     --scrim: rgba(0, 0, 0, 0.5);
-    --focus: 0 0 0 2px var(--surface), 0 0 0 4px rgba(126, 168, 255, 0.6);
   }
 }
 
@@ -178,24 +216,30 @@
   --surface-3: #282e3a;
   --border: #2c3240;
   --border-strong: #3a4252;
+  --control-edge: #76849c;
   --text: #e3e6ed;
-  --text-2: #9ba3b4;
+  --text-2: #b8c1d0;
   --text-3: #9098aa;
   --hover: rgba(227, 230, 237, 0.05);
   --active: rgba(227, 230, 237, 0.09);
   --spark: #f2b233;
   --spark-ink: #f5c25a;
   --spark-soft: rgba(242, 178, 51, 0.14);
-  --iri: #7ea8ff;
-  --literal: #4fcfb2;
-  --bnode: #b996ff;
-  --var: #f07fb3;
-  --kw: #aebbd9;
-  --num: #f0a95b;
-  --comment: #6c7486;
+  --iri: #99c1ff;
+  --literal: #51d5b6;
+  --bnode: #d0b4ff;
+  --var: #ffa8cb;
+  --kw: #b6c5e3;
+  --num: #fbb567;
   --ok: #4cc987;
   --warn: #f0a44b;
-  --danger: #ff7a70;
+  --danger: #ff8076;
+  --inferred: #b5baff;
+  --danger-fill: #ff7a70;
+  --danger-hover: #ff948a;
+  --danger-pressed: #f2635a;
+  --on-danger: #2b0807;
+  --warn-soft: rgba(240, 164, 75, 0.12);
   --danger-soft: rgba(255, 122, 112, 0.12);
   --ok-soft: rgba(76, 201, 135, 0.12);
   --lens-1: #6ea8ff;
@@ -214,7 +258,6 @@
   --shadow-pop: 0 14px 40px -10px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --shadow-overlay: 0 24px 64px -12px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.08);
   --scrim: rgba(0, 0, 0, 0.5);
-  --focus: 0 0 0 2px var(--surface), 0 0 0 4px rgba(126, 168, 255, 0.6);
 }
 
 @media (max-width: 1199px) {
@@ -300,8 +343,10 @@ a {
   color: var(--iri);
   text-decoration: none;
 }
-a:hover {
+a:hover,
+button.link {
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 code,
@@ -312,10 +357,33 @@ pre,
   font-variant-ligatures: none;
 }
 
-:focus-visible {
-  outline: none;
-  box-shadow: var(--focus);
-  border-radius: var(--r-sm);
+/* An outline survives suppressed shadows and leaves the control's shape intact.
+   A transparent native control puts the same ring on its visible label. */
+:focus-visible,
+:is(.input, .select, .textarea):focus,
+.file-btn:focus-within,
+.segmented > label:has(input:focus-visible),
+.dropdown-item:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* CodeMirror draws syntax annotations in tertiary ink. Selected text needs
+   secondary ink even over a highlighted diagnostic line. */
+.cm-editor {
+  --text-3: var(--text-2);
+}
+/* These scrollports clip an outer ring. Keep the outline inside their edges. */
+.tab:focus-visible,
+.cm-editor:has(.cm-content:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  :root {
+    --focus-ring: Highlight;
+  }
 }
 
 ::selection {
@@ -342,11 +410,11 @@ pre,
   white-space: nowrap;
   user-select: none;
 }
-.btn:hover:not(:disabled) {
+.btn:where(:not(.primary, .solid, .ghost)):hover:not(:disabled) {
   background: var(--surface-2);
   border-color: var(--border-strong);
 }
-.btn:active:not(:disabled) {
+.btn:where(:not(.primary, .solid, .ghost)):active:not(:disabled) {
   background: var(--surface-3);
 }
 .btn:disabled {
@@ -359,8 +427,9 @@ pre,
   color: var(--on-spark);
   font-weight: 600;
 }
-/* a primary action that cannot run yet is grey, not a faded amber that reads as busy */
-.btn.primary:disabled {
+/* A disabled action keeps a readable label and loses its action colour. */
+.btn.primary:disabled,
+.btn.danger.solid:disabled {
   background: var(--surface-3);
   color: var(--text-2);
   opacity: 1;
@@ -374,9 +443,15 @@ pre,
   color: var(--danger);
 }
 .btn.danger.solid {
-  background: var(--danger);
-  color: #fff;
+  background: var(--danger-fill);
+  color: var(--on-danger);
   border-color: transparent;
+}
+.btn.danger.solid:hover:enabled {
+  background: var(--danger-hover);
+}
+.btn.danger.solid:active:enabled {
+  background: var(--danger-pressed);
 }
 .btn.ghost {
   background: transparent;
@@ -386,7 +461,7 @@ pre,
   background: var(--hover);
   border-color: transparent;
 }
-.btn.sm {
+.btn:is(.sm, .xs) {
   height: var(--ctl-h-sm);
   padding: 0 var(--sp-2);
   font-size: var(--fs-sm);
@@ -395,12 +470,11 @@ pre,
   width: var(--ctl-h);
   padding: 0;
 }
-.btn.icon.sm {
+.btn.icon:is(.sm, .xs) {
   width: var(--ctl-h-sm);
 }
 .btn .kbd {
-  opacity: 0.65;
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 500;
 }
 
@@ -409,7 +483,7 @@ pre,
 .textarea {
   height: var(--ctl-h);
   padding: 0 var(--sp-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-edge);
   border-radius: var(--r);
   background: var(--surface);
   color: var(--text);
@@ -447,12 +521,13 @@ select {
   max-width: 100%;
   overflow: hidden;
 }
-.input:focus,
-.select:focus,
-.textarea:focus {
-  outline: none;
-  border-color: var(--iri);
-  box-shadow: 0 0 0 3px rgba(36, 89, 199, 0.18);
+:is(.input, .select, .textarea):disabled {
+  background-color: var(--surface-2);
+  color: var(--text-2);
+  cursor: not-allowed;
+}
+:is(.input, .select, .textarea):is([aria-invalid='true'], :user-invalid) {
+  border-color: var(--danger);
 }
 .input::placeholder,
 .textarea::placeholder {
@@ -546,9 +621,6 @@ details.disclosure > .disclosure-body {
   opacity: 0;
   width: 100%;
   cursor: pointer;
-}
-.file-btn:focus-within {
-  box-shadow: var(--focus);
 }
 
 /* --- surfaces ----------------------------------------------------------- */
@@ -816,9 +888,9 @@ details.disclosure > .disclosure-body {
   align-items: center;
   gap: 0.3em;
   height: 32px;
-  padding: 0 12px;
+  padding: 0 var(--sp-3);
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   background: var(--surface);
   color: var(--text-2);
   font-size: var(--fs-sm);
@@ -956,13 +1028,7 @@ a.stat-chip:hover {
   white-space: nowrap;
   cursor: pointer;
 }
-/* a finger needs the full control height, and on a phone a 44 px target */
-@media (pointer: coarse) {
-  .segmented > :is(button, .btn, label) {
-    height: var(--ctl-h);
-  }
-}
-@media (max-width: 760px) {
+@media (pointer: coarse), (max-width: 760px) {
   .segmented > :is(button, .btn, label) {
     min-height: 44px;
   }
@@ -1007,9 +1073,6 @@ a.stat-chip:hover {
 .segmented > label {
   position: relative;
 }
-.segmented > label:has(input:focus-visible) {
-  box-shadow: var(--focus);
-}
 .segmented input[type='radio'] {
   position: absolute;
   inset: 0;
@@ -1052,6 +1115,19 @@ a.stat-chip:hover {
 .dropdown-item:focus-visible {
   background: var(--hover);
 }
+/* Enlarge standalone actions without changing fixed-height data rows. */
+@media (pointer: coarse) {
+  .page-actions,
+  dialog .actions {
+    --ctl-h: 44px;
+    --ctl-h-sm: 44px;
+  }
+  .dropdown-item,
+  details.disclosure > summary {
+    min-height: 44px;
+    align-content: center;
+  }
+}
 .dropdown-item:disabled {
   opacity: 0.5;
   cursor: default;
@@ -1089,7 +1165,7 @@ a.btn {
   height: 18px;
   padding: 0 6px;
   border-radius: var(--r-pill);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   font-weight: 600;
   background: var(--surface-3);
   color: var(--text-2);
@@ -1109,6 +1185,7 @@ a.btn {
 .tab .count:empty {
   display: none;
 }
+.badge.spark,
 .count-badge.spark {
   background: var(--spark-soft);
   color: var(--spark-ink);
@@ -1117,9 +1194,18 @@ a.btn {
   background: var(--ok-soft);
   color: var(--ok);
 }
-.badge.spark {
-  background: var(--spark-soft);
-  color: var(--spark-ink);
+.badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.badge.inferred {
+  /* Scoped badges still refer to the three spark roles. Keep inference
+     distinct from selection even in those views. */
+  --spark: var(--inferred);
+  --spark-ink: var(--inferred);
+  --spark-soft: var(--inferred-soft);
+  background: var(--inferred-soft);
+  color: var(--inferred);
 }
 .badge.danger {
   background: var(--danger-soft);
@@ -1290,8 +1376,8 @@ table.data[data-stack] tbody tr:hover td {
   display: grid;
   place-items: center;
   align-content: center;
-  gap: 8px;
-  padding: 40px 16px;
+  gap: var(--sp-2);
+  padding: var(--sp-10) var(--sp-4);
   color: var(--text-2);
   text-align: center;
 }
@@ -1400,7 +1486,7 @@ kbd,
   border-radius: var(--r-sm);
   background: var(--surface);
   color: var(--text-3);
-  font: 500 var(--fs-xs) / 1 var(--font-mono);
+  font: 500 var(--fs-sm) / 1 var(--font-mono);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1505,7 +1591,7 @@ kbd,
   color: var(--iri);
 }
 .term-links .sfx {
-  font: 11px var(--font-mono);
+  font: var(--fs-sm) var(--font-mono);
   color: var(--text-3);
 }
 .term-flow {
@@ -1522,7 +1608,7 @@ kbd,
   white-space: pre-wrap;
 }
 .lang-tag {
-  font: 600 10px var(--font-ui);
+  font: 600 var(--fs-sm) var(--font-ui);
   color: var(--text-3);
   border: 1px solid var(--border);
   border-radius: var(--r-sm);

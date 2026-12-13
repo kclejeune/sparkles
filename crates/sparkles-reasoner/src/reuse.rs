@@ -421,6 +421,15 @@ pub(crate) fn anchor(key: (String, u64), snap: &Snapshot, view: String, relevanc
     held.push_back(a);
 }
 
+#[cfg(test)]
+pub(crate) fn anchored_generation(generation: u64) -> bool {
+    let prefix = format!("{generation}|");
+    ANCHORS_HELD
+        .lock()
+        .iter()
+        .any(|entry| entry.key.0.starts_with(&prefix))
+}
+
 /// Drop every anchor, as [`crate::tables::clear`] drops the tables.
 pub(crate) fn clear() {
     ANCHORS_HELD.lock().clear();

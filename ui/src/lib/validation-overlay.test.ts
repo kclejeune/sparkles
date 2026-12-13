@@ -3,6 +3,10 @@ import type { ShaclResult } from './api';
 import {
   badges,
   componentKind,
+  confirmedReceipt,
+  applyUpdate,
+  branchRevision,
+  previewUpdate,
   countsText,
   fixGraph,
   sourceFixGraph,
@@ -129,6 +133,94 @@ describe('resolution', () => {
   });
 });
 
+const datasetId = 'fde22d87-a05d-43d6-9fb4-d6f356bb9642';
+const draft = { datasetId, branchId: 'a67af52f-6a13-4a84-8def-981b97bfed95', commit: 3 };
+const mainHeaders = { 'Sparkles-Dataset-Id': datasetId, 'Sparkles-Commit': '3' };
+const draftHeaders = {
+  ...mainHeaders,
+  'Sparkles-Branch': 'draft',
+  'Sparkles-Branch-Id': draft.branchId,
+};
+
+describe('validation target identity', () => {
+  it('accepts a no-op on a draft even when the unchanged commit originated on main', async () => {
+    const body = { dataset: 'ds', datasetId, committed: false, commit: { seq: 3, branch: 'main' } };
+    const response = Response.json(body, { headers: draftHeaders });
+    expect(await confirmedReceipt('ds@draft', draft, response)).toEqual(body);
+  });
+
+  it.each(['Sparkles-Branch-Id', 'Sparkles-Dataset-Id', 'Sparkles-Commit'])(
+    'refuses a receipt missing %s',
+    async (key) => {
+      const headers = new Headers(draftHeaders);
+      headers.delete(key);
+      const response = Response.json(
+        { dataset: 'ds', datasetId, committed: false, commit: { seq: 3 } },
+        { headers },
+      );
+      await expect(confirmedReceipt('ds@draft', draft, response)).rejects.toThrow(/Refresh/);
+    },
+  );
+
+  it('rejects inconsistent commit numbers in a main receipt', async () => {
+    const response = Response.json(
+      { dataset: 'ds', datasetId, committed: true, commit: { seq: 4 } },
+      { headers: mainHeaders },
+    );
+    await expect(
+      confirmedReceipt('ds', { ...draft, branchId: datasetId }, response),
+    ).rejects.toThrow(/Refresh/);
+  });
+
+  it.each([200, 422])('checks the UUID on a %i preview', async (status) => {
+    const body = {
+      dataset: 'ds',
+      datasetId,
+      head: 3,
+      dryRun: true,
+      outcome: status === 200 ? 'commit' : 'rejected',
+      wouldCommit: true,
+      committed: false,
+      commit: { seq: 4, parent: 3, inserted: 1, deleted: 0 },
+      changes: {
+        total: 1,
+        limit: 20,
+        truncated: false,
+        quads: [{ op: '+', subject: '<urn:s>', predicate: '<urn:p>', object: '"x"', graph: null }],
+      },
+      ...(status === 422 ? { error: 'guard' } : {}),
+    };
+    const marked = {
+      ...draftHeaders,
+      'Sparkles-Dry-Run': 'true',
+      'Sparkles-Dry-Run-Outcome': body.outcome,
+    };
+    const headers = {
+      ...marked,
+      'Sparkles-Branch-Id': 'dc80c78b-063c-43b3-9d40-180a51116ae9',
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(body, { headers, status }))
+        .mockResolvedValueOnce(Response.json(body, { headers: marked, status })),
+    );
+    await expect(previewUpdate('ds@draft', 'INSERT DATA {}', draft)).rejects.toThrow(/Refresh/);
+    await expect(previewUpdate('ds@draft', 'INSERT DATA {}', draft)).resolves.toEqual({
+      report: body,
+      canApply: false,
+    });
+  });
+
+  it('refuses a focused report from a different branch even without a progress listener', async () => {
+    vi.stubGlobal('fetch', async () => Response.json({ results: [] }, { headers: mainHeaders }));
+    await expect(
+      validateNodes('ds@draft', { kind: 'guard' }, 'shacl', [uri(EX + 'p1')]),
+    ).rejects.toThrow(/draft/);
+  });
+});
+
 describe('requests', () => {
   it('sends batches of focus nodes, one at a time, to the stored shapes', async () => {
     const calls: { url: string; body: string }[] = [];
@@ -143,7 +235,7 @@ describe('requests', () => {
         await new Promise((res) => setTimeout(res, 1));
         inFlight--;
         return new Response(JSON.stringify({ conforms: true, results: [] }), {
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...mainHeaders, 'Content-Type': 'application/json' },
         });
       }),
     );
@@ -166,6 +258,7 @@ describe('requests', () => {
         body = String(init.body);
         return new Response(
           JSON.stringify({ conforms: false, counts: {}, results: [], warnings: [], millis: 0 }),
+          { headers: mainHeaders },
         );
       }),
     );
@@ -299,5 +392,173 @@ describe('merge review: the graph of a fix for each source', () => {
     expect(sourceFixGraph('graph', null, true)).toBe('choose');
     expect(sourceFixGraph('editor', null, true)).toBe('choose');
     expect(sourceFixGraph('editor', null, null)).toBe('choose');
+  });
+});
+
+describe('reviewed validation writes', () => {
+  const applyType = 'application/vnd.sparkles.update-apply+json';
+  const headers = {
+    ...draftHeaders,
+    'Sparkles-Dry-Run': 'true',
+    'Sparkles-Dry-Run-Outcome': 'commit',
+    'Accept-Post': `application/sparql-update, ${applyType}`,
+  };
+  const quad = { op: '+', subject: '<urn:s>', predicate: '<urn:p>', object: '"a"', graph: null };
+  const changes = { limit: 20, total: 1, truncated: false, quads: [quad] };
+  const report = {
+    dataset: 'ds',
+    datasetId,
+    head: 3,
+    dryRun: true,
+    committed: false,
+    outcome: 'commit',
+    wouldCommit: true,
+    commit: { seq: 5, parent: 3, inserted: 1, deleted: 0 },
+    changes,
+  };
+  const text = '  INSERT DATA { <urn:s> <urn:p> "a&update=DROP ALL" }\n';
+  const preview = () => previewUpdate('ds@draft', text, draft);
+
+  it('uses only inert envelopes and binds the exact text and serving tag', async () => {
+    const send = vi.fn(async (_path: string, _init: RequestInit) =>
+      Response.json(report, { headers }),
+    );
+    vi.stubGlobal('fetch', send);
+    const result = await preview();
+    expect(send.mock.calls[0][0]).toBe('/ds@draft/update?changes=20');
+    expect(result).toEqual({ report, canApply: true });
+    await applyUpdate('ds@draft', text, draft);
+    expect(send.mock.calls[1][0]).toBe('/ds@draft/update?receipt=true');
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [i, [, init]] of send.mock.calls.entries()) {
+      expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+      const sent = new Headers(init.headers);
+      expect(sent.get('Accept')).toBe('application/json');
+      expect(sent.get('Content-Type')).toBe(
+        i ? applyType : 'application/vnd.sparkles.update-preview+json',
+      );
+      expect(sent.get('If-Match')).toBe(i ? `W/"${draft.branchId}:3:ttl"` : null);
+      expect(init.body).not.toContain('&');
+      expect(JSON.parse(String(init.body))).toEqual(
+        i ? { applyUpdate: text, datasetId } : { previewUpdate: text },
+      );
+    }
+  });
+
+  it.each([400, 415])('never falls back to a raw write on legacy HTTP %i', async (status) => {
+    const send = vi.fn(async () =>
+      Response.json({ error: "missing 'update' parameter" }, { status }),
+    );
+    vi.stubGlobal('fetch', send);
+    await expect(preview()).rejects.toThrow(/does not support/);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows an inherited unchanged head without authorizing Apply', async () => {
+    const noOp = {
+      ...report,
+      outcome: 'no-change',
+      wouldCommit: false,
+      commit: { ...report.commit, seq: 3, parent: 2 },
+      changes: { ...changes, total: 0, quads: [] },
+    };
+    vi.stubGlobal('fetch', async () =>
+      Response.json(noOp, {
+        headers: { ...headers, 'Sparkles-Dry-Run-Outcome': 'no-change' },
+      }),
+    );
+    expect(await preview()).toEqual({ report: noOp, canApply: false });
+  });
+
+  it.each(['', '*/*', applyType + '-other'])(
+    'does not infer Apply support from %j',
+    async (accept) => {
+      vi.stubGlobal('fetch', async () =>
+        Response.json(
+          { ...report, canApply: true },
+          { headers: { ...headers, 'Accept-Post': accept } },
+        ),
+      );
+      expect(await preview()).toMatchObject({ canApply: false, report });
+    },
+  );
+
+  it.each([
+    { committed: true },
+    { wouldCommit: false },
+    { head: 4 },
+    { datasetId: draft.branchId },
+    { commit: { ...report.commit, inserted: '1' } },
+    { commit: { ...report.commit, parent: 2 } },
+    { commit: { ...report.commit, seq: 3 } },
+    { changes: undefined },
+    { changes: { ...changes, total: '1' } },
+    { changes: { ...changes, truncated: true } },
+    { changes: { ...changes, quads: [{ ...quad, graph: 3 }] } },
+    { changes: { ...changes, quads: [{ ...quad, op: '-' }] } },
+    { validation: { status: 'rejected' } },
+    { validation: { status: 'warned', results: [null] } },
+    { validation: { status: 'invalid' } },
+    { storage: { status: 'refused' } },
+    { precondition: { status: 'failed' } },
+  ])('rejects an inconsistent preview %j', async (over) => {
+    vi.stubGlobal('fetch', async () => Response.json({ ...report, ...over }, { headers }));
+    await expect(preview()).rejects.toThrow();
+  });
+
+  it.each([
+    ['Sparkles-Dry-Run', ''],
+    ['Sparkles-Dry-Run-Outcome', 'rejected'],
+    ['Content-Type', 'text/html'],
+    ['Sparkles-Commit', '03'],
+  ])('checks the preview header %s', async (key, value) => {
+    vi.stubGlobal('fetch', async () =>
+      Response.json(report, { headers: { ...headers, [key]: value } }),
+    );
+    await expect(preview()).rejects.toThrow();
+  });
+
+  it('refuses a commit report under a different HTTP status', async () => {
+    vi.stubGlobal('fetch', async () => Response.json(report, { status: 202, headers }));
+    await expect(preview()).rejects.toThrow();
+  });
+
+  it.each([
+    [true, 5, 2, 200],
+    [true, 3, 3, 200],
+    [false, 5, 3, 200],
+    [true, 5, 3, 201],
+  ] as const)(
+    'refuses committed=%s seq=%s parent=%s status=%s',
+    async (committed, seq, parent, status) => {
+      const response = Response.json(
+        { dataset: 'ds', datasetId, committed, commit: { seq, parent } },
+        { status, headers: { ...draftHeaders, 'Sparkles-Commit': String(seq) } },
+      );
+      await expect(confirmedReceipt('ds@draft', draft, response)).rejects.toThrow();
+    },
+  );
+
+  it('checks the parent without assuming consecutive commit numbers', async () => {
+    const body = { dataset: 'ds', datasetId, committed: true, commit: { seq: 5, parent: 3 } };
+    const response = Response.json(body, { headers: { ...draftHeaders, 'Sparkles-Commit': '5' } });
+    expect(await confirmedReceipt('ds@draft', draft, response)).toEqual(body);
+  });
+
+  it('requires an unambiguous, healthy branch row, including at head zero', async () => {
+    const row = { name: 'draft', id: draft.branchId, head: 0 };
+    const read = (branches: unknown) => {
+      vi.stubGlobal('fetch', async () => Response.json({ dataset: 'ds', datasetId, branches }));
+      return branchRevision('ds@draft', new AbortController().signal);
+    };
+    expect(await read([row])).toEqual({ ...draft, commit: 0 });
+    for (const rows of [
+      [row, row],
+      [{ ...row, broken: true }],
+      [{ ...row, id: [row.id] }],
+      [{ ...row, head: 2 ** 53 }],
+      null,
+    ])
+      await expect(read(rows)).rejects.toThrow(/Refresh/);
   });
 });

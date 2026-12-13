@@ -1,5 +1,299 @@
 import { describe, expect, it } from 'vitest';
-import { mappingPart, tableKind, tableParams, tableProblem, UPLOAD_ACCEPT } from './upload';
+import { upload, type BranchList } from './api';
+import type { Whoami } from './auth';
+import {
+  confirmedUpload,
+  uploadRevision,
+  mappingPart,
+  queueFiles,
+  selectedForUpload,
+  snapshotUpload,
+  tableKind,
+  tableParams,
+  tableProblem,
+  uploadParent,
+  uploadBasePreferenceKey,
+  uploadSessionKey,
+  uploadStage,
+  UPLOAD_ACCEPT,
+} from './upload';
+
+const datasetId = '00000000-0000-4000-8000-000000000001';
+const branchId = '00000000-0000-4000-8000-000000000002';
+const revision = { datasetId, branchId, head: 0, supported: true };
+
+describe('conditional uploads', () => {
+  const main = { name: 'main', id: datasetId, head: 0 };
+  const draft = { name: 'draft', id: branchId, head: 0 };
+  const list = { dataset: 'data', datasetId, branches: [main, draft], uploadBranchIfMatch: true };
+  const select = (value: unknown, target = 'data@draft') =>
+    uploadRevision(target, value as BranchList);
+
+  it('uses only the selected serving row and a literal capability, including at head zero', () => {
+    expect(select(list)).toEqual(revision);
+    expect(select(list, 'data')).toEqual({ ...revision, branchId: datasetId });
+    expect(select({ ...list, branches: [draft] })).toEqual(revision);
+    for (const flag of [undefined, false, 'true', 1])
+      expect(select({ ...list, uploadBranchIfMatch: flag })?.supported).toBe(false);
+  });
+
+  it('refuses missing, ambiguous, broken and malformed destinations', () => {
+    for (const changes of [
+      { dataset: 'other' },
+      { datasetId: undefined },
+      { datasetId: 'x' },
+      { branches: null },
+      { branches: [main] },
+      { branches: [draft, draft] },
+      { branches: [draft, { ...draft, name: 'copy' }] },
+      { branches: [draft, { ...main, id: branchId }] },
+    ])
+      expect(select({ ...list, ...changes })).toBeNull();
+    for (const changes of [
+      { broken: true },
+      { id: datasetId },
+      { id: null },
+      { id: 'bad' },
+      { head: -1 },
+      { head: '0' },
+      { head: 1.5 },
+      { head: 2 ** 53 },
+      { head: undefined },
+    ])
+      expect(select({ ...list, branches: [{ ...draft, ...changes }] })).toBeNull();
+    expect(select({ ...list, branches: [{ ...main, id: branchId }] }, 'data')).toBeNull();
+  });
+
+  const commit = { seq: 42, parent: 0 };
+  const body = { dataset: 'data', datasetId, committed: true, commit };
+  const headers = {
+    'Sparkles-Dataset-Id': datasetId,
+    'Sparkles-Commit': '42',
+    'Sparkles-Branch-Id': branchId,
+    'Sparkles-Branch': 'draft',
+  };
+  const confirmed = (receipt: unknown, fields: Record<string, string> = headers, status = 200) =>
+    confirmedUpload('data@draft', revision, status, receipt, (key) => fields[key] ?? null);
+
+  it('checks serving headers independently of a commit origin, including inherited no-ops', () => {
+    expect(confirmed(body)).toBe(true);
+    const inherited = {
+      ...body,
+      committed: false,
+      commit: { seq: 0, branch: 'main', branchId: datasetId },
+    };
+    expect(confirmed(inherited, { ...headers, 'Sparkles-Commit': '0' })).toBe(true);
+    const onMain = (fields: Record<string, string>) =>
+      confirmedUpload(
+        'data',
+        { ...revision, branchId: datasetId },
+        200,
+        body,
+        (key) => fields[key] ?? null,
+      );
+    const mainHeaders = { 'Sparkles-Dataset-Id': datasetId, 'Sparkles-Commit': '42' };
+    expect(onMain(mainHeaders)).toBe(true);
+    expect(onMain({ ...mainHeaders, 'Sparkles-Branch': 'main' })).toBe(false);
+    expect(onMain({ ...mainHeaders, 'Sparkles-Branch-Id': datasetId })).toBe(false);
+  });
+
+  it('accepts only consistent legacy counts on unreviewed main', () => {
+    const legacy = (value: unknown, target = 'data') =>
+      confirmedUpload(target, 'unreviewed', 200, value, () => null);
+    expect(legacy({ count: 0 })).toBe(true);
+    expect(legacy({ quadCount: 1, tripleCount: 1 })).toBe(true);
+    expect(legacy({ count: 1 }, 'data@draft')).toBe(false);
+    expect(legacy({ quadCount: 1, count: 2 })).toBe(false);
+    for (const count of [null, -1, 0.5, 2 ** 53, '1']) expect(legacy({ count })).toBe(false);
+  });
+
+  it('checks optional destination evidence on legacy main', () => {
+    const legacy = (fields: object, headers: Record<string, string> = {}) =>
+      confirmedUpload(
+        'data',
+        'unreviewed',
+        200,
+        { count: 1, ...fields },
+        (key) => headers[key] ?? null,
+      );
+    expect(legacy({ dataset: 'data' })).toBe(true);
+    expect(
+      legacy(
+        { dataset: 'data', branch: 'main', datasetId, branchId: datasetId },
+        { 'Sparkles-Dataset-Id': datasetId },
+      ),
+    ).toBe(true);
+    for (const fields of [
+      { dataset: 'other' },
+      { dataset: ['data'] },
+      { dataset: null },
+      { branch: 'draft' },
+      { branchId },
+      { datasetId, branchId },
+      { datasetId: 'invalid' },
+    ])
+      expect(legacy(fields), JSON.stringify(fields)).toBe(false);
+    expect(legacy({ datasetId }, { 'Sparkles-Dataset-Id': branchId })).toBe(false);
+    expect(legacy({}, { 'Sparkles-Branch': 'draft' })).toBe(false);
+    expect(legacy({}, { 'Sparkles-Branch-Id': branchId })).toBe(false);
+    expect(legacy({}, { 'Sparkles-Branch': 'main' })).toBe(false);
+  });
+
+  it('refuses unconfirmed or contradictory successes', () => {
+    for (const key of Object.keys(headers)) {
+      const fields: Record<string, string> = { ...headers };
+      delete fields[key];
+      expect(confirmed(body, fields)).toBe(false);
+      expect(confirmed(body, { ...fields, [key]: 'other' })).toBe(false);
+    }
+    expect(confirmed(body, headers, 202)).toBe(false);
+    for (const marker of ['Sparkles-Dry-Run', 'Sparkles-Dry-Run-Outcome'])
+      expect(confirmed(body, { ...headers, [marker]: 'true' })).toBe(false);
+    expect(confirmed(null)).toBe(false);
+    for (const changes of [
+      { error: 'failed' },
+      { dryRun: true },
+      { outcome: 'commit' },
+      { wouldCommit: true },
+      { dataset: ['data'] },
+      { datasetId: [datasetId] },
+      { datasetId: branchId },
+      { committed: 1 },
+      { committed: false },
+      { commit: null },
+      { commit: { seq: 42 } },
+      { commit: { ...commit, parent: 1 } },
+      { commit: { ...commit, branchId: datasetId } },
+    ])
+      expect(confirmed({ ...body, ...changes })).toBe(false);
+    for (const seq of [0, -1, '42', 2 ** 53, 42.5])
+      expect(
+        confirmed(
+          { ...body, commit: { ...commit, seq } },
+          { ...headers, 'Sparkles-Commit': String(seq) },
+        ),
+      ).toBe(false);
+  });
+});
+
+describe('upload batches', () => {
+  it('honors cancellation before the transport is created', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(upload('data', [], { signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+  });
+
+  it('assigns independent IDs within and across drops, without concatenation collisions', () => {
+    const a = new File(['a'], 'same.ttl');
+    const b = new File(['b'], 'same.ttl');
+    const first = queueFiles([], [a, b, new File(['ab'], 'x1')], 0);
+    const next = queueFiles(first, [a, new File(['abcdefghijkl'], 'x')], 3);
+
+    expect(next.map(({ id, decision }) => [id, decision])).toEqual([
+      [0, undefined],
+      [1, 'review'],
+      [2, undefined],
+      [3, 'review'],
+      [4, undefined],
+    ]);
+    expect(next[1].file).toBe(b);
+  });
+
+  it('snapshots selected files, their destination and the table mapping', () => {
+    const csv = new File(['id\na\n'], 'people.csv');
+    const ttl = new File(['<urn:s> <urn:p> "a" .'], 'extra.ttl');
+    const queue = queueFiles([], [csv, csv, csv, csv, ttl], 1);
+    queue[1].decision = 'keep';
+    queue[2].decision = 'skip';
+    const tables = { base: 'urn:row:', key: '', mapping: new File(['{}'], 'mapping.json') };
+    const destination = { ...revision };
+    const batch = snapshotUpload('data@draft', queue, ' urn:g ', tables, destination);
+    destination.head = 1;
+    const mapping = tables.mapping;
+    tables.base = 'urn:other:';
+    tables.mapping = new File(['{}'], 'other.json');
+    queue.push(...queueFiles([], [ttl], 6));
+
+    expect(batch).toEqual({
+      target: 'data@draft',
+      destination: revision,
+      ids: new Set([1, 2, 5]),
+      files: [csv, csv, ttl],
+      graph: 'urn:g',
+      tables: { base: 'urn:row:', key: '', mapping },
+    });
+    expect(queue.filter((entry) => !batch.ids.has(entry.id)).map(({ id }) => id)).toEqual([
+      3, 4, 6,
+    ]);
+    expect(queue.slice(2, 4).filter(selectedForUpload)).toEqual([]);
+    expect(snapshotUpload('data', [queue[4]], '', tables, 'unreviewed').tables).toBeUndefined();
+  });
+
+  it('reports byte progress only for known lengths and waits when the bytes are sent', () => {
+    expect(uploadStage({ loaded: 5, total: 0 })).toEqual({ kind: 'indeterminate' });
+    expect(uploadStage({ loaded: 20, total: 100 })).toEqual({ kind: 'sending', percent: 20 });
+    expect(uploadStage({ loaded: 199, total: 200 })).toEqual({ kind: 'sending', percent: 99 });
+    expect(uploadStage({ loaded: 100, total: 100 })).toEqual({ kind: 'waiting' });
+  });
+
+  it('uses a recorded parent, including zero, without guessing from the receipt sequence', () => {
+    expect(uploadParent({ seq: 103, parent: 31 })).toBe(31);
+    expect(uploadParent({ seq: 17, parent: 0 })).toBe(0);
+    expect(uploadParent({ seq: 17, parent: null })).toBeNull();
+    expect(uploadParent({ seq: 17, parent: 17 })).toBeNull();
+    expect(uploadParent({ seq: 17, parent: -1 })).toBeNull();
+    expect(uploadParent({ seq: 17, parent: 1.5 })).toBeNull();
+  });
+});
+
+describe('upload session identity', () => {
+  const signedIn: Whoami = {
+    authEnabled: true,
+    principal: { kind: 'user', name: 'sam' },
+    method: 'session',
+    csrfToken: 'first-session',
+    datasets: { data: 'write' },
+    server: [],
+    canMintTokens: false,
+    logout: true,
+  };
+
+  it('preserves drafts across permission refreshes and separates sessions and principals', () => {
+    const current = uploadSessionKey(signedIn);
+    expect(uploadSessionKey({ ...signedIn, datasets: { data: 'admin' } })).toBe(current);
+    expect(uploadSessionKey({ ...signedIn, csrfToken: 'second-session' })).not.toBe(current);
+    expect(uploadSessionKey({ ...signedIn, principal: { kind: 'user', name: 'pat' } })).not.toBe(
+      current,
+    );
+    expect(uploadSessionKey(null)).toBeNull();
+  });
+
+  it('keeps the CSV default scoped to its principal and dataset across browser sessions', () => {
+    const current = uploadBasePreferenceKey(signedIn, 'data', 'dataset-id');
+    expect(current).toBeTruthy();
+    expect(
+      uploadBasePreferenceKey({ ...signedIn, csrfToken: 'second-session' }, 'data', 'dataset-id'),
+    ).toBe(current);
+    expect(uploadBasePreferenceKey(signedIn, 'data', 'replacement-id')).not.toBe(current);
+    expect(
+      uploadBasePreferenceKey(
+        { ...signedIn, principal: { kind: 'user', name: 'pat' } },
+        'data',
+        'dataset-id',
+      ),
+    ).not.toBe(current);
+    expect(
+      uploadBasePreferenceKey(
+        { ...signedIn, principal: { kind: 'anonymous' } },
+        'data',
+        'dataset-id',
+      ),
+    ).toBeNull();
+    expect(uploadBasePreferenceKey(null, 'data')).toBeNull();
+  });
+});
 
 describe('upload table options', () => {
   it('recognizes tables by extension, past a compression extension', () => {

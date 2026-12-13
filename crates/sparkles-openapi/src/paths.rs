@@ -158,6 +158,19 @@ fn update_form() -> J {
     .desc("The update and, optionally, any query-string parameter of the operation.")
 }
 
+/// Refusal bodies of the explicit SPARQL Update operation.
+fn update_refusal(outcome: &str, ordinary: impl IntoIterator<Item = J>) -> J {
+    let preview = all_of([
+        sref("DryRunReport"),
+        obj_schema! { *"outcome": str_const(outcome) },
+    ]);
+    // Keep the error requirement in an intersection in generated clients.
+    all_of([
+        obj_schema! { *"error": string() },
+        any_of(ordinary.into_iter().chain([preview])),
+    ])
+}
+
 /// GET of a query endpoint: the query in `query=`, or the service description.
 fn query_get(route: &'static str, id: &str) -> Op {
     let o = op(GET, route, id, "SPARQL", "Run a SPARQL query (GET)")
@@ -271,6 +284,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
         "headers": commit_headers(),
         "content": media_content([
             ("application/json", any_of([sref("WriteCount"), sref("Receipt"), sref("DryRunReport")])),
+            ("application/x-sparkles+json", all_of([sref("WriteCount"), sref("Receipt")])),
             ("application/rdf-patch", string()),
         ]),
     });
@@ -595,24 +609,74 @@ fn protocol(p: &mut Paths) {
     p.add(query_post("/{ds}/sparql", "sparqlQueryPost"));
     p.add(query_get("/{ds}/query", "queryGet"));
     p.add(query_post("/{ds}/query", "queryPost"));
+    let apply_media = "application/vnd.sparkles.update-apply+json";
+    let preview_headers = commit_headers()
+        .extra(
+            "Accept-Post",
+            hdr(
+                "The marked preview-only response advertises support for conditional Apply.",
+                str_const(apply_media),
+            ),
+        )
+        .extra(
+            "Sparkles-Dry-Run",
+            hdr(
+                "Present and true on a dry-run report.",
+                boolean().extra("const", true),
+            ),
+        )
+        .extra(
+            "Sparkles-Dry-Run-Outcome",
+            hdr(
+                "The outcome on a dry-run report.",
+                string_enum(&[
+                    "commit",
+                    "no-change",
+                    "precondition-failed",
+                    "rejected",
+                    "storage-refused",
+                ]),
+            ),
+        );
+    let storage_full = all_of([
+        sref("Error"),
+        obj_schema! { *"code": str_const("storage-full") },
+    ]);
+    let preview_schema = closed_schema! {
+        *"previewUpdate": string().min_len(1) => "The complete SPARQL Update, including its prologue. The string must contain non-whitespace text.",
+    };
+    let apply_schema = closed_schema! {
+        *"applyUpdate": string().min_len(1).pattern(r"\S") => "The complete nonblank SPARQL Update as reviewed.",
+        *"datasetId": uuid().pattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") => "The owner UUID from Sparkles-Dataset-Id.",
+    };
     p.add(
         op(POST, "/{ds}/update", "update", "SPARQL", "Run a SPARQL update")
-            .doc("The SPARQL 1.1 Update protocol, with an `application/sparql-update` body or a form. `using-graph-uri` and `using-named-graph-uri` are the `USING` and `USING NAMED` of every operation.")
+            .doc("The SPARQL 1.1 Update protocol, with an `application/sparql-update` body or a form. `using-graph-uri` and `using-named-graph-uri` are the `USING` and `USING NAMED` of every operation. The `application/vnd.sparkles.update-preview+json` representation requires a dry run on this route. Omit `update`, `query` and `previewUpdate` from the URI. A false or invalid explicit dry-run flag is rejected. The `application/vnd.sparkles.update-apply+json` representation requires a single If-Match tag. It rejects If-None-Match, operation selectors, history and dry-run controls with 400. Use receipt=true for the ordinary write receipt.")
             .see("per-dataset-sparql-protocol-fuseki-compatible")
             .query("using-graph-uri", strings(), "`USING` graphs.")
             .query("using-named-graph-uri", strings(), "`USING NAMED` graphs.")
             .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
+            .hdr_str("If-Match", r#"Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates do not enforce this condition."#)
             .body(true, "The update.", media_content([
                 ("application/sparql-update", string()),
+                ("application/vnd.sparkles.update-preview+json", preview_schema),
+                (apply_media, apply_schema),
                 ("application/x-www-form-urlencoded", update_form()),
             ]))
             .pipe(write_params)
-            .resp_h("200", "The update's statistics, with a receipt or a dry run's report when asked.", Some(media_content([
+            .resp_h("200", "An ordinary update's statistics or receipt. With the preview-only representation or a dry-run flag, a marked C15 report for a commit or no change, or RDF Patch when preferred by Accept.", Some(media_content([
                 ("application/json", any_of([sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")])),
-                ("application/x-sparkles+json", sref("UpdateResult")),
+                ("application/x-sparkles+json", all_of([sref("UpdateResult"), sref("Receipt")])),
                 ("application/rdf-patch", string()),
-            ])), commit_headers())
-            .errors(&[400, 405, 408, 412, 413, 415, 422, 503, 507]),
+                ("text/rdf-patch", string()),
+            ]).extra("application/rdf-patch+thrift", binary())), preview_headers.clone())
+            .errors(&[400, 401, 403, 404, 405, 408, 413, 415, 429, 501, 503])
+            .json_inline_h("412", "Apply returns precondition-failed when the reviewed owner, branch or head differs or the selected branch was renamed before publication. A dry run that evaluates a failed precondition returns a marked report.", update_refusal("precondition-failed", [sref("Error")]), preview_headers.clone())
+            .resp_h("422", "A write validation rejection or a marked dry-run report with outcome rejected.", Some(media_content([
+                ("application/json", update_refusal("rejected", [sref("Error")])),
+                ("text/turtle", string()),
+            ])), preview_headers.clone())
+            .json_inline_h("507", "A budget or storage error or a marked dry-run report with outcome storage-refused.", update_refusal("storage-refused", [sref("BudgetError"), storage_full]), preview_headers),
     );
     graph_store(
         p,
@@ -624,7 +688,7 @@ fn protocol(p: &mut Paths) {
     graph_store(p, "/{ds}/get", "gspRead", &[GET, HEAD], false);
     p.add(
         op(POST, "/{ds}/upload", "upload", "Graph Store", "Upload files")
-            .doc("A multipart upload of RDF files, CSV or TSV tables mapped to triples, and the files an R2RML, RML or YARRRML mapping reads, in one commit. The format comes from each file name or content type. A plain `text/csv` or `text/tab-separated-values` body is one table. A mapping file source without its part is `400` with code `mapping-source-missing`.")
+            .doc("A multipart upload of RDF files, CSV or TSV tables mapped to triples, and the files an R2RML, RML or YARRRML mapping reads, in one commit. The format comes from each file name or content type. A plain `text/csv` or `text/tab-separated-values` body is one table. A mapping file source without its part is `400` with code `mapping-source-missing`. When the branch list advertises `uploadBranchIfMatch`, a reviewed upload sends the serving branch UUID and head in If-Match. A stale tag or changed branch name at publication gives 412.")
             .see("csv-and-tsv-uploads")
             .q_str("graph", "The target graph.")
             .q_str("base", "The default mapping's namespace for tables.")
@@ -777,4 +841,128 @@ fn openapi(p: &mut Paths) {
             .resp("200", "The OpenAPI 3.1 document.", Some(media_content([("application/yaml", string())])))
             .resp("304", "Not modified.", None);
     }}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RouteNeed;
+    use serde_json::json;
+
+    #[test]
+    fn update_and_upload_receipts_include_the_ordinary_result() {
+        let mut paths = Paths::new(|_, _| Some(RouteNeed::Dataset("write")), "server-admin");
+        protocol(&mut paths);
+        let update = &paths.entries["/{ds}/update"]["post"]["responses"]["200"];
+        let upload = &paths.entries["/{ds}/upload"]["post"]["responses"]["200"];
+        assert_eq!(upload["$ref"], "#/components/responses/WriteDone");
+        let shared = shared_responses();
+        for (response, result) in [
+            (update, "UpdateResult"),
+            (&shared["WriteDone"], "WriteCount"),
+        ] {
+            let content = &response["content"];
+            assert_eq!(
+                content["application/x-sparkles+json"]["schema"]["allOf"],
+                json!([sref(result), sref("Receipt")])
+            );
+            assert_eq!(content["application/rdf-patch"]["schema"]["type"], "string");
+            let json = content["application/json"]["schema"]["anyOf"]
+                .as_array()
+                .unwrap();
+            assert!(json.contains(&sref(result)));
+            assert!(json.contains(&sref("DryRunReport")));
+        }
+    }
+
+    #[test]
+    fn update_preview_representation_is_specific_to_the_update_operation() {
+        let mut protocol_paths =
+            Paths::new(|_, _| Some(RouteNeed::Dataset("write")), "server-admin");
+        protocol(&mut protocol_paths);
+        let paths = protocol_paths.entries;
+        let op = &paths["/{ds}/update"]["post"];
+        let content = &op["requestBody"]["content"];
+        let media = "application/vnd.sparkles.update-preview+json";
+        let schema = &content[media]["schema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["previewUpdate"]));
+        assert_eq!(schema["properties"]["previewUpdate"]["type"], "string");
+        assert_eq!(schema["properties"]["previewUpdate"]["minLength"], 1);
+        assert_eq!(
+            content["application/sparql-update"]["schema"]["type"],
+            "string"
+        );
+        assert_eq!(
+            content["application/x-www-form-urlencoded"]["schema"]["required"],
+            json!(["update"])
+        );
+        let apply = "application/vnd.sparkles.update-apply+json";
+        let schema = &content[apply]["schema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], json!(["applyUpdate", "datasetId"]));
+        assert_eq!(schema["properties"]["applyUpdate"]["minLength"], 1);
+        assert_eq!(schema["properties"]["datasetId"]["format"], "uuid");
+        assert!(
+            op["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["in"] == "header" && p["name"] == "If-Match" && p["required"] != true)
+        );
+        for (path, item) in &paths {
+            if path != "/{ds}/update" {
+                for representation in [media, apply] {
+                    assert!(!item.to_string().contains(representation), "{path}");
+                }
+            }
+        }
+
+        let responses = &op["responses"];
+        for (status, ordinary, outcome) in [
+            ("200", "UpdateResult", None),
+            ("412", "Error", Some("precondition-failed")),
+            ("422", "Error", Some("rejected")),
+            ("507", "BudgetError", Some("storage-refused")),
+        ] {
+            let response = &responses[status];
+            assert_eq!(response["headers"]["Accept-Post"]["schema"]["const"], apply);
+            let schema = &response["content"]["application/json"]["schema"];
+            if let Some(outcome) = outcome {
+                let alternatives = schema["allOf"][1]["anyOf"].as_array().unwrap();
+                assert!(alternatives.contains(&sref(ordinary)), "{status}");
+                let shared = &schema["allOf"][0];
+                assert_eq!(shared["required"], json!(["error"]), "{status}");
+                assert_eq!(shared["properties"]["error"]["type"], "string");
+                let preview = alternatives.last().unwrap();
+                assert_eq!(preview["allOf"][0], sref("DryRunReport"));
+                assert_eq!(
+                    preview["allOf"][1]["properties"]["outcome"]["const"],
+                    outcome
+                );
+            } else {
+                let alternatives = schema["anyOf"].as_array().unwrap();
+                assert!(alternatives.contains(&sref(ordinary)));
+                assert!(alternatives.contains(&sref("DryRunReport")));
+            }
+            assert_eq!(
+                response["headers"]["Sparkles-Dry-Run"]["schema"]["const"],
+                true
+            );
+            assert_eq!(
+                response["headers"]["Sparkles-Dry-Run-Outcome"]["schema"]["type"],
+                "string"
+            );
+        }
+        let storage =
+            &responses["507"]["content"]["application/json"]["schema"]["allOf"][1]["anyOf"][1];
+        assert_eq!(storage["allOf"][0], sref("Error"));
+        assert_eq!(storage["allOf"][1]["required"], json!(["code"]));
+        assert_eq!(
+            storage["allOf"][1]["properties"]["code"]["const"],
+            "storage-full"
+        );
+    }
 }

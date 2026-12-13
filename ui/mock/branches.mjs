@@ -619,6 +619,7 @@ export async function handleBranches(req, res, url, seg, ctx) {
           send(res, 200, {
             dataset: ds.name,
             datasetId: ds.id,
+            uploadBranchIfMatch: true,
             branches: list.map((b) => branchJson(ds, b)),
           }),
           true

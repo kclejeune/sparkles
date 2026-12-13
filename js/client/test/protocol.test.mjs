@@ -4,6 +4,7 @@ import {
   SparklesClient,
   factory,
   CancelledError,
+  BudgetExceededError,
   QueryTimeoutError,
   RdfSyntaxError,
   UnsupportedError,
@@ -257,7 +258,7 @@ test('synchronous batches send one update request and refuse asynchronous callba
     batch.update('INSERT DATA {}');
     batch.update('DELETE DATA {}');
   });
-  assert.equal(body, 'INSERT DATA {};\nDELETE DATA {}');
+  assert.equal(body, 'INSERT DATA {}\n;\nDELETE DATA {}');
   assert.equal(calls, 1);
   await assert.rejects(
     ds.batch(async (batch) => {
@@ -443,6 +444,96 @@ test('empty SELECT, late head, extra metadata, and RDF1.2 JSON terms use supplie
     ).toArray(),
     [],
   );
+});
+test('SELECT publishes the frozen declared projection before any row in either member order', async () => {
+  const vars = ['s', 'never·bound', '0\u0301', '𐐀'];
+  const rows = [{}, { 𐐀: binding.s, s: binding.s }, { s: binding.s }];
+  for (const bindings of [rows, []]) {
+    for (const resultsFirst of [false, true]) {
+      const head = { vars };
+      const results = { bindings };
+      const input = stream(JSON.stringify(resultsFirst ? { results, head } : { head, results }));
+      const result = await dataset(
+        async () => new Response(input.body, { headers: jsonHeaders }),
+      ).select('SELECT * WHERE {}');
+      const projection = result.variables;
+      const copy = projection.map((v) => v.value);
+      assert.deepEqual(copy, vars);
+      assert(Object.isFrozen(projection));
+      assert.throws(() => projection.reverse(), TypeError);
+      assert.throws(() => {
+        result.variables = [];
+      }, TypeError);
+      assert.deepEqual(
+        (await result.toArray()).map((row) => vars.map((name) => row.get(name)?.value)),
+        bindings.map((row) => vars.map((name) => row[name]?.value)),
+      );
+      assert.equal(result.variables, projection);
+      assert.deepEqual(
+        projection.map((v) => v.value),
+        copy,
+      );
+      assert.equal(input.body.locked, false);
+    }
+  }
+});
+test('a late SELECT projection validates every staged row before returning a result', async () => {
+  for (const document of [
+    { results: { bindings: [binding] } },
+    { results: { bindings: [] } },
+    { results: { bindings: [binding] }, head: {} },
+    { head: {}, results: { bindings: [] } },
+    { results: { bindings: [{}, binding] }, head: { vars: ['different'] } },
+    { results: { bindings: [] }, head: { vars: ['invalid\n'] } },
+  ]) {
+    const input = stream(JSON.stringify(document));
+    const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+    await assert.rejects(ds.select('SELECT * WHERE {}'), RdfSyntaxError);
+    assert.equal(input.body.locked, false);
+  }
+});
+test('late SELECT projection staging is bounded by rows and token units', async () => {
+  for (const bindings of [
+    Array.from({ length: 10_001 }, () => ({})),
+    [{ s: { type: 'literal', value: 'a'.repeat(8 << 20) } }],
+  ]) {
+    const input = stream(JSON.stringify({ results: { bindings } }), {
+      chunk: 1 << 25,
+      hang: true,
+    });
+    const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+    await assert.rejects(ds.select('SELECT * WHERE {}'), BudgetExceededError);
+    assert.equal(input.cancels, 1);
+    assert.equal(input.body.locked, false);
+  }
+});
+test('late SELECT rejects an over-budget row before waiting for the rest of it', async () => {
+  const results = '{"results":{"bindings":[';
+  for (const prefix of [
+    results + '{},'.repeat(10_000) + '{',
+    results + '{"s":{"type":"literal","value":"' + 'a'.repeat((8 << 20) + 1),
+    results + '{"s":{"type":' + 'a'.repeat((8 << 20) + 1),
+  ]) {
+    const input = stream(prefix, { chunk: 1 << 22, hang: true });
+    const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+    await assert.rejects(ds.select('SELECT ?s WHERE {}', { timeout: 1500 }), BudgetExceededError);
+    assert.equal(input.cancels, 1);
+    assert.equal(input.body.locked, false);
+  }
+});
+test('late SELECT admits the exact staging limits and ignores separators and whitespace', async () => {
+  const emptyLiteral = '{"s":{"type":"literal","value":""}}';
+  const value = 'a'.repeat((8 << 20) - emptyLiteral.length - 2 * 9999);
+  const bindings = [{ s: { type: 'literal', value } }, ...Array.from({ length: 9999 }, () => ({}))];
+  const document = JSON.stringify({ results: { bindings }, head: { vars: ['s'] } }, null, 1);
+  const input = stream(document, { chunk: 1 << 22 });
+  const ds = dataset(async () => new Response(input.body, { headers: jsonHeaders }));
+  const result = await ds.select('SELECT ?s WHERE {}');
+  const rows = await result.toArray();
+  assert.equal(rows.length, 10_000);
+  assert.equal(rows[0].get('s').value.length, value.length);
+  assert.equal(rows[9999].size, 0);
+  assert.equal(input.body.locked, false);
 });
 test('N-Quads handles comments, RDF escapes, direction, Unicode blank labels, nested triple objects and custom factory', async () => {
   const input = stream(

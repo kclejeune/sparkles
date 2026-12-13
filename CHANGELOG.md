@@ -3631,6 +3631,12 @@ each evaluation child.
 
 ### Compatibility
 
+The OpenAPI description of `POST /{ds}/update` includes existing marked write
+preview reports for `412`, `422` and `507`. The `412` report applies when a write
+precondition is evaluated. A preview report has an object-valued `commit`. An ordinary
+budget error or a preview of a budget refusal can carry `budget`. A storage-full
+response can carry `code: "storage-full"` without `budget`.
+
 The CLI contract of `scripts/api-compat.py` records a hidden flag or command with
 `hidden: true` instead of leaving it out. A flag that becomes hidden still parses, so it
 is not reported as removed, and its later removal is.

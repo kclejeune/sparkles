@@ -122,7 +122,7 @@ impl Ontologies {
             None => snap.clone(),
         };
         let record = if req.inferences {
-            self.ds.reasoning_record()
+            self.ds.reasoning_record_with(&|| check(opts))?
         } else {
             None
         };
@@ -141,7 +141,7 @@ impl Ontologies {
             .iter()
             .map(|g| g.id(&view).filter(|id| readable(*id)))
             .collect();
-        let inferences = self.inferences_of(&graphs, &graph_ids, view.commit, record.as_ref());
+        let inferences = self.inferences_of(&graphs, &graph_ids, &view, record.as_ref(), opts)?;
         check(opts)?;
         let r = Reader::new(&view, &graph_ids, requested, req.mode, opts)?;
         let read = match r.usual()? {

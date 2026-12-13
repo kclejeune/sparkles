@@ -598,11 +598,12 @@ impl Graphs {
     }
 
     /// Refuse any guard in this graph set that was bound against a different snapshot.
-    pub(crate) fn check_bound_snapshot(&self, snap: &Snapshot) -> Result<()> {
+    fn check_binding(&self, snap: &Snapshot, source: Option<BoundSnapshot>) -> Result<()> {
         if let Graphs::Only(rule) = self {
             for guard in &rule.guards {
                 if let Some(bound) = guard.bound_to
                     && !bound.matches(snap)
+                    && Some(bound) != source
                 {
                     return Err(Error::invalid(
                         "access policy was bound to a different snapshot; bind the original policy against the target snapshot",
@@ -778,14 +779,18 @@ impl GraphAccess {
     /// Refuse applying a policy whose guards were bound against a different snapshot,
     /// including nested graph rules inside triple protections.
     pub(crate) fn check_bound_snapshot(&self, snap: &Snapshot) -> Result<()> {
-        self.read.check_bound_snapshot(snap)?;
-        self.write.check_bound_snapshot(snap)?;
+        self.check_binding(snap, None)
+    }
+
+    fn check_binding(&self, snap: &Snapshot, source: Option<BoundSnapshot>) -> Result<()> {
+        self.read.check_binding(snap, source)?;
+        self.write.check_binding(snap, source)?;
         if let Some(rules) = &self.triples {
             for rule in &rules.rules {
-                rule.read.check_bound_snapshot(snap)?;
-                rule.write.check_bound_snapshot(snap)?;
+                rule.read.check_binding(snap, source)?;
+                rule.write.check_binding(snap, source)?;
                 if let Some(graphs) = &rule.protection.graphs {
-                    graphs.check_bound_snapshot(snap)?;
+                    graphs.check_binding(snap, source)?;
                 }
             }
         }

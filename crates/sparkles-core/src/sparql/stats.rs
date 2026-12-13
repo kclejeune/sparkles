@@ -782,3 +782,89 @@ impl<'a> Prober<'a> {
         Ok(false)
     }
 }
+
+/// The directory belongs to the same immutable generation as GSPO. Older bases
+/// may lack it. Decline before planning if the directory is incomplete or any
+/// possible count would need the general aggregate's integer conversion.
+pub(super) fn graph_directory_valid(ctx: &super::ctx::Ctx) -> Result<bool> {
+    let generation = &ctx.snap.generation;
+    let rows = generation.perm(Perm::Gspo).rows;
+    if rows != generation.meta.quads
+        || rows != generation.stats.quads
+        || rows
+            .checked_add(ctx.snap.delta.inserts() as u64)
+            .and_then(|n| i64::try_from(n).ok())
+            .and_then(crate::id::Id::from_i64)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let mut total = 0u64;
+    let mut prev = None;
+    for &(g, n) in &generation.stats.graphs {
+        ctx.check()?;
+        if n == 0 || prev.is_some_and(|last| last >= g) || n > rows - total {
+            return Ok(false);
+        }
+        total += n;
+        prev = Some(g);
+    }
+    Ok(total == rows)
+}
+
+/// Merge three sorted graph streams without visiting every quad of a changed
+/// graph. Prefix rank gives the delta count, then a strict seek skips the run.
+pub(super) fn graph_sizes(
+    ctx: &super::ctx::Ctx,
+    graph: &GraphFilter,
+    mut emit: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<()> {
+    fn changes(set: &KeySet) -> impl Iterator<Item = (u64, u64)> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut next = set.first();
+        std::iter::from_fn(move || {
+            let g = next?[0];
+            next = set
+                .range((Excluded([g, u64::MAX, u64::MAX, u64::MAX]), Unbounded))
+                .next();
+            Some((g, Delta::count_prefix(set, &[g])))
+        })
+    }
+    let [ins, del] = ctx.snap.delta.change_keys();
+    let mut base = ctx.snap.generation.stats.graphs.iter().copied().peekable();
+    let mut added = changes(ins).peekable();
+    let mut removed = changes(del).peekable();
+    let mut allowed = graph.set_ids();
+    while let Some(g) = [base.peek(), added.peek(), removed.peek()]
+        .into_iter()
+        .flatten()
+        .map(|x| x.0)
+        .min()
+    {
+        ctx.check()?;
+        let same = |x: &(u64, u64)| x.0 == g;
+        let n = base.next_if(same).map_or(0, |x| x.1);
+        let plus = added.next_if(same).map_or(0, |x| x.1);
+        let minus = removed.next_if(same).map_or(0, |x| x.1);
+        let live = n
+            .checked_sub(minus)
+            .and_then(|n| n.checked_add(plus))
+            .ok_or_else(|| crate::Error::Corrupt("inconsistent GSPO graph count".into()))?;
+        if live == 0 || g == crate::id::Id::DEFAULT_GRAPH.0 {
+            continue;
+        }
+        if let Some(ids) = &mut allowed {
+            while ids.first().is_some_and(|&id| id < g) {
+                ctx.check()?;
+                *ids = &ids[1..];
+            }
+            if ids.first() != Some(&g) {
+                continue;
+            }
+        } else if !graph.accepts(g) {
+            continue;
+        }
+        emit(g, live)?;
+    }
+    Ok(())
+}

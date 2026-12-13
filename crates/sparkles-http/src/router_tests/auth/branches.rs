@@ -272,6 +272,41 @@ async fn c18_a30_agent_template() {
 }
 
 #[tokio::test]
+async fn reviewed_apply_checks_grants_even_with_the_exact_branch_tag() {
+    let s = br_server("");
+    create_branches(&s.app, &["dev", "other"]).await;
+    let main = s.state.get("br").unwrap();
+    let owner = main.store.dataset_id();
+    for branch in ["other", "dev"] {
+        let ds = s.state.branch_dataset(&main, branch).unwrap();
+        let id = ds.store.branch_id();
+        assert_eq!(ds.store.head_commit().seq, 0);
+        let r = call(
+            &s.app,
+            "POST",
+            &format!("/br@{branch}/update?receipt=true"),
+            &[
+                ("authorization", &b("devs")),
+                ("content-type", "application/vnd.sparkles.update-apply+json"),
+                ("if-match", &format!("W/\"{id}:0:ttl\"")),
+            ],
+            &serde_json::json!({"datasetId": owner, "applyUpdate": INSERT}).to_string(),
+        )
+        .await;
+        if branch == "other" {
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+            assert_eq!(r.json()["code"], "no-such-branch");
+            assert_eq!(ds.store.head_commit().seq, 0);
+        } else {
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            assert_eq!(r.json()["commit"]["parent"], 0);
+            assert_eq!(ds.store.head_commit().seq, 1);
+        }
+    }
+    assert_eq!(main.store.head_commit().seq, 0);
+}
+
+#[tokio::test]
 async fn a16_grants_limited_to_branches() {
     let s = br_server("");
     let app = &s.app;

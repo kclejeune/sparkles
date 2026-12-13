@@ -389,6 +389,28 @@ fn differential_dataset_restrictions_acl_and_checked_preparation() {
         assert_differential(&store, q, &mask_opts);
     }
 
+    for (access, fast) in [(&acl_opts, true), (&mask_opts, false)] {
+        let got = query(store.snapshot(), GRAPH_SIZES, access).unwrap();
+        assert_eq!(
+            super::opt_tests::has_op(got.plan(), "GraphSizesFromMetadata"),
+            fast
+        );
+        let mut off = access.clone();
+        off.optimizations = Some(Optimizations {
+            metadata_counts: false,
+            ..Optimizations::ALL
+        });
+        let reference = query(store.snapshot(), GRAPH_SIZES, &off).unwrap();
+        assert_eq!(
+            got.test_application_rows(),
+            reference.test_application_rows()
+        );
+        assert_eq!(
+            cursor_solutions(&store, GRAPH_SIZES, access, &CursorOptions::default()),
+            solutions(&reference)
+        );
+    }
+
     // 4. Checked source preparation (`ctx.source_preparation` via `query_snapshot_prepared`)
     //    must match set-oriented ordinary execution identically.
     for q in [
@@ -896,4 +918,102 @@ fn scoped_minus_composite_key_handles_large_single_graph_and_spills() {
         ),
         "optional shared user var must fall back to single active-graph spill key"
     );
+}
+
+const GRAPH_SIZES: &str = "SELECT ?g (COUNT(*) AS ?quads) WHERE { GRAPH ?g { ?s ?p ?o } }
+    GROUP BY ?g ORDER BY DESC(?quads) ASC(?g)";
+
+#[test]
+fn graph_directory_counts_follow_the_pinned_snapshot() {
+    use super::opt_tests::{has_op, update};
+    let store = Store::in_memory(StoreOptions::default());
+    load(
+        &store,
+        "@prefix ex: <http://ex.org/> .
+        ex:s ex:p 99 .
+        ex:z { ex:s ex:p 1, 2, 3, 4 . }
+        ex:b { ex:s ex:p 1, 2 . }
+        ex:c { ex:s ex:p 1 . }",
+        RdfFormat::TriG,
+    );
+    store.compact().unwrap();
+    let old = store.snapshot();
+    update(
+        &store,
+        "DELETE DATA { GRAPH ex:z { ex:s ex:p 4 } GRAPH ex:c { ex:s ex:p 1 } };
+        INSERT DATA { GRAPH ex:a { ex:s ex:p 1, 2 } GRAPH ex:b { ex:s ex:p 3 } }",
+    );
+    let live = store.snapshot();
+    update(
+        &store,
+        "DROP GRAPH ex:b; INSERT DATA { GRAPH ex:b { ex:s ex:p 1 } }",
+    );
+    let opts = QueryOptions {
+        no_cache: true,
+        max_rows: Some(3),
+        ..Default::default()
+    };
+    for snap in [old, live, store.snapshot()] {
+        let result = query(snap.clone(), GRAPH_SIZES, &opts).unwrap();
+        assert!(
+            has_op(result.plan(), "GraphSizesFromMetadata"),
+            "{:#?}",
+            result.plan()
+        );
+        let mut off = opts.clone();
+        off.optimizations = Some(Optimizations {
+            metadata_counts: false,
+            ..Optimizations::ALL
+        });
+        assert!(matches!(query(snap.clone(), GRAPH_SIZES, &off),
+            Err(crate::Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Rows));
+        off.max_rows = None;
+        let expected = query(snap.clone(), GRAPH_SIZES, &off)
+            .unwrap()
+            .test_application_rows();
+        assert_eq!(result.test_application_rows(), expected);
+        for row in &expected {
+            let graph = snap.lookup_term(row[0].as_ref().unwrap()).unwrap();
+            let n = snap.count(crate::index::Perm::Gspo, &[graph.0]).unwrap();
+            assert_eq!(row[1], Some(oxrdf::Term::Literal(oxrdf::Literal::from(n))));
+        }
+        let mut cursor = select_cursor(
+            snap,
+            GRAPH_SIZES,
+            &opts,
+            &CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                rows.push(batch.row(i).unwrap().values().to_vec());
+            }
+        }
+        assert_eq!(rows, expected);
+    }
+    let mut small = opts.clone();
+    small.max_rows = Some(2);
+    assert!(matches!(query(store.snapshot(), GRAPH_SIZES, &small),
+        Err(crate::Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Rows));
+    let restricted = GRAPH_SIZES.replace(
+        "WHERE",
+        "FROM NAMED <http://ex.org/b> FROM NAMED <http://ex.org/b> FROM NAMED <urn:absent> WHERE",
+    );
+    let r = query(store.snapshot(), &restricted, &opts).unwrap();
+    assert_eq!(r.test_application_rows().len(), 1);
+    assert!(has_op(r.plan(), "GraphSizesFromMetadata"));
+    for other in [
+        "?s <urn:p> ?o",
+        "?s ?p ?s",
+        "?g ?p ?o",
+        "?s ?p ?o FILTER(bound(?s))",
+    ] {
+        let text = GRAPH_SIZES.replace("?s ?p ?o", other);
+        let r = query(store.snapshot(), &text, &QueryOptions::default()).unwrap();
+        assert!(!has_op(r.plan(), "GraphSizesFromMetadata"));
+    }
 }

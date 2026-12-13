@@ -3,12 +3,11 @@
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { branchOption, branchParam, MAIN, onBranch } from '$lib/branches';
-  import { receiptSummary } from '$lib/commits';
+  import { branchOption, branchParam, MAIN, onBranch, splitTarget } from '$lib/branches';
   import { diffGraphHref } from '$lib/diff-graph';
   import { normalizeAt, validAt } from '$lib/history';
   import { formatEditor } from '$lib/fmt-edit';
@@ -17,7 +16,7 @@
   import { lintRunner } from '$lib/lint-runner';
   import { formatFailure } from '$lib/fmt-view';
   import { compactionSummary, lastCompaction } from '$lib/compaction';
-  import { fmtBytes, fmtCompact, fmtInt, fmtMs, fmtRelative, fmtTime } from '$lib/format';
+  import { fmtBytes, fmtCompact, fmtCount, fmtInt, fmtMs, fmtRelative, fmtTime } from '$lib/format';
   import { displayIri, localName, WELL_KNOWN } from '$lib/rdf';
   import {
     DEFAULT_SHACLC,
@@ -35,7 +34,17 @@
   import { useCommands, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneMethodText, originSummary } from '$lib/clone';
-  import { tableKind, tableProblem, UPLOAD_ACCEPT } from '$lib/upload';
+  import {
+    tableKind,
+    tableProblem,
+    uploadParent,
+    uploadRevision,
+    type UploadDestination,
+    uploadSessionKey,
+    UPLOAD_ACCEPT,
+    type UploadStage,
+  } from '$lib/upload';
+  import { useUploadDrafts, type UploadDraft } from '$lib/upload-drafts.svelte';
   import BackupsPanel from '$components/BackupsPanel.svelte';
   import BranchesPanel from '$components/BranchesPanel.svelte';
   import CommunitiesPanel from '$components/CommunitiesPanel.svelte';
@@ -73,8 +82,23 @@
   const target = $derived(onBranch(name, branch));
   const prefixes = $derived(app.prefixes(target));
 
+  type Tab = 'overview' | 'communities' | 'settings';
+  const tab = $derived<Tab>(
+    ((t) => (t === 'settings' || t === 'communities' ? t : 'overview'))(
+      page.url.searchParams.get('tab'),
+    ),
+  );
+
   // Every dataset can offer branches; older servers may answer 404 or 501.
   let branchList = $state<api.Branch[] | null>(null);
+  const branchSession = $derived(uploadSessionKey(auth.who));
+  // A return to the same selection starts a new visit, even in the same page component.
+  const branchVisit = $derived({ name, branch, tab, session: branchSession });
+  let branchRequest = 0;
+  let uploadMetadata = $state.raw<{
+    visit: typeof branchVisit;
+    destination: UploadDestination;
+  } | null>(null);
   let branchesError = $state<api.ApiError | Error | null>(null);
   let branchesLoading = $state(false);
   const inMemory = $derived(info?.type === 'mem');
@@ -88,28 +112,67 @@
   const shown = $derived(branchList?.find((b) => b.name === (branch ?? MAIN)));
 
   async function loadBranches() {
-    const ds = name;
+    const visit = branchVisit;
+    const ds = visit.name;
+    const request = ++branchRequest;
+    const current = () => request === branchRequest && visit === branchVisit;
     branchesLoading = true;
+    uploadMetadata = null;
     try {
-      const l = await api.branches(ds);
-      if (ds !== name) return;
-      branchList = l.branches;
-      branchesError = null;
-    } catch (e) {
-      if (ds !== name) return;
-      branchList = null;
-      branchesError = e as Error;
+      let list: api.BranchList;
+      try {
+        list = await api.branches(ds);
+        if (!current()) return;
+        if (
+          !Array.isArray(list?.branches) ||
+          list.branches.some((b) => typeof b?.name !== 'string') ||
+          new Set(list.branches.map((b) => b.name)).size !== list.branches.length
+        )
+          throw new Error('The server returned an invalid branch list.');
+        branchList = list.branches;
+        branchesError = null;
+      } catch (error) {
+        if (!current()) return;
+        // Keep navigation available during an outage. Only a fresh lookup can verify uploads.
+        if (error instanceof api.ApiError && (error.status < 500 || error.status === 501))
+          branchList = null;
+        branchesError = error as Error;
+        if (
+          visit.tab !== 'overview' ||
+          visit.branch ||
+          !branchesUnsupported ||
+          uploads().hasIdentifiedDraft(ds)
+        )
+          return;
+        // Only a legacy main without identity metadata can opt out of a branch condition.
+        try {
+          const dataset = await api.getDataset(ds);
+          if (current() && dataset?.name === ds && !('id' in dataset))
+            uploadMetadata = { visit, destination: 'unreviewed' };
+        } catch {
+          // An inaccessible dataset cannot establish a legacy destination.
+        }
+        return;
+      }
+
+      if (visit.tab !== 'overview') return;
+      const destination = uploadRevision(onBranch(ds, visit.branch), list);
+      if (destination) uploadMetadata = { visit, destination };
     } finally {
-      if (ds === name) branchesLoading = false;
+      if (current()) branchesLoading = false;
     }
   }
 
   $effect(() => {
-    if (!name) return;
-    untrack(() => {
-      branchList = null;
-      void loadBranches();
-    });
+    // Branch choices belong to the whole dataset and stay usable during a branch switch.
+    void name;
+    void branchSession;
+    branchList = null;
+    branchesError = null;
+  });
+
+  $effect(() => {
+    if (branchVisit.name && auth.loaded) untrack(loadBranches);
   });
 
   /** The page's URL with these query parameters changed (null removes one). */
@@ -131,8 +194,6 @@
     });
   }
 
-  // the page's tabs: the overview of the data, and the dataset's settings (`?tab=settings`)
-  type Tab = 'overview' | 'communities' | 'settings';
   // the open items of the memory review inbox, for a caller who may review them
   const review = $derived(reviewCounts.of(name));
   $effect(() => {
@@ -145,11 +206,6 @@
     { id: 'communities', label: 'Communities', icon: 'layers' },
     { id: 'settings', label: 'Settings', icon: 'filter' },
   ];
-  const tab = $derived<Tab>(
-    ((t) => (t === 'settings' || t === 'communities' ? t : 'overview'))(
-      page.url.searchParams.get('tab'),
-    ),
-  );
   function setTab(t: Tab) {
     goto(withParams({ tab: t === 'overview' ? null : t }), {
       // a tab is a step that Back returns to (ROADMAP item 633)
@@ -279,89 +335,67 @@
     );
   });
 
-  // upload
-  let files = $state<File[]>([]);
-  let graph = $state('');
-  let dragging = $state(false);
-  let uploading = $state(false);
-  let progress = $state(0);
-  let uploadError = $state<string | null>(null);
-  /** What the last upload committed ("commit 42 · +120 −0"). */
-  let uploadReceipt = $state<api.Receipt | null>(null);
-  $effect(() => {
-    void name;
-    uploadReceipt = null;
-  });
-  let uploadCtl: AbortController | null = null;
-  let fileInput: HTMLInputElement | undefined = $state();
-
-  // CSV and TSV files: the default mapping's base IRI and key column, or a CSVW mapping
-  // or CONSTRUCT template file (the base IRI is kept per dataset)
-  let tableBase = $state('');
-  let tableKey = $state('');
-  let tableMapping = $state<File | null>(null);
-  let mappingInput: HTMLInputElement | undefined = $state();
-  const tableBaseKey = $derived(`sparkles.upload.base.${name}`);
-  $effect(() => {
-    tableBase = load(tableBaseKey, '');
-    tableKey = '';
-    tableMapping = null;
-  });
-  const hasTables = $derived(files.some((f) => tableKind(f.name)));
-  const tableIssue = $derived(
-    tableProblem(files, { base: tableBase, key: tableKey, mapping: tableMapping }),
+  const uploads = useUploadDrafts();
+  const canUpload = $derived(auth.can(name, 'write'));
+  const uploadIdentity = $derived(
+    uploadMetadata?.visit === branchVisit ? uploadMetadata.destination : null,
   );
+  const activeTransfer = $derived(uploads().activeTransfer(target));
+  const uploadDraft = $derived(uploadIdentity && uploads().get(target, uploadIdentity));
+  const previousUpload = $derived(uploads().previous(target, uploadDraft));
+  $effect(() => {
+    const drafts = uploads();
+    const ds = target;
+    const identity = uploadIdentity;
+    // Recreate an empty draft if this document returns from the back/forward cache.
+    void uploadDraft;
+    if (ds && identity) untrack(() => drafts.ensure(ds, identity));
+  });
+  $effect(() => {
+    const draft = uploadDraft;
+    if (draft?.outcome?.kind === 'accepted' && draft.needsRefresh) {
+      draft.needsRefresh = false;
+      untrack(refreshAll);
+    }
+  });
 
-  function addFiles(list: FileList | null | undefined) {
-    if (!list) return;
-    const incoming = [...list].filter(
-      (f) => !files.some((x) => x.name === f.name && x.size === f.size),
-    );
-    files = [...files, ...incoming];
+  let fileInput: HTMLInputElement | undefined = $state();
+  let mappingInput: HTMLInputElement | undefined = $state();
+  let uploadSubmit: HTMLButtonElement | undefined = $state();
+  let reviewHistory: HTMLAnchorElement | undefined = $state();
+
+  function addFiles(draft: UploadDraft, list: FileList | null | undefined) {
+    if (draft === uploadDraft && list?.length) uploads().addFiles(draft, list);
   }
 
-  async function doUpload() {
-    if (!files.length) return;
-    uploading = true;
-    uploadError = null;
-    progress = 0;
-    uploadCtl = new AbortController();
-    try {
-      if (hasTables) save(tableBaseKey, tableBase.trim());
-      const res = await api.upload(target, files, {
-        graph: graph.trim() || undefined,
-        tables: hasTables ? { base: tableBase, key: tableKey, mapping: tableMapping } : undefined,
-        onProgress: (p) => (progress = p.total ? p.loaded / p.total : 0),
-        signal: uploadCtl.signal,
-      });
-      const n =
-        typeof res === 'object' ? (res.quadCount ?? res.tripleCount ?? res.count) : undefined;
-      const receipt = typeof res === 'object' ? res.receipt : undefined;
-      uploadReceipt = receipt ?? null;
-      const tables = typeof res === 'object' ? (res.tables ?? []) : [];
-      const rows = tables.reduce((a, t) => a + (t.rows ?? 0), 0);
-      const tableNote = tables.length
-        ? ` · ${fmtInt(rows)} row${rows === 1 ? '' : 's'} from ${tables.length} table${tables.length === 1 ? '' : 's'}`
-        : '';
-      const summary = receipt
-        ? receiptSummary(receipt)
-        : n != null
-          ? `${fmtInt(n)} quads added`
-          : undefined;
-      toasts.push(
-        'success',
-        `Uploaded ${files.length} file${files.length === 1 ? '' : 's'}`,
-        summary != null ? summary + tableNote : tableNote.slice(3) || undefined,
-      );
-      files = [];
-      tableMapping = null;
-      refreshAll();
-    } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'AbortError'))
-        uploadError = api.errorMessage(e);
-    } finally {
-      uploading = false;
-      uploadCtl = null;
+  function setFileDecision(
+    draft: UploadDraft,
+    id: number,
+    decision: 'keep' | 'skip',
+    button: HTMLButtonElement,
+  ) {
+    if (draft !== uploadDraft || draft.stage) return;
+    draft.queue = draft.queue.map((entry) => (entry.id === id ? { ...entry, decision } : entry));
+    button.closest('li')?.querySelector<HTMLButtonElement>('.file-details button')?.focus();
+  }
+
+  async function acknowledgeUpload(draft: UploadDraft) {
+    if (draft !== uploadDraft) return;
+    draft.retryAcknowledged = true;
+    await tick();
+    if (draft !== uploadDraft) return;
+    const next = uploadSubmit && !uploadSubmit.disabled ? uploadSubmit : reviewHistory;
+    next?.focus();
+  }
+
+  function uploadStatus(stage: UploadStage) {
+    switch (stage.kind) {
+      case 'indeterminate':
+        return 'Upload in progress…';
+      case 'sending':
+        return `Sending ${stage.percent}%`;
+      case 'waiting':
+        return 'Waiting for the server to finish…';
     }
   }
 
@@ -640,6 +674,67 @@ ex:PersonShape a sh:NodeShape ;
   const explore = (iri: string) =>
     `${resolve('/explore')}?ds=${encodeURIComponent(name)}&iri=${encodeURIComponent(iri)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}`;
 </script>
+
+<svelte:window
+  onpageshow={(event) => {
+    if (event.persisted) void loadBranches();
+  }}
+/>
+
+{#snippet transferControls(announce: boolean)}
+  {#if activeTransfer}
+    {@const { stage, stop } = activeTransfer}
+    {#if stage.kind === 'sending'}
+      <div
+        class="progress"
+        role="progressbar"
+        aria-label="Upload progress"
+        aria-valuenow={stage.percent}
+      >
+        <span style:width="{stage.percent}%"></span>
+      </div>
+    {/if}
+    <div class="row faint">
+      <span class="spinner" aria-hidden="true"></span>
+      <span role={announce ? 'status' : undefined} aria-hidden={!announce}
+        >{uploadStatus(stage)}</span
+      >
+      <span class="spacer"></span>
+      <button class="btn sm" onclick={stop}>
+        {stage.kind === 'waiting'
+          ? 'Stop waiting'
+          : stage.kind === 'sending'
+            ? 'Stop sending'
+            : 'Stop request'}
+      </button>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet uploadCheck()}
+  <section class="panel">
+    <div class="panel-head"><h2>Upload data</h2></div>
+    <div class="panel-body">
+      {@render transferControls(true)}
+      {#if !uploadDraft && canUpload}
+        {#if branchesLoading || !auth.loaded}
+          <span role="status">Checking the upload destination…</span>
+        {:else}
+          <div class="row">
+            <span role="status"
+              >The upload destination could not be verified.
+              {#if previousUpload}The previous upload is kept with its original destination.{/if}
+              {#if previousUpload?.outcome?.kind === 'unknown'}Its outcome is unknown.{/if}
+            </span>
+            <button class="btn sm" onclick={statsError && !stats ? refreshAll : loadBranches}
+              >Retry destination check</button
+            >
+          </div>
+        {/if}
+      {/if}
+    </div>
+  </section>
+{/snippet}
 
 <svelte:head><title>{name} | Sparkles</title></svelte:head>
 
@@ -1066,7 +1161,9 @@ ex:PersonShape a sh:NodeShape ;
         {/if}
 
         <!-- commit history -->
-        <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} />
+        <div id="history">
+          <HistoryPanel {name} {branch} {info} refreshKey={refreshKick} />
+        </div>
 
         <!-- named snapshots and retention -->
         <SnapshotsPanel
@@ -1378,184 +1475,328 @@ ex:PersonShape a sh:NodeShape ;
 
       <div class="col">
         <!-- upload -->
-        <section class="panel" hidden={!auth.can(name, 'write')}>
-          <div class="panel-head"><h2>Upload data</h2></div>
-          <div class="panel-body upload">
-            <div
-              class="drop"
-              class:over={dragging}
-              role="button"
-              tabindex="0"
-              aria-label="Drop RDF files here or press to choose files"
-              ondragover={(e) => {
-                e.preventDefault();
-                dragging = true;
-              }}
-              ondragleave={() => (dragging = false)}
-              ondrop={(e) => {
-                e.preventDefault();
-                dragging = false;
-                addFiles(e.dataTransfer?.files);
-              }}
-              onclick={() => fileInput?.click()}
-              onkeydown={(e) => (e.key === 'Enter' || e.key === ' ') && fileInput?.click()}
-            >
-              <Icon name="upload" size={20} />
-              <span><strong>Drop RDF files</strong> or click to choose</span>
-              <span class="faint"
-                >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift, RDF
-                Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file extension.</span
-              >
-            </div>
-            <input
-              bind:this={fileInput}
-              type="file"
-              multiple
-              accept={UPLOAD_ACCEPT}
-              hidden
-              onchange={(e) => addFiles(e.currentTarget.files)}
-            />
-            {#if files.length}
-              <ul class="files">
-                {#each files as f, i (f.name + f.size)}
-                  <li>
-                    <span class="mono">{f.name}</span>
-                    <span class="faint">{fmtBytes(f.size)}</span>
-                    <button
-                      class="btn ghost icon sm"
-                      aria-label="Remove {f.name}"
-                      disabled={uploading}
-                      onclick={() => (files = files.filter((_, j) => j !== i))}
-                    >
-                      <Icon name="x" size={12} />
-                    </button>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-            {#if hasTables}
-              <fieldset class="tables">
-                <legend>CSV and TSV tables</legend>
-                <label class="field">
-                  Base IRI <span class="faint"
-                    >(the namespace of the rows and columns; optional with a mapping or template)</span
+        {#if uploadDraft && uploadIdentity && canUpload}
+          {#key uploadDraft}
+            {@const draft = uploadDraft}
+            {@const destination = uploadIdentity}
+            {@const unsupported = destination !== 'unreviewed' && !destination.supported}
+            {@const { name: uploadName, branch: uploadBranch } = splitTarget(draft.target)}
+            {@const files = draft.files}
+            {@const uploading = draft.stage != null}
+            {@const tableIssue = tableProblem(files, draft.tables)}
+            {@const outcome = draft.outcome}
+            <section class="panel">
+              <div class="panel-head"><h2>Upload data</h2></div>
+              <div class="panel-body upload">
+                {#if previousUpload}
+                  <p class="warn">
+                    The destination changed. The previous upload is kept with its original
+                    destination.
+                    {#if previousUpload.outcome?.kind === 'unknown'}Its outcome is unknown.{/if}
+                    Review this destination before choosing files again.
+                  </p>
+                {/if}
+                <div
+                  class="drop"
+                  class:over={draft.dragging}
+                  role="button"
+                  tabindex={uploading ? -1 : 0}
+                  aria-disabled={uploading}
+                  aria-label="Drop RDF files here or press to choose files"
+                  ondragover={(e) => {
+                    e.preventDefault();
+                    if (!uploading) draft.dragging = true;
+                  }}
+                  ondragleave={() => (draft.dragging = false)}
+                  ondrop={(e) => {
+                    e.preventDefault();
+                    draft.dragging = false;
+                    addFiles(draft, e.dataTransfer?.files);
+                  }}
+                  onclick={() => !uploading && fileInput?.click()}
+                  onkeydown={(e) => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return;
+                    e.preventDefault();
+                    if (!uploading) fileInput?.click();
+                  }}
+                >
+                  <Icon name="upload" size={20} />
+                  <span><strong>Drop RDF files</strong> or click to choose</span>
+                  <span class="faint"
+                    >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF Thrift,
+                    RDF Protobuf and RDF/JSON, and CSV or TSV tables. Format comes from the file
+                    extension.</span
                   >
-                  <input
-                    class="input mono"
-                    bind:value={tableBase}
-                    placeholder="http://example.org/people/"
-                  />
-                </label>
-                <label class="field">
-                  Key column <span class="faint"
-                    >(optional; names each row, otherwise rows are numbered)</span
-                  >
-                  <input
-                    class="input mono"
-                    bind:value={tableKey}
-                    placeholder="id"
-                    disabled={tableMapping != null}
-                  />
-                </label>
-                <div class="field">
-                  <span
-                    >Mapping or template <span class="faint"
-                      >(optional; CSVW metadata in JSON, or a CONSTRUCT query in a .rq file)</span
-                    ></span
-                  >
-                  <div class="row">
-                    {#if tableMapping}
-                      <span class="mono">{tableMapping.name}</span>
-                      <button
-                        class="btn ghost icon sm"
-                        aria-label="Remove {tableMapping.name}"
-                        disabled={uploading}
-                        onclick={() => (tableMapping = null)}
+                </div>
+                <input
+                  bind:this={fileInput}
+                  type="file"
+                  multiple
+                  accept={UPLOAD_ACCEPT}
+                  hidden
+                  disabled={uploading}
+                  onchange={(e) => {
+                    addFiles(draft, e.currentTarget.files);
+                    e.currentTarget.value = '';
+                  }}
+                />
+                {#if draft.queue.length}
+                  <ul class="files">
+                    {#each draft.queue as entry (entry.id)}
+                      <li>
+                        <div class="row file-details">
+                          <span class="mono" title={entry.file.name}>{entry.file.name}</span>
+                          <span class="faint">{fmtBytes(entry.file.size)}</span>
+                          <button
+                            class="btn ghost icon sm"
+                            aria-label="Remove {entry.file.name}"
+                            disabled={uploading}
+                            onclick={() =>
+                              (draft.queue = draft.queue.filter(({ id }) => id !== entry.id))}
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        </div>
+                        {#if entry.decision === 'review'}
+                          <div class="row duplicate">
+                            <span>Possible duplicate</span>
+                            <button
+                              class="btn sm"
+                              disabled={uploading}
+                              onclick={(e) =>
+                                setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
+                              >Keep both</button
+                            >
+                            <button
+                              class="btn ghost sm"
+                              disabled={uploading}
+                              onclick={(e) =>
+                                setFileDecision(draft, entry.id, 'skip', e.currentTarget)}
+                              >Skip</button
+                            >
+                          </div>
+                        {:else if entry.decision === 'keep'}
+                          <span class="faint">Kept</span>
+                        {:else if entry.decision === 'skip'}
+                          <div class="row duplicate">
+                            <span class="faint">Skipped</span>
+                            <button
+                              class="btn ghost sm"
+                              disabled={uploading}
+                              onclick={(e) =>
+                                setFileDecision(draft, entry.id, 'keep', e.currentTarget)}
+                              >Keep file</button
+                            >
+                          </div>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+                {#if files.some((file) => tableKind(file.name))}
+                  <fieldset class="tables" disabled={uploading}>
+                    <legend>CSV and TSV tables</legend>
+                    <label class="field">
+                      Base IRI <span class="faint"
+                        >(the namespace of the rows and columns; optional with a mapping or
+                        template)</span
                       >
-                        <Icon name="x" size={12} />
-                      </button>
-                    {:else}
-                      <button class="btn sm" onclick={() => mappingInput?.click()}>
-                        Choose a file
-                      </button>
+                      <input
+                        class="input mono"
+                        bind:value={draft.base}
+                        placeholder="http://example.org/people/"
+                      />
+                    </label>
+                    <label class="field">
+                      Key column <span class="faint"
+                        >(optional; names each row, otherwise rows are numbered)</span
+                      >
+                      <input
+                        class="input mono"
+                        bind:value={draft.key}
+                        placeholder="id"
+                        disabled={draft.mapping != null}
+                      />
+                    </label>
+                    <div class="field">
+                      <span
+                        >Mapping or template <span class="faint"
+                          >(optional; CSVW metadata in JSON, or a CONSTRUCT query in a .rq file)</span
+                        ></span
+                      >
+                      <div class="row">
+                        {#if draft.mapping}
+                          <span class="mono">{draft.mapping.name}</span>
+                          <button
+                            class="btn ghost icon sm"
+                            aria-label="Remove {draft.mapping.name}"
+                            disabled={uploading}
+                            onclick={() => (draft.mapping = null)}
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        {:else}
+                          <button class="btn sm" onclick={() => mappingInput?.click()}>
+                            Choose a file
+                          </button>
+                        {/if}
+                      </div>
+                      <input
+                        bind:this={mappingInput}
+                        type="file"
+                        accept=".json,.jsonld,.rq,.sparql"
+                        aria-label="Mapping or template file"
+                        hidden
+                        onchange={(e) => {
+                          if (!draft.stage && draft === uploadDraft)
+                            draft.mapping = e.currentTarget.files?.[0] ?? null;
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                    </div>
+                    {#if tableIssue}<p class="faint warn">{tableIssue}</p>{/if}
+                  </fieldset>
+                {/if}
+                <label class="field">
+                  Target graph <span class="faint"
+                    >(optional; default graph when empty, ignored for quad formats)</span
+                  >
+                  <input
+                    class="input mono"
+                    bind:value={draft.graph}
+                    disabled={uploading}
+                    placeholder="http://example.org/graph/…"
+                  />
+                </label>
+                <span role="status" class="sr-only">
+                  {#if draft.stage}
+                    {uploadStatus(draft.stage)}
+                  {:else if outcome?.kind === 'accepted'}
+                    Uploaded {fmtCount(outcome.count, 'file')}. {outcome.summary}
+                  {:else if outcome?.kind === 'unknown'}
+                    Upload outcome unknown. Review branch history before retrying.
+                  {:else if outcome?.kind === 'rejected'}
+                    Upload failed. {outcome.message}
+                  {/if}
+                </span>
+                {@render transferControls(false)}
+                {#if outcome?.kind === 'rejected'}
+                  <div class="error-box">
+                    <strong>Upload failed.</strong>
+                    {outcome.message}
+                  </div>
+                {:else if outcome?.kind === 'unknown'}
+                  <div class="error-box">
+                    <strong>Upload outcome unknown</strong>
+                    <p>
+                      {outcome.message} The server may have committed this batch.
+                    </p>
+                    <p class="interrupted-files mono">{outcome.files.join(', ')}</p>
+                    <div class="row duplicate">
+                      <a
+                        class="btn sm"
+                        bind:this={reviewHistory}
+                        href={withParams({ tab: null }) + '#history'}
+                        onclick={() => refreshKick++}>Review branch history</a
+                      >
+                      {#if !draft.retryAcknowledged}
+                        <button class="btn sm" onclick={() => acknowledgeUpload(draft)}
+                          >I checked history</button
+                        >
+                      {/if}
+                    </div>
+                  </div>
+                {:else if outcome?.kind === 'accepted'}
+                  {@const commit = outcome.receipt?.committed ? outcome.receipt.commit : null}
+                  {@const parent = commit ? uploadParent(commit) : null}
+                  <div class="receipt" class:none={outcome.receipt?.committed === false}>
+                    <Icon
+                      name={outcome.receipt?.committed === false ? 'info' : 'check'}
+                      size={13}
+                    />
+                    <span>
+                      Uploaded {fmtCount(outcome.count, 'file')}{outcome.summary
+                        ? ' · ' + outcome.summary
+                        : ''}{commit?.quads != null ? ` (${fmtInt(commit.quads)} quads after)` : ''}
+                    </span>
+                    {#if commit && parent != null}
+                      <a
+                        class="btn ghost sm"
+                        title="Draw what this upload changed as a graph"
+                        onclick={(event) => {
+                          if (draft !== uploadDraft) event.preventDefault();
+                        }}
+                        href={diffGraphHref(
+                          resolve('/explore'),
+                          uploadName,
+                          `commit:${commit.seq}`,
+                          `commit:${parent}`,
+                          { branch: uploadBranch },
+                        )}><Icon name="graph" size={12} /> Show on graph</a
+                      >
                     {/if}
                   </div>
-                  <input
-                    bind:this={mappingInput}
-                    type="file"
-                    accept=".json,.jsonld,.rq,.sparql"
-                    aria-label="Mapping or template file"
-                    hidden
-                    onchange={(e) => {
-                      tableMapping = e.currentTarget.files?.[0] ?? null;
-                      e.currentTarget.value = '';
-                    }}
-                  />
-                </div>
-                {#if tableIssue}<p class="faint warn">{tableIssue}</p>{/if}
-              </fieldset>
-            {/if}
-            <label class="field">
-              Target graph <span class="faint"
-                >(optional; default graph when empty, ignored for quad formats)</span
-              >
-              <input
-                class="input mono"
-                bind:value={graph}
-                placeholder="http://example.org/graph/…"
-              />
-            </label>
-            {#if uploading}
-              <div class="progress"><span style:width="{Math.round(progress * 100)}%"></span></div>
-              <div class="row faint">
-                <span class="spinner"></span>
-                {progress < 1
-                  ? `Sending ${Math.round(progress * 100)}%`
-                  : 'Parsing and indexing on the server…'}
-                <span class="spacer"></span>
-                <button class="btn sm" onclick={() => uploadCtl?.abort()}>Cancel</button>
-              </div>
-            {/if}
-            {#if uploadError}<div class="error-box">
-                <strong>Upload failed.</strong>
-                {uploadError}
-              </div>{/if}
-            {#if uploadReceipt && !uploading}
-              <p class="receipt faint" class:none={!uploadReceipt.committed}>
-                <Icon name={uploadReceipt.committed ? 'check' : 'info'} size={13} />
-                Last upload: {receiptSummary(uploadReceipt)}{uploadReceipt.committed &&
-                uploadReceipt.commit.quads !== undefined
-                  ? ` (${uploadReceipt.commit.quads.toLocaleString('en-US')} quads after)`
-                  : ''}
-                {#if uploadReceipt.committed}
-                  <a
-                    class="btn ghost sm"
-                    title="Draw what this upload changed as a graph"
-                    href={diffGraphHref(
-                      resolve('/explore'),
-                      name,
-                      `commit:${uploadReceipt.commit.seq}`,
-                      `commit:${Math.max(uploadReceipt.commit.seq - 1, 0)}`,
-                      { branch },
-                    )}><Icon name="graph" size={12} /> Show on graph</a
-                  >
                 {/if}
-              </p>
-            {/if}
-            <div class="row">
-              <span class="spacer"></span>
-              <button
-                class="btn primary"
-                disabled={!files.length || uploading || tableIssue != null}
-                onclick={doUpload}
-              >
-                <Icon name="upload" size={14} /> Upload {files.length
-                  ? `${files.length} file${files.length === 1 ? '' : 's'}`
-                  : ''}
-              </button>
-            </div>
-          </div>
-        </section>
+                {#if unsupported || draft.needsCheck}
+                  <div class="row">
+                    {#if unsupported}
+                      <span class="warn"
+                        >The server has not confirmed support for conditional uploads.</span
+                      >
+                    {/if}
+                    <button class="btn sm" onclick={loadBranches}>Retry destination check</button>
+                  </div>
+                {:else if destination !== 'unreviewed' && draft.needsReview(destination) && !uploading}
+                  <div class="row">
+                    <span class="warn">Review the current head before submitting these files.</span>
+                    <button
+                      class="btn sm"
+                      onclick={() => {
+                        if (draft === uploadDraft && destination === uploadIdentity) {
+                          draft.reviewedHead = destination.head;
+                          if (draft.outcome?.kind === 'rejected') draft.outcome = null;
+                        }
+                      }}>Review head {destination.head}</button
+                    >
+                  </div>
+                {/if}
+                <div class="row upload-submit">
+                  <span id="upload-target" class="faint"
+                    >Dataset <strong>{uploadName}</strong> · Branch <strong>{uploadBranch}</strong>
+                    ·
+                    {#if destination === 'unreviewed'}Unreviewed legacy upload. The server cannot
+                      check the branch or head.{:else}Head {destination.head}{/if}</span
+                  >
+                  <span class="spacer"></span>
+                  <button
+                    class="btn primary"
+                    bind:this={uploadSubmit}
+                    aria-describedby="upload-target"
+                    disabled={!files.length ||
+                      activeTransfer != null ||
+                      readOnly ||
+                      tableIssue != null ||
+                      draft.pendingDecisions ||
+                      unsupported ||
+                      draft.needsCheck ||
+                      draft.needsReview(destination) ||
+                      draft.blocked}
+                    onclick={() => {
+                      if (draft === uploadDraft && destination === uploadIdentity && !readOnly)
+                        void uploads().submit(draft, destination);
+                    }}
+                  >
+                    <Icon name="upload" size={14} /> Upload{files.length
+                      ? ' ' + fmtCount(files.length, 'file')
+                      : ''}{destination === 'unreviewed' ? ' unreviewed' : ''}
+                  </button>
+                </div>
+              </div>
+            </section>
+          {/key}
+        {:else if activeTransfer || canUpload}
+          {@render uploadCheck()}
+        {/if}
 
         <!-- ingest (C18 §7.10) -->
         {#key name}
@@ -1690,8 +1931,13 @@ ex:PersonShape a sh:NodeShape ;
         </section>
       </div>
     </div>
-  {:else if !statsError}
-    <div class="empty"><span class="spinner"></span> Loading statistics…</div>
+  {:else}
+    {#if activeTransfer || (statsError && !uploadDraft && previousUpload && canUpload)}
+      {@render uploadCheck()}
+    {/if}
+    {#if !statsError}
+      <div class="empty"><span class="spinner"></span> Loading statistics…</div>
+    {/if}
   {/if}
 </div>
 
@@ -1956,7 +2202,10 @@ ex:PersonShape a sh:NodeShape ;
     cursor: pointer;
     font-size: var(--fs-sm);
   }
-  .drop:hover,
+  .drop[aria-disabled='true'] {
+    cursor: default;
+  }
+  .drop:not([aria-disabled='true']):hover,
   .drop.over {
     border-color: var(--iri);
     background: color-mix(in srgb, var(--iri) 6%, transparent);
@@ -1970,19 +2219,28 @@ ex:PersonShape a sh:NodeShape ;
     gap: 2px;
   }
   .files li {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+    display: grid;
+    gap: 4px;
     padding: 3px 4px 3px 8px;
     border-radius: 4px;
     background: var(--surface-2);
     font-size: var(--fs-sm);
   }
-  .files li .mono {
+  .file-details {
+    min-width: 0;
+  }
+  .duplicate,
+  .upload-submit {
+    flex-wrap: wrap;
+  }
+  .file-details .mono {
     flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .interrupted-files {
+    overflow-wrap: anywhere;
   }
   .tables {
     display: grid;
@@ -2005,6 +2263,7 @@ ex:PersonShape a sh:NodeShape ;
   }
   .receipt {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     margin: 0;

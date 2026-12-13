@@ -273,8 +273,9 @@
             <button
               type="button"
               class="btn xs ghost"
-              onclick={() =>
+              onclick={(e) =>
                 onwhy({
+                  opener: e.currentTarget,
                   kind: 'class',
                   classIri: iri,
                   commit,
@@ -331,8 +332,9 @@
                       title="Explain why this {key === 'parents'
                         ? 'superclass'
                         : 'equivalence'} is inferred"
-                      onclick={() =>
+                      onclick={(e) =>
                         onwhy({
+                          opener: e.currentTarget,
                           kind: 'triple',
                           badge:
                             key === 'parents' ? 'Inferred SubClassOf' : 'Inferred EquivalentTo',

@@ -1719,7 +1719,7 @@ impl Ontologies {
         // an inferred view reads the inferred graph while the dataset records a
         // materialization; without one it reads the asserted axioms only (§7)
         let record = if req.inferences {
-            self.ds.reasoning_record()
+            self.ds.reasoning_record_with(&|| check(opts))?
         } else {
             None
         };
@@ -1750,7 +1750,7 @@ impl Ontologies {
                 };
                 cache.push(e);
                 drop(cache);
-                opened.inferences = self.inferences(&opened, record.as_ref());
+                opened.inferences = self.inferences(&opened, record.as_ref(), opts)?;
                 return Ok(opened);
             }
         }
@@ -1854,7 +1854,7 @@ impl Ontologies {
                     view,
                     request_bytes: 0,
                 };
-                opened.inferences = self.inferences(&opened, record.as_ref());
+                opened.inferences = self.inferences(&opened, record.as_ref(), opts)?;
                 return Ok(opened);
             }
         }
@@ -1924,7 +1924,7 @@ impl Ontologies {
             view,
             request_bytes,
         };
-        opened.inferences = self.inferences(&opened, record.as_ref());
+        opened.inferences = self.inferences(&opened, record.as_ref(), opts)?;
         Ok(opened)
     }
 
@@ -2137,31 +2137,45 @@ impl Ontologies {
         &self,
         o: &Opened,
         record: Option<&crate::reasoning::ReasoningRecord>,
-    ) -> Option<Inferences> {
-        self.inferences_of(&o.graphs, &o.inner.graph_ids, o.snapshot.commit, record)
+        opts: &QueryOptions,
+    ) -> Result<Option<Inferences>> {
+        self.inferences_of(&o.graphs, &o.inner.graph_ids, &o.snapshot, record, opts)
     }
 
     /// [`inferences`](Self::inferences) of a read of `graphs`, with their store ids, at
-    /// `commit`.
+    /// the retained snapshot.
     fn inferences_of(
         &self,
         graphs: &[GraphRef],
         graph_ids: &[Option<Id>],
-        commit: u64,
+        snapshot: &Snapshot,
         record: Option<&crate::reasoning::ReasoningRecord>,
-    ) -> Option<Inferences> {
-        let record = record?;
+        opts: &QueryOptions,
+    ) -> Result<Option<Inferences>> {
+        let Some(record) = record else {
+            return Ok(None);
+        };
         let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
-        let n = graphs.iter().position(|g| *g == inferred)?;
-        graph_ids.get(n).copied().flatten()?;
-        let f = crate::reasoning::freshness(record, self.ds.store(), commit);
-        Some(Inferences {
+        let Some(n) = graphs
+            .iter()
+            .position(|g| *g == inferred)
+            .filter(|&n| graph_ids.get(n).copied().flatten().is_some())
+        else {
+            return Ok(None);
+        };
+        let f = crate::reasoning::freshness::checked_snapshot_freshness(
+            record,
+            self.ds.store(),
+            snapshot,
+            &|| check(opts),
+        )?;
+        Ok(Some(Inferences {
             profile: record.profile.clone(),
             graph: n as u32,
             stale: f.stale,
             commits_since: f.commits_since,
             reason: f.reason,
-        })
+        }))
     }
 
     /// Check the ontology `req` names against `check.profiles`: its terminology, and its

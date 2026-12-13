@@ -1,6 +1,7 @@
 //! OWL 2 QL (OWL 2 Profiles §3).
 
-use super::{Broken, EL_QL_FORBIDDEN_DATATYPES, broken, datatypes, individuals};
+use super::GrammarSink;
+use super::{Broken, EL_QL_FORBIDDEN_DATATYPES, broken};
 use crate::model::*;
 
 const ENTITIES: &str = "OWL 2 Profiles §3.2.1";
@@ -18,61 +19,86 @@ fn is_thing(c: &ClassExpression) -> bool {
 
 /// subClassExpression := Class | ObjectSomeValuesFrom(OPE owl:Thing) |
 /// DataSomeValuesFrom(DPE DataRange)
-fn sub(c: &ClassExpression, out: &mut Vec<Broken>) {
+fn sub<E>(c: &ClassExpression, out: &mut GrammarSink<'_, E>) -> Result<(), E> {
+    out(None)?;
     use ClassExpression as C;
     match c {
         C::Class(_) => {}
         C::ObjectSomeValuesFrom(_, f) if is_thing(f) => {}
-        C::ObjectSomeValuesFrom(..) => out.push(broken(
+        C::ObjectSomeValuesFrom(..) => out(Some((
             CLASSES,
-            "ObjectSomeValuesFrom with a filler other than owl:Thing is not allowed as a subclass expression",
-        )),
-        C::DataSomeValuesFrom(ps, r) => data_some(ps, r, out),
-        other => out.push(broken(
+            format_args!(
+                "ObjectSomeValuesFrom with a filler other than owl:Thing is not allowed as a subclass expression"
+            ),
+        )))?,
+        C::DataSomeValuesFrom(ps, r) => data_some(ps, r, out)?,
+        other => out(Some((
             CLASSES,
-            format!("{} is not allowed as a subclass expression", other.type_name()),
-        )),
+            format_args!(
+                "{} is not allowed as a subclass expression",
+                other.type_name()
+            ),
+        )))?,
     }
+    Ok(())
 }
 
 /// superClassExpression := Class | ObjectIntersectionOf(super…) |
 /// ObjectComplementOf(sub) | ObjectSomeValuesFrom(OPE Class) | DataSomeValuesFrom
-fn sup(c: &ClassExpression, out: &mut Vec<Broken>) {
+fn sup<E>(c: &ClassExpression, out: &mut GrammarSink<'_, E>) -> Result<(), E> {
+    out(None)?;
     use ClassExpression as C;
     match c {
         C::Class(_) => {}
-        C::ObjectIntersectionOf(cs) => cs.iter().for_each(|c| sup(c, out)),
-        C::ObjectComplementOf(c) => sub(c, out),
+        C::ObjectIntersectionOf(cs) => {
+            for c in cs {
+                sup(c, out)?;
+            }
+        }
+        C::ObjectComplementOf(c) => sub(c, out)?,
         C::ObjectSomeValuesFrom(_, f) if matches!(**f, C::Class(_)) => {}
-        C::ObjectSomeValuesFrom(..) => out.push(broken(
+        C::ObjectSomeValuesFrom(..) => out(Some((
             CLASSES,
-            "ObjectSomeValuesFrom with a filler other than a class is not allowed as a superclass expression",
-        )),
-        C::DataSomeValuesFrom(ps, r) => data_some(ps, r, out),
-        other => out.push(broken(
+            format_args!(
+                "ObjectSomeValuesFrom with a filler other than a class is not allowed as a superclass expression"
+            ),
+        )))?,
+        C::DataSomeValuesFrom(ps, r) => data_some(ps, r, out)?,
+        other => out(Some((
             CLASSES,
-            format!("{} is not allowed as a superclass expression", other.type_name()),
-        )),
+            format_args!(
+                "{} is not allowed as a superclass expression",
+                other.type_name()
+            ),
+        )))?,
     }
+    Ok(())
 }
 
-fn data_some(ps: &[DataProperty], r: &DataRange, out: &mut Vec<Broken>) {
+fn data_some<E>(ps: &[DataProperty], r: &DataRange, out: &mut GrammarSink<'_, E>) -> Result<(), E> {
+    out(None)?;
     if ps.len() != 1 {
-        out.push(broken(
+        out(Some((
             CLASSES,
-            "DataSomeValuesFrom with several data properties is not allowed",
-        ));
+            format_args!("DataSomeValuesFrom with several data properties is not allowed"),
+        )))?;
     }
-    dr(r, out);
+    dr(r, out)?;
+    Ok(())
 }
 
-fn dr(r: &DataRange, out: &mut Vec<Broken>) {
+fn dr<E>(r: &DataRange, out: &mut GrammarSink<'_, E>) -> Result<(), E> {
+    out(None)?;
     match r {
         DataRange::Datatype(_) => {}
-        DataRange::IntersectionOf(rs) => rs.iter().for_each(|r| dr(r, out)),
-        other => out.push(broken(
+        DataRange::IntersectionOf(rs) => {
+            for r in rs {
+                dr(r, out)?;
+            }
+        }
+        other => out(Some((
             RANGES,
-            format!(
+            format_args!(
                 "{} is not allowed",
                 match other {
                     DataRange::UnionOf(_) => "DataUnionOf",
@@ -81,34 +107,58 @@ fn dr(r: &DataRange, out: &mut Vec<Broken>) {
                     _ => "DatatypeRestriction",
                 }
             ),
-        )),
+        )))?,
     }
+    Ok(())
 }
 
 pub(super) fn axiom(ax: &Axiom) -> Vec<Broken> {
+    let mut result = Vec::new();
+    visit(ax, &mut |event| {
+        if let Some((rule, message)) = event {
+            result.push(broken(rule, message.to_string()));
+        }
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .unwrap_or_else(|never| match never {});
+    result
+}
+
+/// Visit the grammar and entity constraints of one axiom without building
+/// a signature, individual list or intermediate diagnostic vector.
+pub fn visit<E>(ax: &Axiom, out: &mut GrammarSink<'_, E>) -> Result<(), E> {
     use AxiomKind as K;
-    let mut out = Vec::new();
     match &ax.kind {
         K::SubClassOf(a, b) => {
-            sub(a, &mut out);
-            sup(b, &mut out);
+            sub(a, out)?;
+            sup(b, out)?;
         }
-        K::EquivalentClasses(cs) => cs.iter().for_each(|c| sub(c, &mut out)),
-        K::DisjointClasses(cs) => cs.iter().for_each(|c| sub(c, &mut out)),
-        K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _) => out.push(broken(
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                sub(c, out)?;
+            }
+        }
+        K::DisjointClasses(cs) => {
+            for c in cs {
+                sub(c, out)?;
+            }
+        }
+        K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(_), _) => out(Some((
             AXIOMS,
-            "SubObjectPropertyOf with a property chain is not allowed",
-        )),
+            format_args!("SubObjectPropertyOf with a property chain is not allowed"),
+        )))?,
         K::ObjectPropertyDomain(_, c)
         | K::ObjectPropertyRange(_, c)
-        | K::DataPropertyDomain(_, c) => sup(c, &mut out),
-        K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => dr(r, &mut out),
+        | K::DataPropertyDomain(_, c) => sup(c, out)?,
+        K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => dr(r, out)?,
         K::ClassAssertion(c, _) => {
             if !matches!(c, ClassExpression::Class(_)) {
-                out.push(broken(
+                out(Some((
                     AXIOMS,
-                    "ClassAssertion with a class expression other than a class is not allowed",
-                ));
+                    format_args!(
+                        "ClassAssertion with a class expression other than a class is not allowed"
+                    ),
+                )))?;
             }
         }
         K::DisjointUnion(..)
@@ -121,25 +171,43 @@ pub(super) fn axiom(ax: &Axiom) -> Vec<Broken> {
         | K::SameIndividual(_)
         | K::NegativeObjectPropertyAssertion(..)
         | K::NegativeDataPropertyAssertion(..)
-        | K::DlSafeRule(_) => out.push(broken(
+        | K::DlSafeRule(_) => out(Some((
             AXIOMS,
-            format!("{} is not allowed", ax.axiom_type().name()),
-        )),
+            format_args!("{} is not allowed", ax.axiom_type().name()),
+        )))?,
         _ => {}
     }
-    for d in datatypes(&ax.kind) {
-        if EL_QL_FORBIDDEN_DATATYPES.contains(&d.as_str()) {
-            out.push(broken(
-                ENTITIES,
-                format!("the datatype <{d}> is not allowed"),
-            ));
-        }
+    let mut forbidden = [false; EL_QL_FORBIDDEN_DATATYPES.len()];
+    let mut anonymous = false;
+    if !matches!(ax.kind, K::Declaration(_)) {
+        visit_axiom_entities(&ax.kind, &mut |entity| {
+            out(None)?;
+            match entity {
+                EntityRef::Datatype(d) => {
+                    if let Some(i) = EL_QL_FORBIDDEN_DATATYPES.iter().position(|&s| s == d) {
+                        forbidden[i] = true;
+                    }
+                }
+                EntityRef::AnonymousIndividual if !matches!(ax.kind, K::DlSafeRule(_)) => {
+                    anonymous = true
+                }
+                _ => {}
+            }
+            Ok::<(), E>(())
+        })?;
     }
-    if individuals(&ax.kind)
-        .iter()
-        .any(|i| matches!(i, Individual::Anonymous(_)))
-    {
-        out.push(broken(ENTITIES, "anonymous individuals are not allowed"));
+    super::report_terms(
+        EL_QL_FORBIDDEN_DATATYPES,
+        forbidden,
+        ENTITIES,
+        "datatype",
+        out,
+    )?;
+    if anonymous {
+        out(Some((
+            ENTITIES,
+            format_args!("anonymous individuals are not allowed"),
+        )))?;
     }
-    out
+    Ok(())
 }

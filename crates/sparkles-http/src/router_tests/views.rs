@@ -88,8 +88,11 @@ async fn views_refuse_what_they_cannot_keep() {
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
 
-/// The next event's type and data.
-async fn next(body: &mut axum::body::BodyDataStream, buf: &mut String) -> (String, String) {
+/// The next event's type, data and optional checkpoint.
+async fn next(
+    body: &mut axum::body::BodyDataStream,
+    buf: &mut String,
+) -> (String, String, Option<String>) {
     loop {
         if let Some(end) = buf.find("\n\n") {
             let ev: String = buf.drain(..end + 2).collect();
@@ -101,7 +104,12 @@ async fn next(body: &mut axum::body::BodyDataStream, buf: &mut String) -> (Strin
                     .join("\n")
             };
             if !field("event:").is_empty() {
-                return (field("event:"), field("data:"));
+                let id = ev.lines().find_map(|l| l.strip_prefix("id:"));
+                return (
+                    field("event:"),
+                    field("data:"),
+                    id.map(|v| v.trim().to_string()),
+                );
             }
             continue;
         }
@@ -132,22 +140,24 @@ async fn live_queries_stream_snapshots_and_diffs() {
     assert_eq!(res.status(), StatusCode::OK);
     let mut body = res.into_body().into_data_stream();
     let mut buf = String::new();
-    let (ev, data) = next(&mut body, &mut buf).await;
+    let (ev, data, id) = next(&mut body, &mut buf).await;
     assert_eq!(ev, "snapshot");
     let j: J = serde_json::from_str(&data).unwrap();
     assert_eq!(j["vars"], serde_json::json!(["p"]));
     assert_eq!(j["rows"].as_array().unwrap().len(), 1, "{j}");
     assert_eq!(j["more"], false);
     let start = j["commit"].as_u64().unwrap();
+    assert_eq!(id, Some(start.to_string()));
     s.state
         .get("ds")
         .unwrap()
         .dataset
         .update("PREFIX ex: <http://example.org/> INSERT DATA { ex:erin a ex:Person }")
         .unwrap();
-    let (ev, data) = next(&mut body, &mut buf).await;
+    let (ev, data, id) = next(&mut body, &mut buf).await;
     assert_eq!(ev, "diff");
     let j: J = serde_json::from_str(&data).unwrap();
+    assert_eq!(id, Some(j["commit"].to_string()));
     assert_eq!(j["from"], start);
     assert_eq!(
         j["added"][0]["values"][0]["value"],
@@ -155,12 +165,12 @@ async fn live_queries_stream_snapshots_and_diffs() {
     );
     assert_eq!(j["removed"].as_array().unwrap().len(), 0);
     drop(body);
-    // a resume after the start sends the change since it
+    // The completed id takes precedence over the URL cursor at the new head.
     let res = s
         .app
         .clone()
         .oneshot(
-            Request::get(format!("/ds/live?query={}", enc(q)))
+            Request::get(format!("/ds/live?query={}&after={}", enc(q), j["commit"]))
                 .header("last-event-id", start.to_string())
                 .body(Body::empty())
                 .unwrap(),
@@ -169,7 +179,7 @@ async fn live_queries_stream_snapshots_and_diffs() {
         .unwrap();
     let mut body = res.into_body().into_data_stream();
     let mut buf = String::new();
-    let (ev, data) = next(&mut body, &mut buf).await;
+    let (ev, data, _) = next(&mut body, &mut buf).await;
     assert!(ev == "diff" || ev == "reset", "{ev} {data}");
     // a query outside the fragment is refused before the stream starts
     let r = send(
@@ -183,6 +193,71 @@ async fn live_queries_stream_snapshots_and_diffs() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+/// Repeated losses after either non-final page leave the client at its original
+/// cursor. A cold read restarts from scratch, and an unbridgeable cursor still
+/// gets a reset, even when a commit arrives between attempts.
+#[tokio::test]
+async fn live_reconnect_only_checkpoints_complete_replacements() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let rows: String = (0..20_001)
+        .map(|i| format!("<urn:r{i}> <urn:page> \"v\" .\n"))
+        .collect();
+    load_rdf(&ds.store, &rows, oxrdfio::RdfFormat::NTriples);
+    let q = "SELECT ?p WHERE { ?p <urn:page> ?o }";
+    for (kind, cursor) in [("snapshot", ""), ("reset", "&after=commit:999999")] {
+        let uri = format!("/ds/live?query={}{cursor}", enc(q));
+        for pages in 1..=3 {
+            let res = s
+                .app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let mut body = res.into_body().into_data_stream();
+            let mut buf = String::new();
+            let mut pending = Vec::new();
+            for page in 1..=pages {
+                let (event, data, id) = next(&mut body, &mut buf).await;
+                assert_eq!(event, kind);
+                let j: J = serde_json::from_str(&data).unwrap();
+                assert_eq!(j["more"], page < 3);
+                assert_eq!(id, (page == 3).then(|| j["commit"].to_string()));
+                pending.extend(
+                    j["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["values"][0]["value"].as_str().unwrap().to_owned()),
+                );
+            }
+            if pages == 2 {
+                drop(body);
+                ds.dataset
+                    .update(&format!("INSERT DATA {{ <urn:{kind}> <urn:page> 1 }}"))
+                    .unwrap();
+            } else if pages == 3 {
+                let expected = people(&s, q).await;
+                // The shared circuit may still be catching up with the write.
+                if pending.len() < expected.len() {
+                    let (event, data, _) = next(&mut body, &mut buf).await;
+                    assert_eq!(event, "diff");
+                    let j: J = serde_json::from_str(&data).unwrap();
+                    pending.push(
+                        j["added"][0]["values"][0]["value"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                pending.sort();
+                assert_eq!(pending, expected);
+            }
+        }
+    }
 }
 
 /// The SPARQL JSON bindings of `q` at the query endpoint, as sorted values of `?p`.
@@ -241,7 +316,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     assert_eq!(res.status(), StatusCode::OK);
     let mut stream = res.into_body().into_data_stream();
     let mut buf = String::new();
-    let (ev, data) = next(&mut stream, &mut buf).await;
+    let (ev, data, _) = next(&mut stream, &mut buf).await;
     assert_eq!(ev, "snapshot");
     let j: J = serde_json::from_str(&data).unwrap();
     assert_eq!(j["rows"].as_array().unwrap().len(), 2, "{j}");
@@ -251,7 +326,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
         .dataset
         .update("PREFIX ex: <http://example.org/> INSERT DATA { ex:erin a ex:Student }")
         .unwrap();
-    let (ev, data) = next(&mut stream, &mut buf).await;
+    let (ev, data, _) = next(&mut stream, &mut buf).await;
     assert_eq!(ev, "diff", "{data}");
     let j: J = serde_json::from_str(&data).unwrap();
     assert_eq!(
@@ -263,7 +338,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     // RDFS on read off: the students leave the stream and the view
     let r = send(&s.app, req("DELETE", "/$/rdfs/ds", "")).await;
     assert!(r.status.is_success(), "{}", r.text());
-    let (ev, data) = next(&mut stream, &mut buf).await;
+    let (ev, data, _) = next(&mut stream, &mut buf).await;
     assert_eq!(ev, "diff", "{data}");
     let j: J = serde_json::from_str(&data).unwrap();
     assert_eq!(j["removed"].as_array().unwrap().len(), 2, "{j}");

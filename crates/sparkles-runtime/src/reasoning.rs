@@ -12,7 +12,9 @@ use parking_lot::Mutex;
 use serde_json::{Value as J, json};
 pub use sparkles::reasoning::{ReasoningStatus, freshness};
 #[cfg(feature = "reasoning")]
-pub use sparkles::reasoning::{incremental_since, record_inputs, recorded, run_text};
+pub use sparkles::reasoning::{
+    incremental_since, record_inputs, recorded, recorded_request, run_text,
+};
 use sparkles::store::Store;
 use std::collections::HashMap;
 #[cfg(feature = "reasoning")]
@@ -28,14 +30,21 @@ pub fn info_json(ds: &Dataset) -> J {
         return J::Null;
     };
     let (info, f) = (&s.record, &s.freshness);
-    json!({
+    let mut j = json!({
         "profile": info.profile,
         "inferred": info.inferred,
         "at": info.at,
         "commit": info.commit,
         "stale": f.stale,
         "commitsSince": f.commits_since,
-    })
+    });
+    if let Some(req) = &info.requested_profile {
+        j["requestedProfile"] = req.clone().into();
+    }
+    if let Some(res) = &info.resolved_profile {
+        j["resolvedProfile"] = res.clone().into();
+    }
+    j
 }
 
 /// The full `ReasoningStatus`, or `null`.
@@ -64,6 +73,13 @@ pub fn auto_json(st: &AppState, name: &str, info: &ReasoningInfo) -> J {
         "debounceSeconds": t.debounce.as_secs_f64(),
         "maxDelaySeconds": t.max_delay.as_secs_f64(),
     });
+    if let Some(ceiling) = info
+        .auto
+        .as_ref()
+        .and_then(|a| a.promotion_ceiling.as_ref())
+    {
+        auto["promotionCeiling"] = ceiling.clone().into();
+    }
     if let Some(at) = st.auto_reason.as_ref().and_then(|a| a.scheduled(name, t)) {
         auto["scheduledAt"] = at.into();
     }
@@ -90,6 +106,30 @@ fn status_render(s: &ReasoningStatus, auto: J) -> J {
         "auto": auto,
         "warnings": info.warnings,
     });
+    if let Some(req) = &info.requested_profile {
+        j["requestedProfile"] = req.clone().into();
+    }
+    if let Some(res) = &info.resolved_profile {
+        j["resolvedProfile"] = res.clone().into();
+    }
+    if let Some(ver) = info.router_version {
+        j["routerVersion"] = ver.into();
+    }
+    if !info.route_reasons.is_empty() {
+        j["routeReasons"] = info.route_reasons.clone().into();
+    }
+    if let Some(sc) = info.source_commit {
+        j["sourceCommit"] = sc.into();
+    }
+    if let Some(d) = &info.program_digest {
+        j["programDigest"] = d.clone().into();
+    }
+    if let Some(n) = info.outside_rl_axioms {
+        j["outsideRlAxioms"] = n.into();
+    }
+    if let Some(c) = &info.promotion_ceiling {
+        j["promotionCeiling"] = c.clone().into();
+    }
     if let Some(r) = f.reason {
         j["staleReason"] = r.into();
     }
@@ -250,6 +290,38 @@ pub fn start_reason(
     threads: Option<usize>,
     max_inferred: Option<usize>,
 ) -> crate::state::Task {
+    start_reason_request(
+        st,
+        ds,
+        sparkles_reasoner::ProfileRequest::Explicit(profile),
+        None,
+        extras,
+        inputs,
+        trigger,
+        incremental,
+        refresh,
+        threads,
+        max_inferred,
+    )
+}
+
+/// [`start_reason`] for a [`ProfileRequest`] (`Auto` or explicit [`Profile`]) and optional
+/// promotion ceiling.
+#[cfg(feature = "reasoning")]
+#[allow(clippy::too_many_arguments)]
+pub fn start_reason_request(
+    st: &Arc<AppState>,
+    ds: Arc<Dataset>,
+    profile_request: sparkles_reasoner::ProfileRequest,
+    promotion_ceiling: Option<sparkles_reasoner::Profile>,
+    extras: sparkles_reasoner::Extras,
+    inputs: sparkles_reasoner::Inputs,
+    trigger: Trigger,
+    incremental: bool,
+    refresh: bool,
+    threads: Option<usize>,
+    max_inferred: Option<usize>,
+) -> crate::state::Task {
     let st2 = st.clone();
     let name = ds.name.clone();
     let auto = matches!(trigger, Trigger::Auto { .. });
@@ -258,6 +330,10 @@ pub fn start_reason(
             superseded_by_writes: true,
         };
     let prefix = if auto { "auto: " } else { "" };
+    let fallback_profile = profile_request
+        .explicit()
+        .cloned()
+        .unwrap_or(sparkles_reasoner::Profile::Rdfs);
     st.start_task_opts(st.next_task_id(), "reason", &name, None, true, move |h| {
         let task = h.control();
         let progress = task.progress.clone();
@@ -268,7 +344,10 @@ pub fn start_reason(
             ..task.clone()
         };
         let req = sparkles::reasoning::ReasonRequest {
-            profile,
+            profile: fallback_profile,
+            profile_request: Some(profile_request),
+            promotion_ceiling,
+            persist_promotion_ceiling: !auto,
             extras,
             inputs,
             incremental,
@@ -558,10 +637,25 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
         if !quiet && !forced {
             continue;
         }
-        let run = info
-            .as_ref()
-            .map(|i| Ok::<_, sparkles::Error>((i.profile()?, i.extras()?, i.run_inputs()?)));
-        let (profile, extras, inputs) = match run {
+        let run = info.as_ref().map(|i| {
+            let req = i.profile_request()?;
+            // Fable steer #9: automatic scheduled reruns bound upward promotion to the
+            // configured ceiling, defaulting to the last resolved profile.
+            let ceiling = if req.is_auto() {
+                if let Some(s) = i.auto.as_ref().and_then(|a| a.promotion_ceiling.as_deref()) {
+                    sparkles_reasoner::parse_promotion_ceiling(s)
+                        .map_err(sparkles::Error::invalid)?
+                } else if let Some(c) = i.parsed_promotion_ceiling()? {
+                    Some(c)
+                } else {
+                    i.profile().ok()
+                }
+            } else {
+                None
+            };
+            Ok::<_, sparkles::Error>((req, ceiling, i.extras()?, i.run_inputs()?))
+        });
+        let (profile_request, promotion_ceiling, extras, inputs) = match run {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 tracing::warn!(target: "sparkles::reasoning", "auto-reason /{}: {e:#}", ds.name);
@@ -570,14 +664,20 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
             }
             None => continue,
         };
-        tracing::info!(target: "sparkles::reasoning", "auto-reason /{}: re-running {}", ds.name, profile.name());
+        tracing::info!(
+            target: "sparkles::reasoning",
+            "auto-reason /{}: re-running {}",
+            ds.name,
+            profile_request.name()
+        );
         let trigger = Trigger::Auto {
             superseded_by_writes: !forced,
         };
-        let task = start_reason(
+        let task = start_reason_request(
             st,
             ds.clone(),
-            profile,
+            profile_request,
+            promotion_ceiling,
             extras,
             inputs,
             trigger,

@@ -1574,10 +1574,29 @@ fn run_node<'ctx>(
             spec,
             key: _,
             counts,
-            metadata,
-        } => match metadata {
-            Some(c) => metadata_counts(c, &n.vars, counts.len()),
-            None => group_count_scan(ctx, spec, &n.vars, counts.len())?,
+            source,
+        } => match source {
+            super::plan::GroupCountSource::GraphSizes => {
+                let mut out = Materialized::empty_fast(ctx, &n.vars, &n.sorted)?;
+                super::stats::graph_sizes(ctx, &spec.graph, |graph, count| {
+                    let rows = out.table.len + 1;
+                    ctx.check_output_rows(rows)?;
+                    out.reserve_rows(ctx, rows)?;
+                    let count = i64::try_from(count)
+                        .ok()
+                        .and_then(Id::from_i64)
+                        .ok_or_else(|| Error::invalid("graph size exceeds inline integer range"))?;
+                    out.table.push_row(&[Id(graph), count]);
+                    Ok(())
+                })?;
+                let (table, credit) = out.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
+            }
+            super::plan::GroupCountSource::Metadata(c) => metadata_counts(c, &n.vars, counts.len()),
+            super::plan::GroupCountSource::Index => {
+                group_count_scan(ctx, spec, &n.vars, counts.len())?
+            }
         },
         Kind::CountJoinRuns { var } => {
             let scan = |i: usize| match &n.children[i].kind {

@@ -2306,19 +2306,20 @@ fn count_fconj_units(
 /// `Rd` value-space filters stay inside their own alternative, property-function patterns
 /// are placed on the right of the joins that bind their input variables, and `Assign`
 /// wraps bindings.
-#[allow(clippy::too_many_arguments)]
 fn lower_fconj(
     conj: &FConj,
     arena: &ChoiceArena,
     bgp: &Bgp<'_>,
     names: &[Variable],
-    graphs: &[NamedNode],
     rw: &mut Rewriter<'_>,
     iri: IriTable<'_>,
     admit_held: &mut crate::budget::Held,
 ) -> Result<RenderedConj> {
     (rw.stop)()?;
+    let graphs = rw.graphs;
     let graph_factor = 1 + graphs.len();
+    let mut template_reads = 0usize;
+    let mut has_pf_slots = false;
 
     // First pass: partition each slot into shapes and admit full lowered size BEFORE allocating.
     let mut slot_shapes: Vec<ChoiceShapes> = Vec::with_capacity(conj.slots.len());
@@ -2336,6 +2337,24 @@ fn lower_fconj(
             pf_split_product = pf_split_product.saturating_mul(alts);
         } else if alts > 1 {
             non_pf_extra_alts = non_pf_extra_alts.saturating_add(alts - 1);
+        }
+        // VALUES shares one triple per shape. Property functions bypass
+        // read_in, and individuals expands into three separate reads.
+        let top_reads = shapes.tops.len().saturating_mul(3);
+        let reads = shapes
+            .classes
+            .len()
+            .saturating_add(shapes.roles_normal.len())
+            .saturating_add(shapes.data_normal.len())
+            .saturating_add(top_reads);
+        est_bytes = est_bytes.saturating_add(rw.graph_bytes.saturating_mul(reads));
+        if !shapes.is_single_plain_or_values() {
+            if shapes.roles_pf.is_empty() && shapes.data_pf.is_empty() {
+                template_reads = template_reads.saturating_add(reads);
+            } else {
+                has_pf_slots = true;
+                template_reads = template_reads.saturating_add(top_reads);
+            }
         }
         est_bytes = est_bytes.saturating_add(shapes.estimate_bytes(
             &bgp.consts,
@@ -2386,6 +2405,17 @@ fn lower_fconj(
     admit_held
         .try_grow(est_bytes)
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+
+    // PF products clone already expanded complex slots and individuals.
+    // Their originals coexist with all branches until the product is built.
+    let _templates = if has_pf_slots && template_reads > 0 && !graphs.is_empty() {
+        Some(
+            crate::budget::Held::try_new(&rw.budget, rw.graph_bytes.saturating_mul(template_reads))
+                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?,
+        )
+    } else {
+        None
+    };
 
     let tp = |t: T, rw: &mut Rewriter<'_>| -> TermPattern {
         match t {
@@ -2989,8 +3019,6 @@ pub(super) fn rewrite_bgp_factored(
         });
     }
 
-    let graphs = rw.graphs.clone();
-
     let mut bgp_emitted = crate::budget::Held::new(&rw.budget);
     let mut groups_meta_held = crate::budget::Held::new(&rw.budget);
     let mut groups_meta_charged = 0usize;
@@ -3004,16 +3032,7 @@ pub(super) fn rewrite_bgp_factored(
         let mut lowered_units = 0usize;
 
         for conj in &comp.conjs {
-            let rendered = lower_fconj(
-                conj,
-                &arena,
-                bgp,
-                &names,
-                &graphs,
-                rw,
-                iri,
-                &mut bgp_emitted,
-            )?;
+            let rendered = lower_fconj(conj, &arena, bgp, &names, rw, iri, &mut bgp_emitted)?;
             lowered_units = lowered_units.saturating_add(rendered.units);
             fill_bound_vars_fconj(conj, &arena, &mut bvars_buf);
             match groups.iter_mut().find(|(s, _)| *s == bvars_buf) {

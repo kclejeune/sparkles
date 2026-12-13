@@ -366,6 +366,8 @@ const NODE_BOUND: u64 = {
 pub struct KeySet {
     root: Option<Arc<Node>>,
     len: usize,
+    // Public Delta fields can be cloned independently of the parent snapshot.
+    pub(super) session_hold: Option<Arc<crate::access::Reservation>>,
 }
 
 impl KeySet {
@@ -445,6 +447,7 @@ impl KeySet {
             KeySet {
                 root: Some(root),
                 len,
+                session_hold: None,
             },
             bytes,
         ))

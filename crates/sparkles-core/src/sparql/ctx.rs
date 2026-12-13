@@ -1313,6 +1313,8 @@ pub struct Ctx {
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
+    /// The warning seen by this query, even if its dataset changes before delivery.
+    pub(super) read_warning: Option<super::reasoning::ReadWarning>,
     /// The snapshot holds facts with query-local terms, which query-time reasoning
     /// derived (spec F17). A pattern constant the store does not have may then match.
     pub local_facts: bool,
@@ -2015,6 +2017,7 @@ impl Ctx {
         let aggregate_errors = snap.aggregate_errors;
         Ctx {
             reasoning: None,
+            read_warning: None,
             local_facts: false,
             reasoning_memory: Vec::new(),
             extension_families: Vec::new(),
@@ -3162,6 +3165,15 @@ impl Ctx {
     pub(super) fn strict_decode_guard(&self) -> StrictDecodeGuard<'_> {
         self.strict_decode.fetch_add(1, Ordering::AcqRel);
         StrictDecodeGuard { ctx: self }
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_decode_grow(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.decode.grow_hook.lock() = Some(Arc::new(move |point| {
+            if point == DecodeGrowPoint::BeforeLock {
+                hook();
+            }
+        }));
     }
 
     #[cold]

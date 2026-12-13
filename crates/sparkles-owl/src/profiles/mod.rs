@@ -435,6 +435,41 @@ pub fn partition(ontology: &Ontology, profile: Profile) -> Partition {
     out
 }
 
+/// A grammar step (`None`) or an allocation-free diagnostic. Callers add
+/// the profile title when presenting a diagnostic, as in `axiom_violations`.
+#[doc(hidden)]
+pub type GrammarSink<'a, E> =
+    dyn FnMut(Option<(&'static str, fmt::Arguments<'_>)>) -> Result<(), E> + 'a;
+
+#[doc(hidden)]
+pub use dl::{ql_global_violation, ql_global_violation_with_scratch};
+#[doc(hidden)]
+pub use ql::visit as visit_ql_axiom;
+#[doc(hidden)]
+pub use rl::visit as visit_rl_axiom;
+
+/// Record forbidden terms in a fixed-size set. The old signature enumerated
+/// unique terms in lexical order within each entity kind.
+fn report_terms<E, const N: usize>(
+    terms: [&'static str; N],
+    found: [bool; N],
+    rule: &'static str,
+    kind: &str,
+    out: &mut GrammarSink<'_, E>,
+) -> Result<(), E> {
+    let mut entries = std::array::from_fn::<_, N, _>(|i| (terms[i], found[i]));
+    entries.sort_unstable();
+    for (name, present) in entries {
+        if present {
+            out(Some((
+                rule,
+                format_args!("the {kind} <{name}> is not allowed"),
+            )))?;
+        }
+    }
+    Ok(())
+}
+
 /// The rules of the EL, QL or RL grammar that one axiom breaks, each as its rule and
 /// message, as [`partition`] finds them. The global restrictions, such as the range
 /// restriction on property chains in OWL 2 EL, are left out, and OWL 2 DL, whose
@@ -467,6 +502,59 @@ pub fn check(ontology: &Ontology, profiles: &[Profile], opts: CheckOptions) -> V
         c.axiom(ax, origins.first().map(|o| o.graph));
     }
     c.finish()
+}
+
+/// Stream every violation of `ontology` against `profile` (including OWL 2 DL global
+/// restrictions) without capping or cloning all violations up front, polling `stop` every
+/// 32 steps. Stops early when `visit` returns `Ok(false)`.
+pub fn visit_violations_polled<E>(
+    ontology: &Ontology,
+    profile: Profile,
+    mut stop: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(&str, Option<&Axiom>, &str) -> Result<bool, E>,
+) -> Result<(), E> {
+    let mut dl = dl::Dl::new_polled(ontology, &mut stop)?;
+    let el = (profile == Profile::El).then(|| el::El::new(ontology.axiom_set()));
+    let title = profile.title();
+    let mut steps: usize = 0;
+    for ax in ontology.axioms.keys() {
+        steps = steps.wrapping_add(1);
+        if (steps & 31) == 0 {
+            stop()?;
+        }
+        let own = match (profile, &el) {
+            (Profile::El, Some(el)) => {
+                let mut b = el::axiom(ax);
+                b.extend(el.chain_ranges(ax));
+                b
+            }
+            (Profile::Ql, _) => ql::axiom(ax),
+            (Profile::Rl, _) => rl::axiom(ax),
+            _ => Vec::new(),
+        };
+        let dl_broken = dl.axiom(ax);
+        for b in own.into_iter().chain(dl_broken) {
+            let message = if b.rule.starts_with("OWL 2 Profiles") {
+                format!("{} in {title}", b.message)
+            } else {
+                b.message
+            };
+            if !visit(b.rule, Some(ax), &message)? {
+                return Ok(());
+            }
+        }
+    }
+    let global = dl.finish_polled(&mut stop)?;
+    for v in &global {
+        steps = steps.wrapping_add(1);
+        if (steps & 31) == 0 {
+            stop()?;
+        }
+        if !visit(&v.rule, v.axiom.as_ref(), &v.message)? {
+            return Ok(());
+        }
+    }
+    stop()
 }
 
 /// The datatypes that OWL 2 EL and OWL 2 QL forbid (Profiles §2.2.1 and §3.2.1).

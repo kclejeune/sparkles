@@ -5,7 +5,7 @@
   import { toasts } from '$lib/app.svelte';
   import { fmtInt, fmtRelative } from '$lib/format';
   import type { PrefixMap } from '$lib/rdf';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import DiagnosticsPanel from './DiagnosticsPanel.svelte';
   import Icon from './Icon.svelte';
@@ -46,9 +46,9 @@
   let status = $state<api.ReasoningStatus | null>(null);
   let now = $state(Date.now());
 
-  async function loadStatus() {
+  async function loadStatus(retry?: PollRetry) {
     try {
-      status = await api.reasonStatus(target);
+      status = await api.reasonStatus(target, retry);
     } catch {
       // older servers have no status route: fall back to the dataset info
       status = null;
@@ -86,8 +86,8 @@
     // follow a planned automatic run while the panel is on screen; a stale dataset with
     // automatic runs on but none planned yet is checked less and less often
     const p = poll(
-      async () => {
-        await loadStatus();
+      async (retry) => {
+        await loadStatus(retry);
         return !!status?.auto.scheduledAt;
       },
       {

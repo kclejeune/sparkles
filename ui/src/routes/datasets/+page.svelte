@@ -16,6 +16,8 @@
   let createOpen = $state(false);
   let deleteTarget = $state<string | null>(null);
   let refreshing = $state(false);
+  let checkingPermissions = $state(false);
+  const canCreate = $derived(auth.who !== null && auth.hasServer('server-admin'));
 
   async function refresh() {
     refreshing = true;
@@ -23,13 +25,20 @@
     refreshing = false;
   }
 
+  async function retryPermissions() {
+    checkingPermissions = true;
+    await auth.load();
+    auth.guard();
+    checkingPermissions = false;
+  }
+
   onMount(refresh);
 
   // `?new=1` (the palette's "New dataset…", from this page or another) opens the dialog once
   $effect(() => {
-    if (!page.url.searchParams.has('new')) return;
+    if (!auth.who || !page.url.searchParams.has('new')) return;
     untrack(() => {
-      if (auth.hasServer('server-admin')) createOpen = true;
+      if (canCreate) createOpen = true;
       const url = new URL(page.url);
       url.searchParams.delete('new');
       try {
@@ -70,12 +79,23 @@
       </button>
       {#if auth.hasServer('server-admin')}
         <a class="btn" href={resolve('/admin/sources')}>Sources</a>
+      {/if}
+      {#if canCreate}
         <button class="btn primary" data-primary onclick={() => (createOpen = true)}
           ><Icon name="plus" size={14} /> New dataset</button
         >
       {/if}
     </PageActions>
   </header>
+
+  {#if auth.loaded && !auth.who && auth.error}
+    <div class="error-box">
+      <p role="alert"><strong>Could not load permissions.</strong> {auth.error}</p>
+      <button class="btn" onclick={retryPermissions} disabled={checkingPermissions}>
+        {checkingPermissions ? 'Loading permissions…' : 'Retry loading permissions'}
+      </button>
+    </div>
+  {/if}
 
   {#if app.datasetsError}
     <div class="error-box"><strong>Could not load datasets.</strong> {app.datasetsError}</div>
@@ -87,7 +107,7 @@
         <div class="empty">
           <Icon name="database" size={24} />
           <p>No datasets yet.</p>
-          {#if auth.hasServer('server-admin')}
+          {#if canCreate}
             <button class="btn primary" onclick={() => (createOpen = true)}
               ><Icon name="plus" size={14} /> Create your first dataset</button
             >
@@ -179,7 +199,7 @@
   </section>
 </div>
 
-<DatasetDialogs bind:createOpen bind:deleteTarget />
+<DatasetDialogs bind:createOpen bind:deleteTarget oncreated={() => void app.refreshDatasets()} />
 
 <style>
   .name {

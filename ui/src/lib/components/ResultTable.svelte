@@ -25,6 +25,7 @@
     at,
     vars,
     rows,
+    graphColumn = false,
     prefixes,
     onopen,
     cited,
@@ -37,6 +38,7 @@
     at?: string;
     vars: string[];
     rows: (Term | null)[][];
+    graphColumn?: boolean;
     prefixes: PrefixMap;
     onopen?: (iri: string) => void;
     /** Rows a summary cites (0-based), marked in the number column. */
@@ -104,7 +106,7 @@
   });
   $effect(() => {
     widths = vars.map((_, c) => {
-      let max = vars[c].length + 2;
+      let max = graphColumn && c === 3 ? 'Default graph'.length : vars[c].length + 2;
       const n = Math.min(rows.length, 300);
       for (let i = 0; i < n; i++) {
         const t = rows[i][c];
@@ -290,7 +292,14 @@
           {/if}
           {#each row as term, c (c)}
             <div class="cell td" role="gridcell">
-              <span class="val"><TermView {labels} {term} {prefixes} {onopen} /></span>
+              <span class="val">
+                {#if graphColumn && c === 3 && !term}Default graph{:else}<TermView
+                    {labels}
+                    {term}
+                    {prefixes}
+                    {onopen}
+                  />{/if}
+              </span>
               {#if term}
                 <button
                   class="copy"

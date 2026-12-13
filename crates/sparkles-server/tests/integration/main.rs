@@ -87,6 +87,8 @@ mod cli_watch_config;
 mod cli_write_preview;
 #[cfg(all(unix, feature = "mcp", feature = "office"))]
 mod ingest_isolate;
+#[cfg(all(feature = "mcp", feature = "auth"))]
+mod mcp_bridge_pipes;
 #[cfg(all(feature = "mcp", unix))]
 mod mcp_scratch_expiry_serve;
 #[cfg(feature = "mcp")]

@@ -1723,3 +1723,64 @@ fn parallel_radix_cancellation_and_tight_budget() {
         tight_ctx.check().unwrap();
     });
 }
+
+#[test]
+fn parallel_year_histograms_on_ordinary_worker_stacks() {
+    // Run in a child so a worker stack fault fails just this regression.
+    const CHILD: &str = "SPARKLES_TEST_YEAR_HISTOGRAM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("parallel_year_histograms_on_ordinary_worker_stacks")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "radix worker exited with {status}");
+        return;
+    }
+    let (_store, ctx) = test_ctx();
+    let n = 9_100_003;
+    let ids: Vec<_> = (0..n)
+        .map(|i| Id::from_i64(1950 + (i * 31 % 84) as i64).unwrap())
+        .collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(20)
+        .stack_size(2 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let positions = sort_positions_by_ids(&ctx, &ids, true).unwrap().unwrap();
+        assert_eq!(positions.len(), n);
+        assert!(
+            positions
+                .windows(2)
+                .all(|p| (ids[p[0]], p[0]) < (ids[p[1]], p[1]))
+        );
+    });
+}
+
+#[test]
+fn refused_parallel_histogram_preserves_sequential_buffer_parity() {
+    let (_store, mut ctx) = test_ctx();
+    ctx.mem_limit = 1024;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut src: Vec<_> = (0..50_000)
+            .map(|pos| RadixEntry {
+                key: u64::from(pos % 13),
+                pos,
+            })
+            .collect();
+        let mut dst = src.clone();
+        let in_dst = par_radix_sort_masked(&ctx, &mut src, &mut dst, 1).unwrap();
+        let sorted = if in_dst { dst } else { src };
+        assert!(
+            sorted
+                .windows(2)
+                .all(|w| (w[0].key, w[0].pos) < (w[1].key, w[1].pos))
+        );
+        ctx.check().unwrap();
+    });
+}

@@ -3317,6 +3317,7 @@ dependencies = [
  "sparkles-reasoner",
  "sparkles-shacl",
  "sparkles-shex",
+ "tempfile",
  "tokio",
  "uuid",
 ]

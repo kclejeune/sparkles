@@ -5,6 +5,7 @@
 // event type goes to. Credentials are named by secrets and never held here.
 
 import { json } from './api';
+import type { PollRetry } from './poll';
 import schemas from './notifications-schema.json';
 import { deref, fieldsOf, type JsonSchema, type SchemaSet } from './schema-form';
 import {
@@ -97,8 +98,8 @@ export type TestResult = {
   latencyMs: number;
 };
 
-export const notificationStatus = (signal?: AbortSignal) =>
-  json<NotificationStatus>('/$/notifications', { signal, cache: 'no-store' });
+export const notificationStatus = (signal?: AbortSignal, retry?: PollRetry) =>
+  json<NotificationStatus>('/$/notifications', { signal, retry, cache: 'no-store' });
 
 /** Send a test notification to a channel. A failed delivery is an error with the reason. */
 export const testChannel = (name: string) =>

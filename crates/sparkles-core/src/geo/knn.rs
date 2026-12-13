@@ -1,7 +1,8 @@
 //! k-nearest-neighbour ordering: an indexed scan's rows in increasing lower bound of
 //! their distance to a constant, in batches, each joined with the rest of the group
 //! (the template plan), until `k` rows whose exact distance is below the next bound
-//! exist. Rows whose distance is an error come first, as SPARQL orders them.
+//! exist. When the row's projected CRS can invalidate the bound, the search runs to
+//! exhaustion. Rows whose distance is an error come first, as SPARQL orders them.
 //!
 //! The operator hands the top-k above it a superset of its first `k` rows: every row
 //! whose key is an error (when the template keeps them), and every row of the batches
@@ -227,6 +228,7 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
     }
     let need = spec.k.saturating_sub(errors);
     if need > 0 {
+        let can_prune_top_k = spec.can_prune_top_k(ctx);
         let batch = spec.k.saturating_mul(2).max(64);
         let mut pending: Vec<[Id; 3]> = Vec::new();
         // the `need` smallest keys so far (the largest on top)
@@ -262,10 +264,13 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
                 }
                 let keys = run.run(&pending)?;
                 pending.clear();
-                take(keys, &mut best);
                 if beyond_max {
                     return Ok(false);
                 }
+                if !can_prune_top_k {
+                    return Ok(true);
+                }
+                take(keys, &mut best);
                 // no row after this one is nearer than `bound` (allowing for geodesic vs
                 // spherical tiny-angle rounding)
                 let proven = best.len() >= need
@@ -277,8 +282,7 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
             },
         )?;
         if !pending.is_empty() {
-            let keys = run.run(&pending)?;
-            take(keys, &mut best);
+            run.run(&pending)?;
         }
     }
     let mut c = Counters::new();

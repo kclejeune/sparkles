@@ -42,8 +42,9 @@
   bind:this={dialog}
   style:width="{width}px"
   closedby={closeDisabled ? 'none' : 'closerequest'}
-  onclose={() => {
-    if (!open) return;
+  onclose={(event) => {
+    // A queued close can arrive after showModal() has reopened the same element.
+    if (!open || event.currentTarget.open) return;
     // The browser may close the dialog despite a cancelled Escape; reopen it while closing
     // is disabled so a pending action keeps its dialog.
     if (closeDisabled) dialog?.showModal();

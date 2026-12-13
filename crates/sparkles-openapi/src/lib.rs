@@ -742,14 +742,14 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
         (
             "queryReasoning",
             "reasoning",
-            string_enum(&["true", "false", "materialized", "demand"]),
-            "`true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off.",
+            string_enum(&["true", "false", "materialized", "demand", "auto"]),
+            "`true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off.",
         ),
         (
             "reasoningProfile",
             "reasoningProfile",
-            string_enum(&["rdfs", "rdfs-simple", "owl-rl"]),
-            "The rules of `reasoning=demand`. The default is the profile of the last materialization.",
+            string_enum(&["auto", "rdfs", "rdfs-simple", "owl-rl", "owl-ql"]),
+            "The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization.",
         ),
         (
             "maxDerived",

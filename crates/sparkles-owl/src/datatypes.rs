@@ -201,7 +201,7 @@ pub fn facet_problem(datatype: &str, facet: &str, value: &Literal) -> Option<Str
 /// whose denominator divides its numerator (§4.1 nests these value spaces in
 /// `owl:real`).
 fn nonnegative_integer(datatype: &str, lex: &str) -> bool {
-    if lexical(datatype, lex) != Some(true) {
+    if !is_real(datatype) || lexical(datatype, lex) != Some(true) {
         return false;
     }
     // a sign is a minus only on a zero
@@ -230,17 +230,17 @@ fn nonnegative_integer(datatype: &str, lex: &str) -> bool {
 /// a literal of `xsd:string` or a datatype derived from it, or an `rdf:PlainLiteral`
 /// without a language tag.
 fn string_value<'a>(datatype: &str, lex: &'a str) -> Option<&'a str> {
-    if lexical(datatype, lex) != Some(true) {
-        return None;
-    }
-    if datatype == vocab::RDF_PLAIN_LITERAL {
-        return lex.strip_suffix('@');
-    }
-    matches!(
+    let text = if datatype == vocab::RDF_PLAIN_LITERAL {
+        lex.strip_suffix('@')?
+    } else if matches!(
         local(datatype)?,
         "string" | "normalizedString" | "token" | "language" | "Name" | "NCName" | "NMTOKEN"
-    )
-    .then_some(lex)
+    ) {
+        lex
+    } else {
+        return None;
+    };
+    (lexical(datatype, lex) == Some(true)).then_some(text)
 }
 
 /// Whether the decimal digits `d`, not all zero, divide the decimal digits `n`, of any

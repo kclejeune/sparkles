@@ -37,17 +37,50 @@ impl Rat {
     pub fn is_int(&self) -> bool {
         self.d.is_one()
     }
-    /// Whether the number has a finite decimal expansion, a denominator whose only prime
-    /// factors are 2 and 5.
+    pub(super) fn integer(&self) -> Option<&BigInt> {
+        self.is_int().then_some(&self.n)
+    }
+    /// Whether the number has a finite decimal expansion.
     pub fn is_decimal(&self) -> bool {
+        self.is_decimal_checked(&mut |_| Ok::<_, std::convert::Infallible>(()))
+            .unwrap_or_else(|never| match never {})
+    }
+    pub(super) fn is_decimal_checked<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        tick(self.d.heap().max(1))?;
         let mut d = self.d.clone();
         for p in [2u32, 5] {
             let p = BigInt::from(p);
-            while (&d % &p).is_zero() {
+            loop {
+                // Remainder and division each scan the current magnitude.
+                tick(d.heap().div_ceil(4).max(1).saturating_mul(2))?;
+                if !(&d % &p).is_zero() {
+                    break;
+                }
                 d /= &p;
             }
         }
-        d.is_one()
+        Ok(d.is_one())
+    }
+    pub(super) fn cmp_checked<E>(
+        &self,
+        other: &Self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Ordering, E> {
+        let multiply = |a: &BigInt, b: &BigInt| {
+            a.heap()
+                .div_ceil(4)
+                .max(1)
+                .saturating_mul(b.heap().div_ceil(4).max(1))
+        };
+        tick(multiply(&self.n, &other.d))?;
+        let left = &self.n * &other.d;
+        tick(multiply(&other.n, &self.d))?;
+        let right = &other.n * &self.d;
+        tick(left.heap().max(right.heap()).max(1))?;
+        Ok(left.cmp(&right))
     }
     pub fn floor(&self) -> BigInt {
         self.n.div_floor(&self.d)
@@ -76,6 +109,23 @@ impl PartialOrd for Rat {
     fn partial_cmp(&self, o: &Rat) -> Option<Ordering> {
         Some(self.cmp(o))
     }
+}
+
+/// Binary search with a fallible comparison. The miss gives the insertion index.
+pub(super) fn search_by<T, E>(
+    items: &[T],
+    mut order: impl FnMut(&T) -> Result<Ordering, E>,
+) -> Result<Result<usize, usize>, E> {
+    let (mut lo, mut hi) = (0, items.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        match order(&items[mid])? {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(Ok(mid)),
+        }
+    }
+    Ok(Err(lo))
 }
 
 /// The count of a set, with a lower bound and an upper bound, both saturating: `lo` at
@@ -216,6 +266,23 @@ impl<T: Step> End<T> {
     }
 }
 
+impl End<BigInt> {
+    fn cmp_integer(&self, integer: &BigInt) -> Ordering {
+        match self {
+            Self::Min => Ordering::Less,
+            Self::At(bound) => bound.cmp(integer),
+            Self::Max => Ordering::Greater,
+        }
+    }
+
+    fn integer_work(&self, integer: &BigInt) -> usize {
+        match self {
+            Self::At(bound) => integer.heap().min(bound.heap()).max(1),
+            _ => 1,
+        }
+    }
+}
+
 /// A union of disjoint, nonadjacent closed intervals in increasing order, within a
 /// domain `[lo, hi]` that the caller supplies to complement.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -321,6 +388,26 @@ impl<T: Step> Disc<T> {
     }
 }
 
+impl Disc<BigInt> {
+    pub(super) fn contains_integer_checked<E>(
+        &self,
+        integer: &BigInt,
+        tick: &dyn Fn(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        Ok(search_by(&self.iv, |(lo, hi)| {
+            tick(lo.integer_work(integer) + hi.integer_work(integer))?;
+            if hi.cmp_integer(integer).is_lt() {
+                Ok(Ordering::Less)
+            } else if lo.cmp_integer(integer).is_gt() {
+                Ok(Ordering::Greater)
+            } else {
+                Ok(Ordering::Equal)
+            }
+        })?
+        .is_ok())
+    }
+}
+
 /// A subset of a dense stratum of the rationals, such as the decimals that are not
 /// integers, as a function on pieces: the breakpoints `pts` in increasing order, whether
 /// each breakpoint is in the set, and whether each open gap between them, and the two
@@ -341,6 +428,11 @@ impl Dense {
             gap: vec![false],
         }
     }
+    /// Membership for a stratum with no breakpoints.
+    pub(super) fn constant(&self) -> Option<bool> {
+        self.pts.is_empty().then(|| self.gap[0])
+    }
+
     /// Whether this has the canonical representation of an empty dense stratum.
     pub fn is_empty(&self) -> bool {
         self.pts.is_empty() && self.at.is_empty() && self.gap.as_slice() == [false]
@@ -397,6 +489,15 @@ impl Dense {
             Ok(i) => self.at[i],
             Err(i) => self.gap[i],
         }
+    }
+    pub(super) fn contains_checked<E>(
+        &self,
+        mut order: impl FnMut(&Rat) -> Result<Ordering, E>,
+    ) -> Result<bool, E> {
+        Ok(match search_by(&self.pts, &mut order)? {
+            Ok(i) => self.at[i],
+            Err(i) => self.gap[i],
+        })
     }
     /// Whether the open gap that starts at `q`, or the first gap for `None`, is in the
     /// set. Every breakpoint of `self` is among those of the gap's partition.
@@ -460,6 +561,30 @@ impl Dense {
         Size::exact(self.at.iter().filter(|a| **a).count() as u128 * per_point)
     }
     pub fn bytes(&self) -> usize {
-        self.pts.iter().map(Rat::bytes).sum::<usize>() + 2 * self.pts.len() + 1
+        self.pts.capacity() * size_of::<Rat>()
+            + self.at.capacity()
+            + self.gap.capacity()
+            + self
+                .pts
+                .iter()
+                .map(|q| q.bytes() - size_of::<Rat>())
+                .sum::<usize>()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_bytes_include_capacity_after_breakpoints_are_removed() {
+    let mut points = Dense::empty();
+    for i in 0..12 {
+        let point = Dense::point(Rat::int(i), |_| true);
+        points = points.op(&point, |a, b| a || b, |_| true);
+    }
+    let empty = points.op(&Dense::empty(), |a, b| a && b, |_| true);
+    assert!(empty.is_empty());
+    assert!(empty.pts.capacity() >= 12);
+    assert_eq!(
+        empty.bytes(),
+        empty.pts.capacity() * size_of::<Rat>() + empty.at.capacity() + empty.gap.capacity()
+    );
 }

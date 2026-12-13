@@ -208,6 +208,7 @@ type PublishHookFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 pub struct PublishHook {
     ordinary: Option<PublishHookFn>,
     branch_metadata: Option<PublishHookFn>,
+    stage_load_prefixes: bool,
 }
 
 impl PublishHook {
@@ -215,6 +216,7 @@ impl PublishHook {
         PublishHook {
             ordinary: Some(Arc::new(f)),
             branch_metadata: None,
+            stage_load_prefixes: false,
         }
     }
 
@@ -226,6 +228,7 @@ impl PublishHook {
         PublishHook {
             ordinary: None,
             branch_metadata: Some(Arc::new(f)),
+            stage_load_prefixes: false,
         }
     }
 
@@ -247,6 +250,7 @@ impl PublishHook {
         PublishHook {
             ordinary: chain(first.ordinary, second.ordinary),
             branch_metadata: chain(first.branch_metadata, second.branch_metadata),
+            stage_load_prefixes: first.stage_load_prefixes || second.stage_load_prefixes,
         }
     }
 
@@ -309,6 +313,26 @@ impl std::fmt::Debug for Precondition {
 }
 
 impl WriteOptions {
+    /// Publish a transactional load's prefixes with its data. This internal opt-in
+    /// remains callable by external crates. Set it after installing any replacement
+    /// publish hook. Cloning the options and composing hooks preserve it.
+    #[doc(hidden)]
+    pub fn stage_transactional_load_prefixes(&mut self) {
+        self.before_publish
+            .get_or_insert(PublishHook {
+                ordinary: None,
+                branch_metadata: None,
+                stage_load_prefixes: false,
+            })
+            .stage_load_prefixes = true;
+    }
+
+    pub(crate) fn stages_transactional_load_prefixes(&self) -> bool {
+        self.before_publish
+            .as_ref()
+            .is_some_and(|hook| hook.stage_load_prefixes)
+    }
+
     /// [`Error::Cancelled`](crate::Error::Cancelled) once `cancel` is set,
     /// [`Error::Timeout`](crate::Error::Timeout) past the deadline: loads, replaces and
     /// the wait for the writer lock stop there, before anything is published.
@@ -670,6 +694,36 @@ impl std::fmt::Display for Rejection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transactional_load_prefixes_survive_clone_and_composition_in_either_order() {
+        for flagged_first in [false, true] {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let record = |phase: &'static str| {
+                let events = events.clone();
+                move || {
+                    events.lock().unwrap().push(phase);
+                    Ok(())
+                }
+            };
+            let mut opts = WriteOptions {
+                before_publish: Some(PublishHook::branch_metadata(record("metadata"))),
+                ..Default::default()
+            };
+            assert!(!opts.stages_transactional_load_prefixes());
+            opts.stage_transactional_load_prefixes();
+            let flagged = opts.clone().before_publish.unwrap();
+            let ordinary = PublishHook::new(record("ordinary"));
+            opts.before_publish = Some(if flagged_first {
+                PublishHook::compose(flagged, ordinary)
+            } else {
+                PublishHook::compose(ordinary, flagged)
+            });
+            assert!(opts.stages_transactional_load_prefixes());
+            opts.check_publish().unwrap();
+            assert_eq!(events.lock().unwrap().as_slice(), ["ordinary", "metadata"]);
+        }
+    }
 
     #[test]
     fn combined_blocking_uses_each_guards_baseline() {

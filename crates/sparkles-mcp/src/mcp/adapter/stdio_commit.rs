@@ -13,8 +13,6 @@ use tokio_util::sync::CancellationToken;
 /// applies backpressure, preventing unbounded memory growth under a blocked stdout sink.
 pub(super) const MAX_PENDING_RAW_ERRORS: usize = 64;
 pub(super) const MAX_PENDING_RAW_ERROR_BYTES: usize = 64 << 10;
-/// Bounded grace period to flush already-accepted raw protocol-error frames on stdin EOF.
-pub(super) const STDIO_EOF_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Maximum time `receive()` waits for an already-submitted offloaded terminating-newline
 /// write to report completion before treating a matching request ID as a duplicate.
 /// Normal sequential reuse resolves as soon as the kernel returns from `write(2)`;

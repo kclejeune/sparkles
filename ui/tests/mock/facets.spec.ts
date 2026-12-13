@@ -8,7 +8,7 @@
 
 import { devices, expect as baseExpect, test, type Locator, type Page } from '@playwright/test';
 import { expectNoSidewaysScroll } from '../phone';
-import { facetPanel, facetSection } from '../helpers/explore';
+import { expectKeyboardRing, facetPanel, facetSection } from '../helpers/explore';
 import { editor, editorLineText, openAndRunQuery, resultsRegion, runQuery } from '../helpers/query';
 
 test.describe.configure({ timeout: 90_000 });
@@ -49,6 +49,21 @@ async function bars(f: Locator): Promise<Record<string, number>> {
 
 const binTitles = (f: Locator) =>
   f.locator('.bin').evaluateAll((els) => els.map((e) => e.getAttribute('title')));
+
+test('keyboard focus follows the histogram cursor and both range handles', async ({ page }) => {
+  const age = facet(await openFacets(page), 'age');
+  const hist = age.getByRole('group', { name: /age histogram/ });
+  await expect(hist).toBeVisible();
+  await age.getByRole('button', { name: /Remove the facet/ }).press('Tab');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('ArrowRight');
+  await expectKeyboardRing(hist, hist.locator('.bin').nth(1));
+  await page.keyboard.press('Tab');
+  await expectKeyboardRing(age.getByRole('slider', { name: /age from/ }));
+  await expect(hist).toHaveCSS('outline-style', 'none');
+  await page.keyboard.press('Tab');
+  await expectKeyboardRing(age.getByRole('slider', { name: /age to/ }));
+});
 
 test('A4 and A10. Brushing ages with the keyboard filters the other facets, dims the graph and keeps its own counts', async ({
   page,
@@ -135,7 +150,10 @@ test('a bar list brushes by values, the table lists the bins, and Apply to query
   const editor = page.locator('.cm-content');
   await expect(editor).toContainText('?entity a ');
   await expect(editor).toContainText('FILTER(?worksFor IN (<http://example.org/world/meridian>))');
-  await page.getByRole('button', { name: /^Run\b/ }).click();
+  const run = page.getByRole('button', { name: /^Run\b/ });
+  await expect(run.locator('.kbd')).toHaveCSS('font-size', '12px');
+  await expect(run.locator('.kbd')).toHaveCSS('opacity', '1');
+  await run.click();
   const results = page.getByRole('region', { name: 'Results' });
   await expect(results.getByRole('tab', { name: /Table/ })).toContainText('24');
 });

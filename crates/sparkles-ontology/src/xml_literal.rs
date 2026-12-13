@@ -18,8 +18,17 @@
 
 use sparkles_budget::sizes::{btree_map_bytes, btree_set_bytes};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::rc::Rc;
+
+mod uri;
+mod work;
+
+use self::uri::namespace_uri;
+use self::work::{CHUNK, Controlled, KeyMap, ParseError::Invalid, ParseResult, Uncontrolled, Work};
+
+const XML_SPACE: &[char] = &[' ', '\t', '\r', '\n'];
 
 /// Whether `s` is in the lexical space of `rdf:XMLLiteral`: namespace-well-formed,
 /// self-contained XML content that is its own exclusive canonical form (RDF Concepts
@@ -27,7 +36,28 @@ use std::rc::Rc;
 /// a relative namespace URI, so content that declares one has no canonical form and is
 /// outside the space, as [`xml_literal_value`] gives it no value.
 pub fn lexical(s: &str) -> bool {
-    xml_value_content(s) && xml_canonical(s)
+    recognize(s, &mut Uncontrolled).is_ok()
+}
+
+/// Checks the strict lexical space of `rdf:XMLLiteral` with cooperative work polls.
+///
+/// The callback runs on entry and periodically during both recognition passes. It
+/// receives units for the work completed since the previous poll, including rescans,
+/// key comparisons and namespace scope operations. Each batch is at most 1,024 units.
+/// Allocation, buffer migration and cleanup use the ordinary allocator and collections.
+/// Invalid XML returns `Ok(false)`. A callback error is returned directly.
+pub fn lexical_checked<E>(
+    s: &str,
+    work: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    let mut work = Controlled::new(work)?;
+    let result = recognize(s, &mut work);
+    Ok(work.finish(result)?.is_some())
+}
+
+fn recognize<W: Work>(s: &str, work: &mut W) -> ParseResult<(), W> {
+    content(s, true, work)?;
+    canonical(s, work)
 }
 
 /// The characters of XML 1.0 (`Char`), which every string datatype's values consist of.
@@ -62,10 +92,6 @@ pub fn name(s: &str, colon: bool) -> bool {
         && cs.all(|c| is_name_char(c) && (colon || c != ':'))
 }
 
-fn digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// What a vector of `T` holds at its peak while it grows by pushes to at most `n`
 /// elements: a capacity of at most twice `n`, or the smallest capacity the standard
 /// library allocates, and the old buffer beside the new one while it moves.
@@ -78,40 +104,99 @@ fn vec_scratch<T>(n: usize) -> usize {
     n.max(least).saturating_mul(3).saturating_mul(size)
 }
 
-/// The scratch of [`xml_content`]. Each element opened holds an entry of the open
-/// list, and each attribute, which an `=` follows, holds at most an entry of the tag's
-/// attributes, of its two sets of names and of the namespace tables, with its value
-/// copied once and a duplicate copy that is dropped.
-fn xml_content_scratch(s: &str) -> usize {
-    let tags = s.bytes().filter(|b| *b == b'<').count();
-    let attributes = s.bytes().filter(|b| *b == b'=').count();
+#[derive(Default)]
+struct Delimiters {
+    tags: usize,
+    attributes: usize,
+}
+
+fn delimiters<W: Work>(s: &str, work: &mut W) -> ParseResult<Delimiters, W> {
+    let mut counts = Delimiters::default();
+    for chunk in s.as_bytes().chunks(CHUNK) {
+        for &byte in chunk {
+            counts.tags += usize::from(byte == b'<');
+            counts.attributes += usize::from(byte == b'=');
+        }
+        work.step(chunk.len())?;
+    }
+    Ok(counts)
+}
+
+/// Each open element holds a stack entry. Each attribute can occupy an entry in the
+/// tag's attribute list, both name sets, and the tables for namespace declarations.
+fn content_scratch(len: usize, counts: &Delimiters, controlled: bool) -> usize {
+    let Delimiters { tags, attributes } = *counts;
     if tags == 0 && attributes == 0 {
         return 0;
     }
     use std::mem::size_of;
-    // one more entry than the attributes, for a node that splits while it takes the last
+    // One more entry than the attributes allows a node split at the last insertion.
     let entries = attributes.saturating_add(1);
     let open = vec_scratch::<(&str, usize)>(tags);
-    let tag = vec_scratch::<(&str, &str)>(attributes)
-        .saturating_add(btree_set_bytes::<&str>(entries))
-        .saturating_add(btree_set_bytes::<(Option<usize>, &str)>(entries));
-    // an `Rc` allocates its two counts beside its value
+    let tag = vec_scratch::<(&str, &str)>(attributes).saturating_add(if controlled {
+        checked_map_bytes::<&str, ()>(entries)
+            .saturating_add(checked_map_bytes::<(Option<usize>, &str), ()>(entries))
+    } else {
+        btree_set_bytes::<&str>(entries)
+            .saturating_add(btree_set_bytes::<(Option<usize>, &str)>(entries))
+    });
+    let tables = if controlled {
+        checked_map_bytes::<&str, XmlNamespace<'_>>(entries)
+            .saturating_add(checked_map_bytes::<Rc<Cow<'_, str>>, usize>(entries))
+    } else {
+        btree_map_bytes::<&str, XmlNamespace<'_>>(entries)
+            .saturating_add(btree_map_bytes::<Rc<Cow<'_, str>>, usize>(entries))
+    };
+    // An Rc allocates two counts beside its value. The normalized URI strings can
+    // hold the input's bytes once, plus one incoming value while aliasing is checked.
     let rc = size_of::<usize>()
         .saturating_mul(2)
         .saturating_add(size_of::<Cow<'_, str>>());
-    let namespaces = btree_map_bytes::<&str, XmlNamespace<'_>>(entries)
-        .saturating_add(btree_map_bytes::<Rc<Cow<'_, str>>, usize>(entries))
+    let namespaces = tables
         .saturating_add(rc.saturating_mul(attributes))
         .saturating_add(vec_scratch::<(&str, Option<XmlNamespace<'_>>)>(attributes))
-        .saturating_add(s.len().saturating_mul(2));
+        .saturating_add(len.saturating_mul(2));
     open.saturating_add(tag).saturating_add(namespaces)
+}
+
+fn checked_map_bytes<K, V>(entries: usize) -> usize {
+    btree_map_bytes::<(u64, usize), (K, V)>(entries)
+}
+
+/// Bounds heap scratch for [`lexical_checked`] without allocating. The content and
+/// canonical passes run sequentially, so the larger bound covers both. Count both
+/// delimiters in one scan with the same callback protocol as recognition.
+pub fn lexical_scratch_checked<E>(
+    s: &str,
+    work: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
+    let mut work = Controlled::new(work)?;
+    let result = delimiters(s, &mut work);
+    let counts = work
+        .finish(result)?
+        .expect("delimiter counting cannot reject a spelling");
+    if counts.tags == 0 {
+        return Ok(0);
+    }
+    let attributes = counts.attributes;
+    let canonical = vec_scratch::<(&str, usize)>(counts.tags)
+        .saturating_add(vec_scratch::<&str>(attributes))
+        .saturating_add(checked_map_bytes::<&str, CanonicalBinding<'_>>(
+            attributes.saturating_add(1),
+        ))
+        .saturating_add(vec_scratch::<(&str, Option<CanonicalBinding<'_>>)>(
+            attributes,
+        ))
+        .saturating_add(vec_scratch::<bool>(attributes))
+        .saturating_add(s.len());
+    Ok(content_scratch(s.len(), &counts, true).max(canonical))
 }
 
 /// Whether `s`, which [`xml_content`] accepts, is already its own exclusive canonical
 /// form (Exclusive XML Canonicalization 1.0, with comments and an empty
 /// InclusiveNamespaces PrefixList), which RDF Concepts 2004 §5.1 makes the lexical form of
-/// an XML value. It reads `s` without building the form, so [`xml_literal_value`] takes
-/// such a literal as its own value without allocating.
+/// an XML value. It reads `s` without building the form, so [`xml_literal_value`]
+/// borrows the spelling when it is canonical.
 ///
 /// Canonical XML 1.0 §§1.1, 2.2 and 2.3 and exclusive canonicalization §3 give the
 /// form. Line breaks are normalized, so no carriage return appears literally. Text
@@ -129,224 +214,233 @@ fn xml_content_scratch(s: &str) -> usize {
 /// processing instruction is its target, then a space and its data only when the data
 /// is not empty, without leading whitespace.
 pub fn xml_canonical(s: &str) -> bool {
-    if s.contains('\r') {
-        return false;
+    canonical(s, &mut Uncontrolled).is_ok()
+}
+
+fn canonical<W: Work>(s: &str, work: &mut W) -> ParseResult<(), W> {
+    if work.find(s, "\r")?.is_some() {
+        return Err(Invalid);
     }
     let mut open: Vec<(&str, usize)> = Vec::new();
-    let mut scope = CanonicalScope::default();
+    let mut scope = CanonicalScope::new::<W>();
     let mut rest = s;
-    while let Some(i) = rest.find(['<', '&', '>']) {
+    while let Some(i) = work.find_any(rest, &['<', '&', '>'])? {
+        work.step(1)?;
         rest = &rest[i..];
         if rest.starts_with('>') {
-            return false;
+            return Err(Invalid);
         }
         if let Some(r) = rest.strip_prefix('&') {
-            let Some(end) = r.find(';') else {
-                return false;
-            };
+            let end = work.find(r, ";")?.ok_or(Invalid)?;
             if !matches!(&r[..end], "amp" | "lt" | "gt" | "#xD") {
-                return false;
+                return Err(Invalid);
             }
             rest = &r[end + 1..];
         } else if let Some(r) = rest.strip_prefix("<!--") {
-            let Some(end) = r.find("-->") else {
-                return false;
-            };
+            let end = work.find(r, "-->")?.ok_or(Invalid)?;
             rest = &r[end + 3..];
         } else if rest.starts_with("<![CDATA[") {
-            return false;
+            return Err(Invalid);
         } else if let Some(r) = rest.strip_prefix("<?") {
-            let Some(end) = r.find("?>") else {
-                return false;
-            };
+            let end = work.find(r, "?>")?.ok_or(Invalid)?;
             let body = &r[..end];
-            let target = body.find([' ', '\t', '\n']).unwrap_or(body.len());
+            let target = work
+                .find_any(body, &[' ', '\t', '\n'])?
+                .unwrap_or(body.len());
             let data = &body[target..];
             if !data.is_empty() {
-                let Some(text) = data.strip_prefix(' ') else {
-                    return false;
-                };
+                let text = data.strip_prefix(' ').ok_or(Invalid)?;
                 if text.is_empty() || text.starts_with([' ', '\t', '\n']) {
-                    return false;
+                    return Err(Invalid);
                 }
             }
             rest = &r[end + 2..];
         } else if let Some(r) = rest.strip_prefix("</") {
-            let Some(end) = r.find('>') else {
-                return false;
-            };
-            let Some((opened, checkpoint)) = open.pop() else {
-                return false;
-            };
-            if &r[..end] != opened {
-                return false;
+            let end = work.find(r, ">")?.ok_or(Invalid)?;
+            let (opened, checkpoint) = open.pop().ok_or(Invalid)?;
+            if work.compare(&r[..end], opened)? != Ordering::Equal {
+                return Err(Invalid);
             }
-            scope.restore(checkpoint);
+            scope.restore(checkpoint, work)?;
             rest = &r[end + 1..];
         } else {
-            let Some((name, checkpoint, after)) = canonical_start_tag(&rest[1..], &mut scope)
-            else {
-                return false;
-            };
+            let (name, checkpoint, after) = canonical_start_tag(&rest[1..], &mut scope, work)?;
             open.push((name, checkpoint));
             rest = after;
         }
     }
-    open.is_empty()
+    open.is_empty().then_some(()).ok_or(Invalid)
+}
+
+struct CanonicalBinding<'a> {
+    value: Cow<'a, str>,
+    // This binding is visibly used on the current tag when its position is in the
+    // tag's undo entries and its corresponding use bit is set.
+    declaration: usize,
 }
 
 /// The namespace bindings in effect in canonical content, by prefix with `""` for the
-/// default namespace, with their decoded values. In canonical content every
-/// declaration is on an element that uses it, so the bindings in scope are those the
-/// nearest using ancestors rendered.
-#[derive(Default)]
+/// default namespace. Every accepted declaration is on an element that uses it.
 struct CanonicalScope<'a> {
-    bindings: BTreeMap<&'a str, Cow<'a, str>>,
-    undo: Vec<(&'a str, Option<Cow<'a, str>>)>,
+    bindings: KeyMap<&'a str, CanonicalBinding<'a>>,
+    undo: Vec<(&'a str, Option<CanonicalBinding<'a>>)>,
 }
 
 impl<'a> CanonicalScope<'a> {
-    fn uri(&self, prefix: &str) -> Option<&str> {
-        if prefix == "xml" {
-            return Some(XML_NAMESPACE);
+    fn new<W: Work>() -> Self {
+        Self {
+            bindings: KeyMap::new::<W>(),
+            undo: Vec::new(),
         }
-        self.bindings.get(prefix).map(|v| v.as_ref())
     }
 
-    fn restore(&mut self, checkpoint: usize) {
+    fn restore<W: Work>(&mut self, checkpoint: usize, work: &mut W) -> ParseResult<(), W> {
         while self.undo.len() > checkpoint {
+            work.step(1)?;
             let (prefix, previous) = self.undo.pop().expect("canonical undo entry");
             match previous {
-                Some(v) => {
-                    self.bindings.insert(prefix, v);
+                Some(binding) => {
+                    self.bindings.insert(prefix, binding, work)?;
                 }
                 None => {
-                    self.bindings.remove(prefix);
+                    self.bindings.remove(prefix, work)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
-/// An attribute value written as canonical XML writes it: `"`-delimited by the
-/// caller, with `&`, `<`, `"`, tab, line feed and carriage return as references.
-fn canonical_attribute_value(v: &str) -> bool {
-    if v.contains(['\t', '\n', '<', '"']) {
-        return false;
+/// An attribute value written as canonical XML writes it.
+fn canonical_attribute_value<W: Work>(v: &str, work: &mut W) -> ParseResult<(), W> {
+    if work.find_any(v, &['\t', '\n', '<', '"'])?.is_some() {
+        return Err(Invalid);
     }
     let mut rest = v;
-    while let Some(i) = rest.find('&') {
+    while let Some(i) = work.find(rest, "&")? {
         let r = &rest[i + 1..];
-        let Some(end) = r.find(';') else {
-            return false;
-        };
+        let end = work.find(r, ";")?.ok_or(Invalid)?;
         if !matches!(&r[..end], "amp" | "lt" | "quot" | "#x9" | "#xA" | "#xD") {
-            return false;
+            return Err(Invalid);
         }
         rest = &r[end + 1..];
     }
-    true
+    Ok(())
 }
 
-/// A canonical start tag after its `<`, entered into `scope`: its name, the scope's
-/// checkpoint before it and the text after its `>`.
-fn canonical_start_tag<'a>(
+fn declaration(attribute: &str) -> Option<&str> {
+    if attribute == "xmlns" {
+        Some("")
+    } else {
+        attribute.strip_prefix("xmlns:")
+    }
+}
+
+fn mark_use(binding: &CanonicalBinding<'_>, checkpoint: usize, used: &mut [bool]) {
+    if let Some(i) = binding.declaration.checked_sub(checkpoint) {
+        used[i] = true;
+    }
+}
+
+/// A canonical start tag after its `<`, entered into `scope`.
+fn canonical_start_tag<'a, W: Work>(
     r: &'a str,
     scope: &mut CanonicalScope<'a>,
-) -> Option<(&'a str, usize, &'a str)> {
-    let end_name = r.find(|c: char| !is_name_char(c)).unwrap_or(r.len());
+    work: &mut W,
+) -> ParseResult<(&'a str, usize, &'a str), W> {
+    let end_name = name_end(r, work)?;
     let name = &r[..end_name];
     let mut rest = &r[end_name..];
-    let mut attributes: Vec<(&str, &str)> = Vec::new();
+    let mut plain: Vec<&str> = Vec::new();
+    let checkpoint = scope.undo.len();
+    let mut used = Vec::new();
+    let mut last_prefix: Option<&str> = None;
     let after = loop {
+        work.step(1)?;
         if let Some(after) = rest.strip_prefix('>') {
             break after;
         }
-        // one space, never other whitespace, an empty-element tag or `=` padding
-        rest = rest.strip_prefix(' ')?;
-        let end = rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len());
+        // A single space, and no empty-element syntax or padding around `=`.
+        rest = rest.strip_prefix(' ').ok_or(Invalid)?;
+        let end = name_end(rest, work)?;
         if end == 0 {
-            return None;
+            return Err(Invalid);
         }
         let attribute = &rest[..end];
-        let body = rest[end..].strip_prefix("=\"")?;
-        let close = body.find('"')?;
+        let body = rest[end..].strip_prefix("=\"").ok_or(Invalid)?;
+        let close = work.find(body, "\"")?.ok_or(Invalid)?;
         let value = &body[..close];
-        if !canonical_attribute_value(value) {
-            return None;
-        }
-        attributes.push((attribute, value));
+        canonical_attribute_value(value, work)?;
         rest = &body[close + 1..];
-    };
-    let (element_prefix, _) = xml_qname(name)?;
-    fn declaration(a: &str) -> Option<&str> {
-        if a == "xmlns" {
-            Some("")
-        } else {
-            a.strip_prefix("xmlns:")
-        }
-    }
-    let split = attributes
-        .iter()
-        .position(|(a, _)| declaration(a).is_none())
-        .unwrap_or(attributes.len());
-    let (declarations, plain) = attributes.split_at(split);
-    if plain.iter().any(|(a, _)| declaration(a).is_some()) {
-        return None;
-    }
-    let checkpoint = scope.undo.len();
-    // the prefixes the attributes use, found once per tag so that each declaration
-    // looks its prefix up instead of scanning the attributes again
-    let mut attribute_prefixes: Vec<&str> = Vec::new();
-    if !declarations.is_empty() {
-        attribute_prefixes.reserve_exact(plain.len());
-        attribute_prefixes.extend(
-            plain
-                .iter()
-                .filter_map(|(a, _)| a.split_once(':').map(|(p, _)| p)),
-        );
-        attribute_prefixes.sort_unstable();
-    }
-    let mut last: Option<&str> = None;
-    for &(a, value) in declarations {
-        let prefix = declaration(a)?;
-        if last.is_some_and(|l| l >= prefix) || prefix == "xml" {
-            return None;
-        }
-        last = Some(prefix);
-        let used = if prefix.is_empty() {
-            element_prefix.is_none()
-        } else {
-            element_prefix == Some(prefix) || attribute_prefixes.binary_search(&prefix).is_ok()
+        let Some(prefix) = declaration(attribute) else {
+            plain.push(attribute);
+            continue;
         };
-        if !used {
-            return None;
+        if !plain.is_empty() || prefix == "xml" {
+            return Err(Invalid);
         }
-        let value = xml_namespace_value(value)?;
+        if let Some(last) = last_prefix
+            && work.compare(last, prefix)? != Ordering::Less
+        {
+            return Err(Invalid);
+        }
+        last_prefix = Some(prefix);
+        let value = namespace_value(value, work)?;
         let in_effect = scope
             .bindings
-            .get(prefix)
-            .map(|v| v.as_ref())
+            .get(prefix, work)?
+            .map(|binding| binding.value.as_ref())
             .or(prefix.is_empty().then_some(""));
-        if in_effect == Some(value.as_ref()) {
-            return None;
+        if let Some(previous) = in_effect
+            && work.compare(previous, &value)? == Ordering::Equal
+        {
+            return Err(Invalid);
         }
-        let previous = scope.bindings.insert(prefix, value);
+        let binding = CanonicalBinding {
+            value,
+            declaration: scope.undo.len(),
+        };
+        let previous = scope.bindings.insert(prefix, binding, work)?;
         scope.undo.push((prefix, previous));
+        used.push(false);
+    };
+    let (element_prefix, _) = qname(name, work)?;
+    if !used.is_empty()
+        && let Some(binding) = scope.bindings.get(element_prefix.unwrap_or(""), work)?
+    {
+        mark_use(binding, checkpoint, &mut used);
     }
     let mut last: Option<(&str, &str)> = None;
-    for &(a, _) in plain {
-        let (prefix, local) = xml_qname(a)?;
+    for a in plain {
+        work.step(1)?;
+        let (prefix, local) = qname(a, work)?;
         let uri = match prefix {
-            Some(p) => scope.uri(p)?,
+            Some("xml") => XML_NAMESPACE,
+            Some(p) => {
+                let binding = scope.bindings.get(p, work)?.ok_or(Invalid)?;
+                mark_use(binding, checkpoint, &mut used);
+                binding.value.as_ref()
+            }
             None => "",
         };
-        if last.is_some_and(|l| l >= (uri, local)) {
-            return None;
+        if let Some((last_uri, last_local)) = last {
+            let order = match work.compare(last_uri, uri)? {
+                Ordering::Equal => work.compare(last_local, local)?,
+                order => order,
+            };
+            if order != Ordering::Less {
+                return Err(Invalid);
+            }
         }
         last = Some((uri, local));
     }
-    Some((name, checkpoint, after))
+    for used in used {
+        work.step(1)?;
+        if !used {
+            return Err(Invalid);
+        }
+    }
+    Ok((name, checkpoint, after))
 }
 
 /// Whether `s` is namespace-well-formed, self-contained XML content. Every such
@@ -354,148 +448,191 @@ fn canonical_start_tag<'a>(
 /// the lexical space of `rdf:XMLLiteral` holds the spellings that are their own
 /// canonical form ([`lexical`]).
 pub fn xml_content(s: &str) -> bool {
-    xml_content_in(s, false)
+    content(s, false, &mut Uncontrolled).is_ok()
 }
 
-/// [`xml_content`] for a spelling that has an XML value: Canonical XML 1.0 §2.1 and
-/// Exclusive XML Canonicalization 1.0 §3 fail on a relative namespace URI, so a
-/// spelling that declares one is lexically valid and keeps no comparable value.
 fn xml_value_content(s: &str) -> bool {
-    xml_content_in(s, true)
+    content(s, true, &mut Uncontrolled).is_ok()
 }
 
-/// [`xml_content`], refusing relative namespace names when `absolute`.
-fn xml_content_in(s: &str, absolute: bool) -> bool {
+fn content<W: Work>(s: &str, absolute: bool, work: &mut W) -> ParseResult<(), W> {
     let mut open: Vec<(&str, usize)> = Vec::new();
-    let mut namespaces = XmlNamespaces {
-        absolute,
-        ..Default::default()
-    };
+    let mut namespaces = XmlNamespaces::new::<W>(absolute);
     let mut rest = s;
-    while let Some(i) = rest.find(['<', '&']) {
-        if !xml_text(&rest[..i]) {
-            return false;
-        }
+    while let Some(i) = work.find_any(rest, &['<', '&'])? {
+        work.step(1)?;
+        check_text(&rest[..i], work)?;
         rest = &rest[i..];
-        if rest.starts_with('&') {
-            let Some(end) = rest.find(';') else {
-                return false;
-            };
-            if !reference(&rest[1..end]) {
-                return false;
-            }
-            rest = &rest[end + 1..];
+        if let Some(r) = rest.strip_prefix('&') {
+            let end = work.find(r, ";")?.ok_or(Invalid)?;
+            reference_char(&r[..end], work)?;
+            rest = &r[end + 1..];
         } else if let Some(r) = rest.strip_prefix("<!--") {
-            let Some(end) = r.find("-->") else {
-                return false;
-            };
-            if r[..end].contains("--") || r[..end].ends_with('-') || !xml_chars(&r[..end]) {
-                return false;
+            let end = work.find(r, "-->")?.ok_or(Invalid)?;
+            if work.find(&r[..end], "--")?.is_some() || r[..end].ends_with('-') {
+                return Err(Invalid);
             }
+            check_chars(&r[..end], work)?;
             rest = &r[end + 3..];
         } else if let Some(r) = rest.strip_prefix("<![CDATA[") {
-            let Some(end) = r.find("]]>") else {
-                return false;
-            };
-            if !xml_chars(&r[..end]) {
-                return false;
-            }
+            let end = work.find(r, "]]>")?.ok_or(Invalid)?;
+            check_chars(&r[..end], work)?;
             rest = &r[end + 3..];
         } else if let Some(r) = rest.strip_prefix("<?") {
-            let Some(end) = r.find("?>") else {
-                return false;
-            };
-            let target = r[..end].split([' ', '\t', '\r', '\n']).next().unwrap_or("");
-            if !name(target, false) || target.eq_ignore_ascii_case("xml") || !xml_chars(&r[..end]) {
-                return false;
+            let end = work.find(r, "?>")?.ok_or(Invalid)?;
+            let body = &r[..end];
+            let target = &body[..work.find_any(body, XML_SPACE)?.unwrap_or(body.len())];
+            check_ncname(target, work)?;
+            if target.eq_ignore_ascii_case("xml") {
+                return Err(Invalid);
             }
+            check_chars(body, work)?;
             rest = &r[end + 2..];
         } else if let Some(r) = rest.strip_prefix("</") {
-            let Some(end) = r.find('>') else {
-                return false;
-            };
-            let n = r[..end].trim_end_matches([' ', '\t', '\r', '\n']);
-            let Some((opened, checkpoint)) = open.pop() else {
-                return false;
-            };
-            if opened != n {
-                return false;
+            let end = work.find(r, ">")?.ok_or(Invalid)?;
+            let n = trim_end_space(&r[..end], work)?;
+            let (opened, checkpoint) = open.pop().ok_or(Invalid)?;
+            if work.compare(opened, n)? != Ordering::Equal {
+                return Err(Invalid);
             }
-            namespaces.restore(checkpoint);
+            namespaces.restore(checkpoint, work)?;
             rest = &r[end + 1..];
         } else {
-            let r = &rest[1..];
-            let Some(tag) = start_tag(r) else {
-                return false;
-            };
-            let Some(checkpoint) = namespaces.enter(&tag) else {
-                return false;
-            };
+            let tag = parse_start_tag(&rest[1..], work)?;
+            let checkpoint = namespaces.enter(&tag, work)?;
             if tag.empty {
-                namespaces.restore(checkpoint);
+                namespaces.restore(checkpoint, work)?;
             } else {
                 open.push((tag.name, checkpoint));
             }
             rest = tag.after;
         }
     }
-    open.is_empty() && xml_text(rest)
+    if !open.is_empty() {
+        return Err(Invalid);
+    }
+    check_text(rest, work)
 }
 
-/// Character data: XML characters without `]]>`.
-fn xml_text(s: &str) -> bool {
-    xml_chars(s) && !s.contains("]]>")
+fn check_chars<W: Work>(s: &str, work: &mut W) -> ParseResult<(), W> {
+    if work
+        .scan(s, |chunk| chunk.find(|c| !is_xml_char(c)))?
+        .is_some()
+    {
+        return Err(Invalid);
+    }
+    Ok(())
 }
 
-/// The body of a reference `&…;`: a character reference or one of the five entities
-/// XML predefines, since a fragment has no document type to declare others.
-fn reference(body: &str) -> bool {
-    reference_character(body).is_some()
+/// Character data consists of XML characters and excludes `]]>`.
+fn check_text<W: Work>(s: &str, work: &mut W) -> ParseResult<(), W> {
+    check_chars(s, work)?;
+    if work.find(s, "]]>")?.is_some() {
+        return Err(Invalid);
+    }
+    Ok(())
 }
 
-/// The existing self-contained reference vocabulary, also used when normalizing
-/// namespace declarations. Character references are not whitespace-normalized.
 fn reference_character(body: &str) -> Option<char> {
-    if let Some(h) = body.strip_prefix("#x") {
-        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return u32::from_str_radix(h, 16)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| is_xml_char(*c));
+    reference_char(body, &mut Uncontrolled).ok()
+}
+
+/// A character reference or one of the five predefined entities. Accumulate digits
+/// incrementally so a reference with arbitrarily many leading zeroes can be stopped.
+fn reference_char<W: Work>(body: &str, work: &mut W) -> ParseResult<char, W> {
+    let (digits, radix) = if let Some(hex) = body.strip_prefix("#x") {
+        (hex, 16)
+    } else if let Some(decimal) = body.strip_prefix('#') {
+        (decimal, 10)
+    } else {
+        return match body {
+            "amp" => Ok('&'),
+            "lt" => Ok('<'),
+            "gt" => Ok('>'),
+            "quot" => Ok('"'),
+            "apos" => Ok('\''),
+            _ => Err(Invalid),
+        };
+    };
+    if digits.is_empty() {
+        return Err(Invalid);
     }
-    if let Some(d) = body.strip_prefix('#') {
-        if !digits(d) {
-            return None;
-        }
-        return d
-            .parse::<u32>()
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| is_xml_char(*c));
+    let mut value = 0_u32;
+    for byte in digits.bytes() {
+        work.step(1)?;
+        let digit = char::from(byte).to_digit(radix).ok_or(Invalid)?;
+        value = value
+            .checked_mul(radix)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or(Invalid)?;
     }
-    match body {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => None,
-    }
+    char::from_u32(value)
+        .filter(|&c| is_xml_char(c))
+        .ok_or(Invalid)
 }
 
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
-/// A QName has one optional colon, with an NCName on both sides.
+fn name_end<W: Work>(s: &str, work: &mut W) -> ParseResult<usize, W> {
+    Ok(work
+        .scan(s, |chunk| chunk.find(|c| !is_name_char(c)))?
+        .unwrap_or(s.len()))
+}
+
+fn check_ncname<W: Work>(s: &str, work: &mut W) -> ParseResult<(), W> {
+    let first = s
+        .chars()
+        .next()
+        .filter(|&c| c != ':' && is_name_start(c))
+        .ok_or(Invalid)?;
+    if work
+        .scan(&s[first.len_utf8()..], |chunk| {
+            chunk.find(|c| c == ':' || !is_name_char(c))
+        })?
+        .is_some()
+    {
+        return Err(Invalid);
+    }
+    Ok(())
+}
+
+fn trim_space<'a, W: Work>(s: &'a str, work: &mut W) -> ParseResult<&'a str, W> {
+    let start = work
+        .scan(s, |chunk| chunk.find(|c| !XML_SPACE.contains(&c)))?
+        .unwrap_or(s.len());
+    Ok(&s[start..])
+}
+
+fn trim_end_space<'a, W: Work>(mut s: &'a str, work: &mut W) -> ParseResult<&'a str, W> {
+    if !W::CONTROLLED {
+        return Ok(s.trim_end_matches(XML_SPACE));
+    }
+    while s
+        .as_bytes()
+        .last()
+        .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        work.step(1)?;
+        s = &s[..s.len() - 1];
+    }
+    Ok(s)
+}
+
 fn xml_qname(s: &str) -> Option<(Option<&str>, &str)> {
-    match s.split_once(':') {
-        Some((prefix, local)) if name(prefix, false) && name(local, false) => {
-            Some((Some(prefix), local))
-        }
-        None if name(s, false) => Some((None, s)),
-        _ => None,
+    qname(s, &mut Uncontrolled).ok()
+}
+
+/// A QName has one optional colon, with an NCName on both sides.
+fn qname<'a, W: Work>(s: &'a str, work: &mut W) -> ParseResult<(Option<&'a str>, &'a str), W> {
+    if let Some(colon) = work.find(s, ":")? {
+        let (prefix, local) = (&s[..colon], &s[colon + 1..]);
+        check_ncname(prefix, work)?;
+        check_ncname(local, work)?;
+        Ok((Some(prefix), local))
+    } else {
+        check_ncname(s, work)?;
+        Ok((None, s))
     }
 }
 
@@ -503,17 +640,22 @@ fn xml_qname(s: &str) -> Option<(Option<&str>, &str)> {
 /// spaces or applying literal-whitespace normalization to referenced characters.
 #[doc(hidden)]
 pub fn xml_namespace_value(s: &str) -> Option<Cow<'_, str>> {
-    if !s.contains(['&', '\t', '\r', '\n']) {
-        return Some(Cow::Borrowed(s));
+    namespace_value(s, &mut Uncontrolled).ok()
+}
+
+fn namespace_value<'a, W: Work>(s: &'a str, work: &mut W) -> ParseResult<Cow<'a, str>, W> {
+    if work.find_any(s, &['&', '\t', '\r', '\n'])?.is_none() {
+        return Ok(Cow::Borrowed(s));
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
+        work.step(c.len_utf8())?;
         rest = &rest[c.len_utf8()..];
         match c {
             '&' => {
-                let end = rest.find(';')?;
-                out.push(reference_character(&rest[..end])?);
+                let end = work.find(rest, ";")?.ok_or(Invalid)?;
+                out.push(reference_char(&rest[..end], work)?);
                 rest = &rest[end + 1..];
             }
             '\r' => {
@@ -524,7 +666,7 @@ pub fn xml_namespace_value(s: &str) -> Option<Cow<'_, str>> {
             _ => out.push(c),
         }
     }
-    Some(Cow::Owned(out))
+    Ok(Cow::Owned(out))
 }
 
 struct XmlNamespace<'a> {
@@ -535,114 +677,127 @@ struct XmlNamespace<'a> {
 /// Only declarations introduced by active elements are retained. A checkpoint is
 /// an undo-stack position, not a copy of the inherited namespace map. URI aliases
 /// share a local identity so attributes do not repeatedly compare long URI text.
-#[derive(Default)]
 struct XmlNamespaces<'a> {
-    bindings: BTreeMap<&'a str, XmlNamespace<'a>>,
-    values: BTreeMap<Rc<Cow<'a, str>>, usize>,
+    bindings: KeyMap<&'a str, XmlNamespace<'a>>,
+    values: KeyMap<Rc<Cow<'a, str>>, usize>,
     undo: Vec<(&'a str, Option<XmlNamespace<'a>>)>,
     next_id: usize,
-    /// refuse a nonempty namespace name that is a relative URI reference
     absolute: bool,
 }
 
 impl<'a> XmlNamespaces<'a> {
-    fn declare(&mut self, prefix: &'a str, value: Cow<'a, str>) -> Option<()> {
-        // Namespace names are URI references, not the wider IRI language. Parse
-        // the borrowed normalized spelling without resolving or rewriting it.
-        if !value.is_empty() && (!value.is_ascii() || oxiri::IriRef::parse(value.as_ref()).is_err())
-        {
-            return None;
+    fn new<W: Work>(absolute: bool) -> Self {
+        Self {
+            bindings: KeyMap::new::<W>(),
+            values: KeyMap::new::<W>(),
+            undo: Vec::new(),
+            next_id: 0,
+            absolute,
         }
-        if self.absolute && !value.is_empty() && oxiri::Iri::parse(value.as_ref()).is_err() {
-            return None;
-        }
+    }
+
+    fn declare<W: Work>(
+        &mut self,
+        prefix: &'a str,
+        value: Cow<'a, str>,
+        work: &mut W,
+    ) -> ParseResult<(), W> {
+        namespace_uri(&value, self.absolute, work)?;
         if prefix == "xmlns" || value == XMLNS_NAMESPACE {
-            return None;
+            return Err(Invalid);
         }
         if prefix == "xml" {
-            return (value == XML_NAMESPACE).then_some(());
+            return (value == XML_NAMESPACE).then_some(()).ok_or(Invalid);
         }
         if value == XML_NAMESPACE || (!prefix.is_empty() && value.is_empty()) {
-            return None;
+            return Err(Invalid);
         }
-        let namespace = if let Some((value, &id)) = self.values.get_key_value(&value) {
+        let namespace = if let Some((value, &id)) = self.values.get_key_value(&value, work)? {
             XmlNamespace {
                 id,
                 value: Rc::clone(value),
             }
         } else {
-            // Each new id consumes a nonempty declaration in the input, so an
-            // addressable str cannot contain enough declarations to overflow it.
+            // Each new id consumes a declaration in the input.
             self.next_id += 1;
             let value = Rc::new(value);
-            self.values.insert(Rc::clone(&value), self.next_id);
+            self.values.insert(Rc::clone(&value), self.next_id, work)?;
             XmlNamespace {
                 id: self.next_id,
                 value,
             }
         };
-        let previous = self.bindings.insert(prefix, namespace);
+        let previous = self.bindings.insert(prefix, namespace, work)?;
         self.undo.push((prefix, previous));
-        Some(())
+        Ok(())
     }
 
-    fn uri_id(&self, prefix: &str) -> Option<usize> {
+    fn uri_id<W: Work>(&self, prefix: &str, work: &mut W) -> ParseResult<usize, W> {
         if prefix == "xml" {
-            Some(0)
+            Ok(0)
         } else {
-            self.bindings.get(prefix).map(|namespace| namespace.id)
+            self.bindings
+                .get(prefix, work)?
+                .map(|namespace| namespace.id)
+                .ok_or(Invalid)
         }
     }
 
-    fn enter(&mut self, tag: &XmlStartTag<'a>) -> Option<usize> {
+    fn enter<W: Work>(&mut self, tag: &XmlStartTag<'a>, work: &mut W) -> ParseResult<usize, W> {
         let checkpoint = self.undo.len();
         for &(attribute, value) in &tag.attributes {
-            match xml_qname(attribute)? {
-                (None, "xmlns") => self.declare("", xml_namespace_value(value)?)?,
-                (Some("xmlns"), prefix) => self.declare(prefix, xml_namespace_value(value)?)?,
+            work.step(1)?;
+            match qname(attribute, work)? {
+                (None, "xmlns") => self.declare("", namespace_value(value, work)?, work)?,
+                (Some("xmlns"), prefix) => {
+                    self.declare(prefix, namespace_value(value, work)?, work)?;
+                }
                 _ => {}
             }
         }
-        if let (Some(prefix), _) = xml_qname(tag.name)? {
+        if let (Some(prefix), _) = qname(tag.name, work)? {
             if prefix == "xmlns" {
-                return None;
+                return Err(Invalid);
             }
-            self.uri_id(prefix)?;
+            self.uri_id(prefix, work)?;
         }
-        let mut expanded = BTreeSet::new();
+        let mut expanded = KeyMap::new::<W>();
         for &(attribute, _) in &tag.attributes {
-            let (prefix, local) = xml_qname(attribute)?;
+            work.step(1)?;
+            let (prefix, local) = qname(attribute, work)?;
             if attribute == "xmlns" || prefix == Some("xmlns") {
                 continue;
             }
             // The default namespace never applies to unprefixed attributes.
             let uri = match prefix {
-                Some(prefix) => Some(self.uri_id(prefix)?),
+                Some(prefix) => Some(self.uri_id(prefix, work)?),
                 None => None,
             };
-            if !expanded.insert((uri, local)) {
-                return None;
+            if expanded.insert((uri, local), (), work)?.is_some() {
+                return Err(Invalid);
             }
         }
-        Some(checkpoint)
+        Ok(checkpoint)
     }
 
-    fn restore(&mut self, checkpoint: usize) {
+    fn restore<W: Work>(&mut self, checkpoint: usize, work: &mut W) -> ParseResult<(), W> {
         while self.undo.len() > checkpoint {
+            work.step(1)?;
             let (prefix, previous) = self.undo.pop().expect("namespace undo entry");
             let current = self
                 .bindings
-                .remove(prefix)
+                .remove(prefix, work)?
                 .expect("active namespace binding");
             if let Some(previous) = previous {
-                self.bindings.insert(prefix, previous);
+                self.bindings.insert(prefix, previous, work)?;
             }
             // The table and this removed binding are the final two owners when
             // no active or shadowed declaration still needs the URI.
             if Rc::strong_count(&current.value) == 2 {
-                self.values.remove(current.value.as_ref());
+                self.values.remove(current.value.as_ref(), work)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -653,62 +808,61 @@ struct XmlStartTag<'a> {
     empty: bool,
 }
 
-/// A start tag after its `<`: its name, the text after its `>` and whether it is an
-/// empty-element tag.
 fn start_tag(r: &str) -> Option<XmlStartTag<'_>> {
-    let end_name = r.find(|c: char| !is_name_char(c)).unwrap_or(r.len());
+    parse_start_tag(r, &mut Uncontrolled).ok()
+}
+
+/// A start tag after its `<`, with its name, attributes, following text and empty flag.
+fn parse_start_tag<'a, W: Work>(r: &'a str, work: &mut W) -> ParseResult<XmlStartTag<'a>, W> {
+    let end_name = name_end(r, work)?;
     let n = &r[..end_name];
-    xml_qname(n)?;
+    qname(n, work)?;
     let mut rest = &r[end_name..];
-    let mut seen = BTreeSet::new();
+    let mut seen = KeyMap::new::<W>();
     let mut attributes = Vec::new();
     loop {
-        let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        work.step(1)?;
+        let trimmed = trim_space(rest, work)?;
         let spaced = trimmed.len() < rest.len();
         rest = trimmed;
-        if let Some(after) = rest.strip_prefix("/>") {
-            return Some(XmlStartTag {
+        let empty = rest.starts_with("/>");
+        if let Some(after) = rest.strip_prefix(if empty { "/>" } else { ">" }) {
+            return Ok(XmlStartTag {
                 name: n,
                 attributes,
                 after,
-                empty: true,
-            });
-        }
-        if let Some(after) = rest.strip_prefix('>') {
-            return Some(XmlStartTag {
-                name: n,
-                attributes,
-                after,
-                empty: false,
+                empty,
             });
         }
         if !spaced {
-            return None;
+            return Err(Invalid);
         }
-        let end_attr = rest.find(|c: char| !is_name_char(c)).unwrap_or(rest.len());
+        let end_attr = name_end(rest, work)?;
         let attr = &rest[..end_attr];
-        xml_qname(attr)?;
-        if !seen.insert(attr) {
-            return None;
+        qname(attr, work)?;
+        if seen.insert(attr, (), work)?.is_some() {
+            return Err(Invalid);
         }
-        rest = rest[end_attr..].trim_start_matches([' ', '\t', '\r', '\n']);
-        rest = rest
-            .strip_prefix('=')?
-            .trim_start_matches([' ', '\t', '\r', '\n']);
-        let q = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        rest = trim_space(&rest[end_attr..], work)?;
+        rest = trim_space(rest.strip_prefix('=').ok_or(Invalid)?, work)?;
+        let quote = match rest.as_bytes().first() {
+            Some(b'"') => "\"",
+            Some(b'\'') => "'",
+            _ => return Err(Invalid),
+        };
         let body = &rest[1..];
-        let close = body.find(q)?;
+        let close = work.find(body, quote)?.ok_or(Invalid)?;
         let value = &body[..close];
-        if value.contains('<') || !xml_chars(value) {
-            return None;
+        if work.find(value, "<")?.is_some() {
+            return Err(Invalid);
         }
+        check_chars(value, work)?;
         let mut v = value;
-        while let Some(i) = v.find('&') {
-            let end = v[i..].find(';')? + i;
-            if !reference(&v[i + 1..end]) {
-                return None;
-            }
-            v = &v[end + 1..];
+        while let Some(i) = work.find(v, "&")? {
+            let r = &v[i + 1..];
+            let end = work.find(r, ";")?.ok_or(Invalid)?;
+            reference_char(&r[..end], work)?;
+            v = &r[end + 1..];
         }
         attributes.push((attr, value));
         rest = &body[close + 1..];
@@ -760,17 +914,17 @@ pub fn xml_literal_value(s: &str) -> Option<Cow<'_, str>> {
 /// of the declarations and attributes, the scope's entries and one tag's sorted
 /// attributes.
 pub fn xml_value_scratch(s: &str) -> usize {
-    let tags = s.bytes().filter(|b| *b == b'<').count();
-    let attributes = s.bytes().filter(|b| *b == b'=').count();
+    let counts = delimiters(s, &mut Uncontrolled).unwrap_or_else(|_| unreachable!());
+    let Delimiters { tags, attributes } = counts;
     let entries = attributes.saturating_add(1);
-    xml_content_scratch(s)
+    content_scratch(s.len(), &counts, false)
         .saturating_add(xml_canonical_cap(s).saturating_mul(2))
         .saturating_add(vec_scratch::<(&str, usize, usize)>(tags))
         .saturating_add(btree_map_bytes::<&str, Cow<'_, str>>(entries).saturating_mul(2))
         .saturating_add(vec_scratch::<(&str, Option<Cow<'_, str>>)>(attributes).saturating_mul(2))
         .saturating_add(vec_scratch::<(&str, &str, Cow<'_, str>)>(attributes))
-        // the recognizer's attribute prefixes of one tag and the canonicalizer's used
-        // prefixes of one tag
+        // An allowance for the recognizer's visible-use tracking and the writer's
+        // used prefixes of one tag.
         .saturating_add(vec_scratch::<&str>(entries).saturating_mul(2))
         .saturating_add(s.len().saturating_mul(4))
 }
@@ -1039,6 +1193,9 @@ fn xml_canonicalize_into(s: &str, out: &mut Capped) -> Option<()> {
     }
     Some(())
 }
+
+#[cfg(test)]
+mod control_tests;
 
 #[cfg(test)]
 mod tests {

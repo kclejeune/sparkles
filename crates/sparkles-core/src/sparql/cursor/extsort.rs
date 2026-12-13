@@ -21,7 +21,7 @@ use crate::sparql::exprcache::Report;
 use crate::sparql::plan::{Kind, Node};
 use crate::sparql::sortkey::SortKey;
 use crate::sparql::table::VarId;
-use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun};
+use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ pub(super) const FAN_IN: usize = 64;
 const MIN_RUN_BYTES: u64 = 64 << 10;
 /// The fewest rows a run holds unless its input ends.
 const MIN_PIECE_ROWS: usize = 256;
-/// The fewest rows a run's frames hold.
+/// The minimum target frame size. Short runs can use smaller frames.
 const MIN_FRAME_ROWS: usize = 64;
 
 /// Whether a blocking node can sort externally: a Sort, or an ORDER BY without LIMIT.
@@ -66,6 +66,13 @@ impl Key {
     }
 }
 
+/// Credit follows a file through every pass. While producing a merged file
+/// both its key and the keys of every input are live.
+struct Run {
+    file: Arc<SpillRun>,
+    _credit: OwnedCharge,
+}
+
 pub(super) struct External {
     query: Arc<QuerySpill>,
     /// The input's variables and then the hidden key columns.
@@ -77,7 +84,7 @@ pub(super) struct External {
     /// The node that sorts one run in memory, on the key columns.
     sort: Node,
     keys: Keys,
-    runs: Vec<Arc<SpillRun>>,
+    runs: Vec<Run>,
     /// The sort footprint at which a run is written.
     threshold: u64,
     /// The rows of a run's frames, which let [`FAN_IN`] frames share a quarter of the
@@ -174,29 +181,77 @@ impl External {
         }
     }
 
-    /// The memory sorting `input` in memory takes. The in-memory sort holds the
-    /// buffer and the hidden key columns, their reordered copies and row indices, and
-    /// for each key a decoded value and a slot per row, which the sort charges at up to
-    /// 136 bytes a row.
-    fn footprint(&self, input: &Buffer) -> u64 {
-        let rows = input.table.len as u64;
-        capacity_bytes(&input.table)
+    /// Allow for the transient old and new input, reordered columns, indices,
+    /// decoded keys and hidden columns. The incoming batch is already charged.
+    fn full(&self, ctx: &Ctx, input: &Buffer, incoming: usize) -> bool {
+        let len = input.table.len.saturating_add(incoming);
+        if len == 0 {
+            return false;
+        }
+        let width = input.table.width().max(1) as u64;
+        let paid = input.charge.bytes();
+        let capacity = if input.table.cols.iter().any(|c| c.capacity() < len) {
+            len.checked_next_power_of_two().unwrap_or(len)
+        } else {
+            len
+        };
+        let data = (capacity as u64).saturating_mul(width * 8).max(paid);
+        let peak = data
             .saturating_mul(3)
+            .saturating_add(1024)
+            .saturating_add((len as u64).saturating_mul(
+                32 + 24 * self.hidden.len() as u64 + 160 * self.key_count() as u64,
+            ));
+        let room = ctx.memory_room().saturating_add(paid);
+        let spill_room = room
+            .saturating_sub(self.writer_bytes())
+            .saturating_sub(self.run_bytes());
+        // Keep the in-memory path until the input outgrows its share.
+        // Affording one writer says nothing about the next run or its keys.
+        // Once spilled, every remaining row must go through a writer.
+        let available = if self.spilled() {
+            spill_room
+        } else {
+            spill_room.max(room / 2)
+        };
+        data > 256 << 20 || peak >= self.threshold.min(available)
+    }
+
+    fn raw_scratch_bytes(bytes: u64, rows: usize) -> u64 {
+        bytes
+            .saturating_mul(2)
+            .saturating_add(rows as u64 * 24 + 1024)
+    }
+
+    fn writer_bytes(&self) -> u64 {
+        self.frame_writer_bytes(self.frame_rows)
+    }
+
+    fn frame_writer_bytes(&self, rows: usize) -> u64 {
+        // The column slices of the sorted piece and its current chunk coexist.
+        self.query
+            .frame_writer_bytes(self.columns.len(), rows)
             .saturating_add(
-                rows.saturating_mul(
-                    32 + 24 * self.hidden.len() as u64 + 160 * self.key_count() as u64,
-                ),
+                (self.columns.len() as u64).saturating_mul(2 * size_of::<&[Id]>() as u64),
             )
+    }
+
+    fn run_bytes(&self) -> u64 {
+        // Include the Arc header and capacity for run handles during Vec growth.
+        let handles = size_of::<SpillRun>() + 2 * size_of::<usize>() + 4 * size_of::<Run>();
+        handles as u64 + self.query.file_key_bytes()
     }
 
     /// The bytes a decoded row of a run takes in the merge, with its key values.
     fn row_bytes(&self) -> u64 {
-        self.columns.len() as u64 * 8 + self.key_count() as u64 * 64 + 8
-    }
-
-    /// Whether `input` should be written as a run now.
-    pub(super) fn full(&self, input: &Buffer) -> bool {
-        self.footprint(input) >= self.threshold
+        // Every head keeps the SortKey slots as well as their variable payloads.
+        // Head::load admits the actual payload, including values larger than this
+        // estimate. Raw ID comparisons need neither slots nor decoded values.
+        let keys = match &self.keys {
+            Keys::Raw(_) => 0,
+            Keys::Values { keys, .. } => keys.len() as u64 * (size_of::<SortKey>() as u64 + 64),
+        };
+        self.columns.len() as u64 * 8 + keys + 8
     }
 
     /// Sort `input` and write it as runs. The rows are sorted in pieces that the room
@@ -220,12 +275,19 @@ impl External {
         }
         charge.resize(capacity_bytes(&table))?;
         let per_row = (self.columns.len() as u64 * 24 + 32 + 160 * self.key_count() as u64).max(1);
-        let mut piece = usize::try_from(ctx.memory_room() / 2 / per_row)
-            .unwrap_or(usize::MAX)
-            .clamp(MIN_PIECE_ROWS, table.len.max(MIN_PIECE_ROWS));
+        let mut piece = usize::MAX;
         let mut at = 0;
         while at < table.len {
-            let n = piece.min(table.len - at);
+            // Earlier pieces may have grown the value cache or retained run handles.
+            let fit = usize::try_from(
+                ctx.memory_room()
+                    .saturating_sub(self.writer_bytes())
+                    .saturating_sub(self.run_bytes())
+                    / 2
+                    / per_row,
+            )
+            .unwrap_or(usize::MAX);
+            let n = piece.min(fit.max(MIN_PIECE_ROWS)).min(table.len - at);
             match self.sort_piece(ctx, &table, at..at + n, &mut report) {
                 Ok(()) => at += n,
                 Err(error)
@@ -257,12 +319,23 @@ impl External {
         }
         piece.table.len = n;
         piece.reconcile()?;
-        let Buffer {
-            table: piece,
-            charge,
-        } = piece;
-        // The in-memory sort charges its own index, copy and key values.
-        let sorted = exec::apply_blocking(ctx, &self.sort, piece, report)?;
+        // Sorting and encoding are separate peaks. The charged input, pending
+        // batch and sorted piece stay live, but the writer never needs the
+        // sort's indices, reordered copies or decoded keys.
+        let mut raw = matches!(self.keys, Keys::Raw(_))
+            .then(|| ctx.charge(Self::raw_scratch_bytes(piece.charge.bytes(), n)))
+            .transpose()?;
+        piece.table = exec::apply_blocking(ctx, &self.sort, piece.table, report)?;
+        // Raw Sort can add order metadata. Keep that part of its credit.
+        piece
+            .charge
+            .resize_with(capacity_bytes(&piece.table), &mut raw)?;
+        drop(raw);
+
+        let sorted = &piece.table;
+        let frame_rows = self.frame_rows.min(sorted.len);
+        let credit = OwnedCharge::new(ctx, self.run_bytes())?;
+        let _writer = ctx.charge(self.frame_writer_bytes(frame_rows))?;
         let columns: Vec<&[Id]> = self
             .columns
             .iter()
@@ -272,7 +345,7 @@ impl External {
             })
             .collect();
         let mut writer = self.query.create(SpillKind::SortRun, self.columns.len())?;
-        writer.set_frame_rows(self.frame_rows);
+        writer.set_frame_rows(frame_rows);
         let mut at = 0;
         while at < sorted.len {
             ctx.check()?;
@@ -282,46 +355,151 @@ impl External {
             at += n;
         }
         let run = writer.finish()?;
+        self.runs
+            .try_reserve(1)
+            .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
         self.written = self.written.saturating_add(run.bytes());
         self.run_count += 1;
-        self.runs.push(Arc::new(run));
-        drop(charge);
+        self.runs.push(Run {
+            file: Arc::new(run),
+            _credit: credit,
+        });
         Ok(())
+    }
+
+    /// A compact raw frame saves repeated spill headers. Allow for both
+    /// writing it now and reading a group of such frames on the next pass
+    /// alongside a writer using the original short frame size.
+    fn merge_frame_rows(&self, ctx: &Ctx, group: &[Run], original: usize, fan_in: usize) -> usize {
+        let largest = group
+            .iter()
+            .map(|run| run.file.max_frame_rows())
+            .max()
+            .expect("a merge group has at least two runs")
+            .clamp(1, self.frame_rows);
+        // Decoded ORDER BY payloads have no fixed bound per row.
+        if !matches!(self.keys, Keys::Raw(_)) {
+            return largest;
+        }
+        let short = largest.min(original);
+        if short == self.frame_rows {
+            return short;
+        }
+        let width = self.columns.len();
+        let output = |rows| {
+            self.frame_writer_bytes(rows)
+                .saturating_add(crate::sparql::ctx::table_bytes(rows, width))
+                .saturating_add(width as u64 * 40 + 128)
+        };
+        let head = |rows: usize, payload: u64| {
+            payload
+                .saturating_add(width as u64 * size_of::<Vec<Id>>() as u64 + 256)
+                .saturating_add((rows as u64).saturating_mul(width as u64 * 8))
+        };
+        let mut rows = 0u64;
+        let mut now = Merger::structure_bytes(group.len()).saturating_add(largest as u64 * 8);
+        for run in group {
+            rows = rows.saturating_add(run.file.rows());
+            let n = run.file.max_frame_rows();
+            let bytes = run
+                .file
+                .bytes()
+                .min(self.query.frame_payload_bytes(width, n));
+            now = now.saturating_add(head(n, bytes));
+        }
+        let compact = rows.min(self.frame_rows as u64) as usize;
+        // Bound every future head by the largest frame we could be
+        // introducing. One reader at a time needs a temporary decode
+        // column alongside the IDs and retained compressed payloads.
+        let bound = compact.max(original);
+        let payload = self.query.frame_payload_bytes(width, bound);
+        let later = output(original)
+            .saturating_add(Merger::structure_bytes(fan_in))
+            .saturating_add(head(bound, payload).saturating_mul(fan_in as u64))
+            .saturating_add(bound as u64 * 8);
+        let room = ctx.memory_room();
+        if later <= room && now.saturating_add(output(compact)) <= room {
+            compact
+        } else {
+            short
+        }
     }
 
     /// Merge the runs down to [`FAN_IN`] or to what memory holds, then start the
     /// final merge.
     pub(super) fn finish(&mut self, ctx: &Arc<Ctx>) -> Result<()> {
+        // On a failed pass drop every remaining input and partial output.
+        let mut runs = std::mem::take(&mut self.runs);
+        // A compact output must not raise the minimum writer size on
+        // later passes. Remember the largest frame before any coalescing.
+        let mut original = 1;
+        for chunk in runs.chunks(1024) {
+            ctx.check()?;
+            for run in chunk {
+                original = original.max(run.file.max_frame_rows());
+            }
+            if original >= self.frame_rows {
+                break;
+            }
+        }
         let frame = (self.frame_rows as u64)
             .saturating_mul(self.row_bytes())
             .saturating_add(4096);
-        let fan_in = ((ctx.memory_room() / 2) / frame.max(1)).clamp(2, FAN_IN as u64) as usize;
-        while self.runs.len() > fan_in {
+        loop {
             ctx.check()?;
-            let group: Vec<Arc<SpillRun>> = self.runs.drain(..fan_in).collect();
-            let mut merger = Merger::new(ctx, group, &self.keys, self.columns.len())?;
-            let mut writer = self.query.create(SpillKind::SortRun, self.columns.len())?;
-            writer.set_frame_rows(self.frame_rows);
-            let mut out: Vec<Vec<Id>> = vec![Vec::new(); self.columns.len()];
-            loop {
-                for c in &mut out {
-                    c.clear();
-                }
-                let n = merger.next(ctx, &self.keys, &mut out, self.frame_rows)?;
-                if n == 0 {
-                    break;
-                }
-                let part: Vec<&[Id]> = out.iter().map(|c| c.as_slice()).collect();
-                writer.write(&part, n)?;
+            let room = ctx
+                .memory_room()
+                .saturating_sub(self.writer_bytes())
+                .saturating_sub(self.run_bytes());
+            let fan_in = ((room / 2) / frame).clamp(2, FAN_IN as u64) as usize;
+            if runs.len() <= fan_in {
+                break;
             }
-            drop(merger);
-            let run = writer.finish()?;
-            self.written = self.written.saturating_add(run.bytes());
+            // Merge adjacent chronological ranges in passes. Repeatedly merging
+            // the first range with new runs would rewrite the same prefix.
+            // The old vector remains allocated as input credits drop, and
+            // the new vector starts empty before its output credits arrive.
+            let outputs = runs.len().div_ceil(fan_in);
+            let _handles = ctx.charge(
+                runs.capacity()
+                    .saturating_add(outputs)
+                    .saturating_mul(size_of::<Run>()) as u64,
+            )?;
+            let mut old = std::mem::take(&mut runs).into_iter();
+            runs.try_reserve_exact(outputs)
+                .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+            while old.len() > 1 {
+                let group: Vec<_> = old.by_ref().take(fan_in).collect();
+                let credit = OwnedCharge::new(ctx, self.run_bytes())?;
+                let short = group
+                    .iter()
+                    .map(|r| usize::from(r.file.source_frame_rows))
+                    .max()
+                    .expect("nonempty merge group");
+                let frame_rows = self.merge_frame_rows(ctx, &group, original, fan_in);
+                let _writer = ctx.charge(self.frame_writer_bytes(frame_rows))?;
+                let mut out = Buffer::new(ctx, &self.columns, frame_rows)?;
+                let mut merger = Merger::new(ctx, group, &self.keys, self.columns.len())?;
+                let mut writer = self.query.create(SpillKind::SortRun, self.columns.len())?;
+                merger.write(
+                    ctx,
+                    &self.keys,
+                    &mut out.table.cols,
+                    &mut writer,
+                    short,
+                    frame_rows,
+                )?;
+                let mut run = writer.finish()?;
+                run.source_frame_rows = short as u16;
+                self.written = self.written.saturating_add(run.bytes());
+                runs.push(Run {
+                    file: Arc::new(run),
+                    _credit: credit,
+                });
+            }
+            runs.extend(old);
             self.passes += 1;
-            // The merged runs held the earliest input, so the new run goes first.
-            self.runs.insert(0, Arc::new(run));
         }
-        let runs = std::mem::take(&mut self.runs);
         self.merge = Some(Merger::new(ctx, runs, &self.keys, self.columns.len())?);
         self.passes += 1;
         Ok(())
@@ -336,23 +514,27 @@ impl External {
 
     /// The next sorted rows of the input's columns, at most `cap`.
     pub(super) fn next(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {
-        let merger = self.merge.as_mut().expect("a started merge");
-        // The merged rows are copied once more into the batch, so a batch takes at most
-        // a quarter of the room left (item 85).
-        let row = self.columns.len() as u64 * 8 + 8;
+        // On EOF or error the readers and file credits can drop immediately.
+        let Some(mut merger) = self.merge.take() else {
+            return Ok(None);
+        };
+        if merger.heap.is_empty() {
+            return Ok(None);
+        }
+        // Merge directly into the admitted result. Hidden keys stay in the heads.
+        let row = self.width as u64 * 8 + 8;
         let fit = usize::try_from(ctx.memory_room() / 4 / row).unwrap_or(usize::MAX);
-        let cap = cap.min(fit.max(MIN_FRAME_ROWS));
-        let mut out: Vec<Vec<Id>> = vec![Vec::new(); self.columns.len()];
-        let n = merger.next(ctx, &self.keys, &mut out, cap)?;
+        let cap = cap.min(fit.max(1));
+        let mut buffer = Buffer::new(ctx, &self.columns[..self.width], cap)?;
+        let n = merger.next(ctx, &self.keys, &mut buffer.table.cols, cap)?;
         if n == 0 {
             return Ok(None);
         }
-        let mut buffer = Buffer::new(ctx, &self.columns[..self.width], n)?;
-        for (to, from) in buffer.table.cols.iter_mut().zip(&out) {
-            to.extend_from_slice(from);
-        }
         buffer.table.len = n;
         buffer.reconcile()?;
+        if !merger.heap.is_empty() {
+            self.merge = Some(merger);
+        }
         Ok(Some(buffer))
     }
 }
@@ -546,7 +728,8 @@ impl Head {
 struct Merger {
     heads: Vec<Head>,
     heap: Vec<usize>,
-    _runs: Vec<Arc<SpillRun>>,
+    runs: Vec<Run>,
+    _structure: OwnedCharge,
 }
 
 fn compare(keys: &Keys, a: &Head, b: &Head) -> Ordering {
@@ -574,29 +757,130 @@ fn compare(keys: &Keys, a: &Head, b: &Head) -> Ordering {
 }
 
 impl Merger {
-    fn new(ctx: &Arc<Ctx>, runs: Vec<Arc<SpillRun>>, keys: &Keys, width: usize) -> Result<Self> {
-        let mut heads = Vec::with_capacity(runs.len());
-        for run in &runs {
+    fn structure_bytes(n: usize) -> u64 {
+        (n * (size_of::<Head>() + size_of::<usize>() + size_of::<Run>())) as u64
+    }
+
+    fn new(ctx: &Arc<Ctx>, runs: Vec<Run>, keys: &Keys, width: usize) -> Result<Self> {
+        let structure = OwnedCharge::new(ctx, Self::structure_bytes(runs.len()))?;
+        let mut merger = Merger {
+            heads: Vec::with_capacity(runs.len()),
+            heap: Vec::with_capacity(runs.len()),
+            runs,
+            _structure: structure,
+        };
+        merger.rewind(ctx, keys, width)?;
+        Ok(merger)
+    }
+
+    fn rewind(&mut self, ctx: &Arc<Ctx>, keys: &Keys, width: usize) -> Result<()> {
+        self.heads.clear();
+        self.heap.clear();
+        for run in &self.runs {
             let mut head = Head {
-                reader: run.reader()?,
-                columns: Vec::with_capacity(width),
+                reader: run.file.reader()?,
+                columns: Vec::new(),
                 keys: Vec::new(),
                 at: 0,
                 len: 0,
                 _charge: None,
             };
-            head.load(ctx, keys)?;
-            heads.push(head);
+            if head.load(ctx, keys)? {
+                debug_assert_eq!(head.columns.len(), width);
+                self.heap.push(self.heads.len());
+            }
+            self.heads.push(head);
         }
-        let mut merger = Merger {
-            heap: (0..heads.len()).filter(|&i| heads[i].len > 0).collect(),
-            heads,
-            _runs: runs,
+        for i in (0..self.heap.len() / 2).rev() {
+            self.sift_down(keys, i);
+        }
+        Ok(())
+    }
+
+    /// When a short frame crosses an output buffer boundary, compare the
+    /// two layouts over the entire stream. Retain just the unfinished
+    /// suffix, then rewind the same admitted raw heads for the write.
+    fn measure_frames(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        keys: &Keys,
+        cols: &mut [Vec<Id>],
+        writer: &mut SpillWriter,
+        short: usize,
+        cap: usize,
+    ) -> Result<usize> {
+        debug_assert!(matches!(keys, Keys::Raw(_)));
+        let mut start = [0, 0];
+        let mut bytes = [0u64; 2];
+        let mut buffered = 0;
+        while !self.heap.is_empty() {
+            buffered += self.next(ctx, keys, cols, cap - buffered)?;
+            for (i, limit) in [short, cap].into_iter().enumerate() {
+                while start[i] < buffered && (buffered - start[i] >= limit || self.heap.is_empty())
+                {
+                    ctx.check()?;
+                    let end = buffered.min(start[i] + limit);
+                    bytes[i] = bytes[i].saturating_add(writer.frame_bytes(cols, start[i]..end));
+                    start[i] = end;
+                }
+            }
+            let done = start[0].min(start[1]);
+            for col in &mut *cols {
+                col.drain(..done);
+            }
+            buffered -= done;
+            start[0] -= done;
+            start[1] -= done;
+        }
+        self.rewind(ctx, keys, cols.len())?;
+        Ok(if bytes[0] <= bytes[1] { short } else { cap })
+    }
+
+    fn write(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        keys: &Keys,
+        cols: &mut [Vec<Id>],
+        writer: &mut SpillWriter,
+        short: usize,
+        cap: usize,
+    ) -> Result<()> {
+        let compare = short < cap && matches!(keys, Keys::Raw(_));
+        let crosses = compare
+            && !cap.is_multiple_of(short)
+            && self
+                .runs
+                .iter()
+                .fold(0u64, |n, r| n.saturating_add(r.file.rows()))
+                > cap as u64;
+        let rows = if crosses {
+            self.measure_frames(ctx, keys, cols, writer, short, cap)?
+        } else {
+            cap
         };
-        for i in (0..merger.heap.len() / 2).rev() {
-            merger.sift_down(keys, i);
+        while !self.heap.is_empty() {
+            let n = self.next(ctx, keys, cols, rows)?;
+            // Aligned layouts and single-buffer groups need no extra
+            // read. Choose independently at each common boundary.
+            let mut frame = rows;
+            if compare && !crosses && n > short {
+                let mut split = 0u64;
+                for at in (0..n).step_by(short) {
+                    ctx.check()?;
+                    split = split.saturating_add(writer.frame_bytes(cols, at..n.min(at + short)));
+                }
+                if split <= writer.frame_bytes(cols, 0..n) {
+                    frame = short;
+                }
+            }
+            let part: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+            writer.set_frame_rows(frame);
+            writer.write(&part, n)?;
+            for col in &mut *cols {
+                col.clear();
+            }
         }
-        Ok(merger)
+        Ok(())
     }
 
     fn less(&self, keys: &Keys, a: usize, b: usize) -> bool {
@@ -683,32 +967,28 @@ pub(super) fn load(
     input.set_order(&child.order)?;
     external.start(ctx);
     while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
-        match merge::append(ctx, &mut input, &batch.table, 0..batch.table.len) {
-            Ok(()) => {}
-            // A charge that fails for want of memory writes what the buffer holds and
-            // starts a new one.
-            Err(error) if is_memory_refusal(&error) && !input.table.is_empty() => {
+        if external.full(ctx, &input, batch.table.len) {
+            if !input.table.is_empty() {
                 let full = std::mem::replace(&mut input, Buffer::new(ctx, &child.vars, 0)?);
-                // Later runs aim lower, since something else holds the memory.
-                external.threshold = (external.threshold / 2).max(MIN_RUN_BYTES);
                 external.write_run(ctx, full)?;
-                merge::append(ctx, &mut input, &batch.table, 0..batch.table.len)?;
             }
-            // With nothing buffered, the batch itself, which its charge already holds,
-            // becomes a run (item 85).
-            Err(error) if is_memory_refusal(&error) && ctx.spill.is_some() => {
-                external.threshold = (external.threshold / 2).max(MIN_RUN_BYTES);
+            if external.full(ctx, &input, batch.table.len) {
+                // Keep the batch's existing credit and split it in write_run.
                 external.write_run(ctx, batch)?;
                 continue;
             }
-            Err(error) => return Err(error),
         }
-        if external.full(&input) {
+        if let Err(error) = merge::append(ctx, &mut input, &batch.table, 0..batch.table.len) {
+            if !is_memory_refusal(&error) || ctx.check_memory_failure().is_err() {
+                return Err(error);
+            }
             let full = std::mem::replace(&mut input, Buffer::new(ctx, &child.vars, 0)?);
             external.write_run(ctx, full)?;
+            external.write_run(ctx, batch)?;
         }
     }
-    if !external.spilled() {
+    // A child or another query may have consumed room since the last append.
+    if !external.spilled() && !external.full(ctx, &input, 0) {
         return Ok(Some(input));
     }
     external.write_run(ctx, input)?;
@@ -722,6 +1002,591 @@ mod head_reload_tests {
     use crate::error::Error;
     use crate::spill::{Spill, SpillOptions};
     use crate::store::{Store, StoreOptions};
+
+    fn sort_context(dir: &std::path::Path, encrypted: bool) -> (Arc<Spill>, Arc<Ctx>) {
+        sort_context_with_limit(dir, encrypted, None)
+    }
+
+    fn sort_context_with_limit(
+        dir: &std::path::Path,
+        encrypted: bool,
+        limit: Option<u64>,
+    ) -> (Arc<Spill>, Arc<Ctx>) {
+        let spill = Spill::open(&SpillOptions {
+            dir: dir.to_path_buf(),
+            max_bytes: 64 << 20,
+            query_bytes: 64 << 20,
+            min_free_bytes: 0,
+            encrypted,
+        })
+        .unwrap();
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 128 << 10;
+        ctx.spill = Some(Arc::new(spill.query(limit)));
+        ctx.enable_cursor_accounting().unwrap();
+        (spill, ctx.into_shared())
+    }
+
+    #[test]
+    fn small_sort_stays_in_memory_when_a_writer_cannot_fit() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+
+        for (encrypted, batch_rows, room, order_by) in [
+            (false, 2, 14_000, false),
+            (true, 2, 14_000, false),
+            (false, 1, 14_000, false),
+            (true, 1, 14_000, false),
+            (false, 1, 16_000, false),
+            // A copied piece can fit beside the full writer even when
+            // ORDER BY's decoded key and scratch cannot.
+            (false, 1, 16_000, true),
+            (true, 1, 16_000, true),
+            (false, 1, 8_000, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), encrypted);
+            let vars = vec![ctx.var("v")];
+            let mut table = Table::new(vars.clone());
+            table.push_row(&[Id::bnode(2)]);
+            table.push_row(&[Id::bnode(1)]);
+            let values = Node::leaf(Kind::Values(table), vars.clone(), 2.0, String::new());
+            let kind = if order_by {
+                Kind::OrderBy {
+                    keys: vec![(Expr::Var(vars[0]), true)],
+                    limit: None,
+                }
+            } else {
+                Kind::Sort(vars)
+            };
+            let node = Node::unary(kind, values, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let hold = ctx.charge(ctx.memory_room() - room).unwrap();
+            let options = CursorOptions {
+                batch_rows,
+                ..Default::default()
+            };
+            let mut ids = Vec::new();
+            while let Some(batch) = sort.next(&ctx, &options, 2).unwrap() {
+                ids.extend_from_slice(&batch.table.cols[0]);
+            }
+            assert_eq!(ids, [Id::bnode(1), Id::bnode(2)]);
+            assert_eq!(ctx.spill.as_ref().unwrap().files(), 0);
+            assert_eq!(spill.reserved_bytes(), 0);
+            drop(sort);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn first_spill_preserves_room_for_the_next_batch() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+
+        for (rows, batch_rows, room, files) in [
+            // The rounded 18-row buffer has an estimated peak of 8272.
+            // At equality it becomes one short run at EOF.
+            (18, 9, 16_544, 1),
+            (18, 9, 16_546, 0),
+            // The old first and second direct writes needed 25152 and
+            // 25432 bytes. Neither should decide whether to spill.
+            (18, 9, 25_151, 0),
+            (18, 9, 25_152, 0),
+            (18, 9, 25_200, 0),
+            (18, 9, 25_431, 0),
+            (18, 9, 25_432, 0),
+            (18, 1, 25_200, 0),
+            (18, 3, 25_200, 0),
+            (18, 18, 25_200, 0),
+            // Crossing 32 rows grows the buffer. The first run must fit
+            // alongside both the rounded prefix and the pending batch.
+            (19, 19, 27_472, 0),
+            (32, 19, 27_472, 0),
+            (33, 19, 27_472, 2),
+            (38, 19, 27_271, 2),
+            (38, 19, 27_272, 2),
+            (38, 19, 27_472, 2),
+            // The 32-row prefix merges with a 16-row run. At 96 rows
+            // the next pass merges 48 and 32 rows before the final merge.
+            (64, 16, 27_530, 4),
+            (96, 16, 27_530, 8),
+            // Fifteen initial runs need three intermediate passes.
+            (256, 16, 27_530, 28),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), false);
+            let vars = ["key", "a", "b", "c"].map(|name| ctx.var(name)).to_vec();
+            let top = u64::max(100, rows);
+            let row = |key: u64| [key, 100 + key, top - key, key * 2].map(Id::bnode);
+            let mut table = Table::new(vars.clone());
+            for i in 0..rows {
+                table.push_row(&row(1 + i * 17 % rows));
+            }
+            let key = vars[0];
+            let values = Node::leaf(Kind::Values(table), vars, rows as f64, String::new());
+            let node = Node::unary(Kind::Sort(vec![key]), values, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let hold = ctx.charge(ctx.memory_room() - room).unwrap();
+            let before_pull = ctx.live_bytes();
+            let options = CursorOptions {
+                batch_rows,
+                ..Default::default()
+            };
+            let mut seen = 0;
+            while let Some(batch) = sort.next(&ctx, &options, options.batch_rows).unwrap() {
+                for i in 0..batch.table.len {
+                    seen += 1;
+                    assert_eq!(batch.table.row(i), row(seen));
+                }
+            }
+            assert_eq!(seen, rows);
+            assert_eq!(
+                ctx.spill.as_ref().unwrap().files(),
+                files,
+                "{rows} rows, batch {batch_rows}, room {room}"
+            );
+            assert_eq!(spill.reserved_bytes(), 0);
+            if files > 0 {
+                assert_eq!(ctx.live_bytes(), before_pull);
+            }
+            drop(sort);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn raw_merge_keeps_the_smaller_encoding_across_frame_boundaries() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+
+        // Both layouts need two frames. Restarting the delta stream on
+        // the value change is cheaper, whether it occurs at 40 or 64.
+        for (zeros, plain_peak) in [(40, 728), (64, 736)] {
+            for encrypted in [false, true] {
+                let peak = plain_peak + if encrypted { 5 * 16 } else { 0 };
+                for limit in [750, peak, peak - 1, 780] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let (spill, ctx) = sort_context_with_limit(dir.path(), encrypted, Some(limit));
+                    let vars = ["key", "a", "b", "c"].map(|name| ctx.var(name)).to_vec();
+                    let mut table = Table::new(vars.clone());
+                    let row = |i: usize| {
+                        if i < zeros {
+                            [Id::UNDEF; 4]
+                        } else {
+                            [Id::bnode(0x0001_0203_0405_0607); 4]
+                        }
+                    };
+                    for i in 0..120 {
+                        table.push_row(&row(i));
+                    }
+                    let key = vars[0];
+                    let values = Node::leaf(Kind::Values(table), vars, 120.0, String::new());
+                    let node = Node::unary(Kind::Sort(vec![key]), values, String::new());
+                    let baseline = ctx.live_bytes();
+                    let mut sort =
+                        Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+                    let hold = ctx.charge(ctx.memory_room() - 40_000).unwrap();
+                    let before = ctx.live_bytes();
+                    let options = CursorOptions {
+                        batch_rows: 40,
+                        ..Default::default()
+                    };
+                    let query = ctx.spill.as_ref().unwrap();
+                    if limit < peak {
+                        assert!(matches!(
+                            sort.next(&ctx, &options, 40),
+                            Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Spill
+                                && b.limit == limit && b.requested == peak
+                        ));
+                    } else {
+                        let mut seen = 0;
+                        while let Some(batch) = sort.next(&ctx, &options, 40).unwrap() {
+                            for i in 0..batch.table.len {
+                                assert_eq!(batch.table.row(i), row(seen));
+                                seen += 1;
+                            }
+                        }
+                        assert_eq!(seen, 120);
+                        assert_eq!(query.written_bytes(), peak);
+                        assert_eq!(ctx.live_bytes(), before);
+                    }
+                    assert_eq!(query.files(), 4);
+                    assert_eq!(spill.reserved_bytes(), 0);
+                    drop(sort);
+                    drop(hold);
+                    assert_eq!(ctx.live_bytes(), baseline);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossing_raw_frames_keep_ties_and_release_input_credit() {
+        for fail_read in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), false);
+            let vars = ["key", "position", "a", "b"]
+                .map(|name| ctx.var(name))
+                .to_vec();
+            let node = Node::leaf(Kind::Sort(vec![vars[0]]), vars.clone(), 1.0, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort = External::new(&ctx, &node, &vars).unwrap();
+            sort.start(&ctx);
+            for run in 0..9 {
+                let mut batch = Buffer::new(&ctx, &vars, 40).unwrap();
+                for i in 0..40 {
+                    let pos = run * 40 + i;
+                    batch
+                        .table
+                        .push_row(&[pos % 3, pos, 360 - pos, 2 * pos].map(Id::bnode));
+                }
+                sort.write_run(&ctx, batch).unwrap();
+            }
+            let hold = ctx.charge(ctx.memory_room() - 40_000).unwrap();
+            if fail_read {
+                // The first two reads load the original heads. A bad
+                // frame during replay must abort the unfinished output.
+                spill.inject_fault(crate::spill::Fault::Read, 3);
+                assert!(matches!(sort.finish(&ctx), Err(Error::Corrupt(_))));
+                assert_eq!(sort.query.files(), 10);
+            } else {
+                sort.finish(&ctx).unwrap();
+                assert_eq!(sort.passes, 4);
+                assert_eq!(sort.query.files(), 16);
+                assert_eq!(sort.written, sort.query.written_bytes());
+                let mut expected = (0..3).flat_map(|key| (key..360).step_by(3));
+                while let Some(batch) = sort.next(&ctx, 7).unwrap() {
+                    for i in 0..batch.table.len {
+                        let pos = expected.next().unwrap();
+                        assert_eq!(
+                            batch.table.row(i),
+                            [pos % 3, pos, 360 - pos, 2 * pos].map(Id::bnode)
+                        );
+                    }
+                }
+                assert_eq!(expected.next(), None);
+            }
+            assert_eq!(spill.reserved_bytes(), 0);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn compact_intermediate_frames_fit_the_spill_budget() {
+        check_compact_merge(64, 550, 504, 596, 4);
+    }
+
+    #[test]
+    fn compact_intermediate_frames_fit_the_spill_budget_across_passes() {
+        check_compact_merge(96, 850, 752, 876, 8);
+    }
+
+    fn check_compact_merge(rows: usize, budget: u64, peak: u64, split: u64, files: u64) {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+
+        for (room, limit) in [
+            (30_000, budget),
+            (30_000, split),
+            (30_000, peak),
+            (30_000, peak - 1),
+            // Under simultaneous pressure the second pass can read
+            // compact inputs and revert to a shorter output writer.
+            (27_530, peak),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context_with_limit(dir.path(), false, Some(limit));
+            let vars = ["key", "a", "b", "c"].map(|name| ctx.var(name)).to_vec();
+            let mut table = Table::new(vars.clone());
+            let row = [Id::UNDEF; 4];
+            for _ in 0..rows {
+                table.push_row(&row);
+            }
+            let key = vars[0];
+            let values = Node::leaf(Kind::Values(table), vars, rows as f64, String::new());
+            let node = Node::unary(Kind::Sort(vec![key]), values, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let hold = ctx.charge(ctx.memory_room() - room).unwrap();
+            let before = ctx.live_bytes();
+            let options = CursorOptions {
+                batch_rows: 16,
+                ..Default::default()
+            };
+            let query = ctx.spill.as_ref().unwrap();
+            if limit < peak {
+                // The first compact output cannot coexist with all inputs.
+                assert!(matches!(
+                    sort.next(&ctx, &options, 16),
+                    Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Spill
+                        && b.limit == limit && b.requested == peak
+                ));
+                assert_eq!(query.files(), (rows / 16) as u64);
+            } else {
+                let mut seen = 0;
+                while let Some(batch) = sort.next(&ctx, &options, 16).unwrap() {
+                    for i in 0..batch.table.len {
+                        assert_eq!(batch.table.row(i), row);
+                        seen += 1;
+                    }
+                }
+                assert_eq!(seen, rows);
+                assert_eq!(query.files(), files);
+                assert_eq!(ctx.live_bytes(), before);
+            }
+            assert_eq!(spill.reserved_bytes(), 0);
+            drop(sort);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn order_by_keeps_ties_across_the_buffered_prefix_and_next_batch() {
+        use super::super::{CursorOptions, FallbackPolicy, Operator};
+        use crate::sparql::table::Table;
+
+        for encrypted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), encrypted);
+            let vars = vec![ctx.var("key"), ctx.var("position")];
+            let mut table = Table::new(vars.clone());
+            for i in 0..38 {
+                table.push_row(&[Id::bnode(i % 3), Id::bnode(i)]);
+            }
+            let kind = Kind::OrderBy {
+                keys: vec![(Expr::Var(vars[0]), false)],
+                limit: None,
+            };
+            let values = Node::leaf(Kind::Values(table), vars, 38.0, String::new());
+            let node = Node::unary(kind, values, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let hold = ctx.charge(ctx.memory_room() - 20_000).unwrap();
+            let options = CursorOptions {
+                batch_rows: 19,
+                ..Default::default()
+            };
+            let mut positions = Vec::new();
+            while let Some(batch) = sort.next(&ctx, &options, 5).unwrap() {
+                positions.extend_from_slice(&batch.table.cols[1]);
+            }
+            let expected: Vec<_> = (0..3)
+                .rev()
+                .flat_map(|key| (key..38).step_by(3))
+                .map(Id::bnode)
+                .collect();
+            assert_eq!(positions, expected);
+            assert_eq!(ctx.spill.as_ref().unwrap().files(), 2);
+            assert_eq!(spill.reserved_bytes(), 0);
+            drop(sort);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn intermediate_frames_keep_ties_across_passes() {
+        for encrypted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (spill, ctx) = sort_context(dir.path(), encrypted);
+            let vars = vec![ctx.var("key"), ctx.var("position")];
+            let kind = Kind::OrderBy {
+                keys: vec![(Expr::Var(vars[0]), true)],
+                limit: None,
+            };
+            let node = Node::leaf(kind, vars.clone(), 1.0, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort = External::new(&ctx, &node, &vars).unwrap();
+            sort.start(&ctx);
+            for run in 0..9 {
+                let mut batch = Buffer::new(&ctx, &vars, 16).unwrap();
+                for i in 0..16 {
+                    let pos = run * 16 + i;
+                    batch.table.push_row(&[Id::bnode(pos % 3), Id::bnode(pos)]);
+                }
+                sort.write_run(&ctx, batch).unwrap();
+            }
+            // Force pairs and carry the ninth run through three passes.
+            let hold = ctx.charge(ctx.memory_room() - 36_000).unwrap();
+            sort.finish(&ctx).unwrap();
+            assert_eq!(sort.passes, 4);
+            assert_eq!(sort.query.files(), 16);
+            assert_eq!(sort.written, sort.query.written_bytes());
+            let first = &sort.merge.as_ref().unwrap().runs[0].file;
+            assert_eq!(first.rows(), 128);
+            assert_eq!(first.max_frame_rows(), 16);
+            assert_eq!(first.frames(), 8);
+            let mut positions = Vec::new();
+            while let Some(batch) = sort.next(&ctx, 7).unwrap() {
+                positions.extend_from_slice(&batch.table.cols[1]);
+            }
+            let expected: Vec<_> = (0..3)
+                .flat_map(|key| (key..144).step_by(3))
+                .map(Id::bnode)
+                .collect();
+            assert_eq!(positions, expected);
+            assert_eq!(spill.reserved_bytes(), 0);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+    }
+
+    #[test]
+    fn intermediate_refusal_releases_completed_groups_and_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spill, ctx) = sort_context(dir.path(), false);
+        let vars = ["key", "a", "b", "c"].map(|name| ctx.var(name)).to_vec();
+        let node = Node::leaf(Kind::Sort(vec![vars[0]]), vars.clone(), 1.0, String::new());
+        let baseline = ctx.live_bytes();
+        let mut sort = External::new(&ctx, &node, &vars).unwrap();
+        sort.start(&ctx);
+        for rows in [8, 8, 64, 64] {
+            let mut batch = Buffer::new(&ctx, &vars, rows).unwrap();
+            for i in 0..rows {
+                batch.table.push_row(&[Id::bnode(i as u64); 4]);
+            }
+            sort.write_run(&ctx, batch).unwrap();
+        }
+        // The first pair fits. The second needs full frames and cannot
+        // load its heads alongside the writer and output table.
+        let hold = ctx.charge(ctx.memory_room() - 26_000).unwrap();
+        assert!(matches!(
+            sort.finish(&ctx),
+            Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
+        ));
+        assert_eq!(sort.query.files(), 5);
+        assert_eq!(spill.reserved_bytes(), 0);
+        drop(hold);
+        assert_eq!(ctx.live_bytes(), baseline);
+    }
+
+    #[test]
+    fn piece_writer_needs_the_sorted_piece_but_no_sort_scratch() {
+        for encrypted in [false, true] {
+            for rows in [1, 63, 64, 65] {
+                let dir = tempfile::tempdir().unwrap();
+                let (spill, ctx) = sort_context(dir.path(), encrypted);
+                let vars = vec![ctx.var("v")];
+                let node = Node::leaf(Kind::Sort(vars.clone()), vars.clone(), 1.0, String::new());
+                let baseline = ctx.live_bytes();
+                let mut sort = External::new(&ctx, &node, &vars).unwrap();
+                sort.start(&ctx);
+                let mut batch = Buffer::new(&ctx, &vars, rows).unwrap();
+                for i in (0..rows).rev() {
+                    batch.table.push_row(&[Id::bnode(i as u64)]);
+                }
+                batch.reconcile().unwrap();
+                // The sorted copy also owns one order variable.
+                let need = sort.query.frame_writer_bytes(1, rows.min(sort.frame_rows))
+                    + 2 * size_of::<&[Id]>() as u64
+                    + sort.run_bytes()
+                    + batch.charge.bytes()
+                    + size_of::<VarId>() as u64;
+                let hold = ctx.charge(ctx.memory_room() - (need - 1)).unwrap();
+                let before = ctx.live_bytes();
+                assert!(matches!(
+                    sort.sort_piece(&ctx, &batch.table, 0..rows, &mut Report::default()),
+                    Err(Error::BudgetExceeded(_))
+                ));
+                assert_eq!(ctx.live_bytes(), before);
+                assert_eq!(sort.query.files(), 0);
+                assert_eq!(spill.reserved_bytes(), 0);
+                hold.resize(hold.bytes() - 1).unwrap();
+                sort.write_run(&ctx, batch).unwrap();
+                assert_eq!(sort.query.files(), 1);
+                assert_eq!(ctx.live_bytes(), baseline + hold.bytes() + sort.run_bytes());
+                drop(sort);
+                drop(hold);
+                assert_eq!(ctx.live_bytes(), baseline);
+                assert_eq!(spill.reserved_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_writer_admission_covers_codec_and_each_live_file_key() {
+        let mut plain = None;
+        for encrypted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let spill = Spill::open(&SpillOptions {
+                dir: dir.path().to_path_buf(),
+                max_bytes: 64 << 20,
+                query_bytes: 64 << 20,
+                min_free_bytes: 0,
+                encrypted,
+            })
+            .unwrap();
+            let store = Store::in_memory(StoreOptions::default());
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.mem_limit = 128 << 10;
+            ctx.spill = Some(Arc::new(spill.query(None)));
+            ctx.enable_cursor_accounting().unwrap();
+            let ctx = ctx.into_shared();
+            let vars = vec![ctx.var("v")];
+            let node = Node::leaf(Kind::Sort(vars.clone()), vars.clone(), 1.0, String::new());
+            let baseline = ctx.live_bytes();
+            let mut sort = External::new(&ctx, &node, &vars).unwrap();
+            sort.start(&ctx);
+            assert_eq!(sort.frame_rows, 64);
+            let batch = || {
+                let mut batch = Buffer::new(&ctx, &vars, 64).unwrap();
+                for i in 0..64 {
+                    batch.table.push_row(&[Id::vocab(i * 123_457)]);
+                }
+                batch
+            };
+
+            // The old 8512-byte writer allowance fits here alongside the raw sort.
+            // The LZ4 table alone takes 8192 bytes, before any frame buffers.
+            let input = batch();
+            let hold = ctx.charge(ctx.memory_room() - 14_000).unwrap();
+            assert!(matches!(
+                sort.write_run(&ctx, input),
+                Err(Error::BudgetExceeded(_))
+            ));
+            assert_eq!(sort.query.files(), 0);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+
+            sort.write_run(&ctx, batch()).unwrap();
+            let per_run = ctx.live_bytes() - baseline;
+            if let Some(plain) = plain {
+                assert!(per_run >= plain + 584, "each AES-GCM context stays live");
+                let hold = ctx.charge(ctx.memory_room() - plain).unwrap();
+                assert!(matches!(
+                    OwnedCharge::new(&ctx, sort.run_bytes()),
+                    Err(Error::BudgetExceeded(_))
+                ));
+                drop(hold);
+                assert_eq!(ctx.live_bytes(), baseline + per_run);
+            } else {
+                plain = Some(per_run);
+            }
+            for n in 2..=4 {
+                sort.write_run(&ctx, batch()).unwrap();
+                assert_eq!(ctx.live_bytes(), baseline + n * per_run);
+            }
+            sort.finish(&ctx).unwrap();
+            let mut rows = 0;
+            while let Some(batch) = sort.next(&ctx, 64).unwrap() {
+                rows += batch.table.len;
+            }
+            assert_eq!(rows, 4 * 64);
+            assert_eq!(ctx.live_bytes(), baseline);
+            assert_eq!(spill.reserved_bytes(), 0);
+        }
+    }
 
     #[test]
     fn raw_head_refuses_wide_frame_before_allocating() {
@@ -960,7 +1825,15 @@ fn spill_merge_head_admits_wide_order_keys_incrementally() {
         vars: vec![var],
     };
     assert!(matches!(
-        Merger::new(&ctx, vec![run], &keys, 1),
+        Merger::new(
+            &ctx,
+            vec![Run {
+                file: run,
+                _credit: OwnedCharge::new(&ctx, 0).unwrap()
+            }],
+            &keys,
+            1
+        ),
         Err(crate::error::Error::BudgetExceeded(_))
     ));
     assert!(ctx.mem_peak() >= 640 << 10, "peak {}", ctx.mem_peak());
@@ -1075,12 +1948,94 @@ fn assert_spill_merge_keeps_geometry_key(column_key: bool) {
     let evaluator = ctx.nvars() as u64 * 16 + 128;
     let setup = ctx.live_bytes();
     // The first head is already live when the second head evaluates its WKT.
-    ctx.mem_limit = setup + frame_bytes + evaluator + payload + geometry_bytes;
+    ctx.mem_limit =
+        setup + frame_bytes + evaluator + payload + geometry_bytes + Merger::structure_bytes(2);
     assert!(ctx.reservation_step() < geometry_bytes);
     let ctx = ctx.into_shared();
+    let runs = runs
+        .into_iter()
+        .map(|file| Run {
+            file,
+            _credit: OwnedCharge::new(&ctx, 0).unwrap(),
+        })
+        .collect();
     let mut merge = Merger::new(&ctx, runs, &keys, 2).unwrap();
     let mut out = [Vec::new(), Vec::new()];
     assert_eq!(merge.next(&ctx, &keys, &mut out, 3).unwrap(), 3);
     assert_eq!(out[0], [first, competing, geometry_row]);
+    drop(merge);
     assert_eq!(ctx.live_bytes(), setup + geometry_bytes);
+}
+
+#[test]
+fn wide_runs_keep_stable_ties_and_refuse_unaffordable_merge_scratch() {
+    use crate::spill::{Spill, SpillOptions};
+    use crate::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let spill = Spill::open(&SpillOptions {
+        dir: dir.path().to_path_buf(),
+        max_bytes: 64 << 20,
+        query_bytes: 64 << 20,
+        min_free_bytes: 0,
+        encrypted: true,
+    })
+    .unwrap();
+    let store = Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 512 << 10;
+    ctx.spill = Some(Arc::new(spill.query(None)));
+    ctx.enable_cursor_accounting().unwrap();
+    let ctx = ctx.into_shared();
+    let vars: Vec<_> = (0..10).map(|i| ctx.var(&format!("v{i}"))).collect();
+    let node = Node::leaf(
+        Kind::OrderBy {
+            keys: vec![(Expr::Var(vars[0]), true)],
+            limit: None,
+        },
+        vars.clone(),
+        1.0,
+        String::new(),
+    );
+    let baseline = ctx.live_bytes();
+    for refuse in [false, true] {
+        let mut sort = External::new(&ctx, &node, &vars).unwrap();
+        sort.start(&ctx);
+        let mut expected = Vec::new();
+        for run in 0..20 {
+            let mut batch = Buffer::new(&ctx, &vars, 512).unwrap();
+            for i in 0..512 {
+                let id = run * 512 + i;
+                let mut row = [Id::from_i64(id).unwrap(); 10];
+                row[0] = Id::from_i64(1950 + (id * 37 % 11)).unwrap();
+                if id % 3 == 0 {
+                    row[9] = Id::UNDEF;
+                }
+                batch.table.push_row(&row);
+                expected.push(row);
+            }
+            sort.write_run(&ctx, batch).unwrap();
+        }
+        if refuse {
+            let _hold = ctx.charge(ctx.memory_room() - 1024).unwrap();
+            assert!(
+                matches!(sort.finish(&ctx), Err(crate::Error::BudgetExceeded(b))
+                if b.kind == crate::BudgetKind::Memory)
+            );
+        } else {
+            sort.finish(&ctx).unwrap();
+            assert!(sort.passes > 1);
+            expected.sort_by_key(|r| r[0]);
+            let mut at = 0;
+            while let Some(batch) = sort.next(&ctx, 137).unwrap() {
+                for i in 0..batch.table.len {
+                    assert_eq!(batch.table.row(i), expected[at]);
+                    at += 1;
+                }
+            }
+            assert_eq!(at, expected.len());
+        }
+        drop(sort);
+        assert_eq!(ctx.live_bytes(), baseline);
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
 }

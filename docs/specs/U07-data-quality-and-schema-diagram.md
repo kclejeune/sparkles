@@ -644,6 +644,14 @@ cost does not grow with the dataset.
     that stored node even when the shapes come from the body, whose own blank nodes are
     local to the shapes.
 
+### Conditional publication of a reviewed fix
+
+For an explicit write after a preview, the [C15 Apply representation](C15-write-previews.md#reviewed-updates)
+checks the dataset, serving branch, requested name and reviewed head. The server
+rejects a stale revision even when the branch list matched just before the request.
+The guard still evaluates the write. The condition alone cannot establish whether
+the fix resolves the selected result.
+
 ### Scope changes
 
 **Data-quality scores and numeric outlier detection.** The non-goal in §1 excluded data-quality metrics beyond SHACL and ShEx results, such as completeness scores. Scores per class or source and numeric outlier detection are now planned under [ROADMAP](../ROADMAP.md) item 463 in the Roadmap follow-ups of [F14](F14-graph-algorithms.md).

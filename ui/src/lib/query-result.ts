@@ -1,0 +1,57 @@
+import type { SparklesResult, Term } from './api';
+import { termKey } from './rdf';
+
+export type Quad = [Term, Term, Term, Term | null];
+
+/** Native graph answers start with default triples and can continue with mixed quads. */
+export function graphRows(r: Pick<SparklesResult, 'triples' | 'quads'>): Quad[] {
+  if (!r.triples?.length) return r.quads ?? [];
+  const rows = r.triples.map(([s, p, o]): Quad => [s, p, o, null]);
+  for (const quad of r.quads ?? []) rows.push(quad);
+  return rows;
+}
+
+export const graphName = (graph: Term | null) => (graph ? termKey(graph) : 'Default graph');
+
+export const RAW_LIMIT = 500;
+
+/** Raw shows the same prefix as the table, including when it crosses into quads. */
+export function resultPreview(r: SparklesResult): SparklesResult {
+  const remaining = Math.max(0, RAW_LIMIT - (r.triples?.length ?? 0));
+  return {
+    ...r,
+    rows: r.rows?.slice(0, RAW_LIMIT),
+    triples: r.triples?.slice(0, RAW_LIMIT),
+    quads: r.quads?.slice(0, remaining),
+  };
+}
+
+const TABLE_FORMATS = [
+  { label: 'CSV', accept: 'text/csv', ext: 'csv' },
+  { label: 'TSV', accept: 'text/tab-separated-values', ext: 'tsv' },
+  { label: 'JSON', accept: 'application/sparql-results+json', ext: 'srj' },
+  { label: 'XML', accept: 'application/sparql-results+xml', ext: 'srx' },
+];
+const DATASET_FORMATS = [
+  { label: 'N-Quads', accept: 'application/n-quads', ext: 'nq' },
+  { label: 'TriG', accept: 'application/trig', ext: 'trig' },
+  { label: 'JSON-LD', accept: 'application/ld+json', ext: 'jsonld' },
+];
+const GRAPH_FORMATS = [
+  ...DATASET_FORMATS,
+  { label: 'Turtle (default graph)', accept: 'text/turtle', ext: 'ttl' },
+  { label: 'N-Triples (default graph)', accept: 'application/n-triples', ext: 'nt' },
+  { label: 'RDF/XML (default graph)', accept: 'application/rdf+xml', ext: 'rdf' },
+];
+
+export function downloadFormats(r: SparklesResult) {
+  if (r.queryType !== 'CONSTRUCT' && r.queryType !== 'DESCRIBE') return TABLE_FORMATS;
+  // An unseen suffix might contain named graphs even when the preview has none.
+  const m = r.meta;
+  return m.status === 'stopped' ||
+    m.totalRows == null ||
+    m.sentRows < m.totalRows ||
+    r.quads?.some((q) => q[3] != null)
+    ? DATASET_FORMATS
+    : GRAPH_FORMATS;
+}

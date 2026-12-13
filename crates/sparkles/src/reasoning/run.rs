@@ -1,7 +1,7 @@
 //! Materializing inferences (feature `reasoning`): the run that `ds.reasoning().run`
 //! makes, the record it leaves, and the diagnostics of a dataset.
 
-use super::freshness::{Freshness, freshness};
+use super::freshness::{Freshness, checked_snapshot_freshness};
 use super::{ReasoningRecord, RunChanges, RunInfo};
 use crate::Dataset;
 use crate::dataset::{RecordedReasoning, reasoning_strings_bytes};
@@ -12,7 +12,7 @@ use crate::store::Store;
 use crate::task::Control;
 use sparkles_reasoner::diagnostics::{DiagnoseOptions, DiagnosticsReport};
 use sparkles_reasoner::inputs::Fetched;
-use sparkles_reasoner::{Extras, ImportMode, Inputs, Profile, ReasonReport};
+use sparkles_reasoner::{Extras, ImportMode, Inputs, Profile, ProfileRequest, ReasonReport};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -21,6 +21,18 @@ use std::time::Duration;
 #[derive(Clone, Debug)]
 pub struct ReasonRequest {
     pub profile: Profile,
+    /// Optional profile selector (`Auto` or explicit [`Profile`]). When `None`,
+    /// [`profile`](Self::profile) is treated as an explicit profile request.
+    pub profile_request: Option<ProfileRequest>,
+    /// Optional promotion ceiling bounding upward promotion for `ProfileRequest::Auto`
+    /// materializations (for example, keeping scheduled reruns at or below the previous
+    /// resolved profile).
+    pub promotion_ceiling: Option<Profile>,
+    /// Whether [`promotion_ceiling`](Self::promotion_ceiling) is an explicitly configured
+    /// ceiling to persist on the resulting [`ReasoningRecord`]. Scheduled reruns set this
+    /// to `false` so their ephemeral default ceiling (the last resolved profile) is enforced
+    /// for the run without permanently pinning `ReasoningRecord::promotion_ceiling`.
+    pub persist_promotion_ceiling: bool,
     pub extras: Extras,
     /// the graphs the run reads; the default graph and its imports by default
     pub inputs: Inputs,
@@ -49,11 +61,23 @@ pub struct ReasonRequest {
     pub max_inferred: Option<usize>,
 }
 
+impl ReasonRequest {
+    /// The effective [`ProfileRequest`] of this materialization request.
+    pub fn effective_profile_request(&self) -> ProfileRequest {
+        self.profile_request
+            .clone()
+            .unwrap_or_else(|| ProfileRequest::Explicit(self.profile.clone()))
+    }
+}
+
 impl Default for ReasonRequest {
     /// RDFS over the default graph, incrementally when the record allows it.
     fn default() -> ReasonRequest {
         ReasonRequest {
             profile: Profile::Rdfs,
+            profile_request: None,
+            promotion_ceiling: None,
+            persist_promotion_ceiling: true,
             extras: Extras::default(),
             inputs: Inputs::default(),
             incremental: true,
@@ -152,6 +176,7 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
     let max_memory = req.max_memory.map(|limit| {
         limit.saturating_sub(fetch_memory.as_ref().map_or(0, |memory| memory.bytes()))
     });
+    let effective_req = req.effective_profile_request();
     let opts = sparkles_reasoner::ReasonOptions {
         progress: Some(progress),
         cancel: Some(cancel),
@@ -164,7 +189,8 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
             .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
         pool: super::reason_pool(),
         // the input graphs' axioms outside OWL 2 RL, in the state the run reads
-        inspect: rl_inspector(ds, req, ctl, max_memory),
+        inspect: rl_inspector(ds, req, &effective_req, ctl, max_memory),
+        promotion_ceiling: req.promotion_ceiling.clone(),
         ..Default::default()
     };
     let superseded = AtomicBool::new(false);
@@ -201,9 +227,9 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
             since,
             cache: Some(&state.closure),
         };
-        sparkles_reasoner::materialize_incremental_prepared_with_memory(
+        sparkles_reasoner::materialize_request_prepared_with_memory(
             store,
-            &req.profile,
+            &effective_req,
             &req.extras,
             inc,
             &opts,
@@ -264,7 +290,24 @@ pub(crate) fn run(ds: &Dataset, req: &ReasonRequest, ctl: &Control) -> Result<Re
             _claim_memory,
         },
     ) = prepared.expect("materialization prepared its record before committing");
-    let mut record = recorded_with_warnings(&req.profile, &req.extras, &report, store, warnings);
+    let persisted_ceiling = if req.persist_promotion_ceiling {
+        req.promotion_ceiling.clone()
+    } else if effective_req.is_auto() {
+        state
+            .read_reasoning()
+            .as_ref()
+            .and_then(|r| r.parsed_promotion_ceiling().ok().flatten())
+    } else {
+        None
+    };
+    let mut record = recorded_request_with_warnings(
+        &effective_req,
+        persisted_ceiling.as_ref(),
+        &req.extras,
+        &report,
+        store,
+        warnings,
+    );
     record_input_metadata(&mut record, &req.inputs, &report);
     record.fetched_imports = fetched_imports;
     // a run keeps the dataset's automatic re-run setting
@@ -378,11 +421,12 @@ fn prepare_record_strings(
 fn rl_inspector(
     ds: &Dataset,
     req: &ReasonRequest,
+    effective_req: &ProfileRequest,
     ctl: &Control,
     max_memory: Option<usize>,
 ) -> Option<sparkles_reasoner::InspectFn> {
     #[cfg(feature = "ontology")]
-    if req.profile == Profile::OwlRl {
+    if matches!(effective_req, ProfileRequest::Explicit(Profile::OwlRl)) {
         let opts = QueryOptions {
             cancel: Some(ctl.cancel.flag()),
             deadline: ctl.deadline,
@@ -396,7 +440,7 @@ fn rl_inspector(
             opts,
         ));
     }
-    let _ = (ds, req, ctl, max_memory);
+    let _ = (ds, req, effective_req, ctl, max_memory);
     None
 }
 
@@ -407,24 +451,76 @@ pub fn recorded(
     report: &ReasonReport,
     store: &Store,
 ) -> ReasoningRecord {
-    recorded_with_warnings(profile, extras, report, store, report.warnings.clone())
+    let request = ProfileRequest::Explicit(profile.clone());
+    recorded_request_with_warnings(
+        &request,
+        None,
+        extras,
+        report,
+        store,
+        report.warnings.clone(),
+    )
 }
 
-fn recorded_with_warnings(
-    profile: &Profile,
+/// The record of a materialization started from a [`ProfileRequest`] (`Auto` or explicit).
+pub fn recorded_request(
+    request: &ProfileRequest,
+    promotion_ceiling: Option<&Profile>,
+    extras: &Extras,
+    report: &ReasonReport,
+    store: &Store,
+) -> ReasoningRecord {
+    recorded_request_with_warnings(
+        request,
+        promotion_ceiling,
+        extras,
+        report,
+        store,
+        report.warnings.clone(),
+    )
+}
+
+fn recorded_request_with_warnings(
+    request: &ProfileRequest,
+    promotion_ceiling: Option<&Profile>,
     extras: &Extras,
     report: &ReasonReport,
     store: &Store,
     warnings: Vec<String>,
 ) -> ReasoningRecord {
     let receipt = report.receipt.as_ref();
-    ReasoningRecord {
-        reasoning_format: 2,
+    let legacy_profile = match request {
         // the options of `shacl-af` travel in its text form, which a re-run reads back
-        profile: match profile {
-            Profile::ShaclAf(c) => c.text(),
-            _ => profile.name().to_string(),
-        },
+        ProfileRequest::Explicit(Profile::ShaclAf(c)) => c.text(),
+        _ if !report.profile.is_empty() => report.profile.clone(),
+        ProfileRequest::Explicit(p) => p.name().to_string(),
+        ProfileRequest::Auto => report
+            .resolved_profile
+            .clone()
+            .unwrap_or_else(|| report.profile.clone()),
+    };
+    let resolved_profile = match request {
+        ProfileRequest::Explicit(Profile::ShaclAf(_)) => legacy_profile.clone(),
+        _ => report
+            .resolved_profile
+            .clone()
+            .unwrap_or_else(|| legacy_profile.clone()),
+    };
+    let requested_profile = report
+        .requested_profile
+        .clone()
+        .unwrap_or_else(|| request.persisted_name());
+    ReasoningRecord {
+        reasoning_format: 3,
+        profile: legacy_profile,
+        requested_profile: Some(requested_profile),
+        resolved_profile: Some(resolved_profile),
+        router_version: report.router_version,
+        route_reasons: report.route_reasons.clone(),
+        source_commit: report.source_commit,
+        program_digest: report.program_digest.clone(),
+        outside_rl_axioms: report.outside_rl_axioms,
+        promotion_ceiling: promotion_ceiling.map(|p| p.name().to_string()),
         inferred: report.inferred,
         at: crate::builder::now_rfc3339(),
         // the run's own commit, or the head it read when it changed nothing
@@ -433,8 +529,8 @@ fn recorded_with_warnings(
         // Receipts identify the dataset family. The recorded position belongs to
         // this branch's independent commit sequence, which freshness validates.
         dataset_id: Some(store.dataset_id().to_string()),
-        rules: match profile {
-            Profile::Rules(t) => Some(t.clone()),
+        rules: match request {
+            ProfileRequest::Explicit(Profile::Rules(t)) => Some(t.clone()),
             _ => None,
         },
         vocabularies: extras.names(),
@@ -520,6 +616,13 @@ pub fn run_info(report: &ReasonReport) -> RunInfo {
                 rounds: g.rounds as u64,
             })
             .collect(),
+        requested_profile: report.requested_profile.clone(),
+        resolved_profile: report.resolved_profile.clone(),
+        router_version: report.router_version,
+        route_reasons: report.route_reasons.clone(),
+        source_commit: report.source_commit,
+        program_digest: report.program_digest.clone(),
+        previous_profile: report.previous_profile.clone(),
     }
 }
 
@@ -585,10 +688,36 @@ impl ReasoningRecord {
         }
     }
 
-    /// The request that runs the record's profile, extras and inputs again.
+    /// The profile selector the record re-runs (`Auto` if originally requested as `"auto"`,
+    /// or explicit [`Profile`] for legacy and explicit records).
+    pub fn profile_request(&self) -> Result<ProfileRequest> {
+        if self
+            .requested_profile
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("auto"))
+        {
+            return Ok(ProfileRequest::Auto);
+        }
+        self.profile().map(ProfileRequest::Explicit)
+    }
+
+    /// The promotion ceiling persisted on the record, if any.
+    pub fn parsed_promotion_ceiling(&self) -> Result<Option<Profile>> {
+        match self.promotion_ceiling.as_deref() {
+            None => Ok(None),
+            Some(s) => sparkles_reasoner::parse_promotion_ceiling(s).map_err(Error::invalid),
+        }
+    }
+
+    /// The request that runs the record's profile selector, extras and inputs again.
+    /// An `auto` record restores `ProfileRequest::Auto` so the next run re-routes.
     pub fn rerun(&self) -> Result<ReasonRequest> {
+        let profile_request = self.profile_request()?;
+        let profile = self.profile()?;
         Ok(ReasonRequest {
-            profile: self.profile()?,
+            profile,
+            profile_request: Some(profile_request),
+            promotion_ceiling: self.parsed_promotion_ceiling()?,
             extras: self.extras()?,
             inputs: self.run_inputs()?,
             ..ReasonRequest::default()
@@ -650,6 +779,7 @@ pub(crate) fn diagnose_snapshot_with(
     controls: &sparkles_reasoner::diagnostics::DiagnosticControls,
 ) -> Result<Diagnostics> {
     let start = std::time::Instant::now();
+    let timeout = opts.timeout;
     let commit = snap.commit;
     let checked = opts.checks.is_empty()
         || opts
@@ -705,7 +835,7 @@ pub(crate) fn diagnose_snapshot_with(
         _ => opts,
     };
     let report = sparkles_reasoner::diagnostics::diagnose_controlled(
-        snap,
+        snap.clone(),
         opts,
         typings.as_deref(),
         controls,
@@ -718,12 +848,490 @@ pub(crate) fn diagnose_snapshot_with(
             None => from_anyhow(error),
         }
     })?;
-    let inferences = record
-        .filter(|_| opts.inferences)
-        .map(|r| (r.profile.clone(), freshness(r, store, commit)));
+    let inferences = if let Some(r) = record.filter(|_| opts.inferences) {
+        let check_parent = || {
+            if controls
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(Error::Cancelled);
+            }
+            if controls
+                .deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                return Err(Error::Timeout);
+            }
+            Ok(())
+        };
+        let check = || {
+            check_parent()?;
+            if timeout.is_some_and(|duration| start.elapsed() >= duration) {
+                return Err(Error::Timeout);
+            }
+            Ok(())
+        };
+        let freshness = match checked_snapshot_freshness(r, store, &snap, &check) {
+            // The report owns its check outcomes and their precedence. Its own
+            // timeout only stops further work on optional freshness metadata.
+            Err(Error::Timeout) => {
+                check_parent()?;
+                Freshness {
+                    stale: None,
+                    commits_since: None,
+                    reason: Some(
+                        "the diagnostics timeout expired before freshness was established".into(),
+                    ),
+                }
+            }
+            result => result?,
+        };
+        Some((r.profile.clone(), freshness))
+    } else {
+        None
+    };
     Ok(Diagnostics {
         report,
         commit,
         inferences,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_timeout_preserves_check_outcomes_and_parent_errors() {
+        let ds = Dataset::memory();
+        ds.update("INSERT DATA { <urn:a> a <urn:C> . <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }").unwrap();
+        let record = ds.reasoning().run(&Default::default()).unwrap().record;
+        assert_eq!(record.commit, Some(ds.snapshot().commit));
+        let opts = DiagnoseOptions {
+            checks: vec!["disjoint-classes".into()],
+            inferences: true,
+            timeout: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let run = |controls| {
+            diagnose_snapshot_with(
+                ds.store(),
+                Some(&record),
+                None,
+                &opts,
+                ds.snapshot(),
+                &controls,
+            )
+        };
+        let result = run(Default::default()).unwrap();
+        assert_eq!(result.report.status.name(), "incomplete");
+        assert_eq!(result.report.checks.len(), 1);
+        assert_eq!(result.report.checks[0].status.name(), "timeout");
+        let (profile, freshness) = result.inferences.unwrap();
+        assert_eq!(profile, record.profile);
+        assert_eq!((freshness.stale, freshness.commits_since), (None, None));
+        use sparkles_reasoner::diagnostics::DiagnosticControls;
+        assert!(matches!(
+            run(DiagnosticControls {
+                deadline: Some(std::time::Instant::now()),
+                ..Default::default()
+            }),
+            Err(Error::Timeout)
+        ));
+        assert!(matches!(
+            run(DiagnosticControls {
+                cancel: Some(Arc::new(AtomicBool::new(true))),
+                ..Default::default()
+            }),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn retained_diagnostics_and_profile_distinguish_compaction_from_adoption() {
+        use crate::reasoning::auto::AutoProfileProvider;
+        use crate::replication::{PrimaryRef, Role};
+        use crate::sparql::reasoning::SessionRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path().join("store")).unwrap();
+        ds.load_str(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             @prefix ex: <http://example.org/> .
+             ex:Dog a owl:Class ; rdfs:subClassOf ex:Animal .
+             ex:Animal a owl:Class . ex:fido a ex:Dog .",
+            crate::io::RdfFormat::Turtle,
+        )
+        .unwrap();
+        let record = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                ..Default::default()
+            })
+            .unwrap()
+            .record;
+        assert_eq!(record.profile, "owl-rl");
+        let pinned = ds.snapshot();
+        assert_eq!(record.commit, Some(pinned.commit));
+        let provider = AutoProfileProvider::new(
+            ds.clone(),
+            record.run_inputs().unwrap(),
+            record.extras().unwrap(),
+            true,
+            true,
+            None,
+            None,
+            None,
+        );
+        let examine = |snap: Arc<crate::store::Snapshot>| {
+            let d = diagnose_snapshot_with(
+                ds.store(),
+                Some(&record),
+                None,
+                &DiagnoseOptions {
+                    checks: vec!["disjoint-classes".into()],
+                    inferences: true,
+                    ..Default::default()
+                },
+                snap.clone(),
+                &Default::default(),
+            )
+            .unwrap();
+            let route = provider
+                .resolve(&SessionRequest {
+                    snap,
+                    readable: None,
+                    stop: Arc::new(|| Ok(())),
+                    max_memory: None,
+                    memory_parent: None,
+                    no_cache: false,
+                })
+                .unwrap();
+            (d.inferences.unwrap().1.stale, route.resolved_profile)
+        };
+        ds.store().compact().unwrap();
+        assert_ne!(ds.snapshot().generation.uid, pinned.generation.uid);
+        assert_eq!(examine(pinned.clone()), (Some(false), Profile::OwlRl));
+        let stage = dir.path().join("stage");
+        {
+            let capture = ds.store().replication_capture("i17-retained").unwrap();
+            for file in &capture.files {
+                let path = stage.join(&file.path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let mut bytes = vec![0; file.len as usize];
+                let mut offset = 0;
+                while offset < bytes.len() {
+                    let read = file.read_at(offset as u64, &mut bytes[offset..]).unwrap();
+                    assert_ne!(read, 0);
+                    offset += read;
+                }
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
+        ds.set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "ds".into(),
+            },
+        })
+        .unwrap();
+        ds.store().adopt_generation(&stage).unwrap();
+        assert_eq!(ds.snapshot().commit, pinned.commit);
+        assert_eq!(examine(ds.snapshot()), (Some(false), Profile::OwlRl));
+        assert_eq!(examine(pinned), (Some(true), Profile::OwlQl));
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn expiry_during_freshness_keeps_the_violation_and_its_evidence() {
+        use crate::store::{ChangeLogReadEvent, set_changelog_read_observer};
+        let ds = Dataset::memory();
+        ds.update("INSERT DATA { <urn:C> <http://www.w3.org/2002/07/owl#disjointWith> <urn:D> . <urn:x> a <urn:C>, <urn:D> }").unwrap();
+        let record = ReasoningRecord {
+            commit: Some(ds.snapshot().commit),
+            dataset_id: Some(ds.dataset_id().to_string()),
+            position_source: Some("commit".into()),
+            watched_graphs: Some(vec!["urn:watch".into()]),
+            profile: "rdfs".into(),
+            ..Default::default()
+        };
+        ds.update("INSERT DATA { GRAPH <urn:watch> { <urn:y> a <urn:C> } }")
+            .unwrap();
+        ds.store().flush_change_log().unwrap();
+        let timeout = Duration::from_secs(1);
+        let opts = DiagnoseOptions {
+            checks: vec!["disjoint-classes".into()],
+            inferences: true,
+            timeout: Some(timeout),
+            ..Default::default()
+        };
+        let reached = Arc::new(AtomicBool::new(false));
+        let seen = reached.clone();
+        set_changelog_read_observer(Some(Arc::new(move |event| {
+            if event == ChangeLogReadEvent::CandidateCheck && !seen.swap(true, Ordering::Relaxed) {
+                std::thread::sleep(timeout);
+            }
+        })));
+        let result = diagnose(ds.store(), Some(&record), &opts);
+        set_changelog_read_observer(None);
+        assert!(reached.load(Ordering::Relaxed));
+        let d = result.unwrap();
+        assert_eq!(d.report.status.name(), "violations-found");
+        assert_eq!(d.report.checks[0].status.name(), "violations");
+        assert_eq!(d.report.findings.len(), 1);
+        assert!(!d.report.findings[0].evidence.is_empty());
+        assert_eq!(d.inferences.unwrap().1.stale, None);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn diagnostic_cancellation_reaches_the_freshness_scan() {
+        use crate::store::{ChangeLogReadEvent, set_changelog_read_observer};
+        let ds = Dataset::memory();
+        ds.update("INSERT DATA { GRAPH <urn:watch> { <urn:x> a <urn:C> } }")
+            .unwrap();
+        ds.store().flush_change_log().unwrap();
+        let record = ReasoningRecord {
+            commit: Some(0),
+            dataset_id: Some(ds.dataset_id().to_string()),
+            position_source: Some("commit".into()),
+            watched_graphs: Some(vec!["urn:watch".into()]),
+            profile: "rdfs".into(),
+            ..Default::default()
+        };
+        let opts = DiagnoseOptions {
+            checks: vec!["disjoint-classes".into()],
+            inferences: true,
+            ..Default::default()
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let controls = sparkles_reasoner::diagnostics::DiagnosticControls {
+            cancel: Some(flag.clone()),
+            ..Default::default()
+        };
+        let cancel = flag.clone();
+        set_changelog_read_observer(Some(Arc::new(move |event| {
+            if event == ChangeLogReadEvent::CandidateCheck {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })));
+        let result = diagnose_snapshot_with(
+            ds.store(),
+            Some(&record),
+            None,
+            &opts,
+            ds.snapshot(),
+            &controls,
+        );
+        set_changelog_read_observer(None);
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
+    #[test]
+    fn ephemeral_scheduled_ceiling_is_not_persisted_on_demotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.load_str(
+            r#"
+            @prefix owl: <http://www.w3.org/2002/07/owl#> .
+            @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+            @prefix ex: <http://example.org/> .
+            ex:Dog a owl:Class ; rdfs:subClassOf ex:Animal .
+            ex:fido a ex:Dog .
+            "#,
+            crate::io::RdfFormat::Turtle,
+        )
+        .unwrap();
+
+        // 1. Initial auto run with no explicit ceiling -> owl-rl, promotion_ceiling = None.
+        let r1 = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r1.record.profile, "owl-rl");
+        assert_eq!(r1.record.promotion_ceiling, None);
+
+        // 2. Remove the OWL declaration so schema demotes to rdfs-simple, then simulate a
+        //    scheduled rerun whose ephemeral default ceiling is the last resolved profile.
+        ds.update(
+            "DELETE DATA { <http://example.org/Dog> a <http://www.w3.org/2002/07/owl#Class> }",
+        )
+        .unwrap();
+        let r2 = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                promotion_ceiling: r1.record.profile().ok(),
+                persist_promotion_ceiling: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.record.profile, "rdfs-simple");
+        assert_eq!(
+            r2.record.promotion_ceiling, None,
+            "ephemeral scheduled ceiling must not be persisted into ReasoningRecord"
+        );
+
+        // 3. Re-add the OWL declaration: the next scheduled rerun defaults its ephemeral
+        //    ceiling to the new last resolved profile (`rdfs-simple`), bounding upward
+        //    promotion without persisting a ceiling.
+        ds.load_str(
+            r#"
+            @prefix owl: <http://www.w3.org/2002/07/owl#> .
+            @prefix ex: <http://example.org/> .
+            ex:Dog a owl:Class .
+            "#,
+            crate::io::RdfFormat::Turtle,
+        )
+        .unwrap();
+        let r3 = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                promotion_ceiling: r2.record.profile().ok(),
+                persist_promotion_ceiling: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r3.record.profile, "rdfs-simple");
+        assert_eq!(r3.record.promotion_ceiling, None);
+        assert!(
+            r3.record
+                .route_reasons
+                .iter()
+                .any(|s| s == "promotion-capped-by-ceiling")
+        );
+
+        // 4. A manual rerun (`record.rerun()`) has no unintended pinned ceiling and promotes
+        //    to owl-rl.
+        let r4 = ds.reasoning().run(&r3.record.rerun().unwrap()).unwrap();
+        assert_eq!(r4.record.profile, "owl-rl");
+        assert_eq!(r4.record.promotion_ceiling, None);
+
+        // 5. An explicitly configured ceiling IS persisted and preserved across scheduled reruns.
+        let r5 = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                promotion_ceiling: Some(Profile::Rdfs),
+                persist_promotion_ceiling: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r5.record.profile, "rdfs");
+        assert_eq!(r5.record.promotion_ceiling.as_deref(), Some("rdfs"));
+
+        let r6 = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(ProfileRequest::Auto),
+                promotion_ceiling: Some(Profile::Rdfs),
+                persist_promotion_ceiling: false,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r6.record.profile, "rdfs");
+        assert_eq!(r6.record.promotion_ceiling.as_deref(), Some("rdfs"));
+    }
+
+    #[test]
+    fn configured_shacl_af_record_profile_equals_resolved_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.load_str(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            GRAPH <http://example.org/shapes> {
+                ex:S a sh:NodeShape ;
+                    sh:targetClass ex:A ;
+                    sh:rule [
+                        a sh:TripleRule ;
+                        sh:subject sh:this ;
+                        sh:predicate <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ;
+                        sh:object ex:B ;
+                    ] .
+            }
+            ex:x a ex:A .
+            "#,
+            crate::io::RdfFormat::TriG,
+        )
+        .unwrap();
+
+        let shacl_profile: Profile = "shacl-af?shapes=http://example.org/shapes&max-rounds=5"
+            .parse()
+            .unwrap();
+        let expected_text = match &shacl_profile {
+            Profile::ShaclAf(c) => c.text(),
+            other => panic!("expected ShaclAf, got {other:?}"),
+        };
+        assert_ne!(expected_text, "shacl-af");
+
+        let outcome = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile: shacl_profile.clone(),
+                profile_request: Some(ProfileRequest::Explicit(shacl_profile.clone())),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(outcome.report.profile, expected_text);
+        assert_eq!(outcome.record.profile, expected_text);
+        assert_eq!(
+            outcome.record.resolved_profile.as_deref(),
+            Some(outcome.record.profile.as_str())
+        );
+        assert_eq!(
+            outcome.record.requested_profile.as_deref(),
+            Some(outcome.record.profile.as_str())
+        );
+        assert_eq!(
+            outcome.report.resolved_profile.as_deref(),
+            Some(expected_text.as_str())
+        );
+
+        use sparkles_reasoner::contract::{
+            MaintainedDerivation, MaintenanceRequest, ReasonerMaintainer,
+        };
+        let mut maintainer = ReasonerMaintainer::new_request(
+            ProfileRequest::Explicit(shacl_profile.clone()),
+            Extras::default(),
+            Default::default(),
+        );
+        for _ in 0..2 {
+            let result = maintainer
+                .maintain(ds.store(), &MaintenanceRequest::default())
+                .unwrap();
+            let report = result.reason_report.unwrap();
+            assert_eq!(report.profile, expected_text);
+            assert_eq!(
+                report.resolved_profile.as_deref(),
+                Some(report.profile.as_str())
+            );
+            assert_eq!(report.previous_profile, None);
+        }
+
+        // Also verify recorded_request enforces equality even if a caller passes a legacy report
+        // whose resolved_profile was shortened to "shacl-af".
+        let legacy_report = ReasonReport {
+            profile: "shacl-af".to_string(),
+            resolved_profile: Some("shacl-af".to_string()),
+            ..Default::default()
+        };
+        let rec = recorded_request(
+            &ProfileRequest::Explicit(shacl_profile),
+            None,
+            &Extras::default(),
+            &legacy_report,
+            ds.store(),
+        );
+        assert_eq!(rec.profile, expected_text);
+        assert_eq!(rec.resolved_profile.as_deref(), Some(rec.profile.as_str()));
+    }
 }

@@ -14,6 +14,7 @@
    */
   import { untrack } from 'svelte';
   import * as api from '$lib/api';
+  import { splitTarget } from '$lib/branches';
   import { fmtInt } from '$lib/format';
   import { displayIri, displayTerm, termKey, type PrefixMap } from '$lib/rdf';
   import { load } from '$lib/storage';
@@ -23,6 +24,11 @@
   import {
     badges as toBadges,
     countsText,
+    confirmedReceipt,
+    confirmHead,
+    branchRevision,
+    applyUpdate,
+    type Revision,
     fixGraph,
     sourceFixGraph,
     focusable,
@@ -41,17 +47,18 @@
     type VResult,
     type WritePreview,
   } from '$lib/validation-overlay';
+  import { hasReceiptFields, sameRevision } from '$lib/reviewed-revision';
   import DiffLines from './DiffLines.svelte';
   import Icon from './Icon.svelte';
 
   type SourceKind = 'guard' | 'graph' | 'editor';
 
   let {
-    ds,
+    target,
     items,
     prefixes,
     at = '',
-    branch = '',
+    readOnly = false,
     paused = false,
     head = null,
     selectedId = null,
@@ -69,14 +76,15 @@
     badges = $bindable(new Map()),
     marked = $bindable(null),
   }: {
-    ds: string;
+    /** The execution target, including the branch on every non-main request. */
+    target: string;
     /** The drawn nodes. */
     items: OverlayNode[];
     prefixes: PrefixMap;
     /** The state the canvas shows (`at=`); the head when empty. */
     at?: string;
-    /** The branch the page is on, for the header. */
-    branch?: string;
+    /** A history or comparison view cannot preview or apply a head-only update. */
+    readOnly?: boolean;
     /** The time slider is playing: no validation until it stops (U10 §4.3). */
     paused?: boolean;
     /** The head commit, so that a write validates the drawn nodes again. */
@@ -97,7 +105,7 @@
     graphIri?: string;
     /** What the overlay found out about the dataset's guard, for the lens menu. */
     probe?: GuardProbe | null;
-    /** The dataset `probe` describes. */
+    /** The execution target `probe` describes. */
     probeFor?: string;
     /** The Validate panel has shapes, for the source picker. */
     hasEditor?: boolean;
@@ -108,14 +116,36 @@
   } = $props();
 
   // --- the source -----------------------------------------------------------------
+  const { name: family, branch } = $derived(splitTarget(target));
+  const targetLabel = $derived(`${family} / ${branch}`);
   let probeError = $state<string | null>(null);
-  const editorShapes = $derived.by(() => {
-    const text = load<string | null>(`sparkles.shacl.${ds}`, null);
+  function readEditor() {
+    const text = load<string | null>(`sparkles.shacl.${family}`, null);
     return text
-      ? { shapes: text, syntax: readShaclSyntax(load<unknown>(shaclSyntaxKey(ds), null)) }
+      ? { shapes: text, syntax: readShaclSyntax(load<unknown>(shaclSyntaxKey(family), null)) }
       : null;
+  }
+  let editorVersion = $state(0);
+  const editorShapes = $derived.by(() => {
+    void editorVersion;
+    return readEditor();
   });
+  function editorChanged(e: StorageEvent) {
+    if (!e.key || e.key === `sparkles.shacl.${family}` || e.key === shaclSyntaxKey(family))
+      editorVersion++;
+  }
+  // A change in this tab does not fire a storage event. Check again after pending reads.
+  function sourceCurrent(src: OverlaySource) {
+    if (src.kind !== 'editor') return true;
+    const now = readEditor();
+    if (src.shapes === now?.shapes && src.syntax === now.syntax) return true;
+    editorVersion++;
+    return false;
+  }
 
+  // Keep the serving identity for as long as the graph configuration, even
+  // when changing lenses, shapes or time discards the current results.
+  let expected: Revision | undefined;
   /** Where the guard's results live, for suggested fixes (`choose` until known). */
   let guardGraph = $state<FixGraph>('choose');
   /** Whether the server serves the union as the default graph, null until known. */
@@ -123,41 +153,47 @@
   const graphOfFix = $derived<FixGraph>(sourceFixGraph(sourceKind, guardGraph, unionDefault));
 
   $effect(() => {
-    const name = ds;
+    const name = target;
     probe = null;
     probeFor = '';
     probeError = null;
+    expected = undefined;
     guardGraph = 'choose';
     unionDefault = null;
     const ctl = new AbortController();
     probeGuard(name, ctl.signal)
-      .then((p) => {
-        if (ds !== name) return;
+      .then(async (p) => {
+        if (ctl.signal.aborted || target !== name) return;
+        if (p.state !== 'restricted' && p.state !== 'unavailable') {
+          const identity =
+            p.state === 'shacl'
+              ? p.revision
+              : await branchRevision(name, ctl.signal).catch(() => undefined);
+          // Read the graph settings between the identity check and the first
+          // focused report. Without an identity, leave graph choice explicit.
+          const settings = identity
+            ? await api.writeValidationState(name, ctl.signal).catch(() => null)
+            : null;
+          if (ctl.signal.aborted || target !== name) return;
+          expected = identity;
+          if (settings) {
+            const { validation: w, unionDefaultGraph } = settings;
+            unionDefault = unionDefaultGraph;
+            const config =
+              w?.language === 'combined'
+                ? w.config.guards.find((guard) => guard.language === p.state)
+                : w?.config;
+            guardGraph = config ? fixGraph(config.dataGraph, unionDefaultGraph) : 'choose';
+          }
+        }
         probe = p;
         probeFor = name;
         // without a guard the editor's shapes are the source (§11.2)
         if (p.state === 'none') sourceKind = editorShapes ? 'editor' : 'graph';
         else sourceKind = 'guard';
-        // the guard's data graph and the union default, which decide the graph a fix writes
-        // (unknown: the person chooses)
-        if (p.state !== 'restricted' && p.state !== 'unavailable')
-          api
-            .writeValidationState(name, ctl.signal)
-            .then(({ validation: w, unionDefaultGraph }) => {
-              if (ds !== name) return;
-              unionDefault = unionDefaultGraph;
-              const config =
-                w?.language === 'combined'
-                  ? w.config.guards.find((guard) => guard.language === p.state)
-                  : w?.config;
-              guardGraph = config ? fixGraph(config.dataGraph, unionDefaultGraph) : 'choose';
-            })
-            .catch(() => {
-              if (ds === name) guardGraph = 'choose';
-            });
       })
       .catch((e) => {
-        if (!isAbort(e) && ds === name) probeError = api.errorMessage(e);
+        if (!isAbort(e) && !ctl.signal.aborted && target === name) probeError = api.errorMessage(e);
       });
     return () => ctl.abort();
   });
@@ -172,7 +208,10 @@
     return editorShapes ? { kind: 'editor', ...editorShapes } : null;
   });
   const available = $derived(
-    probe != null && probe.state !== 'restricted' && probe.state !== 'unavailable',
+    probeFor === target &&
+      probe != null &&
+      probe.state !== 'restricted' &&
+      probe.state !== 'unavailable',
   );
   const isLive = $derived(on && (!auto || probe?.state === 'shacl' || probe?.state === 'shex'));
   $effect(() => {
@@ -187,7 +226,12 @@
   let validating = $state(false);
   let progress = $state<{ done: number; total: number } | null>(null);
   let error = $state<string | null>(null);
-  let validatedAt = $state<{ at: string; nodes: number } | null>(null);
+  let validatedAt = $state.raw<{
+    at: string;
+    nodes: number;
+    source: OverlaySource;
+    revision: Revision;
+  } | null>(null);
   let ctl: AbortController | null = null;
 
   const drawn = $derived(new Set(items.map((n) => n.id)));
@@ -202,7 +246,8 @@
     error = null;
     progress = { done: 0, total: nodes.length };
     try {
-      const rs = await validateNodes(ds, src, lang, nodes, {
+      const { results: rs, revision } = await validateNodes(target, src, lang, nodes, {
+        expected,
         at: state || undefined,
         signal,
         onbatch: (so, done, total) => {
@@ -211,12 +256,14 @@
           progress = { done, total };
         },
       });
-      if (signal.aborted) return;
+      if (signal.aborted || !revision) return;
+      expected ??= revision;
       results = rs;
-      validatedAt = { at: state, nodes: nodes.length };
+      validatedAt = { at: state, nodes: nodes.length, source: src, revision };
     } catch (e) {
       if (isAbort(e) || signal.aborted) return;
       results = [];
+      validatedAt = null;
       error = api.errorMessage(e);
       if (e instanceof api.ApiError && e.status === 507)
         error = `Validation went over the server's limit, so the badges are hidden. ${error}`;
@@ -245,15 +292,18 @@
       untrack(() => {
         results = [];
         validatedAt = null;
+        marked = null;
       });
       return;
     }
-    // results read at another state than the one shown are dropped (a playing history)
-    if (untrack(() => validatedAt?.at) !== state)
-      untrack(() => {
-        results = [];
-        validatedAt = null;
-      });
+    // Never offer a result from one shapes source under another source's data graph.
+    const last = untrack(() => validatedAt);
+    if (last?.at !== state || last.source !== src) {
+      results = [];
+      marked = null;
+    }
+    // No fix belongs to the next report until its last batch has arrived.
+    validatedAt = null;
     if (paused) return;
     const nodes = untrack(() => targets);
     if (!nodes.length) {
@@ -280,12 +330,15 @@
   const openResults = $derived(openId ? (byNode.get(openId) ?? []) : []);
   let panel: HTMLElement | undefined = $state();
 
+  let suggestion = 0;
   export function open(id: string) {
+    suggestion++;
     openId = id;
     fix = null;
     queueMicrotask(() => panel?.querySelector<HTMLElement>('h3')?.focus());
   }
   function close() {
+    suggestion++;
     openId = null;
     fix = null;
     marked = null;
@@ -300,17 +353,40 @@
   }
 
   // --- a suggested fix ----------------------------------------------------------------
+  // A change of target destroys the overlay. Retire pending reads on leaving the
+  // writable head too, without cancelling a write the server may already have made.
+  const writable = $derived(
+    isLive && available && source && !at && !readOnly && !paused
+      ? { target, source, graph: graphOfFix, controller: new AbortController() }
+      : null,
+  );
+  $effect(() => {
+    const scope = writable;
+    fix = null;
+    return () => scope?.controller.abort();
+  });
   let fix = $state<{
     r: VResult;
+    revision: Revision;
     text: string;
-    preview: WritePreview | null;
-    previewed: string;
+    edit: number;
+    preview: { report: WritePreview; canApply: boolean; text: string; edit: number } | null;
+    unknown: boolean;
     busy: boolean;
     error: string | null;
-    ran: boolean;
+    receipt: api.Receipt | null;
   } | null>(null);
 
+  const revision = $derived(
+    validatedAt?.source === source && validatedAt.at === at ? validatedAt.revision : null,
+  );
   async function suggest(r: VResult) {
+    const scope = writable;
+    const checked = revision;
+    if (!scope || !checked || !sourceCurrent(scope.source)) return;
+    const ticket = ++suggestion;
+    fix = null;
+    const { signal } = scope.controller;
     let values: api.Term[] | undefined;
     const tooMany =
       r.kind === 'maxCount' ||
@@ -318,56 +394,163 @@
     if (tooMany && r.path && r.focus.type === 'uri') {
       try {
         const rows = await api.select(
-          ds,
+          scope.target,
           `SELECT ?v WHERE { <${r.focus.value}> <${r.path}> ?v } LIMIT 50`,
-          { at: at || undefined },
+          { signal },
         );
         values = rows.flatMap((x) => (x.v ? [x.v] : []));
       } catch {
         values = undefined;
       }
     }
-    const text = suggestFix(r, { prefixes, values, graph: graphOfFix });
+    if (
+      signal.aborted ||
+      scope !== writable ||
+      checked !== revision ||
+      !openResults.includes(r) ||
+      ticket !== suggestion ||
+      !sourceCurrent(scope.source)
+    )
+      return;
+    const text = suggestFix(r, { prefixes, values, graph: scope.graph });
     if (!text) return;
-    fix = { r, text, preview: null, previewed: '', busy: false, error: null, ran: false };
+    fix = {
+      r,
+      revision: checked,
+      text,
+      preview: null,
+      edit: 0,
+      unknown: false,
+      busy: false,
+      error: null,
+      receipt: null,
+    };
   }
 
   const placeholder = $derived(fix ? hasPlaceholder(fix.text) : false);
-  const fixResolution = $derived(fix?.preview ? resolution(fix.r, fix.preview) : null);
+  const fixResolution = $derived(fix?.preview ? resolution(fix.r, fix.preview.report) : null);
+  const currentFix = $derived(
+    !!writable &&
+      !!fix &&
+      !!revision &&
+      sameRevision(fix.revision, revision) &&
+      openResults.includes(fix.r),
+  );
+  const unchanged = $derived(
+    !!fix?.preview && fix.preview.edit === fix.edit && fix.preview.text === fix.text,
+  );
   const canRun = $derived(
-    !!fix && !!fix.preview && fix.previewed === fix.text && fix.preview.outcome === 'commit' && !at,
+    currentFix &&
+      unchanged &&
+      !!fix?.preview?.canApply &&
+      !fix.busy &&
+      !fix.receipt &&
+      !fix.unknown &&
+      fix.preview.report.outcome === 'commit' &&
+      fix.preview.report.wouldCommit,
   );
 
   async function preview() {
-    if (!fix || placeholder) return;
+    const scope = writable;
+    if (
+      !scope ||
+      !fix ||
+      !currentFix ||
+      placeholder ||
+      fix.busy ||
+      fix.receipt ||
+      fix.unknown ||
+      !sourceCurrent(scope.source)
+    )
+      return;
     const f = fix;
-    // the text sent is the text previewed, whatever the editor holds when the answer comes
-    const sent = f.text;
+    const { text, edit } = f;
+    f.preview = null;
     f.busy = true;
     f.error = null;
     try {
-      f.preview = await previewUpdate(ds, sent);
-      f.previewed = sent;
+      const result = await previewUpdate(
+        scope.target,
+        text,
+        f.revision,
+        20,
+        scope.controller.signal,
+      );
+      if (
+        scope === writable &&
+        !scope.controller.signal.aborted &&
+        f === fix &&
+        currentFix &&
+        sourceCurrent(scope.source)
+      )
+        f.preview = { ...result, text, edit };
     } catch (e) {
-      f.preview = null;
-      f.error = api.errorMessage(e);
+      if (f === fix && currentFix) f.error = api.errorMessage(e);
     } finally {
       f.busy = false;
     }
   }
 
-  async function runFix() {
-    if (!fix || !canRun) return;
+  async function sendFix(action: 'apply' | 'query') {
+    const scope = writable;
+    if (
+      !scope ||
+      !fix ||
+      !currentFix ||
+      fix.busy ||
+      fix.unknown ||
+      fix.receipt ||
+      (action === 'apply' && !canRun) ||
+      !sourceCurrent(scope.source)
+    )
+      return;
     const f = fix;
+    const { text, edit } = f;
     f.busy = true;
     f.error = null;
+    // Consume approval before the final read, even if the read fails.
+    if (action === 'apply') f.preview = null;
+    // A refresh can replace the validation results while a write is in flight.
+    // The same open fix still owns the reply after its approval expires.
+    const owns = () =>
+      !scope.controller.signal.aborted &&
+      scope === writable &&
+      f === fix &&
+      sourceCurrent(scope.source);
+    let dispatched = false;
     try {
-      await api.update(ds, f.text);
-      f.ran = true;
-      // validate the drawn nodes again, so a fixed badge goes away
-      if (source && available) void run(source, targets, at);
+      await confirmHead(scope.target, f.revision, scope.controller.signal);
+      if (!owns() || !currentFix || f.edit !== edit || f.text !== text) return;
+      if (action === 'query') {
+        onopenquery?.(text);
+        return;
+      }
+      dispatched = true;
+      const res = await applyUpdate(scope.target, text, f.revision);
+      const receipt = await confirmedReceipt(scope.target, f.revision, res);
+      if (!owns()) return;
+      f.receipt = receipt;
+      void run(scope.source, targets, '');
     } catch (e) {
-      f.error = api.errorMessage(e);
+      if (!owns()) return;
+      f.preview = null;
+      const refusal = e instanceof api.ApiError && e.body && !hasReceiptFields(e.body);
+      if (!dispatched) {
+        f.error = api.errorMessage(e);
+      } else if (
+        refusal &&
+        ((e.status === 412 && e.code === 'precondition-failed') ||
+          (e.status === 404 && e.code === 'no-such-branch'))
+      ) {
+        f.error = `The server refused the update to ${targetLabel}. Refresh Explore and review the current branch.`;
+        void run(scope.source, targets, '');
+      } else if (refusal && [400, 401, 403, 415, 422, 507].includes(e.status)) {
+        f.error = api.errorMessage(e);
+      } else {
+        f.unknown = true;
+        f.error = `Could not confirm the update receipt for ${targetLabel}. Check the branch history before making another change.`;
+        void run(scope.source, targets, '');
+      }
     } finally {
       f.busy = false;
     }
@@ -396,7 +579,7 @@
   const shapeName = (s: string) => (s.startsWith('_:') || s === 'START' ? s : short(s));
   const kindName = (r: VResult) => (r.lang === 'shacl' ? `sh:${r.kind}` : r.kind);
   const stateName = $derived(
-    `${at ? `at ${at.replace(/^commit:/, 'commit ')}` : 'at the head'}${branch ? ` on ${branch}` : ''}`,
+    `${at ? `at ${at.replace(/^commit:/, 'commit ')}` : 'at the head'} on ${targetLabel}`,
   );
   const hasSparql = $derived(lang === 'shacl' && results.some((r) => r.kind === 'sparql'));
   const SOURCE_NAME: Record<SourceKind, string> = {
@@ -413,7 +596,7 @@
   };
 </script>
 
-<svelte:window {onkeydown} />
+<svelte:window {onkeydown} onstorage={editorChanged} />
 
 {#if isLive}
   <section class="vo" aria-label="Validation overlay">
@@ -477,6 +660,9 @@
       >
     </div>
     <p class="faint small">{lang === 'shex' ? 'ShEx' : 'SHACL'}, {stateName}.</p>
+    {#if readOnly || at || paused}
+      <p class="faint small">Return to a single branch at its head to preview and apply fixes.</p>
+    {/if}
     {#each groupResults(openResults.slice(0, PANEL_LIMIT)) as g (g.shape + g.kind)}
       <section class="vo-group">
         <h4 class="small">{shapeName(g.shape)} · {kindName(g.results[0])}</h4>
@@ -496,7 +682,11 @@
             <div class="row vo-actions">
               <button class="btn sm" onclick={() => showTriples(r)}>Show triples</button>
               {#if suggestFix(r, { prefixes })}
-                <button class="btn sm" onclick={() => void suggest(r)}>Suggest fix</button>
+                <button
+                  class="btn sm"
+                  disabled={!writable || !revision}
+                  onclick={() => void suggest(r)}>Suggest fix</button
+                >
               {/if}
             </div>
           </div>
@@ -507,42 +697,57 @@
       <p class="faint small">And {fmtInt(openResults.length - PANEL_LIMIT)} more results.</p>
     {/if}
 
-    {#if fix}
+    {#if fix && writable}
       <section class="vo-fix" aria-label="Suggested fix">
         <h4 class="small">Suggested fix</h4>
         <textarea
           class="mono"
           rows={Math.min(14, fix.text.split('\n').length + 1)}
           aria-label="Suggested update"
-          readonly={fix.busy}
+          readonly={fix.busy || !!fix.receipt || fix.unknown}
+          oninput={() => {
+            if (fix) fix.edit++;
+          }}
           bind:value={fix.text}></textarea>
         {#if placeholder}
           <p class="faint small">Fill in placeholders such as ?value before you preview.</p>
         {/if}
         <div class="row vo-actions">
-          <button class="btn sm primary" disabled={placeholder || fix.busy} onclick={preview}>
+          <button
+            class="btn sm primary"
+            disabled={!currentFix || placeholder || fix.busy || !!fix.receipt || fix.unknown}
+            onclick={preview}
+          >
             {#if fix.busy}<span class="spinner"></span>{/if} Preview
           </button>
-          <button
-            class="btn sm"
-            disabled={!canRun || fix.busy}
-            title={at
-              ? 'Return the canvas to the head to run an update'
-              : 'Preview the update first'}
-            onclick={runFix}>Run</button
+          <button class="btn sm" disabled={!canRun} onclick={() => void sendFix('apply')}
+            >Apply to {targetLabel}</button
           >
           {#if onopenquery}
-            <button class="btn sm ghost" onclick={() => onopenquery?.(fix!.text)}
-              >Open in Query</button
+            <button
+              class="btn sm ghost"
+              disabled={fix.busy || !currentFix || !!fix.receipt || fix.unknown}
+              onclick={() => void sendFix('query')}>Open in Query</button
             >
           {/if}
         </div>
+        {#if !currentFix && !fix.receipt && !fix.error}
+          <p class="faint small">
+            Validation changed. Choose a current result to preview a new fix.
+          </p>
+        {/if}
         {#if fix.error}<p class="danger small" role="alert">{fix.error}</p>{/if}
-        {#if fix.preview}
-          {@const p = fix.preview}
+        {#if fix.preview && currentFix}
+          {@const p = fix.preview.report}
           <div class="small vo-preview" role="status">
+            <p>Preview for {targetLabel} at commit {p.head}.</p>
             <p>{OUTCOME[p.outcome] ?? p.outcome}{p.error ? ` ${p.error}` : ''}</p>
-            {#if p.commit}
+            {#if p.outcome === 'commit' && !fix.preview.canApply}
+              <p>
+                This server does not advertise conditional Apply. Only the preview is available.
+              </p>
+            {/if}
+            {#if p.commit && p.wouldCommit}
               <p>{fmtInt(p.commit.inserted)} added, {fmtInt(p.commit.deleted)} removed.</p>
             {/if}
             {#if p.changes?.quads.length}
@@ -551,7 +756,7 @@
                 total={p.changes.total}
                 label="Changes the update would make"
                 maxHeight={180}
-                {ds}
+                ds={target}
               />
             {/if}
             <p class="resolution">
@@ -564,14 +769,15 @@
                 again after the update runs.
               {/if}
             </p>
-            {#if fix.previewed !== fix.text}<p class="faint">
-                The text changed since the preview.
-              </p>{/if}
+            {#if !unchanged}<p class="faint">The text changed since the preview.</p>{/if}
           </div>
         {/if}
-        {#if fix.ran}<p class="ok small" role="status">
-            Update applied. The canvas was validated again.
-          </p>{/if}
+        {#if fix.receipt}
+          <p class="ok small" role="status">
+            {fix.receipt.committed ? 'Applied to' : 'No changes to'}
+            {targetLabel} at commit {fix.receipt.commit.seq}.
+          </p>
+        {/if}
       </section>
     {/if}
   </div>
@@ -656,6 +862,11 @@
     gap: 6px;
     margin-top: 4px;
     flex-wrap: wrap;
+  }
+  .vo-fix .btn {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .vo-fix textarea {
     width: 100%;

@@ -4042,11 +4042,35 @@ check needs.
 
 The design and its rationale are in [C15 Write previews](specs/C15-write-previews.md).
 
-Any write can run as a dry run. An update, a Graph Store `PUT`, `POST` or `DELETE`, or an
-upload becomes one with the parameter `dryRun=true`, in the query string or an update's
+An ordinary update, a Graph Store `PUT`, `POST` or `DELETE`, or an
+upload becomes a dry run with the parameter `dryRun=true`, in the query string or an update's
 form body, or with the header `Sparkles-Dry-Run: true`. `dryRun` with no value means
 `true`, and `dryRun=false` is an ordinary write. Any other value is a `400`, so a typo
 never turns a preview into a write.
+
+`POST /{ds}/update` also accepts `application/vnd.sparkles.update-preview+json`.
+The body contains exactly one member, `previewUpdate`, a nonblank JSON string with
+the full SPARQL Update and its prologue. This representation requires a dry run
+before the update is parsed or executed. It requires no dry-run flag and rejects
+false or invalid explicit flags. The URI can select a `branch` and a `changes` limit.
+It must omit the operation selectors `update`, `query` and `previewUpdate`.
+
+An older Sparkles handler on the named update route would find no update text
+in this request and answer `400` with `missing 'update' parameter` on an admitted
+writable dataset. A server that ignores the legacy dry-run flags could execute a
+raw or form update as a write. Clients that require a preview across server
+versions send the preview-only representation directly to the named update route
+and keep the update text in the JSON string. Encoding ampersands as JSON
+`\u0026` escapes prevents literal form keys inside that string from becoming fields
+if the body is mislabelled as a form. The dataset root does not accept this
+representation.
+
+```sh
+curl 'localhost:3030/ds/update?branch=review&changes=20' \
+  -H 'Content-Type: application/vnd.sparkles.update-preview+json' \
+  -H 'Accept: application/json' \
+  --data-binary '{"previewUpdate":"INSERT DATA { <urn:s> <urn:p> <urn:o> }"}'
+```
 
 A dry run runs the write as it would run. It takes the writer lock, executes the update
 or the Graph Store change in a transaction against the head, and runs the dataset's
@@ -4058,10 +4082,10 @@ commit gets the number it would have got. Terms the write would add to the vocab
 are removed again. A write large enough for the bulk path builds its new index
 generation, validates and measures it, then deletes it.
 
-Every other parameter of the write applies: `timeout`, the query budgets of an update,
-`validate=false`, `validationLimit`, `Sparkles-Commit-Message`, `If-Match` and
-`If-None-Match`. A dry run needs the permission the write needs, and a read-only server
-refuses it like any write.
+A dry run keeps the write's timeout, query budgets, validation options and commit
+message. Graph Store writes and uploads also evaluate `If-Match` and `If-None-Match`.
+A dry run needs the permission the write needs, and a read-only server refuses it
+like any write.
 
 `changes=N`, from 0 to 10,000, lists up to `N` changed quads. A response looks like this:
 
@@ -4133,6 +4157,67 @@ A Graph Store `PUT` that goes through the write-ahead log deletes only the old q
 new content lacks, and inserts only the quads the graph lacks. Its result and its
 receipt are those of replacing the graph, and its log, change feed entry and incremental
 validation cover only what changed.
+
+### Reviewed updates and uploads
+
+A marked response to `application/vnd.sparkles.update-preview+json` advertises
+`application/vnd.sparkles.update-apply+json` in `Accept-Post`. After a successful
+preview with outcome `commit`, a client can send the reviewed text to the same
+update endpoint. The following request assumes a preview on `review` at head 42.
+
+```sh
+curl 'localhost:3030/ds@review/update?receipt=true' \
+  -H 'Content-Type: application/vnd.sparkles.update-apply+json' \
+  -H 'If-Match: W/"9d0c41e2-34fa-49b0-8e33-7076e41d5464:42:ttl"' \
+  --data-binary '{"applyUpdate":"INSERT DATA { <urn:s> <urn:p> <urn:o> }","datasetId":"3f1c9a2e-0192-414b-a40c-7df9e1bc5c4b"}'
+```
+
+The JSON object requires exactly one nonblank `applyUpdate` string and one
+`datasetId` from `Sparkles-Dataset-Id`. The single `If-Match` tag uses the serving
+`Sparkles-Branch-Id` and the preview's `head` from `Sparkles-Commit`. On `main` the
+branch UUID is the dataset UUID. Both UUIDs use lowercase hyphenated form.
+The head is an unsigned decimal integer without leading zeroes. Zero is valid.
+The predicted commit number and the branch that created an inherited commit do
+not identify the reviewed state.
+
+Apply rejects a missing or malformed tag, a list, a wildcard, repeated tags or
+`If-None-Match` with `400`. Omit `update`, `query`, `previewUpdate`, `applyUpdate`,
+`at`, `dryRun`, `changes` and `entailments` from the URI. Omit `Sparkles-Dry-Run`,
+`Sparkles-At` and `Accept-Datetime` too. The dataset root refuses this media type.
+Escape ampersands as `\u0026` in both JSON requests. If the server omits the
+capability or refuses the media type, stop. Raw and form updates ignore this
+condition, so retrying in either form could write to a different revision.
+
+For a reviewed upload, first check that `GET /$/branches/{ds}` returns
+`uploadBranchIfMatch: true`. Send the same form of tag using the selected row's
+`id` and `head` on the ordinary multipart `POST /{ds}@{branch}/upload?receipt=true`.
+The existing upload tag rules still apply. Every server that can receive the
+upload must enforce both the tag and the requested branch name through
+publication. A capability check on one server cannot establish this for its peers.
+
+The writer checks the serving branch and head, and for Apply the dataset UUID.
+It keeps the requested name bound to that branch through publication. A mismatch
+returns `412` with code `precondition-failed`. A missing or hidden branch returns
+`404` with code `no-such-branch`. A refusal requires a fresh review. The condition
+covers the destination and its RDF revision. The client retains the reviewed
+text, and external inputs may change between requests.
+
+Request a receipt with `receipt=true` or `Accept: application/x-sparkles+json`.
+On success the requested receipt accompanies the ordinary result in
+`application/x-sparkles+json`. Check `dataset`, `datasetId` and `Sparkles-Dataset-Id`
+against the reviewed dataset name and UUID. Check the [branch headers](#branches-and-merges)
+against the reviewed name and branch UUID. They identify the branch at publication
+even if it moves or disappears before the response arrives. On `main` both branch
+headers are absent. The receipt's `commit.seq` must match `Sparkles-Commit`.
+
+* When `committed` is true, `commit.parent` must equal the reviewed head.
+* When `committed` is false, `commit.seq` must equal the reviewed head. Its
+  `commit.parent` may be earlier or null, including on an inherited head.
+
+A bulk upload can publish a new generation even when the count is zero. Never
+follow redirects or automatically replay a reviewed write. If the response is
+lost or a success fails any check, the outcome is unknown. Inspect the history
+before deciding whether to start a fresh review.
 
 ### Applying RDF Patch
 
@@ -4341,7 +4426,9 @@ in the query string or the form body, and one in a JSON body is refused with `40
 same content negotiation, budgets, timeouts, rate-limit class, metrics, commit and
 history headers, and the caller's graph view. When the request names no format and its
 `Accept` is missing or `*/*`, the definition's `results` decides. The response carries
-`Sparkles-Query-Version`. A value that does not fit its type, a missing required value
+`Sparkles-Query-Version` and `Sparkles-Query-Digest` from the definition that ran.
+The digest distinguishes definitions when deleting and recreating a query reuses a
+version number. A value that does not fit its type, a missing required value
 and an unknown parameter are `400`. An unknown query is `404`.
 
 **Running a stored update.** A stored update runs only with `POST`, and a `GET` of one
@@ -4635,8 +4722,15 @@ and the query reads the caller's view of the dataset.
 A row is `{"values": [...]}` with one SPARQL JSON term or `null` per variable of `vars`,
 and `count` when the row was added or removed more than once. CONSTRUCT streams rows of
 `subject`, `predicate` and `object`. ASK streams `{commit, value}` at the start and a
-`diff` of `{commit, from, value}` only when the value changes. Each event's id is the
-commit it reflects.
+`diff` of `{commit, from, value}` only when the value changes.
+
+Only the final page of a snapshot or reset carries the commit as its SSE id. A diff or
+ASK answer carries its commit in one event. Buffer each replacement separately until
+`more: false`, then replace the previous result and advance its checkpoint together.
+On disconnect, discard the unfinished replacement. EventSource retains the last complete
+id, which takes precedence over the original `after` on reconnect. Before the first
+complete event, a reconnect uses the original `after` if supplied, or starts a new
+snapshot. Supply `after` only for a result the client already holds in full.
 
 A SELECT with `ORDER BY` and `LIMIT` streams its window. Each row then has a `position`,
 0 for the first row of the result, and a row with a `count` above 1 stands at that many
@@ -4900,8 +4994,12 @@ A native streaming response puts `rows` before `meta`. It includes the final cou
 capabilities only when the query has produced every row successfully. When the query or
 the serialization fails, the response carries no success metadata. `commit` and
 `datasetId` identify the snapshot the query read, as they do on eager HTTP responses. A
-graph query's response has an empty `triples` array and puts every result in `quads`,
-with a null graph for statements in the default graph. A streaming plan has this shape:
+streamed graph answer starts with default graph statements in `triples`. From the first
+named graph statement onward it uses `quads`, with a null graph for later default graph
+statements. An eager answer groups all default graph statements in `triples`. Read
+`triples` followed by `quads` and count both arrays against the same limit.
+
+A streaming plan has this shape:
 
 ```ts
 type CursorPlan = {
@@ -5205,6 +5303,13 @@ Sparkles-Dataset-Id: 3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa
 Both are exposed to cross-origin clients. The `application/x-sparkles+json` result
 format also has `meta.commit` and `meta.datasetId`.
 
+SPARQL query responses expose `Sparkles-Graph-Scope` in every result format. It
+records the effective `union=true` or `union=false` setting. When the request
+selects graphs, the dataset adds an inferred graph or grants restrict reads, the
+header includes a digest of the ordered default, named and additional graph lists
+and any read restrictions. Clients replaying a query should compare the entire
+header, since the union setting can change without a new commit.
+
 **Receipts.** Write responses keep their Fuseki-compatible bodies by default. With
 `Accept: application/x-sparkles+json` or `receipt=true`, the body adds a receipt. The
 status stays the same, except that a Graph Store DELETE returns `200` instead of `204`.
@@ -5392,7 +5497,7 @@ including `main`.
 
 | Method | Path | Result |
 |--------|------|--------|
-| GET | `/$/branches/{ds}` | `{dataset, datasetId, branches: Branch[], exemptPredicates}`, `main` first, then by name. Only the branches the caller may read are listed. |
+| GET | `/$/branches/{ds}` | Lists visible branches with `main` first, then by name. The response includes `dataset`, `datasetId`, `branches`, `exemptPredicates` and [`uploadBranchIfMatch`](#reviewed-updates-and-uploads). |
 | PATCH | `/$/branches/{ds}` | Sets `exemptPredicates`, the dataset's predicates exempt from conflicts. Needs `admin` on `main`. |
 | POST | `/$/branches/{ds}` | Creates a branch from JSON `{name, from?, at?, protected?, note?}`. `from` defaults to `main` and `at` to its head. Answers `201` with `Location` and the `Branch`. |
 | GET | `/$/branches/{ds}/{name}` | The `Branch`, or `404 no-such-branch`. |
@@ -9661,9 +9766,15 @@ other graphs leave them fresh, and so do changes to the inferred graph itself.
 
 Each commit records whether it may have changed the default graph. A commit recorded by
 an older version, or one whose record is no longer kept, counts as a change. For a named
-input graph, the server reads the commit diff restricted to that graph, once for each new
-head. When the diff can no longer read those commits, the inferences are stale with the
-reason "the changes since the materialization can no longer be read". A status written
+input graph, the server checks each intervening commit through the requested position.
+Adding a triple in one commit and removing it in the next leaves the inferences stale.
+An addition and removal that cancel within one transaction leave that graph unchanged.
+
+The server checks the change log and compares retained states for gaps. After replacing
+a replica at the same commit, it uses retained states alone. A known change makes the
+inferences stale even when another commit is missing. If the server cannot establish
+whether the inputs changed, it reports stale inferences with the reason
+"the changes since the materialization can no longer be read". A status written
 by an older version, or recorded for another dataset id, has unknown freshness
 (`stale: null`).
 
@@ -9902,7 +10013,9 @@ type DiagnosticsReport = {
 `status` is `violations-found` when an inconsistency check has findings. Otherwise it is
 `incomplete` when a check timed out or failed, and `none-found` when none did. Warnings
 never count. A timeout marks the remaining checks `timeout`, and the request does not
-fail with `408`. Errors are `400` for an unknown check id or a bad `limit`, `closure` or
+fail with `408`. If the timeout interrupts the freshness check, the report keeps its
+findings and sets `stale` and `commitsSince` to `null` for the included inferences.
+Errors are `400` for an unknown check id or a bad `limit`, `closure` or
 `format`, `404` for an unknown dataset, and `501` without the `reasoning` feature.
 Diagnostics are read-only and also work on `--read-only` servers.
 
@@ -13727,19 +13840,61 @@ requests carry the task id as `Mcp-Name`.
 
 ### Bridge to a server
 
-`sparkles mcp --url https://host:3030` serves stdio, as `sparkles mcp` does, but sends
-every message to the `/$/mcp` endpoint of that server, so that MCP hosts that launch
-stdio servers can use a database that a running server holds. The server's tools, limits
-and permissions apply. The bridge signs in with `--token`, else `SPARKLES_TOKEN`, else
-the token that `sparkles auth login` saved for that server, and an answer of `401` tells
-the host to run `sparkles auth login`. Plain `http` is refused for hosts other than
-localhost unless `--insecure-http` is given.
+`sparkles mcp --url https://host:3030` serves stdio and forwards admitted messages to
+the server's `/$/mcp` endpoint. The server's tools, limits and permissions apply
+alongside the bridge limits below. The bridge signs in with `--token`, else
+`SPARKLES_TOKEN`, else the token that `sparkles auth login` saved for that server.
+An answer of `401` tells the host to run `sparkles auth login`. Plain `http` is refused
+for hosts other than localhost unless `--insecure-http` is given.
 
 The bridge adds the transport's headers (`MCP-Protocol-Version`, `Mcp-Method` and
 `Mcp-Name`), writes each message of a JSON or SSE answer as one line, and runs requests
 concurrently. `notifications/cancelled` drops the HTTP request it names, which cancels
 the call on the server. A legacy session keeps its `Mcp-Session-Id`, opens its
 notification stream after `notifications/initialized`, and ends when stdin closes.
+
+The bridge admits four ordinary POSTs and four `subscriptions/listen` requests at a time
+in separate pools. It reserves one POST slot for cancellations and one for
+initialization notifications and replies to server requests. When a pool fills, a call
+with an ID receives JSON-RPC error `-32000` with `error.data.commitState` set to
+`not_started`. Excess notifications and client replies can be discarded.
+
+The stdout writer can hold 11 queued frames and one active frame. Together they
+have 32 MiB of credit for frame buffers and rejection IDs. Each worker can also
+stage a frame. If a rejection cannot enter the queue immediately, intake holds
+that one rejection and waits up to five seconds for both byte credit and a slot.
+Later stdin messages, including cancellation, wait behind it. If capacity stays
+unavailable, the bridge disconnects.
+
+Each stdin line can contain up to 4 MiB before the line ending. The bridge stops intake
+as soon as a line exceeds that limit and exits with an error after a bounded output
+drain. The oversized message and any later input are discarded. A JSON HTTP body,
+an SSE event's JSON payload, and an encoded stdout message each have an 8 MiB limit.
+The stdout limit excludes its newline. The bridge allows five seconds to write and
+flush each stdout line before closing output. Cancellation can suppress a queued
+terminal reply. Once the writer starts a line, it finishes or closes stdout. An
+ID with a pending terminal frame stays in use until the bridge processes its
+flush or discard. Intake ignores requests that repeat an ID still in use.
+
+A transport failure for an admitted call returns JSON-RPC error `-32603` with
+`error.data.commitState` set to `unknown` when stdout can deliver it. An
+undelivered reply on disconnect also leaves the remote outcome unknown.
+
+The upstream HTTP timeout covers sending a POST and reading its response body. It
+is 1,830 seconds for ordinary POSTs and five seconds for cancellation POSTs. SSE
+events already read from HTTP can finish delivery later under the stdout limits.
+
+The bridge processes SSE events in order. For a listen request it has 30 seconds
+to recognize a matching acknowledgement with a valid subscription filter. The
+time spent forwarding earlier events counts, even when the acknowledgement is
+already in the same HTTP chunk. Once recognized, the acknowledgement and subsequent
+events use the normal stdout limits. The watch may remain open until cancellation,
+shutdown or upstream closure.
+
+On clean stdin EOF, the bridge gives ordinary, cancellation and peer POSTs up to five seconds
+to finish. It then cuts off remaining network reads and gives the workers and stdout
+up to five more seconds to finish. Ending a legacy HTTP session gets a separate
+five-second attempt.
 
 ```json
 { "command": "sparkles", "args": ["mcp", "--url", "https://sparql.example.org"] }

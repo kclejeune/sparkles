@@ -177,8 +177,10 @@ Errors:
 - 404: an unknown dataset;
 - 501: a build without the `reasoning` feature.
 
-There is no `408`. A timeout marks the remaining checks `timeout`, and the report says
-`incomplete`.
+There is no `408` for the report timeout. A timeout marks the remaining checks
+`timeout`. The status follows the precedence above. If the report budget expires
+before freshness is established, the report keeps its findings and reports unknown
+freshness for the included inferences.
 
 ### 2.4 CLI
 
@@ -719,10 +721,25 @@ except that a refused destination or a spent budget fails the run, as it fails a
 The status records the configuration and the resolved input graphs, including the names
 of imports that did not resolve. The inferences are fresh while no commit after the
 recorded one changed one of these graphs. The commit's flag answers for the default
-graph, as in Phase 2. For a named graph, the server reads the commit diff restricted to
-that graph, once per new head, and remembers the answer for the dataset. When the diff
-can no longer read the commits, the status is stale with the reason "the changes since
-the materialization can no longer be read". A commit that adds or removes an
+graph, as in Phase 2. For named inputs the server checks the changes of each commit
+through the requested position. Suppose a run records commit N. Adding a triple to a
+watched graph at N+1 and removing it at N+2 makes both positions stale. A transaction
+that cancels its own addition and commits only an unrelated change leaves the run fresh.
+
+The server reads the change log in bounded windows and compares each missing commit
+with its parent for the watched graphs. A complete log prefix can be reused within the
+same open generation while the log retains it. The first changed commit makes that
+position and later positions stale. Earlier positions use only the changes through
+their own commit. A witnessed change after a gap proves staleness at that position
+without establishing freshness before it. After a same-head replica replacement,
+the durable generation floor excludes the previous log and cached answers, including
+after reopen. A reader holding a snapshot from below that floor cannot use the
+replacement history to establish freshness, even at an equal commit. Compaction
+alone leaves earlier snapshots eligible. The server compares consecutive retained
+states within the read budget.
+If the check cannot establish whether the inputs changed, the status
+is stale with the reason "the changes since the materialization can no longer be read".
+A commit that adds or removes an
 `owl:imports` triple changes an input graph, so it makes the inferences stale too.
 
 ### 11.4 Incremental runs
@@ -1045,11 +1062,11 @@ deletions still run in full. The UI shows the run's method only in the task mess
   server passes its outbound policy and `--load-dir`, and the CLI its local policy.
   `refreshImports` drops and loads again, in one commit each, the copies that the status
   lists as fetched.
-- **Staleness.** The default graph keeps the commit flag of Phase 2. A named input
-  graph is checked with the commit diff restricted to it, remembered by dataset and
-  recorded commit so that each new head reads only the commits since the last one asked
-  about. An in-memory dataset whose kept states no longer reach the recorded commit
-  reports stale inferences.
+- **Staleness.** The default graph keeps the commit flag of Phase 2. Named graphs
+  use per-commit changes. Repeated reads reuse complete change log evidence for the
+  open generation, dataset, recorded commit and watched names. Reopening a dataset,
+  replacing its history or dropping log entries invalidates that evidence. The
+  server checks gaps again because a retained state can disappear at the same head.
 - **Incremental runs.** The commit diff of each input graph, or the deltas of a kept
   closure, give the changes of each graph, and a triple joins or leaves the union only
   when no other input graph holds it. The kept closure and `reasoning-generalized.json`

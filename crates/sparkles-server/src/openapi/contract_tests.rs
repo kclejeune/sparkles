@@ -419,6 +419,56 @@ async fn until(app: &axum::Router, uri: &str, done: impl Fn(&J) -> bool) {
     panic!("{uri} did not get ready");
 }
 
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn automatic_routing_decision_and_budget_error_match_query_setting_schema() {
+    let doc = build("test");
+    for limit in [None, Some(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+        state.limits.query_memory_bytes = limit;
+        let state = Arc::new(state);
+        let ds = state.attach("r", DbType::Mem, None).unwrap();
+        ds.dataset
+            .update(
+                "INSERT DATA { <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }",
+            )
+            .unwrap();
+        ds.dataset
+            .set_query_reasoning(Some(sparkles::reasoning::QuerySetting {
+                default: Some("demand".into()),
+                profile: Some("auto".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+        let app = crate::http::router(state);
+        let response = checked(
+            &doc,
+            &app,
+            "GET",
+            "/$/reason/{ds}/query",
+            "/$/reason/r/query",
+            None,
+        )
+        .await;
+        let routing = &response["routing"];
+        if limit.is_some() {
+            assert_eq!(routing.as_object().unwrap().len(), 1);
+            assert!(
+                routing["error"]
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("memory"),
+                "{response}"
+            );
+        } else {
+            assert_eq!(routing["resolvedProfile"], "rdfs-simple", "{response}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn admin_responses_match_their_schemas() {
     let dir = tempfile::tempdir().unwrap();

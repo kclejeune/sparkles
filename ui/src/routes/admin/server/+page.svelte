@@ -7,7 +7,7 @@
   import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtDuration, fmtInt, fmtTime } from '$lib/format';
   import { fmtSeconds, hitRatio, requestRows, type RequestRow } from '$lib/metrics';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import Icon from '$components/Icon.svelte';
   import ModelsSettings from '$components/ModelsSettings.svelte';
   import NotificationsSettings from '$components/NotificationsSettings.svelte';
@@ -37,9 +37,9 @@
   let infoJson = '';
 
   /** Loads the server document; true when something besides the uptime changed. */
-  async function load(): Promise<boolean> {
+  async function load(retry?: PollRetry): Promise<boolean> {
     try {
-      const next = await api.serverInfo();
+      const next = await api.serverInfo(retry);
       info = next;
       fetchedAt = Date.now();
       error = null;
@@ -53,12 +53,12 @@
     }
   }
 
-  async function loadStatus() {
+  async function loadStatus(retry?: PollRetry) {
     await auth.ensure();
     const [r, m] = await Promise.allSettled([
       api.ready(),
       auth.hasServer('metrics')
-        ? api.metricsSnapshot()
+        ? api.metricsSnapshot(undefined, retry)
         : Promise.reject(new Error('requires the metrics permission')),
     ]);
     if (r.status === 'fulfilled') {

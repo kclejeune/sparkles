@@ -1141,7 +1141,8 @@ pub enum Stop {
     /// Tier D derived more conclusions than its bound, which is the run's own stop and
     /// not the caller's
     Work {
-        used: usize,
+        work: usize,
+        peak: usize,
     },
     /// Rooted constant merging discovered an unconditional unit constant equality in the
     /// root context and halted the prefix cleanly for a quotient restart
@@ -2698,7 +2699,10 @@ fn emit_horn_trace(
 ) {
     let mib = |b: usize| b as f64 / (1024.0 * 1024.0);
     let dyn_after = bounds.dynamic.map_or(0, Dynamic::len);
-    let work = bounds.dl.map_or(0, |d| d.work());
+    let work = match stop {
+        Some(Stop::Work { work, .. }) => work,
+        _ => bounds.dl.map_or(0, |d| d.work()),
+    };
     let (blocks_n, blocks_all, blocks_r4, blocks_ix_bytes) =
         ix.horn.as_deref().map_or((0, 0, 0, 0), |h| {
             (
@@ -3058,7 +3062,8 @@ pub fn saturate_counted_tracked(
         // the most counted, waiting messages included, which is what passed the limit
         STOP_MEMORY => Some(Stop::Memory { used: peak }),
         STOP_WORK => Some(Stop::Work {
-            used: bounds.dl.map_or(0, |d| d.work()),
+            work: bounds.dl.map_or(0, |d| d.work()),
+            peak,
         }),
         #[cfg(test)]
         STOP_MERGE => Some(Stop::Merge { used: peak }),
@@ -13619,7 +13624,7 @@ mod hot_loop_opt_tests {
     }
 
     #[test]
-    fn stop_work_reports_dl_work_units_not_memory_peak() {
+    fn stop_work_reports_dl_work_units_and_memory_peak() {
         let mut it = Interner::new();
         let a = it.class(&Class::new("http://ex.org/sw#A"));
         let ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
@@ -13646,9 +13651,10 @@ mod hot_loop_opt_tests {
         assert!(totals.peak >= 2_000_000);
         assert_eq!(
             stop,
-            Some(Stop::Work { used: 7 }),
-            "Stop::Work must carry DL work units (7), not memory peak ({})",
-            totals.peak
+            Some(Stop::Work {
+                work: 7,
+                peak: totals.peak,
+            })
         );
     }
 

@@ -25,17 +25,18 @@ sparkles-shacl = { path = "../sparkles-shacl", optional = true }
 sparkles-shex = { path = "../sparkles-shex", optional = true }
 sparkles-alloc = { path = "../sparkles-alloc", optional = true, features = ["local-dynamic-tls"] }
 sparkles-reasoner = { path = "../sparkles-reasoner", optional = true }
+tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false, optional = true }
+nix = { version = "0.31.3", default-features = false }
 
 [build-dependencies]
 napi-build = "2"
 
 [features]
-failpoints = ["sparkles/failpoints", "dep:nix"]
+failpoints = ["sparkles/failpoints"]
 default = ["reasoning", "ontology", "shacl", "shex", "text", "geo", "backup", "graphql", "mimalloc"]
 reasoning = ["sparkles/reasoning", "dep:sparkles-reasoner"]
 # the OWL 2 ontology handle (`dataset.ontology`, spec F21)

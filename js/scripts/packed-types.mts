@@ -19,7 +19,7 @@ import {
   type PolicyRun,
   type RetentionReport,
 } from '@sparkles-rdf/engine';
-import { SparklesClient } from '@sparkles-rdf/client';
+import { SparklesClient, type UpdatePreview } from '@sparkles-rdf/client';
 const local = Dataset.memory();
 const ds: SparqlDataset = local;
 const term: RDF.NamedNode = factory.namedNode('urn:typed');
@@ -49,6 +49,26 @@ const head = await local.history.commit();
 const commit: bigint | undefined = head?.seq;
 void commit;
 const client = new SparklesClient('http://localhost:3000');
+const remote = client.dataset('typed');
+const preview: UpdatePreview = await remote.previewUpdate('INSERT DATA {}', { changes: 1 });
+const candidate: bigint = preview.commit.seq;
+const candidateKind: string = preview.commit.kind;
+const candidateRef: string = preview.commit.ref;
+const candidateGeneration: string = preview.commit.generation;
+const candidateBulk: boolean = preview.commit.bulk;
+const candidateExact: boolean | undefined = preview.commit.exact;
+void candidate;
+void candidateKind;
+void candidateRef;
+void candidateGeneration;
+void candidateBulk;
+void candidateExact;
+await remote.batch(['INSERT DATA {}', 'DELETE DATA {}'] as const);
+await remote.batch((batch): void => batch.update('INSERT DATA {}'));
+// @ts-expect-error Remote collectors cannot await or return promises.
+await remote.batch(async (batch) => batch.update('INSERT DATA {}'));
+// @ts-expect-error A collector that returns a promise on any path is asynchronous.
+await remote.batch(() => (Math.random() > 0.5 ? Promise.resolve() : undefined));
 await client.api.GET('/$/datasets');
 await client.api.POST('/$/datasets', { body: { dbName: 'typed', dbType: 'mem' } });
 await local.close();

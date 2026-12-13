@@ -54,6 +54,64 @@ async fn file_loads_need_a_load_dir() {
 }
 
 #[tokio::test]
+async fn preview_representation_uses_file_load_policy_and_rolls_back() {
+    let files = tempfile::tempdir().unwrap();
+    let f = files.path().join("preview.nt");
+    std::fs::write(&f, "<urn:preview> <urn:p> <urn:b> .\n").unwrap();
+    let load = format!("LOAD <file://{}>", f.display());
+    let request = || {
+        Request::post("/ds/update?changes=1")
+            .header(header::CONTENT_TYPE, crate::sparql::UPDATE_PREVIEW)
+            .body(Body::from(
+                serde_json::json!({ "previewUpdate": load }).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let denied = server();
+    let r = send(&denied.app, request()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(
+        r.json()["error"],
+        "LOAD <file:…> is not enabled: no load directory is configured"
+    );
+
+    let s = with_file_loads(FileLoads::under(files.path()).unwrap());
+    let ds = s.state.get("ds").unwrap();
+    let head = ds.store.head_commit().seq;
+    let r = send(&s.app, request()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let report = r.json();
+    assert_eq!(report["dryRun"], true);
+    assert_eq!(report["wouldCommit"], true);
+    assert_eq!(report["changes"]["quads"][0]["subject"], "<urn:preview>");
+    assert_eq!(ds.store.head_commit().seq, head);
+    assert_eq!(ds.store.snapshot().len(), 0);
+
+    let owner = ds.store.owner_dataset_id();
+    let apply = || {
+        Request::post("/ds/update?receipt=true")
+            .header(
+                header::CONTENT_TYPE,
+                "application/vnd.sparkles.update-apply+json",
+            )
+            .header(header::IF_MATCH, format!("W/\"{owner}:{head}:ttl\""))
+            .body(Body::from(
+                serde_json::json!({"applyUpdate": load, "datasetId": owner}).to_string(),
+            ))
+            .unwrap()
+    };
+    let r = send(&s.app, apply()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["commit"]["parent"], head);
+    let r = send(&s.app, apply()).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(r.json()["code"], "precondition-failed");
+    assert_eq!(ds.store.head_commit().seq, head + 1);
+    assert_eq!(ds.store.snapshot().len(), 1);
+}
+
+#[tokio::test]
 async fn prefixes_are_capped() {
     let s = server();
     let post = |i: usize| {

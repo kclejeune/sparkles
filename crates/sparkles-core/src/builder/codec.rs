@@ -21,12 +21,18 @@ thread_local! {
     static PEAK_DECODERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "zstd")]
+#[derive(Default)]
+struct CachedCodecs {
+    encoder: std::cell::RefCell<Option<BlockCodec>>,
+    decoder: std::cell::RefCell<Option<BlockDecoder>>,
+}
+
+#[cfg(feature = "zstd")]
 thread_local! {
-    static CODEC: std::cell::RefCell<Option<BlockCodec>> =
-        const { std::cell::RefCell::new(None) };
-    #[cfg(feature = "zstd")]
-    static DECODER: std::cell::RefCell<Option<BlockDecoder>> =
-        const { std::cell::RefCell::new(None) };
+    // Keep one pointer in the native addon's bounded TLS segment. Each side retains
+    // its own borrow and initializes its C context only when first used.
+    static CACHED_CODECS: Box<CachedCodecs> = Box::default();
 }
 
 /// A compressor that keeps its context from one block to the next and frees it on drop.
@@ -135,8 +141,9 @@ impl Drop for BlockDecoder {
 /// Bounded spill and compaction paths use scoped [`BlockCodec`] instances directly so C
 /// compression contexts are freed before budget charges are reduced or released.
 pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
-    match CODEC.try_with(|cell| {
-        let mut guard = cell.borrow_mut();
+    #[cfg(feature = "zstd")]
+    match CACHED_CODECS.try_with(|cache| {
+        let mut guard = cache.encoder.borrow_mut();
         match guard.as_mut() {
             Some(c) => c.compress(raw),
             None => guard.insert(BlockCodec::new()?).compress(raw),
@@ -145,6 +152,8 @@ pub(super) fn compress(raw: &[u8]) -> Result<Vec<u8>> {
         Ok(res) => res,
         Err(_) => BlockCodec::new()?.compress(raw),
     }
+    #[cfg(not(feature = "zstd"))]
+    BlockCodec::new()?.compress(raw)
 }
 
 /// Strict upper bound on the byte length produced by [`compress`] for an input of at most
@@ -211,8 +220,8 @@ pub(super) const fn decoder_working_set_bytes() -> usize {
 pub(super) fn decompress(comp: &[u8], len: usize, out: &mut Vec<u8>, what: &str) -> Result<()> {
     #[cfg(feature = "zstd")]
     {
-        match DECODER.try_with(|cell| {
-            let mut guard = cell.borrow_mut();
+        match CACHED_CODECS.try_with(|cache| {
+            let mut guard = cache.decoder.borrow_mut();
             let d = match guard.as_mut() {
                 Some(d) => d,
                 None => guard.insert(BlockDecoder::new()?),
@@ -261,12 +270,12 @@ pub(super) fn peak_thread_decoders() -> usize {
 
 #[cfg(all(test, feature = "zstd"))]
 pub(super) fn thread_local_encoder_live() -> bool {
-    CODEC.with(|cell| cell.borrow().is_some())
+    CACHED_CODECS.with(|cache| cache.encoder.borrow().is_some())
 }
 
 #[cfg(all(test, feature = "zstd"))]
 pub(super) fn thread_local_decoder_live() -> bool {
-    DECODER.with(|cell| cell.borrow().is_some())
+    CACHED_CODECS.with(|cache| cache.decoder.borrow().is_some())
 }
 
 #[cfg(test)]
@@ -340,7 +349,7 @@ mod tests {
             );
             assert!(
                 !thread_local_encoder_live(),
-                "scoped BlockCodec must not populate TLS CODEC"
+                "scoped BlockCodec must not populate the encoder cache"
             );
 
             let mut out = Vec::new();
@@ -358,10 +367,81 @@ mod tests {
             );
             assert!(
                 !thread_local_decoder_live(),
-                "scoped BlockDecoder must not populate TLS DECODER"
+                "scoped BlockDecoder must not populate the decoder cache"
             );
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn cached_zstd_contexts_reuse_independent_slots() {
+        std::thread::spawn(|| {
+            let raw = b"temporary builder block";
+            let comp = compress(raw).unwrap();
+            assert_eq!(live_thread_encoders(), 1);
+            assert_eq!(live_thread_decoders(), 0);
+
+            let mut out = Vec::new();
+            CACHED_CODECS.with(|cache| {
+                let _encoder = cache.encoder.borrow_mut();
+                decompress(&comp, raw.len(), &mut out, "test").unwrap();
+            });
+            assert_eq!(out, raw);
+            assert_eq!(live_thread_decoders(), 1);
+
+            CACHED_CODECS.with(|cache| {
+                let _decoder = cache.decoder.borrow_mut();
+                assert_eq!(compress(raw).unwrap(), comp);
+            });
+            out.clear();
+            decompress(&comp, raw.len(), &mut out, "test").unwrap();
+            assert_eq!(out, raw);
+            assert_eq!(peak_thread_encoders(), 1);
+            assert_eq!(peak_thread_decoders(), 1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "zstd", target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn cached_zstd_contexts_drop_before_tls_teardown_fallback() {
+        const RAW: &[u8] = b"builder block during TLS teardown";
+        struct CheckAfterCache(std::sync::mpsc::Sender<(bool, bool)>);
+
+        impl Drop for CheckAfterCache {
+            fn drop(&mut self) {
+                let released = CACHED_CODECS.try_with(|_| ()).is_err()
+                    && live_thread_encoders() == 0
+                    && live_thread_decoders() == 0;
+                let mut out = Vec::new();
+                let decoded = compress(RAW)
+                    .and_then(|comp| decompress(&comp, RAW.len(), &mut out, "test"))
+                    .is_ok();
+                let fell_back = decoded
+                    && out == RAW
+                    && live_thread_encoders() == 0
+                    && live_thread_decoders() == 0;
+                let _ = self.0.send((released, fell_back));
+            }
+        }
+
+        thread_local! {
+            static CHECK_AFTER_CACHE: std::cell::RefCell<Option<CheckAfterCache>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // GNU/Linux runs these TLS destructors in reverse registration order.
+            CHECK_AFTER_CACHE.with(|check| *check.borrow_mut() = Some(CheckAfterCache(send)));
+            let comp = compress(RAW).unwrap();
+            decompress(&comp, RAW.len(), &mut Vec::new(), "test").unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(recv.try_recv().unwrap(), (true, true));
     }
 }

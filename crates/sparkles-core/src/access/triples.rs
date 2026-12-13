@@ -220,6 +220,8 @@ pub(crate) struct MaskCacheLink {
 /// }
 /// ```
 pub struct Mask {
+    /// The exact physical input against which core decided guards before masking.
+    pub(crate) source: Option<crate::access::BoundSnapshot>,
     /// unique in the process (caches keyed by a snapshot's identity tell masks apart)
     pub id: u64,
     /// the view's key: two masks of one commit with the same key hide the same quads
@@ -234,6 +236,7 @@ pub struct Mask {
     pub(crate) text_delta: Option<[crate::store::KeySet; 2]>,
     /// optional non-owning link to evict our dead slot from the base snapshot's cache
     pub(crate) cache_link: std::sync::OnceLock<MaskCacheLink>,
+    pub(crate) session_hold: Option<Arc<super::Reservation>>,
 }
 
 impl std::fmt::Debug for Mask {
@@ -438,6 +441,7 @@ pub(crate) fn apply(snap: &Snapshot, hidden: Vec<Key>, key: String) -> Snapshot 
         delta,
         counts: Default::default(),
         mask: Some(Arc::new(Mask {
+            source: Some(crate::access::BoundSnapshot::of(snap)),
             id: MASK_IDS.fetch_add(1, Ordering::Relaxed),
             key,
             hidden,
@@ -445,6 +449,7 @@ pub(crate) fn apply(snap: &Snapshot, hidden: Vec<Key>, key: String) -> Snapshot 
             #[cfg(feature = "text")]
             text_delta: Mask::text_delta(snap),
             cache_link: std::sync::OnceLock::new(),
+            session_hold: None,
         })),
         ..snap.clone()
     }

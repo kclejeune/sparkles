@@ -19,7 +19,7 @@
 //! - Exhausted region/solver budget propagation under strict and non-strict modes.
 //! - Large data-property cardinality bounds in `dtcheck`.
 
-use sparkles_owl::classify::{Classifier, Consistency, Limits};
+use sparkles_owl::classify::{Classifier, Consistency, Error, Limits};
 use sparkles_owl::model::{Axiom, Class};
 use sparkles_owl::ofn_read;
 use std::time::Instant;
@@ -571,36 +571,44 @@ fn p1_1_core_clash_survives_query_clutter_and_region_overflow_marks_incomplete()
     assert!(out_clutter.complete, "excluded={:?}", k_clutter.excluded());
     assert!(out_clutter.taxonomy.is_subclass(&c("A"), &Class::nothing()));
 
-    // Active-only 9-atom region budget overflow (512 masks > default 256):
-    // strict mode MUST refuse instead of certifying a false complete taxonomy, and
-    // non-strict mode MUST set `dl_counting_over` and report exclusions.
-    let overflow_body = "
-        SubClassOf(:A ObjectMinCardinality(100 :r ObjectUnionOf(:B0 :B1 :B2 :B3 :B4 :B5 :B6 :B7 :B8)))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B0))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B1))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B2))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B3))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B4))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B5))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B6))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B7))
-        SubClassOf(:A ObjectMaxCardinality(11 :r :B8))
-    ";
-    let (_, strict_res) = classify_strict(overflow_body);
-    assert!(
-        strict_res.is_err(),
-        "strict mode must refuse when active region budget is exhausted"
-    );
+    // Each B participates in both bounds, so the fillers remain active and independent.
+    // The sum of the upper bounds is below the minimum of 100 for the union.
+    // The ordinary counting solver has room for 256 regions. The counted tableau can
+    // settle some instances beyond that, with a separate budget of 2,048 regions.
+    for (atoms, maximum, bounds) in [(9, 11, false), (12, 8, true)] {
+        let fillers: Vec<_> = (0..atoms).map(|i| format!(":B{i}")).collect();
+        let mut overflow = format!(
+            "SubClassOf(:A ObjectMinCardinality(100 :r ObjectUnionOf({})))",
+            fillers.join(" "),
+        );
+        for filler in &fillers {
+            overflow.push_str(&format!(
+                "\nSubClassOf(:A ObjectMaxCardinality({maximum} :r {filler}))"
+            ));
+        }
+        let axioms = parse(&overflow);
+        let limits = Limits {
+            threads: 1,
+            bounds,
+            ..Limits::default()
+        };
+        let strict = Classifier::of(&axioms).classify(&Limits {
+            strict: true,
+            ..limits.clone()
+        });
+        assert!(
+            matches!(strict, Err(Error::Incomplete(ref excluded)) if !excluded.is_empty()),
+            "strict mode must refuse exhausted active regions with {atoms} fillers: {strict:?}"
+        );
 
-    let (k_ns, out_ns) = classify_counting(overflow_body);
-    assert!(
-        out_ns.stats.dl_counting_over,
-        "region exhaustion must trigger dl_counting_over"
-    );
-    assert!(
-        !out_ns.complete && !k_ns.excluded().is_empty(),
-        "region exhaustion must report incomplete with excluded counting axioms"
-    );
+        let mut classifier = Classifier::of(&axioms);
+        let out = classifier.classify(&limits).unwrap();
+        assert!(out.stats.dl_counting_over, "{atoms} fillers");
+        assert!(
+            !out.complete && !classifier.excluded().is_empty(),
+            "{atoms} fillers"
+        );
+    }
 }
 
 #[test]

@@ -75,7 +75,7 @@
   import OverviewView, { type OverviewCommunity } from '$components/OverviewView.svelte';
   import CommunityReport from '$components/CommunityReport.svelte';
   import * as gr from '$lib/graphrag';
-  import { branchParam, onBranch } from '$lib/branches';
+  import { branchParam, onBranch, validBranchName } from '$lib/branches';
   import PathPanel from '$components/PathPanel.svelte';
   import type { Picked } from '$components/EntityPicker.svelte';
   import * as pf from '$lib/paths';
@@ -204,10 +204,11 @@
     if (previousResourceTarget === target) return;
     previousResourceTarget = target;
     untrack(() => {
-      graphRuns.claim('graph');
       histRuns.claim('history');
-      graphReading = false;
       graphPlaying = false;
+      vMarked = null;
+      vBadges = new Map();
+      vGraphIri = '';
       histFor = '';
       hist = null;
       histError = null;
@@ -221,8 +222,6 @@
       editable = {};
       creatable = {};
       editing = false;
-      const iri = page.url.searchParams.get('iri');
-      if (iri) void focusOn(iri, undefined, true);
     });
   });
 
@@ -286,6 +285,8 @@
   let drawLog = new Map<string, DrawnGroup>();
 
   function resetGraph() {
+    graphRuns.claim('graph');
+    graphReading = false;
     graphGen.bump();
     expandCtl.abort();
     expandCtl = new AbortController();
@@ -473,17 +474,20 @@
   let exAgainst = $state(urlAgainst ?? '');
   /** The branches of the dataset, to compare the graph and the schema across. */
   let branchNames = $state<string[]>([]);
+  let branchHead = $state<number | null>(null);
   $effect(() => {
     const name = ds;
     const selected = overviewBranch ?? 'main';
     branchNames = [];
+    branchHead = null;
     if (!name) return;
     const ctl = new AbortController();
     api
       .branches(name, ctl.signal)
       .then((l) => {
-        if (ds === name && selected === (overviewBranch ?? 'main'))
-          branchNames = l.branches.map((b) => b.name).filter((n) => n !== selected);
+        if (ctl.signal.aborted || ds !== name || selected !== (overviewBranch ?? 'main')) return;
+        branchNames = l.branches.map((b) => b.name).filter((n) => n !== selected);
+        branchHead = l.branches.find((b) => b.name === selected)?.head ?? null;
       })
       .catch(() => {});
     return () => ctl.abort();
@@ -496,6 +500,36 @@
   let graphSlider: TimeSlider | undefined = $state();
   /** Either slider is open, so the properties are read at the state they name. */
   const timeActive = $derived(stripOpen || graphTimeOpen);
+
+  // A client-side link can change just the time selectors without remounting
+  // Explore. Slider changes already own the matching state when syncUrl runs.
+  $effect(() => {
+    const params = page.url.searchParams;
+    if (params.get('tab') === 'schema' || params.get('tab') === 'search') return;
+    const at = params.get('at') ?? '';
+    const from = params.get('from') ?? '';
+    const against = params.get('against') ?? '';
+    const iri = params.get('iri');
+    untrack(() => {
+      // A link to another resource can repeat the strip's selector while
+      // the graph still shows the head. Apply that selector to the new graph.
+      const newFocus = iri && (!focusId || nodes[focusId]?.iri !== iri);
+      if (
+        !(newFocus && (at || from || against)) &&
+        at === exAt &&
+        from === (exCompare ? exFrom : '') &&
+        against === (exCompare ? exAgainst : '')
+      )
+        return;
+      graphPlaying = false;
+      vPlaying = false;
+      exAt = at;
+      exFrom = from;
+      exAgainst = against;
+      exCompare = !!(from || against);
+      graphTimeOpen = stripOpen = !!(at || exCompare);
+    });
+  });
   /**
    * The canvas shows a past state, where the route's tree of the latest inferences may not
    * hold, so the panel says so and the premises it drew are no longer marked.
@@ -523,7 +557,9 @@
   async function loadHistory(name: string, iri: string) {
     const owns = histRuns.claim('history');
     const signal = histRuns.signal('history');
-    if (histFor && histFor !== iri) {
+    // The resource strip shares the graph's selectors while graph history is open.
+    // Moving the focus must not turn a historical or comparison link into a head read.
+    if (!graphTimeOpen && histFor && histFor !== iri) {
       exAt = '';
       exFrom = '';
       exCompare = false;
@@ -1199,12 +1235,12 @@
   }
   $effect(() => {
     const p = vProbe;
-    const name = ds;
-    const forDs = vProbeFor;
+    const name = resourceTarget;
+    const forTarget = vProbeFor;
     const choice = vChoice;
     untrack(() => {
       // until the overlay has probed this dataset, the lens is not offered
-      if (!p || !name || forDs !== name) {
+      if (!p || !name || forTarget !== name) {
         lenses.setValidation(false, null);
         return;
       }
@@ -1663,8 +1699,8 @@
       const gone = at ? timeFailure(e) : null;
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
-        graphSlider?.reject({ seq: gone.seq, readable: gone.readable });
-        strip?.reject({ seq: gone.seq, readable: gone.readable });
+        graphSlider?.reject(gone);
+        strip?.reject(gone);
         drawnKey = timeKey();
         return;
       }
@@ -1811,7 +1847,7 @@
       const gone = timeFailure(e);
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
-        graphSlider?.reject({ seq: gone.seq, readable: gone.readable });
+        graphSlider?.reject(gone);
         drawnKey = timeKey();
         return;
       }
@@ -1821,6 +1857,20 @@
       if (owns()) graphReading = false;
     }
   }
+
+  // Focus only after initial time controls have reconciled, preserving a past-state URL.
+  $effect(() => {
+    const iri = page.url.searchParams.get('iri');
+    const urlTab = page.url.searchParams.get('tab');
+    void resourceTarget;
+    untrack(() => {
+      if (!iri) return;
+      // a link to a resource, such as a top bar search hit, shows it in the graph, also
+      // when it is the resource already focused; the page's own tabs keep `tab` in the URL
+      if (!urlTab && tab !== 'graph') tab = 'graph';
+      if (!focusId || nodes[focusId]?.iri !== iri) void focusOn(iri, undefined, true);
+    });
+  });
 
   // the graph follows the graph slider: a time-lapse step applies its changes, any other
   // move reads the graph again
@@ -1844,6 +1894,9 @@
 
   async function focusOn(iri: string, label?: string, fromUrl = false) {
     resetGraph();
+    // This expansion already reads the destination state. A simultaneous slider
+    // change must not replay the empty expansion log over the new focus.
+    drawnKey = timeKey();
     const n = ensureNode({ type: 'uri', value: iri }, label);
     focusId = n.id;
     selectedId = n.id;
@@ -1955,8 +2008,8 @@
       const gone = at ? timeFailure(e) : null;
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
-        strip?.reject({ seq: gone.seq, readable: gone.readable });
-        graphSlider?.reject({ seq: gone.seq, readable: gone.readable });
+        strip?.reject(gone);
+        graphSlider?.reject(gone);
         return;
       }
       if (at) {
@@ -2348,7 +2401,7 @@
       const gone = at || from ? timeFailure(e) : null;
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
-        schemaSlider?.reject({ seq: gone.seq, readable: gone.readable });
+        schemaSlider?.reject(gone);
         schemaDrawnKey = schemaKey();
       } else {
         schemaSlider?.fail();
@@ -2515,20 +2568,6 @@
   $effect(() => {
     if (tab === 'schema' && ds && schemaFor !== ds && !schemaLoading)
       untrack(() => loadSchema(ds!));
-  });
-
-  // Focus only after initial time controls have reconciled, preserving a past-state URL.
-  $effect(() => {
-    const iri = page.url.searchParams.get('iri');
-    const urlTab = page.url.searchParams.get('tab');
-    void page.url.searchParams.get('ds');
-    untrack(() => {
-      if (!iri) return;
-      // a link to a resource, such as a top bar search hit, shows it in the graph, also
-      // when it is the resource already focused; the page's own tabs keep `tab` in the URL
-      if (!urlTab && tab !== 'graph') tab = 'graph';
-      if (!focusId || nodes[focusId]?.iri !== iri) void focusOn(iri, undefined, true);
-    });
   });
 
   // the first vector index of the dataset, for the link to its embedding map; a caller
@@ -2780,7 +2819,7 @@
                     keys={tab === 'graph' && canvasMode === 'graph'}
                   >
                     {#snippet extra()}
-                      {#if vOn && vProbe}
+                      {#if vOn && vProbe && vProbeFor === resourceTarget}
                         <ValidationSource
                           probe={vProbe}
                           editor={vHasEditor}
@@ -2906,36 +2945,40 @@
             </div>
           </div>
           <SelectionBar onopengraph={openSelectionAsGraph} onuse={useSelection} />
-          {#if ds && vItems.length}
-            <ValidationOverlay
-              bind:this={overlay}
-              {ds}
-              items={vItems}
-              {prefixes}
-              on={vOn}
-              bind:sourceKind={vSource}
-              bind:graphIri={vGraphIri}
-              bind:probe={vProbe}
-              bind:probeFor={vProbeFor}
-              bind:hasEditor={vHasEditor}
-              at={mapAt}
-              branch={overviewBranch ?? ''}
-              paused={vPlaying}
-              head={app.datasets.find((d) => d.name === ds)?.head ?? null}
-              {selectedId}
-              onselect={(id) => {
-                select(id);
-                view.center(id);
-              }}
-              onshowtriples={showResultTriples}
-              onopenquery={(text) => {
-                app.pendingQuery = { query: text, title: 'Suggested fix' };
-                goto(resolve('/query'));
-              }}
-              bind:live={vLive}
-              bind:badges={vBadges}
-              bind:marked={vMarked}
-            />
+          {#if resourceTarget && vItems.length && (!overviewBranch || validBranchName(overviewBranch))}
+            {#key resourceTarget}
+              <ValidationOverlay
+                bind:this={overlay}
+                target={resourceTarget}
+                items={vItems}
+                {prefixes}
+                on={vOn}
+                bind:sourceKind={vSource}
+                bind:graphIri={vGraphIri}
+                bind:probe={vProbe}
+                bind:probeFor={vProbeFor}
+                bind:hasEditor={vHasEditor}
+                at={mapAt}
+                readOnly={timeActive && (exCompare || !!exAt)}
+                paused={vPlaying}
+                head={overviewBranch ? branchHead : (dsInfo?.head ?? null)}
+                {selectedId}
+                onselect={(id) => {
+                  select(id);
+                  view.center(id);
+                }}
+                onshowtriples={showResultTriples}
+                onopenquery={(text) => {
+                  app.queryBranch = overviewBranch ?? '';
+                  app.queryAt = '';
+                  app.pendingQuery = { query: text, title: 'Suggested fix' };
+                  goto(resolve('/query'));
+                }}
+                bind:live={vLive}
+                bind:badges={vBadges}
+                bind:marked={vMarked}
+              />
+            {/key}
           {/if}
         {/if}
         {#if graphTimeOpen && ds}

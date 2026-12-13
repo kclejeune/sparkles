@@ -29,7 +29,7 @@
 use super::adapter::{Adapter, Transport};
 use super::retained::{Framing, ResponseSlot, SlotGuard};
 use super::session::{CreditedSessionManager, CreditedSseBody, HTTP_SSE_SLOT};
-use super::{McpConfig, McpServer};
+use super::{DEFAULT_MAX_CONCURRENT, McpConfig, McpServer};
 use crate::auth::Principal;
 use crate::ratelimit::Class;
 use crate::state::AppState;
@@ -49,7 +49,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// The largest JSON-RPC message (a `sparql_update` of 1 Mi characters, escaped).
-const MAX_BODY_BYTES: usize = 4 << 20;
+pub(super) const MAX_BODY_BYTES: usize = 4 << 20;
 
 const SESSION_HEADER: &str = "mcp-session-id";
 
@@ -92,7 +92,7 @@ pub struct ServeArgs {
     #[arg(long, value_name = "N", default_value_t = 2048)]
     pub mcp_query_memory_mb: u64,
     /// MCP tool calls that run at once; further calls wait for a slot
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_CONCURRENT)]
     pub mcp_max_concurrent: usize,
     /// Do not offer this MCP tool (repeatable)
     #[arg(long, value_name = "NAME")]

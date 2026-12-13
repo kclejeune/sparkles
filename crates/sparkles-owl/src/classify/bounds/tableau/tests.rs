@@ -310,6 +310,212 @@ fn build_nfas_respects_memory_and_work_limits() {
     }
 }
 
+// Every upper candidate lies outside the module. No satisfiability test is
+// needed, so only the row traversal can observe the stop or the work bound.
+fn outside_module_scan(limits: &Limits, start: usize) -> (Result<Option<usize>, Error>, usize) {
+    let names: Vec<_> = (0..128).map(|i| class(&format!("X{i}"))).collect();
+    let seed: Vec<_> = names.iter().collect();
+    let mut decls: Vec<_> = names
+        .iter()
+        .cloned()
+        .map(|c| K::Declaration(Entity::Class(c)))
+        .collect();
+    decls.push(K::Declaration(Entity::Class(class("Outside"))));
+    let refs: Vec<_> = decls.iter().collect();
+    let low = Saturation::new()
+        .classify(&refs, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let outside = low.node_of(&class("Outside")).unwrap() as u32;
+    let mut candidates = vec![Some(Vec::new()); low.nodes().len()];
+    for c in &names {
+        candidates[low.node_of(c).unwrap()] = Some(vec![outside]);
+    }
+    scratch(|setup| {
+        let rows = closure(&low, false, setup).unwrap().unwrap();
+        let mark = setup.meter.mark();
+        let mut kb = Kb::read(&refs[..names.len()], setup).unwrap().unwrap();
+        let s = Scratch {
+            meter: setup.meter,
+            limits,
+            work: Cell::new(start),
+        };
+        let result = rows_of(&mut kb, &seed, false, &low, &rows, Some(&candidates), &s);
+        kb.mem.free(setup);
+        let result = result.map(|answer| {
+            answer.map(|(proved, tests)| {
+                assert!(proved.is_empty());
+                tests
+            })
+        });
+        assert_eq!(setup.meter.mark(), mark);
+        (result, s.work.get())
+    })
+}
+
+#[test]
+fn wide_candidate_scan_charges_work_even_without_search() {
+    let limits = Limits::default();
+    let (answer, spent) = outside_module_scan(&limits, 0);
+    assert_eq!(answer.unwrap(), Some(0));
+    assert!(spent >= 128 + 128 * 128);
+    let (answer, end) = outside_module_scan(&limits, ROW_WORK - 1024);
+    assert!(answer.unwrap().is_none());
+    assert!(end >= ROW_WORK);
+}
+
+#[test]
+fn wide_candidate_scan_observes_cancellation_without_search() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) == 8)),
+        ..Limits::default()
+    };
+    let (answer, spent) = outside_module_scan(&limits, 0);
+    assert!(matches!(answer, Err(Error::Cancelled)));
+    assert_eq!(polls.load(Ordering::Relaxed), 9);
+    assert!((128..=9 * 32).contains(&spent));
+}
+
+#[test]
+fn first_denial_aborts_reading_one_wide_axiom() {
+    let ax = K::DisjointClasses(
+        (0..4096)
+            .map(|i| C::Class(class(&format!("X{i}"))))
+            .collect(),
+    );
+    // Also fail after the first chunk has been admitted and populated.
+    for cap in [0, CHUNK] {
+        let denied = Cell::new(0usize);
+        let admit = |bytes: usize| {
+            if bytes > cap {
+                denied.set(denied.get() + 1);
+                return false;
+            }
+            true
+        };
+        let meter = Meter::new(Some(&admit));
+        let limits = Limits::default();
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        assert!(matches!(Kb::read(&[&ax], &s), Err(Error::Memory { .. })));
+        assert_eq!(meter.mark(), 0);
+        assert_eq!(meter.peak(), cap);
+        assert_eq!(denied.get(), 1);
+    }
+}
+
+#[test]
+fn cancellation_stops_inside_one_wide_entity_walk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let ax = K::DisjointClasses(
+        (0..4096)
+            .map(|i| C::Class(class(&format!("X{i}"))))
+            .collect(),
+    );
+    let polls = Arc::new(AtomicUsize::new(0));
+    let seen = polls.clone();
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || seen.fetch_add(1, Ordering::Relaxed) >= 1)),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    assert!(matches!(Kb::read(&[&ax], &s), Err(Error::Cancelled)));
+    assert_eq!(meter.mark(), 0);
+    assert_eq!(meter.peak(), CHUNK);
+}
+
+#[test]
+fn property_and_individual_visitors_stop_at_the_first_refusal() {
+    for text in [
+        "DisjointObjectProperties(:r :s)",
+        "DisjointDataProperties(:p :q)",
+        "DifferentIndividuals(:i :j)",
+    ] {
+        let input = ontology(text);
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let denied = Cell::new(0usize);
+        let refuse = |_: usize| {
+            denied.set(denied.get() + 1);
+            false
+        };
+        let meter = Meter::new(Some(&refuse));
+        let limits = Limits::default();
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        assert!(
+            matches!(Kb::read(&refs, &s), Err(Error::Memory { .. })),
+            "{text}"
+        );
+        assert_eq!(denied.get(), 1, "{text}");
+        assert_eq!(meter.mark(), 0);
+    }
+}
+
+#[test]
+fn cached_models_preserve_required_candidates_after_refutations() {
+    let decls = ontology(
+        "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C))
+         Declaration(Class(:D)) Declaration(Class(:E)) Declaration(Class(:F))",
+    );
+    let refs: Vec<_> = decls.iter().map(|a| &a.kind).collect();
+    let low = Saturation::new()
+        .classify(&refs, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let input = ontology(
+        "SubClassOf(:A :D) SubClassOf(:D ObjectUnionOf(:B :C))
+         SubClassOf(:D :E) SubClassOf(:D :F)",
+    );
+    let module: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let a = class("A");
+    let d = class("D");
+    let mut candidates = vec![Some(Vec::new()); low.nodes().len()];
+    for c in [&a, &d] {
+        let mut extra: Vec<_> = ["B", "C", "D", "E", "F"]
+            .iter()
+            .map(|name| low.node_of(&class(name)).unwrap() as u32)
+            .filter(|&n| n != low.node_of(c).unwrap() as u32)
+            .collect();
+        extra.sort_unstable();
+        candidates[low.node_of(c).unwrap()] = Some(extra);
+    }
+    for upper in [None, Some(candidates.as_slice())] {
+        scratch(|s| {
+            let rows = closure(&low, false, s).unwrap().unwrap();
+            let mark = s.meter.mark();
+            let (proved, _) = settle(&module, &[&a, &d], false, &low, &rows, upper, s)
+                .unwrap()
+                .expect("all rows settled");
+            let sub = |x: &str, y: &str| K::SubClassOf(C::Class(class(x)), C::Class(class(y)));
+            for expected in [
+                sub("A", "D"),
+                sub("A", "E"),
+                sub("A", "F"),
+                sub("D", "E"),
+                sub("D", "F"),
+            ] {
+                assert!(proved.contains(&expected), "{expected:?}");
+            }
+            assert_eq!(proved.len(), 5);
+            assert_eq!(s.meter.mark(), mark + vec_bytes(&proved) + heap(&proved));
+        });
+    }
+}
+
 #[test]
 fn settle_frees_meter_on_early_return_and_accounts_proved_once() {
     // Module proves `A ⊑ B`, while `C` is unsatisfiable; an inconsistent module with
@@ -1883,6 +2089,10 @@ fn prune_pure_polarity_memory_refusal_leaks_zero_bytes() {
     );
 }
 
+thread_local! {
+    pub(super) static BATCH_STAGE: Cell<&'static str> = const { Cell::new("pruning") };
+}
+
 #[test]
 fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
     use std::fmt::Write;
@@ -1985,20 +2195,17 @@ fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
         "expected multiple 32-step polls inside prune_pure_polarity, got {polls_during_prune}"
     );
 
-    // Cancel both inside `prune_pure_polarity` (trigger = 1) and after pruning during
-    // `batch_of` (trigger = polls_during_prune + 1), verifying zero meter leak on both.
-    for trigger in [1, polls_during_prune + 1] {
-        let polls = Arc::new(AtomicUsize::new(0));
+    // Arm cancellation at the first poll of each phase.
+    for stage in ["pruning", "reader", "class pair"] {
+        BATCH_STAGE.set("pruning");
         let cancel = Arc::new(AtomicBool::new(false));
-        let p_cl = Arc::clone(&polls);
-        let c_cl = Arc::clone(&cancel);
+        let observed = Arc::clone(&cancel);
         let limits = Limits {
             cancelled: Some(Arc::new(move || {
-                let n = p_cl.fetch_add(1, Ordering::Relaxed);
-                if n >= trigger {
-                    c_cl.store(true, Ordering::Relaxed);
+                if BATCH_STAGE.get() == stage {
+                    observed.store(true, Ordering::Relaxed);
                 }
-                c_cl.load(Ordering::Relaxed)
+                observed.load(Ordering::Relaxed)
             })),
             ..Limits::default()
         };
@@ -2010,14 +2217,15 @@ fn settle_batch_cancellation_mid_batch_leaks_zero_meter_bytes() {
         };
         let mut work = BATCH_WORK;
         let res = settle_batch(&rows, &bq, &low, &closed, &[], &mut work, &s);
+        assert!(cancel.load(Ordering::Relaxed), "no poll during {stage}");
         assert!(
             matches!(res, Err(Error::Cancelled)),
-            "expected Error::Cancelled at trigger {trigger}"
+            "expected Error::Cancelled during {stage}"
         );
         assert_eq!(
             meter.live(),
             0,
-            "cancellation at trigger {trigger} must leak zero meter bytes"
+            "cancellation during {stage} must leak zero meter bytes"
         );
     }
 }

@@ -56,6 +56,7 @@
 //!
 //! In-memory stores keep the same records in memory.
 
+mod freshness;
 #[cfg(test)]
 pub(super) mod open_tests;
 mod pager;
@@ -2293,7 +2294,8 @@ impl ChangeLog {
 
     /// How many times the log dropped recorded commits: a trim of its oldest segments,
     /// a reset or a reopen. It never moves back, and reads take no lock.
-    pub(crate) fn drops(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn drops(&self) -> u64 {
         self.drops.load(Ordering::Acquire)
     }
 

@@ -398,10 +398,6 @@
     text-decoration: underline;
     background: var(--hover);
   }
-  .explain-btn:focus-visible {
-    box-shadow: var(--focus);
-    outline: none;
-  }
   .explain-drawer {
     margin-top: var(--sp-3);
     border: 1px solid var(--border);

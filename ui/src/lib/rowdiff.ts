@@ -2,8 +2,9 @@
 // §4.2). Two results are compared as bags of rows, as C18 §6.7.5 compares them: a row is
 // its terms in column order, and a row that occurs twice on one side and once on the other
 // is one added or removed row.
-import type { SparklesResult, SparqlDiff, Term } from './api';
+import { resultLength, type SparklesResult, type SparqlDiff, type Term } from './api';
 import { termKey } from './rdf';
+import { graphRows } from './query-result';
 
 export type Row = (Term | null)[];
 export type Triple = [Term, Term, Term];
@@ -108,13 +109,13 @@ export function compareRows(
  * `null` when the results are not both tables or both graphs.
  */
 export function compareResults(
-  base: Pick<SparklesResult, 'rows' | 'triples' | 'meta'>,
-  result: Pick<SparklesResult, 'rows' | 'triples' | 'meta'>,
+  base: Pick<SparklesResult, 'rows' | 'triples' | 'quads' | 'meta'>,
+  result: Pick<SparklesResult, 'rows' | 'triples' | 'quads' | 'meta'>,
   limit = ROW_DIFF_LIMIT,
 ): RowDiff | TooLarge | null {
   const rows = result.rows && base.rows;
-  const triples = result.triples && base.triples;
-  if (!rows && !triples) return null;
+  const graphs = (result.triples || result.quads) && (base.triples || base.quads);
+  if (!rows && !graphs) return null;
   // a streamed read that stopped at the row limit has no total and may have more rows
   const cut = (r: Pick<SparklesResult, 'meta'>) =>
     r.meta.totalRows == null || r.meta.status === 'stopped' || r.meta.sentRows < r.meta.totalRows;
@@ -126,7 +127,10 @@ export function compareResults(
       right: result.meta.totalRows,
     };
   if (rows) return compareRows(base.rows!, result.rows!, limit);
-  return compareRows(base.triples!, result.triples!, limit);
+  const left = resultLength(base);
+  const right = resultLength(result);
+  if (left > limit || right > limit) return { tooLarge: true, left, right };
+  return diffRows(graphRows(base), graphRows(result));
 }
 
 export const isTooLarge = (d: RowDiff | TooLarge): d is TooLarge => 'tooLarge' in d;

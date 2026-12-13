@@ -303,27 +303,35 @@ fn selected_materialization(
     snapshot: &Snapshot,
     program: &analysis::AnalysisProgram,
     options: &AnalysisOptions,
-) -> bool {
+    control: &AnalysisControl,
+) -> Result<bool> {
     if !snapshot.cacheable
         || options
             .access
             .as_ref()
             .is_some_and(|access| !access.reads_everything())
     {
-        return false;
+        return Ok(false);
     }
-    let Some(record) = dataset.reasoning().record() else {
-        return false;
+    let Some(record) = dataset.reasoning_record_with(&|| control.check())? else {
+        return Ok(false);
     };
     let (Ok(profile), Ok(extras), Ok(inputs)) =
         (record.profile(), record.extras(), record.run_inputs())
     else {
-        return false;
+        return Ok(false);
     };
-    profile == program.profile
+    Ok(profile == program.profile
         && extras == program.extras
         && inputs == program.inputs
-        && super::freshness(&record, dataset.store(), snapshot.commit).stale == Some(false)
+        && super::freshness::checked_snapshot_freshness(
+            &record,
+            dataset.store(),
+            snapshot,
+            &|| control.check(),
+        )?
+        .stale
+            == Some(false))
 }
 
 /// Compare actual retained candidates; no reconstruction from a truncated preview patch.
@@ -350,10 +358,15 @@ fn compare_resolved(
     from_options.access = request.from_access.clone().or(from_options.access);
     let mut to_options = request.analysis.clone();
     to_options.access = request.to_access.clone().or(to_options.access);
-    let materialized = pinned.filter(|(from_dataset, to_dataset)| {
-        selected_materialization(from_dataset, from, &program, &from_options)
-            && selected_materialization(to_dataset, to, &program, &to_options)
-    });
+    let materialized = match pinned {
+        Some((a, b))
+            if selected_materialization(&a, from, &program, &from_options, control)?
+                && selected_materialization(&b, to, &program, &to_options, control)? =>
+        {
+            Some((a, b))
+        }
+        _ => None,
+    };
     let (a, b) = if let Some((from_dataset, to_dataset)) = materialized {
         let a = analysis::stored(&from_dataset, from, &program, &from_options, control, 0)?;
         let b = analysis::stored(&to_dataset, to, &program, &to_options, control, a.bytes)?;

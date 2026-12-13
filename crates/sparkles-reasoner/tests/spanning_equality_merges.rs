@@ -755,6 +755,60 @@ fn incremental_dred_explanation_and_witness_parity_including_3_key_warm_cache() 
     }
 }
 
+/// A native stack overflow aborts the process. Bound the reasoning worker
+/// stack in a separate test process so the rest of the suite survives it.
+#[test]
+fn long_has_key_on_a_bounded_stack() {
+    const CHILD: &str = "SPARKLES_LONG_HAS_KEY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "long_has_key_on_a_bounded_stack", "--nocapture"])
+            .env(CHILD, "1")
+            .env("RUST_MIN_STACK", "524288")
+            .status()
+            .unwrap();
+        assert!(status.success(), "long key subprocess exited with {status}");
+        return;
+    }
+
+    const DEPTH: usize = 768;
+    let opts = ReasonOptions {
+        threads: Some(1),
+        ..opts_compressed()
+    };
+    let mut ttl = String::from("ex:K owl:hasKey (");
+    for i in 0..DEPTH {
+        write!(ttl, " ex:p{i}").unwrap();
+    }
+    ttl.push_str(" ) .\n");
+    let schema = infer_compressed(store(&ttl).snapshot(), &Profile::OwlRl, &opts).unwrap();
+    assert_eq!(schema.equiv_class_count(), 0);
+    drop(schema);
+
+    // a and b agree on the full pass. Only c gains membership of K in the
+    // next delta. Even if the merged representative is touched as well,
+    // two subjects are less than a quarter of each property's population.
+    ttl.push_str("ex:Later rdfs:subClassOf ex:K .\n");
+    for x in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"] {
+        let class = if x == "c" { "Later" } else { "K" };
+        let value = if matches!(x, "a" | "b" | "c") {
+            "shared"
+        } else {
+            x
+        };
+        write!(ttl, "ex:{x} a ex:{class}").unwrap();
+        for i in 0..DEPTH {
+            write!(ttl, " ; ex:p{i} ex:{value}").unwrap();
+        }
+        ttl.push_str(" .\n");
+    }
+    let result = infer_compressed(store(&ttl).snapshot(), &Profile::OwlRl, &opts).unwrap();
+    assert!(result.is_compressed());
+    assert!(result.same_as(&ex_term("a"), &ex_term("b")));
+    assert!(result.same_as(&ex_term("a"), &ex_term("c")));
+    assert!(!result.same_as(&ex_term("a"), &ex_term("d")));
+}
+
 /// P1-1 regression: a branching `owl:hasKey` head with >257 two-cell paths must NOT
 /// silently drop the 257th+ path when two instances agree only on that path.
 #[test]

@@ -35,7 +35,7 @@
   import type { InferredKind } from '$lib/inferred-tree.svelte';
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { graphRestricted } from '$lib/auth';
+  import { callerSessionKey, graphRestricted } from '$lib/auth';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { fmtCount, fmtInt } from '$lib/format';
@@ -277,6 +277,11 @@
   let shown = 0;
   /** The target whose first read the views show, which the change feed waits for. */
   let loadedTarget: string | null = null;
+  // whoami reports grants on main. A named branch needs its own head read
+  // before opening a stream, which checks access to the selected graph.
+  const branchSession = $derived(branch ? callerSessionKey(auth.who) : null);
+  const branchScope = $derived(branchSession ? { target, graph, session: branchSession } : null);
+  let readableBranch = $state.raw<typeof branchScope>(null);
   /**
    * The latest request of each loader. An answer to an older one, such as a read of the
    * graph or dataset the page showed before, is dropped.
@@ -316,6 +321,7 @@
     const t = target;
     const s = sel;
     if (!name) return;
+    const scope = branchScope;
     const my = ++loadSeq;
     loading = true;
     try {
@@ -330,9 +336,13 @@
       etag = r.etag;
       shown = r.summary.commit;
       loadedTarget = t;
+      readableBranch = scope;
       loadError = null;
     } catch (e) {
-      if (my === loadSeq) loadError = e as Error;
+      if (my === loadSeq) {
+        loadError = e as Error;
+        if (e instanceof api.ApiError && [401, 403, 404].includes(e.status)) readableBranch = null;
+      }
     } finally {
       if (my === loadSeq) loading = false;
     }
@@ -489,8 +499,23 @@
       explicit.clear();
       explicit.resetOptions();
       session.reset(`sparkles.onto.undo.${target}|${graph ?? ''}`);
-      void loadAll();
       void loadSide();
+    });
+  });
+
+  let signedInBranch = false;
+  $effect(() => {
+    void target;
+    void graph;
+    // A different session needs its own branch read. A refreshed caller in the
+    // same session keeps the room and its pending retry schedule.
+    if (branch && !branchSession && !auth.error) return;
+    untrack(() => {
+      // Expiry and logout publish the anonymous caller before login mounts.
+      // Do not reopen the outgoing page's branch during that transition.
+      if (branch && signedInBranch && auth.enabled && !auth.signedIn) return;
+      signedInBranch = !!branch && auth.signedIn;
+      void loadAll();
     });
   });
 
@@ -1497,8 +1522,10 @@
   }
 
   // --- real-time co-editing presence and live entity delta stream (item 629) ------------------
-  let coeditEditors = $state<CoeditEditor[]>([]);
-  let coeditStatus = $state<string | null>(null);
+  class RoomPresence {
+    editors = $state.raw<CoeditEditor[]>([]);
+    status = $state<string | null>(null);
+  }
   let coeditActiveSessionId = $state<string | null>(null);
   let coeditRetiringSessions = $state<ReadonlySet<string>>(new Set());
   const coeditSelfSessions = $derived.by(() => {
@@ -1520,37 +1547,48 @@
     untrack(() => coeditRoom?.setCanEdit(canEdit));
   });
 
+  // The first heartbeat reads the CSRF token. Track the session explicitly so
+  // refreshing the same caller cannot recreate the room and its retry schedule.
+  const roomSession = $derived.by(() => {
+    if (branch) return branchScope === readableBranch ? branchSession : null;
+    return auth.can(name, 'read') ? callerSessionKey(auth.who) : null;
+  });
+  // Switch the displayed peers with the entity or caller, before the effect runs.
+  // Late callbacks can only write to the instance their room captured.
+  const room = $derived(
+    name && selected && roomSession
+      ? { target, entity: selected, graph, presence: new RoomPresence() }
+      : null,
+  );
   $effect(() => {
-    const t = target;
-    const entity = selected;
-    const g = graph;
-    coeditStatus = null;
-    if (!name || !entity) {
-      coeditEditors = [];
+    const current = room;
+    if (!current) {
       coeditActiveSessionId = null;
       coeditRoom = null;
       return;
     }
-    const handle = startCoeditRoom({
-      target: t,
-      entity,
-      graph: g,
-      canEdit: untrack(() => !readonly),
-      drafting: coeditDrafting,
-      getDisplayName: () => untrack(() => auth.who?.principal?.name ?? undefined),
-      getFrameCommit: () => untrack(() => frameCommit),
-      ownCommits: session.own,
-      onEditors: (editors) => {
-        coeditEditors = editors;
-      },
-      onStatus: (status) => {
-        coeditStatus = status;
-      },
-      onReload: () => {
-        void loadAll();
-        void loadFrame();
-      },
-    });
+    const handle = untrack(() =>
+      startCoeditRoom({
+        target: current.target,
+        entity: current.entity,
+        graph: current.graph,
+        canEdit: !readonly,
+        drafting: coeditDrafting,
+        getDisplayName: () => untrack(() => auth.who?.principal?.name ?? undefined),
+        getFrameCommit: () => untrack(() => frameCommit),
+        ownCommits: session.own,
+        onEditors: (editors) => {
+          current.presence.editors = editors;
+        },
+        onStatus: (status) => {
+          current.presence.status = status;
+        },
+        onReload: () => {
+          void loadAll();
+          void loadFrame();
+        },
+      }),
+    );
     coeditRoom = handle;
     coeditActiveSessionId = handle.sessionId;
 
@@ -2043,8 +2081,9 @@
                       nameOf={inferredIriName}
                       compact
                       onopen={(iri) => nav({ iri })}
-                      onjustify={(iri, role) => {
+                      onjustify={(iri, role, opener) => {
                         whyTarget = {
+                          opener,
                           kind: 'class',
                           classIri: iri,
                           commit: summary!.commit,
@@ -2318,8 +2357,9 @@
                               nameOf={inferredIriName}
                               compact
                               onopen={(iri) => nav({ iri })}
-                              onjustify={(iri, role) => {
+                              onjustify={(iri, role, opener) => {
                                 whyTarget = {
+                                  opener,
                                   kind: 'class',
                                   classIri: iri,
                                   commit: summary!.commit,
@@ -2500,9 +2540,16 @@
                 title="Open this entity's page in Browse"
                 ><Icon name="book" size={13} /> Open page</a
               >
-              <PresenceBadges editors={coeditEditors} selfSessionId={coeditSelfSessions} />
-              {#if coeditStatus}
-                <span class="faint small" role="status" data-coedit-status>{coeditStatus}</span>
+              {#if room}
+                <PresenceBadges
+                  editors={room.presence.editors}
+                  selfSessionId={coeditSelfSessions}
+                />
+                {#if room.presence.status}
+                  <span class="faint small" role="status" data-coedit-status
+                    >{room.presence.status}</span
+                  >
+                {/if}
               {/if}
               <WatchButton dataset={name} branch={branch ?? MAIN} {graph} entity={selected!} />
               {#if !readonly && frameKinds.length}
@@ -2561,8 +2608,9 @@
                         type="button"
                         class="btn xs ghost why-inline"
                         title="Explain why {inferredIriName(c)} is an inferred superclass"
-                        onclick={() => {
+                        onclick={(e) => {
                           whyTarget = {
+                            opener: e.currentTarget,
                             kind: 'triple',
                             badge: 'Inferred SubClassOf',
                             triple: {

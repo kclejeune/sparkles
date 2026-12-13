@@ -1841,12 +1841,14 @@ mod tests {
         hidden.sort_unstable();
         hidden.dedup();
         Arc::new(Mask {
+            source: None,
             id,
             key: format!("test-mask-{id}"),
             hidden,
             retained: 0,
             text_delta: None,
             cache_link: OnceLock::new(),
+            session_hold: None,
         })
     }
 

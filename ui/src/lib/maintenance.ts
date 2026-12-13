@@ -5,6 +5,7 @@
 // retention pass would delete.
 
 import { json } from './api';
+import type { PollRetry } from './poll';
 import { fmtInt, fmtRelative } from './format';
 import type { IngestTask } from './review-api';
 
@@ -56,8 +57,8 @@ export function reviewLabel(open: number, oldest?: string, now = Date.now()): st
 /** A count for a small badge: 99+ past 99. */
 export const badgeCount = (n: number) => (n > 99 ? '99+' : String(n));
 
-export const maintenanceStatus = (ds: string, signal?: AbortSignal) =>
-  json<MaintenanceStatus>(`/$/memory/${enc(ds)}/maintenance`, { signal, cache: 'no-store' });
+export const maintenanceStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<MaintenanceStatus>(`/$/memory/${enc(ds)}/maintenance`, { signal, retry, cache: 'no-store' });
 
 const post = (body: unknown): RequestInit => ({
   method: 'POST',

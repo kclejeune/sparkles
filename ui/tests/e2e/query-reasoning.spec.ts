@@ -5,7 +5,8 @@
 // `reasoning=` and `reasoningProfile=`, and the result shows what the server derived from
 // its `Sparkles-Reasoning` header.
 
-import type { Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import type { Page, Route } from '@playwright/test';
 import { expect, open } from './fixtures';
 
 open.describe.configure({ mode: 'serial' });
@@ -48,11 +49,22 @@ open.beforeEach(async ({ page }) => {
 
 const grid = (page: Page) => page.getByRole('grid');
 const options = (page: Page) => page.getByRole('button', { name: /^Options\b/ });
+const toolbarMode = (page: Page) =>
+  page.getByRole('combobox', { name: 'Reasoning mode', exact: true });
+const toolbarProfile = (page: Page) =>
+  page.getByRole('combobox', { name: 'Query reasoning profile', exact: true });
 
 /** Runs the query and returns the URL of the request it sent. */
 async function run(page: Page) {
-  const sent = page.waitForRequest((r) => r.url().includes('/query-reasoning/sparql'));
+  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/query-reasoning/sparql');
   await page.getByRole('button', { name: /^Run/ }).click();
+  return new URL((await sent).url());
+}
+
+async function explain(page: Page) {
+  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/query-reasoning/explain');
+  await page.getByRole('button', { name: 'Explain', exact: true }).click();
+  await expect(page.locator('.explain-plan')).toBeVisible();
   return new URL((await sent).url());
 }
 
@@ -65,12 +77,17 @@ open('the selector derives on demand with the profile it names', async ({ page }
 
   await options(page).click();
   const mode = page.getByRole('combobox', { name: 'Reasoning', exact: true });
+  const profile = page.getByRole('combobox', { name: 'Reasoning profile', exact: true });
   await expect(mode).toHaveValue('');
   // the profile applies only to the query-time modes
-  await expect(page.getByRole('combobox', { name: 'Reasoning profile' })).toHaveCount(0);
+  await expect(profile).toHaveCount(0);
+  await expect(toolbarProfile(page)).toHaveCount(0);
   await mode.selectOption('demand');
-  await page.getByRole('combobox', { name: 'Reasoning profile' }).selectOption('rdfs');
-  await page.keyboard.press('Escape');
+  await profile.selectOption('rdfs-simple');
+  await expect(toolbarMode(page)).toHaveValue('demand');
+  await expect(toolbarProfile(page)).toHaveValue('rdfs-simple');
+  await options(page).click();
+  await toolbarProfile(page).selectOption('rdfs');
   await expect(options(page)).toContainText('demand rdfs');
 
   url = await run(page);
@@ -83,9 +100,11 @@ open('the selector derives on demand with the profile it names', async ({ page }
 
   // the choice outlives a reload
   await page.reload();
+  await expect(toolbarMode(page)).toHaveValue('demand');
+  await expect(toolbarProfile(page)).toHaveValue('rdfs');
   await options(page).click();
   await expect(mode).toHaveValue('demand');
-  await expect(page.getByRole('combobox', { name: 'Reasoning profile' })).toHaveValue('rdfs');
+  await expect(profile).toHaveValue('rdfs');
 
   // auto has no materialization to read here, so it derives too
   await mode.selectOption('auto');
@@ -96,19 +115,79 @@ open('the selector derives on demand with the profile it names', async ({ page }
   await expect(grid(page)).toContainText('ex:ann');
   await expect(badge).toContainText(/^auto · /);
 
-  // the plan of a demand query shows the derivation
-  await options(page).click();
-  await mode.selectOption('demand');
-  await page.keyboard.press('Escape');
-  const explained = page.waitForRequest((r) => r.url().includes('/query-reasoning/explain'));
-  await page
-    .getByRole('button', { name: /^Explain/ })
-    .first()
-    .click();
-  url = new URL((await explained).url());
+  // The demand plan has no execution counters from the previous auto run.
+  await toolbarMode(page).selectOption('demand');
+  url = await explain(page);
   expect(url.searchParams.get('reasoning')).toBe('demand');
   expect(url.searchParams.get('reasoningProfile')).toBe('rdfs');
+  await expect(page.getByTestId('ql-derivation')).toHaveCount(0);
 });
+
+open('Explain with Off keeps the demand result and its RDFS download', async ({ page }) => {
+  await page.goto('/ui/query');
+  await toolbarMode(page).selectOption('demand');
+  await toolbarProfile(page).selectOption('rdfs');
+  await run(page);
+  await expect(grid(page)).toContainText('ex:ann');
+
+  await toolbarMode(page).selectOption('false');
+  const url = await explain(page);
+  expect(url.searchParams.get('reasoning')).toBe('false');
+  expect(url.searchParams.has('reasoningProfile')).toBe(false);
+  await expect(page.getByTestId('ql-rewrite-inspector')).toHaveCount(0);
+
+  const results = page.getByRole('region', { name: 'Results' });
+  await results.getByRole('tab', { name: /^Table/ }).click();
+  await expect(grid(page)).toContainText('ex:ann');
+  await expect(results.getByText('no inferences', { exact: true })).toHaveCount(0);
+  await expect(results.locator('.badge.derivation')).toContainText(/^demand · /);
+  await expect(results.getByTestId('ql-derivation')).toContainText(/^demand · /);
+  await expect(results.getByTestId('compare-off-btn')).toBeVisible();
+
+  await results.getByRole('tab', { name: 'Raw', exact: true }).click();
+  const sent = page.waitForRequest((r) => new URL(r.url()).pathname === '/query-reasoning/sparql');
+  const download = page.waitForEvent('download');
+  await results.getByRole('button', { name: 'CSV', exact: true }).click();
+  const params = new URL((await sent).url()).searchParams;
+  expect(params.get('reasoning')).toBe('demand');
+  expect(params.get('reasoningProfile')).toBe('rdfs');
+  const csv = await download;
+  expect(readFileSync(await csv.path(), 'utf8')).toContain(`${EX}ann`);
+});
+
+open(
+  'Explain during a History read keeps the Off result separate from the demand plan',
+  async ({ page }) => {
+    await page.goto('/ui/query');
+    await toolbarMode(page).selectOption('false');
+    await run(page);
+    const off = page
+      .getByRole('region', { name: 'Results' })
+      .getByText('no inferences', { exact: true });
+    await expect(page.getByText(/^No results/).first()).toBeVisible();
+    await expect(off).toBeVisible();
+
+    await page.getByRole('button', { name: 'History', exact: true }).click();
+    await toolbarMode(page).selectOption('demand');
+    await toolbarProfile(page).selectOption('rdfs');
+    let hold!: (route: Route) => void;
+    const pending = new Promise<Route>((resolve) => (hold = resolve));
+    await page.route(/\/query-reasoning\/sparql\?/, hold, { times: 1 });
+    await run(page);
+    const read = await pending;
+    await expect(off).toBeVisible();
+    await explain(page);
+    await read.abort();
+    const inspector = page.getByTestId('ql-rewrite-inspector');
+    await expect(inspector).toContainText('Query-Time Reasoning Inspector');
+    await toolbarProfile(page).selectOption('owl-ql');
+    await expect(inspector).toContainText('Query-Time Reasoning Inspector');
+    await page.getByRole('tab', { name: /^Table/ }).click();
+    await expect(off).toBeVisible();
+    await expect(inspector).toHaveCount(0);
+    await expect(page.getByTestId('compare-off-btn')).toHaveCount(0);
+  },
+);
 
 open('materialized and off send their values and leave the profile out', async ({ page }) => {
   await page.goto('/ui/query');
@@ -144,6 +223,12 @@ open(
       expect(url.searchParams.has('reasoning')).toBe(false);
       await expect(grid(page)).toContainText('ex:ann');
       await expect(page.locator('.badge.derivation')).toContainText(/^demand · /);
+      // An omitted profile used the dataset's RDFS default, even after a new selection.
+      await toolbarMode(page).selectOption('demand');
+      await toolbarProfile(page).selectOption('owl-ql');
+      await expect(page.getByTestId('ql-rewrite-inspector')).toContainText(
+        'Query-Time Reasoning Inspector',
+      );
       await options(page).click();
       await page.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('false');
       await page.keyboard.press('Escape');

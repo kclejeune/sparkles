@@ -35,6 +35,7 @@
     onshow,
     onopen,
     onclose,
+    embedded = false,
   }: {
     /** The dataset, as `name@branch` on a branch. */
     ds: string;
@@ -55,6 +56,8 @@
     /** Open a resource the tree names. */
     onopen?: (iri: string) => void;
     onclose?: () => void;
+    /** The modal drawer supplies the heading, close control, and focus management. */
+    embedded?: boolean;
   } = $props();
 
   let result = $state<WhyResult | null>(null);
@@ -260,10 +263,10 @@
   }
 
   function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (!embedded && onclose && e.key === 'Escape' && !e.defaultPrevented) {
       e.preventDefault();
       e.stopPropagation();
-      onclose?.();
+      onclose();
     }
   }
 </script>
@@ -335,16 +338,26 @@
 {/snippet}
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section class="why" aria-label="Why is this inferred?" onkeydown={onKey} data-testid="why-panel">
-  <div class="head">
-    <h2 tabindex="-1" bind:this={heading}><Icon name="info" size={15} /> Why is this inferred?</h2>
-    <button
-      class="btn sm icon ghost"
-      aria-label="Close Why?"
-      title="Close (Escape)"
-      onclick={onclose}><Icon name="x" size={14} /></button
-    >
-  </div>
+<section
+  class="why"
+  class:embedded
+  aria-label="Why is this inferred?"
+  onkeydown={onKey}
+  data-testid="why-panel"
+>
+  {#if !embedded}
+    <div class="head">
+      <h2 tabindex="-1" bind:this={heading}>
+        <Icon name="info" size={15} /> Why is this inferred?
+      </h2>
+      <button
+        class="btn sm icon ghost"
+        aria-label="Close Why?"
+        title="Close (Escape)"
+        onclick={onclose}><Icon name="x" size={14} /></button
+      >
+    </div>
+  {/if}
   <div class="target">
     {@render line(triple)}
     {#if onshow}
@@ -390,6 +403,10 @@
     background: var(--surface);
     border-bottom: 1px solid var(--border);
   }
+  .why.embedded {
+    flex: none;
+    overflow: visible;
+  }
   .head {
     display: flex;
     align-items: center;
@@ -402,7 +419,6 @@
     gap: 6px;
     font-size: var(--fs-lg);
     margin: 0;
-    outline: none;
   }
   .target {
     display: flex;
@@ -502,7 +518,7 @@
   }
   /* a phone: a full-height sheet, the tree indented 12 px per level */
   @media (max-width: 600px) {
-    .why {
+    .why:not(.embedded) {
       position: fixed;
       inset: 0;
       z-index: 40;

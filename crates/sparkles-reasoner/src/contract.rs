@@ -30,7 +30,7 @@ use crate::inputs::{GraphRef, Inputs, Resolved};
 use crate::parser::Rule;
 use crate::{
     Cache, DEFAULT_MAX_INFERRED, Extras, INFERRED_GRAPH, InferredLimitExceeded, InspectFn, Method,
-    Profile, ProgressFn, ReasonOptions, ReasonReport, ReasoningPool, WitnessReport,
+    Profile, ProfileRequest, ProgressFn, ReasonOptions, ReasonReport, ReasoningPool, WitnessReport,
 };
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sparkles_core::id::{Id, Tag};
@@ -3063,6 +3063,7 @@ impl Default for ContractControls {
 /// Internal detailed execution telemetry returned by `materialize_contract`.
 pub(crate) struct MaterializeOutcome {
     pub report: ReasonReport,
+    pub resolved_profile: Profile,
     pub committed_epoch: DerivationEpoch,
     pub fallback_reason: Option<FallbackReason>,
     pub delta_source: DeltaSource,
@@ -3093,6 +3094,8 @@ pub(crate) struct MaterializeOutcome {
 /// exact parity verification against bounded full recomputation.
 pub struct ReasonerMaintainer {
     profile: Profile,
+    profile_request: ProfileRequest,
+    promotion_ceiling: Option<Profile>,
     extras: Extras,
     inputs: Inputs,
     provenance: ProvenanceMode,
@@ -3111,8 +3114,11 @@ impl ReasonerMaintainer {
             Profile::ShaclAf(_) => DerivationKind::ShaclAf,
             _ => DerivationKind::RuleMaterialization,
         };
+        let profile_request = ProfileRequest::Explicit(profile.clone());
         ReasonerMaintainer {
             profile,
+            profile_request,
+            promotion_ceiling: None,
             extras,
             inputs,
             provenance: ProvenanceMode::None,
@@ -3122,6 +3128,38 @@ impl ReasonerMaintainer {
             threads: None,
             kind,
         }
+    }
+
+    /// Create a maintainer for a [`ProfileRequest`] (`Auto` or explicit [`Profile`]).
+    pub fn new_request(
+        request: ProfileRequest,
+        extras: Extras,
+        inputs: Inputs,
+    ) -> ReasonerMaintainer {
+        let initial = request.explicit().cloned().unwrap_or(Profile::RdfsSimple);
+        let kind = match &initial {
+            Profile::ShaclAf(_) => DerivationKind::ShaclAf,
+            _ => DerivationKind::RuleMaterialization,
+        };
+        ReasonerMaintainer {
+            profile: initial,
+            profile_request: request,
+            promotion_ceiling: None,
+            extras,
+            inputs,
+            provenance: ProvenanceMode::None,
+            cache: Some(Cache::default()),
+            state: None,
+            pool: None,
+            threads: None,
+            kind,
+        }
+    }
+
+    /// Configure an optional promotion ceiling for `ProfileRequest::Auto`.
+    pub fn with_promotion_ceiling(mut self, ceiling: Option<Profile>) -> Self {
+        self.promotion_ceiling = ceiling;
+        self
     }
 
     /// Create a maintainer configured for F22 / item 340 pinned analysis semantics (no
@@ -3175,7 +3213,20 @@ impl ReasonerMaintainer {
             _ if self.kind == DerivationKind::ShaclAf => DerivationKind::RuleMaterialization,
             _ => self.kind,
         };
+        self.profile_request = ProfileRequest::Explicit(profile.clone());
         self.profile = profile;
+    }
+
+    /// Switch the profile request (`Auto` or explicit [`Profile`]).
+    pub fn set_profile_request(&mut self, request: ProfileRequest) {
+        if let Some(p) = request.explicit() {
+            self.set_profile(p.clone());
+        } else {
+            if self.kind == DerivationKind::ShaclAf {
+                self.kind = DerivationKind::RuleMaterialization;
+            }
+            self.profile_request = request;
+        }
     }
 
     /// Switch extras (the next maintenance step detects [`FallbackReason::ProgramChanged`]).
@@ -3299,6 +3350,7 @@ impl MaintainedDerivation for ReasonerMaintainer {
             witnesses: self.provenance.max_witnesses(),
             inferred_change: request.emit_zset,
             inspect: request.inspect.clone(),
+            promotion_ceiling: self.promotion_ceiling.clone(),
             ..ReasonOptions::default()
         };
         let controls = ContractControls {
@@ -3319,8 +3371,15 @@ impl MaintainedDerivation for ReasonerMaintainer {
             since,
             cache: self.cache.as_ref(),
         };
-        let mut outcome =
-            crate::materialize_contract(store, &self.profile, &self.extras, inc, &opts, &controls)?;
+        let mut outcome = crate::materialize_request_contract(
+            store,
+            &self.profile_request,
+            &self.extras,
+            inc,
+            &opts,
+            &controls,
+        )?;
+        self.profile = outcome.resolved_profile.clone();
         if dataset_or_branch_mismatch && outcome.fallback_reason.is_none() {
             outcome.fallback_reason = Some(FallbackReason::DatasetMismatch);
             outcome.report.fallback = Some(FallbackReason::DatasetMismatch.to_string());
@@ -3337,8 +3396,8 @@ impl MaintainedDerivation for ReasonerMaintainer {
             epoch: committed_epoch,
             program: ProgramIdentity {
                 kind: self.kind,
-                profile: self.profile.name().to_string(),
-                program_digest: crate::rules_digest(&self.profile, &self.extras),
+                profile: outcome.resolved_profile.name().to_string(),
+                program_digest: crate::rules_digest(&outcome.resolved_profile, &self.extras),
                 provenance: self.provenance,
                 inputs: resolved.graph_set(),
                 also_read,

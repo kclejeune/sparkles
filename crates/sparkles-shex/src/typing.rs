@@ -45,10 +45,13 @@ const TRUE: u8 = 2;
 const FALSE: u8 = 3;
 
 /// Evaluations between checks of the timeout and cancellation.
-const CHECK_EVERY: usize = 256;
+pub(crate) const CHECK_EVERY: usize = 256;
 /// Pairs per parallel task, and the least pairs of a wave that run in parallel.
 const CHUNK: usize = 256;
 const PARALLEL_MIN: usize = 512;
+const DISCOVERY_BATCH: usize = 8 * CHUNK;
+/// Bound the transient dependency reads even without a caller memory limit.
+const DEFAULT_PENDING_READ_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default byte cap of the per-validation raw neighbourhood cache.
 const DEFAULT_NEIGH_CACHE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1265,6 +1268,17 @@ fn cached_neigh_payload_bytes(outcome: FetchOutcome, neigh: &Neigh) -> Option<u6
         .checked_add(inner_bytes)
 }
 
+fn is_dependency_memory_budget(kind: BudgetKind) -> bool {
+    matches!(kind, BudgetKind::Memory | BudgetKind::ServerMemory)
+}
+
+fn is_dependency_memory_error(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<sparkles_core::Error>(),
+        Some(sparkles_core::Error::BudgetExceeded(b)) if is_dependency_memory_budget(b.kind)
+    )
+}
+
 fn is_memory_budget_error(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<sparkles_core::Error>(),
@@ -1329,6 +1343,7 @@ pub struct Env<'a> {
     pub output: &'a sparkles_core::sparql::output::SnapshotOutputRoot,
     pub max_partitions: Option<u64>,
     pub max_pairs: Option<usize>,
+    pending_read_bytes: u64,
     pub limits: Limits,
     pub parallel: bool,
     pub pool: Option<Arc<rayon::ThreadPool>>,
@@ -1416,6 +1431,11 @@ impl<'a> Env<'a> {
             output,
             max_partitions: opts.max_partitions,
             max_pairs: opts.max_pairs,
+            pending_read_bytes: opts
+                .selector_query
+                .as_ref()
+                .and_then(|opts| opts.max_memory_bytes)
+                .unwrap_or(DEFAULT_PENDING_READ_BYTES),
             limits: Limits {
                 deadline: opts
                     .deadline
@@ -1510,6 +1530,23 @@ impl<'a> Env<'a> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Reserve mandatory dependency storage after reclaiming any optional cache credit.
+    fn reserve_dependencies(&self, bytes: u64) -> sparkles_core::Result<OutputReservation> {
+        let mut cache_gen = self.neigh_cache_reclaim_gen();
+        loop {
+            match self.output.budget().reserve(bytes) {
+                Err(sparkles_core::Error::BudgetExceeded(b))
+                    if is_dependency_memory_budget(b.kind) =>
+                {
+                    if !self.reclaim_or_wait_neigh_cache(&mut cache_gen)? {
+                        return Err(sparkles_core::Error::BudgetExceeded(b));
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     /// The term of a node id (map nodes not in the store included).
@@ -1821,9 +1858,6 @@ pub struct Typing {
     index: FxHashMap<(Id, PairKind), u32>,
     pairs: Vec<(Id, PairKind)>,
     state: Vec<AtomicU8>,
-    /// the pairs each pair read (forward edges), as offsets into `edges`
-    starts: Vec<u32>,
-    edges: Vec<u32>,
     /// the pairs that failed with every reference unknown (see [`Verdict::AlwaysFalse`])
     always_false: Vec<bool>,
     /// refinement waves per stratum
@@ -1888,34 +1922,164 @@ impl Typing {
     }
 
     /// The value of a pair decided for good, if it is.
-    fn decided(&self, node: Id, kind: PairKind) -> Option<bool> {
-        match self.state[self.get(node, kind)? as usize].load(Ordering::Relaxed) {
+    fn decided(&self, index: usize) -> Option<bool> {
+        match self.state[index].load(Ordering::Relaxed) {
             TRUE => Some(true),
             FALSE => Some(false),
             _ => None,
         }
     }
 
-    fn intern(&mut self, pair: (Id, PairKind), max_pairs: Option<usize>) -> anyhow::Result<u32> {
+    fn intern(&mut self, pair: (Id, PairKind), pair_limit: usize) -> anyhow::Result<u32> {
         if let Some(&i) = self.index.get(&pair) {
             return Ok(i);
         }
-        let i = self.pairs.len() as u32;
-        if let Some(limit) = max_pairs
-            && self.pairs.len() >= limit
-        {
-            return Err(sparkles_core::Error::BudgetExceeded(Exceeded {
-                kind: BudgetKind::ValidationWork,
-                limit: limit as u64,
-                requested: limit as u64 + 1,
-            })
-            .into());
+        let n = self.pairs.len();
+        if n >= pair_limit {
+            return Err(work_limit(pair_limit as u64, n as u64 + 1).into());
         }
+        // The exclusive end of a frontier also fits in u32.
+        let i = n as u32;
         self.index.insert(pair, i);
         self.pairs.push(pair);
         self.state.push(AtomicU8::new(UNDECIDED));
         Ok(i)
     }
+}
+
+fn work_limit(limit: u64, requested: u64) -> sparkles_core::Error {
+    sparkles_core::Error::BudgetExceeded(Exceeded {
+        kind: BudgetKind::ValidationWork,
+        limit,
+        requested,
+    })
+}
+
+fn edge_offset(start: u32, additional: usize, limit: u32) -> sparkles_core::Result<u32> {
+    let end = u64::from(start).saturating_add(additional as u64);
+    if end > u64::from(limit) {
+        return Err(work_limit(u64::from(limit), end));
+    }
+    Ok(end as u32)
+}
+
+fn allocation_bytes<T>(len: usize) -> sparkles_core::Result<u64> {
+    let bytes = (len as u64).saturating_mul(size_of::<T>() as u64);
+    if bytes > isize::MAX as u64 {
+        return Err(sparkles_core::Error::BudgetExceeded(Exceeded {
+            kind: BudgetKind::Memory,
+            limit: isize::MAX as u64,
+            requested: bytes,
+        }));
+    }
+    Ok(bytes)
+}
+
+/// Graph arrays and pending reads keep their allocated capacity admitted until dropped.
+struct AdmittedVec<T, R = OutputReservation> {
+    values: Vec<T>,
+    _reservation: Option<R>,
+}
+
+impl<T, R> Default for AdmittedVec<T, R> {
+    fn default() -> Self {
+        Self {
+            values: Vec::new(),
+            _reservation: None,
+        }
+    }
+}
+
+impl<T, R> AdmittedVec<T, R> {
+    fn reserve<E: From<sparkles_core::Error>>(
+        &mut self,
+        len: usize,
+        admit: impl FnOnce(u64) -> Result<R, E>,
+    ) -> Result<(), E> {
+        let capacity = self.values.capacity();
+        if len > capacity {
+            let capacity = len.max(capacity.saturating_mul(2)).max(4);
+            // A moving reallocation can keep the old buffer live until the copy.
+            let reservation = admit(allocation_bytes::<T>(capacity)?)?;
+            self.values.reserve_exact(capacity - self.values.len());
+            self._reservation = Some(reservation);
+        }
+        Ok(())
+    }
+
+    fn push<E: From<sparkles_core::Error>>(
+        &mut self,
+        value: T,
+        admit: impl FnOnce(u64) -> Result<R, E>,
+    ) -> Result<(), E> {
+        self.reserve(self.values.len() + 1, admit)?;
+        self.values.push(value);
+        Ok(())
+    }
+}
+
+struct PendingReads {
+    used: AtomicU64,
+    limit: u64,
+}
+
+/// Shrink the batch after its private scratch allowance is exhausted.
+#[derive(Debug, thiserror::Error)]
+#[error("pending dependency read allowance exhausted")]
+struct PendingReadLimit;
+
+impl PendingReads {
+    fn reserve(&self, bytes: u64) -> Result<PendingReservation<'_>, PendingReadLimit> {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&next| next <= self.limit)
+            })
+            .map_err(|_| PendingReadLimit)?;
+        Ok(PendingReservation {
+            pending: self,
+            bytes,
+        })
+    }
+}
+
+struct PendingReservation<'a> {
+    pending: &'a PendingReads,
+    bytes: u64,
+}
+
+impl Drop for PendingReservation<'_> {
+    fn drop(&mut self) {
+        self.pending.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// The pairs each pair read, in forward CSR order.
+struct Dependencies {
+    starts: AdmittedVec<u32>,
+    edges: AdmittedVec<u32>,
+    edge_limit: u32,
+}
+
+/// A batch admits transient reads separately from the retained graph. A singleton
+/// needs no batch allowance. Its edges can reference existing pairs, but only
+/// distinct new pairs can use the remaining slots in the typing.
+#[derive(Clone, Copy)]
+enum DiscoveryReads<'a> {
+    Batch(&'a PendingReads),
+    Single {
+        start: u32,
+        limit: u32,
+        pair_limit: usize,
+    },
+}
+
+type ReadBuffer<'a> =
+    AdmittedVec<(Id, PairKind), (OutputReservation, Option<PendingReservation<'a>>)>;
+type DiscoveryResult<'a> = (Tri, ReadBuffer<'a>, bool);
+
+#[cfg(test)]
+thread_local! {
+    static SINGLE_READ_PEAK: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Compute the typing of the pairs reachable from `seeds`.
@@ -1930,81 +2094,314 @@ pub fn run_fixed(
     seeds: &[(Id, PairKind)],
     fixed: Option<&Fixed<'_>>,
 ) -> anyhow::Result<Typing> {
+    run_fixed_with_edge_limit(env, seeds, fixed, u32::MAX)
+}
+
+fn run_fixed_with_edge_limit(
+    env: &Env<'_>,
+    seeds: &[(Id, PairKind)],
+    fixed: Option<&Fixed<'_>>,
+    edge_limit: u32,
+) -> anyhow::Result<Typing> {
+    let pair_limit = env.max_pairs.unwrap_or(usize::MAX).min(u32::MAX as usize);
     let mut t = Typing {
         index: FxHashMap::default(),
         pairs: Vec::new(),
         state: Vec::new(),
-        starts: vec![0],
-        edges: Vec::new(),
         always_false: Vec::new(),
         waves: Vec::new(),
         evaluations: 0,
     };
-    for &s in seeds {
-        t.intern(s, env.max_pairs)?;
+    for (i, &s) in seeds.iter().enumerate() {
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
+        t.intern(s, pair_limit)?;
     }
-    discover(env, &mut t, fixed)?;
-    refine(env, &mut t, fixed)?;
+    let mut graph = Dependencies {
+        starts: AdmittedVec::default(),
+        edges: AdmittedVec::default(),
+        edge_limit,
+    };
+    graph
+        .starts
+        .push(0, |bytes| env.reserve_dependencies(bytes))?;
+    discover(env, &mut t, &mut graph, fixed, pair_limit)?;
+    refine(env, &mut t, graph, fixed)?;
     Ok(t)
 }
 
-/// Breadth-first discovery with the three-valued pre-check.
-fn discover(env: &Env<'_>, t: &mut Typing, fixed: Option<&Fixed<'_>>) -> anyhow::Result<()> {
+/// Evaluate a single row against the view of the typing at the start of its wave.
+fn discover_row<'a>(
+    env: &Env<'_>,
+    t: &Typing,
+    i: usize,
+    wave: &std::ops::Range<usize>,
+    fixed: Option<&Fixed<'_>>,
+    admission: DiscoveryReads<'a>,
+    worker: &mut Worker<'_>,
+) -> anyhow::Result<DiscoveryResult<'a>> {
+    let (node, kind) = t.pairs[i];
+    let (remaining_edges, remaining_pairs) = match admission {
+        DiscoveryReads::Batch(_) => (usize::MAX, usize::MAX),
+        DiscoveryReads::Single {
+            start,
+            limit,
+            pair_limit,
+        } => ((limit - start) as usize, pair_limit - t.len()),
+    };
+    loop {
+        let mut cache_gen = env.neigh_cache_reclaim_gen();
+        let reads = RefCell::new((ReadBuffer::default(), 0, None::<anyhow::Error>));
+        let new_pairs = Cell::new(0);
+        let definite = Cell::new(false);
+        let read = |n: Id, k: PairKind| {
+            let index = t.get(n, k).map(|i| i as usize);
+            let value = match index {
+                Some(i) if i < wave.start => t.decided(i),
+                Some(i) if i < wave.end => None,
+                _ => fixed.and_then(|f| f(n, k)),
+            };
+            if let Some(b) = value {
+                definite.set(true);
+                return Tri::from(b);
+            }
+            let (reads, sorted, error) = &mut *reads.borrow_mut();
+            let pair = (n, k);
+            if error.is_some() || reads.values.last() == Some(&pair) {
+                return Tri::Unknown;
+            }
+            let len = reads.values.len();
+            let single = matches!(admission, DiscoveryReads::Single { .. });
+            let new = single && index.is_none();
+            // A repeat in the sorted prefix needs no compaction, even with no
+            // pair slots left and more existing pairs appended since the sort.
+            if reads.values[..*sorted].binary_search(&pair).is_ok() {
+                return Tri::Unknown;
+            }
+            if *sorted < len
+                && (len == reads.values.capacity()
+                    || len == remaining_edges
+                    || (new && new_pairs.get() == remaining_pairs))
+            {
+                // The unsorted suffix may contain repeats. Return their tentative
+                // pair slots before testing either bound or growing the buffer.
+                reads.values.sort_unstable();
+                reads.values.dedup_by(|a, b| {
+                    if a != b {
+                        return false;
+                    }
+                    if single && t.get(a.0, a.1).is_none() {
+                        new_pairs.set(new_pairs.get() - 1);
+                    }
+                    true
+                });
+                *sorted = reads.values.len();
+                if reads.values.binary_search(&pair).is_ok() {
+                    return Tri::Unknown;
+                }
+            }
+            if let DiscoveryReads::Single {
+                limit, pair_limit, ..
+            } = admission
+            {
+                let exceeded = if reads.values.len() == remaining_edges {
+                    Some(u64::from(limit))
+                } else if new && new_pairs.get() == remaining_pairs {
+                    Some(pair_limit as u64)
+                } else {
+                    None
+                };
+                if let Some(limit) = exceeded {
+                    *error = Some(work_limit(limit, limit + 1).into());
+                    return Tri::Unknown;
+                }
+            }
+            if new {
+                new_pairs.set(new_pairs.get() + 1);
+            }
+            if let Err(e) = reads.push(pair, |bytes| -> anyhow::Result<_> {
+                #[cfg(test)]
+                if matches!(admission, DiscoveryReads::Single { .. }) {
+                    SINGLE_READ_PEAK.set(SINGLE_READ_PEAK.get().max(bytes));
+                }
+                let pending = match admission {
+                    DiscoveryReads::Batch(pending) => Some(pending.reserve(bytes)?),
+                    DiscoveryReads::Single { .. } => None,
+                };
+                let memory = env.output.budget().reserve(bytes)?;
+                Ok((memory, pending))
+            }) {
+                *error = Some(e);
+            }
+            Tri::Unknown
+        };
+        let verdict = env.eval(env.ir.pairs[kind.index()].se, node, &read, worker)?;
+        let (reads, _, error) = reads.into_inner();
+        env.limits.check()?;
+        if error.is_some() {
+            // A deferred work refusal can suppress later budget reservations.
+            env.output.budget().check()?;
+        }
+        if verdict != Tri::Unknown {
+            if let Some(error) = error
+                && !error.is::<PendingReadLimit>()
+                && !is_dependency_memory_error(&error)
+                && !matches!(
+                    error.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::BudgetExceeded(b))
+                        if b.kind == BudgetKind::ValidationWork
+                )
+            {
+                return Err(error);
+            }
+            return Ok((
+                verdict,
+                ReadBuffer::default(),
+                verdict == Tri::False && !definite.get(),
+            ));
+        }
+        if let Some(error) = error {
+            // The evaluation and its local cache pins have unwound. Release the
+            // partial reads too before reclaiming or retrying with a fresh row.
+            drop(reads);
+            if is_dependency_memory_error(&error)
+                && env.reclaim_or_wait_neigh_cache(&mut cache_gen)?
+            {
+                continue;
+            }
+            return Err(error);
+        }
+        return Ok((verdict, reads, false));
+    }
+}
+
+/// Admit both CSR arrays before changing any logical state, so a memory refusal can
+/// retry this row after dropping the rest of its batch.
+fn admit_discovery_row(
+    env: &Env<'_>,
+    t: &mut Typing,
+    graph: &mut Dependencies,
+    i: usize,
+    (r, reads, always_false): &mut DiscoveryResult<'_>,
+    pair_limit: usize,
+) -> anyhow::Result<()> {
+    env.limits.check()?;
+    reads.values.sort_unstable();
+    reads.values.dedup();
+    let start = *graph.starts.values.last().unwrap();
+    let end = edge_offset(start, reads.values.len(), graph.edge_limit)?;
+    graph
+        .edges
+        .reserve(end as usize, |bytes| env.reserve_dependencies(bytes))?;
+    graph
+        .starts
+        .reserve(i + 2, |bytes| env.reserve_dependencies(bytes))?;
+    for (j, &pair) in reads.values.iter().enumerate() {
+        if j.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
+        graph.edges.values.push(t.intern(pair, pair_limit)?);
+    }
+    graph.starts.values.push(end);
+    t.always_false.push(*always_false);
+    let state = match r {
+        Tri::True => TRUE,
+        Tri::False => FALSE,
+        Tri::Unknown => ALIVE,
+    };
+    t.state[i].store(state, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Breadth-first discovery with bounded batches within each logical wave.
+fn discover(
+    env: &Env<'_>,
+    t: &mut Typing,
+    graph: &mut Dependencies,
+    fixed: Option<&Fixed<'_>>,
+    pair_limit: usize,
+) -> anyhow::Result<()> {
+    let pending = PendingReads {
+        used: AtomicU64::new(0),
+        limit: env.pending_read_bytes,
+    };
     let mut lo = 0usize;
     while lo < t.pairs.len() {
-        env.limits.check()?;
         let hi = t.pairs.len();
-        let frontier: Vec<u32> = (lo as u32..hi as u32).collect();
-        t.evaluations += frontier.len() as u64;
-        let tr: &Typing = t;
-        let results = env.par_map(&env.registry, &frontier, |w, i| {
-            let (node, kind) = tr.pairs[i as usize];
-            let reads = RefCell::new(Vec::new());
-            // whether a read answered with a value (the result may depend on it)
-            let definite = std::cell::Cell::new(false);
-            // decided pairs are final; the others are unknown and become edges
-            let read = |n: Id, k: PairKind| match tr.decided(n, k) {
-                Some(b) => {
-                    definite.set(true);
-                    Tri::from(b)
+        let wave = lo..hi;
+        let mut batch_limit = DISCOVERY_BATCH;
+        let mut first = lo;
+        'batch: while first < hi {
+            env.limits.check()?;
+            env.output.budget().check()?;
+            let last = first.saturating_add(batch_limit).min(hi);
+            let count = last - first;
+            if count == 1 {
+                let mut worker = Worker::new(&env.registry, env.snap);
+                let admission = DiscoveryReads::Single {
+                    start: *graph.starts.values.last().unwrap(),
+                    limit: graph.edge_limit,
+                    pair_limit,
+                };
+                let mut row = discover_row(env, t, first, &wave, fixed, admission, &mut worker)?;
+                t.evaluations += 1;
+                admit_discovery_row(env, t, graph, first, &mut row, pair_limit)?;
+                first = last;
+                continue;
+            }
+            let batch = || {
+                let mut scratch = allocation_bytes::<u32>(count)?
+                    + allocation_bytes::<DiscoveryResult<'_>>(count)?;
+                if env.parallel && count >= PARALLEL_MIN {
+                    // Chunk results can coexist with the flattened batch.
+                    scratch += allocation_bytes::<DiscoveryResult<'_>>(count)?
+                        + allocation_bytes::<anyhow::Result<Vec<DiscoveryResult<'_>>>>(
+                            count.div_ceil(CHUNK),
+                        )?;
                 }
-                None => match fixed
-                    .filter(|_| tr.get(n, k).is_none())
-                    .and_then(|f| f(n, k))
+                let storage = env.reserve_dependencies(scratch)?;
+                let frontier: Vec<u32> = (first as u32..last as u32).collect();
+                let rows = env.par_map(&env.registry, &frontier, |worker, i| {
+                    let admission = DiscoveryReads::Batch(&pending);
+                    discover_row(env, t, i as usize, &wave, fixed, admission, worker)
+                })?;
+                Ok::<_, anyhow::Error>((storage, rows))
+            };
+            let (storage, rows) = match batch() {
+                Ok(batch) => batch,
+                Err(error)
+                    if error.is::<PendingReadLimit>() || is_dependency_memory_error(&error) =>
                 {
-                    Some(b) => {
-                        definite.set(true);
-                        Tri::from(b)
-                    }
-                    None => {
-                        reads.borrow_mut().push((n, k));
-                        Tri::Unknown
-                    }
-                },
+                    batch_limit = count.div_ceil(2);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
-            let r = env.eval(env.ir.pairs[kind.index()].se, node, &read, w)?;
-            let mut reads = reads.into_inner();
-            if r != Tri::Unknown {
-                reads.clear();
+            t.evaluations += count as u64;
+            let mut rows = rows.into_iter();
+            while let Some(mut row) = rows.next() {
+                let capacity = graph.edges.values.capacity();
+                if let Err(error) = admit_discovery_row(env, t, graph, first, &mut row, pair_limit)
+                {
+                    if !is_dependency_memory_error(&error) {
+                        return Err(error);
+                    }
+                    batch_limit = (last - first).div_ceil(2);
+                    if graph.edges.values.capacity() != capacity {
+                        // Edge growth succeeded but offset growth failed. Rebuilding
+                        // the reads alongside the larger edge array may no longer
+                        // fit. Keep this row and release the rest before retrying.
+                        drop(rows);
+                        drop(storage);
+                        env.output.budget().check()?;
+                        admit_discovery_row(env, t, graph, first, &mut row, pair_limit)?;
+                        first += 1;
+                    }
+                    continue 'batch;
+                }
+                first += 1;
             }
-            let always_false = r == Tri::False && !definite.get();
-            Ok((r, reads, always_false))
-        })?;
-        for (i, (r, mut reads, always_false)) in results.into_iter().enumerate() {
-            t.always_false.push(always_false);
-            let state = match r {
-                Tri::True => TRUE,
-                Tri::False => FALSE,
-                Tri::Unknown => ALIVE,
-            };
-            t.state[lo + i].store(state, Ordering::Relaxed);
-            reads.sort_unstable();
-            reads.dedup();
-            for p in reads {
-                let j = t.intern(p, env.max_pairs)?;
-                t.edges.push(j);
-            }
-            t.starts.push(t.edges.len() as u32);
         }
         lo = hi;
     }
@@ -2012,28 +2409,62 @@ fn discover(env: &Env<'_>, t: &mut Typing, fixed: Option<&Fixed<'_>>) -> anyhow:
 }
 
 /// Per stratum, the greatest fixed point in waves.
-fn refine(env: &Env<'_>, t: &mut Typing, fixed: Option<&Fixed<'_>>) -> anyhow::Result<()> {
+fn refine(
+    env: &Env<'_>,
+    t: &mut Typing,
+    graph: Dependencies,
+    fixed: Option<&Fixed<'_>>,
+) -> anyhow::Result<()> {
     let n = t.pairs.len();
-    // reverse edges
-    let mut rstarts = vec![0u32; n + 1];
-    for &j in &t.edges {
-        rstarts[j as usize + 1] += 1;
+    // Hold the forward CSR's admission while building its reverse.
+    let starts = &graph.starts.values;
+    let edges = &graph.edges.values;
+    let rows = starts.len();
+    let row_bytes = allocation_bytes::<u32>(rows)?;
+    let _reverse = env.reserve_dependencies(row_bytes + allocation_bytes::<u32>(edges.len())?)?;
+    let mut rstarts = vec![0u32; rows];
+    for (i, &j) in edges.iter().enumerate() {
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
+        let count = &mut rstarts[j as usize + 1];
+        *count = edge_offset(*count, 1, graph.edge_limit)?;
     }
     for i in 0..n {
-        rstarts[i + 1] += rstarts[i];
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
+        rstarts[i + 1] = edge_offset(rstarts[i], rstarts[i + 1] as usize, graph.edge_limit)?;
     }
-    let mut fill = rstarts.clone();
-    let mut redges = vec![0u32; t.edges.len()];
-    for i in 0..n {
-        for &j in &t.edges[t.starts[i] as usize..t.starts[i + 1] as usize] {
-            redges[fill[j as usize] as usize] = i as u32;
-            fill[j as usize] += 1;
+    let mut redges = vec![0u32; edges.len()];
+    {
+        let _fill = env.reserve_dependencies(row_bytes)?;
+        let mut fill = rstarts.clone();
+        for i in 0..n {
+            if i.is_multiple_of(CHECK_EVERY) {
+                env.limits.check()?;
+            }
+            let start = starts[i] as usize;
+            let end = starts[i + 1] as usize;
+            for (offset, &j) in edges[start..end].iter().enumerate() {
+                if (start + offset).is_multiple_of(CHECK_EVERY) {
+                    env.limits.check()?;
+                }
+                let cursor = &mut fill[j as usize];
+                redges[*cursor as usize] = i as u32;
+                // A cursor reaches at most its row end, checked in the prefix sum.
+                *cursor += 1;
+            }
         }
     }
+    drop(graph);
     let stratum = |i: usize| env.ir.pairs[t.pairs[i].1.index()].stratum;
     let last = env.ir.strata.max(1) - 1;
     let mut by_stratum: Vec<Vec<u32>> = vec![Vec::new(); last as usize + 1];
     for i in 0..n {
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
         if t.state[i].load(Ordering::Relaxed) == ALIVE {
             by_stratum[stratum(i).min(last) as usize].push(i as u32);
         }
@@ -2069,7 +2500,12 @@ fn refine(env: &Env<'_>, t: &mut Typing, fixed: Option<&Fixed<'_>>) -> anyhow::R
             dirty.clear();
             for &f in &failed {
                 let f = f as usize;
-                for &q in &redges[rstarts[f] as usize..rstarts[f + 1] as usize] {
+                let start = rstarts[f] as usize;
+                let end = rstarts[f + 1] as usize;
+                for (offset, &q) in redges[start..end].iter().enumerate() {
+                    if offset.is_multiple_of(CHECK_EVERY) {
+                        env.limits.check()?;
+                    }
                     let qi = q as usize;
                     // readers in higher strata wait for their own stratum
                     if mark[qi] != waves
@@ -2131,6 +2567,841 @@ mod tests {
 
     fn iri_id(snap: &Snapshot, local: &str) -> Id {
         snap.lookup_iri(&format!("{EX}{local}")).unwrap()
+    }
+
+    #[test]
+    fn i15_edge_offsets_bound_dense_typing_independently_of_pairs() {
+        let snap = make_store(
+            "ex:a ex:p ex:a, ex:b, ex:c ; ex:q ex:a, ex:b, ex:c .
+             ex:b ex:p ex:a, ex:b, ex:c ; ex:q ex:a, ex:b, ex:c .
+             ex:c ex:p ex:a, ex:b, ex:c ; ex:q ex:a, ex:b, ex:c .",
+        );
+        let schema = make_schema(
+            "ex:S { ex:p @ex:S + ; ex:q @ex:S + }
+             ex:Pruned @ex:S AND [ex:other]",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions {
+            parallel: false,
+            max_pairs: Some(3),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let kind = schema.label(&format!("{EX}S")).unwrap();
+        let seeds = ["a", "b", "c"].map(|n| (iri_id(&snap, n), kind));
+
+        let exact = run_fixed_with_edge_limit(&env, &seeds, None, 9).unwrap();
+        assert_eq!(
+            exact.values().collect::<Vec<_>>(),
+            run(&env, &seeds).unwrap().values().collect::<Vec<_>>()
+        );
+        assert_eq!(exact.len(), 3);
+        assert!(exact.values().all(|(_, v)| v == Verdict::True));
+
+        let err = run_fixed_with_edge_limit(&env, &seeds, None, 8)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::ValidationWork && b.limit == 8 && b.requested == 9
+        ));
+
+        let kind = schema.label(&format!("{EX}Pruned")).unwrap();
+        let pruned = run_fixed_with_edge_limit(&env, &[(seeds[0].0, kind)], None, 0).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned.values().next().unwrap().1, Verdict::AlwaysFalse);
+
+        env.max_pairs = Some(2);
+        let err = run_fixed_with_edge_limit(&env, &seeds, None, 9)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::ValidationWork && b.limit == 2 && b.requested == 3
+        ));
+    }
+
+    #[test]
+    fn i15_typing_buffer_admits_growth_before_allocation() {
+        let snap = make_store("");
+        let limit = 64 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let mut buf = AdmittedVec::default();
+        buf.push(1u32, |bytes| budget.reserve(bytes)).unwrap();
+        let original = buf.values.capacity();
+
+        let mut low = 0;
+        let mut high = limit;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if budget.reserve(mid).is_ok() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let hold = budget.reserve(low).unwrap();
+        assert!(matches!(
+            buf.reserve(original + 1, |bytes| budget.reserve(bytes)),
+            Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ));
+        assert_eq!(buf.values.capacity(), original);
+        assert_eq!(buf.values, [1]);
+        drop(hold);
+        buf.reserve(original + 1, |bytes| budget.reserve(bytes))
+            .unwrap();
+        assert!(buf.values.capacity() > original);
+    }
+
+    #[test]
+    fn i15_native_edge_offset_refuses_wrap() {
+        assert_eq!(edge_offset(u32::MAX - 1, 1, u32::MAX).unwrap(), u32::MAX);
+        assert!(matches!(
+            edge_offset(u32::MAX, 1, u32::MAX),
+            Err(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::ValidationWork
+                    && b.limit == u64::from(u32::MAX)
+                    && b.requested == u64::from(u32::MAX) + 1
+        ));
+    }
+
+    #[test]
+    fn i15_r2_pending_dependency_batches_preserve_wave_visibility() {
+        use std::fmt::Write as _;
+
+        let mut ttl = String::from("ex:reader ex:p ex:middle .\nex:middle ex:p ex:n0 .\n");
+        for i in 0..DISCOVERY_BATCH {
+            writeln!(ttl, "ex:n{i} ex:p ex:other .").unwrap();
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:Leaf [ex:other] ex:Middle { ex:p @ex:Leaf } ex:Reader { ex:p @ex:Middle }",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions::default();
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let leaf = schema.label(&format!("{EX}Leaf")).unwrap();
+        let middle = schema.label(&format!("{EX}Middle")).unwrap();
+        let reader = schema.label(&format!("{EX}Reader")).unwrap();
+        let middle_pair = (iri_id(&snap, "middle"), middle);
+        let reader_pair = (iri_id(&snap, "reader"), reader);
+        let mut seeds = (0..DISCOVERY_BATCH)
+            .map(|i| (iri_id(&snap, &format!("n{i}")), leaf))
+            .collect::<Vec<_>>();
+        // Middle reads the leaf after the physical batch that decided it.
+        seeds.extend([middle_pair, reader_pair]);
+
+        for parallel in [false, true] {
+            env.parallel = parallel;
+            for (seeds, limit) in [(&seeds[..=DISCOVERY_BATCH], 0), (seeds.as_slice(), 1)] {
+                let err = run_fixed_with_edge_limit(&env, seeds, None, limit)
+                    .err()
+                    .expect("each same-wave read must consume an edge");
+                assert!(matches!(
+                    err.downcast_ref::<sparkles_core::Error>(),
+                    Some(sparkles_core::Error::BudgetExceeded(b))
+                        if b.kind == BudgetKind::ValidationWork
+                            && b.limit == u64::from(limit)
+                            && b.requested == u64::from(limit) + 1
+                ));
+            }
+            let exact = run_fixed_with_edge_limit(&env, &seeds, None, 2).unwrap();
+            assert_eq!(exact.len(), seeds.len());
+            assert!(exact.values().all(|(_, verdict)| !verdict.holds()));
+            assert_eq!(
+                exact.values().nth(DISCOVERY_BATCH),
+                Some((middle_pair, Verdict::False))
+            );
+            // Reader initially sees Middle alive. Its edge must schedule it again.
+            assert_eq!(exact.values().last(), Some((reader_pair, Verdict::False)));
+            assert_eq!(exact.waves, [2]);
+            assert_eq!(exact.evaluations, seeds.len() as u64 + 3);
+        }
+    }
+
+    #[test]
+    fn i15_r2_pending_dependency_scratch_rebatches_and_releases() {
+        use std::fmt::Write as _;
+
+        let mut ttl = String::new();
+        for i in 0..PARALLEL_MIN {
+            writeln!(ttl, "ex:n{i} ex:p ex:other .").unwrap();
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:Target [ex:other] ex:Copy @ex:Target AND @ex:Target
+             ex:Pruned @ex:Target AND [ex:other]
+             ex:Other [ex:another]
+             ex:Repeated @ex:Target AND @ex:Other AND @ex:Target AND @ex:Other AND @ex:Target",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions::default();
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let copy = schema.label(&format!("{EX}Copy")).unwrap();
+        let seeds = (0..PARALLEL_MIN)
+            .map(|i| (iri_id(&snap, &format!("n{i}")), copy))
+            .collect::<Vec<_>>();
+        let reads = AtomicU64::new(0);
+        let fixed = |_, _| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        let reference = run_fixed(&env, &seeds, Some(&fixed)).unwrap();
+        assert_eq!(reference.len(), 2 * seeds.len());
+        let reference_reads = reads.swap(0, Ordering::Relaxed);
+        assert!(reference_reads >= seeds.len() as u64);
+        env.pending_read_bytes = allocation_bytes::<(Id, PairKind)>(32).unwrap();
+        for parallel in [false, true] {
+            env.parallel = parallel;
+            let typing =
+                run_fixed_with_edge_limit(&env, &seeds, Some(&fixed), PARALLEL_MIN as u32).unwrap();
+            assert!(typing.values().eq(reference.values()));
+            // Rejected batches call the reader but do not add to the evaluation count.
+            assert_eq!(typing.evaluations, reference.evaluations);
+            assert!(
+                reads.swap(0, Ordering::Relaxed) > reference_reads,
+                "the pending allowance must force a retry"
+            );
+        }
+
+        env.pending_read_bytes = allocation_bytes::<(Id, PairKind)>(4).unwrap();
+        let repeated = schema.label(&format!("{EX}Repeated")).unwrap();
+        let typing = run_fixed_with_edge_limit(&env, &[(seeds[0].0, repeated)], None, 2).unwrap();
+        assert_eq!(typing.len(), 3);
+
+        env.pending_read_bytes = 0;
+        assert_eq!(run(&env, &seeds[..1]).unwrap().len(), 2);
+        let prune = schema.label(&format!("{EX}Pruned")).unwrap();
+        let typing = run_fixed_with_edge_limit(&env, &[(seeds[0].0, prune)], None, 0).unwrap();
+        assert_eq!(
+            typing.values().collect::<Vec<_>>(),
+            vec![((seeds[0].0, prune), Verdict::AlwaysFalse)]
+        );
+    }
+
+    #[test]
+    fn i15_r3_wide_row_runs_alone_under_unlimited_memory() {
+        let snap = make_store("ex:root ex:p ex:a, ex:b, ex:c, ex:d, ex:e, ex:f .");
+        let schema = make_schema("ex:S { ex:p @ex:T + } ex:T IRI ex:Pruned @ex:S AND [ex:other]");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let subject = iri_id(&snap, "root");
+        let kind = schema.label(&format!("{EX}S")).unwrap();
+        let target = schema.label(&format!("{EX}T")).unwrap();
+        let seeds = [(subject, target), (subject, kind)];
+
+        for selector_query in [None, Some(QueryOptions::default())] {
+            let opts = ValidateOptions {
+                selector_query,
+                ..Default::default()
+            };
+            let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+            let mut env = Env::new(
+                schema.ir(),
+                &snap,
+                &data,
+                schema.prefixes(),
+                Vec::new(),
+                &opts,
+                &root,
+            );
+            let expected = run(&env, &seeds).unwrap().values().collect::<Vec<_>>();
+            env.pending_read_bytes = allocation_bytes::<(Id, PairKind)>(4).unwrap();
+            let actual = run_fixed_with_edge_limit(&env, &seeds, None, 6).unwrap();
+            assert_eq!(actual.values().collect::<Vec<_>>(), expected);
+            assert_eq!(actual.len(), 8);
+            assert!(actual.values().all(|(_, verdict)| verdict.holds()));
+
+            let error = run_fixed_with_edge_limit(&env, &seeds, None, 5)
+                .err()
+                .unwrap();
+            assert!(matches!(
+                error.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == BudgetKind::ValidationWork && b.limit == 5 && b.requested == 6
+            ));
+            let prune = schema.label(&format!("{EX}Pruned")).unwrap();
+            let pruned = run_fixed_with_edge_limit(&env, &[(subject, prune)], None, 0).unwrap();
+            assert_eq!(
+                pruned.values().collect::<Vec<_>>(),
+                vec![((subject, prune), Verdict::AlwaysFalse)]
+            );
+        }
+    }
+
+    #[test]
+    fn i15_r3_real_account_retries_metadata_reads_and_partial_csr() {
+        let snap = make_store("ex:root ex:p ex:a, ex:b, ex:c, ex:d .");
+        let schema = make_schema("ex:S { ex:p @ex:T + } ex:T IRI");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 128 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        )
+        .with_neigh_cache_bytes(0);
+        let subject = iri_id(&snap, "root");
+        let kind = schema.label(&format!("{EX}S")).unwrap();
+        let target = schema.label(&format!("{EX}T")).unwrap();
+        let seeds = [(subject, target), (subject, kind)];
+        let reference = run(&env, &seeds).unwrap();
+        let expected = reference.values().collect::<Vec<_>>();
+        assert_eq!(expected.len(), seeds.len() + 4);
+        assert!(expected.iter().all(|(_, verdict)| verdict.holds()));
+
+        let mut low = 0;
+        let mut high = limit;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if budget.reserve(mid).is_ok() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let starts = allocation_bytes::<u32>(4).unwrap();
+        let batch = allocation_bytes::<u32>(2).unwrap()
+            + allocation_bytes::<DiscoveryResult<'_>>(2).unwrap();
+        let reads = allocation_bytes::<(Id, PairKind)>(4).unwrap();
+        let slots = starts + batch;
+        for parallel in [false, true] {
+            env.parallel = parallel;
+            for credit in [slots - 1, slots + reads - 1, slots + reads] {
+                let hold = budget.reserve(low - credit).unwrap();
+                let result = run_fixed_with_edge_limit(&env, &seeds, None, 4).unwrap();
+                assert_eq!(result.values().collect::<Vec<_>>(), expected);
+                if credit == slots + reads {
+                    // The first row commits before reserving the second row's edges.
+                    assert!(result.evaluations > reference.evaluations);
+                }
+                assert!(budget.reserve(credit).is_ok());
+                drop(hold);
+            }
+        }
+
+        let hold = budget.reserve(low - starts).unwrap();
+        let error = run(&env, &seeds[1..]).err().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::Memory && b.limit == limit
+        ));
+        assert!(budget.reserve(starts).is_ok());
+        drop(hold);
+        assert!(budget.reserve(low).is_ok());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn i15_r6_offset_retry_keeps_wide_row_and_releases_credit() {
+        use std::fmt::Write as _;
+
+        let mut ttl = String::new();
+        for i in 0..384 {
+            writeln!(ttl, "ex:a ex:p ex:n{i} .").unwrap();
+            if i < 33 {
+                writeln!(ttl, "ex:b ex:p ex:n{i} .").unwrap();
+            }
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema("ex:S { ex:p @ex:T + } ex:T IRI");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 128 * 1024;
+        let opts = ValidateOptions {
+            parallel: false,
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        )
+        .with_neigh_cache_bytes(0);
+        let target = schema.label(&format!("{EX}T")).unwrap();
+        let source = schema.label(&format!("{EX}S")).unwrap();
+        let mut seeds = (0..255)
+            .map(|i| (iri_id(&snap, &format!("n{i}")), target))
+            .collect::<Vec<_>>();
+        seeds.extend(["a", "b"].map(|n| (iri_id(&snap, n), source)));
+        let reference = run(&env, &seeds).unwrap();
+        assert_eq!(reference.len(), 386);
+        assert!(reference.values().all(|(_, v)| v.holds()));
+
+        let (mut low, mut high) = (0, limit);
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if budget.reserve(mid).is_ok() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        // Row 255 grows both arrays. The two-row batch can grow the edges,
+        // but the old and new offsets only fit after releasing its sibling.
+        let credit = 13_600;
+        let hold = budget.reserve(low - credit).unwrap();
+        for allowance in [0, env.pending_read_bytes] {
+            env.pending_read_bytes = allowance;
+            let actual = run_fixed_with_edge_limit(&env, &seeds, None, 417).unwrap();
+            assert!(actual.values().eq(reference.values()));
+            if allowance != 0 {
+                assert!(actual.evaluations > reference.evaluations);
+            }
+            assert!(budget.reserve(credit).is_ok());
+        }
+        let error = run_fixed_with_edge_limit(&env, &seeds, None, 416)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::ValidationWork && b.limit == 416 && b.requested == 417
+        ));
+        assert!(budget.reserve(credit).is_ok());
+        drop(hold);
+        assert!(budget.reserve(low).is_ok());
+    }
+
+    #[test]
+    fn i15_r6_singleton_stops_at_pair_limit_and_defers_work_errors() {
+        use std::fmt::Write as _;
+
+        let mut ttl = String::new();
+        for i in 0..65 {
+            writeln!(ttl, "ex:a ex:p ex:n{i} .").unwrap();
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema(
+            "ex:S { ex:p @ex:T + } ex:T IRI
+             ex:Pruned { ex:p @ex:T + } AND [ex:other]
+             ex:Pass { ex:p @ex:T + } OR IRI",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let seed = |label| {
+            [(
+                iri_id(&snap, "a"),
+                schema.label(&format!("{EX}{label}")).unwrap(),
+            )]
+        };
+        for selector_query in [None, Some(QueryOptions::default())] {
+            let opts = ValidateOptions {
+                selector_query,
+                ..Default::default()
+            };
+            let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+            let mut env = Env::new(
+                schema.ir(),
+                &snap,
+                &data,
+                schema.prefixes(),
+                Vec::new(),
+                &opts,
+                &root,
+            );
+            SINGLE_READ_PEAK.set(0);
+            assert_eq!(run(&env, &seed("S")).unwrap().len(), 66);
+            assert!(SINGLE_READ_PEAK.replace(0) >= allocation_bytes::<(Id, PairKind)>(65).unwrap());
+
+            env.max_pairs = Some(1);
+            let error = run(&env, &seed("S")).err().unwrap();
+            assert!(matches!(
+                error.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::BudgetExceeded(b))
+                    if b.kind == BudgetKind::ValidationWork && b.limit == 1 && b.requested == 2
+            ));
+            assert_eq!(SINGLE_READ_PEAK.replace(0), 0);
+            for (label, verdict) in [("Pruned", Verdict::AlwaysFalse), ("Pass", Verdict::True)] {
+                let seeds = seed(label);
+                let actual = run(&env, &seeds).unwrap();
+                assert!(actual.values().eq([(seeds[0], verdict)]));
+                assert_eq!(SINGLE_READ_PEAK.replace(0), 0);
+            }
+
+            let fixed = run_fixed(&env, &seed("S"), Some(&|_, _| Some(true))).unwrap();
+            assert!(fixed.values().eq([(seed("S")[0], Verdict::True)]));
+            assert_eq!(SINGLE_READ_PEAK.replace(0), 0);
+
+            let cancel = Arc::new(AtomicBool::new(false));
+            env.limits.cancel = Some(cancel.clone());
+            let calls = AtomicU64::new(0);
+            let fixed = |_, _| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                None
+            };
+            let error = run_fixed(&env, &seed("Pass"), Some(&fixed)).err().unwrap();
+            assert!(cancel.load(Ordering::Relaxed));
+            assert!(matches!(
+                error.downcast_ref::<sparkles_core::Error>(),
+                Some(sparkles_core::Error::Cancelled)
+            ));
+        }
+    }
+
+    #[test]
+    fn i15_r6_singleton_counts_only_distinct_new_pairs() {
+        let snap = make_store("ex:a ex:p ex:b .");
+        let schema = make_schema(
+            "ex:Reader @ex:T AND @ex:Known AND @ex:T AND @ex:U AND @ex:V AND @ex:Known
+             ex:Known IRI ex:T IRI ex:U IRI ex:V IRI",
+        );
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let opts = ValidateOptions {
+            max_pairs: Some(5),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let mut env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        env.pending_read_bytes = 0;
+        let seeds = ["Reader", "Known"].map(|label| {
+            (
+                iri_id(&snap, "a"),
+                schema.label(&format!("{EX}{label}")).unwrap(),
+            )
+        });
+        let exact = run_fixed_with_edge_limit(&env, &seeds, None, 4).unwrap();
+        assert_eq!(exact.len(), 5);
+        assert!(exact.values().all(|(_, v)| v.holds()));
+        env.max_pairs = Some(4);
+        let error = run_fixed_with_edge_limit(&env, &seeds, None, 4)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::BudgetExceeded(b))
+                if b.kind == BudgetKind::ValidationWork && b.limit == 4 && b.requested == 5
+        ));
+    }
+
+    #[test]
+    fn i15_r3_real_account_shrinks_parallel_batch() {
+        use std::fmt::Write as _;
+
+        let mut ttl = String::new();
+        for i in 0..PARALLEL_MIN {
+            writeln!(ttl, "ex:n{i} ex:p ex:other .").unwrap();
+        }
+        let snap = make_store(&ttl);
+        let schema = make_schema("ex:Target IRI ex:Copy @ex:Target AND IRI");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 256 * 1024;
+        let opts = ValidateOptions {
+            pool: Some(Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap(),
+            )),
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        )
+        .with_neigh_cache_bytes(0);
+        let copy = schema.label(&format!("{EX}Copy")).unwrap();
+        let seeds = (0..PARALLEL_MIN)
+            .map(|i| (iri_id(&snap, &format!("n{i}")), copy))
+            .collect::<Vec<_>>();
+        let reads = AtomicU64::new(0);
+        let fixed = |_, _| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        let reference = run_fixed(&env, &seeds, Some(&fixed)).unwrap();
+        assert_eq!(reference.len(), 2 * seeds.len());
+        assert_eq!(reads.swap(0, Ordering::Relaxed), seeds.len() as u64);
+
+        let mut low = 0;
+        let mut high = limit;
+        while low < high {
+            let mid = low + (high - low).div_ceil(2);
+            if budget.reserve(mid).is_ok() {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        // The parallel batch's wrapper fits, with too little credit for even one
+        // complete worker chunk. The same graph and a smaller batch fit together.
+        let scratch = allocation_bytes::<u32>(PARALLEL_MIN).unwrap()
+            + 2 * allocation_bytes::<DiscoveryResult<'_>>(PARALLEL_MIN).unwrap()
+            + allocation_bytes::<anyhow::Result<Vec<DiscoveryResult<'_>>>>(
+                PARALLEL_MIN.div_ceil(CHUNK),
+            )
+            .unwrap();
+        let credit = scratch + 1024;
+        let hold = budget.reserve(low - credit).unwrap();
+        let actual =
+            run_fixed_with_edge_limit(&env, &seeds, Some(&fixed), PARALLEL_MIN as u32).unwrap();
+        assert!(actual.values().all(|(_, verdict)| verdict.holds()));
+        assert!(actual.values().eq(reference.values()));
+        assert_eq!(actual.evaluations, reference.evaluations);
+        assert!(
+            reads.load(Ordering::Relaxed) > seeds.len() as u64,
+            "parallel workers must retry after a read admission failure"
+        );
+        assert!(budget.reserve(credit).is_ok());
+        drop(hold);
+    }
+
+    #[test]
+    fn i15_r2_reverse_csr_reclaims_optional_cache_before_refusal() {
+        let snap = make_store("");
+        let schema = make_schema("ex:S { ex:p . }");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 128 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let mut graph = Dependencies {
+            starts: AdmittedVec::default(),
+            edges: AdmittedVec::default(),
+            edge_limit: u32::MAX,
+        };
+        graph
+            .starts
+            .push(0, |bytes| env.reserve_dependencies(bytes))
+            .unwrap();
+        env.neigh_cache
+            .insert(
+                (Id::UNDEF, ShapeId(0)),
+                FetchOutcome::FailFast,
+                &Neigh::default(),
+                budget,
+            )
+            .unwrap();
+        assert!(env.neigh_cache.get((Id::UNDEF, ShapeId(0))).is_some());
+
+        let available = || {
+            let (mut low, mut high) = (0, limit);
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                if budget.reserve(mid).is_ok() {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            low
+        };
+        let block = budget.reserve(available()).unwrap();
+        assert!(budget.reserve(4).is_err());
+        let mut typing = Typing {
+            index: FxHashMap::default(),
+            pairs: Vec::new(),
+            state: Vec::new(),
+            always_false: Vec::new(),
+            waves: Vec::new(),
+            evaluations: 0,
+        };
+        refine(&env, &mut typing, graph, None).unwrap();
+        assert_eq!(env.neigh_cache.live_bytes(), 0);
+        drop(block);
+        let block = budget.reserve(available()).unwrap();
+        assert!(matches!(
+            env.reserve_dependencies(4),
+            Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ));
+        drop(block);
+        assert!(env.reserve_dependencies(4).is_ok());
+    }
+
+    #[test]
+    fn i15_r2_pending_read_reclaims_optional_cache_and_retries_cleanly() {
+        let snap = make_store("ex:n ex:p ex:a, ex:b, ex:c, ex:d, ex:e .");
+        let schema = make_schema("ex:Target IRI ex:Reader { ex:p @ex:Target + }");
+        let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+        let limit = 128 * 1024;
+        let opts = ValidateOptions {
+            selector_query: Some(QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let root = crate::shapemap::output_root(&snap, &opts, None).unwrap();
+        let budget = root.budget();
+        let env = Env::new(
+            schema.ir(),
+            &snap,
+            &data,
+            schema.prefixes(),
+            Vec::new(),
+            &opts,
+            &root,
+        );
+        let node = iri_id(&snap, "n");
+        let target = schema.label(&format!("{EX}Target")).unwrap();
+        let mut dependencies = ["a", "b", "c", "d", "e"].map(|n| (iri_id(&snap, n), target));
+        dependencies.sort_unstable();
+        let reader = schema.label(&format!("{EX}Reader")).unwrap();
+        let se = env.ir.pairs[reader.index()].se;
+        let Se::Shape(shape) = env.ir.ses[se.index()] else {
+            panic!("the reader must own a neighbourhood");
+        };
+        let available = || {
+            let (mut low, mut high) = (0, limit);
+            while low < high {
+                let mid = low + (high - low).div_ceil(2);
+                if budget.reserve(mid).is_ok() {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            low
+        };
+        let baseline = available();
+        let mut worker = Worker::new(&env.registry, &snap);
+        assert_eq!(
+            env.eval(se, node, &|_, _| Tri::Unknown, &mut worker)
+                .unwrap(),
+            Tri::Unknown
+        );
+        assert!(env.neigh_cache.get((node, shape)).is_some());
+        let (hits, _) = env.neigh_cache.stats();
+
+        let initial_bytes = allocation_bytes::<(Id, PairKind)>(4).unwrap();
+        let grown_bytes = allocation_bytes::<(Id, PairKind)>(8).unwrap();
+        let hold = budget.reserve(available() - initial_bytes).unwrap();
+        // The read can fill its first buffer while pinned. Growing it needs cache credit.
+        assert!(budget.reserve(initial_bytes).is_ok());
+        assert!(matches!(
+            budget.reserve(grown_bytes),
+            Err(sparkles_core::Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+        ));
+        let mut typing = Typing {
+            index: FxHashMap::default(),
+            pairs: Vec::new(),
+            state: Vec::new(),
+            always_false: Vec::new(),
+            waves: Vec::new(),
+            evaluations: 0,
+        };
+        typing.intern((node, reader), 1).unwrap();
+        let pending = PendingReads {
+            used: AtomicU64::new(0),
+            limit: 1024,
+        };
+        let (verdict, mut reads, always_false) = discover_row(
+            &env,
+            &typing,
+            0,
+            &(0..1),
+            None,
+            DiscoveryReads::Batch(&pending),
+            &mut worker,
+        )
+        .unwrap();
+        assert_eq!(verdict, Tri::Unknown);
+        assert!(!always_false);
+        reads.values.sort_unstable();
+        assert_eq!(reads.values, dependencies);
+        assert_eq!(pending.used.load(Ordering::Relaxed), grown_bytes);
+        assert_eq!(env.neigh_cache.stats().0, hits + 1);
+        assert_eq!(env.neigh_cache.live_bytes(), 0);
+        // The retained buffer is the only remaining charge beyond the pressure hold.
+        let recovered = baseline - hold.bytes();
+        assert_eq!(available(), recovered - grown_bytes);
+        drop(reads);
+        assert_eq!(pending.used.load(Ordering::Relaxed), 0);
+        assert_eq!(available(), recovered);
     }
 
     #[test]

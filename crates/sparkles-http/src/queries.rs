@@ -25,6 +25,9 @@ pub use sparkles_runtime::http::queries_ctx::{
     SPARKLES_QUERY_OWNER, SPARKLES_QUERY_VERSION, owner_header, run_target, version_param,
 };
 
+/// Version numbers restart when a definition is deleted and recreated.
+pub(super) const SPARKLES_QUERY_DIGEST: &str = "sparkles-query-digest";
+
 fn not_found(ds: &str, name: &str) -> ApiError {
     err(
         StatusCode::NOT_FOUND,
@@ -576,6 +579,9 @@ pub(super) async fn run(
     let mut r = r;
     if let Ok(h) = HeaderValue::from_str(&v.to_string()) {
         r.headers_mut().insert(SPARKLES_QUERY_VERSION, h);
+    }
+    if let Ok(h) = HeaderValue::from_str(&stored.version.digest) {
+        r.headers_mut().insert(SPARKLES_QUERY_DIGEST, h);
     }
     Ok(r)
 }

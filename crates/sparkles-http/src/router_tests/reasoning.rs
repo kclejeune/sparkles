@@ -172,7 +172,7 @@ async fn inference_freshness_lifecycle() {
         &std::fs::read(dir.path().join("databases/t/reasoning.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(file["reasoningFormat"], 2);
+    assert_eq!(file["reasoningFormat"], 3);
     assert_eq!(file["positionSource"], "commit");
     assert_eq!(file["commit"], c + 2);
 }
@@ -659,6 +659,33 @@ async fn diagnostics_over_chosen_graphs() {
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+#[tokio::test]
+async fn diagnostics_timeout_keeps_the_materialized_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.attach("t", DbType::Mem, None).unwrap();
+    load(
+        &st,
+        "t",
+        "ex:Kitten rdfs:subClassOf ex:Cat . ex:tom a ex:Kitten .",
+    );
+    let app = router(st.clone());
+    post_json(&app, "/$/reason/t", r#"{"profile":"rdfs"}"#).await;
+    wait_tasks(&st).await;
+    let r = get_json(
+        &app,
+        "/$/reason/t/diagnostics?checks=disjoint-classes&timeout=0.000000001",
+    )
+    .await;
+    assert_eq!(r["status"], "incomplete");
+    assert_eq!(r["checks"][0]["status"], "timeout");
+    let inf = &r["scope"]["inferences"];
+    assert_eq!(inf["included"], true);
+    assert_eq!(inf["profile"], "rdfs");
+    assert!(inf["stale"].is_null());
+    assert!(inf["commitsSince"].is_null());
 }
 
 #[tokio::test]
@@ -2195,4 +2222,560 @@ async fn owl_ql_rewriting_over_http() {
     );
     let r = post_json(&app, "/$/reason/q", r#"{"profile":"owl-ql"}"#).await;
     assert!(r.status.is_client_error(), "{} {}", r.status, r.text());
+}
+
+#[tokio::test]
+async fn named_reversal_schedules_one_rerun_and_auto_uses_the_requested_commit() {
+    use sparkles_runtime::reasoning::auto_reason_tick;
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(
+        dir.path(),
+        Some(AutoReason::new(Duration::from_secs(5), None)),
+        false,
+    );
+    st.create("t", DbType::Persistent).unwrap();
+    load(&st, "t", "ex:x a ex:C .");
+    let app = router(st.clone());
+    update(&app, "t", "INSERT DATA { GRAPH ex:onto { ex:C <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:B } }").await;
+    let response = post_json(
+        &app,
+        "/$/reason/t",
+        r#"{"profile":"rdfs","ontologyGraphs":["http://ex.org/onto"]}"#,
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::ACCEPTED);
+    wait_tasks(&st).await;
+    let n = st.get("t").unwrap().store.head_commit().seq;
+    // The scheduler is the first observer after both commits.
+    update(&app, "t", "INSERT DATA { GRAPH ex:onto { ex:y a ex:C } }").await;
+    update(&app, "t", "DELETE DATA { GRAPH ex:onto { ex:y a ex:C } }").await;
+    let now = Instant::now();
+    auto_reason_tick(&st, now);
+    let status = get_json(&app, "/$/reason/t").await;
+    assert!(status["auto"]["scheduledAt"].is_string(), "{status}");
+    assert_eq!(status["stale"], true);
+    assert_eq!(status["commitsSince"], 2);
+    assert_eq!(
+        get_json(&app, "/$/datasets/t").await["reasoning"]["stale"],
+        true
+    );
+    assert_eq!(
+        b_instances(&app, "t").await.1.as_deref(),
+        Some("stale; commits-since=2")
+    );
+
+    let query = |at: u64| {
+        let app = app.clone();
+        async move {
+            let (response, headers) = send_h(
+                &app,
+                Request::post(format!("/t/sparql?reasoning=auto&at=commit:{at}"))
+                    .header(header::CONTENT_TYPE, "application/sparql-query")
+                    .body(Body::from(
+                        "SELECT ?s { ?s a <http://ex.org/B> } ORDER BY ?s",
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+            let count = response.json()["results"]["bindings"]
+                .as_array()
+                .unwrap()
+                .len();
+            (count, headers)
+        }
+    };
+    let (count, h) = query(n + 1).await;
+    assert_eq!(count, 2);
+    assert!(h.contains_key("sparkles-reasoning"));
+    assert!(!h.contains_key("sparkles-inferences"));
+    let (count, h) = query(n).await;
+    assert_eq!(count, 1);
+    assert!(!h.contains_key("sparkles-reasoning"));
+    assert!(!h.contains_key("sparkles-inferences"));
+    let response = send(
+        &app,
+        Request::put("/$/reason/t/query")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"default":"auto","stale":"allow"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let (count, h) = query(n + 1).await;
+    assert_eq!(count, 1);
+    assert_eq!(h["sparkles-inferences"], "stale");
+    assert_eq!(
+        b_instances(&app, "t").await.1.as_deref(),
+        Some("stale; commits-since=2")
+    );
+    assert_eq!(st.tasks.lock().len(), 1);
+    auto_reason_tick(&st, now + Duration::from_secs(6));
+    wait_tasks(&st).await;
+    assert_eq!(st.tasks.lock().len(), 2);
+    assert!(last_task(&st).1.starts_with("auto: "));
+    let status = get_json(&app, "/$/reason/t").await;
+    assert_eq!(status["stale"], false);
+    assert_eq!(status["commitsSince"], 0);
+    assert_eq!(status["commit"], n + 2);
+}
+
+// Each opened dataset has its own key. Remove the one-shot change before
+// running it on the requested side of the Auto decision.
+enum ReadChange {
+    Adopt(std::path::PathBuf),
+    Promote,
+    Follow(uuid::Uuid),
+    Reload,
+}
+
+static READ_CHANGES: parking_lot::Mutex<std::collections::BTreeMap<(u64, bool), ReadChange>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn change_on_read(ds: &sparkles_runtime::state::Dataset, decided: bool) {
+    let change = READ_CHANGES.lock().remove(&(ds.open_id, decided));
+    match change {
+        Some(ReadChange::Adopt(stage)) => {
+            ds.dataset.adopt_generation(&stage).unwrap();
+        }
+        Some(ReadChange::Promote) => {
+            ds.dataset.promote().unwrap();
+        }
+        Some(ReadChange::Follow(id)) => {
+            let fork = sparkles::replication::LineageEntry {
+                id: ds.store.dataset_id(),
+                end: ds.store.snapshot().commit,
+                promoted_ms: 1,
+            };
+            ds.store.adopt_lineage(id, &[fork]).unwrap();
+        }
+        Some(ReadChange::Reload) => ds.dataset.reload_followed_settings().unwrap(),
+        None => {}
+    }
+}
+
+async fn live_auto_across_adoption(execution: &str, decided: bool) {
+    use sparkles::reasoning::reasoner::{GraphRef, Inputs};
+    use sparkles::reasoning::{QuerySetting, ReasonRequest};
+    use sparkles::replication::{PrimaryRef, Role};
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    let upstream = dir.path().join("upstream");
+    let stage = dir.path().join("stage");
+    let n = {
+        let ds = sparkles::Dataset::open(&local).unwrap();
+        ds.update("INSERT DATA { <http://ex.org/x> a <http://ex.org/C> .
+            GRAPH <urn:onto> { <http://ex.org/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/B> } }").unwrap();
+        let record = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                inputs: Inputs {
+                    ontology_graphs: vec![GraphRef::Named("urn:onto".into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .record;
+        ds.set_query_reasoning(Some(QuerySetting {
+            stale: Some("allow".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        record.commit.unwrap()
+    };
+    copy_dir(&local, &upstream);
+    let primary = sparkles::Dataset::open(&upstream).unwrap();
+    let state = open(&dir.path().join("server"), None, false);
+    let ds = state.attach("t", DbType::Persistent, Some(&local)).unwrap();
+    let add = "INSERT DATA { GRAPH <urn:onto> { <http://ex.org/y> a <http://ex.org/C> } }";
+    let other = "INSERT DATA { GRAPH <urn:other> { <http://ex.org/y> a <http://ex.org/C> } }";
+    primary.update(if decided { add } else { other }).unwrap();
+    ds.dataset
+        .update(if decided { other } else { add })
+        .unwrap();
+    ds.store.flush_change_log().unwrap();
+    ds.dataset
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "t".into(),
+            },
+        })
+        .unwrap();
+    let capture = primary.store().replication_capture("i17-live").unwrap();
+    for file in &capture.files {
+        let dest = stage.join(&file.path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let mut bytes = vec![0; file.len as usize];
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let len = file.read_at(offset as u64, &mut bytes[offset..]).unwrap();
+            assert_ne!(len, 0);
+            offset += len;
+        }
+        std::fs::write(dest, bytes).unwrap();
+    }
+    drop(capture);
+    let app = router(state);
+    let read = || async {
+        let (response, headers) = send_h(
+            &app,
+            Request::post(format!(
+                "/t/sparql?reasoning=auto&execution={execution}&nocache=true"
+            ))
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .header(header::ACCEPT, "application/sparql-results+json")
+            .body(Body::from(
+                "SELECT ?s { ?s a <http://ex.org/B> } ORDER BY ?s",
+            ))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        assert_eq!(commit_header(&headers), n + 1);
+        assert!(!headers.contains_key("sparkles-at"));
+        assert!(!headers.contains_key("sparkles-reasoning"));
+        let answer = response.json();
+        let rows = answer["results"]["bindings"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["s"]["value"], "http://ex.org/x");
+        headers
+            .get("sparkles-inferences")
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    let before = ds.store.snapshot();
+    let stale = Some("stale; commits-since=1");
+    assert_eq!(read().await.as_deref(), if decided { None } else { stale });
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, decided), ReadChange::Adopt(stage));
+    let retained = read().await;
+    let replacement = ds.store.snapshot();
+    assert_eq!(before.commit, replacement.commit);
+    assert_ne!(before.generation.uid, replacement.generation.uid);
+    assert_eq!(
+        ds.dataset.reasoning().freshness_at(n + 1).unwrap().stale,
+        Some(decided)
+    );
+    assert_eq!(read().await.as_deref(), if decided { stale } else { None });
+    assert_eq!(retained.as_deref(), if decided { None } else { stale });
+}
+
+#[tokio::test]
+async fn eager_auto_warns_for_a_superseded_live_pin() {
+    live_auto_across_adoption("eager", false).await;
+}
+
+#[tokio::test]
+async fn streaming_auto_warns_for_a_superseded_live_pin() {
+    live_auto_across_adoption("streaming", false).await;
+}
+
+#[tokio::test]
+async fn fresh_auto_does_not_inherit_a_later_replacements_warning() {
+    live_auto_across_adoption("eager", true).await;
+}
+
+#[tokio::test]
+async fn fresh_streaming_auto_does_not_inherit_a_later_replacements_warning() {
+    live_auto_across_adoption("streaming", true).await;
+}
+
+// The materialization contains x. Derivation would also return y.
+fn warning_fixture() -> (
+    tempfile::TempDir,
+    Arc<sparkles_runtime::state::Dataset>,
+    Router,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = open(dir.path(), None, false);
+    let ds = state.create("t", DbType::Persistent).unwrap();
+    load(&state, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    ds.dataset
+        .reasoning()
+        .run(&sparkles::reasoning::ReasonRequest::default())
+        .unwrap();
+    ds.dataset
+        .set_query_reasoning(Some(sparkles::reasoning::QuerySetting {
+            stale: Some("allow".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+    ds.dataset
+        .update("INSERT DATA { <http://ex.org/y> a <http://ex.org/C> }")
+        .unwrap();
+    (dir, ds, router(state))
+}
+
+async fn auto_warning(app: &Router, execution: &str) -> Option<String> {
+    let (response, headers) = send_h(
+        app,
+        Request::post(format!(
+            "/t/sparql?execution={execution}&reasoning=auto&nocache=true"
+        ))
+        .header(header::CONTENT_TYPE, "application/sparql-query")
+        .header(header::ACCEPT, "application/sparql-results+json")
+        .body(Body::from(
+            "SELECT ?s { ?s a <http://ex.org/B> } ORDER BY ?s",
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert!(!headers.contains_key("sparkles-at"));
+    assert!(!headers.contains_key("sparkles-reasoning"));
+    let body = response.json();
+    let rows = body["results"]["bindings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{body}");
+    assert_eq!(rows[0]["s"]["value"], "http://ex.org/x");
+    headers
+        .get("sparkles-inferences")
+        .map(|h| h.to_str().unwrap().to_owned())
+}
+
+async fn check_unknown_auto(execution: &str, foreign: bool) {
+    let (_dir, ds, app) = warning_fixture();
+    let mut record = ds.dataset.reasoning_record().unwrap();
+    if foreign {
+        record.dataset_id = Some("00000000-0000-4000-8000-000000000000".into());
+    } else {
+        record.commit = None;
+        record.position_source = None;
+        record.dataset_id = None;
+    }
+    ds.set_reasoning(Some(record)).unwrap();
+    assert_eq!(
+        ds.dataset
+            .reasoning()
+            .freshness_at(ds.store.snapshot().commit)
+            .unwrap()
+            .stale,
+        None
+    );
+    assert_eq!(b_instances(&app, "t").await.1.as_deref(), Some("unknown"));
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("unknown")
+    );
+}
+
+#[tokio::test]
+async fn eager_auto_reports_unknown_for_a_legacy_record() {
+    check_unknown_auto("eager", false).await;
+}
+
+#[tokio::test]
+async fn streaming_auto_reports_unknown_for_a_legacy_record() {
+    check_unknown_auto("streaming", false).await;
+}
+
+#[tokio::test]
+async fn eager_auto_reports_unknown_for_a_foreign_record() {
+    check_unknown_auto("eager", true).await;
+}
+
+#[tokio::test]
+async fn streaming_auto_reports_unknown_for_a_foreign_record() {
+    check_unknown_auto("streaming", true).await;
+}
+
+async fn check_live_reload(execution: &str) {
+    let (_dir, ds, app) = warning_fixture();
+    // A rerun can record this head without changing the materialized facts.
+    ds.dataset
+        .update("DELETE DATA { <http://ex.org/y> a <http://ex.org/C> }")
+        .unwrap();
+    let head = ds.store.snapshot().commit;
+    let mut record = ds.dataset.reasoning_record().unwrap();
+    assert_eq!(record.commit, Some(head - 2));
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("stale; commits-since=2")
+    );
+    record.commit = Some(head);
+    sparkles::reasoning::write_record(ds.store.root().unwrap(), Some(&record)).unwrap();
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, true), ReadChange::Reload);
+    let warning = auto_warning(&app, execution).await;
+    assert_eq!(ds.dataset.reasoning_record().unwrap().commit, Some(head));
+    assert_eq!(auto_warning(&app, execution).await, None);
+    assert_eq!(warning.as_deref(), Some("stale"));
+}
+
+#[tokio::test]
+async fn eager_auto_omits_the_followed_replacements_count() {
+    check_live_reload("eager").await;
+}
+
+#[tokio::test]
+async fn streaming_auto_omits_the_followed_replacements_count() {
+    check_live_reload("streaming").await;
+}
+
+fn make_replica(ds: &sparkles_runtime::state::Dataset) {
+    ds.dataset
+        .set_role(sparkles::replication::Role::Replica {
+            primary: sparkles::replication::PrimaryRef {
+                url: "http://127.0.0.1:3030".into(),
+                dataset: "t".into(),
+            },
+        })
+        .unwrap();
+}
+
+async fn check_promotion(execution: &str, decided: bool) {
+    let (_dir, ds, app) = warning_fixture();
+    make_replica(&ds);
+    let id = ds.store.dataset_id();
+    let revision = ds.dataset.query_config_revision();
+    let record = serde_json::to_value(ds.dataset.reasoning_record().unwrap()).unwrap();
+    let seq = ds.store.snapshot().commit;
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("stale; commits-since=1")
+    );
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, decided), ReadChange::Promote);
+    let retained = auto_warning(&app, execution).await;
+    assert_ne!(ds.store.dataset_id(), id);
+    assert_eq!(ds.store.snapshot().commit, seq);
+    assert_eq!(ds.dataset.query_config_revision(), revision);
+    assert_eq!(
+        serde_json::to_value(ds.dataset.reasoning_record().unwrap()).unwrap(),
+        record
+    );
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("unknown")
+    );
+    // The UUID may change either side of the executor's freshness decision.
+    assert_eq!(
+        retained.as_deref(),
+        Some(if decided { "stale" } else { "unknown" })
+    );
+}
+
+#[tokio::test]
+async fn eager_promotion_after_auto_preserves_stale() {
+    check_promotion("eager", true).await;
+}
+
+#[tokio::test]
+async fn streaming_promotion_after_auto_preserves_stale() {
+    check_promotion("streaming", true).await;
+}
+
+#[tokio::test]
+async fn eager_promotion_before_auto_reports_unknown() {
+    check_promotion("eager", false).await;
+}
+
+#[tokio::test]
+async fn streaming_promotion_before_auto_reports_unknown() {
+    check_promotion("streaming", false).await;
+}
+
+// A record for the incoming primary used to be foreign. It cannot supply
+// a count for a read that saw unknown freshness before the switch.
+async fn check_follow_after_unknown(execution: &str) {
+    let (_dir, ds, app) = warning_fixture();
+    let incoming = uuid::Uuid::new_v4();
+    let mut record = ds.dataset.reasoning_record().unwrap();
+    record.dataset_id = Some(incoming.to_string());
+    ds.set_reasoning(Some(record)).unwrap();
+    make_replica(&ds);
+    let revision = ds.dataset.query_config_revision();
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("unknown")
+    );
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, true), ReadChange::Follow(incoming));
+    let retained = auto_warning(&app, execution).await;
+    assert_eq!(ds.store.dataset_id(), incoming);
+    assert_eq!(ds.dataset.query_config_revision(), revision);
+    assert_eq!(
+        auto_warning(&app, execution).await.as_deref(),
+        Some("stale; commits-since=1")
+    );
+    assert_eq!(retained.as_deref(), Some("unknown"));
+}
+
+#[tokio::test]
+async fn eager_lineage_adoption_keeps_the_original_unknown_warning() {
+    check_follow_after_unknown("eager").await;
+}
+
+#[tokio::test]
+async fn streaming_lineage_adoption_keeps_the_original_unknown_warning() {
+    check_follow_after_unknown("streaming").await;
+}
+
+async fn check_warning_reload(execution: &str, original_unknown: bool) {
+    let (_dir, ds, app) = warning_fixture();
+    let valid = ds.dataset.reasoning_record().unwrap();
+    let mut legacy = valid.clone();
+    legacy.commit = None;
+    legacy.position_source = None;
+    legacy.dataset_id = None;
+    let replacement = if original_unknown {
+        ds.set_reasoning(Some(legacy)).unwrap();
+        valid
+    } else {
+        legacy
+    };
+    let counted = "stale; commits-since=1";
+    let before = if original_unknown { "unknown" } else { counted };
+    let after = if original_unknown { counted } else { "unknown" };
+    assert_eq!(auto_warning(&app, execution).await.as_deref(), Some(before));
+    let revision = ds.dataset.query_config_revision();
+    sparkles::reasoning::write_record(ds.store.root().unwrap(), Some(&replacement)).unwrap();
+    READ_CHANGES
+        .lock()
+        .insert((ds.open_id, true), ReadChange::Reload);
+    let retained = auto_warning(&app, execution).await;
+    assert_ne!(ds.dataset.query_config_revision(), revision);
+    assert_eq!(auto_warning(&app, execution).await.as_deref(), Some(after));
+    assert_eq!(
+        retained.as_deref(),
+        Some(if original_unknown { "unknown" } else { "stale" })
+    );
+}
+
+#[tokio::test]
+async fn eager_reload_keeps_the_original_unknown_warning() {
+    check_warning_reload("eager", true).await;
+}
+
+#[tokio::test]
+async fn streaming_reload_keeps_the_original_unknown_warning() {
+    check_warning_reload("streaming", true).await;
+}
+
+#[tokio::test]
+async fn eager_reload_to_legacy_keeps_the_original_stale_warning() {
+    check_warning_reload("eager", false).await;
+}
+
+#[tokio::test]
+async fn streaming_reload_to_legacy_keeps_the_original_stale_warning() {
+    check_warning_reload("streaming", false).await;
 }

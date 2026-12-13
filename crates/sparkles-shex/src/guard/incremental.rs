@@ -32,7 +32,8 @@ use crate::{Association, NodeSelector, ShapeMap};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparkles_core::id::Id;
-use sparkles_core::store::Snapshot;
+use sparkles_core::index::Perm;
+use sparkles_core::store::{Chunk, Snapshot};
 use sparkles_core::validation::DataGraph;
 use std::collections::BTreeMap;
 
@@ -139,78 +140,217 @@ impl Plan {
                 .collect(),
         }
     }
+}
 
-    /// The nodes whose neighbourhood a changed triple (`(s, p, o)`, ids of `view`) is
-    /// part of, and those a changed selector arc may select or unselect.
-    pub fn direct(r: &Resolved, changes: &[[Id; 3]]) -> Vec<Id> {
-        let mut seen: FxHashSet<Id> = FxHashSet::default();
-        let mut out = Vec::new();
-        let mut add = |x: Id| {
-            if seen.insert(x) {
-                out.push(x);
-            }
-        };
-        for &[s, p, o] in changes {
-            if r.out.as_ref().is_none_or(|out| out.contains(&p)) {
-                add(s);
-            }
-            if r.inn.contains(&p) {
-                add(o);
-            }
-            for &(sp, subj) in &r.selectors {
-                if sp == p {
-                    add(if subj { s } else { o });
-                }
-            }
+/// Admission for one incremental walk, kept across its propagation rounds. Node
+/// admission bounds the region. Edge admission also bounds repeated reads of the
+/// same node and rows outside the selected data graph.
+pub(super) struct Walk<'a> {
+    seen: FxHashSet<Id>,
+    max_nodes: usize,
+    edges_left: usize,
+    check: &'a dyn Fn() -> sparkles_core::Result<()>,
+}
+
+impl<'a> Walk<'a> {
+    pub fn new(
+        max_nodes: usize,
+        max_edges: usize,
+        check: &'a dyn Fn() -> sparkles_core::Result<()>,
+    ) -> Self {
+        Self {
+            seen: FxHashSet::default(),
+            max_nodes,
+            edges_left: max_edges,
+            check,
         }
-        out
     }
 
-    /// The nodes that read the neighbourhood of `y` through one referring constraint, in
-    /// `data`.
-    pub fn readers(r: &Resolved, data: &DataGraph, y: Id) -> sparkles_core::Result<Vec<Id>> {
-        let mut out = Vec::new();
-        for &(p, d) in &r.steps {
-            out.extend(match d {
-                // (x, p, y): x reads y's neighbourhood
-                Dir::Out => data.subjects(p, y)?,
-                // (y, p, x): an inverse constraint at x
-                Dir::In => data.objects(y, p)?,
-            });
-        }
-        Ok(out)
+    /// The read-only region can be shared with typing workers.
+    pub fn admitted(&self) -> &FxHashSet<Id> {
+        &self.seen
     }
 
-    /// The nodes whose associations the changed triples (`(s, p, o)`, ids of `view`)
-    /// can affect, over the data graphs of the states before and after the write;
-    /// `None` when the walk visits more than `max_visit` nodes.
-    pub fn affected(
-        &self,
-        view: &Snapshot,
-        states: [Option<&DataGraph>; 2],
-        changes: &[[Id; 3]],
-        max_visit: usize,
+    /// `None` refuses a new node before inserting it.
+    pub fn admit(&mut self, node: Id) -> Option<bool> {
+        if self.seen.contains(&node) {
+            return Some(false);
+        }
+        if self.seen.len() == self.max_nodes {
+            return None;
+        }
+        self.seen.insert(node);
+        Some(true)
+    }
+
+    /// The changed arcs' endpoints read by constraints or selectors.
+    pub fn direct(
+        &mut self,
+        r: &Resolved,
+        changes: impl IntoIterator<Item = [Id; 4]>,
+        mut accepts_graph: impl FnMut(u64) -> bool,
     ) -> sparkles_core::Result<Option<Vec<Id>>> {
-        let r = self.resolve(view);
-        let mut stack = Plan::direct(&r, changes);
-        let mut seen: FxHashSet<Id> = stack.iter().copied().collect();
-        // walk the referring constraints backwards
-        while let Some(y) = stack.pop() {
-            for data in states.iter().flatten() {
-                for x in Plan::readers(&r, data, y)? {
-                    if seen.insert(x) {
-                        stack.push(x);
-                    }
+        let mut out = Vec::new();
+        for [s, p, o, g] in changes {
+            (self.check)()?;
+            if !accepts_graph(g.0) {
+                continue;
+            }
+            let outgoing = r.out.as_ref().is_none_or(|out| out.contains(&p));
+            let incoming = r.inn.contains(&p);
+            let nodes = outgoing
+                .then_some(s)
+                .into_iter()
+                .chain(incoming.then_some(o))
+                .chain(
+                    r.selectors.iter().filter(|(sp, _)| *sp == p).map(
+                        |(_, subj)| {
+                            if *subj { s } else { o }
+                        },
+                    ),
+                );
+            for node in nodes {
+                match self.admit(node) {
+                    Some(true) => out.push(node),
+                    Some(false) => {}
+                    None => return Ok(None),
                 }
             }
-            if seen.len() > max_visit {
+        }
+        Ok(Some(out))
+    }
+
+    /// Start a conservative walk with the bounded direct seeds, over both states.
+    pub fn affected(
+        &mut self,
+        r: &Resolved,
+        states: [Option<&DataGraph>; 2],
+        seeds: Vec<Id>,
+    ) -> sparkles_core::Result<Option<Vec<Id>>> {
+        for &node in &seeds {
+            (self.check)()?;
+            if self.admit(node).is_none() {
                 return Ok(None);
             }
         }
-        let mut v: Vec<Id> = seen.into_iter().collect();
-        v.sort_unstable();
-        Ok(Some(v))
+        if !self.expand(r, states, seeds, |_| {})? {
+            return Ok(None);
+        }
+        let mut nodes: Vec<_> = self.seen.iter().copied().collect();
+        nodes.sort_unstable();
+        Ok(Some(nodes))
     }
+
+    fn take_edge(&mut self) -> bool {
+        let Some(remaining) = self.edges_left.checked_sub(1) else {
+            return false;
+        };
+        self.edges_left = remaining;
+        true
+    }
+
+    /// Check FOCUS membership with an exact triple prefix or a wildcard existence scan.
+    /// `None` means the incremental row allowance was exhausted.
+    fn focus(
+        &mut self,
+        data: &DataGraph,
+        node: Id,
+        predicate: Id,
+        other: Option<Id>,
+        focus_is_subject: bool,
+    ) -> sparkles_core::Result<Option<bool>> {
+        let (perm, first, second) = if focus_is_subject {
+            (Perm::Spo, node, predicate)
+        } else {
+            (Perm::Pos, predicate, node)
+        };
+        let prefix = [first.0, second.0, other.map_or(0, |id| id.0)];
+        let len = if other.is_some() { 3 } else { 2 };
+        let mut found = false;
+        let complete = scan_rows(data, perm, &prefix[..len], self.check, |_, graph| {
+            if !self.take_edge() {
+                return false;
+            }
+            found = data.sel.accepts(graph);
+            !found
+        })?;
+        Ok((complete || found).then_some(found))
+    }
+
+    /// Walk the referring constraints backwards from already admitted roots.
+    /// `false` exhausts the incremental allowance. The caller's stop is an error.
+    pub fn expand(
+        &mut self,
+        r: &Resolved,
+        states: [Option<&DataGraph>; 2],
+        mut stack: Vec<Id>,
+        mut each_new: impl FnMut(Id),
+    ) -> sparkles_core::Result<bool> {
+        let check = self.check;
+        while let Some(node) = stack.pop() {
+            check()?;
+            for data in states.iter().flatten() {
+                for &(predicate, dir) in &r.steps {
+                    let (perm, prefix) = match dir {
+                        // (reader, predicate, node): an outgoing constraint at reader
+                        Dir::Out => (Perm::Pos, [predicate.0, node.0]),
+                        // (node, predicate, reader): an inverse constraint at reader
+                        Dir::In => (Perm::Spo, [node.0, predicate.0]),
+                    };
+                    if !scan_rows(data, perm, &prefix, check, |reader, graph| {
+                        if !self.take_edge() {
+                            return false;
+                        }
+                        if data.sel.accepts(graph) {
+                            match self.admit(Id(reader)) {
+                                Some(true) => {
+                                    stack.push(Id(reader));
+                                    each_new(Id(reader));
+                                }
+                                Some(false) => {}
+                                None => return false,
+                            }
+                        }
+                        true
+                    })? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        check()?;
+        Ok(true)
+    }
+}
+
+/// Poll the merge, including tombstones, and each visible row before graph filtering.
+fn scan_rows(
+    data: &DataGraph,
+    perm: Perm,
+    prefix: &[u64],
+    check: &dyn Fn() -> sparkles_core::Result<()>,
+    mut visit: impl FnMut(u64, u64) -> bool,
+) -> sparkles_core::Result<bool> {
+    let mut more = true;
+    let mut row = |reader, graph| {
+        check()?;
+        more = visit(reader, graph);
+        Ok(more)
+    };
+    data.snap.scan_checked(perm, prefix, check, |chunk| {
+        match chunk {
+            Chunk::Row(k) => return row(k[2], k[3]),
+            Chunk::Block(b, lo, hi) => {
+                for i in lo..hi {
+                    if !row(b.cols[2][i], b.cols[3][i])? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(more)
 }
 
 /// A [`Plan`] with its predicates resolved against one state.
@@ -228,14 +368,17 @@ pub(super) fn associations(
     view: &Snapshot,
     data: Option<&DataGraph>,
     nodes: &[(Id, Term)],
-) -> sparkles_core::Result<ShapeMap> {
+    walk: &mut Walk<'_>,
+) -> sparkles_core::Result<Option<ShapeMap>> {
     let mut out = Vec::new();
     // borrowed pairs: a pair is cloned once, however many selectors select it
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
     let mut here = Vec::new();
     for (id, term) in nodes {
         here.clear();
-        node_associations(map, view, data, *id, term, &mut here)?;
+        if !node_associations(map, view, data, *id, term, &mut here, walk)? {
+            return Ok(None);
+        }
         for &i in &here {
             let pair = association(map, i, term);
             if seen.insert(pair) {
@@ -246,7 +389,7 @@ pub(super) fn associations(
             }
         }
     }
-    Ok(ShapeMap(out))
+    Ok(Some(ShapeMap(out)))
 }
 
 /// The pair association `i` of `map` gives at a node `term` it selects: the node as the
@@ -268,7 +411,8 @@ fn node_associations(
     id: Id,
     term: &Term,
     out: &mut Vec<u32>,
-) -> sparkles_core::Result<()> {
+    walk: &mut Walk<'_>,
+) -> sparkles_core::Result<bool> {
     let fixed = |t: &Option<Term>| -> Option<Option<Id>> {
         match t {
             None => Some(None),
@@ -277,6 +421,7 @@ fn node_associations(
     };
     let mut seen: FxHashSet<(&Term, &crate::ShapeLabel)> = FxHashSet::default();
     for (i, a) in map.0.iter().enumerate() {
+        (walk.check)()?;
         let selects = match &a.node {
             NodeSelector::Term(t) => t == term || view.lookup_term(t) == Some(id),
             NodeSelector::Focus {
@@ -288,19 +433,14 @@ fn node_associations(
                 let (Some(data), Some(p)) = (data, view.lookup_iri(predicate.as_str())) else {
                     continue;
                 };
-                if *focus_is_subject {
-                    match fixed(object) {
-                        None => false,
-                        Some(Some(o)) => data.objects(id, p)?.contains(&o),
-                        Some(None) => !data.objects(id, p)?.is_empty(),
-                    }
-                } else {
-                    match fixed(subject) {
-                        None => false,
-                        Some(Some(s)) => data.subjects(p, id)?.contains(&s),
-                        Some(None) => !data.subjects(p, id)?.is_empty(),
-                    }
-                }
+                let counterpart = if *focus_is_subject { object } else { subject };
+                let Some(other) = fixed(counterpart) else {
+                    continue;
+                };
+                let Some(found) = walk.focus(data, id, p, other, *focus_is_subject)? else {
+                    return Ok(false);
+                };
+                found
             }
             // a map with a SPARQL selector is not validated incrementally
             NodeSelector::Sparql(_) => false,
@@ -314,7 +454,7 @@ fn node_associations(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A decoded region member: its term and the indices of the associations of the map
@@ -346,10 +486,12 @@ impl Region {
         view: &Snapshot,
         data: &DataGraph,
         ids: impl IntoIterator<Item = Id>,
-    ) -> sparkles_core::Result<()> {
+        walk: &mut Walk<'_>,
+    ) -> sparkles_core::Result<bool> {
         #[cfg(test)]
         observe_join();
         for id in ids {
+            (walk.check)()?;
             if self.members.contains_key(&id) {
                 continue;
             }
@@ -358,7 +500,9 @@ impl Region {
             let member = match view.term(id) {
                 Some(term) => {
                     let mut assoc = Vec::new();
-                    node_associations(map, view, Some(data), id, &term, &mut assoc)?;
+                    if !node_associations(map, view, Some(data), id, &term, &mut assoc, walk)? {
+                        return Ok(false);
+                    }
                     Some((term, assoc))
                 }
                 None => None,
@@ -367,7 +511,7 @@ impl Region {
         }
         #[cfg(test)]
         observe_cached(self.cached());
-        Ok(())
+        Ok(true)
     }
 
     /// The decoded members in id order.
@@ -443,3 +587,6 @@ fn observe_cached(n: usize) {
 pub(super) fn take_cached() -> usize {
     CACHED.with(|c| c.replace(0))
 }
+
+#[cfg(test)]
+mod tests;

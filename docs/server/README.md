@@ -26,6 +26,7 @@ Sparkles targets wire compatibility with Apache Jena and Fuseki clients (`mise r
 | Surface | Behaviour | Reference |
 |---|---|---|
 | Standard and admin protocols | Serves SPARQL 1.1/1.2 Protocol, Graph Store Protocol (including `urn:x-arq:DefaultGraph`, `UnionGraph`, and `--gsp-direct-naming`), uploads, Jena binary formats, and Fuseki's `/$/` admin routes. | [API.md](../API.md#datasets-admin) |
+| Reviewed writes | The Apply representation and conditional uploads check the selected branch and head under the writer lock and retain the branch name through publication. | [API.md](../API.md#reviewed-updates-and-uploads) |
 | Service Description and OpenAPI | `GET /{ds}/sparql` without a query returns a grant-filtered SPARQL 1.1 Service Description; `/$/openapi.json`, `/$/openapi.yaml`, and `sparkles openapi` publish OpenAPI 3.1. | [API.md](../API.md#service-description), [OpenAPI](../API.md#openapi-description) |
 | Fuseki config migration | `sparkles config import fuseki` and `serve --fuseki-config` translate supported `config.ttl`, assembler, and `shiro.ini` configurations, classifying each item as converted, approximated, manual, or unsupported. | [G08](../specs/G08-fuseki-configuration.md) |
 | Caching, timeouts, and CPUs | Supports query result caching (`--result-cache-mb`), stream idle and transfer timeouts, and Linux Intel P-core thread pinning. | [USAGE.md](../USAGE.md#threads-on-hybrid-processors), [ENVIRONMENT.md](../ENVIRONMENT.md#server-cli-and-http-runtime) |

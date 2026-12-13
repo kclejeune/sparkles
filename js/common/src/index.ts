@@ -306,6 +306,14 @@ const defaultGraph = new DefaultGraph();
 // Turtle PN_CHARS_BASE, PN_CHARS_U and PN_CHARS (RDF blank-node labels).
 const pnBase =
   'A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const variableName = new RegExp(
+  `^[${pnBase}_0-9][${pnBase}_0-9\\u00b7\\u0300-\\u036f\\u203f\\u2040]*(?![\\s\\S])`,
+  'u',
+);
+/** Whether a bare name matches the SPARQL VARNAME grammar. */
+export function isVariableName(value: unknown): value is string {
+  return typeof value === 'string' && variableName.test(value);
+}
 const blankLabel = new RegExp(
   `^[${pnBase}_0-9](?:[${pnBase}_0-9\\-\\u00B7\\u0300-\\u036F\\u203F-\\u2040.]*[${pnBase}_0-9\\-\\u00B7\\u0300-\\u036F\\u203F-\\u2040])?$`,
   'u',
@@ -321,8 +329,7 @@ export const factory: RDF.DataFactory & { fromJs(value: unknown): Literal } = {
     return new BlankNode(label);
   },
   variable: (v: string) => {
-    if (!/^[\p{L}_\d][\p{L}\p{N}_]*$/u.test(v))
-      throw new InvalidInputError('Invalid variable name');
+    if (!isVariableName(v)) throw new InvalidInputError('Invalid variable name');
     return new Variable(v);
   },
   defaultGraph: () => defaultGraph,
@@ -745,7 +752,7 @@ export interface IterableResult<T> extends AsyncIterable<T>, AsyncIterator<T> {
 }
 export interface BindingsResult extends IterableResult<Bindings> {
   readonly type: 'bindings';
-  readonly variables: RDF.Variable[];
+  readonly variables: readonly RDF.Variable[];
 }
 export interface QuadsResult extends IterableResult<RDF.Quad> {
   readonly type: 'quads';

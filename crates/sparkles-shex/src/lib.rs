@@ -529,7 +529,9 @@ pub struct ValidateOptions {
     pub semact_trace: bool,
     /// The options `SPARQL` selectors run with: row and memory budgets, SERVICE and the
     /// outbound policy. The dataset (the validation's data graph), the timeout and the
-    /// cancel flag are the validation's. `None`: the defaults (no budgets, no SERVICE).
+    /// cancel flag are the validation's. `None` uses the default selector limits and
+    /// forbids SERVICE. Batched typing uses bounded pending-read scratch. A row that
+    /// needs more scratch can run alone under the validation's work and memory limits.
     pub selector_query: Option<sparkles_core::sparql::QueryOptions>,
 }
 
@@ -564,7 +566,7 @@ impl Default for ValidateOptions {
 ///
 /// Errors (in the `anyhow::Error`): [`sparkles_core::Error::Timeout`],
 /// [`sparkles_core::Error::Cancelled`], [`sparkles_core::Error::BudgetExceeded`] (the
-/// `validation-work` budget), [`TooManyResults`], [`SchemaError`] (a label the schema
+/// validation-work or memory budget), [`TooManyResults`], [`SchemaError`] (a label the schema
 /// does not define, START without a start shape), or an invalid data graph.
 pub fn validate(
     snap: &Arc<Snapshot>,

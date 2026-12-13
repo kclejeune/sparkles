@@ -266,8 +266,15 @@ impl<'a> Layout<'a> {
     }
 
     pub(super) fn syntax(&mut self, root: Algebra<'_>) -> Result<()> {
-        let preparation = self.preparation;
-        let visit = |item| match item {
+        match self.preparation {
+            Some(preparation) => visit_algebra(root, preparation, |item| self.syntax_item(item)),
+            None => visit_algebra_ordinary(root, |item| self.syntax_item(item)),
+        }
+    }
+
+    /// Add a single node when the caller already walks the syntax tree.
+    pub(super) fn syntax_item(&mut self, item: Algebra<'_>) -> Result<()> {
+        match item {
             Algebra::Pattern(pattern) => self.pattern_item(pattern),
             Algebra::Expr(expression) => self.expression_item(expression),
             Algebra::Aggregate(aggregate) => match aggregate {
@@ -275,10 +282,6 @@ impl<'a> Layout<'a> {
                 AggregateExpression::FunctionCall { name, .. } => self.aggregate_name(name),
                 AggregateExpression::Fold { order, .. } => self.slice(order),
             },
-        };
-        match preparation {
-            Some(preparation) => visit_algebra(root, preparation, visit),
-            None => visit_algebra_ordinary(root, visit),
         }
     }
 

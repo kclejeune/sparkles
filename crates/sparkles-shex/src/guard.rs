@@ -38,7 +38,7 @@
 //! [`incremental`]), in the states before and after it, and moves the counts by the
 //! difference. It validates in full when the state of the head is unknown, in strict
 //! `reject` mode when the head does not conform, for bulk writes, for a map with a SPARQL
-//! selector, and when too many nodes are affected.
+//! selector, and when incremental discovery reaches its node or edge limit.
 
 use crate::ast::Schema;
 use crate::engine::PairValues;
@@ -244,19 +244,31 @@ mod persist;
 /// Affected nodes past which a write is validated in full (the walk that finds them
 /// stops there).
 const MAX_FOCUS: usize = 50_000;
+/// Independent scan allowance across predicates, snapshots and propagation rounds.
+const MAX_READER_EDGES: usize = 16 * MAX_FOCUS;
 
 /// The outcome of propagating the typings a write changes.
 enum Propagation {
     Done(Box<Checked>),
-    /// the region grew past [`MAX_FOCUS`] nodes
+    /// reader discovery reached its node or edge allowance
     Budget,
     /// the typing of the head is not known (or misses a pair it should have)
     Unknown,
 }
 
-/// A validated write: its summary, the exact counts it leaves, and what it does to the
-/// typing of the head.
-type Checked = (ValidationSummary, Exact, TypingUpdate);
+/// A validated write whose diagnostics can be recorded once its controls pass.
+struct Checked {
+    summary: ValidationSummary,
+    exact: Exact,
+    typing: TypingUpdate,
+    full_warnings: Option<Vec<String>>,
+}
+
+struct FullValidation {
+    summary: ValidationSummary,
+    typing: PairValues,
+    warnings: Vec<String>,
+}
 
 /// The exact counts of the result map of a commit.
 #[derive(Clone, Copy, Debug)]
@@ -316,6 +328,7 @@ impl Model {
 /// with its value. It is exact for the head, and closed: the pairs any of its pairs
 /// reads are in it. Kept for schemas whose references follow arcs, so a write can
 /// propagate only the typings it changes ([`ShexEngine::propagated`]).
+#[derive(Clone)]
 struct HeadTyping {
     commit: u64,
     /// the generation whose ids it uses (a compaction renumbers terms)
@@ -353,14 +366,14 @@ enum TypingUpdate {
     /// the typing of a full validation, over the generation with this uid
     Replace(u64, PairValues),
     /// the pairs a write changed or added
-    Delta(PairValues),
+    Delta { generation: u64, values: PairValues },
     /// unknown from now on
     Drop,
 }
 
 struct ShexEngine {
     cfg: ShexValidationConfig,
-    typing: Mutex<Option<HeadTyping>>,
+    typing: Mutex<Option<Arc<HeadTyping>>>,
     /// the commit whose typing `validation-typing.bin` holds (see [`persist`]), while it
     /// is there
     saved: Mutex<Option<u64>>,
@@ -507,8 +520,28 @@ impl ShexGuard {
         }
     }
 
+    fn validate_baseline(
+        &self,
+        model: &Model,
+        snapshot: &Arc<Snapshot>,
+    ) -> sparkles_core::Result<(ValidationSummary, PairValues)> {
+        let engine = self.inner.engine();
+        let FullValidation {
+            summary,
+            typing,
+            warnings,
+        } = engine.validate_state(model, snapshot, Before::Establish, &WriteOptions::default())?;
+        engine.record_diagnostics(
+            &summary,
+            Some(warnings),
+            |ms| self.inner.record_full_millis(ms),
+            || Ok(()),
+        )?;
+        Ok((summary, typing))
+    }
+
     #[cfg(test)]
-    fn typing(&self) -> &Mutex<Option<HeadTyping>> {
+    fn typing(&self) -> &Mutex<Option<Arc<HeadTyping>>> {
         &self.inner.engine().typing
     }
 }
@@ -570,29 +603,85 @@ impl ShexEngine {
         view: &Arc<Snapshot>,
         before: Before<'_, Model>,
         o: &WriteOptions,
-        record_full: impl FnOnce(u64),
-    ) -> sparkles_core::Result<(ValidationSummary, PairValues)> {
+    ) -> sparkles_core::Result<FullValidation> {
         let t0 = Instant::now();
         let deadline = self.deadline(t0, o);
-        let (rm, typing) = self.validate_map(m, view, o, deadline)?;
+        let opts = WriteOptions {
+            deadline: Some(deadline),
+            ..o.clone()
+        };
+        opts.check()?;
+        let (mut rm, typing) = self.validate_map(m, view, &opts, deadline)?;
         let introduced = match before {
             Before::Known(base, bm) if self.grandfather() => {
-                let (pre, _) = self.validate_map(bm, base, o, deadline)?;
+                #[cfg(test)]
+                let opts =
+                    tests::validation_checkpoint(opts.clone(), tests::ValidationCheckpoint::Before);
+                opts.check()?;
+                let (pre, _) = self.validate_map(bm, base, &opts, deadline)?;
                 Some(new_nonconformant(&rm.results, &pre.results))
             }
             Before::Establish if self.grandfather() => Some(vec![false; rm.results.len()]),
             Before::Unproven if self.grandfather() => Some(vec![true; rm.results.len()]),
             _ => None,
         };
+        opts.check()?;
         let ms = t0.elapsed().as_millis() as u64;
-        // a dry run changes none of the status the guard reports
-        if o.dry_run.is_none() {
-            record_full(ms);
-            self.associations
-                .store((rm.conformant + rm.nonconformant) as u64, Ordering::Relaxed);
-            *self.warnings.lock() = rm.warnings.clone();
+        let warnings = std::mem::take(&mut rm.warnings);
+        let summary = self.summarize(rm, introduced, self.limit(&opts), ms);
+        #[cfg(test)]
+        let opts = tests::validation_checkpoint(opts, tests::ValidationCheckpoint::Finish);
+        opts.check()?;
+        Ok(FullValidation {
+            summary,
+            typing,
+            warnings,
+        })
+    }
+
+    fn record_diagnostics(
+        &self,
+        summary: &ValidationSummary,
+        full_warnings: Option<Vec<String>>,
+        record_full: impl FnOnce(u64),
+        check: impl FnOnce() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<()> {
+        let full = full_warnings.map(|warnings| (self.warnings.lock(), warnings));
+        check()?;
+        self.associations.store(summary.total, Ordering::Relaxed);
+        if let Some((mut previous, warnings)) = full {
+            record_full(summary.millis);
+            *previous = warnings;
         }
-        Ok((self.summarize(rm, introduced, self.limit(o), ms), typing))
+        Ok(())
+    }
+
+    fn finish_candidate(
+        &self,
+        checked: Checked,
+        model: Option<Arc<Model>>,
+        opts: &WriteOptions,
+        ctx: &EvalContext<'_>,
+    ) -> sparkles_core::Result<CheckAction<Arc<Model>, Exact, TypingUpdate>> {
+        #[cfg(test)]
+        let opts =
+            &tests::validation_checkpoint(opts.clone(), tests::ValidationCheckpoint::Publish);
+        if ctx.live() {
+            self.record_diagnostics(
+                &checked.summary,
+                checked.full_warnings,
+                |ms| ctx.record_full_millis(ms),
+                || opts.check(),
+            )?;
+        } else {
+            opts.check()?;
+        }
+        Ok(CheckAction::Checked(GuardCheck {
+            summary: checked.summary,
+            exact: Some(checked.exact),
+            model,
+            extra: checked.typing,
+        }))
     }
 
     fn deadline(&self, t0: Instant, o: &WriteOptions) -> Instant {
@@ -637,12 +726,14 @@ impl ShexEngine {
         before: Option<&Model>,
         c: &Candidate<'_>,
         reason: &str,
-        ctx: &EvalContext<'_>,
     ) -> sparkles_core::Result<Checked> {
         let base = Arc::new(c.base.clone());
         let before = before.map_or(Before::Unproven, |model| Before::Known(&base, model));
-        let (mut s, typing) =
-            self.validate_state(m, &c.view, before, c.opts, |ms| ctx.record_full_millis(ms))?;
+        let FullValidation {
+            summary: mut s,
+            typing,
+            warnings,
+        } = self.validate_state(m, &c.view, before, c.opts)?;
         s.fallback = Some(reason.to_string());
         s.focus_nodes = Some(s.total);
         let exact = Exact {
@@ -655,7 +746,12 @@ impl ShexEngine {
         } else {
             TypingUpdate::Drop
         };
-        Ok((s, exact, typing))
+        Ok(Checked {
+            summary: s,
+            exact,
+            typing,
+            full_warnings: Some(warnings),
+        })
     }
 
     /// Validate a write by propagating the typings it changes (see the module
@@ -674,16 +770,17 @@ impl ShexEngine {
         &self,
         m: &Model,
         c: &Candidate<'_>,
-        changes: &[[Id; 3]],
+        r: &incremental::Resolved,
+        direct: &[Id],
         exact: &Exact,
         post: &Option<(ValidateOptions, DataGraph)>,
         pre: &Option<(ValidateOptions, DataGraph)>,
         t0: Instant,
+        walk: &mut incremental::Walk<'_>,
     ) -> sparkles_core::Result<Propagation> {
-        let typing = self.typing.lock();
-        let Some(t) = typing
-            .as_ref()
-            .filter(|t| t.commit == c.base.commit && t.generation == c.base.generation.uid)
+        let typing = self.typing.lock().clone();
+        let Some(t) =
+            typing.filter(|t| t.commit == c.base.commit && t.generation == c.base.generation.uid)
         else {
             return Ok(Propagation::Unknown);
         };
@@ -691,22 +788,16 @@ impl ShexEngine {
             return Ok(Propagation::Unknown);
         };
         let output = crate::shapemap::output_root(&c.view, vo, vo.deadline)?;
-        let r = m.plan.resolve(&c.view);
-        let mut region: FxHashSet<Id> = FxHashSet::default();
-        let mut queue: Vec<Id> = Vec::new();
-        for x in incremental::Plan::direct(&r, changes) {
-            if region.insert(x) {
-                queue.push(x);
-            }
-        }
+        let check = || c.opts.check();
+        let mut queue = direct.to_vec();
         let mut seeds: Vec<(Id, PairKind)> = Vec::new();
         // each member is decoded and associated once, when it joins the region
         let mut members = incremental::Region::new();
         let (after, values) = loop {
-            if region.len() > MAX_FOCUS {
+            check()?;
+            if !members.join(&m.map, &c.view, post_data, queue.iter().copied(), walk)? {
                 return Ok(Propagation::Budget);
             }
-            members.join(&m.map, &c.view, post_data, queue.iter().copied())?;
             for n in queue.drain(..) {
                 if let Some(ks) = t.by_node.get(&n) {
                     seeds.extend(ks.iter().map(|&k| (n, k)));
@@ -714,8 +805,9 @@ impl ShexEngine {
             }
             let map = members.map(&m.map);
             // outside the region: what conformed, and what fails whatever it reads
+            let admitted = walk.admitted();
             let fixed = |n: Id, k: PairKind| -> Option<bool> {
-                if region.contains(&n) {
+                if admitted.contains(&n) {
                     return None;
                 }
                 match t.values.get(&(n, k))? {
@@ -737,42 +829,42 @@ impl ShexEngine {
             // a changed value is read by the pair's node and the nodes that refer to it;
             // those reached from them backwards join at once, so a change that runs
             // along a chain takes one more typing, not one per link
-            let mut stack: Vec<Id> = Vec::new();
+            let mut roots = FxHashSet::default();
+            let mut stack = Vec::new();
             for &((n, k), v) in &values {
+                check()?;
                 if t.values
                     .get(&(n, k))
                     .is_some_and(|old| old.holds() != v.holds())
+                    && !roots.contains(&n)
                 {
+                    match walk.admit(n) {
+                        Some(true) => queue.push(n),
+                        Some(false) => {}
+                        None => return Ok(Propagation::Budget),
+                    }
+                    roots.insert(n);
                     stack.push(n);
                 }
             }
-            let mut grown = false;
-            while let Some(y) = stack.pop() {
-                if region.insert(y) {
-                    queue.push(y);
-                    grown = true;
-                }
-                for x in incremental::Plan::readers(&r, post_data, y)? {
-                    if region.insert(x) {
-                        queue.push(x);
-                        stack.push(x);
-                        grown = true;
-                    }
-                }
-                if region.len() > MAX_FOCUS {
-                    return Ok(Propagation::Budget);
-                }
+            if !walk.expand(r, [Some(post_data), None], stack, |n| queue.push(n))? {
+                return Ok(Propagation::Budget);
             }
-            if !grown {
+            if queue.is_empty() {
                 break (after, values);
             }
         };
         let nodes = members.nodes();
         // the results before the write at the region's nodes, from the head's typing
-        let before_map = incremental::associations(&m.map, &c.view, Some(pre_data), &nodes)?;
+        let Some(before_map) =
+            incremental::associations(&m.map, &c.view, Some(pre_data), &nodes, walk)?
+        else {
+            return Ok(Propagation::Budget);
+        };
         let mut before: Vec<crate::ShapeResult> = Vec::new();
         let mut before_total = 0usize;
         for a in &before_map.0 {
+            check()?;
             let NodeSelector::Term(node) = &a.node else {
                 return Ok(Propagation::Unknown);
             };
@@ -798,16 +890,17 @@ impl ShexEngine {
             }
             before_total += 1;
         }
-        let Some(checked) = self.moved(c, exact, after, &before, (before.len(), before_total), t0)
+        check()?;
+        let Some(mut checked) =
+            self.moved(c, exact, after, &before, (before.len(), before_total), t0)
         else {
             return Ok(Propagation::Unknown);
         };
-        let (s, exact, _) = checked;
-        Ok(Propagation::Done(Box::new((
-            s,
-            exact,
-            TypingUpdate::Delta(values),
-        ))))
+        checked.typing = TypingUpdate::Delta {
+            generation: t.generation,
+            values,
+        };
+        Ok(Propagation::Done(Box::new(checked)))
     }
 
     /// Move the counts of `exact` by the results of the associations validated in the
@@ -849,15 +942,17 @@ impl ShexEngine {
         s.conforms = nonconformant == 0;
         s.status = generic::decide_status(self.cfg.mode, nonconformant, s.introduced);
         s.focus_nodes = Some(focus);
-        if c.opts.dry_run.is_none() {
-            self.associations.store(total, Ordering::Relaxed);
-        }
         let exact = Exact {
             commit: c.base.commit + 1,
             nonconformant,
             total,
         };
-        Some((s, exact, TypingUpdate::Drop))
+        Some(Checked {
+            summary: s,
+            exact,
+            typing: TypingUpdate::Drop,
+            full_warnings: None,
+        })
     }
 
     /// Validate a write to the data graph: the associations it can affect when the
@@ -867,39 +962,49 @@ impl ShexEngine {
         m: &Model,
         c: &Candidate<'_>,
         exact: Option<Exact>,
-        ctx: &EvalContext<'_>,
+        t0: Instant,
     ) -> sparkles_core::Result<Checked> {
-        let t0 = Instant::now();
+        let check = || c.opts.check();
+        let full = |reason| {
+            check()?;
+            self.full(m, Some(m), c, reason)
+        };
+        check()?;
         let Changes::Log(log) = c.changes else {
-            return self.full(m, Some(m), c, "bulk", ctx);
+            return full("bulk");
         };
         if m.plan.sparql {
-            return self.full(m, Some(m), c, "sparql", ctx);
+            return full("sparql");
         }
         let Some(exact) = exact else {
-            return self.full(m, Some(m), c, "baseline", ctx);
+            return full("baseline");
         };
         if self.cfg.mode == GuardMode::Reject && !self.grandfather() && exact.nonconformant > 0 {
             // the report must show the associations that block every write
-            return self.full(m, Some(m), c, "baseline", ctx);
+            return full("baseline");
         }
-        let mut graphs: FxHashMap<u64, bool> = FxHashMap::default();
-        let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
-        let mut changes = Vec::new();
-        for (_, q) in log.iter() {
-            let data = *graphs.entry(q[3].0).or_insert_with(|| {
-                self.cfg.data_graph.touches(
-                    &c.view,
-                    q[3].0,
-                    self.cfg.include_inferences,
-                    self.cfg.schema_graphs(),
-                )
-            });
-            if data && seen.insert([q[0], q[1], q[2]]) {
-                changes.push([q[0], q[1], q[2]]);
+        let r = m.plan.resolve(&c.view);
+        let max_focus = MAX_FOCUS;
+        #[cfg(test)]
+        let max_focus = tests::walk_focus_limit(max_focus);
+        let mut walk = incremental::Walk::new(max_focus, MAX_READER_EDGES, &check);
+        // The walk deduplicates nodes. Keep only the most recent graph eligibility
+        // result so discovery can stop without copying or indexing the write log.
+        let mut graph = None;
+        let direct = walk.direct(&r, log.iter().map(|(_, q)| *q), |g| {
+            if let Some((last, accepts)) = graph
+                && g == last
+            {
+                return accepts;
             }
-        }
-        let deadline = self.deadline(t0, c.opts);
+            let accepts = self.touches_data(&c.view, g);
+            graph = Some((g, accepts));
+            accepts
+        })?;
+        let Some(direct) = direct else {
+            return full("budget");
+        };
+        let deadline = c.opts.deadline.expect("guard evaluation sets its deadline");
         let base = Arc::new(c.base.clone());
         let state =
             |snap: &Arc<Snapshot>| -> sparkles_core::Result<Option<(ValidateOptions, DataGraph)>> {
@@ -916,46 +1021,65 @@ impl ShexEngine {
             };
         let post = state(&c.view)?;
         let pre = state(&base)?;
-        match self.propagated(m, c, &changes, &exact, &post, &pre, t0)? {
+        match self.propagated(m, c, &r, &direct, &exact, &post, &pre, t0, &mut walk)? {
             Propagation::Done(checked) => return Ok(*checked),
-            Propagation::Budget => return self.full(m, Some(m), c, "budget", ctx),
+            Propagation::Budget => return full("budget"),
             Propagation::Unknown => {}
         }
-        let affected = m.plan.affected(
-            &c.view,
+        let mut walk = incremental::Walk::new(max_focus, MAX_READER_EDGES, &check);
+        let affected = walk.affected(
+            &r,
             [post.as_ref().map(|s| &s.1), pre.as_ref().map(|s| &s.1)],
-            &changes,
-            MAX_FOCUS,
+            direct,
         )?;
         let Some(affected) = affected else {
-            return self.full(m, Some(m), c, "budget", ctx);
+            return full("budget");
         };
-        let nodes: Vec<(Id, oxrdf::Term)> = affected
-            .into_iter()
-            .filter_map(|id| c.view.term(id).map(|t| (id, t)))
-            .collect();
-        let run = |snap: &Arc<Snapshot>, st: &Option<(ValidateOptions, DataGraph)>| {
-            let map =
-                incremental::associations(&m.map, &c.view, st.as_ref().map(|s| &s.1), &nodes)?;
-            match st {
+        let mut nodes = Vec::with_capacity(affected.len());
+        for id in affected {
+            check()?;
+            if let Some(term) = c.view.term(id) {
+                nodes.push((id, term));
+            }
+        }
+        let mut run = |snap: &Arc<Snapshot>,
+                       st: &Option<(ValidateOptions, DataGraph)>|
+         -> sparkles_core::Result<Option<ResultMap>> {
+            let Some(map) = incremental::associations(
+                &m.map,
+                &c.view,
+                st.as_ref().map(|s| &s.1),
+                &nodes,
+                &mut walk,
+            )?
+            else {
+                return Ok(None);
+            };
+            let result = match st {
                 Some((vo, _)) if !map.0.is_empty() => {
-                    crate::validate(snap, &m.schema, &map, vo).map_err(engine_error)
+                    crate::validate(snap, &m.schema, &map, vo).map_err(engine_error)?
                 }
-                _ => Ok(ResultMap {
+                _ => ResultMap {
                     conforms: true,
                     ..Default::default()
-                }),
-            }
+                },
+            };
+            Ok(Some(result))
         };
-        let after = run(&c.view, &post)?;
-        let before = run(&base, &pre)?;
+        let Some(after) = run(&c.view, &post)? else {
+            return full("budget");
+        };
+        let Some(before) = run(&base, &pre)? else {
+            return full("budget");
+        };
         let counts = (
             before.nonconformant,
             before.conformant + before.nonconformant,
         );
+        check()?;
         match self.moved(c, &exact, after, &before.results, counts, t0) {
             Some(checked) => Ok(checked),
-            None => self.full(m, Some(m), c, "baseline", ctx),
+            None => full("baseline"),
         }
     }
 
@@ -988,13 +1112,8 @@ impl ShexEngine {
             Ok(m) => Arc::new(m),
             Err(e) => return Ok(CheckAction::ShapesError(format!("{e:#}"))),
         };
-        let (summary, exact, typing) = self.full(&new, old, c, "schema", ctx)?;
-        Ok(CheckAction::Checked(GuardCheck {
-            summary,
-            exact: Some(exact),
-            model: Some(new),
-            extra: typing,
-        }))
+        let checked = self.full(&new, old, c, "schema")?;
+        self.finish_candidate(checked, Some(new), c.opts, ctx)
     }
 
     /// Count and bound the results, and decide: every nonconformant association blocks,
@@ -1054,10 +1173,25 @@ impl ShexEngine {
         }
     }
 
+    fn touches_data(&self, view: &Snapshot, graph: u64) -> bool {
+        self.cfg.data_graph.touches(
+            view,
+            graph,
+            self.cfg.include_inferences,
+            self.cfg.schema_graphs(),
+        )
+    }
+
     /// Whether a change can change the result map: a changed quad in a graph of the
     /// data graph, with a predicate a validation reads (any, when it may read any); and
     /// whether it changes a schema graph.
-    fn relevant(&self, m: &Model, view: &Snapshot, changes: &Changes<'_>) -> (bool, bool) {
+    fn relevant(
+        &self,
+        m: &Model,
+        view: &Snapshot,
+        changes: &Changes<'_>,
+        o: &WriteOptions,
+    ) -> sparkles_core::Result<(bool, bool)> {
         let schema_graphs: Vec<u64> = self
             .cfg
             .schema_graphs()
@@ -1067,15 +1201,15 @@ impl ShexEngine {
         let (log, bulk) = match changes {
             Changes::Log(log) => (*log, &[][..]),
             Changes::Rebuilt { log, bulk } => (*log, *bulk),
-            Changes::Unknown => return (true, !self.cfg.schema_graphs().is_empty()),
+            Changes::Unknown => return Ok((true, !self.cfg.schema_graphs().is_empty())),
         };
         let preds: Option<FxHashSet<Id>> = m
             .reads
             .as_ref()
             .map(|ps| ps.iter().filter_map(|p| view.lookup_iri(p)).collect());
-        let mut graphs: FxHashMap<u64, bool> = FxHashMap::default();
         let (mut data, mut schema) = (false, false);
         for q in log.iter().map(|(_, q)| q).chain(bulk) {
+            o.check()?;
             let g = q[3].0;
             if schema_graphs.contains(&g) {
                 schema = true;
@@ -1084,16 +1218,12 @@ impl ShexEngine {
             if data || preds.as_ref().is_some_and(|ps| !ps.contains(&q[1])) {
                 continue;
             }
-            data |= *graphs.entry(g).or_insert_with(|| {
-                self.cfg.data_graph.touches(
-                    view,
-                    g,
-                    self.cfg.include_inferences,
-                    self.cfg.schema_graphs(),
-                )
-            });
+            data |= self.touches_data(view, g);
+            if data && schema_graphs.is_empty() {
+                break;
+            }
         }
-        (data, schema)
+        Ok((data, schema))
     }
 }
 
@@ -1167,6 +1297,18 @@ impl GuardEngine for ShexEngine {
         _base_baseline: Option<&Baseline>,
         base_exact: Option<Exact>,
     ) -> sparkles_core::Result<CheckAction<Arc<Model>, Exact, TypingUpdate>> {
+        let t0 = Instant::now();
+        let opts = WriteOptions {
+            deadline: Some(self.deadline(t0, c.opts)),
+            ..c.opts.clone()
+        };
+        let candidate = Candidate {
+            view: c.view.clone(),
+            opts: &opts,
+            ..*c
+        };
+        let c = &candidate;
+        opts.check()?;
         // Replay predecessors are private transaction views. Their graph schema can
         // differ from the live cached model without any publication callback.
         // Rebuilt candidates can use a post-log base that already contains this write's
@@ -1193,7 +1335,7 @@ impl GuardEngine for ShexEngine {
             Changes::Rebuilt { .. } => c.base,
             _ => &c.view,
         };
-        let (relevant, schema_changed) = self.relevant(&model, change_view, &c.changes);
+        let (relevant, schema_changed) = self.relevant(&model, change_view, &c.changes, c.opts)?;
         if self.graph_dirty.load(Ordering::Relaxed) {
             // After a bypass the old cache is no longer evidence of the previous
             // schema. A repair can proceed even if the previous schema is unusable.
@@ -1213,13 +1355,8 @@ impl GuardEngine for ShexEngine {
         if !relevant {
             return Ok(CheckAction::Skipped);
         }
-        let (summary, exact, typing) = self.check_data(&model, c, base_exact, ctx)?;
-        Ok(CheckAction::Checked(GuardCheck {
-            summary,
-            exact: Some(exact),
-            model: None,
-            extra: typing,
-        }))
+        let checked = self.check_data(&model, c, base_exact, t0)?;
+        self.finish_candidate(checked, None, c.opts, ctx)
     }
 
     fn on_committed(
@@ -1236,14 +1373,15 @@ impl GuardEngine for ShexEngine {
         let mut typing = self.typing.lock();
         match typing_update {
             TypingUpdate::Keep => match typing.as_mut() {
-                Some(t) if t.commit + 1 == seq => t.commit = seq,
+                Some(t) if t.commit + 1 == seq => Arc::make_mut(t).commit = seq,
                 _ => *typing = None,
             },
             TypingUpdate::Replace(generation, values) => {
-                *typing = Some(HeadTyping::new(seq, generation, values))
+                *typing = Some(Arc::new(HeadTyping::new(seq, generation, values)))
             }
-            TypingUpdate::Delta(values) => match typing.as_mut() {
-                Some(t) if t.commit + 1 == seq => {
+            TypingUpdate::Delta { generation, values } => match typing.as_mut() {
+                Some(t) if t.commit + 1 == seq && t.generation == generation => {
+                    let t = Arc::make_mut(t);
                     t.apply(values);
                     t.commit = seq;
                 }
@@ -1654,13 +1792,7 @@ pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<Sh
     ));
     if legacy_copy {
         let model = g.model();
-        let _ = g.inner.engine().validate_state(
-            &model,
-            snap,
-            Before::Establish,
-            &WriteOptions::default(),
-            |ms| g.inner.record_full_millis(ms),
-        )?;
+        g.validate_baseline(&model, snap)?;
     }
     Ok(Some(g))
 }
@@ -1711,13 +1843,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
         // legitimately differ from a converted or import-closed copy. Establish the
         // current copy's state without trusting either persisted baseline or typing.
         let model = g.model();
-        let (summary, typing) = g.inner.engine().validate_state(
-            &model,
-            &snap,
-            Before::Establish,
-            &WriteOptions::default(),
-            |ms| g.inner.record_full_millis(ms),
-        )?;
+        let (summary, typing) = g.validate_baseline(&model, &snap)?;
         g.inner.set_exact(Some(Exact {
             commit: head,
             nonconformant: summary.blocking,
@@ -1727,7 +1853,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
             .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
             *g.inner.engine().typing.lock() =
-                Some(HeadTyping::new(head, snap.generation.uid, typing));
+                Some(Arc::new(HeadTyping::new(head, snap.generation.uid, typing)));
         }
     } else if let Some(b) = StatusFile::read(root, head, &hash) {
         g.inner.set_exact(Some(Exact {
@@ -1909,13 +2035,7 @@ fn prepare(
     guard.inner.engine_mut().copy = copy;
     let summary = if establish {
         let model = guard.model();
-        let (summary, typing) = guard.inner.engine().validate_state(
-            &model,
-            snap,
-            Before::Establish,
-            &WriteOptions::default(),
-            |ms| guard.inner.record_full_millis(ms),
-        )?;
+        let (summary, typing) = guard.validate_baseline(&model, snap)?;
         let head = snap.commit;
         guard.inner.set_exact(Some(Exact {
             commit: head,
@@ -1927,7 +2047,7 @@ fn prepare(
             .set_baseline(Some(generic::baseline_of(&summary, head)));
         if model.keeps_typing() {
             *guard.inner.engine().typing.lock() =
-                Some(HeadTyping::new(head, snap.generation.uid, typing));
+                Some(Arc::new(HeadTyping::new(head, snap.generation.uid, typing)));
         }
         summary
     } else {

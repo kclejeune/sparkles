@@ -176,40 +176,108 @@ impl Dataset {
     /// dataset's query-time setting (spec F17 §2.2) gives the budget a demand leaves
     /// unset and whether auto reads a stale materialization.
     pub fn inference_view(&self, mode: ReasoningMode) -> Result<InferenceView> {
+        #[cfg(feature = "reasoning")]
+        {
+            self.inference_view_with_profile_request(mode, None)
+        }
+        #[cfg(not(feature = "reasoning"))]
+        {
+            match &mode {
+                ReasoningMode::Demand(_) | ReasoningMode::Auto(_) => Err(
+                    crate::error::Error::unsupported("built without the `reasoning` feature"),
+                ),
+                ReasoningMode::Off | ReasoningMode::Materialized => Ok(self.view(mode, None)),
+            }
+        }
+    }
+
+    /// [`inference_view`](Self::inference_view) with an explicit [`ProfileRequest`] override
+    /// (`Auto` or explicit [`Profile`](sparkles_reasoner::Profile)) for query-time reasoning.
+    #[cfg(feature = "reasoning")]
+    pub fn inference_view_with_profile_request(
+        &self,
+        mode: ReasoningMode,
+        profile_override: Option<sparkles_reasoner::ProfileRequest>,
+    ) -> Result<InferenceView> {
         let provider = match &mode {
-            #[cfg(feature = "reasoning")]
             ReasoningMode::Demand(demand) | ReasoningMode::Auto(demand) => {
                 let setting = self.query_reasoning();
-                let reasoner = self.query_reasoner(demand.profile.clone())?;
+                let record = self.reasoning_record();
+                let request = match (
+                    profile_override,
+                    demand.profile.clone(),
+                    setting
+                        .as_ref()
+                        .and_then(|s| s.profile_request().transpose()),
+                ) {
+                    (Some(req), _, _) => req,
+                    (None, Some(p), _) => sparkles_reasoner::ProfileRequest::Explicit(p),
+                    (None, None, Some(req)) => req?,
+                    (None, None, None) => match &record {
+                        Some(r) => r.profile_request()?,
+                        None => {
+                            return Err(crate::error::Error::invalid(
+                                "query-time reasoning needs a profile: name one, set the dataset's \
+                                 query-time reasoning, or materialize the dataset first so that its \
+                                 profile applies",
+                            ));
+                        }
+                    },
+                };
                 let max_derived = demand
                     .max_derived
                     .or(setting.as_ref().and_then(|s| s.budget.max_derived));
-                let reasoner = match max_derived {
-                    Some(n) => reasoner.with_max_derived(n),
-                    None => reasoner,
-                };
-                let reasoner = match setting.as_ref().and_then(|s| s.budget.max_union) {
-                    Some(n) => reasoner.with_max_union(n),
-                    None => reasoner,
-                };
-                let provider: Arc<dyn ReasoningProvider> = match &mode {
-                    ReasoningMode::Auto(_) => Arc::new(super::auto::AutoReasoner::new(
-                        reasoner,
-                        self.clone(),
-                        setting.as_ref().is_some_and(|s| s.stale_allowed()),
-                    )),
-                    _ => reasoner.provider(),
+                let max_union = setting.as_ref().and_then(|s| s.budget.max_union);
+                let stale_allow = setting.as_ref().is_some_and(|s| s.stale_allowed());
+                let provider: Arc<dyn ReasoningProvider> = match request {
+                    sparkles_reasoner::ProfileRequest::Auto => {
+                        let inputs = match setting.as_ref().and_then(|s| s.run_inputs().transpose())
+                        {
+                            Some(i) => i?,
+                            None => match &record {
+                                Some(r) => r.run_inputs()?,
+                                None => Default::default(),
+                            },
+                        };
+                        let extras = match &record {
+                            Some(r) => r.extras()?,
+                            None => Default::default(),
+                        };
+                        Arc::new(super::auto::AutoProfileProvider::new(
+                            self.clone(),
+                            inputs,
+                            extras,
+                            matches!(mode, ReasoningMode::Auto(_)),
+                            stale_allow,
+                            max_derived,
+                            max_union,
+                            self.pool().cloned(),
+                        ))
+                    }
+                    sparkles_reasoner::ProfileRequest::Explicit(profile) => {
+                        let reasoner = self.query_reasoner(Some(profile))?;
+                        let reasoner = match max_derived {
+                            Some(n) => reasoner.with_max_derived(n),
+                            None => reasoner,
+                        };
+                        let reasoner = match max_union {
+                            Some(n) => reasoner.with_max_union(n),
+                            None => reasoner,
+                        };
+                        match &mode {
+                            ReasoningMode::Auto(_) => Arc::new(super::auto::AutoReasoner::new(
+                                reasoner,
+                                self.clone(),
+                                stale_allow,
+                            )),
+                            _ => reasoner.provider(),
+                        }
+                    }
                 };
                 Some(match setting.as_ref().and_then(|s| s.budget.max_millis) {
                     Some(ms) => Arc::new(super::auto::Limited::new(provider, ms)),
                     None => provider,
                 })
-            }
-            #[cfg(not(feature = "reasoning"))]
-            ReasoningMode::Demand(_) | ReasoningMode::Auto(_) => {
-                return Err(crate::error::Error::unsupported(
-                    "built without the `reasoning` feature",
-                ));
             }
             ReasoningMode::Off | ReasoningMode::Materialized => None,
         };

@@ -9,7 +9,7 @@
 use crate::ir::{PairKind, Te};
 use crate::semact::{ActCtx, Registry, unknown_warnings};
 use crate::shapemap;
-use crate::typing::{self, Env, Worker};
+use crate::typing::{self, CHECK_EVERY, Env, Worker};
 use crate::{
     CompiledSchema, NodeSelector, ResultMap, ShapeLabel, ShapeMap, ShapeResult, ShexFailure,
     Status, TooManyResults, ValidateOptions, ValidationStats, explain,
@@ -235,7 +235,10 @@ fn validate_impl(
     };
     let mut unknown: FxHashMap<String, usize> = FxHashMap::default();
     let mut first = true;
-    for (e, (ok, failures, prints, u)) in entries.into_iter().zip(outcomes) {
+    for (i, (e, (ok, failures, prints, u))) in entries.into_iter().zip(outcomes).enumerate() {
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
         for (k, n) in u {
             *unknown.entry(k).or_default() += n;
         }
@@ -288,10 +291,17 @@ fn validate_impl(
         evaluations: t.evaluations,
         waves: t.waves.clone(),
     };
-    let values = t
-        .values()
-        .filter(|((n, _), _)| n.tag() != sparkles_core::id::Tag::Local)
-        .collect();
+    let mut values = Vec::new();
+    for (i, value) in t.values().enumerate() {
+        if i.is_multiple_of(CHECK_EVERY) {
+            env.limits.check()?;
+        }
+        let (pair, verdict) = value;
+        if pair.0.tag() != sparkles_core::id::Tag::Local {
+            values.push((pair, verdict));
+        }
+    }
+    root.budget().check()?;
     Ok((out, values))
 }
 

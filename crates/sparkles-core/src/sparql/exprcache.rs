@@ -41,7 +41,7 @@ const SAMPLE: usize = 4096;
 /// copy of the column.
 const HASH_DISTINCT: usize = 1 << 14;
 /// Sorted distinct dictionary ids that one parallel task of [`decode_in_pieces`] locates in
-/// the numeric column and decodes, and the fewest for which the decoding is parallel.
+/// the numeric column and decodes. Parallel decoding needs at least two pieces.
 const DECODE_PIECE: usize = 4096;
 
 /// What one operator's expressions did, for EXPLAIN.
@@ -1699,9 +1699,9 @@ struct SortedDecode {
     /// Whether the decoding is the value reuse that `expr_cache` switches and that
     /// needs [`MIN_ROWS`] rows. The row-aligned pre-decode of [`super::exec`] is not.
     reuse: bool,
-    /// Whether a refused payload of a term outside the base vocabulary declines the
-    /// decoding instead of failing it, for a caller that has a fallback that keeps one
-    /// value per distinct term. A refused base-vocabulary payload always declines.
+    /// Large inputs can always fall back to per-value reuse. A variable
+    /// ORDER key with base vocabulary terms can also fall back to rows
+    /// if either payload storage or transient decoding runs out of room.
     decline: bool,
 }
 
@@ -1875,6 +1875,7 @@ fn sorted_values(
         }
         slots[position as usize] = (unique.len() - 1) as u32;
     }
+    drop(pairs);
     let mut vals = vec![None; unique.len()];
     let lo = unique.partition_point(|id| id.tag() < Tag::Vocab);
     let hi = lo + unique[lo..].partition_point(|id| id.tag() == Tag::Vocab);
@@ -1912,7 +1913,7 @@ fn sorted_values(
     let parallel_bytes = (payloads.len() as u64)
         .saturating_mul(std::mem::size_of::<Option<super::value::Value>>() as u64 * 2)
         .saturating_add(rayon::current_num_threads() as u64 * 2048);
-    let parallel = (payloads.len() >= DECODE_PIECE)
+    let parallel = (payloads.len() > DECODE_PIECE)
         .then(|| ctx.charge(parallel_bytes).ok())
         .flatten();
     if let Some(_parallel) = parallel {
@@ -1921,27 +1922,39 @@ fn sorted_values(
             None => return Ok(None),
         }
     } else {
-        // where each payload's value goes in `vals`
-        let mut positions: Vec<usize> = (lo..hi).collect();
-        // numbers from the numeric column: only the other terms are decoded
-        if let Some(num) = numeric
+        // The 128 bytes per ID cover unique, vals, payloads and the
+        // numeric lookup. Its located pairs overlap its result. Only
+        // after the pairs are gone do we allocate the miss positions.
+        const {
+            assert!(
+                size_of::<Id>()
+                    + size_of::<Option<super::value::Value>>()
+                    + size_of::<u64>()
+                    + size_of::<(u8, u64)>()
+                    + size_of::<crate::vocab::numeric::Numeric>()
+                    <= 128
+            );
+        }
+        let positions = if let Some(num) = numeric
             && !payloads.is_empty()
         {
             let found = num.get_many(&payloads);
             ctx.check()?;
-            let (mut rest, mut rest_at) = (Vec::new(), Vec::new());
-            for ((&p, &pos), n) in payloads.iter().zip(&positions).zip(found) {
-                match n.value() {
-                    Some(v) => vals[pos] = Some(v),
-                    None => {
-                        rest.push(p);
-                        rest_at.push(pos);
-                    }
+            let mut positions = Vec::with_capacity(payloads.len());
+            for (i, n) in found.into_iter().enumerate() {
+                if let Some(value) = n.value() {
+                    vals[lo + i] = Some(value);
+                } else {
+                    // Compact the misses in place, keeping their key order.
+                    payloads[positions.len()] = payloads[i];
+                    positions.push(lo + i);
                 }
             }
-            payloads = rest;
-            positions = rest_at;
-        }
+            payloads.truncate(positions.len());
+            Some(positions)
+        } else {
+            None
+        };
         let mut at = 0usize;
         let decoded = ctx.snap.generation.vocab.get_sorted_checked(
             &payloads,
@@ -1959,7 +1972,8 @@ fn sorted_values(
                 if let Some(charge) = &mut charge {
                     charge.cover(bytes, step)?;
                 }
-                vals[positions[at]] = Some(super::value::Value::from_key(key));
+                let pos = positions.as_ref().map_or(lo + at, |p| p[at]);
+                vals[pos] = Some(super::value::Value::from_key(key));
                 at += 1;
                 Ok::<_, crate::error::Error>(())
             },
@@ -1976,6 +1990,7 @@ fn sorted_values(
             result => result?,
         }
     }
+    let mixed_order = decode.ids == DecodeIds::Every && lo < hi;
     for row in (0..lo).chain(hi..unique.len()) {
         if row.is_multiple_of(1024) {
             ctx.check()?;
@@ -1988,19 +2003,27 @@ fn sorted_values(
             if let Some(charge) = &mut charge
                 && let Err(error) = charge.cover(bytes, step)
             {
-                // A large input's caller falls back to per-value reuse, which keeps one value
-                // per distinct term, so the refusal declines this optional decoding there. A
-                // smaller input's caller retries with a smaller trial and needs the refusal.
-                if decode.decline {
+                // The mixed ORDER column is optional as a whole, even
+                // when its vocabulary part happened to fit. Leave other
+                // small trials and mandatory row failures to the caller.
+                if (decode.decline || mixed_order) && super::ctx::is_memory_refusal(&error) {
+                    ctx.check()?;
                     return Ok(None);
                 }
                 return Err(error);
             }
         }
-        vals[row] = ctx.cursor_value_checked(unique[row])?;
+        // Local and delta keys also need a transient decode envelope
+        // alongside the retained column. Rows can retry without the column.
+        vals[row] = match ctx.cursor_value_checked(unique[row]) {
+            Err(error) if mixed_order && super::ctx::is_memory_refusal(&error) => {
+                ctx.check()?;
+                return Ok(None);
+            }
+            result => result?,
+        };
     }
     ctx.check()?;
-    drop(pairs);
     drop(unique);
     drop(payloads);
     drop(scratch);
@@ -2373,6 +2396,367 @@ mod tests {
             col.swap(i, (next % (i as u64 + 1)) as usize);
         }
         (store, col)
+    }
+
+    #[test]
+    fn one_numeric_piece_stays_within_its_admission() {
+        use super::super::value::Value;
+        use crate::io::{RdfFormat, Source};
+        use crate::vocab::numeric::Numeric;
+        use oxrdf::{Literal, NamedNode};
+
+        const INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+        const FIRST: i64 = 1 << 59;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path(), Default::default()).unwrap();
+        let mut nt = String::new();
+        for i in 0..DECODE_PIECE {
+            let value = FIRST + i as i64;
+            nt.push_str(&format!(
+                "<http://ex.org/s{i}> <http://ex.org/v> \"{value}\"^^<{INTEGER}> .\n\
+                 <http://ex.org/s{i}> <http://ex.org/v> \"{value}\" .\n"
+            ));
+        }
+        store
+            .load(&[Source::from_bytes(
+                nt.into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let snap = store.snapshot();
+        let num = snap.generation.vocab.numeric().expect("numeric column");
+        let ids: Vec<_> = (0..DECODE_PIECE)
+            .rev()
+            .map(|i| {
+                let value = FIRST + i as i64;
+                let term = Literal::new_typed_literal(
+                    value.to_string(),
+                    NamedNode::new_unchecked(INTEGER),
+                );
+                let id = snap.lookup_term(&term.into()).unwrap();
+                assert_eq!(id.tag(), Tag::Vocab);
+                assert_eq!(num.get(id.payload()), Numeric::Integer(value));
+                id
+            })
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for misses in [0, DECODE_PIECE / 2 + 1, DECODE_PIECE] {
+                let (ctx, _) = owned(&store, 1 << 30, &[]);
+                let mut input = ids.clone();
+                // Interleave numeric hits and simple literals in key order.
+                // The middle case crosses a vector growth boundary.
+                for i in 0..misses {
+                    let row = (i * 17) % DECODE_PIECE;
+                    let value = FIRST + (DECODE_PIECE - 1 - row) as i64;
+                    let term = Literal::new_simple_literal(value.to_string());
+                    let id = snap.lookup_term(&term.into()).unwrap();
+                    assert_eq!(id.tag(), Tag::Vocab);
+                    assert!(num.get(id.payload()).value().is_none());
+                    input[row] = id;
+                }
+                let (table, var) = column(&ctx, input);
+                let before = ctx.live_bytes();
+                let mut result = None;
+                let peak = crate::test_alloc::record_peak_live(|| {
+                    result = cursor_variable_values(&ctx, &table, &Expr::Var(var)).unwrap();
+                });
+                let admitted = ctx.mem_peak() - before;
+                assert!(
+                    peak as u64 <= admitted,
+                    "{misses} misses, heap {peak}, admitted {admitted}"
+                );
+                let values = result.expect("one serial piece");
+                assert_eq!(values.vals.len(), DECODE_PIECE);
+                for (row, &id) in table.cols[0].iter().enumerate() {
+                    match values.get(row) {
+                        Some(Value::Integer(n)) => {
+                            assert_eq!(id, ids[row]);
+                            assert_eq!(i64::from(*n), FIRST + (DECODE_PIECE - 1 - row) as i64);
+                        }
+                        Some(Value::Str(s)) => {
+                            assert_ne!(id, ids[row]);
+                            let value = FIRST + (DECODE_PIECE - 1 - row) as i64;
+                            assert_eq!(s.as_ref(), value.to_string());
+                        }
+                        other => panic!("unexpected value {other:?}"),
+                    }
+                }
+                drop(values);
+                assert_eq!(ctx.live_bytes(), before);
+            }
+        });
+    }
+
+    #[test]
+    fn mixed_order_keys_can_fall_back_to_rows() {
+        check_mixed_order(false);
+    }
+
+    #[test]
+    fn mixed_order_decode_declines_only_when_needed() {
+        check_mixed_order(true);
+    }
+
+    fn order_strings() -> (crate::store::Store, Vec<Id>) {
+        use super::super::value::Value;
+
+        let (store, mut strings) = vocabulary_column(DECODE_PIECE);
+        let (setup, _) = owned(&store, 1 << 30, &[]);
+        strings.sort_unstable();
+        strings.dedup();
+        strings
+            .retain(|&id| matches!(setup.cursor_value_checked(id).unwrap(), Some(Value::Str(_))));
+        assert_eq!(strings.len(), DECODE_PIECE);
+        (store, strings)
+    }
+
+    #[test]
+    fn mixed_local_decode_envelope_can_decline() {
+        check_mixed_envelope(Tag::Local, true);
+    }
+
+    #[test]
+    fn mixed_delta_decode_envelope_can_decline() {
+        check_mixed_envelope(Tag::Delta, true);
+    }
+
+    #[test]
+    fn mixed_local_order_retries_rows() {
+        check_mixed_envelope(Tag::Local, false);
+    }
+
+    #[test]
+    fn mixed_delta_order_retries_rows() {
+        check_mixed_envelope(Tag::Delta, false);
+    }
+
+    fn check_mixed_envelope(tag: Tag, decode_only: bool) {
+        use super::super::plan::{Kind, Node};
+        use super::super::pool::QueryPool;
+        use crate::Error;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (store, strings) = order_strings();
+        let text = "z".repeat(16_384);
+        if tag == Tag::Delta {
+            crate::sparql::update::update(
+                &store,
+                &format!("INSERT DATA {{ <urn:s> <urn:p> \"{text}\" }}"),
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        let term = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(text));
+        let fixture = |pooled: bool| {
+            let pool = QueryPool::new(4 << 20);
+            let mut ctx = Ctx::new(store.snapshot());
+            ctx.mem_limit = 1 << 30;
+            if pooled {
+                ctx.set_grant(Some(Arc::new(pool.empty_grant())));
+            }
+            let ctx = ctx.into_shared();
+            let last = ctx.intern_term(&term);
+            assert_eq!(last.tag(), tag);
+            assert_eq!(ctx.decoded_bytes(last).unwrap(), 131_216);
+            let mut expected = strings.clone();
+            expected.push(last);
+            let (table, var) = column(&ctx, expected.iter().rev().copied().collect());
+            ctx.release_work();
+            (pool, ctx, table, var, expected)
+        };
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        workers.install(|| {
+            for pooled in [false, true] {
+                // The retained payload fits at 2,400,000. A separate
+                // 264,224-byte decode envelope needs the extra room.
+                for room in [2_400_000, 2_700_000, 400_000] {
+                    if decode_only && room == 400_000 {
+                        continue;
+                    }
+                    let (pool, ctx, table, var, expected) = fixture(pooled);
+                    let limit = if pooled {
+                        pool.capacity()
+                    } else {
+                        ctx.mem_limit
+                    };
+                    let sort = if decode_only { 0 } else { 165_160 };
+                    let hold = ctx.charge(limit - ctx.live_bytes() - room - sort).unwrap();
+                    let before = ctx.live_bytes();
+                    let grows = Arc::new(AtomicUsize::new(0));
+                    let count = grows.clone();
+                    ctx.on_decode_grow(move || {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    });
+                    if decode_only {
+                        let values = cursor_variable_values(&ctx, &table, &Expr::Var(var)).unwrap();
+                        assert_eq!(values.is_some(), room == 2_700_000);
+                        assert_eq!(grows.load(Ordering::Relaxed), 1);
+                        if let Some(values) = values {
+                            assert_eq!(values.get(0).as_ref().unwrap().to_term(), term);
+                        }
+                    } else {
+                        let node = Node::leaf(
+                            Kind::OrderBy {
+                                keys: vec![(Expr::Var(var), true)],
+                                limit: None,
+                            },
+                            vec![var],
+                            table.len() as f64,
+                            String::new(),
+                        );
+                        let result = super::super::exec::apply_blocking(
+                            &ctx,
+                            &node,
+                            table,
+                            &mut Report::default(),
+                        );
+                        if room == 400_000 {
+                            // With the optional base refused, even the
+                            // mandatory first row cannot fund its decode.
+                            let kind = if pooled {
+                                crate::BudgetKind::ServerMemory
+                            } else {
+                                crate::BudgetKind::Memory
+                            };
+                            assert!(
+                                matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == kind)
+                            );
+                            assert_eq!(grows.load(Ordering::Relaxed), 1);
+                        } else {
+                            assert_eq!(result.unwrap().cols[0], expected);
+                            // The first row is the longest key. Only
+                            // fallback attempts its reservation twice.
+                            assert_eq!(
+                                grows.load(Ordering::Relaxed),
+                                if room == 2_400_000 { 2 } else { 1 }
+                            );
+                        }
+                    }
+                    ctx.check().unwrap();
+                    ctx.release_work();
+                    assert_eq!(ctx.live_bytes(), before);
+                    drop(hold);
+                    drop(ctx);
+                    assert_eq!(pool.granted(), 0);
+                }
+            }
+            if decode_only {
+                for cancel in [true, false] {
+                    let (_, ctx, table, var, _) = fixture(false);
+                    let _hold = ctx.charge(ctx.memory_room() - 2_400_000).unwrap();
+                    let before = ctx.live_bytes();
+                    let weak = Arc::downgrade(&ctx);
+                    // Introduce a competing error after the decoder's
+                    // initial check but before its refused reservation.
+                    ctx.on_decode_grow(move || {
+                        let ctx = weak.upgrade().unwrap();
+                        if cancel {
+                            ctx.cancel.store(true, Ordering::Relaxed);
+                        } else {
+                            ctx.fail_memory(&ctx.memory_exceeded(u64::MAX));
+                        }
+                    });
+                    let result = cursor_variable_values(&ctx, &table, &Expr::Var(var));
+                    if cancel {
+                        assert!(matches!(result, Err(Error::Cancelled)));
+                    } else {
+                        assert!(matches!(result, Err(Error::BudgetExceeded(b))
+                            if b.kind == crate::BudgetKind::Memory && b.requested == u64::MAX));
+                    }
+                    ctx.release_work();
+                    assert_eq!(ctx.live_bytes(), before);
+                }
+            }
+        });
+    }
+
+    fn check_mixed_order(decode_only: bool) {
+        use super::super::plan::{Kind, Node};
+
+        let (store, strings) = order_strings();
+        let mut blanks: Vec<_> = (0..2048).map(Id::bnode).collect();
+        let mut input = strings.clone();
+        input.reverse();
+        input.extend_from_slice(&blanks);
+        blanks.sort_by_cached_key(|id| crate::id::bnode_label(id.payload()));
+        let mut expected = blanks;
+        expected.extend(strings);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for (extra, bulk) in [(0, false), (262_144, true)] {
+                let (ctx, _) = owned(&store, 1 << 30, &[]);
+                let (table, var) = column(&ctx, input.clone());
+                if decode_only {
+                    let _hold = ctx.charge(ctx.memory_room() - (2_575_240 + extra)).unwrap();
+                    let before = ctx.live_bytes();
+                    let result = cursor_variable_values(&ctx, &table, &Expr::Var(var)).unwrap();
+                    assert_eq!(result.is_some(), bulk);
+                    drop(result);
+                    ctx.check().unwrap();
+                    assert_eq!(ctx.live_bytes(), before);
+                    continue;
+                }
+
+                let node = Node::leaf(
+                    Kind::OrderBy {
+                        keys: vec![(Expr::Var(var), true)],
+                        limit: None,
+                    },
+                    vec![var],
+                    table.len() as f64,
+                    String::new(),
+                );
+                // The full sort holds another 247,040 bytes while decoding.
+                let _hold = ctx.charge(ctx.memory_room() - (2_822_280 + extra)).unwrap();
+                let before = ctx.live_bytes();
+                let sorted =
+                    super::super::exec::apply_blocking(&ctx, &node, table, &mut Report::default())
+                        .unwrap();
+                assert_eq!(sorted.cols[0], expected);
+                drop(sorted);
+                ctx.check().unwrap();
+                ctx.release_work();
+                assert_eq!(ctx.live_bytes(), before);
+            }
+        });
+    }
+
+    #[test]
+    fn one_vocabulary_piece_needs_no_parallel_scratch() {
+        let (store, mut ids) = vocabulary_column(DECODE_PIECE);
+        let (ctx, _) = owned(&store, 1 << 30, &[]);
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|&id| {
+            matches!(
+                ctx.cursor_value_checked(id).unwrap(),
+                Some(super::super::value::Value::Str(_))
+            )
+        });
+        assert_eq!(ids.len(), DECODE_PIECE);
+        let payload: u64 = ids.iter().map(|&id| ctx.decoded_bytes(id).unwrap()).sum();
+        let (table, var) = column(&ctx, ids);
+        // Allow the sorted decode's base, every key's full envelope,
+        // one reservation step and a step for vocabulary scratch.
+        let room = DECODE_PIECE as u64 * (128 + 8) + 4096 + payload + 2 * ctx.reservation_step();
+        let _hold = ctx.charge(ctx.memory_room() - room).unwrap();
+        let values = cursor_variable_values(&ctx, &table, &Expr::Var(var))
+            .unwrap()
+            .expect("one serial piece fits");
+        assert_eq!(values.vals.len(), DECODE_PIECE);
+        assert!(values.vals.iter().all(Option::is_some));
     }
 
     /// A column with more distinct base-vocabulary terms than one piece decodes them in

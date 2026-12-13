@@ -74,7 +74,7 @@
       const gone = timeOpen ? timeFailure(e) : null;
       if (gone) {
         toasts.push('error', gone.title, gone.detail);
-        slider?.reject({ seq: gone.seq, readable: gone.readable });
+        slider?.reject(gone);
         if (result) return;
       }
       slider?.fail();

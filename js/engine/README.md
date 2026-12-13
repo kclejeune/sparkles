@@ -45,6 +45,23 @@ This does not preempt a native operation between checks.
 
 `format` names any W3C RDF syntax or Jena's `trix`, `thrift`, `protobuf` and `rdf/json`, and applies to `load`, `dump`, `parse` and `serialize`. `load` accepts a string, bytes, a Node.js Readable, a Web ReadableStream, an async iterable of byte chunks, or `{ path }`. `loadFiles` loads several paths atomically. Paths infer RDF format/compression from their extension. Streams require an explicit format. `dump` returns a Web ReadableStream; `dumpToFile` and `dumpToString` are convenience methods. `queryToStream` serializes results on a Rust thread; pass `accept` for TSV, SPARQL JSON or an RDF result format.
 
+`dumpToFile` infers compression from the supplied name even with an explicit
+`format`. An explicit `compression` overrides the suffix, including `'none'`.
+The engine writes a temporary file beside the destination and replaces the
+destination only after serialization, compression and file synchronization
+succeed. The directory must allow file creation and replacement. Cancellation
+is cooperative. Once the rename succeeds, the promise resolves to the count
+even if a timeout or abort races with completion.
+
+An existing destination must be a writable regular file. The engine follows
+symlinks to existing files and refuses dangling symlinks. Other hard links
+keep the previous contents. On Unix, replacement preserves the user ID, group
+ID and ordinary read, write and execute bits or fails before publication.
+New Unix files request mode `0666` subject to the directory's creation policy
+and the process umask. Replacement creates a new inode. It does not copy
+special mode bits, extended attributes or per-file access control lists.
+Inherited access control lists can therefore change effective access.
+
 `ds.changes({ after, signal })` yields recorded commits and their RDF/JS changes, waiting for engine notifications between commits. Its `return()` and `close()` cancel a pending wait; closing the dataset closes its streams and transactions. History gaps fail explicitly. If a commit exceeds the configured `maxQuads`, increase that ceiling before resuming from the last complete cursor.
 
 The package targets Node.js 22.12 and later, Linux glibc/musl on x64/arm64, macOS x64/arm64 and Windows x64. Bun and Deno use their Node-API compatibility layers; Deno needs local `node_modules` and permission to read the addon and call FFI. CI builds and installs archives on those platforms. Builds are not published until the npm environment and gated release workflow are enabled.

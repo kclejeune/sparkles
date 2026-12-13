@@ -179,7 +179,10 @@ Accept: text/event-stream
 ```
 
 The query may be any SELECT, ASK or CONSTRUCT query that a view could be (§4). The
-response is a stream of events whose `id` is a commit number.
+response is a stream of events whose `id` is a commit number. Only the last page of a
+snapshot or reset sets the id. Clients stage the replacement until that page arrives
+and discard incomplete pages on disconnect. The last complete id takes precedence
+over the original `after` on reconnect. Without an id the original request repeats.
 
 | Event | Data | When |
 |---|---|---|

@@ -353,6 +353,7 @@ struct KnnState {
     nearest_opened: bool,
     pending_cands: Vec<[crate::id::Id; 3]>,
     current_bound: f64,
+    can_prune_top_k: bool,
     best: std::collections::BinaryHeap<DistKey>,
     active_op: Option<Box<Operator>>,
     active_phase_error: bool,
@@ -559,6 +560,7 @@ impl SpatialKnn {
                 nearest_opened: false,
                 pending_cands: Vec::new(),
                 current_bound: f64::INFINITY,
+                can_prune_top_k: spec.can_prune_top_k(ctx),
                 best: std::collections::BinaryHeap::new(),
                 active_op: None,
                 active_phase_error: false,
@@ -607,7 +609,8 @@ impl SpatialKnn {
                             if key.is_none() {
                                 st.errors_found += 1;
                             }
-                        } else if let Some(d) = key
+                        } else if st.can_prune_top_k
+                            && let Some(d) = key
                             && need > 0
                         {
                             if st.best.len() < need {
@@ -648,15 +651,19 @@ impl SpatialKnn {
                 // Check early-stop condition after a nearest-phase batch.
                 if !st.active_phase_error {
                     let need = spec.k.saturating_sub(st.errors_found);
-                    let proven =
-                        crate::geo::search::exceeds_max_metres(st.current_bound, spec.max_metres)
-                            || (st.best.len() >= need
-                                && st.best.peek().is_some_and(|m| {
-                                    st.current_bound > crate::geo::search::PRUNE_EPS_M
-                                        && m.0
-                                            < (st.current_bound - crate::geo::search::PRUNE_EPS_M)
-                                                / spec.metres_per_unit
-                                }));
+                    let proven = st.current_bound == f64::INFINITY
+                        || crate::geo::search::exceeds_max_metres(
+                            st.current_bound,
+                            spec.max_metres,
+                        )
+                        || (st.can_prune_top_k
+                            && st.best.len() >= need
+                            && st.best.peek().is_some_and(|m| {
+                                st.current_bound > crate::geo::search::PRUNE_EPS_M
+                                    && m.0
+                                        < (st.current_bound - crate::geo::search::PRUNE_EPS_M)
+                                            / spec.metres_per_unit
+                            }));
                     if proven {
                         Self::finalize(
                             ctx,
@@ -945,6 +952,7 @@ mod tests {
                 nearest_opened: true,
                 pending_cands: Vec::new(),
                 current_bound: f64::INFINITY,
+                can_prune_top_k: true,
                 best: std::collections::BinaryHeap::new(),
                 active_op: None,
                 active_phase_error: false,

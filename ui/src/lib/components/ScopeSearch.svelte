@@ -335,6 +335,21 @@
     input?.focus();
   }
 
+  // Only a fresh, plain Enter selects an item, even when the results are still loading.
+  function pickKey(e: KeyboardEvent) {
+    return (
+      e.key === 'Enter' &&
+      !e.defaultPrevented &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.repeat &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.shiftKey
+    );
+  }
+
   function onkeydown(e: KeyboardEvent) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -350,7 +365,7 @@
         e.preventDefault();
         active = to;
       }
-    } else if (e.key === 'Enter') {
+    } else if (pickKey(e)) {
       e.preventDefault();
       // rows of an earlier query or dataset are not picked; the first row of this one is
       if (fresh) pickFlat(active);
@@ -480,7 +495,7 @@
                 class:single={!it.subtitle}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => void pick(g, j)}
-                onkeydown={(e) => e.key === 'Enter' && void pick(g, j)}
+                onkeydown={(e) => pickKey(e) && void pick(g, j)}
                 onmousemove={() => (active = i)}
               >
                 <span class="ic" aria-hidden="true"

@@ -33,10 +33,13 @@ pub struct QuerySetting {
     /// absent, the dataset's queries read its materialized inferences as before
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
-    /// `rdfs`, `rdfs-simple`, `owl-rl`, `owl-ql` or `rules`; absent, the last
+    /// `auto`, `rdfs`, `rdfs-simple`, `owl-rl`, `owl-ql` or `rules`; absent, the last
     /// materialization's
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Optional explicit requested profile selector (mirrors `profile` when set to `auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile: Option<String>,
     /// the Jena rule text of the profile `rules`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<String>,
@@ -90,7 +93,15 @@ impl QuerySetting {
                 DEFAULTS.join(", ")
             )));
         }
-        self.profile()?;
+        self.profile_request()?;
+        if let Some(req) = &self.requested_profile
+            && let Some(p) = &self.profile
+            && !req.eq_ignore_ascii_case(p)
+        {
+            return Err(Error::invalid(format!(
+                "requestedProfile ({req}) does not match profile ({p})"
+            )));
+        }
         if self.rules.is_some() && self.profile.as_deref() != Some("rules") {
             return Err(Error::invalid(
                 "rules are given, so the profile must be \"rules\"",
@@ -123,29 +134,62 @@ impl QuerySetting {
         Ok(())
     }
 
-    /// The profile the setting names, when it names one.
+    /// The requested profile selector the setting names (`auto` or explicit profile), when
+    /// it names one.
     #[cfg(feature = "reasoning")]
-    pub fn profile(&self) -> Result<Option<sparkles_reasoner::Profile>> {
-        match self.profile.as_deref() {
+    pub fn profile_request(&self) -> Result<Option<sparkles_reasoner::ProfileRequest>> {
+        let selected = self
+            .profile
+            .as_deref()
+            .or(self.requested_profile.as_deref());
+        match selected {
             None => Ok(None),
+            Some(p) if p.trim().eq_ignore_ascii_case("auto") => {
+                Ok(Some(sparkles_reasoner::ProfileRequest::Auto))
+            }
             Some("rules") => match &self.rules {
-                Some(t) => Ok(Some(sparkles_reasoner::Profile::Rules(t.clone()))),
+                Some(t) => Ok(Some(sparkles_reasoner::ProfileRequest::Explicit(
+                    sparkles_reasoner::Profile::Rules(t.clone()),
+                ))),
                 None => Err(Error::invalid("the profile \"rules\" needs rule text")),
             },
             Some(p) => p
                 .parse::<sparkles_reasoner::Profile>()
-                .map(Some)
+                .map(|p| Some(sparkles_reasoner::ProfileRequest::Explicit(p)))
                 .map_err(|e| Error::invalid(e.to_string())),
+        }
+    }
+
+    /// The requested profile selector the setting names, when it names one.
+    #[cfg(not(feature = "reasoning"))]
+    pub fn profile_request(&self) -> Result<Option<()>> {
+        match self
+            .profile
+            .as_deref()
+            .or(self.requested_profile.as_deref())
+        {
+            None => Ok(None),
+            Some(_) => Err(Error::unsupported("built without the `reasoning` feature")),
+        }
+    }
+
+    /// The explicit profile the setting names, when it names one. Fails if the setting
+    /// selects `"auto"`, which must be resolved per snapshot via [`Self::profile_request`].
+    #[cfg(feature = "reasoning")]
+    pub fn profile(&self) -> Result<Option<sparkles_reasoner::Profile>> {
+        match self.profile_request()? {
+            None => Ok(None),
+            Some(sparkles_reasoner::ProfileRequest::Explicit(p)) => Ok(Some(p)),
+            Some(sparkles_reasoner::ProfileRequest::Auto) => Err(Error::invalid(
+                "the query-time profile \"auto\" resolves per snapshot; use profile_request()",
+            )),
         }
     }
 
     /// The profile the setting names, when it names one.
     #[cfg(not(feature = "reasoning"))]
     pub fn profile(&self) -> Result<Option<()>> {
-        match self.profile.as_deref() {
-            None => Ok(None),
-            Some(_) => Err(Error::unsupported("built without the `reasoning` feature")),
-        }
+        self.profile_request()
     }
 
     /// The input graphs the setting names, when it names them.
@@ -230,7 +274,7 @@ pub fn write(root: &Path, setting: Option<&QuerySetting>) -> Result<()> {
         Some(s) => {
             let mut s = s.clone();
             s.query_reasoning_format =
-                crate::formats::settings_file(SETTING_FILE).map_or(1, |f| f.writes);
+                crate::formats::settings_file(SETTING_FILE).map_or(2, |f| f.writes);
             let bytes = serde_json::to_vec_pretty(&s)
                 .map_err(|e| Error::invalid(format!("query-time reasoning setting: {e}")))?;
             crate::guard::config::write_atomic(&path, &bytes)
@@ -259,6 +303,20 @@ mod tests {
         ok.validate().unwrap();
         assert!(matches!(ok.default_mode(), Some(ReasoningMode::Auto(_))));
         assert!(ok.stale_allowed());
+        let auto_ok = QuerySetting {
+            default: Some("auto".into()),
+            profile: Some("auto".into()),
+            ..Default::default()
+        };
+        auto_ok.validate().unwrap();
+        assert_eq!(
+            auto_ok.profile_request().unwrap(),
+            Some(sparkles_reasoner::ProfileRequest::Auto)
+        );
+        assert!(
+            auto_ok.profile().is_err(),
+            "unresolved auto must not pass through explicit QuerySetting::profile()"
+        );
         let bad = |s: QuerySetting| s.validate().unwrap_err().to_string();
         assert!(
             bad(QuerySetting {
@@ -322,8 +380,34 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(load(&store).unwrap().default.as_deref(), Some("auto"));
+        let loaded = load(&store).unwrap();
+        assert_eq!(loaded.query_reasoning_format, 2);
+        assert_eq!(loaded.default.as_deref(), Some("auto"));
         write(dir.path(), None).unwrap();
         assert!(load(&store).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "reasoning")]
+    fn auto_profile_setting_roundtrips_with_format_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        write(
+            dir.path(),
+            Some(&QuerySetting {
+                default: Some("auto".into()),
+                profile: Some("auto".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let loaded = load(&store).unwrap();
+        assert_eq!(loaded.query_reasoning_format, 2);
+        assert_eq!(loaded.default.as_deref(), Some("auto"));
+        assert_eq!(loaded.profile.as_deref(), Some("auto"));
+        assert_eq!(
+            loaded.profile_request().unwrap(),
+            Some(sparkles_reasoner::ProfileRequest::Auto)
+        );
     }
 }

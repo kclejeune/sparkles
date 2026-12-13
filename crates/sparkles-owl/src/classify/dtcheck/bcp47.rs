@@ -121,11 +121,36 @@ fn run(t: &str) -> Option<St> {
     Some(st)
 }
 
-/// Whether `tag` is a well-formed language tag.
-pub fn well_formed(tag: &str) -> bool {
-    let t = tag.to_ascii_lowercase();
-    IRREGULAR.contains(&t.as_str())
-        || run(&t).is_some_and(|s| !matches!(s, St::ExtStart | St::PrivStart))
+// Return a validated lower-case tag without copying or searching it in one unpolled step.
+pub(super) fn lower_tag_checked<E>(
+    tag: &str,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<String>, E> {
+    let mut lower = String::with_capacity(tag.len());
+    let mut start = 0;
+    let mut state = Some(St::Start);
+    for chunk in tag.as_bytes().chunks(super::super::RANGE_POLL_STEP) {
+        tick(chunk.len())?;
+        for &byte in chunk {
+            if !(byte.is_ascii_alphanumeric() || byte == b'-') {
+                return Ok(None);
+            }
+            if byte == b'-' {
+                state = state.and_then(|st| step(st, &lower[start..]));
+            }
+            lower.push(char::from(byte.to_ascii_lowercase()));
+            if byte == b'-' {
+                start = lower.len();
+            } else if lower.len() - start > 8 {
+                return Ok(None);
+            }
+        }
+    }
+    let valid = IRREGULAR.contains(&lower.as_str())
+        || state
+            .and_then(|st| step(st, &lower[start..]))
+            .is_some_and(|st| !matches!(st, St::ExtStart | St::PrivStart));
+    Ok(valid.then_some(lower))
 }
 
 /// Whether `p` is `t` or a prefix of it by whole subtags.
@@ -149,7 +174,13 @@ pub fn open_completion(r: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_completion, prefix, well_formed};
+    use super::{lower_tag_checked, open_completion, prefix};
+
+    fn well_formed(tag: &str) -> bool {
+        lower_tag_checked(tag, &mut |_| Ok::<_, ()>(()))
+            .unwrap()
+            .is_some()
+    }
 
     #[test]
     fn rfc_5646_productions() {

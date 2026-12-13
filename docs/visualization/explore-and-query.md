@@ -10,6 +10,20 @@ Sparkles pairs its SPARQL query editor and visual pattern builder with WebGL gra
 
 The query editor provides prefix completion, browser formatting and linting, and table, graph, facet, or execution-plan views ([Querying guide](../querying/README.md#sparql-queries-and-updates)). **Options** configures branch, point-in-time reads, history slider, row limits, and reasoning (**Dataset default**, **Off**, **Materialized**, **Demand**, or **Auto**, badging derived counts from `Sparkles-Reasoning`).
 
+For graph answers the table and history comparison include the graph of each statement.
+The graph view labels named edges and filters by graph. **Raw** previews up to 500 rows
+across the whole answer. **Save received JSON** saves every row the browser received,
+up to the display limit. N-Quads, TriG and JSON-LD preserve named graphs.
+
+The format buttons rerun the original request without the display limit at the
+commit the query read. The workbench preserves the default and named graph selectors
+and verifies the graph scope, including the union setting, alongside the dataset and
+branch identities. For a stored query it also checks the version and definition digest.
+It keeps bindings in memory and sends them in the request body. Reruns can differ
+when expressions depend on time, external data or settings. If the original revision,
+graph scope or definition is unavailable, the workbench keeps the received answer
+and never retries at the latest revision.
+
 `Alt+P` toggles the synchronized **Pattern pane** with schema-fed predicate pickers and **Plan on pattern** row-count overlays ([U08](../specs/U08-visual-query-builder.md), [U04](../specs/U04-live-query-profiling.md)). Graph results switch to WebGL past 2,000 nodes (up to 100,000), the path finder overlays shortest routes on results, and **Facets** writes brushed ranges back into the query as triple patterns and `FILTER` clauses ([USAGE: Facets](../USAGE.md#facets-and-use-in-query)).
 
 | ![SPARQL query editor with formatting and tabular results](../images/query.png) | ![CONSTRUCT results rendered as a highlighted graph](../images/graph.png) |
@@ -42,6 +56,11 @@ Explore inspects resources, nearest vector neighbours, `text:query` hits, and ne
 | Paths panel overlays numbered shortest paths. | Validation overlay badges violations and previews fixes. |
 | ![Why panel showing Alice's inferred Person proof tree](../images/explore-why.png) | ![Why panel flagging stale inferences two commits old](../images/explore-why-stale.png) |
 | **Why?** displays derivation trees and highlights premises. | Stale inferences carry explicit commit notices. |
+
+A suggested fix can become stale while its preview is open. The
+[reviewed update request](../API.md#reviewed-updates-and-uploads) ties an explicit
+write to the preview's dataset, branch and head. A stale review requires another
+preview, even if a replacement branch starts at the same commit number.
 
 ## Maps
 

@@ -1,0 +1,214 @@
+use super::*;
+use sparkles_core::Error;
+use sparkles_core::guard::WriteOptions;
+use sparkles_core::io::{RdfFormat, Source};
+use sparkles_core::sparql::{QueryOptions, update::update};
+use sparkles_core::store::{Store, StoreOptions};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn fixture(ttl: &str) -> (Store, Arc<Snapshot>, Plan) {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            format!("@prefix ex: <http://ex.org/> .\n{ttl}").into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let schema = crate::Schema::parse_shexc(
+        "PREFIX ex: <http://ex.org/> ex:S { ex:p @ex:S * ; ex:q @ex:S * ; ^ex:r @ex:S * }",
+        None,
+    )
+    .unwrap();
+    let compiled = crate::compile(&schema, &crate::NoImports).unwrap();
+    let plan = Plan::new(compiled.ir(), &ShapeMap(Vec::new()));
+    (store, snap, plan)
+}
+
+fn id(snap: &Snapshot, local: &str) -> Id {
+    snap.lookup_iri(&format!("http://ex.org/{local}")).unwrap()
+}
+
+#[test]
+fn i15_hub_stops_at_first_unadmitted_node() {
+    let mut ttl = String::new();
+    for i in 0..1_000 {
+        writeln!(ttl, "ex:n{i} ex:p ex:hub .").unwrap();
+    }
+    let (_, snap, plan) = fixture(&ttl);
+    let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let hub = id(&snap, "hub");
+    let mut walk = Walk::new(3, 1_100, &|| Ok(()));
+    assert_eq!(walk.admit(hub), Some(true));
+    let mut readers = Vec::new();
+    assert!(
+        !walk
+            .expand(
+                &plan.resolve(&snap),
+                [Some(&data), None],
+                vec![hub],
+                |node| readers.push(node),
+            )
+            .unwrap()
+    );
+    assert_eq!(readers.len(), 2);
+    assert_eq!(walk.seen.len(), 3);
+    assert_eq!(walk.edges_left, 1_097);
+}
+
+#[test]
+fn i15_duplicate_readers_consume_edge_allowance_without_growing_region() {
+    let (_, snap, plan) = fixture("ex:reader ex:p ex:hub ; ex:q ex:hub .");
+    let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let hub = id(&snap, "hub");
+    for (limit, complete) in [(1, false), (2, true)] {
+        let mut walk = Walk::new(2, limit, &|| Ok(()));
+        assert_eq!(walk.admit(hub), Some(true));
+        let mut readers = Vec::new();
+        assert_eq!(
+            walk.expand(
+                &plan.resolve(&snap),
+                [Some(&data), None],
+                vec![hub],
+                |node| readers.push(node),
+            )
+            .unwrap(),
+            complete
+        );
+        assert_eq!(readers, vec![id(&snap, "reader")]);
+        assert_eq!(walk.edges_left, 0);
+    }
+}
+
+#[test]
+fn i15_conservative_discovery_covers_deleted_forward_and_inverse_arcs() {
+    let (store, base, plan) =
+        fixture("ex:reader ex:p ex:hub . ex:hub ex:r ex:inverse ; ex:q ex:other .");
+    update(
+        &store,
+        "PREFIX ex: <http://ex.org/> DELETE DATA { ex:reader ex:p ex:hub . ex:hub ex:r ex:inverse }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let view = store.snapshot();
+    let pre = DataGraph::new(base, None, &[], &[]).unwrap();
+    let post = DataGraph::new(view.clone(), None, &[], &[]).unwrap();
+    let find = |states| {
+        Walk::new(3, 2, &|| Ok(()))
+            .affected(&plan.resolve(&view), states, vec![id(&view, "hub")])
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(find([Some(&post), None]), vec![id(&view, "hub")]);
+    let mut expected = ["hub", "reader", "inverse"].map(|n| id(&view, n));
+    expected.sort_unstable();
+    assert_eq!(find([Some(&post), Some(&pre)]), expected);
+}
+
+#[test]
+fn i15_stop_during_reader_scan_returns_cancellation() {
+    let (_, snap, plan) = fixture("ex:a ex:p ex:hub . ex:b ex:p ex:hub .");
+    let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let hub = id(&snap, "hub");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let opts = WriteOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let check = || opts.check();
+    let mut walk = Walk::new(3, 2, &check);
+    assert_eq!(walk.admit(hub), Some(true));
+    let result = walk.expand(&plan.resolve(&snap), [Some(&data), None], vec![hub], |_| {
+        cancel.store(true, Ordering::Relaxed)
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(walk.seen.len(), 2);
+}
+
+#[test]
+fn i15_r2_direct_admission_stops_consuming_the_log() {
+    let (_, snap, plan) = fixture("ex:a ex:p ex:hub . ex:b ex:p ex:hub . ex:c ex:p ex:hub .");
+    let predicate = id(&snap, "p");
+    let hub = id(&snap, "hub");
+    let consumed = std::cell::Cell::new(0);
+    let rows = ["a", "a", "b", "c", "a"].into_iter().map(|node| {
+        consumed.set(consumed.get() + 1);
+        [id(&snap, node), predicate, hub, Id::DEFAULT_GRAPH]
+    });
+    let mut walk = Walk::new(2, 0, &|| Ok(()));
+    assert!(
+        walk.direct(&plan.resolve(&snap), rows, |_| true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(consumed.get(), 4);
+    assert_eq!(walk.seen.len(), 2);
+    assert_eq!(walk.edges_left, 0);
+}
+
+#[test]
+fn i15_r2_focus_probes_stream_and_respect_graph_selection() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"@prefix ex: <http://ex.org/> .
+                ex:hub ex:p ex:a, ex:b ; ex:q ex:hub .
+                ex:a ex:r ex:hub . ex:b ex:r ex:hub .
+                ex:excluded { ex:hub ex:p ex:hidden . ex:hidden ex:r ex:hub . }"
+                .to_vec(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let data = DataGraph::new(snap.clone(), None, &[], &[]).unwrap();
+    let hub = id(&snap, "hub");
+    let hidden = id(&snap, "hidden");
+    let exact = id(&snap, "b");
+    for (predicate, forward) in [(id(&snap, "p"), true), (id(&snap, "r"), false)] {
+        let mut walk = Walk::new(1, 1, &|| Ok(()));
+        assert_eq!(
+            walk.focus(&data, hub, predicate, Some(exact), forward)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(walk.edges_left, 0);
+        let mut walk = Walk::new(1, 1, &|| Ok(()));
+        assert_eq!(
+            walk.focus(&data, hub, predicate, Some(hidden), forward)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(walk.edges_left, 0);
+        let mut walk = Walk::new(1, 0, &|| Ok(()));
+        assert_eq!(
+            walk.focus(&data, hub, predicate, Some(hidden), forward)
+                .unwrap(),
+            None
+        );
+
+        let union = DataGraph::new(
+            snap.clone(),
+            Some(sparkles_core::sparql::ctx::UNION_GRAPH_IRI),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut walk = Walk::new(1, 1, &|| Ok(()));
+        assert_eq!(
+            walk.focus(&union, hub, predicate, None, forward).unwrap(),
+            Some(true)
+        );
+        assert_eq!(walk.edges_left, 0);
+
+        let check = || Err(Error::Cancelled);
+        let mut walk = Walk::new(1, 1, &check);
+        assert!(matches!(
+            walk.focus(&data, hub, predicate, Some(hidden), forward),
+            Err(Error::Cancelled)
+        ));
+    }
+}

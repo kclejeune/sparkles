@@ -487,6 +487,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"dataset": string(),
         *"datasetId": string(),
         *"branches": sref_array("Branch"),
+        "uploadBranchIfMatch": boolean().extra("const", true) => "The upload endpoint enforces If-Match against the serving branch and verifies its selected name through publication.",
         "exemptPredicates": strings(),
     }};
     put_obj! { put, "BranchSettings" => {

@@ -19,7 +19,7 @@
     /** Jump to a class in the ontology tree or browse view. */
     onopen?: (iri: string) => void;
     /** Open the Why? / Justification Drawer for a class IRI. */
-    onjustify?: (iri: string, role: 'root' | 'downstream') => void;
+    onjustify?: (iri: string, role: 'root' | 'downstream', opener: HTMLButtonElement) => void;
     compact?: boolean;
   } = $props();
 
@@ -97,7 +97,7 @@
                 <button
                   type="button"
                   class="btn xs ghost"
-                  onclick={() => onjustify(iri, 'root')}
+                  onclick={(e) => onjustify(iri, 'root', e.currentTarget)}
                   title="Find minimal asserted axioms explaining why {label(iri)} is unsatisfiable"
                 >
                   <Icon name="info" size={12} /> Why?
@@ -171,7 +171,7 @@
                 <button
                   type="button"
                   class="btn xs ghost"
-                  onclick={() => onjustify(root.iri, 'root')}
+                  onclick={(e) => onjustify(root.iri, 'root', e.currentTarget)}
                   title="Find minimal asserted axioms explaining why {label(
                     root.iri,
                   )} is unsatisfiable"
@@ -259,7 +259,7 @@
                     <button
                       type="button"
                       class="btn xs ghost"
-                      onclick={() => onjustify(item.iri, 'downstream')}
+                      onclick={(e) => onjustify(item.iri, 'downstream', e.currentTarget)}
                     >
                       Why?
                     </button>

@@ -4,7 +4,7 @@
 use super::*;
 
 pub use sparkles_runtime::http::validation_ctx::{
-    SPARKLES_VALIDATION, with_validation, write_options,
+    SPARKLES_VALIDATION, with_validation, write_options, write_options_with_dry_run,
 };
 
 #[cfg(any(feature = "shacl", feature = "shex"))]

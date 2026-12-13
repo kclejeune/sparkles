@@ -972,6 +972,23 @@ mod on {
         no_pred_skipped && delta_geographic
     }
 
+    impl SpatialKnnSpec {
+        /// A projected row can be closer in its own CRS than the next spherical
+        /// bound. A retained radius already passed this check in `knn_node`, but
+        /// an unbounded search needs the same proof before stopping at the kth key.
+        pub(crate) fn can_prune_top_k(&self, ctx: &Ctx) -> bool {
+            if !self.w_first || self.max_metres.is_some() {
+                return true;
+            }
+            let Some(view) = ctx.snap.geo.as_deref() else {
+                return false;
+            };
+            view.usable()
+                .zip(view.predicate_slot(self.pred))
+                .is_some_and(|(base, slot)| predicate_all_geographic(view, base, self.pred, slot))
+        }
+    }
+
     /// Target distance expression for k-NN upper-bound extraction.
     struct KnnDistRef<'a> {
         call_key: &'a str,

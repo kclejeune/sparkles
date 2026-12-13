@@ -6,7 +6,8 @@
 //   forked     main and dev share commit 1 (ex:root ex:link ex:base); main adds ex:m, dev ex:d
 //   bulk       commit 1 holds 1,100 rows, commit 2 adds three more
 
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Page, type Route } from '@playwright/test';
+import { atField, setEditorText } from '../helpers/query';
 
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
@@ -101,8 +102,8 @@ SELECT ?label ?w WHERE { ?f rdfs:label ?label ; geo:hasGeometry ?g . ?g geo:asWK
   await run(page);
   await expect(grid(page)).toContainText('Beta');
   await page.getByRole('button', { name: 'History', exact: true }).click();
-  await right(page).focus();
-  await page.keyboard.press('c');
+  await expect(right(page)).toHaveAttribute('aria-valuemax', '2');
+  await right(page).press('c');
   const results = page.getByRole('region', { name: 'Results' });
   await expect(
     results.getByRole('grid').getByRole('row').filter({ hasText: 'Gamma' }),
@@ -129,8 +130,8 @@ test('a query is compared with the head of another branch', async ({ page }) => 
   await run(page);
   await expect(grid(page)).toContainText('/m');
   await page.getByRole('button', { name: 'History', exact: true }).click();
-  await right(page).focus();
-  await page.keyboard.press('c');
+  await expect(right(page)).toHaveAttribute('aria-valuemax', '2');
+  await right(page).press('c');
   await slider(page).getByRole('combobox', { name: 'Compare with' }).selectOption('dev');
   // dev has ex:d where main has ex:m
   const added = grid(page).getByRole('row').filter({ hasText: '/m' });
@@ -162,7 +163,7 @@ test('the Explore graph is compared with the head of another branch', async ({ p
   await page.getByRole('button', { name: 'Graph history' }).click();
   const bar = page.getByRole('region', { name: 'Graph history time slider' });
   await bar.getByRole('slider', { name: /^(Commit|Compared to)$/ }).focus();
-  await page.keyboard.press('c');
+  await right(page).press('c');
   await bar.getByRole('combobox', { name: 'Compare with' }).selectOption('dev');
   const changeOf = async (re: RegExp) => (await drawn()).nodes.find(([l]) => re.test(l))?.[1];
   await expect.poll(() => changeOf(/\bm\b/)).toBe('added');
@@ -170,16 +171,187 @@ test('the Explore graph is compared with the head of another branch', async ({ p
   expect(new URL(page.url()).searchParams.get('against')).toBe('dev');
 });
 
-test('Compare on the server lists the rows the browser did not read', async ({ page }) => {
+async function holdNext(page: Page, url: RegExp) {
+  let hold!: (route: Route) => void;
+  const pending = new Promise<Route>((resolve) => (hold = resolve));
+  let held = false;
+  // Keep routing enabled while the held request and its sibling are both in flight.
+  await page.route(url, (route) => {
+    if (held) return route.fallback();
+    held = true;
+    hold(route);
+  });
+  return { pending };
+}
+
+async function truncatedPair(page: Page) {
   await prepare(page, 'bulk', `${PREFIXES}\nSELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY ?v`, 1_000);
   await page.goto('/ui/query');
   await run(page);
   await expect(grid(page)).toBeVisible();
   await page.getByRole('button', { name: 'History', exact: true }).click();
-  await right(page).focus();
-  await page.keyboard.press('c');
+  await expect(right(page)).toHaveAttribute('aria-valuemax', '2');
+  await right(page).press('c');
   const button = page.getByRole('button', { name: 'Compare on the server' });
-  await expect(button).toBeVisible();
+  await expect(button).toBeEnabled();
+  return button;
+}
+
+for (const first of ['diff', 'read']) {
+  test(`a previous server comparison cannot replace a new projection (${first} first)`, async ({
+    page,
+  }) => {
+    const button = await truncatedPair(page);
+    const diff = await holdNext(page, /\/bulk\/sparql\/diff\?/);
+    await button.click();
+    const comparison = await diff.pending;
+    await setEditorText(page, `${PREFIXES}\nSELECT ?s WHERE { ?s ex:v 5000 }`);
+    const read = await holdNext(page, /\/bulk\/sparql\?(?=[^#]*\bsend=1000\b)/);
+    await run(page);
+    const replacement = await read.pending;
+    await expect(button).toBeDisabled();
+
+    const compared = page.getByRole('status').filter({ hasText: 'Compared on the server' });
+    if (first === 'diff') {
+      await comparison.continue();
+      await expect(compared).toBeVisible();
+      await expect(grid(page)).toContainText('5002');
+      // Even after the first diff finishes the held read must prevent another one.
+      await expect(button).toBeDisabled();
+    }
+    await replacement.continue();
+    await expect(grid(page)).toHaveAttribute('aria-colcount', '1');
+    if (first === 'read') {
+      const finished = page.waitForEvent('requestfinished', (r) => r === comparison.request());
+      await comparison.continue();
+      await finished;
+    }
+    await expect(compared).toHaveCount(0);
+    await expect(grid(page)).toHaveAttribute('aria-colcount', '1');
+    await expect(grid(page).getByRole('row')).toHaveCount(2);
+    const added = grid(page).getByRole('row').filter({ hasText: 'x1' });
+    await expect(added.getByRole('gridcell', { name: 'added' })).toHaveText('+');
+  });
+}
+
+test('Explain keeps the completed comparison revisions after a pending read', async ({ page }) => {
+  const button = await truncatedPair(page);
+  const options = page.getByRole('button', { name: /^Options\b/ });
+  await options.click();
+  await atField(page).fill('commit:1');
+  await options.click();
+  const read = await holdNext(page, /\/bulk\/sparql\?(?=[^#]*\bsend=1000\b)/);
+  await run(page);
+  const replacement = await read.pending;
+  await expect(button).toBeDisabled();
+  await page.getByRole('button', { name: 'Explain', exact: true }).click();
+  await expect(page.locator('.explain-plan')).toBeVisible();
+  await replacement.abort();
+  await page.getByRole('tab', { name: /^Table/ }).click();
+  const asked = page.waitForRequest(/\/bulk\/sparql\/diff\?/);
+  await button.click();
+  const params = new URL((await asked).url()).searchParams;
+  expect(params.get('from')).toBe('commit:1');
+  expect(params.get('to')).toBe('commit:2');
+  await expect(grid(page)).toContainText('5002');
+});
+
+test('Compare vs Off keeps main after Explain interrupts a dev read', async ({ page }) => {
+  const query = `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } ORDER BY ?o`;
+  await prepare(page, 'forked', query);
+  await page.goto('/ui/query');
+  const mode = page.getByRole('combobox', { name: 'Reasoning mode', exact: true });
+  await mode.selectOption('materialized');
+  await run(page);
+  await expect(grid(page)).toContainText('/m');
+  const compareOff = page.getByTestId('compare-off-btn');
+  await expect(compareOff).toBeEnabled();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  const options = page.getByRole('button', { name: /^Options\b/ });
+  await options.click();
+  await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('dev');
+  await options.click();
+  await setEditorText(page, `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } LIMIT 5`);
+  await mode.selectOption('false');
+  const dev = await holdNext(page, /\/forked@dev\/sparql\?/);
+  await run(page);
+  const read = await dev.pending;
+  await expect(compareOff).toBeDisabled();
+  await expect(page.locator('.badge.commit')).toHaveText('commit 2');
+  const explain = page.waitForRequest(/\/forked@dev\/explain\?reasoning=false/);
+  await page.getByRole('button', { name: 'Explain', exact: true }).click();
+  await explain;
+  await expect(page.locator('.explain-plan')).toBeVisible();
+  await read.abort();
+  await page.getByRole('tab', { name: /^Table/ }).click();
+  await expect(grid(page)).toContainText('/m');
+  const asked = page.waitForRequest(
+    (r) => /\/forked(@dev)?\/sparql\?/.test(r.url()) && new URL(r.url()).searchParams.has('send'),
+  );
+  await compareOff.click();
+  const request = await asked;
+  expect(request.postData()).toBe(query);
+  const off = new URL(request.url());
+  expect(off.pathname).toBe('/forked/sparql');
+  expect(off.searchParams.get('at')).toBe('commit:2');
+  expect(off.searchParams.get('send')).toBe('10000');
+  expect(off.searchParams.get('reasoning')).toBe('false');
+  await expect(page.getByTestId('reasoning-comparison')).toHaveAttribute(
+    'title',
+    /Materialized .* vs Off/,
+  );
+
+  // A fresh read still runs on the selected branch with the selected reasoning.
+  await run(page);
+  await expect(grid(page)).toContainText('/d');
+  await expect(grid(page)).not.toContainText('/m');
+  await expect(page.locator('.badge.commit')).toContainText('dev');
+  await expect(page.getByTestId('reasoning-comparison')).toHaveCount(0);
+});
+
+test('a pending branch read owns its tab selector and Cancel keeps the completed rows', async ({
+  page,
+}) => {
+  await prepare(page, 'forked', `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } ORDER BY ?o`);
+  await page.goto('/ui/query');
+  const options = page.getByRole('button', { name: /^Options\b/ });
+  await options.click();
+  await atField(page).fill('commit:2');
+  await options.click();
+  await run(page);
+  await expect(grid(page)).toContainText('/m');
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+
+  await options.click();
+  await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('dev');
+  await atField(page).fill('commit:1');
+  await options.click();
+  const dev = await holdNext(
+    page,
+    /\/forked@dev\/sparql\?(?=[^#]*\bat=commit%3A1\b)(?=[^#]*\bsend=)/,
+  );
+  await run(page);
+  const read = await dev.pending;
+  await expect(grid(page)).toContainText('/m');
+
+  await page.getByRole('button', { name: 'New query tab' }).click();
+  await options.click();
+  await atField(page).fill('');
+  await options.click();
+  await page.getByRole('tab', { name: 'Query 1' }).click();
+  await expect(atField(page)).toHaveValue('commit:1');
+
+  const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
+  await cancel.click();
+  await expect(cancel).toBeHidden();
+  await read.abort().catch(() => {});
+  await expect(grid(page)).toContainText('/m');
+  await expect(atField(page)).toHaveValue('commit:1');
+  await expect(page).toHaveURL(/[?&]branch=dev(?:&|$)/);
+});
+
+test('Compare on the server lists the rows the browser did not read', async ({ page }) => {
+  const button = await truncatedPair(page);
   const asked = page.waitForRequest((r) => r.url().includes('/bulk/sparql/diff'));
   await button.click();
   const req = await asked;
@@ -205,8 +377,8 @@ test('a read that cut its rows compares counts only, with no marks', async ({ pa
   await run(page);
   await expect(grid(page)).toBeVisible();
   await page.getByRole('button', { name: 'History', exact: true }).click();
-  await right(page).focus();
-  await page.keyboard.press('c');
+  await expect(right(page)).toHaveAttribute('aria-valuemax', '2');
+  await right(page).press('c');
   await expect(page.getByText('The results were truncated')).toBeVisible();
   await expect(page.getByText('so only the counts are compared')).toBeVisible();
   // a prefix of the rows says nothing about the rest, so no row carries a mark

@@ -32,6 +32,25 @@ async fn column(app: &Router, user: &str, q: &str) -> Result<Vec<String>, (Statu
 const GRAPHS_Q: &str = "SELECT ?g { GRAPH ?g { } }";
 
 #[tokio::test]
+async fn graph_scope_pins_union_graph_visibility_at_the_same_commit() {
+    let s = server();
+    let uri = "/graphs/sparql?default-graph-uri=urn:x-arq:UnionGraph";
+    let query = "SELECT ?s WHERE { ?s ?p ?o }";
+    let full = sparql_post_json(&s.app, uri, "gfull", query).await;
+    let limited = sparql_post_json(&s.app, uri, "gra", query).await;
+    assert_eq!(full.status, StatusCode::OK, "{}", full.text());
+    assert_eq!(limited.status, StatusCode::OK, "{}", limited.text());
+    assert_eq!(
+        full.headers["sparkles-commit"],
+        limited.headers["sparkles-commit"]
+    );
+    assert_ne!(
+        full.headers["sparkles-graph-scope"],
+        limited.headers["sparkles-graph-scope"]
+    );
+}
+
+#[tokio::test]
 async fn queries_see_the_graphs_of_the_grants() {
     let s = server();
     let all = ["http://ex/a/1", "http://ex/a/2", "http://ex/b/1"];
@@ -858,6 +877,31 @@ dataset = "ds"
     );
 }
 
+#[tokio::test]
+async fn reviewed_apply_requires_update_and_graph_permissions() {
+    let s = server();
+    let owner = s.state.get("graphs").unwrap().store.owner_dataset_id();
+    let start = head(&s.state, "graphs");
+    for (user, graph) in [("gep", "a"), ("gra", "a"), ("grad", "b")] {
+        let update =
+            format!("INSERT DATA {{ GRAPH <http://ex/{graph}/1> {{ <urn:n> <urn:p> 1 }} }}");
+        let r = call(
+            &s.app,
+            "POST",
+            "/graphs/update?receipt=true",
+            &[
+                ("authorization", &b(user)),
+                ("content-type", "application/vnd.sparkles.update-apply+json"),
+                ("if-match", &format!("W/\"{owner}:{start}:ttl\"")),
+            ],
+            &serde_json::json!({"applyUpdate": update, "datasetId": owner}).to_string(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{user}: {}", r.text());
+        assert_eq!(head(&s.state, "graphs"), start);
+    }
+}
+
 /// A dry run needs the permission of the write it previews (C15 §4.6), and a limited
 /// caller's preview leaves out what covers every graph.
 #[tokio::test]
@@ -871,12 +915,12 @@ async fn dry_runs_need_the_write_permission() {
             call(
                 &app,
                 "POST",
-                "/graphs/update?dryRun=true&changes=5",
+                "/graphs/update?changes=5",
                 &[
                     ("authorization", &b(user)),
-                    ("content-type", "application/sparql-update"),
+                    ("content-type", crate::sparql::UPDATE_PREVIEW),
                 ],
-                &body,
+                &serde_json::json!({ "previewUpdate": body }).to_string(),
             )
             .await
         }
@@ -1247,24 +1291,26 @@ async fn restricted_write_hides_combined_guard_results() {
         .unwrap();
     let query = "DELETE DATA { GRAPH <http://ex/a/1> { <http://ex/a1> <urn:required> 1 } };
         INSERT DATA { GRAPH <http://ex/a/1> { <urn:n> a <urn:C> } }";
-    let request = |user: &'static str| {
+    let head = ds.store.head_commit().seq;
+    let request = |user: &'static str, uri: &'static str, ct: &'static str, body: String| {
         let app = s.app.clone();
         async move {
             call(
                 &app,
                 "POST",
-                "/graphs/update",
+                uri,
                 &[
                     ("authorization", &b(user)),
-                    ("content-type", "application/sparql-update"),
+                    ("content-type", ct),
                     ("accept", "text/turtle"),
                 ],
-                query,
+                &body,
             )
             .await
         }
     };
-    let restricted = request("grad").await;
+    let update = "application/sparql-update";
+    let restricted = request("grad", "/graphs/update", update, query.to_owned()).await;
     assert_eq!(
         restricted.status,
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -1275,13 +1321,41 @@ async fn restricted_write_hides_combined_guard_results() {
     assert!(!restricted.text().contains("HiddenShape"));
     assert!(!restricted.text().contains("http://ex/b1"));
 
-    let unrestricted = request("gfull").await;
+    assert!(restricted.header("sparkles-dry-run").is_empty());
+    let envelope = serde_json::json!({ "previewUpdate": query }).to_string();
+    for (uri, ct, body) in [
+        ("/graphs/update?dryRun=true", update, query.to_owned()),
+        ("/graphs/update", crate::sparql::UPDATE_PREVIEW, envelope),
+    ] {
+        let preview = request("grad", uri, ct, body).await;
+        assert_eq!(
+            preview.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            preview.text()
+        );
+        assert_eq!(preview.header("content-type"), "application/json");
+        assert_eq!(preview.header("sparkles-dry-run"), "true");
+        assert_eq!(preview.header("sparkles-dry-run-outcome"), "rejected");
+        assert!(preview.header("sparkles-validation").is_empty());
+        let report = preview.json();
+        assert_eq!(report["outcome"], "rejected");
+        assert_eq!(report["head"], head);
+        assert!(report["commit"].is_object(), "{report}");
+        assert!(report["error"].is_string(), "{report}");
+        assert!(report.get("validation").is_none(), "{report}");
+        assert!(!preview.text().contains("HiddenShape"));
+        assert!(!preview.text().contains("http://ex/b1"));
+    }
+
+    let unrestricted = request("gfull", "/graphs/update", update, query.to_owned()).await;
     assert_eq!(unrestricted.status, StatusCode::UNPROCESSABLE_ENTITY);
     let report = unrestricted.json();
     assert_eq!(
         report["validation"]["guards"][1]["results"][0]["node"]["value"], "http://ex/b1",
         "{report}"
     );
+    assert_eq!(ds.store.head_commit().seq, head);
 }
 
 #[tokio::test]

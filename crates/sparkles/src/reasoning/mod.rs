@@ -32,7 +32,7 @@ pub use mode::{Demand, InferenceView, ReasoningMode};
 #[cfg(feature = "reasoning")]
 pub use run::{
     Diagnostics, ReasonOutcome, ReasonRequest, diagnose, diagnose_with, incremental_since,
-    record_inputs, recorded, run_info, run_text,
+    record_inputs, recorded, recorded_request, run_info, run_text,
 };
 pub use setting::QuerySetting;
 /// The reasoner (feature `reasoning`): its profiles, extras, input graphs, reports and
@@ -86,7 +86,33 @@ pub use sparkles_core::INFERRED_GRAPH;
 pub struct ReasoningRecord {
     #[serde(default)]
     pub reasoning_format: u32,
+    /// Legacy profile name: always equal to the **resolved** executable profile.
     pub profile: String,
+    /// Requested profile selector (`"auto"` or explicit profile); absent in legacy records,
+    /// which are interpreted as explicit `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile: Option<String>,
+    /// Resolved executable profile name; matches `profile` in format 3+.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_profile: Option<String>,
+    /// Router version used to select `resolved_profile` when `requested_profile` is `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_version: Option<u32>,
+    /// Canonical sorted route reasons produced by automatic profile resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_reasons: Vec<String>,
+    /// Base snapshot commit (`seq`) that the router and rules read before committing output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<u64>,
+    /// Hex digest of the effective resolved program, extras, and input policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_digest: Option<String>,
+    /// Exact count of validated OWL axioms outside OWL 2 RL, when inspected and non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_rl_axioms: Option<usize>,
+    /// Optional promotion ceiling persisted with the selector (`rdfs-simple`, `rdfs`, `owl-rl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_ceiling: Option<String>,
     pub inferred: u64,
     pub at: String,
     /// commit (`seq`) at which the inferences were materialized
@@ -169,6 +195,27 @@ pub struct RunInfo {
     /// `shacl-af` runs: the groups of rules in the order they ran, with their rounds
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_groups: Vec<RuleGroupInfo>,
+    /// Requested profile selector (`"auto"` or explicit profile).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile: Option<String>,
+    /// Resolved executable profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_profile: Option<String>,
+    /// Router version used when `requested_profile` is `"auto"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_version: Option<u32>,
+    /// Canonical sorted route reasons produced by automatic profile resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_reasons: Vec<String>,
+    /// Base snapshot commit (`seq`) read before committing output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_commit: Option<u64>,
+    /// Hex digest of the effective resolved program, extras, and input policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_digest: Option<String>,
+    /// Previous resolved profile when an incremental run fell back due to a profile change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_profile: Option<String>,
 }
 
 /// A group of SHACL rules of equal shape and rule `sh:order`, and the rounds it took.
@@ -212,6 +259,10 @@ pub struct AutoSetting {
     /// seconds after which a run starts even while writes continue; 12 × the debounce
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_delay_seconds: Option<f64>,
+    /// maximum profile automatic scheduled reruns may promote to (`rdfs-simple`, `rdfs`,
+    /// `owl-rl`, or `unbounded`); absent defaults to the last resolved profile
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promotion_ceiling: Option<String>,
 }
 
 /// The largest closure a dataset keeps in memory for incremental reasoning, in derived
@@ -260,7 +311,7 @@ pub fn write_record(root: &Path, record: Option<&ReasoningRecord>) -> Result<()>
     match record {
         Some(r) => {
             let mut r = r.clone();
-            r.reasoning_format = crate::formats::settings_file(RECORD_FILE).map_or(2, |f| f.writes);
+            r.reasoning_format = crate::formats::settings_file(RECORD_FILE).map_or(3, |f| f.writes);
             let bytes = serde_json::to_vec_pretty(&r)
                 .map_err(|e| crate::Error::invalid(format!("reasoning record: {e}")))?;
             crate::guard::config::write_atomic(&path, &bytes)
@@ -314,7 +365,95 @@ mod tests {
         let body = |f: &str| format!(r#"{{{f} "profile": "rdfs", "inferred": 1, "at": "t"}}"#);
         std::fs::write(&path, body(&format!(r#""reasoningFormat": {newer},"#))).unwrap();
         assert!(read_record(dir.path()).is_none());
+        assert!(try_read_record(dir.path()).is_err());
         std::fs::write(&path, body("")).unwrap();
         assert_eq!(read_record(dir.path()).unwrap().profile, "rdfs");
+    }
+
+    #[test]
+    #[cfg(feature = "reasoning")]
+    fn legacy_and_auto_records_reopen_and_rerun_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECORD_FILE);
+
+        // Legacy v2 record with only `profile` is interpreted as explicit.
+        std::fs::write(
+            &path,
+            r#"{"reasoningFormat": 2, "profile": "owl-rl", "inferred": 5, "at": "2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let legacy = try_read_record(dir.path()).unwrap().unwrap();
+        assert_eq!(legacy.profile, "owl-rl");
+        assert!(legacy.requested_profile.is_none());
+        assert_eq!(
+            legacy.profile_request().unwrap(),
+            sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::OwlRl)
+        );
+        let legacy_rerun = legacy.rerun().unwrap();
+        assert_eq!(
+            legacy_rerun.effective_profile_request(),
+            sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::OwlRl)
+        );
+
+        // New v3 `auto` record preserves resolved `profile` and restores `Auto` on rerun.
+        let rec = ReasoningRecord {
+            profile: "rdfs-simple".into(),
+            requested_profile: Some("auto".into()),
+            resolved_profile: Some("rdfs-simple".into()),
+            router_version: Some(sparkles_reasoner::ROUTER_VERSION),
+            route_reasons: vec!["rdfs-simple-schema".into()],
+            source_commit: Some(3),
+            program_digest: Some("0123456789abcdef".into()),
+            inferred: 2,
+            at: "2026-01-01T00:00:00Z".into(),
+            ..Default::default()
+        };
+        write_record(dir.path(), Some(&rec)).unwrap();
+        let reopened = try_read_record(dir.path()).unwrap().unwrap();
+        assert_eq!(reopened.reasoning_format, 3);
+        assert_eq!(reopened.profile, "rdfs-simple");
+        assert_eq!(reopened.requested_profile.as_deref(), Some("auto"));
+        assert_eq!(reopened.resolved_profile.as_deref(), Some("rdfs-simple"));
+        assert_eq!(
+            reopened.router_version,
+            Some(sparkles_reasoner::ROUTER_VERSION)
+        );
+        assert_eq!(reopened.route_reasons, vec!["rdfs-simple-schema"]);
+        assert_eq!(reopened.source_commit, Some(3));
+        assert_eq!(reopened.program_digest.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            reopened.profile_request().unwrap(),
+            sparkles_reasoner::ProfileRequest::Auto
+        );
+        let auto_rerun = reopened.rerun().unwrap();
+        assert_eq!(
+            auto_rerun.effective_profile_request(),
+            sparkles_reasoner::ProfileRequest::Auto
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "reasoning")]
+    fn router_version_change_does_not_mark_materialization_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = crate::Dataset::open(dir.path()).unwrap();
+        ds.load_str(
+            "<http://ex.org/Dog> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/Animal> .\n\
+             <http://ex.org/fido> a <http://ex.org/Dog> .",
+            crate::io::RdfFormat::Turtle,
+        )
+        .unwrap();
+        let outcome = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile_request: Some(sparkles_reasoner::ProfileRequest::Auto),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut old_router_rec = outcome.record.clone();
+        old_router_rec.router_version = Some(0);
+        let head = ds.store().head_commit().seq;
+        let f = freshness(&old_router_rec, ds.store(), head);
+        assert_eq!(f.stale, Some(false));
     }
 }

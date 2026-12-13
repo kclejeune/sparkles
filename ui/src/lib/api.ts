@@ -1,13 +1,14 @@
 // Typed client for the Sparkles HTTP API (see docs/API.md — the source of truth).
 // All paths are absolute from the server root; the UI itself lives under /ui/.
 
+import type { PollRetry } from './poll';
 import { parsePoints, type Projection } from './embedding';
 import { CSRF_HEADER, needsCsrf, type Level } from './auth';
 import { fmtBytes, fmtInt } from './format';
 import { branchPath } from './branches';
 import type { CommitGraphPage } from './commit-graph';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
-import { mappingPart, tableParams } from './upload';
+import { confirmedUpload, mappingPart, tableParams, type UploadDestination } from './upload';
 
 export type DatasetType = 'persistent' | 'mem';
 
@@ -456,12 +457,7 @@ export type SparklesResult = {
   rows?: (Term | null)[][];
   boolean?: boolean;
   triples?: [Term, Term, Term][];
-  /**
-   * The named-graph statements of a graph answer, after its default-graph `triples`. A
-   * streamed answer puts every statement from its first named-graph one on here, with a
-   * null graph for the default graph. `normalizeResult` moves those into `triples`, as
-   * an eager answer has them, and keeps the named-graph quads here.
-   */
+  /** Statements following `triples` in wire order. A null graph denotes the default graph. */
   quads?: [Term, Term, Term, Term | null][];
   meta: {
     /**
@@ -479,6 +475,8 @@ export type SparklesResult = {
     /** The commit the query read (absent on servers that predate commits). */
     commit?: number;
     datasetId?: string;
+    /** Sparkles-Graph-Scope binds the union setting and the selected graphs to this run. */
+    graphScope?: string;
   };
   /** From the `Sparkles-Inferences` header: the result used outdated inferences. */
   inferences?: InferencesNotice;
@@ -509,6 +507,8 @@ type ApiErrorExtra = {
 
 /** Error shape for non-2xx responses: `{ error, detail?, line?, column? }`. */
 export class ApiError extends Error {
+  /** Serving identity for error responses that carry a dry-run report. */
+  headers?: Headers;
   status: number;
   detail?: string;
   line?: number;
@@ -611,7 +611,7 @@ async function toError(res: Response, maxBytes?: number): Promise<ApiError> {
  */
 const authHooks: {
   csrf: () => string | undefined;
-  unauthorized: () => void;
+  unauthorized: () => Promise<void> | void;
   ready: () => Promise<void>;
 } = {
   csrf: () => undefined,
@@ -643,13 +643,20 @@ async function withCsrf(init: RequestInit): Promise<RequestInit> {
   return { ...init, headers };
 }
 
+type ApiRequestInit = RequestInit & {
+  /** Automatic source to defer if this request starts or joins a caller check. */
+  retry?: PollRetry;
+  /** Override the app-wide 401 hook when a caller owns the lifetime of its request. */
+  onUnauthorized?: () => void;
+};
+
 /**
  * Fetch a path of the API. A dataset written as `name@branch` (see `onBranch`) works on
  * that branch: `branchPath` turns it into the path form or the `branch=` parameter.
  */
 export async function request(
   path: string,
-  init: RequestInit = {},
+  { onUnauthorized, retry, ...init }: ApiRequestInit = {},
   maxResponseBytes?: number,
 ): Promise<Response> {
   const withToken = await withCsrf(init);
@@ -662,8 +669,15 @@ export async function request(
       detail: String(e),
     });
   }
-  if (res.status === 401) authHooks.unauthorized();
-  if (!res.ok) throw await toError(res, maxResponseBytes);
+  if (res.status === 401) {
+    const check = (onUnauthorized ?? authHooks.unauthorized)();
+    if (check) retry?.deferUntil(check);
+  }
+  if (!res.ok) {
+    const error = await toError(res, maxResponseBytes);
+    error.headers = res.headers;
+    throw error;
+  }
   return res;
 }
 
@@ -700,7 +714,7 @@ export async function boundedText(res: Response, maxBytes: number): Promise<stri
   }
 }
 
-export async function json<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function json<T>(path: string, init: ApiRequestInit = {}): Promise<T> {
   const res = await request(path, {
     ...init,
     headers: { Accept: 'application/json', ...(init.headers ?? {}) },
@@ -724,12 +738,12 @@ const jsonBody = (body: unknown): RequestInit => ({
 
 // --- server ------------------------------------------------------------------
 
-export async function ping(signal?: AbortSignal): Promise<string> {
-  const res = await request('/$/ping', { signal, cache: 'no-store' });
+export async function ping(signal?: AbortSignal, retry?: PollRetry): Promise<string> {
+  const res = await request('/$/ping', { signal, retry, cache: 'no-store' });
   return res.text();
 }
 
-export const serverInfo = () => json<ServerInfo>('/$/server');
+export const serverInfo = (retry?: PollRetry) => json<ServerInfo>('/$/server', { retry });
 
 let serverInfoCache: { at: number; info: Promise<ServerInfo> } | null = null;
 
@@ -764,9 +778,10 @@ export async function ready(signal?: AbortSignal): Promise<ReadyInfo> {
 }
 
 /** The metrics registry as JSON (`404` when the server runs with `--no-metrics`). */
-export const metricsSnapshot = (signal?: AbortSignal) =>
+export const metricsSnapshot = (signal?: AbortSignal, retry?: PollRetry) =>
   json<MetricsSnapshot>('/$/metrics?format=json', {
     signal,
+    retry,
     cache: 'no-store',
   });
 
@@ -878,19 +893,23 @@ export const lint = (req: LintRequest, signal?: AbortSignal) =>
 
 // --- datasets -----------------------------------------------------------------
 
-export async function listDatasets(): Promise<DatasetInfo[]> {
-  const body = await json<{ datasets: DatasetInfo[] }>('/$/datasets');
+export async function listDatasets(retry?: PollRetry): Promise<DatasetInfo[]> {
+  const body = await json<{ datasets: DatasetInfo[] }>('/$/datasets', { retry });
   return body?.datasets ?? [];
 }
 
-export const getDataset = (ds: string) => json<DatasetInfo>(`/$/datasets/${enc(ds)}`);
+export const getDataset = (
+  ds: string,
+  requestOptions: Pick<ApiRequestInit, 'onUnauthorized'> = {},
+) => json<DatasetInfo>(`/$/datasets/${enc(ds)}`, { cache: 'no-store', ...requestOptions });
 
 /** `POST /$/datasets`; `text` enables full-text search on the new dataset. */
 export const createDataset = (
   dbName: string,
   dbType: DatasetType,
   opts: { text?: boolean | TextConfig } = {},
-) => json<unknown>('/$/datasets', jsonBody({ dbName, dbType, ...opts }));
+  requestOptions: Pick<ApiRequestInit, 'signal' | 'onUnauthorized'> = {},
+) => json<unknown>('/$/datasets', { ...jsonBody({ dbName, dbType, ...opts }), ...requestOptions });
 
 export const deleteDataset = (ds: string) =>
   json<unknown>(`/$/datasets/${enc(ds)}`, { method: 'DELETE' });
@@ -944,8 +963,8 @@ export const clearResultCache = (ds: string) =>
 export const dropInferences = (ds: string) =>
   json<unknown>(`/$/reason/${enc(ds)}`, { method: 'DELETE' });
 
-export async function listTasks(): Promise<Task[]> {
-  const body = await json<Task[] | { tasks: Task[] }>('/$/tasks');
+export async function listTasks(retry?: PollRetry): Promise<Task[]> {
+  const body = await json<Task[] | { tasks: Task[] }>('/$/tasks', { retry });
   return Array.isArray(body) ? body : (body?.tasks ?? []);
 }
 
@@ -1205,6 +1224,9 @@ export async function schema(
 // --- SPARQL -------------------------------------------------------------------
 
 export type QueryOptions = {
+  /** Repeated SPARQL protocol dataset selectors, in request order. */
+  defaultGraphUris?: readonly string[];
+  namedGraphUris?: readonly string[];
   /** Browser-side decoded response bound, enforced before JSON parsing. */
   maxResponseBytes?: number;
   send?: number;
@@ -1239,6 +1261,8 @@ export type QueryOptions = {
 
 function queryParams(opts: QueryOptions): string {
   const p = new URLSearchParams();
+  for (const iri of opts.defaultGraphUris ?? []) p.append('default-graph-uri', iri);
+  for (const iri of opts.namedGraphUris ?? []) p.append('named-graph-uri', iri);
   if (opts.at) p.set('at', opts.at);
   if (opts.nocache) p.set('nocache', 'true');
   if (opts.aggregateErrors) p.set('aggregate-errors', opts.aggregateErrors);
@@ -1286,19 +1310,37 @@ export async function query(
   sparql: string,
   opts: QueryOptions = {},
 ): Promise<SparklesResult> {
-  const res = await request(
-    `/${enc(ds)}/sparql${queryParams({ execution: 'eager', ...opts })}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/sparql-query',
-        Accept: SPARKLES_JSON,
+  return (await queryWithReplay(ds, sparql, opts)).result;
+}
+
+export type QueryReplay = {
+  commit: string;
+  download: (accept: string) => Promise<Blob>;
+};
+
+/** Keep the actual POST body private to the run, outside the result, history and URLs. */
+export async function queryWithReplay(
+  ds: string,
+  input: string | { name: string; values: Record<string, string> },
+  opts: QueryOptions = {},
+): Promise<{ result: SparklesResult; replay?: QueryReplay }> {
+  const stored = typeof input !== 'string';
+  const path = `/${enc(ds)}/${stored ? `queries/${enc(input.name)}` : 'sparql'}`;
+  const contentType = stored ? 'application/x-www-form-urlencoded' : 'application/sparql-query';
+  const payload = stored ? new URLSearchParams(input.values).toString() : input;
+  const params = queryParams({ execution: 'eager', ...opts });
+  const post = (suffix: string, accept: string, signal?: AbortSignal, maxBytes?: number) =>
+    request(
+      path + suffix,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': contentType, Accept: accept },
+        body: payload,
+        signal,
       },
-      body: sparql,
-      signal: opts.signal,
-    },
-    opts.maxResponseBytes,
-  );
+      maxBytes,
+    );
+  const res = await post(params, SPARKLES_JSON, opts.signal, opts.maxResponseBytes);
   const body = (
     opts.maxResponseBytes == null
       ? await res.json()
@@ -1310,7 +1352,50 @@ export async function query(
   if (derivation) body.derivation = derivation;
   const at = atInfo(res.headers);
   if (at) body.at = at;
-  return normalizeResult(body);
+  const result = normalizeResult(body);
+  const scope = res.headers.get('Sparkles-Graph-Scope');
+  if (scope) result.meta.graphScope = scope;
+  const commit = res.headers.get('Sparkles-Commit');
+  const dataset = res.headers.get('Sparkles-Dataset-Id');
+  const branch = res.headers.get('Sparkles-Branch-Id');
+  const version = res.headers.get('Sparkles-Query-Version');
+  const digest = res.headers.get('Sparkles-Query-Digest');
+  if (
+    !commit ||
+    !/^\d+$/.test(commit) ||
+    !dataset ||
+    !scope ||
+    (ds.includes('@') && !branch) ||
+    (result.meta.commit != null && result.meta.commit !== Number(commit)) ||
+    (result.meta.datasetId != null && result.meta.datasetId !== (branch ?? dataset)) ||
+    (stored && (!version || !/^\d+$/.test(version) || !digest))
+  )
+    return { result };
+
+  const pinned = new URLSearchParams(params);
+  pinned.delete('send');
+  pinned.set('at', `commit:${commit}`);
+  if (stored && version) pinned.set('version', version);
+  const download = async (accept: string) => {
+    const response = await post(`?${pinned}`, accept);
+    const headers = response.headers;
+    if (
+      headers.get('Sparkles-Commit') !== commit ||
+      headers.get('Sparkles-Dataset-Id') !== dataset ||
+      headers.get('Sparkles-Branch-Id') !== branch ||
+      headers.get('Sparkles-Graph-Scope') !== scope ||
+      (stored &&
+        (headers.get('Sparkles-Query-Version') !== version ||
+          headers.get('Sparkles-Query-Digest') !== digest))
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(
+        'The server did not confirm the original dataset, branch, commit, graph scope and query version.',
+      );
+    }
+    return response.blob();
+  };
+  return { result, replay: { commit, download } };
 }
 
 /** Run a query with an arbitrary Accept header and return the raw response body. */
@@ -1343,12 +1428,12 @@ export type UpdateResult = {
  * Run a SPARQL update. Asks for a commit receipt (`receipt=true`); servers that predate
  * receipts ignore the parameter.
  */
-export async function update(
+export function updateResponse(
   ds: string,
   sparql: string,
   signal?: AbortSignal,
-): Promise<UpdateResult | null> {
-  const res = await request(`/${enc(ds)}/update?receipt=true`, {
+): Promise<Response> {
+  return request(`/${enc(ds)}/update?receipt=true`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/sparql-update',
@@ -1357,6 +1442,15 @@ export async function update(
     body: sparql,
     signal,
   });
+}
+
+/** Run an update and read its counts and optional receipt. */
+export async function update(
+  ds: string,
+  sparql: string,
+  signal?: AbortSignal,
+): Promise<UpdateResult | null> {
+  const res = await updateResponse(ds, sparql, signal);
   // Fuseki answers with an HTML page; Sparkles with JSON counts.
   const text = await res.text();
   try {
@@ -1458,6 +1552,11 @@ export function planOf(p: PlanNode | CursorPlan, id = '0'): PlanNode {
 export const totalUnknown = (meta: Pick<SparklesResult['meta'], 'totalRows' | 'status'>) =>
   meta.totalRows == null || meta.status === 'stopped';
 
+/** Count both parts of a native graph answer against one limit. */
+export function resultLength(r: Pick<SparklesResult, 'rows' | 'triples' | 'quads'>): number {
+  return r.rows?.length ?? (r.triples?.length ?? 0) + (r.quads?.length ?? 0);
+}
+
 export function normalizeResult(r: SparklesResult): SparklesResult {
   // Be lenient about variable names with a leading '?' and missing meta.
   if (r.vars) r.vars = r.vars.map((v) => v.replace(/^[?$]/, ''));
@@ -1465,21 +1564,10 @@ export function normalizeResult(r: SparklesResult): SparklesResult {
   // (a plan in a format this client does not know stays as it is, for `PlanView` to refuse)
   const plan = r.meta?.plan as PlanNode | CursorPlan | undefined;
   if (r.meta && plan && !planFormatProblem(plan)) r.meta.plan = planOf(plan);
-  // a streamed graph answer sends every statement as a quad, the default graph's with a
-  // null graph, where an eager one sends those as triples
-  if (r.quads?.length) {
-    const named = r.quads.filter((q) => q[3] != null);
-    if (named.length < r.quads.length) {
-      r.triples = [
-        ...(r.triples ?? []),
-        ...r.quads.filter((q) => q[3] == null).map(([s, p, o]): [Term, Term, Term] => [s, p, o]),
-      ];
-      r.quads = named;
-    }
-  }
+  const sent = resultLength(r);
   r.meta ??= {
-    totalRows: r.rows?.length ?? r.triples?.length ?? 0,
-    sentRows: r.rows?.length ?? r.triples?.length ?? 0,
+    totalRows: sent,
+    sentRows: sent,
     timing: { parseMs: 0, planMs: 0, execMs: 0, serializeMs: 0, totalMs: 0 },
     plan: undefined as unknown as PlanNode,
   };
@@ -1718,8 +1806,8 @@ export type UploadResult = {
 };
 
 /**
- * Multipart upload to /{ds}/upload with progress reporting (XHR, since fetch has no upload
- * progress). Asks for a commit receipt (`receipt=true`). `tables` maps the CSV and TSV
+ * Reviewed uploads refuse redirects and report indeterminate progress. Other uploads
+ * use XHR for byte progress. All request a receipt. `tables` maps the CSV and TSV
  * files: `base` and `key` go in the query string, and a mapping or template file in the
  * part the server reads it from.
  */
@@ -1729,23 +1817,52 @@ export async function upload(
   opts: {
     graph?: string;
     tables?: { base?: string; key?: string; mapping?: File | null };
+    revision?: UploadDestination;
     onProgress?: (p: UploadProgress) => void;
+    /** The browser has finished sending the body. The server may still be processing it. */
+    onUploadComplete?: () => void;
     signal?: AbortSignal;
     /** check and count without writing (`?dryRun=true`) */
     dryRun?: boolean;
   } = {},
 ): Promise<UploadResult | string> {
   const csrf = await csrfFor('POST');
+  opts.signal?.throwIfAborted();
+  const form = new FormData();
+  if (opts.graph) form.append('graph', opts.graph);
+  const mapping = opts.tables?.mapping;
+  if (mapping) form.append(mappingPart(mapping.name), mapping, mapping.name);
+  for (const f of files) form.append('file', f, f.name);
+  let params = opts.tables ? tableParams(opts.tables) : '';
+  if (opts.dryRun) params = params ? `${params}&dryRun=true` : 'dryRun=true';
+  const url = branchPath(`/${enc(ds)}/upload?receipt=true${params ? `&${params}` : ''}`);
+  const revision = opts.revision;
+  if (revision && revision !== 'unreviewed') {
+    if (!revision.supported) throw new Error('Conditional uploads are unavailable.');
+    // XHR follows 307/308 before the caller can inspect the response. Fetch
+    // can refuse the redirect before resending the multipart body.
+    const headers = new Headers({
+      Accept: 'application/json',
+      'If-Match': `W/"${revision.branchId}:${revision.head}:ttl"`,
+    });
+    if (csrf) headers.set(CSRF_HEADER, csrf);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal: opts.signal,
+      redirect: 'error',
+    });
+    // The upload draft handles a 401 only while it still owns this request.
+    if (!res.ok) throw await toError(res);
+    const body = await res.json().catch(() => null);
+    if (!confirmedUpload(ds, revision, res.status, body, (key) => res.headers.get(key)))
+      throw new ApiError(0, 'The upload receipt could not be verified.');
+    return { ...body, receipt: receiptOf(body) };
+  }
   return new Promise((resolve, reject) => {
-    const form = new FormData();
-    if (opts.graph) form.append('graph', opts.graph);
-    const mapping = opts.tables?.mapping;
-    if (mapping) form.append(mappingPart(mapping.name), mapping, mapping.name);
-    for (const f of files) form.append('file', f, f.name);
-    let params = opts.tables ? tableParams(opts.tables) : '';
-    if (opts.dryRun) params = params ? `${params}&dryRun=true` : 'dryRun=true';
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', branchPath(`/${enc(ds)}/upload?receipt=true${params ? `&${params}` : ''}`));
+    xhr.open('POST', url);
     xhr.setRequestHeader('Accept', 'application/json');
     if (csrf) xhr.setRequestHeader(CSRF_HEADER, csrf);
     xhr.upload.onprogress = (e) =>
@@ -1753,6 +1870,7 @@ export async function upload(
         loaded: e.loaded,
         total: e.lengthComputable ? e.total : 0,
       });
+    xhr.upload.onload = () => opts.onUploadComplete?.();
     xhr.onerror = () => reject(new ApiError(0, 'Upload failed: network error'));
     xhr.onabort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
     xhr.onload = () => {
@@ -1763,11 +1881,17 @@ export async function upload(
         /* text body */
       }
       if (xhr.status >= 200 && xhr.status < 300) {
+        if (
+          revision &&
+          !confirmedUpload(ds, revision, xhr.status, body, (key) => xhr.getResponseHeader(key))
+        )
+          return reject(new ApiError(0, 'The upload receipt could not be verified.'));
         if (!body || typeof body !== 'object') return resolve(String(body ?? ''));
         const receipt = receiptOf(body as Record<string, unknown>);
         return resolve({ ...(body as UploadResult), receipt });
       }
       const b = body as {
+        code?: string;
         error?: string;
         detail?: string;
         line?: number;
@@ -1778,11 +1902,13 @@ export async function upload(
           detail: b?.detail,
           line: b?.line,
           column: b?.column,
+          code: b?.code,
+          body: body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined,
           requestId: xhr.getResponseHeader('X-Request-Id') ?? undefined,
         }),
       );
     };
-    opts.signal?.addEventListener('abort', () => xhr.abort());
+    opts.signal?.addEventListener('abort', () => xhr.abort(), { once: true });
     xhr.send(form);
   });
 }
@@ -1897,9 +2023,10 @@ export function parseInferencesHeader(v: string | null): InferencesNotice | unde
   };
 }
 
-export async function reasonStatus(ds: string): Promise<ReasoningStatus | null> {
+export async function reasonStatus(ds: string, retry?: PollRetry): Promise<ReasoningStatus | null> {
   const body = await json<ReasoningStatus | { reasoning: null; head: number }>(
     `/$/reason/${enc(ds)}`,
+    { retry },
   );
   return body && 'profile' in body ? body : null;
 }
@@ -2308,7 +2435,12 @@ export type Branch = {
   broken?: boolean;
 };
 
-export type BranchList = { dataset: string; datasetId: string; branches: Branch[] };
+export type BranchList = {
+  dataset: string;
+  datasetId: string;
+  branches: Branch[];
+  uploadBranchIfMatch?: boolean;
+};
 
 /**
  * `GET /$/branches/{ds}`: `main` first, then by name.
@@ -2547,9 +2679,14 @@ export type GeoStatus = {
  * `GET /$/geo/{ds}`: the spatial index status, or null when the index is disabled for
  * the dataset. Throws an ApiError with status 501 on servers built without GeoSPARQL.
  */
-export async function geoStatus(ds: string, signal?: AbortSignal): Promise<GeoStatus | null> {
+export async function geoStatus(
+  ds: string,
+  signal?: AbortSignal,
+  retry?: PollRetry,
+): Promise<GeoStatus | null> {
   const body = await json<GeoStatus | { enabled: false }>(`/$/geo/${enc(ds)}`, {
     signal,
+    retry,
     cache: 'no-store',
   });
   return body && body.enabled ? body : null;
@@ -2662,9 +2799,14 @@ export type TextStatus = {
  * `GET /$/text/{ds}`: the index status, or null when full-text search is disabled for
  * the dataset. Throws an ApiError with status 501 on servers built without it.
  */
-export async function textStatus(ds: string, signal?: AbortSignal): Promise<TextStatus | null> {
+export async function textStatus(
+  ds: string,
+  signal?: AbortSignal,
+  retry?: PollRetry,
+): Promise<TextStatus | null> {
   const body = await json<TextStatus | { enabled: false }>(`/$/text/${enc(ds)}`, {
     signal,
+    retry,
     cache: 'no-store',
   });
   return body && body.enabled ? body : null;
@@ -2874,8 +3016,8 @@ const vectorPath = (ds: string, name?: string) =>
  * The vector indexes and packed predicates of a dataset. Servers that predate vector
  * indexes answer 404.
  */
-export const vectorStatus = (ds: string, signal?: AbortSignal) =>
-  json<VectorStatus>(vectorPath(ds), { signal, cache: 'no-store' });
+export const vectorStatus = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
+  json<VectorStatus>(vectorPath(ds), { signal, retry, cache: 'no-store' });
 
 /** Create or replace an index. Its build is the returned task, and `409` means another index has the predicate. */
 export const putVectorIndex = (ds: string, name: string, config: VectorIndexConfig) =>
@@ -3362,9 +3504,11 @@ export const removeWriteValidation = (ds: string) =>
 export async function writeValidation(
   ds: string,
   signal?: AbortSignal,
+  retry?: PollRetry,
 ): Promise<WriteValidation | null> {
   const body = await json<WriteValidation | { config: null }>(`/$/validation/${enc(ds)}`, {
     signal,
+    retry,
     cache: 'no-store',
   });
   return body && body.config ? (body as WriteValidation) : null;
@@ -3823,7 +3967,7 @@ export type StoredVersion = {
 export type StoredQuery = Omit<StoredDefinition, 'query'> & {
   query?: string;
   name: string;
-  kind?: QueryType;
+  kind?: QueryType | 'UPDATE';
   mcp: boolean;
   version: StoredVersion;
 };
@@ -3862,26 +4006,7 @@ export async function runStoredQuery(
   values: Record<string, string>,
   opts: QueryOptions = {},
 ): Promise<SparklesResult> {
-  const res = await request(
-    `/${enc(ds)}/queries/${enc(name)}${queryParams({ execution: 'eager', ...opts })}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: SPARKLES_JSON,
-      },
-      body: new URLSearchParams(values).toString(),
-      signal: opts.signal,
-    },
-  );
-  const body = (await res.json()) as SparklesResult;
-  const inferences = parseInferencesHeader(res.headers.get('Sparkles-Inferences'));
-  if (inferences) body.inferences = inferences;
-  const derivation = parseReasoningHeader(res.headers.get('Sparkles-Reasoning'));
-  if (derivation) body.derivation = derivation;
-  const at = atInfo(res.headers);
-  if (at) body.at = at;
-  return normalizeResult(body);
+  return (await queryWithReplay(ds, { name, values }, opts)).result;
 }
 
 // --- vector index projections (U11 Phase 3) ------------------------------------

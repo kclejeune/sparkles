@@ -8,6 +8,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { expectNoSidewaysScroll } from '../phone';
 import {
+  expectKeyboardRing,
   exploreUrl,
   lensesMenu,
   validationBadges as badgesOf,
@@ -88,6 +89,14 @@ test('A10: the people without names have one violation each', async ({ page }) =
   await expect(page.getByRole('button', { name: /p3, 1 violation/ })).toBeVisible();
 });
 
+test('tabbing between graph validation badges shows keyboard focus', async ({ page }) => {
+  await open(page);
+  const badges = page.locator('.wrap .vbadge');
+  await badges.first().press('Tab');
+  await expectKeyboardRing(badges.nth(1));
+  await expect(badges.first()).toHaveCSS('outline-style', 'none');
+});
+
 test('A12: Show triples marks the person, the email edge and the literal', async ({ page }) => {
   await open(page);
   await page.getByRole('button', { name: /p4, 1 violation/ }).click();
@@ -112,7 +121,7 @@ test('keys: Shift+V moves to the next node with a result and V opens it', async 
   await expect(page.getByRole('dialog', { name: /Validation results of/ })).toBeVisible();
 });
 
-test('review: an edit while a preview runs keeps Run disabled', async ({ page }) => {
+test('review: an edit while a preview runs keeps Apply disabled', async ({ page }) => {
   await open(page);
   await page.getByRole('button', { name: /p3, 1 violation/ }).click();
   const panel = page.getByRole('dialog', { name: /Validation results of/ });
@@ -122,7 +131,7 @@ test('review: an edit while a preview runs keeps Run disabled', async ({ page })
   await editor.fill(text.replace('?value .', '"Cy" .'));
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));
-  await page.route('**/quality/update?dryRun=true*', async (route) => {
+  await page.route('**/quality/update?changes=20', async (route) => {
     await held;
     await route.continue();
   });
@@ -137,9 +146,9 @@ test('review: an edit while a preview runs keeps Run disabled', async ({ page })
   );
   release();
   await expect(panel).toContainText('The update would commit.');
-  await expect(panel.getByRole('button', { name: 'Run' })).toBeDisabled();
+  await expect(panel.getByRole('button', { name: 'Apply to quality / main' })).toBeDisabled();
   await expect(panel).toContainText('The text changed since the preview.');
-  await page.unroute('**/quality/update?dryRun=true*');
+  await page.unroute('**/quality/update?changes=20');
 });
 
 test('review: closing a playing history does not leave the overlay paused', async ({ page }) => {
@@ -168,7 +177,8 @@ test('merge review: a node the path finder draws is validated too', async ({ pag
     .poll(async () => (await badgesOf(page))[`<${EX}p5>`], { timeout: 15_000 })
     .toBe('✕1');
   // its results open, and Show triples marks it
-  await page.getByRole('button', { name: /Eve, 1 violation/ }).click();
+  // The legend can cover this badge after layout.
+  await page.getByRole('button', { name: /Eve, 1 violation/ }).press('Enter');
   const panel = page.getByRole('dialog', { name: /Validation results of/ });
   await panel.getByRole('button', { name: 'Show triples' }).click();
   await expect(page.locator('.wrap[data-vmarked]')).toHaveAttribute('data-vmarked', '1');
@@ -267,7 +277,7 @@ test('A11: a suggested fix is previewed, run, and its badge goes away', async ({
   await expect(panel).toContainText('The update would commit.');
   await expect(panel).toContainText('The guard would resolve this result.');
   await expect(panel).toContainText('1 added, 0 removed.');
-  await panel.getByRole('button', { name: 'Run' }).click();
+  await panel.getByRole('button', { name: 'Apply to quality / main' }).click();
   await expect.poll(async () => (await badgesOf(page))[`<${EX}p2>`]).toBeUndefined();
   expect((await badgesOf(page))[`<${EX}p3>`]).toBe('✕1');
 });

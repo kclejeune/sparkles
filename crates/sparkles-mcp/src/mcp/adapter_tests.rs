@@ -1,4 +1,5 @@
 use super::*;
+use crate::mcp::STDIO_EOF_DRAIN_TIMEOUT;
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]

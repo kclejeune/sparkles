@@ -1,5 +1,6 @@
 //! Shared write-time validation options, header constants, and 422 rejection formatting.
 
+use super::dry_run_ctx::{self, Mode};
 use super::*;
 use sparkles::guard::{ValidationSummary, WriteOptions};
 
@@ -17,6 +18,17 @@ pub fn write_options(
     params: &Params,
     headers: &HeaderMap,
     deadline: Option<Duration>,
+) -> ApiResult<WriteOptions> {
+    write_options_with_dry_run(st, params, headers, deadline, Mode::Optional)
+}
+
+/// Write options for a representation that can require a dry run.
+pub fn write_options_with_dry_run(
+    st: &AppState,
+    params: &Params,
+    headers: &HeaderMap,
+    deadline: Option<Duration>,
+    dry_run: Mode,
 ) -> ApiResult<WriteOptions> {
     let bypass = params.get("validate").is_some_and(|v| v == "false")
         || headers
@@ -56,7 +68,7 @@ pub fn write_options(
         preview_as_new_branch: false,
         before_publish: None,
         graphs: None,
-        dry_run: super::dry_run_ctx::parse(st, params, headers)?,
+        dry_run: dry_run_ctx::parse_with_mode(st, params, headers, dry_run)?,
     })
 }
 

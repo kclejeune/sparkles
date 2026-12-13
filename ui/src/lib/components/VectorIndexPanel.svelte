@@ -12,7 +12,7 @@
   import { onBranch } from '$lib/branches';
   import { toasts } from '$lib/app.svelte';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative, fmtTime } from '$lib/format';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import { displayIri, sparqlIri, type PrefixMap } from '$lib/rdf';
   import { load as loadStored, save as saveStored } from '$lib/storage';
   import { LatestRun } from '$lib/supersede';
@@ -90,10 +90,10 @@
   let now = $state(Date.now());
   const runs = new LatestRun();
 
-  async function load() {
+  async function load(retry?: PollRetry) {
     const owns = runs.claim('vector');
     try {
-      const s = await api.vectorStatus(target);
+      const s = await api.vectorStatus(target, undefined, retry);
       if (!owns()) return;
       loaded = { kind: 'ok', status: s };
       error = null;

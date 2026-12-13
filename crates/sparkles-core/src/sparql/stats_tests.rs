@@ -223,6 +223,7 @@ fn statistics_queries() -> Vec<String> {
             "{head} WHERE {{ GRAPH <urn:x-arq:UnionGraph> {pattern}}} }}{tail}"
         ));
     }
+    out.push("SELECT ?g (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g".into());
     out
 }
 

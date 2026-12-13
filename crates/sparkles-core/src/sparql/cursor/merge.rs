@@ -612,8 +612,13 @@ pub(super) fn append(
         .resize(capacity_bytes(&held.table).saturating_add(
             capacity as u64 * table.width() as u64 * 8 + table.width() as u64 * 40 + 128,
         ))?;
+    // Reserve every column before changing any length. A failed append can
+    // then spill the intact prefix and process the pending batch exactly once.
+    for to in &mut held.table.cols {
+        to.try_reserve_exact(capacity - to.len())
+            .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+    }
     for (to, from) in held.table.cols.iter_mut().zip(&table.cols) {
-        to.reserve_exact(capacity - to.len());
         to.extend_from_slice(&from[rows.clone()]);
     }
     held.table.len = len;

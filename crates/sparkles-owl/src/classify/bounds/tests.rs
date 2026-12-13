@@ -416,6 +416,117 @@ fn corner(extra: &str) -> Vec<Axiom> {
 }
 
 #[test]
+fn refused_wide_scan_preserves_the_final_guard_budget() {
+    let input = ontology("SubClassOf(:P ObjectUnionOf(:Q :R))");
+    let triggers: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let start = ROW_WORK - 4096;
+    let scans = 2 * 3501;
+    let limits = Limits::default();
+    let run_guard = |try_scan: bool| {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(start),
+        };
+        if try_scan {
+            assert!(!s.spend_and_poll(scans).unwrap());
+            assert_eq!(s.work.get(), start);
+        }
+        assert!(
+            guarded::clauses(&triggers, guarded::Deep::Nested, &s)
+                .unwrap()
+                .is_some()
+        );
+        s.work.get()
+    };
+    let control = run_guard(false);
+    assert!(control > start);
+    assert_eq!(run_guard(true), control);
+
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(ROW_WORK - scans),
+    };
+    assert!(s.spend_and_poll(scans).unwrap());
+    assert_eq!(s.work.get(), ROW_WORK);
+    assert!(!s.spend_and_poll(usize::MAX).unwrap());
+    assert_eq!(s.work.get(), ROW_WORK);
+    let stopped = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let s = Scratch {
+        limits: &stopped,
+        ..s
+    };
+    assert!(matches!(s.spend_and_poll(scans), Err(Error::Cancelled)));
+    assert_eq!(s.work.get(), ROW_WORK);
+}
+
+#[test]
+fn wide_open_rows_still_take_their_terminology_module_after_batches_decline() {
+    use std::fmt::Write;
+
+    // P, Sub and 63 distinct subclasses of P all imply S by case analysis.
+    // A disconnected bipartite graph takes the ontology past the large-input
+    // threshold without changing any of these implications.
+    let mut extra = String::new();
+    for i in 0..63 {
+        write!(extra, " SubClassOf(:Leaf{i} :P)").unwrap();
+    }
+    for i in 0..60 {
+        for j in 0..60 {
+            write!(extra, " SubClassOf(:Left{i} :Right{j})").unwrap();
+        }
+    }
+    let axioms = corner(&extra);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let (reference, whole) = classify(
+        &rows,
+        &Limits {
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        },
+    );
+    assert!(reference.complete && reference.consistent);
+    assert!(
+        reference
+            .taxonomy
+            .is_subclass(&class("Leaf62"), &class("S"))
+    );
+    assert!(!reference.taxonomy.is_subclass(&class("P"), &class("Q")));
+    // The rooted run passes its bound. The explicit attempt limit disables
+    // batch tableau and leaves the singleton Tier D run too little work.
+    for threads in [1, 4] {
+        work_limits();
+        let (out, sat) = classify(
+            &rows,
+            &Limits {
+                threads,
+                dl_work: Some(16),
+                dl_attempt_work: Some(1),
+                bounds: true,
+                ..Limits::default()
+            },
+        );
+        assert!(out.complete && out.consistent && out.stats.bounds_certified);
+        assert_eq!(out.stats.bounds_settled, 65);
+        assert!(out.stats.bounds_tableau > 0);
+        assert_eq!(lines(&out.taxonomy), lines(&reference.taxonomy));
+        assert_eq!(sat.realization(), whole.realization());
+        if threads == 1 {
+            let attempts = work_limits();
+            assert!(attempts.contains(&(true, false, 1)));
+            assert!(attempts.iter().all(|&(_, counts, n)| counts || n == 1));
+        }
+    }
+}
+
+#[test]
 fn open_classes_take_their_rows_from_the_module() {
     let axioms = corner("");
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
@@ -3252,6 +3363,53 @@ fn inverse_union_domain_does_not_overderive_disjunct() {
         !types.contains(&class("EventType")),
         "Jupiter must NOT spuriously realize EventType; got {types:?}"
     );
+}
+
+#[test]
+fn inverse_union_range_forces_jupiter_event_type() {
+    // In ORE 9577 the inverse of hasParticipant puts Jupiter at the range end
+    // of isaParticipantIn. Its range omits TopicType, which the domain allows.
+    // Omit the independent hadMissingThing route so only this range varies.
+    let body = "
+        ObjectPropertyAssertion(:wasEmittedByObject :LightFromJupiterObservedByPat :Jupiter)
+        InverseObjectProperties(:wasEmittedByObject :emittedTheWave)
+        SubObjectPropertyOf(:emittedTheWave :hasParticipant)
+        InverseObjectProperties(:isaParticipantIn :hasParticipant)
+        ObjectPropertyDomain(:hasParticipant ObjectUnionOf(
+            :Event :EventType :FunctionalProcess :TopicType))
+        SubClassOf(:EventType :InheritableType)
+        SubClassOf(:TopicType :InheritableType)
+        ClassAssertion(:NonEarthSolarPlanet :Jupiter)
+        SubClassOf(:NonEarthSolarPlanet :NonEarthPlanet)
+        SubClassOf(:NonEarthPlanet :Planet)
+        SubClassOf(:Planet :AstronomicalBody)
+        SubClassOf(:AstronomicalBody :WholeObject)
+        SubClassOf(:WholeObject :PhysicalObject)
+        DisjointClasses(:PhysicalObject :SituationProcessEventOrState)
+        SubClassOf(:Event :Situation-Localized)
+        SubClassOf(:Situation-Localized :SituationProcessEventOrState)
+        SubClassOf(:FunctionalProcess :SituationProcessEventOrState)
+    ";
+    let range = "ObjectPropertyRange(:isaParticipantIn ObjectUnionOf(
+        :Event :EventType :FunctionalProcess))";
+    for (extra, expect_event_type) in [("", false), (range, true)] {
+        let axioms = ontology(&format!("{body}\n{extra}"));
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (out, sat) = classify(&rows, &tight());
+        assert!(out.complete && out.consistent, "extra axiom {extra:?}");
+        let types = sat.realization().unwrap().types;
+        let (_, jupiter) = types
+            .iter()
+            .find(|(i, _)| i.as_str() == "urn:bounds:Jupiter")
+            .expect("missing Jupiter realization");
+        assert!(jupiter.contains(&class("InheritableType")), "{jupiter:?}");
+        assert!(!jupiter.contains(&class("TopicType")), "{jupiter:?}");
+        assert_eq!(
+            jupiter.contains(&class("EventType")),
+            expect_event_type,
+            "extra axiom {extra:?}, Jupiter types {jupiter:?}"
+        );
+    }
 }
 
 #[test]

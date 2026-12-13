@@ -667,6 +667,8 @@ pub struct Delta {
     /// the planner's statistics of the inserted quads, by predicate, kept up to date by
     /// each write ([`Delta::insert_quad`], [`Delta::remove_inserted`])
     predicates: pmap::PMap<u64, DeltaPredicate>,
+    // Keep the private statistics nodes admitted even if every public set is replaced.
+    session_hold: Option<Arc<crate::access::Reservation>>,
 }
 
 /// Statistics of the quads a delta inserted with one predicate: their number and the
@@ -679,6 +681,18 @@ pub struct DeltaPredicate {
 }
 
 impl Delta {
+    pub(crate) fn retain_session_mask(&mut self, hold: Arc<crate::access::Reservation>) {
+        for set in self
+            .ins
+            .iter_mut()
+            .chain(&mut self.del)
+            .chain(std::iter::once(&mut self.reifiers_ins))
+        {
+            set.session_hold = Some(hold.clone());
+        }
+        self.session_hold = Some(hold);
+    }
+
     /// Call `f` with each quad whose presence differs between the views that this delta
     /// and `other` give over one base generation, until `f` returns false, and say whether
     /// `f` saw them all. A quad differs when one delta inserts it and the other does not,
@@ -1282,6 +1296,7 @@ impl SharedOverlay {
                 del: Default::default(),
                 reifiers_ins: KeySet::new(),
                 predicates,
+                session_hold: None,
             },
             delta_bytes,
         }))
@@ -5959,6 +5974,16 @@ impl Store {
         let mut h = limit.read_limit().lock(hist)?;
         let limit = limit.narrowed(h.budget.capacity());
         let mut shared: Option<Arc<Snapshot>> = None;
+        // A prefix reader may legitimately stop before its bound. An exact
+        // snapshot cannot replay a cursor-readable but unproven transaction.
+        let require_commit = |owner: u32, through: u64| {
+            if through < seq {
+                return Err(Error::Corrupt(format!(
+                    "retained generation {owner} proves through commit {through}, requested {seq}"
+                )));
+            }
+            Ok(())
+        };
         let owner = loop {
             let Some(owner) = h.owner_with(seq, current, r.head, &limit)? else {
                 if self.starts_at(seq) {
@@ -5982,6 +6007,19 @@ impl Store {
                     break;
                 }
             }
+            // A cached state or completed flight may predate sealing or a
+            // loss of evidence. Recheck under history exclusion, with the
+            // snapshot's own charge held alongside the proof buffers.
+            let verify_reuse = |h: &crate::history::HistoryState, bytes: u64| {
+                let read = limit.read_limit().holding(bytes)?;
+                let through = branching::readonly::authenticate_retained_generation(
+                    self,
+                    &h.gens[&owner],
+                    &read,
+                    seq,
+                )?;
+                require_commit(owner, through)
+            };
             if let Some(i) = cached {
                 let generation_bytes =
                     if C::ACCOUNTS && !Arc::ptr_eq(&h.cache[i].snap.generation, &live.generation) {
@@ -5990,9 +6028,13 @@ impl Store {
                         0
                     };
                 limit.check(generation_bytes)?;
-                limit.check(
-                    generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES),
-                )?;
+                let bytes = generation_bytes.saturating_add(history_limited::SHARED_SNAPSHOT_BYTES);
+                limit.check(bytes)?;
+                // A completed flight may have populated this cache entry.
+                drop(shared.take());
+                if owner != current && limit.read_limit().options.require_retained_prefix() {
+                    verify_reuse(&h, bytes)?;
+                }
                 let e = h.cache.remove(i);
                 let snap = e.snap.clone();
                 h.cache.insert(0, e);
@@ -6006,11 +6048,19 @@ impl Store {
                     },
                 ));
             }
-            if let Some(snap) = shared.take() {
+            // A wait releases history exclusion. Never validate a different
+            // owner's completion with the proof for the newly selected one.
+            if let Some(snap) = shared.take().filter(|snap| {
+                snap.commit == seq && commit::generation_number(&snap.generation.name) == owner
+            }) {
                 // Another reader built the state, and the cache did not keep it. This
                 // reader holds the shared state as its own and is charged for all of it.
-                h.hits += 1;
-                drop(h);
+                let recheck =
+                    owner != current && limit.read_limit().options.require_retained_prefix();
+                if !recheck {
+                    h.hits += 1;
+                }
+                let history = recheck.then_some(h);
                 let delta_bytes = if C::ACCOUNTS {
                     history_limited::preparation_delta_bytes(&snap.delta)
                         .max(history_limited::SHARED_SNAPSHOT_BYTES)
@@ -6025,6 +6075,10 @@ impl Store {
                         0
                     };
                 read_limit.check(generation_bytes)?;
+                if let Some(mut history) = history {
+                    verify_reuse(&history, delta_bytes.saturating_add(generation_bytes))?;
+                    history.hits += 1;
+                }
                 return Ok((
                     snap,
                     r,
@@ -6074,8 +6128,9 @@ impl Store {
         // Snapshot/entry/path metadata remains live beside replay's owned buffers.
         let limit = limit.holding(16 << 10)?;
         let entry = h.gens[&owner].clone();
-        let generation =
-            self.history_generation_with(&mut h, owner, current, live, &entry, seq, &limit)?;
+        let (generation, through) =
+            self.history_generation_with_proven(&mut h, owner, current, live, &entry, seq, &limit)?;
+        require_commit(owner, through)?;
         let (limit, generation_bytes) =
             if C::ACCOUNTS && !Arc::ptr_eq(&generation, &live.generation) {
                 let retained = generation.retained_bytes_with(&limit)?;
@@ -6100,13 +6155,14 @@ impl Store {
         let took = t0.elapsed().as_nanos() as u64;
         let bytes = delta_bytes(&delta);
         let dvocab_len = generation.dvocab.len_with(&limit)?;
-        let mut snap = self
-            .snapshot_of(generation, seq)
-            .delta(delta)
-            .dvocab_len(dvocab_len)
-            .geo(self.historical_geo())
-            .historical(true)
-            .build();
+        #[cfg(test)]
+        self.failpoint("history-after-vocabulary-length");
+        let mut snap =
+            SnapshotBuilder::of_generation_with_len(self.shared(), generation, seq, dvocab_len)
+                .delta(delta)
+                .geo(self.historical_geo())
+                .historical(true)
+                .build();
         let charge = history_limited::SnapshotCharge {
             delta_bytes: delta_charge,
             generation_bytes,
@@ -6413,6 +6469,10 @@ impl Store {
             } else {
                 read_limit.lock(hist)?
             };
+            // A sealed proof stops at seq. Undoing a later cached state
+            // would read outside that prefix and can fail on an unrelated tail.
+            let prefix_only = !Arc::ptr_eq(&live.generation, generation)
+                && read_limit.options.require_retained_prefix();
             let mut nearest: Option<(u64, usize)> = None;
             for (i, c) in h.cache.iter().enumerate() {
                 if c.generation != owner {
@@ -6420,6 +6480,9 @@ impl Store {
                 }
                 if C::ACCOUNTS {
                     limit.check(0)?;
+                }
+                if prefix_only && c.seq > seq {
+                    continue;
                 }
                 let cost = c.end.offset.abs_diff(target.offset);
                 if cost < nearest.map_or(best.0, |(n, _)| n) && fits(&c.snap.delta) {
@@ -8230,15 +8293,17 @@ impl Store {
     }
 
     /// Add prefixes whose `prefix_filter` evaluation already ran outside
-    /// `metadata_publish_gate` and `publish_fence`.
+    /// `metadata_publish_gate` and `publish_fence`. Pass the load kind only
+    /// when a transactional source load deferred its protection check.
     pub(super) fn add_prefixes_pre_filtered(
         &self,
         p: &BTreeMap<String, String>,
         filter_eval: &PrefixFilterEval,
+        source_load_kind: Option<CommitKind>,
     ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let _fence = self.lock_branch_publish_fence()?;
-        self.add_prefixes_inner(p, filter_eval)
+        self.add_prefixes_inner(p, filter_eval, source_load_kind)
     }
 
     /// Internal counterpart for compaction's generation switch, where liveness is already
@@ -8249,13 +8314,14 @@ impl Store {
         filter_eval: &PrefixFilterEval,
     ) -> Result<()> {
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
-        self.add_prefixes_inner(p, filter_eval)
+        self.add_prefixes_inner(p, filter_eval, None)
     }
 
     fn add_prefixes_inner(
         &self,
         p: &BTreeMap<String, String>,
         filter_eval: &PrefixFilterEval,
+        source_load_kind: Option<CommitKind>,
     ) -> Result<()> {
         if p.is_empty() {
             if self.prefixes_poisoned.load(Ordering::Acquire) {
@@ -8270,6 +8336,15 @@ impl Store {
             next,
             skipped,
         } = self.prepare_added_prefixes_with_eval(p, &BTreeSet::new(), filter_eval)?;
+        // An otherwise unchanged load may repeat exact source bindings on a
+        // protected branch. Compare every declaration while the prefix locks
+        // still cover both admission and installation. A filtered or conflicting
+        // declaration can leave next empty without being an exact match.
+        if let Some(kind) = source_load_kind
+            && p.iter().any(|(name, iri)| cur.get(name) != Some(iri))
+        {
+            self.check_protected(kind)?;
+        }
         if let Some(next) = next {
             self.save_prefixes(&next)?;
             *cur = next;
@@ -9195,6 +9270,7 @@ impl Store {
             stamp: None,
             control: None,
             staged_prefixes: BTreeMap::new(),
+            source_prefixes_only: false,
         }
     }
 
@@ -9626,7 +9702,16 @@ impl Store {
             }
             return Err(self.classify_refusal_after_drain(is_source, error, o));
         }
-        let txn = txn.expect("the writer lock is taken before the commit");
+        let mut txn = txn.expect("the writer lock is taken before the commit");
+        // A reviewed write must finish all prefix work under the transaction's
+        // publication checks. Even add_prefixes(empty) rechecks branch liveness
+        // and could turn an earned receipt into a refusal after a deletion.
+        if o.stages_transactional_load_prefixes() {
+            txn.stage_prefixes(prefixes);
+            txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
+            return with_early_refusal(txn.commit_with_hook(hook), early)
+                .map_err(SparqlLoadError::Store);
+        }
         let r = with_early_refusal(txn.commit_with_hook(hook), early)
             .map_err(SparqlLoadError::Store)?;
         self.add_prefixes(prefixes)
@@ -10357,7 +10442,7 @@ impl Store {
             let _publish_gate = self
                 .check_publish_gated(o)
                 .map_err(SparqlLoadError::Store)?;
-            self.add_prefixes_pre_filtered(&combined, &filter_rejected)
+            self.add_prefixes_pre_filtered(&combined, &filter_rejected, None)
                 .map_err(SparqlLoadError::Store)?;
             return Ok((
                 parsed,
@@ -11856,6 +11941,9 @@ pub struct WriteTxn<'s> {
     control: Option<control_store::ControlTxn>,
     /// prefixes staged for joint persistence with this transaction's commit
     staged_prefixes: BTreeMap<String, String>,
+    /// Only load_transactional can defer protection to the live prefix check.
+    /// Explicitly staged metadata retains the normal check even with the opt-in.
+    source_prefixes_only: bool,
 }
 
 impl Drop for WriteTxn<'_> {
@@ -13371,7 +13459,9 @@ impl WriteTxn<'_> {
         }
         // a commit with a merge record (a merge, or a commit a merge replays) passes
         let as_new_branch = self.opts.preview_as_new_branch && self.opts.dry_run.is_some();
-        if (self.is_dirty() || self.force || !self.staged_prefixes.is_empty())
+        if (self.is_dirty()
+            || self.force
+            || (!self.source_prefixes_only && !self.staged_prefixes.is_empty()))
             && self.merge.is_none()
             && !as_new_branch
         {
@@ -13441,8 +13531,11 @@ impl WriteTxn<'_> {
                     let filter_rejected = self.store.evaluate_prefix_filter(&staged);
                     self.store.failpoint("before-publish-gate");
                     let _publish_gate = self.store.check_publish_gated(&self.opts)?;
-                    self.store
-                        .add_prefixes_pre_filtered(&staged, &filter_rejected)?;
+                    self.store.add_prefixes_pre_filtered(
+                        &staged,
+                        &filter_rejected,
+                        self.source_prefixes_only.then_some(self.kind),
+                    )?;
                 } else if self.opts.before_publish.is_some() {
                     self.store.failpoint("before-publish-gate");
                     let _publish_gate = self.store.check_publish_gated(&self.opts)?;
@@ -14252,7 +14345,7 @@ struct LeadFlight {
     key: (u32, u64),
     flight: Arc<crate::history::Flight>,
     settled: bool,
-    /// the leader's reads refuse to wait for a lock
+    /// The leader must not wait for the flight table during cleanup.
     no_wait: bool,
 }
 
@@ -14278,7 +14371,7 @@ impl LeadFlight {
             key: (owner, seq),
             flight,
             settled: false,
-            no_wait: crate::budgeted::Control::no_wait(limit),
+            no_wait: limit.options.no_wait_on_settle(),
         })
     }
 
@@ -17705,6 +17798,7 @@ mod ordinary_sync_probe {
 #[cfg(test)]
 mod ordinary_sync_tests {
     use super::*;
+    use crate::io::RdfFormat;
     use std::rc::Rc;
 
     fn transaction<'a>(store: &'a Store, name: &str) -> Result<WriteTxn<'a>> {
@@ -18537,6 +18631,165 @@ mod ordinary_sync_tests {
             reopened.prefixes().get("blk").map(String::as_str),
             Some("http://example.org/blk/")
         );
+    }
+
+    #[test]
+    fn transactional_load_prefixes_require_explicit_opt_in_even_with_both_checks() {
+        use crate::guard::{Precondition, PublishHook, WriteOptions};
+
+        for opt_in in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(
+                dir.path(),
+                StoreOptions {
+                    bulk_threshold: u64::MAX,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            crate::sparql::update::update(
+                &store,
+                "INSERT DATA { <urn:seed> <urn:p> 1 }",
+                &Default::default(),
+            )
+            .unwrap();
+            let before = store.snapshot().commit;
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let filter = events.clone();
+            store.set_prefix_filter(Some(Arc::new(move |name| {
+                assert_eq!(name, "fresh");
+                filter.lock().unwrap().push("filter");
+                true
+            })));
+            let metadata = events.clone();
+            // An MCP queue write can have both checks without asking for staging.
+            let mut opts = WriteOptions {
+                precondition: Some(Precondition::new(|_| Ok(()))),
+                before_publish: Some(PublishHook::branch_metadata(move || {
+                    metadata.lock().unwrap().push("metadata");
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+            if opt_in {
+                opts.stage_transactional_load_prefixes();
+            }
+            let input = Source::from_bytes(
+                b"@prefix fresh: <urn:fresh:> . fresh:s fresh:p fresh:o .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            );
+            let receipt = store
+                .load_with(&[input], CommitKind::Update, &opts)
+                .unwrap();
+            assert_eq!(receipt.commit.seq, before + 1);
+            assert!(!receipt.commit.bulk);
+            assert_eq!(store.prefixes()["fresh"], "urn:fresh:");
+            let expected = if opt_in {
+                ["filter", "metadata"]
+            } else {
+                ["metadata", "filter"]
+            };
+            assert_eq!(events.lock().unwrap().as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn transactional_load_prefixes_do_not_exempt_explicit_staging_from_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        store.set_prefix("reviewed", "urn:reviewed:").unwrap();
+        let before = store.snapshot().commit;
+        store.set_branch_protected("main", true).unwrap();
+        let mut opts = crate::guard::WriteOptions::default();
+        opts.stage_transactional_load_prefixes();
+        let mut txn = store.write_with(CommitKind::Upload, opts);
+        txn.stage_prefixes(BTreeMap::from([(
+            "reviewed".into(),
+            "urn:reviewed:".into(),
+        )]));
+        assert_eq!(txn.commit().unwrap_err().code(), "branch-protected");
+        assert_eq!(store.snapshot().commit, before);
+        assert_eq!(store.prefixes()["reviewed"], "urn:reviewed:");
+    }
+
+    #[test]
+    fn transactional_load_prefixes_compare_live_bindings_at_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: u64::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:seed> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.set_prefix("reviewed", "urn:reviewed:").unwrap();
+        let before = store.snapshot().commit;
+        store.set_branch_protected("main", true).unwrap();
+        // A prefix edit takes no RDF writer lock. Change an exact match after
+        // parsing, before the publication checks run, without moving the head.
+        store.set_failpoint(
+            "before-publish-gate",
+            Some(Arc::new(|s| {
+                s.set_prefix("reviewed", "urn:other:").unwrap();
+            })),
+        );
+        let mut opts = crate::guard::WriteOptions::default();
+        opts.stage_transactional_load_prefixes();
+        let input = Source::from_bytes(
+            b"@prefix reviewed: <urn:reviewed:> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        );
+        let error = store
+            .load_with(&[input], CommitKind::Upload, &opts)
+            .unwrap_err();
+        assert_eq!(error.code(), "branch-protected");
+        assert_eq!(store.prefixes()["reviewed"], "urn:other:");
+        assert_eq!(store.snapshot().commit, before);
+    }
+
+    #[test]
+    fn transactional_load_prefixes_preflight_before_publishing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: u64::MAX,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:seed> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let before = store.snapshot().commit;
+        let mut opts = crate::guard::WriteOptions::default();
+        opts.stage_transactional_load_prefixes();
+        let input = Source::from_bytes(
+            b"@prefix fresh: <urn:fresh:> . fresh:s fresh:p fresh:o .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        );
+        std::fs::create_dir(dir.path().join("prefixes.tmp")).unwrap();
+        assert!(matches!(
+            store.load_with(&[input], CommitKind::Upload, &opts),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(store.snapshot().commit, before);
+        assert_eq!(store.snapshot().len(), 1);
+        assert!(!store.prefixes().contains_key("fresh"));
+        assert!(!dir.path().join(STAGED_PREFIXES_FILE).exists());
     }
 
     #[test]

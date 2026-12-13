@@ -1,5 +1,6 @@
 // Global UI state (Svelte 5 runes in a module).
 import * as api from './api';
+import type { PollRetry } from './poll';
 import type { TabQuestion } from './ask';
 import { WELL_KNOWN, type PrefixMap } from './rdf';
 import { loadRaw, saveRaw } from './storage';
@@ -53,11 +54,17 @@ class AppState {
   }
 
   #datasetsJson = '';
+  #datasetRequest = 0;
+  #latestDatasetList = 0;
 
   /** Loads the dataset list; true when it changed since the last load. */
-  async refreshDatasets(): Promise<boolean> {
+  async refreshDatasets(retry?: PollRetry): Promise<boolean> {
+    const request = ++this.#datasetRequest;
     try {
-      const list = await api.listDatasets();
+      const list = await api.listDatasets(retry);
+      // An older snapshot can arrive after the refresh that observed a new dataset.
+      if (request < this.#latestDatasetList) return false;
+      this.#latestDatasetList = request;
       const json = JSON.stringify(list);
       const changed = json !== this.#datasetsJson;
       this.#datasetsJson = json;
@@ -70,7 +77,7 @@ class AppState {
       }
       return changed;
     } catch (e) {
-      this.datasetsError = api.errorMessage(e);
+      if (request > this.#latestDatasetList) this.datasetsError = api.errorMessage(e);
       return false;
     } finally {
       this.datasetsLoaded = true;
@@ -103,12 +110,12 @@ class AppState {
     return this.vocab[ds];
   }
 
-  async ping() {
+  async ping(retry?: PollRetry) {
     const t0 = performance.now();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      await api.ping(ctrl.signal);
+      await api.ping(ctrl.signal, retry);
       this.online = true;
       this.lastPingMs = performance.now() - t0;
     } catch {
@@ -131,6 +138,7 @@ export type Toast = {
   detail?: string;
   /** The server's request id of a failed request, to look it up in the server log. */
   requestId?: string;
+  owner?: symbol;
 };
 
 class Toasts {
@@ -142,13 +150,17 @@ class Toasts {
     detail?: string,
     ttl = kind === 'error' ? 8000 : 3500,
     requestId?: string,
+    owner?: symbol,
   ) {
     const id = ++this.#seq;
-    this.items.push({ id, kind, text, detail, requestId });
+    this.items.push({ id, kind, text, detail, requestId, owner });
     setTimeout(() => this.dismiss(id), ttl);
   }
   dismiss(id: number) {
     this.items = this.items.filter((t) => t.id !== id);
+  }
+  dismissOwned(owner: symbol) {
+    this.items = this.items.filter((toast) => toast.owner !== owner);
   }
   error(text: string, e?: unknown) {
     const requestId = e instanceof api.ApiError ? e.requestId : undefined;

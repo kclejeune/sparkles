@@ -1571,7 +1571,7 @@ function handleOverlayShacl(res, ds, p) {
   );
   const targets = form.getAll('target').map((t) => t.replace(/^<|>$/g, ''));
   const results = overlayResults(ds, ds.store, targets) ?? [];
-  send(res, 200, { conforms: !results.length, results });
+  send(res, 200, { conforms: !results.length, results }, 'application/json', commitHeaders(ds));
 }
 
 /**
@@ -1588,8 +1588,41 @@ function ifMatchFails(req, ds) {
   return ok ? null : `If-Match: the dataset is at commit ${headCommit(ds).seq} now`;
 }
 
+const PREVIEW_UPDATE = 'application/vnd.sparkles.update-preview+json';
+const APPLY_UPDATE = 'application/vnd.sparkles.update-apply+json';
+
+function reviewedUpdate(req, res, ds, p, preview) {
+  let body;
+  try {
+    body = JSON.parse(p.get('__body').toString('utf8'));
+  } catch {
+    return fail(res, 400, 'Invalid update envelope');
+  }
+  const text = preview ? body?.previewUpdate : body?.applyUpdate;
+  if (
+    req.method !== 'POST' ||
+    typeof text !== 'string' ||
+    !text.trim() ||
+    Object.keys(body).length !== (preview ? 1 : 2) ||
+    ['query', 'update', 'at', 'dryRun'].some((key) => p.has(key))
+  )
+    return fail(res, 400, 'Invalid update envelope');
+  p.set('update', text);
+  if (preview) return handleDryRun(req, res, ds, p, true);
+  const tag = req.headers['if-match'];
+  if (
+    typeof body.datasetId !== 'string' ||
+    req.headers['if-none-match'] !== undefined ||
+    !/^W\/"[0-9a-f-]{36}:(0|[1-9]\d*):ttl"$/.test(tag)
+  )
+    return fail(res, 400, 'Expected one branch condition');
+  if (body.datasetId !== ds.id || ifMatchFails(req, ds))
+    return fail(res, 412, 'The reviewed revision changed', { code: 'precondition-failed' });
+  return handleUpdate(req, res, ds, p);
+}
+
 /** A dry run of an update (C15): the changes and the guard's summary, then rolled back. */
-function handleDryRun(req, res, ds, p) {
+function handleDryRun(req, res, ds, p, reviewed = false) {
   const update = p.get('update');
   if (!update) return fail(res, 400, 'Missing update parameter');
   const precondition = ifMatchFails(req, ds);
@@ -1641,11 +1674,18 @@ function handleDryRun(req, res, ds, p) {
   const body = {
     dryRun: true,
     dataset: ds.name,
+    datasetId: ds.id,
     committed: false,
     wouldCommit,
+    ...(rejected ? { error: 'The validation guard rejected this update' } : {}),
     outcome: rejected ? 'rejected' : wouldCommit ? 'commit' : 'no-change',
     head,
-    commit: { seq: wouldCommit ? head + 1 : head, inserted: added.length, deleted: removed.length },
+    commit: {
+      seq: wouldCommit ? head + 1 : head,
+      parent: wouldCommit ? head : headCommit(ds).parent,
+      inserted: added.length,
+      deleted: removed.length,
+    },
     ...(limit
       ? {
           changes: {
@@ -1658,7 +1698,12 @@ function handleDryRun(req, res, ds, p) {
       : {}),
     ...(validation ? { validation } : {}),
   };
-  send(res, rejected ? 422 : 200, body, 'application/json', { 'Sparkles-Dry-Run': 'true' });
+  send(res, rejected ? 422 : 200, body, 'application/json', {
+    ...commitHeaders(ds, head),
+    'Sparkles-Dry-Run': 'true',
+    'Sparkles-Dry-Run-Outcome': body.outcome,
+    ...(reviewed ? { 'Accept-Post': APPLY_UPDATE } : {}),
+  });
 }
 
 /** The `Sparkles-Commit-Message` of a request, decoded from `utf-8''` percent-encoding. */
@@ -1800,8 +1845,10 @@ function tableToNTriples(text, sep, base, key) {
 }
 
 async function handleUpload(req, res, ds, url) {
-  const before = quadSet(ds);
   const body = await readBody(req);
+  const precondition = ifMatchFails(req, ds);
+  if (precondition) return fail(res, 412, precondition, { code: 'precondition-failed' });
+  const before = quadSet(ds);
   const parts = parseMultipart(body, req.headers['content-type'] ?? '');
   const graph = parts
     .find((x) => x.name === 'graph' && !x.filename)
@@ -3209,6 +3256,9 @@ const server = http.createServer(async (req, res) => {
       if (p.has('update')) return handleUpdate(req, res, ds, p);
       return handleQuery(req, res, ds, p);
     }
+    const media = p.get('__ct')?.split(';')[0].trim();
+    if (op === 'update' && (media === PREVIEW_UPDATE || media === APPLY_UPDATE))
+      return reviewedUpdate(req, res, ds, p, media === PREVIEW_UPDATE);
     if (op === 'update' && ['true', ''].includes(String(p.get('dryRun') ?? 'x')))
       return handleDryRun(req, res, ds, p);
     if (op === 'update') return handleUpdate(req, res, ds, p);

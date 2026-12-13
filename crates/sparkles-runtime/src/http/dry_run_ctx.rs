@@ -68,20 +68,51 @@ pub fn format(headers: &HeaderMap) -> Format {
     }
 }
 
-/// The dry run a write request asks for: `None` for a real write.
+/// Whether the request representation itself requires a preview.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Optional,
+    Required,
+}
+
+/// The dry run an ordinary write request asks for: `None` for a real write.
 pub fn parse(st: &AppState, params: &Params, headers: &HeaderMap) -> ApiResult<Option<DryRun>> {
-    let mut on = false;
+    parse_with_mode(st, params, headers, Mode::Optional)
+}
+
+pub(super) fn parse_with_mode(
+    st: &AppState,
+    params: &Params,
+    headers: &HeaderMap,
+    mode: Mode,
+) -> ApiResult<Option<DryRun>> {
+    let required = mode == Mode::Required;
+    let read_flag = |value: &str, name: &str| {
+        let enabled = flag(value, name)?;
+        if required && !enabled {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("{name} cannot disable a required dry run"),
+            ));
+        }
+        Ok(enabled)
+    };
+    let mut on = required;
     for v in params.all("dryRun") {
-        on |= flag(&v, "dryRun")?;
+        on |= read_flag(&v, "dryRun")?;
     }
-    if let Some(h) = headers.get(SPARKLES_DRY_RUN) {
+    for (index, h) in headers.get_all(SPARKLES_DRY_RUN).iter().enumerate() {
+        // Keep the first-header semantics of the legacy flag.
+        if index != 0 && !required {
+            break;
+        }
         let v = h.to_str().map_err(|_| {
             err(
                 StatusCode::BAD_REQUEST,
                 "Sparkles-Dry-Run must be true or false",
             )
         })?;
-        on |= flag(v, "Sparkles-Dry-Run")?;
+        on |= read_flag(v, "Sparkles-Dry-Run")?;
     }
     let entailments = params
         .get("entailments")

@@ -232,12 +232,13 @@
         report={unsatReport}
         {prefixes}
         onopen={openIri}
-        onjustify={(iri, role) => {
+        onjustify={(iri, role, opener) => {
           const finding = report!.findings.find(
             (f) =>
               f.check === 'unsatisfiable-class' && f.focus.type === 'uri' && f.focus.value === iri,
           );
           whyTarget = {
+            opener,
             kind: 'class',
             classIri: iri,
             commit: report!.commit,

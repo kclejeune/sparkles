@@ -39,6 +39,7 @@
     playNext,
     positions,
     refineTrack,
+    revealHandles,
     rangeOfView,
     seqOfSelector,
     selectorOf,
@@ -50,6 +51,7 @@
     viewOfRange,
     zoomView,
     type Axis,
+    type HistoryRefusal,
     type Range,
     type Track,
     type View,
@@ -63,6 +65,8 @@
     authors = undefined,
     fork = null,
     readable = undefined,
+    unavailable,
+    onrefresh,
     memory = false,
     at = $bindable(''),
     from = $bindable(''),
@@ -96,6 +100,9 @@
     fork?: number | null;
     /** The ranges a read can see, when `commits` is given. */
     readable?: Range[];
+    /** The current Query tab's history-gone response, independent of catalog loading. */
+    unavailable?: HistoryRefusal;
+    onrefresh?: () => void;
     /** The dataset is in memory, where past states are kept only for snapshots and retention. */
     memory?: boolean;
     /** The `at` selector of the right handle. */
@@ -142,7 +149,8 @@
   const DETAIL = 1000;
   const BUCKETS = 200;
 
-  let track = $state<Track>(buildTrack([]));
+  let catalog = $state<Track>(buildTrack([]));
+  const track = $derived(unavailable ? markGone(catalog, unavailable) : catalog);
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let truncated = $state(false);
@@ -257,7 +265,7 @@
     try {
       const fine = await fineStops(range);
       if (!owns()) return;
-      track = refineTrack(track, range, fine);
+      catalog = refineTrack(catalog, range, fine);
       view = viewOfRange(track, range);
       zoomed = true;
     } catch (e) {
@@ -266,7 +274,7 @@
   }
 
   function setTrack(t: Track) {
-    track = t;
+    catalog = t;
     view = zoomed ? clampView(view, t) : fullView(t);
     const r = seqOfSelector(t, at);
     rightSeq = r ?? numericSeq(at, t) ?? t.head;
@@ -313,6 +321,14 @@
     if (isCompare) {
       const l = seqOfSelector(track, f) ?? numericSeq(f, track);
       if (l != null && l !== leftSeq) leftSeq = l;
+    }
+    // The shared zoom window may still be centred on another tab.
+    const right = indexOf(track, rightSeq);
+    const left = isCompare && !against ? indexOf(track, leftSeq) : right;
+    const next = revealHandles(view, right, left);
+    if (next !== view) {
+      view = next;
+      zoomed = next.from !== 0 || next.to !== track.stops.length - 1;
     }
   });
 
@@ -379,6 +395,7 @@
   /** Write the selectors and tell the view. */
   function emit() {
     clearTimeout(timer);
+    timer = undefined;
     const nextAt = selectorOf(track, rightSeq);
     const nextFrom = compare && !against ? fromSelector(leftSeq) : '';
     at = nextAt;
@@ -403,17 +420,8 @@
       if (seq === leftSeq && !now) return;
       leftSeq = seq;
     }
-    ensureVisible(seq);
     if (now) emit();
     else emitSoon();
-  }
-
-  function ensureVisible(seq: number) {
-    const i = indexOf(track, seq);
-    if (i < 0 || (i >= view.from && i <= view.to)) return;
-    const w = view.to - view.from;
-    const from0 = Math.min(Math.max(0, i < view.from ? i : i - w), track.stops.length - 1 - w);
-    view = { from: from0, to: from0 + w };
   }
 
   function setCompare(on: boolean) {
@@ -441,9 +449,25 @@
     playing = on;
   }
 
+  onDestroy(() => clearTimeout(timer));
+
+  /** A pending drag has not written the bound selectors yet. */
+  export function previewing() {
+    return dragging !== null && timer !== undefined;
+  }
+
+  export function resetMotion() {
+    playing = false;
+    clearTimeout(timer);
+    timer = undefined;
+    drag = null;
+    dragging = null;
+  }
+
   /** The view refused a read: the handle returns to the last state that was read. */
-  export function reject(info?: { seq?: number; readable?: Range[] }) {
-    if (info?.seq != null) track = markGone(track, info.seq, info.readable);
+  export function reject(info?: HistoryRefusal) {
+    if (info?.seq != null || (info?.head != null && info.readable))
+      catalog = markGone(catalog, info);
     const open = (seq: number) => track.stops[indexOf(track, seq)]?.readable !== false;
     // a state that was never read (a link to a commit that is gone) gives way to the head
     const backRight = open(good.right) ? good.right : track.head;
@@ -826,7 +850,11 @@
       title="Reload commits"
       aria-label="Refresh"
       disabled={loading}
-      onclick={() => (given ? emit() : load().then(emit))}
+      onclick={() => {
+        onrefresh?.();
+        if (given) emit();
+        else void load().then(emit);
+      }}
     >
       {#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={13} />{/if}
     </button>

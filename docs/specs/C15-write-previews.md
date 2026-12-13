@@ -76,7 +76,8 @@ The report holds:
 
 ### 2.1 Asking for a dry run
 
-A write becomes a dry run when the request carries either of these:
+A write in its ordinary request representation becomes a dry run when the request
+carries either of these:
 
 * the parameter `dryRun=true`, in the query string, or in the form body of an update;
 * the header `Sparkles-Dry-Run: true`.
@@ -85,9 +86,25 @@ A write becomes a dry run when the request carries either of these:
 write. Any other value is a `400`. A misspelt value must not turn a preview into a real
 write, so it is refused instead of read as false. The header takes the same values.
 
-Every other parameter and header of the write applies unchanged: `timeout`, the query
-budgets of an update, `validate=false` with `Sparkles-Validate`, `validationLimit`,
-`Sparkles-Commit-Message`, `If-Match` and `If-None-Match`. `receipt=true` and the
+On `POST /{ds}/update`, the request media type
+`application/vnd.sparkles.update-preview+json` requires a dry run. Its body is a JSON
+object whose only member is `previewUpdate`, a nonblank string containing the whole
+SPARQL Update, including its prologue. The URI carries controls such as `branch` and
+`changes`. It must omit the operation selectors `update`, `query` and `previewUpdate`.
+The server rejects duplicate or unknown members and any false or invalid explicit
+dry-run flag. It requires dry-run write options before parsing and executing the
+update. The dataset root and the other write resources do not accept this representation.
+
+An older Sparkles update handler that does not support the media type gets no update
+text from this request. On an admitted writable dataset it answers `400` with
+`missing 'update' parameter`. A server that does not support the legacy dry-run flags
+can instead execute a raw or form update as an ordinary write. Clients that require a
+preview across mixed versions send the preview-only representation to the named update
+route and keep the caller's SPARQL out of the URI and legacy form fields.
+
+A preview keeps the write's timeout, query budgets, validation options and commit
+message. Graph Store writes and uploads evaluate `If-Match` and `If-None-Match`.
+`receipt=true` and the
 Sparkles media type in `Accept` make no difference, because a preview is always a
 receipt-shaped document.
 
@@ -152,7 +169,7 @@ The members are:
 
 | Member | Meaning |
 |---|---|
-| `dryRun` | Always `true`. A client that sent a dry run to a server without this feature gets an ordinary write response, which has no such member. |
+| `dryRun` | Always `true` on a preview. A server that ignores the legacy flags can send an ordinary write response without this member. An older Sparkles handler refuses the preview-only representation as described in §2.1. |
 | `committed` | Always `false`, so a client that reads receipts never takes a preview for a commit. |
 | `wouldCommit` | Whether the write would create a commit. A write with no net effect would not. |
 | `outcome` | `commit`, `no-change`, `precondition-failed`, `rejected` or `storage-refused` (§2.4). |
@@ -168,6 +185,10 @@ The members are:
 A write that the guard would reject, the quota would refuse or a precondition would stop
 still gets the whole preview. The real write stops at its first refusal, but a dry run
 evaluates every check, so a client learns all of the reasons at once.
+
+With `Accept: application/json`, the preview-only request representation returns this
+same document, with the status and markers in §2.4. Syntax, admission and execution
+errors that produce no preview keep their ordinary error bodies.
 
 On the bulk path the commit is not exact when the write also removes quads, as in a
 receipt ([CI §2.3](CI-commit-identity.md)). The per-graph counts then follow the same
@@ -201,6 +222,7 @@ cancelled request or a failed WAL, `501` for a guard that is missing.
 Every dry-run response carries:
 
 * `Sparkles-Dry-Run: true`;
+* `Sparkles-Dry-Run-Outcome` with the report's outcome;
 * `Sparkles-Commit` and `Sparkles-Dataset-Id`, naming the unchanged head;
 * `Sparkles-Validation`, when a guard ran, with the summary's values.
 
@@ -345,6 +367,7 @@ Because the dry run holds the writer lock as long as the write would, other writ
 for it as they would wait for the write. A head that changes after the dry run makes its
 preview stale. A client that wants the write to happen only if nothing changed in
 between sends the write with `If-Match` and the entity tag of the head the preview names.
+For SPARQL Update this requires the [reviewed representation](#reviewed-updates).
 
 ### 4.2 What a dry run leaves unchanged
 
@@ -573,11 +596,12 @@ writes one WAL insert record, and its receipt says `inserted: 1, deleted: 0`.
 
 ## 8. Rejected alternatives
 
-* **A separate preview endpoint** such as `/{ds}/update/preview`. It would fail safely on
-  a server that does not know it, which a parameter does not. But it would duplicate
-  every write route, its permission and its rate-limit class, and the Kubernetes
-  precedent and the Graph Store's fixed paths both favour a flag. The `dryRun` member of
-  the response lets a client confirm that the server understood the flag.
+* **A separate preview endpoint** such as `/{ds}/update/preview`. It would duplicate
+  the write route, its permission and its rate-limit class. The Kubernetes precedent
+  and the Graph Store's fixed paths favour a flag on existing writes. The preview-only
+  representation on the named SPARQL Update route binds the preview requirement to
+  the request that carries the update. A response marker identifies a preview after
+  execution, so it cannot guard a legacy request against a write.
 * **`Prefer: dry-run`** (RFC 7240). A preference may be ignored, and an ignored dry run
   is a real write.
 * **Holding the transaction for a later commit**, like a prepared transaction or
@@ -799,6 +823,36 @@ Bulk ShEx schema previews retain the committed schema for grandfather comparison
 Change detection reads batch IDs in their source dictionary before the rebuild's
 renumbering, so schema edits are checked in both previews and actual bulk commits.
 
+### Reviewed updates
+
+The [conditional Apply request](../API.md#reviewed-updates-and-uploads) on
+`POST /{ds}/update` carries the reviewed update and owner UUID in a closed JSON
+object. The preview-only representation advertises it in `Accept-Post`. Apply
+requires one canonical branch tag for the preview's head and refuses dry-run
+controls. Raw, form and stored updates keep their existing behavior.
+
+The writer compares the owner, serving branch and head with the transaction base.
+A conditional upload retains the dataset target of its existing tag check.
+Both paths check the requested branch name under the metadata gate through
+publication. A named write with this check takes the existing individual commit
+path when group commit is enabled. A renamed branch can keep its UUID and head,
+and a replacement can inherit the same head, so both checks matter.
+Successful responses retain the verified name and serving store identity even
+if a rename or deletion takes effect before the handler assembles the receipt.
+
+For Apply with a single `LOAD` and for uploads with `If-Match`, transactional
+loads stage the parsed prefixes on the write transaction. The existing
+publication checks cover prefix-only changes too. Even an empty prefix map
+skips the separate post-commit update that could report a missing branch after
+the write succeeded. The Rust method `WriteOptions::stage_transactional_load_prefixes`
+opts into this behavior. It is hidden from generated documentation but remains
+callable by external crates. Combining a precondition with a publication hook
+alone leaves the usual load behavior unchanged.
+
+The server holds no transaction between requests. The client keeps the exact
+reviewed text. The condition does not freeze external inputs or configuration
+changes that leave the RDF head unchanged.
+
 ### Scope changes
 
 **Interactive multi-request HTTP transactions.** The non-goal in §1 and the rejected alternative in §8 left Sparkles with one request per transaction and no held transaction. Interactive multi-request transactions over HTTP are now planned under [ROADMAP](../ROADMAP.md) item 465 in this spec's Roadmap follow-ups. A dry run stays a preview and is not a held transaction.
@@ -817,8 +871,9 @@ renumbering, so schema edits are checked in both previews and actual bulk commit
   runs (`http/dry_run_tests.rs`, `read_only_servers_refuse_dry_runs`), and a bulk dry
   run builds a whole candidate generation before discarding it.
 * **CLI.** Extend local dry runs to `load`, `patch` and `infer`, using
-  `WriteOptions::dry_run` and the appropriate report for each command. Remote
-  previews need a capability and admission design before the CLI sends a request.
+  `WriteOptions::dry_run` and the appropriate report for each command. The remote CLI
+  can use the named update route's preview-only representation for remote SPARQL
+  Update once it supports sending that request.
   `infer --dry-run`
   reports the inferred quads that would be added and removed, from the reasoner's
   incremental maintenance, without committing them.
@@ -826,10 +881,9 @@ renumbering, so schema edits are checked in both previews and actual bulk commit
   update with `dryRun=true&changes=200` and shows the preview panel: per-graph counts,
   the first changes as a diff table, the validation summary with a link to the rejected
   write report, and Commit and Cancel. Commit sends the same update with `If-Match` set
-  to the preview's commit, so a write that landed in between turns the commit into a
-  `412` and asks for a new preview. Graph Store writes already take `If-Match`;
-  `POST /{ds}/update` does not, and gains it here with the same meaning. The Graph Store upload dialog and the patch upload
-  get the same panel.
+  to the preview's head, so a write that landed in between returns `412` and requires
+  a new preview. General conditional Update support beyond the reviewed representation
+  remains open. The Graph Store upload dialog and the patch upload get the same panel.
 * **Read-only servers.** A dry run on a `--read-only` server stays refused by default,
   since the guard and quota checks read state that a read-only server may not keep
   current. `serve --read-only --allow-dry-runs` lets them through. The dry run takes

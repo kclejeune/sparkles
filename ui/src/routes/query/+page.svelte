@@ -5,13 +5,14 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { useCommands, useProvider } from '$lib/launcher.svelte';
+  import { launcher, useCommands, useProvider } from '$lib/launcher.svelte';
   import { askThread, useAskContext } from '$lib/ask-thread.svelte';
   import { branchProvider } from '$lib/palette.svelte';
   import { auth } from '$lib/auth.svelte';
   import { branchOption, branchParam, MAIN, onBranch, onBranchLabel } from '$lib/branches';
   import { receiptSummary } from '$lib/commits';
   import { diffGraphHref } from '$lib/diff-graph';
+  import type { TimeFailure } from '$lib/timeline';
   import { atLabel, normalizeAt, validAt } from '$lib/history';
   import {
     CHANGE_FILTERS,
@@ -26,12 +27,21 @@
     type Mark,
   } from '$lib/rowdiff';
   import { timeFailure } from '$lib/timeline';
+  import {
+    downloadFormats,
+    graphName,
+    graphRows as statementRows,
+    RAW_LIMIT,
+    resultPreview,
+    type Quad,
+  } from '$lib/query-result';
   import { EXAMPLES } from '$lib/examples';
   import { fmtCompact, fmtInt, fmtMs, formatSse } from '$lib/format';
   import { geoColumns } from '$lib/geo';
   import { locateEntities } from '$lib/locate';
   import { entityColumns, readAt } from '$lib/result-arcs';
   import { shortLabel, triplesToGraph, type Triple } from '$lib/graph';
+  import { queryEdge } from '$lib/large-edges';
   import { addMissingPrefixes, applyMissingPrefixes, queryKind, RDF_TYPE, termKey } from '$lib/rdf';
   import { formatEditor } from '$lib/fmt-edit';
   import { formatAny, lintAny, patternLocal, patternNow } from '$lib/fmt-wasm';
@@ -150,22 +160,31 @@
     branch: string | null;
     kind: string;
     result?: api.SparklesResult;
+    replay?: api.QueryReplay;
+    graphFilter?: string;
     /** In compare mode: the same query read at the left handle's commit. */
     base?: api.SparklesResult;
-    /** Where `base` was read, `ds@branch` and the past state, for the maps of removed rows. */
-    baseFrom?: { ds: string; at: string };
-    explain?: api.ExplainResult;
+    /** Each completed pair owns its server comparison, even while another read is pending. */
+    baseFrom?: { ds: string; at: string; against?: string; serverDiff?: ServerDiffState };
+    /** Explain can use a different target and settings from the rows that stay in this tab. */
+    explain?: api.ExplainResult &
+      Pick<api.QueryOptions, 'reasoning' | 'reasoningProfile'> & {
+        ds: string;
+        branch: string | null;
+      };
     updated?: { ms: number; result: api.UpdateResult | null };
     /**
      * The `reasoning=` the query ran with: `false` without inferences, `true` with the
      * materialized ones, a query-time mode, or none for the dataset's default.
      */
     reasoning?: api.Reasoning | null;
-    /** The `reasoningProfile=` the query ran with, for a download of its result. */
+    /** The `reasoningProfile=` the query ran with. */
     reasoningProfile?: api.QueryTimeProfile;
     error?: api.ApiError | Error;
     view: View;
     startedAt: number;
+    /** The running timer is independent of the start time of the displayed result. */
+    runningSince?: number;
     elapsed?: number;
     controller?: AbortController;
     diagnosis?: EmptyDiagnosis;
@@ -173,6 +192,12 @@
     query?: string;
     /** The `at=` selector the query ran with, for revision-pinned reasoning comparisons. */
     at?: string;
+    /** The selectors for the completed read or its retry after an error. */
+    selection?: TimeChange;
+    /** The target and selectors of the read that owns the running request. */
+    pendingRead?: { target: string; selection: TimeChange };
+    /** A background refusal, reported once when this outcome is selected. */
+    notice?: TimeFailure;
     /** The row limit (`send`) the query ran with, for pinned reasoning comparisons. */
     limit?: number;
     /** The text of an **Explain** outcome. */
@@ -326,7 +351,7 @@
         plan: o.explain!.plan,
         text: o.explainQuery!,
         executed: false,
-        header: `the head${o.branch ? ` on ${o.branch}` : ''}`,
+        header: `the head${o.explain!.branch ? ` on ${o.explain!.branch}` : ''}`,
       };
     if (ran)
       return {
@@ -452,14 +477,7 @@
     result: api.SparklesResult,
     elapsedMs: number,
   ) {
-    const rows =
-      result.queryType === 'ASK'
-        ? result.boolean
-          ? 1
-          : 0
-        : result.queryType === 'CONSTRUCT' || result.queryType === 'DESCRIBE'
-          ? (result.triples?.length ?? 0)
-          : (result.rows?.length ?? 0);
+    const rows = result.queryType === 'ASK' ? (result.boolean ? 1 : 0) : api.resultLength(result);
     const snap: ReasoningRunSnapshot = {
       mode: r === undefined ? '' : String(r),
       profile: p ?? '',
@@ -472,7 +490,16 @@
 
   async function compareAgainstOff() {
     const o = outcome;
-    if (!o?.result || !o.query || o.limit == null || kind === 'UPDATE' || comparingReasoning)
+    if (
+      o?.status !== 'done' ||
+      !o.result ||
+      !o.query ||
+      o.limit == null ||
+      o.view === 'explain' ||
+      o.reasoning === false ||
+      kind === 'UPDATE' ||
+      comparingReasoning
+    )
       return;
     const tabId = active.id;
     const compareTarget = onBranch(o.ds, o.branch);
@@ -493,7 +520,7 @@
         at: pinnedAt,
       });
       const elapsed = res.meta?.timing?.totalMs ?? performance.now() - t0;
-      if (outcomes[tabId] === o) {
+      if (outcomes[tabId]?.result === o.result) {
         recordReasoningSnapshot(
           {
             tabId,
@@ -532,18 +559,16 @@
 
   const qlSummary = $derived.by(() => {
     const o = outcome;
-    const activeReasoning = o ? o.reasoning : reasoningFor(ds);
+    const explaining = o?.view === 'explain';
+    const result = explaining ? undefined : o?.result;
+    const settings = explaining ? o.explain : o;
     return extractQlRewriteInfo({
-      explain: o?.explain ?? null,
-      plan: o?.result?.meta.plan ?? null,
-      derivation: o?.result?.derivation ?? null,
+      explain: explaining ? o.explain : undefined,
+      plan: result?.meta.plan,
+      derivation: result?.derivation,
       owlQl: queryReasoningConfig?.owlQl ?? null,
-      reasoning: activeReasoning,
-      profile:
-        o?.reasoningProfile ??
-        (queryTime && reasoningProfile
-          ? reasoningProfile
-          : (queryReasoningConfig?.profile ?? null)),
+      reasoning: settings?.reasoning,
+      profile: settings?.reasoningProfile ?? queryReasoningConfig?.profile,
     });
   });
   /** The run options that differ from their defaults, on the Options button. */
@@ -583,6 +608,8 @@
   /** Compare with the head of another branch instead of an earlier commit (`against`). */
   let timeAgainst = $state(urlParams.get('against') ?? '');
   let slider: TimeSlider | undefined = $state();
+  // A 410 can precede the catalog load or arrive with History hidden.
+  let unavailable = $state<Record<string, { target: string; failure: TimeFailure }>>({});
   let changeFilter = $state<ChangeFilter>('all');
   /** Focus is in the results, so Play waits. */
   let resultsFocused = $state(false);
@@ -765,15 +792,57 @@
     }
   }
 
+  type RunSource = 'editor' | 'saved';
+  const paletteSource = $derived(activeStored ? 'saved' : 'editor');
+  const savedKind = $derived(
+    activeStored?.kind ?? queryKind(activeStored?.query ?? '') ?? 'SELECT',
+  );
+  const mayWrite = (name: string) => auth.can(name, 'write');
+
+  function canRun(source: RunSource) {
+    // Explain has no controller or Cancel button. An explicit Run may supersede it.
+    if (!ds || (outcome?.status === 'running' && outcome.controller)) return false;
+    if (preparingCurrent) return false;
+    return source === 'saved'
+      ? !!activeStored && savedKind !== 'UPDATE'
+      : kind !== 'UPDATE' || mayWrite(ds);
+  }
+
+  function runCommand(source: RunSource) {
+    if (!canRun(source)) return;
+    if (source === 'saved') runSaved();
+    else void run('editor');
+  }
+
+  function runKey(e: KeyboardEvent, source: RunSource) {
+    if (e.key !== 'Enter' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (
+      e.repeat ||
+      e.altKey ||
+      e.shiftKey ||
+      (e.ctrlKey && e.metaKey) ||
+      (source === 'editor' && (isMac ? e.ctrlKey : e.metaKey)) ||
+      e.target !== document.activeElement ||
+      launcher.open ||
+      document.querySelector('dialog[open]')
+    )
+      return;
+    runCommand(source);
+  }
+
   function runSaved() {
     const d = activeStored;
-    if (!d) return;
+    // History also calls this while a read is in flight. A saved update must
+    // never fall through to the editor's /update request with the draft text.
+    if (!d || savedKind === 'UPDATE') return;
     const { values, missing } = runValues(d.parameters, forms[activeId] ?? {});
     if (missing.length) {
       toasts.push('error', 'Fill in the required parameters', missing.join(', '));
       return;
     }
-    void run({ name: d.name, kind: d.kind ?? 'SELECT', values });
+    void run({ name: d.name, kind: savedKind, values });
   }
 
   async function deleteSaved() {
@@ -1569,11 +1638,40 @@
     return Math.random().toString(36).slice(2, 10);
   }
 
+  // The page owns the selectors even when History is hidden. The slider owns
+  // only transient motion, which must not follow a tab switch or a rollback.
+  function restoreHistory(selection?: TimeChange) {
+    slider?.resetMotion();
+    if (!selection) return;
+    app.queryAt = selection.at;
+    compare = timeOpen && selection.compare;
+    timeFrom = compare ? selection.from : '';
+    timeAgainst = compare ? selection.against : '';
+  }
+
+  function reportRefusal(failure: TimeFailure) {
+    if (target && (failure.seq != null || (failure.head != null && failure.readable)))
+      unavailable[activeId] = { target, failure };
+    toasts.push('error', failure.title, failure.detail);
+  }
+
+  function selectTab(id: string) {
+    if (id === activeId) return;
+    activeId = id;
+    const o = outcomes[id];
+    const matches = o && (o.pendingRead?.target ?? onBranch(o.ds, o.branch)) === target;
+    restoreHistory(matches ? (o.pendingRead?.selection ?? o.selection) : undefined);
+    if (o?.notice) {
+      if (matches) reportRefusal(o.notice);
+      delete o.notice;
+    }
+  }
+
   function addTab(query = '', title?: string) {
     const n = tabs.length + 1;
     const t = { id: newId(), title: title ?? `Query ${n}`, query };
     tabs.push(t);
-    activeId = t.id;
+    selectTab(t.id);
     queueMicrotask(() => editor?.focus());
   }
 
@@ -1583,11 +1681,12 @@
     outcomes[id]?.controller?.abort();
     delete outcomes[id];
     delete lastShown[id];
+    delete unavailable[id];
     delete checks[id];
     editor?.forget(id);
     tabs.splice(i, 1);
     if (!tabs.length) tabs.push({ id: newId(), title: 'Query 1', query: DEFAULT_QUERY });
-    if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)].id;
+    if (activeId === id) selectTab(tabs[Math.min(i, tabs.length - 1)].id);
   }
 
   function setQuery(q: string) {
@@ -1656,20 +1755,47 @@
     return 'table';
   }
 
-  /**
-   * Format the editor's query, in the browser or through the server (the Format button and
-   * Shift+Alt+F).
-   * `quiet` (format on run) reports nothing: the run reports a syntax error itself.
-   */
-  async function formatQuery(quiet = false) {
+  // One editor serves all tabs. Even identical text in another tab or on another
+  // branch must not inherit a pending format or run.
+  const runContext = $derived({
+    tab: active,
+    target,
+    at: app.queryAt,
+    from: timeOpen && compare ? timeFrom : '',
+    against: timeOpen && compare ? timeAgainst : '',
+  });
+  type Draft = { context: typeof runContext; text: string };
+  const captureDraft = (): Draft => ({ context: runContext, text: active.query });
+  const isCurrentDraft = (draft: Draft) =>
+    draft.context === runContext && draft.text === active.query;
+  let preparing = $state.raw<Draft>();
+  const preparingCurrent = $derived(!!preparing && isCurrentDraft(preparing));
+  onDestroy(() => (preparing = undefined));
+
+  /** On Run, a formatting failure leaves the original draft eligible to run. */
+  async function formatQuery(pending?: Draft) {
     const ed = editor;
-    if (!ed || formatting || !ed.snapshot().text.trim()) return;
+    const draft = pending ?? captureDraft();
+    if (!ed || formatting || !draft.text.trim() || ed.snapshot().text !== draft.text) return;
+    const current = () =>
+      editor === ed && isCurrentDraft(draft) && (!pending || preparing === pending);
     formatting = true;
     try {
-      await formatEditor(ed, (req) => formatAny(req));
-      ed.showError(undefined);
+      await formatEditor(
+        {
+          snapshot: ed.snapshot,
+          replaceFormatted(text, cursor) {
+            if (!current()) return;
+            ed.replaceFormatted(text, cursor);
+            // Only this formatter's own edit can change what this action executes.
+            draft.text = text;
+          },
+        },
+        formatAny,
+      );
+      if (current()) ed.showError(undefined);
     } catch (e) {
-      if (quiet) return;
+      if (pending || !current()) return;
       if (e instanceof api.ApiError && e.status === 400 && e.code === 'syntax') {
         ed.showError(e.line, e.column);
         toasts.push(
@@ -1691,15 +1817,22 @@
 
   // Latest Run/Explain per tab: a superseded execution must not touch the tab's outcome.
   const runs = new LatestRun();
-  const claim = (tabId: string) => runs.claim(tabId);
+  function claim(tabId: string) {
+    if (preparing?.context.tab.id === tabId) preparing = undefined;
+    if (outcomes[tabId]?.notice) delete outcomes[tabId].notice;
+    return runs.claim(tabId);
+  }
 
   /** Add missing prefixes to the captured tab's text (only if the user has not edited it
    * in the meantime) and return the text to execute. */
   const withPrefixes = (tab: QTab, text: string, dsName: string) =>
     applyMissingPrefixes(tab, text, app.prefixes(dsName));
 
-  /** Run the editor's query, or (`stored`) a stored query with parameter values. */
-  async function run(stored?: { name: string; kind: string; values: Record<string, string> }) {
+  type StoredRun = { name: string; kind: api.QueryType; values: Record<string, string> };
+
+  async function run(source: 'editor' | 'history' | StoredRun) {
+    const stored = typeof source === 'object' ? source : undefined;
+    const write = source === 'editor' && kind === 'UPDATE';
     const tabId = activeId;
     const dsName = ds;
     if (!dsName) {
@@ -1708,24 +1841,26 @@
     }
     const dsBranch = branch;
     const dsTarget = onBranch(dsName, dsBranch);
-    // capture the tab and its text before awaiting: the user may switch tabs meanwhile
     const tab = active;
-    // running an answer after an edit tells the server the answer was edited (§5.5)
-    const a = tab.ask;
-    if (!stored && a?.askId && !a.feedback && tab.query !== a.original) {
-      a.feedback = 'edited';
-      void askApi.askFeedback(dsName, a.askId, 'edited').catch(() => {});
+    const draft = captureDraft();
+    const answer = tab.ask;
+    const edited = answer && draft.text !== answer.original;
+    if (!stored) {
+      // A cancelled preparation must not claim or abort an in-flight result.
+      preparing = draft;
+      try {
+        if (formatOnRun) await formatQuery(draft);
+        if (preparing !== draft || !isCurrentDraft(draft)) return;
+        await app.loadPrefixes(dsName);
+        if (write) await auth.ensure();
+        if (preparing !== draft || !isCurrentDraft(draft)) return;
+      } finally {
+        if (preparing === draft) preparing = undefined;
+      }
     }
-    // format first when asked to; on any failure the query runs as written
-    if (formatOnRun && !stored && tabId === activeId) await formatQuery(true);
-    const original = tab.query;
-    const owns = claim(tabId);
-    outcomes[tabId]?.controller?.abort();
-    await app.loadPrefixes(dsName);
-    if (!owns()) return;
-    const text = stored ? original : withPrefixes(tab, original, dsName);
-    if (tabId === activeId) editor?.showError(undefined);
+    const text = stored ? draft.text : withPrefixes(tab, draft.text, dsName);
     const k = stored?.kind ?? queryKind(text) ?? 'SELECT';
+    if (k === 'UPDATE' && (!write || !mayWrite(dsName))) return;
     let at: string | undefined;
     try {
       at = normalizeAt(app.queryAt) ?? undefined;
@@ -1750,9 +1885,52 @@
         return;
       }
     }
+    const owns = claim(tabId);
+    outcomes[tabId]?.controller?.abort();
+    editor?.showError(undefined);
+    // Running an edited answer tells the server the answer was edited (§5.5).
+    if (!stored && edited && answer?.askId && !answer.feedback) {
+      answer.feedback = 'edited';
+      void askApi.askFeedback(dsName, answer.askId, 'edited').catch(() => {});
+    }
     // while the slider moves, the last state stays on screen until the next one has arrived
     const shown = lastShown[tabId];
-    const keepShown = timeOpen && !!shown?.result && shown.ds === dsName ? shown : undefined;
+    const historyRead = timeOpen && k !== 'UPDATE';
+    const selection: TimeChange = {
+      at: draft.context.at,
+      from: compareOn && !against ? draft.context.from : '',
+      compare: compareOn,
+      against: compareOn ? against : '',
+    };
+    const keepShown =
+      timeOpen && shown?.result && shown.ds === dsName && (historyRead || shown.branch === dsBranch)
+        ? shown
+        : undefined;
+    const rollback = keepShown?.branch === dsBranch ? keepShown : undefined;
+    const showingHistory = () => timeOpen && tabId === activeId;
+    function restoreShown() {
+      if (keepShown) outcomes[tabId] = keepShown;
+      else delete outcomes[tabId];
+    }
+    // A newer handle can still be formatting or loading prefixes. Until it dispatches,
+    // the old read owns this tab, but must neither publish rows nor move the new handle.
+    function canFinish() {
+      if (!owns() || !tabs.includes(tab)) return false;
+      const selected = draft.context;
+      if (
+        k !== 'UPDATE' &&
+        tabId === activeId &&
+        (timeOpen || historyRead) &&
+        (selected.target !== runContext.target ||
+          selected.at !== runContext.at ||
+          selected.from !== runContext.from ||
+          selected.against !== runContext.against)
+      ) {
+        restoreShown();
+        return false;
+      }
+      return true;
+    }
     const controller = new AbortController();
     const prevView = outcomes[tabId]?.view;
     const prevKind = outcomes[tabId]?.result?.queryType;
@@ -1762,30 +1940,34 @@
     const reasoning = reasoningFor(dsName);
     const reasoningProfile = profileFor(reasoning);
     const runLimit = limit;
+    // Keep the completed read intact, including main's null branch and omitted
+    // reasoning settings. Only the pending request owns the timer and Cancel.
     outcomes[tabId] = {
+      ...(keepShown ?? {
+        ds: dsName,
+        branch: dsBranch,
+        kind: k,
+        startedAt: started,
+        reasoning,
+        reasoningProfile,
+      }),
       status: 'running',
-      ds: dsName,
-      branch: dsBranch,
-      kind: k,
+      selection: k === 'UPDATE' ? undefined : keepShown?.selection,
+      pendingRead: k === 'UPDATE' ? undefined : { target: dsTarget, selection },
+      runningSince: started,
       view: prevView ?? 'table',
-      startedAt: started,
       controller,
-      reasoning,
-      reasoningProfile,
-      ...(keepShown
-        ? { result: keepShown.result, base: keepShown.base, baseFrom: keepShown.baseFrom }
-        : {}),
     };
     try {
       if (k === 'UPDATE') {
         const result = await api.update(dsTarget, text, controller.signal);
         const ms = performance.now() - started;
-        delete lastShown[tabId];
         // the update was applied either way; only the outcome display is ownership-bound
         delete app.vocab[dsName];
         reasoningSnapshots = {};
         void app.refreshDatasets();
-        if (!owns()) return;
+        if (!canFinish()) return;
+        delete lastShown[tabId];
         outcomes[tabId] = {
           status: 'done',
           ds: dsName,
@@ -1816,15 +1998,13 @@
           signal: controller.signal,
         };
         const read = (o: api.QueryOptions, target = dsTarget) =>
-          stored
-            ? api.runStoredQuery(target, stored.name, stored.values, o)
-            : api.query(target, text, o);
+          api.queryWithReplay(target, stored ?? text, o);
         // the left side is an earlier commit, or the head of another branch
         // The table takes the server's default, which streams the plans that are faster
         // as cursors, so a streamed answer cut at the row limit has no total. A
         // comparison runs both reads eagerly, since it compares whole results or counts.
         const execution: api.QueryOptions['execution'] = compareOn ? 'eager' : 'server';
-        const [result, base] = await Promise.all([
+        const [{ result, replay }, earlier] = await Promise.all([
           read({ ...opts, execution }),
           compareOn
             ? against
@@ -1832,9 +2012,9 @@
               : read({ ...opts, execution, at: fromAt })
             : Promise.resolve(undefined),
         ]);
+        const base = earlier?.result;
         const elapsed = performance.now() - started;
-        if (!owns()) return;
-        if (timeOpen) slider?.accept();
+        if (!canFinish()) return;
         // Keep the user's chosen view only when re-running the same kind of query.
         const sameKind = prevKind === result.queryType;
         const keep =
@@ -1851,12 +2031,16 @@
           branch: dsBranch,
           kind: result.queryType,
           result,
+          replay,
           ...(base && base.queryType === result.queryType
             ? {
                 base,
                 baseFrom: against
-                  ? { ds: onBranch(dsName, against), at: '' }
-                  : { ds: dsTarget, at: readAt(base.at) || (fromAt ?? '') },
+                  ? { ds: onBranch(dsName, against), at: '', against }
+                  : {
+                      ds: dsTarget,
+                      at: resultState(base) ?? (readAt(base.at) || fromAt || 'head'),
+                    },
               }
             : {}),
           view: keep ? prevView! : defaultView(result),
@@ -1865,6 +2049,7 @@
           reasoning,
           reasoningProfile,
           query: stored ? undefined : text,
+          selection,
           at,
           limit: runLimit,
         };
@@ -1891,40 +2076,49 @@
           void diagnose(tabId, started, dsTarget, text, at, reasoning);
       }
     } catch (e) {
-      if (!owns()) return;
+      if (!canFinish()) return;
+      const current = tabId === activeId;
+      const previewing = current && slider?.previewing();
       if (e instanceof DOMException && e.name === 'AbortError') {
-        // a slider move that was superseded leaves the state that is on screen
-        if (keepShown) outcomes[tabId] = keepShown;
-        else delete outcomes[tabId];
+        restoreShown();
+        if (rollback && historyRead && current && !previewing) restoreHistory(rollback.selection);
         return;
       }
       // a state the server can no longer read: the handle goes back and the view keeps its state
-      const gone = timeOpen ? timeFailure(e) : null;
+      const gone = k !== 'UPDATE' && (historyRead || showingHistory()) ? timeFailure(e) : null;
       if (gone) {
-        toasts.push('error', gone.title, gone.detail);
-        slider?.reject({ seq: gone.seq, readable: gone.readable });
-        if (keepShown) {
-          outcomes[tabId] = keepShown;
+        // A drag that has not emitted yet owns the preview, not the failed read.
+        if (previewing) {
+          restoreShown();
           return;
         }
-        // nothing was on screen: read the state the handle went back to
-        if (!stored) {
-          delete outcomes[tabId];
-          queueMicrotask(() =>
-            onTimeChange({ at: app.queryAt, from: timeFrom, compare, against: timeAgainst }),
-          );
+        if (current) reportRefusal(gone);
+        if (rollback) {
+          restoreShown();
+          if (current) restoreHistory(rollback.selection);
+          else rollback.notice = gone;
+          return;
+        }
+        // A visible refused link can fall back to head when its branch has no result to restore.
+        if (showingHistory() && !stored && (selection.at || selection.compare)) {
+          const head = { at: '', from: '', compare: false, against: '' };
+          restoreShown();
+          restoreHistory(head);
+          onTimeChange(head);
           return;
         }
       }
-      // a read that failed for any other reason stops Play on the commit that failed
-      slider?.fail();
-      delete lastShown[tabId];
+      // A timeout owns the retry position, but cannot become a rollback position.
+      if (showingHistory()) slider?.fail();
+      if (!keepShown) delete lastShown[tabId];
       outcomes[tabId] = {
         status: 'error',
         ds: dsName,
         branch: dsBranch,
         kind: k,
         error: e as Error,
+        selection: k === 'UPDATE' ? undefined : selection,
+        notice: !current && gone ? gone : undefined,
         view: 'table',
         startedAt: started,
         query: stored ? undefined : text,
@@ -1963,10 +2157,17 @@
     const tabId = activeId;
     const dsName = ds;
     if (!dsName) return;
+    const dsBranch = branch;
     const tab = active;
     const original = tab.query;
     const owns = claim(tabId);
-    outcomes[tabId]?.controller?.abort();
+    const interrupted = outcomes[tabId];
+    if (interrupted?.controller) {
+      interrupted.controller.abort();
+      // Explain retains the rows, but the interrupted read no longer owns Cancel.
+      interrupted.controller = undefined;
+      interrupted.pendingRead = undefined;
+    }
     await app.loadPrefixes(dsName);
     if (!owns()) return;
     const text = withPrefixes(tab, original, dsName);
@@ -1979,35 +2180,35 @@
     // Keep a previous query result (its Table/Plan tabs stay usable), but not an update
     // confirmation or an error, which would otherwise take precedence over the plan.
     const prev = outcomes[tabId]?.result ? outcomes[tabId] : undefined;
-    const base = {
-      ...(prev ?? { ds: dsName, branch, kind: 'EXPLAIN', startedAt: started }),
+    const base: Outcome = {
+      ...(prev ?? { ds: dsName, branch: dsBranch, kind: 'EXPLAIN', startedAt: started }),
+      status: 'running',
+      runningSince: started,
+      view: 'explain',
+      controller: undefined,
       updated: undefined,
       error: undefined,
+      explain: undefined,
+      explainQuery: text,
     };
-    outcomes[tabId] = { ...base, status: 'running', view: 'explain' } as Outcome;
+    outcomes[tabId] = base;
     try {
       const reasoning = reasoningFor(dsName);
-      const reasoningProfile = profileFor(reasoning);
-      const ex = await api.explain(onBranch(dsName, branch), text, {
-        reasoning,
-        reasoningProfile,
-      });
+      const settings = { reasoning, reasoningProfile: profileFor(reasoning) };
+      const ex = await api.explain(onBranch(dsName, dsBranch), text, settings);
       if (!owns()) return;
       outcomes[tabId] = {
         ...base,
         status: 'done',
-        explain: ex,
-        reasoning,
-        reasoningProfile,
-        view: 'explain',
-        explainQuery: text,
-      } as Outcome;
+        runningSince: undefined,
+        explain: { ...ex, ...settings, ds: dsName, branch: dsBranch },
+      };
     } catch (e) {
       if (!owns()) return;
       outcomes[tabId] = {
         status: 'error',
         ds: dsName,
-        branch,
+        branch: dsBranch,
         kind: 'EXPLAIN',
         error: e as Error,
         view: 'explain',
@@ -2236,13 +2437,29 @@
     gCols = { s, p, o };
   }
 
-  /** The triples the Graph view draws, and in compare mode the change of each. */
-  const graphData = $derived.by((): { triples: Triple[]; marks?: Mark[] } => {
+  const statements = $derived.by(() => {
+    const r = outcome?.result;
+    if (!r?.triples && !r?.quads) return null;
+    return diffView && !isTooLarge(diffView) ? (diffView.rows as Quad[]) : statementRows(r);
+  });
+  const resultNoun = $derived(statements ? 'statement' : 'row');
+  const graphNames = $derived([...new Set(statements?.map((row) => graphName(row[3])))]);
+  /** The statements the Graph view draws, and in compare mode the change of each. */
+  const graphData = $derived.by((): { triples: Triple[] | Quad[]; marks?: Mark[] } => {
     const r = outcome?.result;
     if (!r) return { triples: [] };
     const d = diffView && !isTooLarge(diffView) ? diffView : null;
-    if (r.triples)
-      return d ? { triples: d.rows as Triple[], marks: d.marks } : { triples: r.triples };
+    if (statements) {
+      const filter = outcome?.graphFilter;
+      if (!filter || !graphNames.includes(filter)) return { triples: statements, marks: d?.marks };
+      const marks: Mark[] = [];
+      const triples = statements.filter((row, i) => {
+        if (graphName(row[3]) !== filter) return false;
+        if (d) marks.push(d.marks[i]);
+        return true;
+      });
+      return { triples, marks: d ? marks : undefined };
+    }
     if (r.queryType !== 'SELECT' || !r.vars || !r.rows) return { triples: [] };
     const si = r.vars.indexOf(gCols.s);
     const pi = r.vars.indexOf(gCols.p);
@@ -2299,25 +2516,21 @@
     if (!timeOpen || !o || o.status !== 'done' || !o.result) return '';
     const c = o.result.at?.commit ?? o.result.meta.commit;
     const label = c != null ? `Commit ${c}` : 'Head';
-    if (diffView && !isTooLarge(diffView)) return rowAnnouncement(label, diffView);
-    const n = o.result.rows?.length ?? o.result.triples?.length;
-    return n == null
-      ? label
-      : `${label}: ${n} ${o.result.triples ? 'triple' : 'row'}${n === 1 ? '' : 's'}`;
+    if (diffView && !isTooLarge(diffView)) return rowAnnouncement(label, diffView, resultNoun);
+    if (o.result.queryType === 'ASK') return label;
+    const n = api.resultLength(o.result);
+    return `${label}: ${n} ${resultNoun}${n === 1 ? '' : 's'}`;
   });
 
   // --- comparing on the server ---------------------------------------------------------
 
   type ServerDiffState = {
-    /** The run it compares, so that a newer run drops it. */
-    key: number;
     status: 'running' | 'done' | 'error';
     data?: api.SparqlDiff;
     error?: string;
   };
-  let serverDiff = $state<ServerDiffState | null>(null);
   const serverNow = $derived(
-    serverDiff && outcome && serverDiff.key === outcome.startedAt ? serverDiff : null,
+    comparing && outcome?.view !== 'explain' ? outcome?.baseFrom?.serverDiff : undefined,
   );
   const serverTable = $derived(
     serverNow?.status === 'done' && serverNow.data ? serverRows(serverNow.data) : null,
@@ -2328,26 +2541,36 @@
    */
   const needsServer = $derived.by(() => {
     const o = outcome;
-    if (!comparing || !o?.result || !o.base || !o.query || timeAgainst) return false;
+    if (!comparing || o?.result?.queryType !== 'SELECT' || !o.baseFrom?.at || !o.query)
+      return false;
     return !!diffView && isTooLarge(diffView);
   });
 
   async function compareOnServer() {
     const o = outcome;
-    if (!o?.query || !timeFrom) return;
-    const key = o.startedAt;
-    serverDiff = { key, status: 'running' };
+    if (
+      !needsServer ||
+      o?.status !== 'done' ||
+      o.view === 'explain' ||
+      !o.query ||
+      !o.result ||
+      !o.baseFrom ||
+      o.baseFrom.serverDiff?.status === 'running'
+    )
+      return;
+    // Never read the live handles here. Explain may have interrupted their read.
+    const pair = o.baseFrom;
+    pair.serverDiff = { status: 'running' };
     try {
       const data = await api.sparqlDiff(onBranch(o.ds, o.branch), {
         query: o.query,
-        from: normalizeAt(timeFrom) ?? timeFrom,
-        to: normalizeAt(app.queryAt) ?? undefined,
+        from: pair.at,
+        to: resultState(o.result) ?? o.at,
         reasoning: inferencesOf(o.reasoning),
       });
-      if (serverDiff?.key === key) serverDiff = { key, status: 'done', data };
+      pair.serverDiff = { status: 'done', data };
     } catch (e) {
-      if (serverDiff?.key === key)
-        serverDiff = { key, status: 'error', error: api.errorMessage(e) };
+      pair.serverDiff = { status: 'error', error: api.errorMessage(e) };
     }
   }
 
@@ -2355,12 +2578,22 @@
     void c;
     if (!ds || !active.query.trim() || kind === 'UPDATE') return;
     if (activeStored) runSaved();
-    else void run();
+    else void run('history');
   }
 
   /** History is pressed: the bar opens, or closes and drops the comparison. */
   function toggleTime() {
     if (timeOpen) {
+      // Hiding abandons an uncommitted drag. A refusal during that preview
+      // may already have restored the rows without moving the dragged handle.
+      if (
+        slider?.previewing() &&
+        outcome?.status === 'done' &&
+        outcome.ds === ds &&
+        outcome.branch === branch &&
+        outcome.selection
+      )
+        app.queryAt = outcome.selection.at;
       timeOpen = false;
       compare = false;
       timeFrom = '';
@@ -2548,11 +2781,7 @@
       };
     });
   });
-  const largeEdges = $derived(
-    choice.renderer === 'webgl'
-      ? graph.edges.map((e) => ({ key: e.id, source: e.source, target: e.target, size: 0.6 }))
-      : [],
-  );
+  const largeEdges = $derived(choice.renderer === 'webgl' ? graph.edges.map(queryEdge) : []);
   function graphColors(): Record<string, string> {
     const css = typeof document === 'undefined' ? null : getComputedStyle(document.documentElement);
     const v = (n: string, d: string) => css?.getPropertyValue(n).trim() || d;
@@ -2692,15 +2921,7 @@
     });
   });
   const largePathEdges: LEdge[] = $derived(
-    pathGraph && choice.renderer === 'webgl'
-      ? pathGraph.edges.map((e) => ({
-          key: e.id,
-          source: e.source,
-          target: e.target,
-          size: 0.6,
-          ...(e.paths ? { paths: e.paths } : {}),
-        }))
-      : largeEdges,
+    pathGraph && choice.renderer === 'webgl' ? pathGraph.edges.map(queryEdge) : largeEdges,
   );
   function fitPath(p: pf.FoundPath) {
     if (choice.renderer === 'webgl') largeView?.fitPath(p.n);
@@ -2794,52 +3015,31 @@
   const rawJson = $derived.by(() => {
     const r = outcome?.result;
     if (!r || outcome?.view !== 'raw') return '';
-    const cap = 500;
-    const trimmed = {
-      ...r,
-      rows: r.rows && r.rows.length > cap ? r.rows.slice(0, cap) : r.rows,
-      triples: r.triples && r.triples.length > cap ? r.triples.slice(0, cap) : r.triples,
-    };
-    return JSON.stringify(trimmed, null, 2);
+    return JSON.stringify(resultPreview(r), null, 2);
   });
 
-  const SELECT_DL = [
-    { label: 'CSV', accept: 'text/csv', ext: 'csv' },
-    { label: 'TSV', accept: 'text/tab-separated-values', ext: 'tsv' },
-    { label: 'JSON', accept: 'application/sparql-results+json', ext: 'srj' },
-    { label: 'XML', accept: 'application/sparql-results+xml', ext: 'srx' },
-  ];
-  const GRAPH_DL = [
-    { label: 'Turtle', accept: 'text/turtle', ext: 'ttl' },
-    { label: 'N-Triples', accept: 'application/n-triples', ext: 'nt' },
-    { label: 'JSON-LD', accept: 'application/ld+json', ext: 'jsonld' },
-    { label: 'RDF/XML', accept: 'application/rdf+xml', ext: 'rdf' },
-  ];
   let downloading = $state<string | null>(null);
 
-  async function download(fmt: { label: string; accept: string; ext: string }) {
-    const dsName = outcome?.ds ?? ds;
-    if (!dsName) return;
-    const dsBranch = outcome ? outcome.branch : branch;
-    downloading = fmt.label;
+  async function download(fmt?: { label: string; accept: string; ext: string }) {
+    const run = outcome;
+    if (!run?.result || (fmt && !run.replay)) return;
+    const title = active.title || 'results';
+    const label = fmt?.label ?? 'received JSON';
+    downloading = label;
     try {
-      // the result on screen is downloaded with the reasoning it ran with
-      const reasoning = outcome ? outcome.reasoning : reasoningFor(dsName);
-      const reasoningProfile = outcome ? outcome.reasoningProfile : profileFor(reasoning);
-      const blob = await api.queryRaw(onBranch(dsName, dsBranch), active.query, fmt.accept, {
-        reasoning: reasoning ?? undefined,
-        reasoningProfile,
-      });
+      const blob = fmt
+        ? await run.replay!.download(fmt.accept)
+        : new Blob([JSON.stringify(run.result)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${(active.title || 'results').replace(/[^\w.-]+/g, '_')}.${fmt.ext}`;
+      a.download = `${title.replace(/[^\w.-]+/g, '_')}.${fmt?.ext ?? 'json'}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      toasts.error(`Download as ${fmt.label} failed`, e);
+      toasts.error(`Download as ${label} failed`, e);
     } finally {
       downloading = null;
     }
@@ -2907,8 +3107,8 @@
       icon: 'play',
       shortcut: 'Mod+Enter',
       keywords: ['execute'],
-      active: () => !!ds && !!active.query.trim(),
-      run: () => (activeStored ? runSaved() : void run()),
+      active: () => canRun(paletteSource) && !!active.query.trim(),
+      run: () => runCommand(paletteSource),
     },
     {
       id: 'query.format',
@@ -3032,14 +3232,6 @@
         toggleTime();
         return;
       }
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        e.key === 'Enter' &&
-        !(e.target as HTMLElement)?.closest?.('.cm-editor')
-      ) {
-        e.preventDefault();
-        void run();
-      }
     };
     const onDoc = (e: MouseEvent) => {
       if (examplesOpen && !(e.target as HTMLElement).closest('.examples')) examplesOpen = false;
@@ -3051,7 +3243,7 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (fromUrl && kind !== 'UPDATE' && active.query.trim()) void run();
+    if (fromUrl && kind !== 'UPDATE' && active.query.trim()) void run('history');
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);
@@ -3092,7 +3284,7 @@
             class="qtab-btn"
             role="tab"
             aria-selected={t.id === activeId}
-            onclick={() => (activeId = t.id)}
+            onclick={() => selectTab(t.id)}
             ondblclick={() => (renaming = t.id)}
             title="Double-click to rename"
           >
@@ -3573,9 +3765,10 @@
         {:else}
           <button
             class="btn sm primary"
-            onclick={() => run()}
-            disabled={!ds || (kind === 'UPDATE' && !auth.can(ds, 'write'))}
-            title={kind === 'UPDATE' && ds && !auth.can(ds, 'write')
+            onclick={() => runCommand('editor')}
+            onkeydown={(e) => runKey(e, 'editor')}
+            disabled={!canRun('editor')}
+            title={kind === 'UPDATE' && ds && !mayWrite(ds)
               ? `Requires write access to /${ds}`
               : undefined}
           >
@@ -3615,16 +3808,23 @@
                   placeholder={placeholder(p.type)}
                   value={String(form[pname] ?? '')}
                   oninput={(e) => (form[pname] = e.currentTarget.value)}
-                  onkeydown={(e) => e.key === 'Enter' && runSaved()}
+                  onkeydown={(e) => runKey(e, 'saved')}
                 />
               {/if}
             </label>
           {/each}
+          {#if savedKind === 'UPDATE'}
+            <span class="small"
+              >Saved updates cannot run from this form. The editor runs its text without saved
+              parameters.</span
+            >
+          {/if}
           <span class="spacer"></span>
           <button
             class="btn sm primary"
-            onclick={runSaved}
-            disabled={outcome?.status === 'running'}
+            onclick={() => runCommand('saved')}
+            onkeydown={(e) => runKey(e, 'saved')}
+            disabled={!canRun('saved')}
             title="Run the stored version with these values (/{ds}/queries/{activeStored.name})"
           >
             <Icon name="play" size={12} /> Run saved query
@@ -3650,13 +3850,17 @@
       <TimeSlider
         bind:this={slider}
         ds={target}
+        unavailable={unavailable[activeId]?.target === target
+          ? unavailable[activeId].failure
+          : undefined}
+        onrefresh={() => delete unavailable[activeId]}
         bind:at={app.queryAt}
         bind:from={timeFrom}
         bind:against={timeAgainst}
         branches={(branchList ?? []).map((b) => b.name).filter((n) => n !== (branch || MAIN))}
         bind:compare
         memory={app.datasets.find((d) => d.name === ds)?.type === 'mem'}
-        busy={outcome?.status === 'running'}
+        busy={preparingCurrent || outcome?.status === 'running'}
         lastReadMs={outcome?.elapsed ?? 0}
         paused={resultsFocused}
         announcement={announce}
@@ -3698,7 +3902,7 @@
         docId={active.id}
         value={active.query}
         onchange={setQuery}
-        onrun={() => run()}
+        onrun={(e) => runKey(e, 'editor')}
         onformat={() => void formatQuery()}
         onpattern={() => void togglePattern('editor')}
         {completion}
@@ -3766,7 +3970,7 @@
     {#if showSummary && answer?.summary && !answer.global && outcome?.result}
       <AnswerSummary
         summary={answer.summary}
-        rows={outcome.result.rows?.length ?? outcome.result.triples?.length ?? 0}
+        rows={api.resultLength(outcome.result)}
         bind:collapsed={askPrefs.summaryCollapsed}
         {hoverRow}
         oncite={cite}
@@ -3785,7 +3989,7 @@
         <Icon name="query" size={22} />
         <p>Run a query to see results here.</p>
         <p class="faint">
-          {isMac ? '⌘' : 'Ctrl'}+Enter runs the query. Type a prefix like
+          {isMac ? '⌘' : 'Ctrl'}+Enter in the editor runs its text. Type a prefix like
           <span class="mono">foaf:</span> for completions; missing PREFIX lines are added for you.
         </p>
       </div>
@@ -3918,7 +4122,7 @@
             <button
               type="button"
               class="btn xs ghost"
-              disabled={comparingReasoning}
+              disabled={outcome.status !== 'done' || comparingReasoning}
               onclick={() => void compareAgainstOff()}
               title="Run this query with reasoning=false to compare row count and latency"
               data-testid="compare-off-btn"
@@ -3955,7 +4159,9 @@
           {/if}
           {#if outcome.status === 'running'}
             <span class="row faint"
-              ><span class="spinner"></span> Running {fmtMs(now - outcome.startedAt)}</span
+              ><span class="spinner"></span> Running {fmtMs(
+                now - (outcome.runningSince ?? outcome.startedAt),
+              )}</span
             >
           {:else if timing && outcome.view !== 'explain'}
             <div class="timing" title="Server-side timing">
@@ -4002,14 +4208,14 @@
           <div class="notice">
             <Icon name="info" size={14} />
             Showing the first {fmtInt(m.sentRows)} results. The server streamed the answer and stopped
-            at the row limit, so there may be more and the total is unknown. Raise the row limit or download
-            the full result from Raw.
+            at the row limit, so there may be more and the total is unknown. Raise the row limit to see
+            more.
           </div>
         {:else if m.totalRows != null && m.sentRows < m.totalRows}
           <div class="notice">
             <Icon name="info" size={14} />
             Showing the first {fmtInt(m.sentRows)} of {fmtInt(m.totalRows)} results. Raise the row limit
-            or download the full result from Raw.
+            to see more.
           </div>
         {/if}
       {/if}
@@ -4033,13 +4239,14 @@
             <Icon name="info" size={14} />
             {#if diffView.cut}
               <span
-                >The results were truncated ({rowCount(diffView.left)} rows before, {rowCount(
-                  diffView.right,
-                )} after), so only the counts are compared and the later state is shown.</span
+                >The results were truncated ({rowCount(diffView.left)}
+                {resultNoun}s before, {rowCount(diffView.right)} after), so only the counts are compared
+                and the later state is shown.</span
               >
             {:else}
               <span
-                >More than {fmtInt(ROW_DIFF_LIMIT)} rows on one side ({fmtInt(diffView.left)} before,
+                >More than {fmtInt(ROW_DIFF_LIMIT)}
+                {resultNoun}s on one side ({fmtInt(diffView.left)} before,
                 {fmtInt(diffView.right)} after), too many to compare in the browser, so the later state
                 is shown.</span
               >
@@ -4065,9 +4272,10 @@
               </button>
             {/each}
             <span class="faint small">
-              {outcome.result?.triples ? 'triples' : 'rows'} added (<span class="plus">+</span>) or
-              removed (<span class="minus">−</span>) {timeAgainst
-                ? `against the head of ${timeAgainst}`
+              {resultNoun}s added (<span class="plus">+</span>) or removed (<span class="minus"
+                >−</span
+              >) {outcome.baseFrom?.against
+                ? `against the head of ${outcome.baseFrom.against}`
                 : 'since the earlier commit'}
             </span>
           {/if}
@@ -4195,7 +4403,7 @@
               </div>
               <div class="explain-plan">
                 <ExplainedPlan
-                  ds={onBranch(outcome.ds, outcome.branch)}
+                  ds={onBranch(outcome.explain.ds, outcome.explain.branch)}
                   query={outcome.explainQuery}
                   plan={outcome.explain.plan}
                   executed={false}
@@ -4234,19 +4442,20 @@
               {:else}
                 <div class="empty">The two commits return the same rows.</div>
               {/if}
-            {:else if r.triples}
-              {#if (shownDiff ? shownDiff.rows : r.triples).length}
+            {:else if statements}
+              {#if (shownDiff ? shownDiff.rows : statements).length}
                 <ResultTable
                   target={onBranch(outcome.ds, outcome.branch)}
                   at={resultState(r) ?? undefined}
-                  vars={['subject', 'predicate', 'object']}
-                  rows={shownDiff ? shownDiff.rows : r.triples}
+                  vars={['subject', 'predicate', 'object', 'graph']}
+                  graphColumn
+                  rows={shownDiff ? shownDiff.rows : statements}
                   marks={shownDiff?.marks}
                   {prefixes}
                   onopen={openIri}
                 />
               {:else if shownDiff}
-                <div class="empty">No {changeFilter} triples between these commits.</div>
+                <div class="empty">No {changeFilter} statements between these commits.</div>
               {:else}
                 <div class="empty">The query matched no triples.</div>
               {/if}
@@ -4297,6 +4506,22 @@
                       </select>
                     </label>
                   {/each}
+                {:else if graphNames.some((name) => name !== graphName(null))}
+                  <label class="row">
+                    <span class="faint">Graph</span>
+                    <select
+                      class="select sm"
+                      value={graphNames.includes(outcome.graphFilter ?? '')
+                        ? outcome.graphFilter
+                        : ''}
+                      onchange={(e) => {
+                        if (outcome) outcome.graphFilter = e.currentTarget.value;
+                      }}
+                    >
+                      <option value="">All graphs</option>
+                      {#each graphNames as name (name)}<option value={name}>{name}</option>{/each}
+                    </select>
+                  </label>
                 {/if}
                 <label class="row check" class:disabled={!hasTypeEdges}>
                   <input type="checkbox" bind:checked={hideTypes} disabled={!hasTypeEdges} /> Hide rdf:type
@@ -4376,7 +4601,7 @@
                 <div class="notice warn">
                   <Icon name="alert" size={14} />
                   This result has {fmtInt(graph.totalNodes)} nodes. Open the overview or narrow the query
-                  ({fmtInt(r.triples?.length ?? r.rows?.length ?? 0)} rows).
+                  ({fmtInt(api.resultLength(r))} rows).
                   <a class="btn sm" href={resolve('/explore')}>Overview</a>
                 </div>
               {:else if canvasGraph.truncated || (choice.renderer === 'webgl' && graph.truncated)}
@@ -4629,24 +4854,46 @@
           {:else if outcome.view === 'raw'}
             <div class="raw">
               <div class="dl">
-                <span class="faint">Download full result</span>
-                {#each r.queryType === 'CONSTRUCT' || r.queryType === 'DESCRIBE' ? GRAPH_DL : SELECT_DL as f (f.label)}
-                  <button class="btn sm" onclick={() => download(f)} disabled={downloading != null}>
-                    {#if downloading === f.label}<span class="spinner"></span>{:else}<Icon
-                        name="download"
-                        size={13}
-                      />{/if}
-                    {f.label}
-                  </button>
-                {/each}
+                <button class="btn sm" onclick={() => download()} disabled={downloading != null}>
+                  <Icon name="download" size={13} /> Save received JSON
+                </button>
+                {#if outcome.replay}
+                  <span class="faint"
+                    >Rerun at commit {outcome.replay.commit} without the display limit</span
+                  >
+                  {#each downloadFormats(r) as f (f.label)}
+                    <button
+                      class="btn sm"
+                      onclick={() => download(f)}
+                      disabled={downloading != null}
+                    >
+                      {#if downloading === f.label}<span class="spinner"></span>{:else}<Icon
+                          name="download"
+                          size={13}
+                        />{/if}
+                      {f.label}
+                    </button>
+                  {/each}
+                {/if}
                 <span class="spacer"></span>
                 <button class="btn sm ghost" onclick={copyRaw}
                   ><Icon name="copy" size={13} /> Copy JSON</button
                 >
               </div>
-              {#if (r.rows?.length ?? 0) > 500 || (r.triples?.length ?? 0) > 500}
+              {#if outcome.replay}
                 <div class="notice">
-                  Pretty-printing the first 500 rows. Downloads contain everything.
+                  Reruns can differ for time-dependent expressions, external data or changed
+                  settings. Save received JSON for the exact rows on this page.
+                </div>
+              {:else}
+                <div class="notice">
+                  The original request or revision is unavailable. Only the received answer can be
+                  saved.
+                </div>
+              {/if}
+              {#if api.resultLength(r) > RAW_LIMIT}
+                <div class="notice">
+                  Previewing the first {RAW_LIMIT} rows. Save or copy JSON for all received rows.
                 </div>
               {/if}
               <pre class="json mono">{rawJson}</pre>
@@ -4717,7 +4964,7 @@
 {#snippet serverCompare()}
   <button
     class="btn sm"
-    disabled={serverNow?.status === 'running'}
+    disabled={outcome?.status !== 'done' || serverNow?.status === 'running'}
     title="Run the query at both commits on the server and list the rows that differ"
     onclick={() => void compareOnServer()}
   >
@@ -5571,6 +5818,10 @@
     }
     .toolbar {
       position: relative;
+    }
+    .toolbar-end {
+      flex-wrap: wrap;
+      min-width: 0;
     }
     /* the Text and Pattern tabs over the same query */
     .editor-wrap.with-pattern {

@@ -38,6 +38,17 @@ impl SnapshotBuilder {
         commit: u64,
     ) -> SnapshotBuilder {
         let dvocab_len = generation.dvocab.len();
+        Self::of_generation_with_len(shared, generation, commit, dvocab_len)
+    }
+
+    /// Use the length obtained under the historical reader's controls without
+    /// acquiring the vocabulary lock a second time.
+    pub(super) fn of_generation_with_len(
+        shared: Shared<'_>,
+        generation: Arc<Generation>,
+        commit: u64,
+        dvocab_len: u64,
+    ) -> SnapshotBuilder {
         SnapshotBuilder(Snapshot {
             dataset_id: shared.dataset_id,
             branch_id: shared.branch_id,

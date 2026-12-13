@@ -3,7 +3,7 @@
 //! The query is a SELECT, ASK or CONSTRUCT query that a view could be. The stream
 //! starts with the result in `snapshot` events of at most 10,000 rows, the last with
 //! `more: false`, and then sends a `diff` event after each commit that changes the
-//! result. Each event's id is the commit it reflects, so a client that reconnects with
+//! result. Only complete results advance the event id. A client that reconnects with
 //! `Last-Event-ID` (or `after=commit:N`) gets the change since that commit, or a
 //! `reset` with the whole result when the server cannot compute it. `coalesceMs`
 //! merges the diffs of commits that arrive within the interval.
@@ -78,12 +78,17 @@ fn events(e: &LiveEvent) -> Vec<Event> {
                 .enumerate()
                 .map(|(i, page)| {
                     let rows: Vec<J> = page.iter().map(row_json).collect();
-                    Event::default().event(name).id(id.clone()).data(
+                    // EventSource retains the previous id when an event omits it.
+                    // A partial replacement must never become the resume point.
+                    let more = i + 1 < n;
+                    let event = Event::default().event(name);
+                    let event = if more { event } else { event.id(&id) };
+                    event.data(
                         json!({
                             "commit": commit,
                             "vars": &**vars,
                             "rows": rows,
-                            "more": i + 1 < n,
+                            "more": more,
                         })
                         .to_string(),
                     )

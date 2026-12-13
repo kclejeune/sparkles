@@ -50,7 +50,7 @@ const STRING_PREFIX_RUN_MIN: usize = 64;
 const STRING_PREFIX_MAX_OFFSET: usize = 64;
 
 /// Maximum chunk count for one safe two-phase parallel MSB radix partition step.
-/// Keeps the per-chunk end-offset table stack-allocated (`24 * 256 * 4 = 24 KiB`).
+/// Bounds admitted histogram and scatter storage independently of the Rayon pool size.
 const MAX_PAR_MSB_CHUNKS: usize = 24;
 
 /// Minimum slice length for a disjoint side of a parallel run-boundary split to be
@@ -1140,16 +1140,21 @@ fn extract_id_chunk(
     Some(domain)
 }
 
-fn alloc_entries(n: usize) -> Vec<RadixEntry> {
+fn alloc_entries(ctx: &Ctx, n: usize) -> Result<Vec<RadixEntry>> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(n)
+        .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
     if use_parallel(n) {
         (0..n)
             .into_par_iter()
             .with_min_len(RADIX_CHECK_INTERVAL)
             .map(|_| RadixEntry { key: 0, pos: 0 })
-            .collect()
+            .collect_into_vec(&mut entries);
     } else {
-        vec![RadixEntry { key: 0, pos: 0 }; n]
+        entries.resize(n, RadixEntry { key: 0, pos: 0 });
     }
+    Ok(entries)
 }
 
 fn copy_entries_checked(ctx: &Ctx, dst: &mut [RadixEntry], src: &[RadixEntry]) -> Result<()> {
@@ -1176,8 +1181,11 @@ fn copy_entries_checked(ctx: &Ctx, dst: &mut [RadixEntry], src: &[RadixEntry]) -
 
 fn collect_positions_checked(ctx: &Ctx, sorted: &[RadixEntry]) -> Result<Vec<usize>> {
     let n = sorted.len();
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
     if use_parallel(n) {
-        let mut out = vec![0usize; n];
+        out.resize(n, 0usize);
         out.par_chunks_mut(RADIX_CHECK_INTERVAL)
             .zip(sorted.par_chunks(RADIX_CHECK_INTERVAL))
             .try_for_each(|(dst_chunk, src_chunk)| -> Result<()> {
@@ -1189,7 +1197,6 @@ fn collect_positions_checked(ctx: &Ctx, sorted: &[RadixEntry]) -> Result<Vec<usi
             })?;
         return Ok(out);
     }
-    let mut out = Vec::with_capacity(n);
     for chunk in sorted.chunks(RADIX_CHECK_INTERVAL) {
         ctx.check()?;
         out.extend(chunk.iter().map(|e| e.pos as usize));
@@ -1203,6 +1210,7 @@ fn collect_positions_checked(ctx: &Ctx, sorted: &[RadixEntry]) -> Result<Vec<usi
 ///
 /// Returns `Ok(true)` if the sorted output resides in `dst`, or `Ok(false)` if it
 /// resides in `src`.
+#[inline(never)]
 fn lsd_radix_sort_masked(
     ctx: &Ctx,
     src: &mut [RadixEntry],
@@ -1215,68 +1223,87 @@ fn lsd_radix_sort_masked(
         return Ok(false);
     }
 
-    let mut counts = [[0u32; 256]; 8];
-    if candidate_mask == u8::MAX {
-        // Unrolled full 8-byte single-pass histogram for the top-level single-threaded path.
-        for chunk in src.chunks(RADIX_CHECK_INTERVAL) {
-            ctx.check()?;
-            for entry in chunk {
-                let k = entry.key;
-                counts[0][(k & 0xFF) as usize] += 1;
-                counts[1][((k >> 8) & 0xFF) as usize] += 1;
-                counts[2][((k >> 16) & 0xFF) as usize] += 1;
-                counts[3][((k >> 24) & 0xFF) as usize] += 1;
-                counts[4][((k >> 32) & 0xFF) as usize] += 1;
-                counts[5][((k >> 40) & 0xFF) as usize] += 1;
-                counts[6][((k >> 48) & 0xFF) as usize] += 1;
-                counts[7][((k >> 56) & 0xFF) as usize] += 1;
+    // A Rayon worker may reach the sequential kernel inside a recursive
+    // partition. If the full histogram cannot be admitted, count a byte at
+    // a time in the scatter offsets, with no further allocation.
+    let credit = ctx.try_charge_optional(size_of::<[[u32; 256]; 8]>() as u64);
+    let mut storage = Vec::new();
+    if credit.is_some() && storage.try_reserve_exact(8).is_ok() {
+        storage.resize(8, [0u32; 256]);
+        let counts = &mut storage.as_chunks_mut::<8>().0[0];
+        if candidate_mask == u8::MAX {
+            // Unrolled full 8-byte single-pass histogram for the top-level single-threaded path.
+            for chunk in src.chunks(RADIX_CHECK_INTERVAL) {
+                ctx.check()?;
+                for entry in chunk {
+                    let k = entry.key;
+                    counts[0][(k & 0xFF) as usize] += 1;
+                    counts[1][((k >> 8) & 0xFF) as usize] += 1;
+                    counts[2][((k >> 16) & 0xFF) as usize] += 1;
+                    counts[3][((k >> 24) & 0xFF) as usize] += 1;
+                    counts[4][((k >> 32) & 0xFF) as usize] += 1;
+                    counts[5][((k >> 40) & 0xFF) as usize] += 1;
+                    counts[6][((k >> 48) & 0xFF) as usize] += 1;
+                    counts[7][((k >> 56) & 0xFF) as usize] += 1;
+                }
             }
-        }
-    } else {
-        let mut active = [0usize; 8];
-        let mut num_active = 0usize;
-        for byte_idx in 0..8 {
-            if (candidate_mask >> byte_idx) & 1 != 0 {
-                active[num_active] = byte_idx;
-                num_active += 1;
+        } else {
+            let mut active = [0usize; 8];
+            let mut num_active = 0usize;
+            for byte_idx in 0..8 {
+                if (candidate_mask >> byte_idx) & 1 != 0 {
+                    active[num_active] = byte_idx;
+                    num_active += 1;
+                }
             }
-        }
-        let active = &active[..num_active];
-        for chunk in src.chunks(RADIX_CHECK_INTERVAL) {
-            ctx.check()?;
-            for entry in chunk {
-                let k = entry.key;
-                for &byte_idx in active {
-                    counts[byte_idx][((k >> (byte_idx * 8)) & 0xFF) as usize] += 1;
+            let active = &active[..num_active];
+            for chunk in src.chunks(RADIX_CHECK_INTERVAL) {
+                ctx.check()?;
+                for entry in chunk {
+                    let k = entry.key;
+                    for &byte_idx in active {
+                        counts[byte_idx][((k >> (byte_idx * 8)) & 0xFF) as usize] += 1;
+                    }
                 }
             }
         }
     }
 
     let first_key = src[0].key;
-    let n_u32 = n as u32;
     let mut in_dst = false;
 
-    for (byte_idx, hist) in counts.iter().enumerate() {
+    for byte_idx in 0..8 {
         if (candidate_mask >> byte_idx) & 1 == 0 {
             continue;
         }
         let shift = byte_idx * 8;
         let first_bucket = ((first_key >> shift) & 0xFF) as usize;
-        // Skip constant bytes (all entries fall in one bucket).
-        if hist[first_bucket] == n_u32 {
-            continue;
-        }
-
-        let mut offsets = [0usize; 256];
-        let mut sum = 0usize;
-        for (slot, &c) in offsets.iter_mut().zip(hist.iter()) {
-            *slot = sum;
-            sum += c as usize;
-        }
-
         let (from, to): (&[RadixEntry], &mut [RadixEntry]) =
             if in_dst { (dst, src) } else { (src, dst) };
+        let mut one_byte;
+        let offsets = if let Some(hist) = storage.get_mut(byte_idx) {
+            hist
+        } else {
+            one_byte = [0u32; 256];
+            for chunk in from.chunks(RADIX_CHECK_INTERVAL) {
+                ctx.check()?;
+                for entry in chunk {
+                    one_byte[((entry.key >> shift) & 0xFF) as usize] += 1;
+                }
+            }
+            &mut one_byte
+        };
+        if offsets[first_bucket] == n as u32 {
+            continue;
+        }
+        // Radix inputs have at most u32::MAX entries. Reuse each histogram
+        // in place once it becomes the current pass.
+        let mut sum = 0;
+        for slot in offsets.iter_mut() {
+            let count = *slot;
+            *slot = sum;
+            sum += count;
+        }
 
         for chunk in from.chunks(RADIX_CHECK_INTERVAL) {
             ctx.check()?;
@@ -1284,7 +1311,7 @@ fn lsd_radix_sort_masked(
                 let bucket = ((entry.key >> shift) & 0xFF) as usize;
                 let pos = offsets[bucket];
                 offsets[bucket] = pos + 1;
-                to[pos] = entry;
+                to[pos as usize] = entry;
             }
         }
         in_dst = !in_dst;
@@ -1302,35 +1329,19 @@ fn lsd_radix_sort(ctx: &Ctx, src: &mut [RadixEntry], dst: &mut [RadixEntry]) -> 
     lsd_radix_sort_masked(ctx, src, dst, u8::MAX)
 }
 
-/// Safe, stable, zero-heap-allocation two-phase parallel MSB partition on byte `shift`:
-///
-/// 1. Each chunk scatters its entries stably into its disjoint slice of `dst` and records
-///    per-bucket end offsets (`local_ends[chunk][bucket]`).
-/// 2. Each of the 256 buckets in `src` gathers its contiguous slices from `dst` in chunk
-///    order via `copy_from_slice`, keeping the exact original relative order of equal keys.
-fn par_msb_partition_into_src(
+/// Scatter each stripe locally and record its cumulative bucket ends.
+fn scatter_stripes(
     ctx: &Ctx,
-    src: &mut [RadixEntry],
+    src: &[RadixEntry],
     dst: &mut [RadixEntry],
     shift: usize,
-    global_counts: &[u32; 256],
+    chunk_len: usize,
+    local_ends: &mut [[u32; 256]],
 ) -> Result<()> {
-    let n = src.len();
-    let num_chunks = rayon::current_num_threads()
-        .min(MAX_PAR_MSB_CHUNKS)
-        .min(n / RADIX_CHECK_INTERVAL)
-        .max(1);
-    let chunk_len = n.div_ceil(num_chunks);
-    let actual_chunks = n.div_ceil(chunk_len);
-    debug_assert!(actual_chunks <= MAX_PAR_MSB_CHUNKS);
-
-    // 24 * 256 * 4 = 24 KiB stack table (freed before Phase C recurses).
-    let mut local_ends = [[0u32; 256]; MAX_PAR_MSB_CHUNKS];
-
     // Phase A: parallel local scatter `src -> dst` inside disjoint chunks.
     src.par_chunks(chunk_len)
         .zip(dst.par_chunks_mut(chunk_len))
-        .zip(local_ends[..actual_chunks].par_iter_mut())
+        .zip(local_ends.par_iter_mut())
         .try_for_each(|((s_chunk, d_chunk), l_ends)| -> Result<()> {
             let mut l_counts = [0u32; 256];
             for sub in s_chunk.chunks(RADIX_CHECK_INTERVAL) {
@@ -1356,20 +1367,17 @@ fn par_msb_partition_into_src(
             }
             *l_ends = write_pos;
             Ok(())
-        })?;
+        })
+}
 
-    // Phase B: split `src` into 256 disjoint buckets and gather stably from `dst` in parallel.
-    let mut src_buckets: [&mut [RadixEntry]; 256] = std::array::from_fn(|_| &mut [][..]);
-    let mut rest = &mut src[..];
-    for (b, slot) in src_buckets.iter_mut().enumerate() {
-        let len = global_counts[b] as usize;
-        let (head, tail) = rest.split_at_mut(len);
-        *slot = head;
-        rest = tail;
-    }
-
-    let local_ends_ref = &local_ends[..actual_chunks];
-    let dst_ref: &[RadixEntry] = dst;
+/// Gather each bucket in stripe order, preserving the original order of equal keys.
+fn gather_stripes(
+    ctx: &Ctx,
+    src_buckets: &mut [&mut [RadixEntry]],
+    dst: &[RadixEntry],
+    chunk_len: usize,
+    local_ends_ref: &[[u32; 256]],
+) -> Result<()> {
     src_buckets
         .par_iter_mut()
         .enumerate()
@@ -1386,7 +1394,7 @@ fn par_msb_partition_into_src(
                     continue;
                 }
                 let c_base = c * chunk_len;
-                let src_slice = &dst_ref[c_base + start_local..c_base + end_local];
+                let src_slice = &dst[c_base + start_local..c_base + end_local];
                 let dst_slice = &mut out_bucket[write..write + cnt];
                 if cnt <= RADIX_CHECK_INTERVAL {
                     ctx.check()?;
@@ -1407,7 +1415,7 @@ fn par_msb_partition_into_src(
 }
 
 /// Stable parallel MSB/LSD hybrid radix sort on `(u64, u32)` restricted to bytes in
-/// `candidate_mask`. Always leaves its sorted output in `src` (returns `Ok(false)`).
+/// `candidate_mask`. Returns the same buffer flag as the sequential kernel.
 fn par_radix_sort_masked(
     ctx: &Ctx,
     src: &mut [RadixEntry],
@@ -1420,75 +1428,64 @@ fn par_radix_sort_masked(
         return Ok(false);
     }
 
-    // Parallel histogram over candidate bytes (8 KiB stack accumulator per worker).
-    let counts = if candidate_mask == u8::MAX {
-        src.par_chunks(RADIX_CHECK_INTERVAL)
-            .try_fold(
-                || [[0u32; 256]; 8],
-                |mut local, chunk| -> Result<[[u32; 256]; 8]> {
-                    ctx.check()?;
-                    for entry in chunk {
-                        let k = entry.key;
-                        local[0][(k & 0xFF) as usize] += 1;
-                        local[1][((k >> 8) & 0xFF) as usize] += 1;
-                        local[2][((k >> 16) & 0xFF) as usize] += 1;
-                        local[3][((k >> 24) & 0xFF) as usize] += 1;
-                        local[4][((k >> 32) & 0xFF) as usize] += 1;
-                        local[5][((k >> 40) & 0xFF) as usize] += 1;
-                        local[6][((k >> 48) & 0xFF) as usize] += 1;
-                        local[7][((k >> 56) & 0xFF) as usize] += 1;
-                    }
-                    Ok(local)
-                },
-            )
-            .try_reduce(
-                || [[0u32; 256]; 8],
-                |mut a, b| {
-                    for byte in 0..8 {
-                        for bucket in 0..256 {
-                            a[byte][bucket] += b[byte][bucket];
-                        }
-                    }
-                    Ok(a)
-                },
-            )?
-    } else {
-        let mut active = [0usize; 8];
-        let mut num_active = 0usize;
-        for byte_idx in 0..8 {
-            if (candidate_mask >> byte_idx) & 1 != 0 {
-                active[num_active] = byte_idx;
-                num_active += 1;
-            }
-        }
-        let active = &active[..num_active];
-        src.par_chunks(RADIX_CHECK_INTERVAL)
-            .try_fold(
-                || [[0u32; 256]; 8],
-                |mut local, chunk| -> Result<[[u32; 256]; 8]> {
-                    ctx.check()?;
-                    for entry in chunk {
-                        let k = entry.key;
-                        for &byte_idx in active {
-                            local[byte_idx][((k >> (byte_idx * 8)) & 0xFF) as usize] += 1;
-                        }
-                    }
-                    Ok(local)
-                },
-            )
-            .try_reduce(
-                || [[0u32; 256]; 8],
-                |mut a, b| {
-                    for &byte_idx in active {
-                        for bucket in 0..256 {
-                            a[byte_idx][bucket] += b[byte_idx][bucket];
-                        }
-                    }
-                    Ok(a)
-                },
-            )?
+    // Rayon may retain a reduction state at every split on a worker stack. Lend each
+    // stripe its own heap slice instead, even for sparse masks in recursive calls.
+    ctx.check()?;
+    let stripes = rayon::current_num_threads()
+        .min(MAX_PAR_MSB_CHUNKS)
+        .min(n.div_ceil(RADIX_CHECK_INTERVAL));
+    let chunk_len = n.div_ceil(stripes);
+    let stripes = n.div_ceil(chunk_len);
+    let descriptors = 2 * 256 * size_of::<&mut [RadixEntry]>();
+    let counters = stripes * 9 * size_of::<[u32; 256]>();
+    let Some(_buckets) = ctx.try_charge_optional(descriptors as u64) else {
+        return lsd_radix_sort_masked(ctx, src, dst, candidate_mask);
     };
-
+    let Some(histograms) = ctx.try_charge_optional(counters as u64) else {
+        return lsd_radix_sort_masked(ctx, src, dst, candidate_mask);
+    };
+    let mut src_buckets = Vec::new();
+    let mut dst_buckets = Vec::new();
+    let mut storage = Vec::new();
+    if src_buckets.try_reserve_exact(256).is_err()
+        || dst_buckets.try_reserve_exact(256).is_err()
+        || storage.try_reserve_exact(stripes * 9).is_err()
+    {
+        return lsd_radix_sort_masked(ctx, src, dst, candidate_mask);
+    }
+    storage.resize(stripes * 9, [0u32; 256]);
+    let (hist, ends) = storage.split_at_mut(stripes * 8);
+    hist.par_chunks_mut(8)
+        .zip(src.par_chunks(chunk_len))
+        .try_for_each(|(local, stripe)| -> Result<()> {
+            for chunk in stripe.chunks(RADIX_CHECK_INTERVAL) {
+                ctx.check()?;
+                if candidate_mask == u8::MAX {
+                    for entry in chunk {
+                        for (lane, byte) in local.iter_mut().zip(entry.key.to_le_bytes()) {
+                            lane[byte as usize] += 1;
+                        }
+                    }
+                } else {
+                    for entry in chunk {
+                        let mut bits = candidate_mask;
+                        while bits != 0 {
+                            let lane = bits.trailing_zeros() as usize;
+                            local[lane][entry.key.to_le_bytes()[lane] as usize] += 1;
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    // Stripes partition a slice of at most u32::MAX entries.
+    let (counts, rest) = hist.split_at_mut(8);
+    for stripe in rest.as_chunks::<8>().0 {
+        for (sum, part) in counts.iter_mut().flatten().zip(stripe.iter().flatten()) {
+            *sum += part;
+        }
+    }
     let first_key = src[0].key;
     let n_u32 = n as u32;
     let mut active_mask = 0u8;
@@ -1512,28 +1509,26 @@ fn par_radix_sort_masked(
         return Ok(false);
     };
 
-    let top_counts = &counts[top_byte];
-    par_msb_partition_into_src(ctx, src, dst, top_byte * 8, top_counts)?;
+    scatter_stripes(ctx, src, dst, top_byte * 8, chunk_len, ends)?;
+    let mut s_rest = src;
+    for &len in &counts[top_byte] {
+        let (bucket, tail) = s_rest.split_at_mut(len as usize);
+        src_buckets.push(bucket);
+        s_rest = tail;
+    }
+    gather_stripes(ctx, &mut src_buckets, dst, chunk_len, ends)?;
+    drop(storage);
+    drop(histograms);
 
     let remaining_mask = active_mask & !(1u8 << top_byte);
     if remaining_mask == 0 {
         return Ok(false);
     }
-
-    // Phase C: sort each bucket independently in parallel; small buckets run L1/L2-cache
-    // resident LSD radix sort, large buckets recursively MSB-partition in parallel.
-    let mut src_buckets: [&mut [RadixEntry]; 256] = std::array::from_fn(|_| &mut [][..]);
-    let mut dst_buckets: [&mut [RadixEntry]; 256] = std::array::from_fn(|_| &mut [][..]);
-    let mut s_rest = &mut src[..];
-    let mut d_rest = &mut dst[..];
-    for b in 0..256 {
-        let len = top_counts[b] as usize;
-        let (sh, st) = s_rest.split_at_mut(len);
-        let (dh, dt) = d_rest.split_at_mut(len);
-        src_buckets[b] = sh;
-        dst_buckets[b] = dh;
-        s_rest = st;
-        d_rest = dt;
+    let mut d_rest = dst;
+    for bucket in &src_buckets {
+        let (scratch, tail) = d_rest.split_at_mut(bucket.len());
+        dst_buckets.push(scratch);
+        d_rest = tail;
     }
 
     src_buckets
@@ -2207,10 +2202,10 @@ pub(super) fn sort_positions_by_keys(
         && let Some(_scratch_charge) =
             ctx.try_charge_optional((n as u64).saturating_mul(2 * size_of::<RadixEntry>() as u64))
     {
-        let mut src = alloc_entries(n);
+        let mut src = alloc_entries(ctx, n)?;
 
         if let Some(kind) = extract_value_keys_kind(ctx, &key_vals[0], asc[0], true, &mut src)? {
-            let mut dst = alloc_entries(n);
+            let mut dst = alloc_entries(ctx, n)?;
             let in_dst = radix_sort_entries(ctx, &mut src, &mut dst)?;
             let (sorted, scratch) = if in_dst {
                 (&mut dst[..], &mut src[..])
@@ -2296,10 +2291,10 @@ pub fn sort_positions_by_sortkeys(
         && let Some(_scratch_charge) =
             ctx.try_charge_optional((n as u64).saturating_mul(2 * size_of::<RadixEntry>() as u64))
     {
-        let mut src = alloc_entries(n);
+        let mut src = alloc_entries(ctx, n)?;
 
         if let Some(kind) = extract_sortkey_keys_kind(ctx, keys, 0, asc[0], true, &mut src)? {
-            let mut dst = alloc_entries(n);
+            let mut dst = alloc_entries(ctx, n)?;
             let in_dst = radix_sort_entries(ctx, &mut src, &mut dst)?;
             let (sorted, scratch) = if in_dst {
                 (&mut dst[..], &mut src[..])
@@ -2392,7 +2387,7 @@ pub fn sort_positions_by_ids(ctx: &Ctx, ids: &[Id], asc: bool) -> Result<Option<
     };
 
     let flip = if asc { 0u64 } else { u64::MAX };
-    let mut src = alloc_entries(n);
+    let mut src = alloc_entries(ctx, n)?;
 
     let domain = if use_parallel(n) {
         let aborted = AtomicBool::new(false);
@@ -2453,7 +2448,7 @@ pub fn sort_positions_by_ids(ctx: &Ctx, ids: &[Id], asc: bool) -> Result<Option<
         return Ok(Some((0..n).collect()));
     }
 
-    let mut dst = alloc_entries(n);
+    let mut dst = alloc_entries(ctx, n)?;
     let in_dst = radix_sort_entries(ctx, &mut src, &mut dst)?;
     let (sorted, scratch) = if in_dst {
         (&mut dst[..], &mut src[..])

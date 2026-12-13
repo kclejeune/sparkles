@@ -180,10 +180,10 @@ test('A7: a commit that cannot be read leaves the graph where it was', async ({
       json: {
         ...catalog,
         oldestReconstructable: head - 1,
-        reconstructable: [{ from: head - 1, to: head }],
+        reconstructable: [{ from: head - 2, to: head }],
         commits: catalog.commits.map((commit: { seq: number }) => ({
           ...commit,
-          reconstructable: commit.seq >= head - 1,
+          reconstructable: commit.seq >= head - 2,
         })),
       },
     });
@@ -219,6 +219,12 @@ test('A7: a commit that cannot be read leaves the graph where it was', async ({
     page.getByText(`Commit ${head - 1} is no longer available`, { exact: true }).first(),
   ).toBeVisible();
   // the handle came back, and the graph is the one it was
+  await expect(handle).toHaveAttribute('aria-valuenow', String(head));
+  // The refusal also rules out the preceding stop in the stale catalog.
+  await expect(slider(page, 'Graph history').locator('title')).toContainText([
+    `The oldest available commit is ${head}.`,
+  ]);
+  await handle.press('ArrowLeft');
   await expect(handle).toHaveAttribute('aria-valuenow', String(head));
   expect(await elements()).toEqual(before);
 });
@@ -299,7 +305,7 @@ test.describe('U4: the class profile follows the schema slider', () => {
     });
     await page.goto('/ui/explore?ds=typed&tab=schema');
     await page.getByRole('button', { name: 'Schema history' }).click();
-    await page.getByText('Thing', { exact: true }).first().click();
+    await page.getByRole('button', { name: EX + 'Thing', exact: true }).click();
     const lines = page.locator('.profile-line');
     await expect(lines).toContainText('3 of 3');
     const handle = right(page, 'Schema history');

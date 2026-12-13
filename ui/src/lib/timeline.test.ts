@@ -16,6 +16,7 @@ import {
   positions,
   rangeOfView,
   refineTrack,
+  revealHandles,
   selectorOf,
   seqOfSelector,
   snapshotStep,
@@ -106,15 +107,39 @@ describe('buildTrack', () => {
 
 describe('markGone', () => {
   it('rules out the failed stop when the error has no ranges', () => {
-    const t = markGone(buildTrack(range(4)), 1);
+    const t = markGone(buildTrack(range(4)), { seq: 1, head: 4 });
     expect(t.gone).toEqual([{ from: 1, to: 1 }]);
     expect(t.oldestReadable).toBe(2);
   });
 
+  it('rules out only the named stop when the error has no head', () => {
+    const t = markGone(buildTrack(range(5)), { seq: 2, readable: [{ from: 3, to: 3 }] });
+    expect(t.gone).toEqual([{ from: 2, to: 2 }]);
+  });
+
   it('applies the readable ranges of the error body, never to the head', () => {
-    const t = markGone(buildTrack(range(6)), 1, [{ from: 3, to: 5 }]);
+    const t = markGone(buildTrack(range(6)), {
+      seq: 1,
+      head: 6,
+      readable: [{ from: 3, to: 5 }],
+    });
     expect(t.gone).toEqual([{ from: 1, to: 2 }]);
     expect(t.stops[5].readable).toBe(true);
+  });
+
+  it('preserves newer catalog flags when a refusal predates the catalog', () => {
+    const failure = timeFailure({
+      status: 410,
+      body: { code: 'history-gone', commit: 2, head: 3, reconstructable: [{ from: 3, to: 3 }] },
+    });
+    const catalog = buildTrack([...range(4), commit(5, { reconstructable: false }), commit(6)]);
+    const t = markGone(catalog, failure!);
+    expect(t.gone).toEqual([
+      { from: 1, to: 2 },
+      { from: 5, to: 5 },
+    ]);
+    expect(t.oldestReadable).toBe(3);
+    expect(step(t, 6, -1)).toBe(4);
   });
 });
 
@@ -274,6 +299,20 @@ describe('zoomView', () => {
   });
 });
 
+describe('revealHandles', () => {
+  it('pans in either direction and leaves a visible selection alone', () => {
+    const start = { from: 0, to: 7 };
+    const end = revealHandles(start, 11);
+    expect(end).toEqual({ from: 4, to: 11 });
+    expect(revealHandles(end, 6, 4)).toBe(end);
+    expect(revealHandles(end, 4, 0)).toEqual(start);
+  });
+
+  it('widens just enough for both handles', () => {
+    expect(revealHandles({ from: 0, to: 7 }, 11, 1)).toEqual({ from: 1, to: 11 });
+  });
+});
+
 describe('bucketize', () => {
   it('gives one bucket per commit when there is room', () => {
     const t = buildTrack(range(10));
@@ -344,12 +383,14 @@ describe('timeFailure', () => {
       body: {
         code: 'history-gone',
         commit: 1,
+        head: 57,
         oldestReconstructable: 40,
         reconstructable: [{ from: 40, to: 57 }],
       },
     });
     expect(f).toEqual({
       seq: 1,
+      head: 57,
       readable: [{ from: 40, to: 57 }],
       title: 'Commit 1 is no longer available',
       detail: 'Available commits: 40–57.',

@@ -1,6 +1,7 @@
 // Real-time co-editing client and live-merge helpers for the Ontology Workbench
 // (docs/specs/U12-ontology-workbench/SPEC.md, roadmap item 629).
 import { ApiError, request } from './api';
+import { PollRetry } from './poll';
 import { SseParser } from './ask-api';
 import type { AxiomItem, Op } from './ontology';
 
@@ -186,6 +187,7 @@ export async function joinPresence(
     mode?: PresenceMode;
   },
   signal?: AbortSignal,
+  retry?: PollRetry,
 ): Promise<CoeditPresenceResponse> {
   const res = await request(`/$/ontology/${enc(target)}/coedit/presence`, {
     method: 'POST',
@@ -198,6 +200,7 @@ export async function joinPresence(
       mode: req.mode ?? 'viewing',
     }),
     signal,
+    retry,
   });
   return (await res.json()) as CoeditPresenceResponse;
 }
@@ -229,12 +232,14 @@ export async function streamCoedit(
   },
   onEvent: (ev: CoeditEvent) => void,
   signal: AbortSignal,
+  retry?: PollRetry,
 ): Promise<void> {
   const params = new URLSearchParams({ entity: opts.entity });
   if (opts.graph) params.set('graph', opts.graph);
   if (opts.sessionId) params.set('sessionId', opts.sessionId);
   const res = await request(`/$/ontology/${enc(target)}/coedit/stream?${params.toString()}`, {
     headers: { Accept: 'text/event-stream' },
+    retry,
     signal,
   });
   const parser = new SseParser();
@@ -683,10 +688,43 @@ export function startCoeditRoom(
   const reloadDebounceMs = transport.reloadDebounceMs ?? 150;
 
   const ctl = new AbortController();
-  let canEdit = opts.canEdit;
+  // A dataset write hint can overstate access to the selected branch or graph.
+  // Keep a refusal across reconnects until the hint changes or the room is replaced.
+  let editAccess = { canEdit: opts.canEdit, denied: false };
   let drafting = opts.drafting;
   let deltaTimer: ReturnType<typeof setTimeout> | undefined;
   let stopPromise: Promise<void> | null = null;
+  // A reconnect reuses the room ID. Its stream and heartbeats need a fresh
+  // lifetime so delayed replies from the previous connection cannot publish.
+  let connection: AbortController | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let posted = false;
+
+  function disconnect() {
+    connection?.abort();
+    connection = null;
+    if (heartbeatTimer !== undefined && !ctl.signal.aborted) opts.onEditors([]);
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = undefined;
+  }
+
+  function stop(): Promise<void> {
+    if (stopPromise) return stopPromise;
+    ctl.abort();
+    disconnect();
+    clearTimeout(deltaTimer);
+    stopPromise = posted
+      ? doLeave(opts.target, opts.entity, sessionId, opts.graph).catch(() => {})
+      : Promise.resolve();
+    return stopPromise;
+  }
+
+  function deny(status: string) {
+    if (ctl.signal.aborted) return;
+    void stop();
+    opts.onEditors([]);
+    opts.onStatus(status);
+  }
 
   const scheduleReload = () => {
     clearTimeout(deltaTimer);
@@ -696,9 +734,14 @@ export function startCoeditRoom(
     }, reloadDebounceMs);
   };
 
+  // Both the interval and the reconnect loop repeat requests for this room.
+  const retry = new PollRetry();
   const sendHeartbeat = () => {
-    if (ctl.signal.aborted) return;
-    const mode: PresenceMode = canEdit && drafting ? 'editing' : 'viewing';
+    const signal = connection?.signal;
+    if (!signal || signal.aborted || heartbeatTimer === undefined || retry.deferred) return;
+    posted = true;
+    const access = editAccess;
+    const mode: PresenceMode = access.canEdit && !access.denied && drafting ? 'editing' : 'viewing';
     void doJoin(
       opts.target,
       {
@@ -708,13 +751,24 @@ export function startCoeditRoom(
         displayName: opts.getDisplayName(),
         mode,
       },
-      ctl.signal,
+      signal,
+      retry,
     )
       .then((res) => {
-        if (!ctl.signal.aborted) opts.onEditors(res.editors);
+        if (!signal.aborted) opts.onEditors(res.editors);
       })
-      .catch(() => {
-        /* ignore transient or unsupported coedit endpoint errors */
+      .catch((error) => {
+        if (signal.aborted || !(error instanceof ApiError)) return;
+        if (mode === 'editing' && error.status === 403) {
+          // Both read and write checks can return the same 403. Confirm viewing
+          // once unless ending the draft already sent that heartbeat.
+          if (access !== editAccess || access.denied) return;
+          access.denied = true;
+          if (drafting) sendHeartbeat();
+          return;
+        }
+        if (error.status === 403 || error.status === 404)
+          deny('Live co-editing stopped because presence is unavailable.');
       });
   };
 
@@ -725,20 +779,27 @@ export function startCoeditRoom(
       if (!first) {
         await doSleep(backoffMs, ctl.signal);
         if (ctl.signal.aborted) return;
+        if (retry.deferred) continue;
         backoffMs = Math.min(backoffMs * 2, 15_000);
-        sendHeartbeat();
       }
       first = false;
-      let stopped = false;
+      connection = new AbortController();
+      const { signal } = connection;
       try {
         await doStream(
           opts.target,
           { entity: opts.entity, graph: opts.graph, sessionId },
           (ev) => {
-            if (ctl.signal.aborted) return;
+            if (signal.aborted) return;
             if (ev.type === 'presence' && ev.action === 'snapshot') {
               backoffMs = 1500;
               opts.onStatus(null);
+              // A filtered ontology head can succeed for an unreadable graph.
+              // Only an admitted stream sends the opening presence snapshot.
+              if (heartbeatTimer === undefined) {
+                heartbeatTimer = setInterval(sendHeartbeat, heartbeatIntervalMs);
+                sendHeartbeat();
+              }
             }
             const act = nextCoeditAction(ev, {
               frameCommit: opts.getFrameCommit(),
@@ -751,33 +812,29 @@ export function startCoeditRoom(
               if (act.editors) opts.onEditors(act.editors);
               scheduleReload();
             } else if (act.kind === 'stop') {
-              opts.onStatus(act.status);
-              stopped = true;
+              deny(act.status);
             }
           },
-          ctl.signal,
+          signal,
+          retry,
         );
-        if (stopped) return;
       } catch (e) {
-        if (ctl.signal.aborted) return;
+        if (signal.aborted) return;
         const res = coeditStreamErrorAction(e);
-        if (res.stop) {
-          opts.onStatus(res.status);
-          return;
-        }
+        if (res.stop && res.status) deny(res.status);
+      } finally {
+        disconnect();
       }
     }
   };
 
-  sendHeartbeat();
-  const heartbeatTimer = setInterval(sendHeartbeat, heartbeatIntervalMs);
   void runStream();
 
   return {
     sessionId,
     setCanEdit(next: boolean) {
-      if (canEdit === next) return;
-      canEdit = next;
+      if (editAccess.canEdit === next) return;
+      editAccess = { canEdit: next, denied: false };
       sendHeartbeat();
     },
     setDrafting(next: boolean) {
@@ -785,14 +842,7 @@ export function startCoeditRoom(
       drafting = next;
       sendHeartbeat();
     },
-    stop() {
-      if (stopPromise) return stopPromise;
-      ctl.abort();
-      clearInterval(heartbeatTimer);
-      clearTimeout(deltaTimer);
-      stopPromise = doLeave(opts.target, opts.entity, sessionId, opts.graph).catch(() => {});
-      return stopPromise;
-    },
+    stop,
   };
 }
 

@@ -4,6 +4,7 @@
 // (docs/API.md#watches). Every answer is the caller's own watches, filtered by what the
 // caller can read now, so the UI never filters for access itself.
 import { json } from './api';
+import type { PollRetry } from './poll';
 
 export type WatchScope = 'entity' | 'subtree';
 
@@ -75,6 +76,7 @@ const query = (p: Record<string, string | number | null | undefined>) => {
 export const listWatches = (
   f: { dataset?: string; entity?: string; graph?: string | null } = {},
   signal?: AbortSignal,
+  retry?: PollRetry,
 ) =>
   json<WatchList>(
     `/$/watches${query({
@@ -82,7 +84,7 @@ export const listWatches = (
       entity: f.entity,
       graph: f.graph === null ? 'default' : f.graph,
     })}`,
-    { signal },
+    { signal, retry },
   );
 
 /** Watch an entity; the same watch again answers the existing one. */

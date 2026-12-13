@@ -41,7 +41,7 @@ pub enum InferCmd {
 pub struct InferExportArgs {
     #[arg(long, required = true)]
     pub loc: PathBuf,
-    /// rdfs (the default), rdfs-simple or owl-rl
+    /// rdfs (the default), rdfs-simple, owl-rl, or auto
     #[arg(long)]
     pub profile: Option<String>,
     #[arg(long)]
@@ -185,7 +185,7 @@ pub struct InferArgs {
 pub struct InferRunArgs {
     #[arg(long, required = true)]
     pub loc: Option<PathBuf>,
-    /// rdfs (the default), rdfs-simple or owl-rl
+    /// rdfs (the default), rdfs-simple, owl-rl, or auto
     #[arg(long)]
     pub profile: Option<String>,
     #[arg(long)]
@@ -433,8 +433,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 // a shacl-af profile runs only in a materialization, so a query
                 // could never derive with it
                 if matches!(
-                    p.parse::<sparkles_reasoner::Profile>(),
-                    Ok(sparkles_reasoner::Profile::ShaclAf(_))
+                    p.parse::<sparkles_reasoner::ProfileRequest>(),
+                    Ok(sparkles_reasoner::ProfileRequest::Explicit(
+                        sparkles_reasoner::Profile::ShaclAf(_)
+                    ))
                 ) {
                     eprintln!(
                         "error: --query-only cannot take the shacl-af profile, whose \
@@ -443,6 +445,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                     std::process::exit(2);
                 }
                 s.profile = Some(p.clone());
+                s.requested_profile = p.trim().eq_ignore_ascii_case("auto").then(|| "auto".into());
                 s.rules = None;
             }
             // a fetch loads graphs into the store and records them with a
@@ -481,16 +484,27 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         return Ok(());
     }
     if explicit_run || !check || profile.is_some() || rules.is_some() || !extras.is_empty() {
-        let profile = match rules {
-            Some(f) => sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
-            None => {
-                let p = profile.as_deref().unwrap_or("rdfs");
-                p.parse()
-                    .map_err(|_| anyhow::anyhow!("unknown profile '{p}'"))?
-            }
-        };
         // the previous materialization, updated incrementally when it can be
         let previous = state::read_reasoning_file(&loc);
+        let bare_rerun = profile.is_none() && rules.is_none();
+        let profile_request: sparkles_reasoner::ProfileRequest = match rules {
+            Some(f) => sparkles_reasoner::ProfileRequest::Explicit(
+                sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
+            ),
+            None => match profile.as_deref() {
+                Some(p) => p
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("unknown profile '{p}'"))?,
+                None => match previous.as_ref().and_then(|r| r.profile_request().ok()) {
+                    Some(sparkles_reasoner::ProfileRequest::Auto) => {
+                        sparkles_reasoner::ProfileRequest::Auto
+                    }
+                    _ => sparkles_reasoner::ProfileRequest::Explicit(
+                        sparkles_reasoner::Profile::Rdfs,
+                    ),
+                },
+            },
+        };
         let since = if full {
             None
         } else {
@@ -535,16 +549,27 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             fetched.extend(f.fetched);
         }
         // the input graphs' axioms outside OWL 2 RL, in the state the run reads
-        // (spec F21 §7)
+        // (spec F21 §7); for `auto`, the router computes outside-RL diagnostics directly
+        // under the writer lock
         #[cfg(not(feature = "ontology"))]
         let inspect: Option<sparkles_reasoner::InspectFn> = None;
         #[cfg(feature = "ontology")]
-        let inspect = (profile == sparkles_reasoner::Profile::OwlRl).then(|| {
-            sparkles::handles::ontology::rl_inspector(&store, &inputs, Default::default())
-        });
-        let r = sparkles_reasoner::materialize_incremental(
+        let inspect = matches!(
+            profile_request,
+            sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::OwlRl)
+        )
+        .then(|| sparkles::handles::ontology::rl_inspector(&store, &inputs, Default::default()));
+        let promotion_ceiling = if bare_rerun && profile_request.is_auto() {
+            match previous.as_ref() {
+                Some(p) => p.parsed_promotion_ceiling()?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let r = sparkles_reasoner::materialize_request_incremental(
             &store,
-            &profile,
+            &profile_request,
             &extras,
             sparkles_reasoner::Incremental { since, cache: None },
             &sparkles_reasoner::ReasonOptions {
@@ -552,17 +577,29 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 threads,
                 max_inferred: no_limit_if_zero(max_inferred),
                 inspect,
+                promotion_ceiling: promotion_ceiling.clone(),
                 ..Default::default()
             },
         )?;
         // lets `sparkles serve` pick the inferences up for this database, with
         // the database's automatic re-run setting kept
-        let mut info = reasoning::recorded(&profile, &extras, &r, &store);
+        let mut info = reasoning::recorded_request(
+            &profile_request,
+            promotion_ceiling.as_ref(),
+            &extras,
+            &r,
+            &store,
+        );
         reasoning::record_inputs(&mut info, &inputs, &r, fetched);
         info.auto = previous.and_then(|i| i.auto);
         state::write_reasoning_file(&loc, Some(&info))?;
+        let route_note = if profile_request.is_auto() {
+            format!(" [auto -> {}]", r.profile)
+        } else {
+            String::new()
+        };
         eprintln!(
-            "{} inferred triples ({} rules, {} ms; {}) → graph <{}>{}",
+            "{} inferred triples{route_note} ({} rules, {} ms; {}) → graph <{}>{}",
             r.inferred,
             r.rules,
             r.millis,
@@ -808,6 +845,24 @@ fn print_reasoning_status(loc: &std::path::Path, store: &Store, format: &str) ->
     };
     let f = reasoning::freshness(&info, store, head);
     println!("profile         {}", info.profile);
+    if let Some(req) = &info.requested_profile {
+        println!("requested       {req}");
+    }
+    if let Some(res) = &info.resolved_profile {
+        println!("resolved        {res}");
+    }
+    if let Some(ver) = info.router_version {
+        println!("routerVersion   {ver}");
+    }
+    if !info.route_reasons.is_empty() {
+        println!("routeReasons    {}", info.route_reasons.join(", "));
+    }
+    if let Some(sc) = info.source_commit {
+        println!("sourceCommit    {sc}");
+    }
+    if let Some(d) = &info.program_digest {
+        println!("programDigest   {d}");
+    }
     println!("inferred        {}", info.inferred);
     println!("at              {}", info.at);
     println!(
@@ -1131,15 +1186,23 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     if !loc.join("CURRENT").exists() {
         bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
     }
-    let profile = match rules {
-        Some(f) => sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
-        None => {
-            let p = profile.as_deref().unwrap_or("rdfs");
-            p.parse()
-                .map_err(|_| anyhow::anyhow!("unknown profile '{p}'"))?
-        }
-    };
     let previous = state::read_reasoning_file(&loc);
+    let profile_request: sparkles_reasoner::ProfileRequest = match rules {
+        Some(f) => sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::Rules(
+            std::fs::read_to_string(f)?,
+        )),
+        None => match profile.as_deref() {
+            Some(p) => p
+                .parse()
+                .map_err(|_| anyhow::anyhow!("unknown profile '{p}'"))?,
+            None => match previous.as_ref().and_then(|r| r.profile_request().ok()) {
+                Some(sparkles_reasoner::ProfileRequest::Auto) => {
+                    sparkles_reasoner::ProfileRequest::Auto
+                }
+                _ => sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::Rdfs),
+            },
+        },
+    };
     let inputs = match cli_inputs(
         &data_graphs,
         &ontology_graphs,
@@ -1161,9 +1224,9 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     let snap = db.snapshot();
     let max_inferred_limit = no_limit_if_zero(max_inferred);
     let t_reason = Instant::now();
-    let closed = sparkles_reasoner::infer_compressed_with(
+    let closed = sparkles_reasoner::infer_compressed_request_with(
         snap,
-        &profile,
+        &profile_request,
         &extras,
         &sparkles_reasoner::ReasonOptions {
             inputs,
@@ -1204,7 +1267,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
                 Ok(n) => serde_json::json!(n),
                 Err(_) => serde_json::json!(counts.raw.to_string()),
             };
-            let j = serde_json::json!({
+            let mut j = serde_json::json!({
                 "profile": report.profile,
                 "inferred": inferred_json,
                 "rawInferred": raw_json,
@@ -1220,6 +1283,24 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
                 "sameAsClasses": same_as_classes,
                 "sameAsMembers": same_as_members,
             });
+            if let Some(req) = &report.requested_profile {
+                j["requestedProfile"] = serde_json::json!(req);
+            }
+            if let Some(res) = &report.resolved_profile {
+                j["resolvedProfile"] = serde_json::json!(res);
+            }
+            if let Some(ver) = report.router_version {
+                j["routerVersion"] = serde_json::json!(ver);
+            }
+            if !report.route_reasons.is_empty() {
+                j["routeReasons"] = serde_json::json!(report.route_reasons);
+            }
+            if let Some(sc) = report.source_commit {
+                j["sourceCommit"] = serde_json::json!(sc);
+            }
+            if let Some(d) = &report.program_digest {
+                j["programDigest"] = serde_json::json!(d);
+            }
             println!("{}", serde_json::to_string_pretty(&j)?);
         } else {
             println!("inferred            {}", counts.valid_rdf);
@@ -1765,5 +1846,212 @@ ex:c ex:sameTown ex:d .
             t1.elapsed()
         );
         assert!(!blocked.exists());
+    }
+
+    #[test]
+    fn cli_profile_auto_persists_reroutes_on_bare_rerun_and_keeps_query_default_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                  @prefix ex: <http://example.org/> .\n\
+                  ex:Dog rdfs:subClassOf ex:Animal .\n\
+                  ex:fido a ex:Dog ; rdfs:label \"Fido\" .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: InferCommandArgs,
+        }
+        let parse_args = |argv: &[&str]| -> InferCommandArgs {
+            use clap::Parser;
+            TestCli::try_parse_from(argv).unwrap().args
+        };
+        let db_str = db.to_str().unwrap();
+
+        // 1. Run with `--profile auto`: resolves to `rdfs-simple`, persists format 3 record.
+        run(
+            parse_args(&[
+                "infer",
+                "--loc",
+                db_str,
+                "--profile",
+                "auto",
+                "--threads",
+                "1",
+            ]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let rec1 = state::read_reasoning_file(&db).unwrap();
+        assert_eq!(rec1.reasoning_format, 3);
+        assert_eq!(rec1.profile, "rdfs-simple");
+        assert_eq!(rec1.requested_profile.as_deref(), Some("auto"));
+        assert_eq!(rec1.resolved_profile.as_deref(), Some("rdfs-simple"));
+        assert_eq!(rec1.router_version, Some(sparkles_reasoner::ROUTER_VERSION));
+        assert!(rec1.source_commit.is_some());
+        assert!(rec1.program_digest.is_some());
+
+        // 2. Add OWL declaration and run BARE `sparkles infer --loc db` (no `--profile`):
+        // must restore `auto` and promote to `owl-rl`!
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                  @prefix ex: <http://example.org/> .\n\
+                  ex:Dog a owl:Class .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        run(
+            parse_args(&["infer", "--loc", db_str, "--threads", "1"]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let rec2 = state::read_reasoning_file(&db).unwrap();
+        assert_eq!(rec2.profile, "owl-rl");
+        assert_eq!(rec2.requested_profile.as_deref(), Some("auto"));
+        assert_eq!(rec2.resolved_profile.as_deref(), Some("owl-rl"));
+
+        // 3. Initial bare CLI run on a fresh database still defaults to `rdfs`.
+        let db2 = dir.path().join("db2");
+        let store2 = Store::open(&db2, StoreOptions::default()).unwrap();
+        store2
+            .load(&[sparkles::io::Source::from_bytes(
+                b"<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .\n".to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store2);
+        let db2_str = db2.to_str().unwrap();
+        run(
+            parse_args(&["infer", "--loc", db2_str, "--threads", "1"]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let rec_default = state::read_reasoning_file(&db2).unwrap();
+        assert_eq!(rec_default.profile, "rdfs");
+        assert_eq!(rec_default.requested_profile.as_deref(), Some("rdfs"));
+
+        // 4. `--query-default auto --query-only --profile auto` stores independent query setting.
+        run(
+            parse_args(&[
+                "infer",
+                "--loc",
+                db2_str,
+                "--query-default",
+                "auto",
+                "--query-only",
+                "--profile",
+                "auto",
+            ]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let qsetting = sparkles::reasoning::setting::read(&db2).unwrap();
+        assert_eq!(qsetting.query_reasoning_format, 2);
+        assert_eq!(qsetting.default.as_deref(), Some("auto"));
+        assert_eq!(qsetting.profile.as_deref(), Some("auto"));
+        assert_eq!(qsetting.requested_profile.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn bare_cli_rerun_preserves_persisted_promotion_ceiling() {
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: InferCommandArgs,
+        }
+        let parse_args = |argv: &[&str]| -> InferCommandArgs {
+            use clap::Parser;
+            TestCli::try_parse_from(argv).unwrap().args
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                  @prefix ex: <http://example.org/> .\n\
+                  ex:Dog rdfs:subClassOf ex:Animal .\n\
+                  ex:fido a ex:Dog .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        let db_str = db.to_str().unwrap();
+        run(
+            parse_args(&[
+                "infer",
+                "--loc",
+                db_str,
+                "--profile",
+                "auto",
+                "--threads",
+                "1",
+            ]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let mut rec1 = state::read_reasoning_file(&db).unwrap();
+        assert_eq!(rec1.profile, "rdfs-simple");
+        // Persist an explicit promotion ceiling of "rdfs" (e.g. set via HTTP or config).
+        rec1.promotion_ceiling = Some("rdfs".to_string());
+        state::write_reasoning_file(&db, Some(&rec1)).unwrap();
+
+        // Add an OWL declaration that would otherwise promote to owl-rl.
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                  @prefix ex: <http://example.org/> .\n\
+                  ex:Dog a owl:Class .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        // Bare CLI rerun must enforce AND preserve the persisted promotion ceiling.
+        run(
+            parse_args(&["infer", "--loc", db_str, "--threads", "1"]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+        let rec2 = state::read_reasoning_file(&db).unwrap();
+        assert_eq!(rec2.requested_profile.as_deref(), Some("auto"));
+        assert_eq!(rec2.profile, "rdfs");
+        assert_eq!(rec2.resolved_profile.as_deref(), Some("rdfs"));
+        assert_eq!(rec2.promotion_ceiling.as_deref(), Some("rdfs"));
+        assert!(
+            rec2.route_reasons
+                .iter()
+                .any(|r| r == "promotion-capped-by-ceiling"),
+            "expected promotion-capped-by-ceiling, got {:?}",
+            rec2.route_reasons
+        );
     }
 }

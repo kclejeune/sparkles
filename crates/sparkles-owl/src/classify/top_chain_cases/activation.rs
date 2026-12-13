@@ -718,7 +718,71 @@ fn paid_horn_fallback_keeps_legacy_top_chain_answer() {
     assert!(!horn.stats.horn_over_budget);
     assert!(horn_grant.accepted() > el_grant.accepted());
 
-    let cap = horn_grant.accepted() - 1;
+    // Locate the admission edge for a completed Horn taxonomy. A pool refusal
+    // during tracked taxonomy can shed optional metadata and still finish in Horn.
+    let mut lower = el_grant.accepted();
+    let mut upper = horn_grant.accepted();
+    let finishes_horn = |cap| {
+        let trial = Arc::new(accounting::Grant::default());
+        let mut sat = Saturation::new();
+        let limits = Limits {
+            cover_later: true,
+            ..trial.limits(cap)
+        };
+        let result = sat.classify(&input, None, &limits);
+        assert!(trial.accepted() <= cap);
+        match result {
+            Ok(out) => {
+                let is_horn = sat.index.as_ref().unwrap().horn.is_some();
+                assert_eq!(out.stats.horn_over_budget, !is_horn);
+                is_horn
+            }
+            Err(Error::Memory { .. }) => false,
+            Err(e) => panic!("unexpected error at pool ceiling {cap}: {e:?}"),
+        }
+    };
+    assert!(!finishes_horn(lower));
+    assert!(finishes_horn(upper));
+    while upper - lower > 1 {
+        let middle = lower + (upper - lower) / 2;
+        if finishes_horn(middle) {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
+    }
+    let cap = upper - 1;
+
+    // At the adjacent ceiling Horn completes without coverage. The deferred and
+    // immediate coverage paths must refuse the same allocation on that taxonomy.
+    let deferred_grant = Arc::new(accounting::Grant::default());
+    let mut deferred = Saturation::new();
+    let mut admitted = deferred
+        .classify_admitted(
+            &input,
+            None,
+            &Limits {
+                cover_later: true,
+                ..deferred_grant.limits(upper)
+            },
+        )
+        .unwrap();
+    assert!(!admitted.classification().stats.horn_over_budget);
+    assert!(deferred.index.as_ref().unwrap().horn.is_some());
+    let coverage_error = admitted
+        .cover(&input, deferred.excluded(), None)
+        .unwrap_err();
+    assert!(matches!(coverage_error, Error::Memory { used, .. } if used > upper));
+
+    let coverage_grant = Arc::new(accounting::Grant::default());
+    let mut covered_horn = Saturation::new();
+    let coverage_result = covered_horn.classify(&input, None, &coverage_grant.limits(upper));
+    assert_eq!(coverage_result.err(), Some(coverage_error));
+    assert!(covered_horn.index.as_ref().unwrap().horn.is_some());
+    for grant in [&deferred_grant, &coverage_grant] {
+        assert!(grant.accepted() <= upper);
+        assert!(grant.calls().iter().any(|&(_, admitted)| !admitted));
+    }
     let grant = Arc::new(accounting::Grant::default());
     let mut fallback = Saturation::new();
     let probe = observe(&mut fallback);

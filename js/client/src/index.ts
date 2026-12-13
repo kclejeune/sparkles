@@ -27,6 +27,13 @@ import {
   type SparqlDataset,
 } from '@sparkles-rdf/common';
 import { jsonRows, parseNQuad } from './parsers.js';
+import { batchText } from './batch.js';
+import {
+  previewOutcome,
+  readUpdatePreview,
+  type UpdatePreview,
+  type UpdatePreviewOptions,
+} from './preview.js';
 import {
   BodyReader,
   checkSignal,
@@ -37,6 +44,9 @@ import {
 } from './transport.js';
 export * from '@sparkles-rdf/common';
 export type { paths, components };
+export type { UpdatePreview, UpdatePreviewOptions };
+
+type BatchCollector = { update(text: string): void };
 
 export interface RemoteCommit {
   seq: bigint;
@@ -366,7 +376,12 @@ export class SparklesClient {
       options.graphStoreUrl,
     );
   }
-  async request(path: string, init: RequestInit = {}, safe = false): Promise<Response> {
+  async request(
+    path: string,
+    init: RequestInit = {},
+    safe = false,
+    acceptError?: (response: Response) => boolean,
+  ): Promise<Response> {
     const url = /^https?:\/\//.test(path) ? path : this.baseUrl + path;
     const retries = safe ? (this.options.maxRetries ?? 3) : 0;
     for (let attempt = 0; ; attempt++) {
@@ -388,7 +403,7 @@ export class SparklesClient {
         await delay(wait, init.signal);
         continue;
       }
-      if (!response.ok && response.status !== 304) {
+      if (!response.ok && response.status !== 304 && !acceptError?.(response)) {
         const failure = await error(response);
         checkSignal(init.signal);
         throw failure;
@@ -399,6 +414,7 @@ export class SparklesClient {
 }
 
 class RemoteResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
+  readonly #variables: readonly RDF.Variable[];
   private stopped = false;
   private queue: Promise<unknown> = Promise.resolve();
   private closing?: Promise<void>;
@@ -406,8 +422,13 @@ class RemoteResult<T> implements AsyncIterable<T>, AsyncIterator<T> {
     readonly type: 'bindings' | 'quads',
     private iterator: AsyncIterator<T>,
     private reader: BodyReader,
-    readonly variables: RDF.Variable[] = [],
-  ) {}
+    variables: readonly RDF.Variable[] = [],
+  ) {
+    this.#variables = variables;
+  }
+  get variables(): readonly RDF.Variable[] {
+    return this.#variables;
+  }
   [Symbol.asyncIterator]() {
     return this;
   }
@@ -521,9 +542,9 @@ export class RemoteDataset implements SparqlDataset {
     const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
     if (!response.body) throw new RdfSyntaxError('Empty SPARQL response');
     if (contentType === 'application/sparql-results+json' || contentType === 'application/json') {
-      const reader = new BodyReader(response.body, signal),
-        variables: RDF.Variable[] = [];
-      const iterator = jsonRows(reader, variables, options.factory ?? factory);
+      const reader = new BodyReader(response.body, signal);
+      const metadata: { variables?: readonly RDF.Variable[] } = {};
+      const iterator = jsonRows(reader, metadata, options.factory ?? factory);
       try {
         // Prime through the head to one row. ASK is fully validated before return.
         const first = await iterator.next();
@@ -536,7 +557,12 @@ export class RemoteDataset implements SparqlDataset {
           if (!first.done) yield first.value;
           yield* iterator;
         })();
-        return new RemoteResult<Bindings>('bindings', feed, reader, variables) as BindingsResult;
+        return new RemoteResult<Bindings>(
+          'bindings',
+          feed,
+          reader,
+          metadata.variables,
+        ) as BindingsResult;
       } catch (e) {
         await reader.cancel();
         reader.release();
@@ -606,19 +632,40 @@ export class RemoteDataset implements SparqlDataset {
     }
     return r;
   }
-  async update(text: string, options: UpdateOptions = {}): Promise<UpdateResult> {
+  /** Submit one SPARQL Update request, which Sparkles executes atomically. */
+  update(text: string, options: UpdateOptions = {}): Promise<UpdateResult> {
+    return this.submitUpdate(text, options);
+  }
+  private async submitUpdate(
+    text: string,
+    options: UpdateOptions,
+    statements?: number,
+  ): Promise<UpdateResult> {
     const signal = operationSignal(options),
       p = params(options, this.name !== undefined),
       headers = writeHeaders(options, this.name !== undefined);
     if (this.name !== undefined) p.set('receipt', 'true');
     headers.set('content-type', 'application/sparql-update');
     headers.set('accept', 'application/json');
-    const response = await this.client.request(withParams(this.path('update'), p), {
-      signal,
-      method: 'POST',
-      headers,
-      body: prologue(text, options),
-    });
+    const bodyText = prologue(text, options);
+    let response: Response;
+    try {
+      response = await this.client.request(withParams(this.path('update'), p), {
+        signal,
+        method: 'POST',
+        redirect: statements === undefined ? undefined : 'error',
+        headers,
+        body: bodyText,
+      });
+    } catch (e) {
+      if (statements === undefined || !(e instanceof SparklesError) || e.details.status !== 413)
+        throw e;
+      const requestBytes = new TextEncoder().encode(bodyText).byteLength;
+      throw new BudgetExceededError(
+        `Server refused a batch of ${statements} statements and ${requestBytes} UTF-8 bytes`,
+        { ...e.details, statements, requestBytes },
+      );
+    }
     if (response.status === 204) return { inserted: 0n, deleted: 0n, countsReported: false };
     const body = (await response.json()) as any;
     const receipt = receiptOf(body);
@@ -629,19 +676,80 @@ export class RemoteDataset implements SparqlDataset {
       receipt,
     };
   }
-  async batch(
-    callback: (batch: { update(text: string): void }) => void,
-    options: UpdateOptions = {},
-  ) {
-    if (options.dryRun) throw new UnsupportedError('Remote writes do not support dryRun');
-    const updates: string[] = [];
-    const result: unknown = callback({ update: (text) => updates.push(text) });
-    if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-      void Promise.resolve(result).catch(() => {});
-      throw new UnsupportedError('Remote batch callbacks must be synchronous');
+  /** Evaluate a Sparkles update and report its effects without committing. */
+  async previewUpdate(text: string, options: UpdatePreviewOptions = {}): Promise<UpdatePreview> {
+    if (this.name === undefined)
+      throw new UnsupportedError('Plain SPARQL endpoints do not support Sparkles update previews');
+    const signal = operationSignal(options);
+    const body = prologue(text, options);
+    const p = params(options, true);
+    const headers = writeHeaders(options, true);
+    if (options.changes !== undefined) {
+      if (!Number.isInteger(options.changes) || options.changes < 0 || options.changes > 10_000)
+        throw new InvalidInputError('changes must be an integer between 0 and 10000');
+      p.set('changes', String(options.changes));
     }
-    if (!updates.length) throw new InvalidInputError('A batch needs at least one update');
-    return this.update(updates.join(';\n'), options);
+    headers.set('content-type', 'application/vnd.sparkles.update-preview+json');
+    headers.set('accept', 'application/json');
+    // Keep form delimiters out of the envelope even if a component mislabels its media type.
+    const envelope = JSON.stringify({ previewUpdate: body }).replaceAll('&', '\\u0026');
+    let response: Response;
+    try {
+      response = await this.client.request(
+        withParams(this.path('update'), p),
+        { signal, method: 'POST', headers, body: envelope, redirect: 'error' },
+        false,
+        (reply) => previewOutcome(reply) !== undefined,
+      );
+    } catch (error) {
+      if (
+        error instanceof SparklesError &&
+        (error.details.status === 415 ||
+          (error instanceof InvalidInputError &&
+            error.details.status === 400 &&
+            error.details.error === "missing 'update' parameter"))
+      )
+        throw new UnsupportedError(
+          'The server does not support Sparkles update previews',
+          error.details,
+        );
+      throw error;
+    }
+    return readUpdatePreview(response);
+  }
+  /** Assemble one SPARQL Update request from individual statements. */
+  batch(updates: readonly string[], options?: UpdateOptions): Promise<UpdateResult>;
+  /** Collect statements synchronously, then submit one SPARQL Update request. */
+  batch<T>(
+    callback: (
+      batch: BatchCollector,
+    ) => T & (Extract<T, PromiseLike<unknown>> extends never ? unknown : never),
+    options?: UpdateOptions,
+  ): Promise<UpdateResult>;
+  async batch(
+    input: readonly string[] | ((batch: BatchCollector) => unknown),
+    options: UpdateOptions = {},
+  ): Promise<UpdateResult> {
+    if (options.dryRun) throw new UnsupportedError('Remote writes do not support dryRun');
+    let updates: readonly string[];
+    if (typeof input === 'function') {
+      const collected: string[] = [];
+      const result = input({
+        update(text) {
+          collected.push(text);
+        },
+      });
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).catch(() => {});
+        throw new UnsupportedError('Remote batch callbacks must be synchronous');
+      }
+      updates = collected;
+    } else {
+      if (!Array.isArray(input)) throw new InvalidInputError('Expected an array of updates');
+      updates = input;
+    }
+    const text = batchText(updates, this.name !== undefined);
+    return this.submitUpdate(text, options, updates.length);
   }
   private graph(
     method: 'GET',

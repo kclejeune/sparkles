@@ -1012,7 +1012,7 @@ fn cold_incremental_rules_memory_refusal_does_not_poison_cache() {
 
 #[test]
 fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
-    use sparkles_core::sparql::reasoning::{ReasoningProvider, SessionRequest};
+    use sparkles_core::sparql::reasoning::{ReasoningProvider, SessionRead, SessionRequest};
 
     let store = Store::in_memory(StoreOptions::default());
     let mut onto = String::from(
@@ -1024,9 +1024,7 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
          ex:p a owl:ObjectProperty .
          ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ; owl:someValuesFrom owl:Thing ] .\n",
     );
-    // 320 subclasses of an unrelated class ex:B with ~1000-byte IRIs => ~644 structural
-    // triples (<= 1024, so Tbox::read's scan batch is 512 KiB) and Tbox::approx_bytes()
-    // is ~680 KiB without inflating ex:p's rewrite branches.
+    // The unrelated subclasses grow the TBox without inflating ex:p's rewrite branches.
     for i in 0..320 {
         onto.push_str(&format!(
             "ex:SubClassLongName_{i:03}_{} a owl:Class ; rdfs:subClassOf ex:B .\n",
@@ -1045,7 +1043,8 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
     .with_pool(pool.clone());
 
     // 1. Warm the TBOXES cache (no_cache: false), then verify cache hit still admits budget.
-    crate::qlrewrite::clear_for_test();
+    let _kept = crate::qlrewrite::KEPT_TEST_LOCK.lock();
+    crate::qlrewrite::clear();
     let warm_req = SessionRequest {
         snap: store.snapshot(),
         readable: None,
@@ -1108,59 +1107,51 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
     drop(rewritten);
     assert_eq!(pool.granted(), 0);
 
-    // 3. Cold TBox + rewrite combined live bytes exceeding budget must refuse during
-    // rewriting, while cold TBox reading and rewriting each fit separately under `combined_cap`.
-    let combined_cap = 900 * 1024u64;
-    let combined_pool = QueryPool::new(combined_cap);
-
-    // 3a. Cold TBox scan + ChargedTbox alone fits in `combined_cap`.
-    crate::qlrewrite::clear_for_test();
-    let solo_tbox = ql
-        .owl_ql_tbox(&SessionRequest {
-            snap: store.snapshot(),
-            readable: None,
-            stop: Arc::new(|| Ok(())),
-            max_memory: Some((16 * MIB) as u64),
-            memory_parent: Some(combined_pool.work_parent()),
-            no_cache: true,
-        })
-        .unwrap()
-        .expect("cold TBox must fit alone in combined_cap");
-    assert_eq!(combined_pool.granted(), 0);
-
-    // 3b. Rewriting alone (against the already-built TBox) fits in `combined_cap`.
-    let solo_rw = crate::qlrewrite::rewrite_query_guarded_with_parent(
-        &parsed,
-        &[],
-        &solo_tbox,
-        crate::qlrewrite::DEFAULT_MAX_UNION,
-        Some((16 * MIB) as u64),
-        Some(combined_pool.work_parent()),
-        &|| Ok(()),
+    // 3. Measure the active TBox and rewrite separately. The cold parse overlaps
+    // both decoded and parsed terms, so use the warm lookup to isolate the TBox's
+    // retained admission from its parser scratch.
+    let tbox_budget = Budget::new(Some(16 * MIB));
+    let solo_tbox = crate::qlrewrite::tbox_charged(
+        &SessionRead::from(&warm_req),
+        &crate::Inputs::default(),
+        &tbox_budget,
     )
-    .unwrap()
-    .expect("rewriting alone must fit in combined_cap");
-    assert!(combined_pool.granted() > 0);
-    drop(solo_rw);
-    drop(solo_tbox);
-    assert_eq!(combined_pool.granted(), 0);
-
-    // 3c. Cold TBox + rewrite sharing one budget must refuse during rewriting.
-    crate::qlrewrite::clear_for_test();
-    let combined_err = ql
-        .rewrite_guarded(
+    .unwrap();
+    let rewrite_only = |budget| {
+        crate::qlrewrite::rewrite_query_in_budget_with_extensions(
             &parsed,
             &[],
-            &SessionRequest {
-                snap: store.snapshot(),
-                readable: None,
-                stop: Arc::new(|| Ok(())),
-                max_memory: Some((16 * MIB) as u64),
-                memory_parent: Some(combined_pool.work_parent()),
-                no_cache: true,
-            },
+            &solo_tbox,
+            &[],
+            crate::qlrewrite::DEFAULT_MAX_UNION,
+            budget,
+            None,
+            Some(&warm_req.snap),
+            &|| Ok(()),
         )
-        .unwrap_err();
+        .unwrap()
+        .expect("rewriting alone")
+    };
+    let rewrite_budget = Budget::new(Some(16 * MIB));
+    drop(rewrite_only(&rewrite_budget));
+    let combined_cap = tbox_budget.peak().max(rewrite_budget.peak()) + (64 << 10);
+    assert!(combined_cap < tbox_budget.used() + rewrite_budget.peak());
+    let combined_pool = QueryPool::new(combined_cap as u64);
+    let combined_req = SessionRequest {
+        snap: warm_req.snap.clone(),
+        memory_parent: Some(combined_pool.work_parent()),
+        ..warm_req
+    };
+    drop(ql.owl_ql_tbox_guarded(&combined_req).unwrap().unwrap());
+    assert_eq!(combined_pool.granted(), 0);
+    drop(rewrite_only(&Budget::with_parent(
+        Some(16 * MIB),
+        Some(combined_pool.work_parent()),
+    )));
+    assert_eq!(combined_pool.granted(), 0);
+    drop(solo_tbox);
+
+    let combined_err = ql.rewrite_guarded(&parsed, &[], &combined_req).unwrap_err();
     assert!(
         matches!(
             combined_err,
@@ -1169,7 +1160,7 @@ fn owl_ql_tbox_hit_combined_budget_and_rewritten_guard_stay_charged() {
                 ..
             })
         ),
-        "combined cold TBox + rewrite must refuse under tight pool: {combined_err:?}"
+        "the active TBox and rewrite must share the tight pool: {combined_err:?}"
     );
     assert_eq!(combined_pool.granted(), 0);
 }

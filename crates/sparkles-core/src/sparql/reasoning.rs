@@ -90,6 +90,24 @@ pub enum Materialization {
     Derive { reason: String },
 }
 
+/// The C08 distinction behind an allowed F17 StaleRead. The query keeps this
+/// independently of the mutable dataset record and the human-readable reason.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadWarning {
+    Stale,
+    Unknown,
+}
+
+/// A materialized fast-path decision, including the warning from this read.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct MaterializedRead {
+    pub decision: Materialization,
+    pub warnings: Vec<String>,
+    pub warning: Option<ReadWarning>,
+}
+
 /// A term that a derivation made and the store does not have.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalTerm {
@@ -169,6 +187,99 @@ pub struct SessionRequest {
     pub memory_parent: Option<sparkles_budget::ParentHandle>,
     /// neither read nor fill the cache of derived tables
     pub no_cache: bool,
+}
+
+/// A session's read policy. Controlled bindings stay inside their admitted view.
+/// An ordinary provider invocation can also borrow its caller's existing binding.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct SessionPolicy(Policy);
+
+#[derive(Clone)]
+enum Policy {
+    Caller(Arc<crate::access::GraphAccess>),
+    Prepared(crate::access::PreparedView),
+}
+
+impl SessionPolicy {
+    fn access(&self) -> &crate::access::GraphAccess {
+        match &self.0 {
+            Policy::Caller(a) => a,
+            Policy::Prepared(view) => view.access(),
+        }
+    }
+
+    pub fn allows_named_iri(&self, iri: &str) -> bool {
+        self.access().read.allows_named_iri(iri)
+    }
+
+    pub fn allows_default(&self) -> bool {
+        self.access().read.default_graph()
+    }
+
+    pub fn hides_triples(&self) -> bool {
+        self.access().hides_triples()
+    }
+
+    pub fn read_key(&self) -> String {
+        let a = self.access();
+        match &a.triples {
+            Some(t) => format!("{}|{}", a.read_key(), t.read_key()),
+            None => a.read_key(),
+        }
+    }
+}
+
+/// The inputs for routing and the selected provider. Every owning handle to
+/// newly allocated mask storage retains its admission, even a detached delta.
+/// The bound policy can be inspected only through its admitted handle.
+#[doc(hidden)]
+pub struct SessionRead {
+    pub snap: Arc<Snapshot>,
+    pub readable: Option<SessionPolicy>,
+    pub stop: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    pub max_memory: Option<u64>,
+    pub memory_parent: Option<sparkles_budget::ParentHandle>,
+    pub no_cache: bool,
+}
+
+impl From<&SessionRequest> for SessionRead {
+    fn from(req: &SessionRequest) -> Self {
+        Self {
+            snap: req.snap.clone(),
+            readable: req
+                .readable
+                .clone()
+                .map(|a| SessionPolicy(Policy::Caller(a))),
+            stop: req.stop.clone(),
+            max_memory: req.max_memory,
+            memory_parent: req.memory_parent.clone(),
+            no_cache: req.no_cache,
+        }
+    }
+}
+
+impl SessionRequest {
+    /// Prepare once per provider invocation. Always apply the returned policy
+    /// to the physical snapshot. Already masked inputs remain caller-owned.
+    #[doc(hidden)]
+    pub fn prepare_read_only(&self) -> Result<SessionRead> {
+        (self.stop)()?;
+        let mut req = SessionRead::from(self);
+        if let Some(policy) = &self.readable {
+            let prep = crate::access::Preparation::for_session(self)?;
+            let view =
+                crate::access::triples::controlled::prepare_session(policy, &self.snap, &prep)?;
+            req.snap = view.snapshot_arc();
+            req.readable =
+                (!view.reads_everything()).then(|| SessionPolicy(Policy::Prepared(view.clone())));
+            req.max_memory = self
+                .max_memory
+                .map(|limit| limit.saturating_sub(prep.used()));
+            req.stop = Arc::new(move || view.query_input().2.check());
+        }
+        Ok(req)
+    }
 }
 
 /// A query rewritten before it is planned, as OWL 2 QL rewriting does (spec F17 §7).
@@ -269,6 +380,26 @@ pub trait ReasoningProvider: Send + Sync {
         let _ = req;
         None
     }
+    /// Like [`reads_all`](Self::reads_all), also returning provider-level warnings (such
+    /// as outside-RL coverage disclosures from automatic profile routing) that must still
+    /// be emitted on the materialized fast path without starting a session.
+    fn reads_all_with_warnings(
+        &self,
+        req: &SessionRequest,
+    ) -> Option<(Materialization, Vec<String>)> {
+        self.reads_all(req).map(|m| (m, Vec::new()))
+    }
+    /// A provider with typed freshness metadata can supply it in the same
+    /// operation that decides whether the materialization answers all patterns.
+    #[doc(hidden)]
+    fn materialized_read(&self, req: &SessionRequest) -> Option<MaterializedRead> {
+        self.reads_all_with_warnings(req)
+            .map(|(decision, warnings)| MaterializedRead {
+                decision,
+                warnings,
+                warning: None,
+            })
+    }
     /// Whether [`rewrite`](Self::rewrite) can rewrite a query. Defaults to `true` so
     /// custom providers that override `rewrite` keep working without opting in.
     /// Providers that never rewrite can return `false` so callers avoid creating a child
@@ -342,6 +473,11 @@ pub trait ReasoningSession: Send {
     /// answers [`Materialization::NotRead`].
     fn materialization(&self) -> Materialization {
         Materialization::NotRead
+    }
+    /// The warning established by this session's materialization decision.
+    #[doc(hidden)]
+    fn read_warning(&self) -> Option<ReadWarning> {
+        None
     }
 }
 
@@ -837,7 +973,7 @@ pub(crate) fn apply(
     }
     let req = request(ctx, opts);
     let reads_all = if auto && rewritten.is_none() {
-        provider.reads_all(&req)
+        provider.materialized_read(&req)
     } else {
         None
     };
@@ -877,7 +1013,7 @@ pub(crate) fn request(ctx: &Ctx, opts: &QueryOptions) -> SessionRequest {
             Ok(())
         }) as Arc<dyn Fn() -> Result<()> + Send + Sync>
     };
-    let readable = ctx.graphs.clone().filter(|a| !a.reads_all());
+    let readable = ctx.graphs.clone().filter(|a| !a.reads_everything());
     SessionRequest {
         snap: ctx.snap.clone(),
         readable,
@@ -920,7 +1056,7 @@ fn apply_derive(
     execute: bool,
     collect: Collect,
     req: SessionRequest,
-    reads_all: Option<Materialization>,
+    reads_all: Option<MaterializedRead>,
     rewritten: Option<&Rewritten>,
     t0: Instant,
 ) -> Result<()> {
@@ -928,7 +1064,15 @@ fn apply_derive(
     // ---- under `auto`, a materialization that answers every pattern: the query reads
     // it as materialized reasoning does, and EXPLAIN alone starts a session to show the
     // estimates (spec F17 §4.3 as built)
-    if execute && let Some(materialization) = reads_all.clone() {
+    if execute && let Some(read) = reads_all.clone() {
+        ctx.read_warning = read.warning;
+        let materialization = read.decision;
+        for w in read.warnings {
+            ctx.warn(super::ctx::PlanWarning {
+                code: "reasoning",
+                message: w,
+            });
+        }
         ctx.reasoning = Some(Arc::new(Applied {
             label: provider.label(),
             rdfs_skipped,
@@ -958,6 +1102,7 @@ fn apply_derive(
     let mut session = provider.start(req)?;
     // ---- under `auto`, whether the materialized inferences answer (spec F17 §4.1, §4.2)
     let materialization = if auto {
+        ctx.read_warning = session.read_warning();
         session.materialization()
     } else {
         Materialization::NotRead

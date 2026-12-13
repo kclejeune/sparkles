@@ -11,6 +11,7 @@
 //!    streaming producer otherwise. Explicit `execution=streaming` always stays on the
 //!    blocking pool so client disconnect cancels it immediately.
 
+use super::sparql::QueryInferences;
 use super::*;
 use axum::body::{Body, BodyDataStream};
 use futures_util::Stream;
@@ -93,7 +94,7 @@ pub(super) struct Serve {
     pub prefixes: std::collections::BTreeMap<String, String>,
     pub io: Option<Arc<sparkles::ioacct::Profile>>,
     pub timeout: Option<std::time::Duration>,
-    pub with_extra: bool,
+    pub inferences: QueryInferences,
     /// the start of the query, for the phase spans (`None` when OTel is off)
     pub t0: Option<std::time::SystemTime>,
     /// The quick-query key of an answer that automatic execution chose to stream, and
@@ -148,6 +149,7 @@ struct OpenMeta {
     seq: u64,
     resolved: Option<sparkles::history::Resolved>,
     derived: Option<Arc<sparkles::sparql::reasoning::Applied>>,
+    warning: Option<sparkles::sparql::reasoning::ReadWarning>,
     algorithmic: bool,
     fmt: ResolvedFormat,
     t0: Option<std::time::SystemTime>,
@@ -353,10 +355,11 @@ fn build_cursor_headers(
     ds: &Arc<Dataset>,
     params: &Params,
     uri: &Uri,
-    with_extra: bool,
+    inferences: QueryInferences,
     seq: u64,
     resolved: Option<&sparkles::history::Resolved>,
     derived: Option<&sparkles::sparql::reasoning::Applied>,
+    warning: Option<sparkles::sparql::reasoning::ReadWarning>,
     content_type: &'static str,
     describe_truncated: bool,
     body: Body,
@@ -380,16 +383,14 @@ fn build_cursor_headers(
         );
     }
     let response = history::history_headers(response, resolved, uri);
-    let response = super::with_reasoning(response, derived);
-    match resolved {
-        Some(r) if r.historical => super::with_historical_stale_read(response, derived),
-        _ => with_inferences(
-            response,
-            ds,
-            with_extra && derived.is_none_or(|a| a.reads_inferred()),
-            seq,
-        ),
-    }
+    inferences.headers(
+        response,
+        ds,
+        seq,
+        resolved.is_some_and(|r| r.historical),
+        derived,
+        warning,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -399,7 +400,7 @@ fn finish_serialized_response(
     uri: &Uri,
     guard: CancelOnDrop,
     timeout: Option<std::time::Duration>,
-    with_extra: bool,
+    inferences: QueryInferences,
     meta: OpenMeta,
     quick: Option<(u64, Instant)>,
     serialized: ApiResult<stream::Serialized>,
@@ -455,10 +456,11 @@ fn finish_serialized_response(
         ds,
         params,
         uri,
-        with_extra,
+        inferences,
         meta.seq,
         meta.resolved.as_ref(),
         meta.derived.as_deref(),
+        meta.warning,
         meta.fmt.content_type,
         describe_truncated,
         body,
@@ -518,7 +520,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
     } = request;
     let at = history::at_param(&params)?;
     let timeout = options.timeout;
-    let with_extra = !options.default_graph_extra.is_empty();
+    let inferences = QueryInferences::new(&ds, &options);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let t0 = sparkles_runtime::otel::start();
     let prefixes = prefix_map
@@ -552,6 +554,8 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
         move || {
             let quick_began = Instant::now();
             let (snapshot, resolved) = history::snapshot_for(&open_ds, at.as_ref(), &options)?;
+            #[cfg(all(test, feature = "reasoning"))]
+            crate::router_tests::reasoning::change_on_read(&open_ds, false);
             let seq = snapshot.commit;
             let cursor = super::sparql::parse_cache::query_execution_cached(
                 snapshot,
@@ -561,6 +565,9 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
                 ExecutionMode::Streaming,
             )?;
             let derived = cursor.reasoning();
+            let warning = cursor.read_warning();
+            #[cfg(all(test, feature = "reasoning"))]
+            crate::router_tests::reasoning::change_on_read(&open_ds, true);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
             let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
@@ -582,6 +589,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
                     seq,
                     resolved,
                     derived,
+                    warning,
                     algorithmic,
                     fmt: ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph),
                     t0,
@@ -642,7 +650,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
             &uri,
             guard,
             timeout,
-            with_extra,
+            inferences,
             meta,
             None,
             serialized,
@@ -677,7 +685,7 @@ pub(super) async fn run_auto_pool(
         quick_key,
     } = req;
     let timeout = options.timeout;
-    let with_extra = !options.default_graph_extra.is_empty();
+    let inferences = QueryInferences::new(&ds, &options);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let failed_plan_flag = format == SolutionsFormat::Sparkles;
     let prefixes = prefix_map
@@ -731,6 +739,7 @@ pub(super) async fn run_auto_pool(
                     #[cfg(test)]
                     route_stats::note_pool_auto(quick_key);
                     let derived = cursor.reasoning();
+                    let warning = cursor.read_warning();
                     let algorithmic = cursor.uses_algorithms();
                     let kind = cursor.kind();
                     let fmt =
@@ -753,6 +762,7 @@ pub(super) async fn run_auto_pool(
                             seq,
                             resolved,
                             derived,
+                            warning,
                             algorithmic,
                             fmt: ResolvedFormat::resolve(
                                 kind,
@@ -840,7 +850,7 @@ pub(super) async fn run_auto_pool(
                 uri,
                 guard,
                 timeout,
-                with_extra,
+                inferences,
                 meta,
                 quick,
                 serialized,
@@ -937,7 +947,7 @@ async fn run_in_place_mode(
         ..
     } = req;
     let timeout = options.timeout;
-    let with_extra = !options.default_graph_extra.is_empty();
+    let inferences = QueryInferences::new(&ds, &options);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let failed_plan_flag = format == SolutionsFormat::Sparkles;
     let dataset_id = ds.store.dataset_id().to_string();
@@ -983,6 +993,7 @@ async fn run_in_place_mode(
             other => other,
         };
         let derived = execution.reasoning();
+        let warning = execution.read_warning();
         let algorithmic = execution.uses_algorithms();
         let kind = execution.kind();
         let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
@@ -996,6 +1007,7 @@ async fn run_in_place_mode(
             seq,
             resolved,
             derived,
+            warning,
             algorithmic,
             fmt,
             t0,
@@ -1292,10 +1304,11 @@ async fn run_in_place_mode(
                 &ds,
                 params,
                 uri,
-                with_extra,
+                inferences,
                 meta.seq,
                 meta.resolved.as_ref(),
                 meta.derived.as_deref(),
+                meta.warning,
                 meta.fmt.content_type,
                 stats.describe_truncated,
                 Body::from(body),
@@ -1438,7 +1451,7 @@ async fn run_in_place_mode(
                 uri,
                 guard,
                 timeout,
-                with_extra,
+                inferences,
                 meta,
                 quick,
                 serialized,
@@ -1467,7 +1480,7 @@ async fn run_in_place_mode(
                     prefixes: prefix_map,
                     io,
                     timeout,
-                    with_extra,
+                    inferences,
                     t0: meta.t0,
                     quick: Some((quick_key, meta.quick_began)),
                 },
@@ -1511,12 +1524,13 @@ pub(super) async fn serve(
         prefixes: prefix_map,
         io,
         timeout,
-        with_extra,
+        inferences,
         t0,
         quick,
     } = serve;
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let derived = cursor.reasoning();
+    let warning = cursor.read_warning();
     let algorithmic = cursor.uses_algorithms();
     let kind = cursor.kind();
     let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
@@ -1596,11 +1610,12 @@ pub(super) async fn serve(
         &uri,
         guard,
         timeout,
-        with_extra,
+        inferences,
         OpenMeta {
             seq,
             resolved,
             derived,
+            warning,
             algorithmic,
             fmt,
             t0,

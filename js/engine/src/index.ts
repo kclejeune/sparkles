@@ -26,6 +26,7 @@ import {
   storedGraphName,
   nativeError,
   InvalidInputError,
+  StorageError,
   UnsupportedError,
   CancelledError,
   BudgetExceededError,
@@ -1543,15 +1544,34 @@ export class Dataset extends Queryable {
     );
   }
   async dumpToFile(path: string, options: DumpOptions = {}) {
-    return BigInt(
-      await this.run<string>(options, (cancel) =>
-        this.handle.dumpFile(
-          path,
-          JSON.stringify({ ...options, signal: undefined, fromGraph: options.fromGraph?.value }),
-          cancel,
+    const graph = options.fromGraph;
+    if (graph != null && (graph.termType !== 'NamedNode' || typeof graph.value !== 'string'))
+      throw new InvalidInputError('fromGraph must be a named node');
+    // Read operation controls directly, including getters on the prototype.
+    // Once native publication succeeds, a late abort cannot undo it.
+    const { signal, timeout } = options;
+    const controls = { signal, timeout, publishedWins: true };
+    try {
+      return BigInt(
+        await this.run<string>(controls, (cancel) =>
+          this.handle.dumpFile(
+            path,
+            JSON.stringify({
+              format: options.format,
+              compression: options.compression,
+              fromGraph: graph?.value,
+            }),
+            cancel,
+          ),
         ),
-      ),
-    );
+      );
+    } catch (error) {
+      if (error !== signal?.reason && error instanceof StorageError && 'errno' in error.details) {
+        error.details.path = path;
+        error.message = `Cannot dump to ${path}. ${error.message}`;
+      }
+      throw error;
+    }
   }
   async dumpToString(options: DumpOptions = {}) {
     return new Response(this.dump(options)).text();

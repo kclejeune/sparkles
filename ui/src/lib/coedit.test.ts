@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import { ApiError } from './api';
 import AnnotationRows from './components/AnnotationRows.svelte';
@@ -22,6 +22,7 @@ import {
   startCoeditRoom,
   writeCoeditOpts,
   type CoeditEditor,
+  type CoeditEvent,
 } from './coedit';
 import type { AxiomItem } from './ontology';
 
@@ -756,10 +757,11 @@ describe('startCoeditRoom (presence ownership and delayed leave fencing)', () =>
       stream: (
         _target: string,
         _opts: { entity: string; graph?: string | null; sessionId?: string },
-        _onEvent: unknown,
+        onEvent: (event: CoeditEvent) => void,
         signal: AbortSignal,
       ) =>
         new Promise<void>((resolve) => {
+          onEvent({ type: 'presence', action: 'snapshot', editors: [] });
           if (signal.aborted) return resolve();
           signal.addEventListener('abort', () => resolve(), { once: true });
         }),
@@ -805,6 +807,81 @@ describe('startCoeditRoom (presence ownership and delayed leave fencing)', () =>
     expect(activeOnServer.size).toBe(0);
   });
 
+  it('ignores late heartbeats and events from a replaced stream and a denied room', async () => {
+    const peer: CoeditEditor = {
+      sessionId: 'peer',
+      user: 'alice',
+      displayName: 'Alice',
+      mode: 'viewing',
+      joinedAt: 1,
+      lastSeen: 1,
+    };
+    const reply = {
+      dataset: 'uni',
+      branch: 'main',
+      graph: null,
+      entity: 'urn:item',
+      ttlSeconds: 45,
+      editors: [peer],
+    };
+    const pending = Promise.withResolvers<typeof reply>();
+    const next = Promise.withResolvers<typeof reply>();
+    const streams: ((event: CoeditEvent) => void)[] = [];
+    const connected = Promise.withResolvers<void>();
+    let editors: CoeditEditor[] = [];
+    let joins = 0;
+    const room = startCoeditRoom(
+      {
+        target: 'uni',
+        entity: reply.entity,
+        graph: null,
+        drafting: false,
+        canEdit: true,
+        getDisplayName: () => 'Sam',
+        getFrameCommit: () => 1,
+        ownCommits: new Set(),
+        onEditors: (list) => {
+          editors = list;
+        },
+        onStatus: () => {},
+        onReload: () => {},
+      },
+      {
+        join: () => (++joins === 1 ? pending : next).promise,
+        leave: async () => {},
+        sleep: async () => {},
+        stream: async (_, _opts, send, signal) => {
+          streams.push(send);
+          send({ type: 'presence', action: 'snapshot', editors: [] });
+          if (streams.length === 1) return;
+          connected.resolve();
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        },
+      },
+    );
+    try {
+      await connected.promise;
+      expect(joins).toBe(2);
+      pending.resolve(reply);
+      await pending.promise;
+      expect(editors).toEqual([]);
+      streams[0]({ type: 'presence', action: 'join', editors: [peer] });
+      expect(editors).toEqual([]);
+      streams[1]({ type: 'presence', action: 'join', editors: [peer] });
+      expect(editors).toEqual([peer]);
+      streams[1]({ type: 'error', code: 'access-changed', error: 'Revoked' });
+      next.resolve(reply);
+      await next.promise;
+      room.setDrafting(true);
+      expect(joins).toBe(2);
+      expect(editors).toEqual([]);
+    } finally {
+      await room.stop();
+    }
+  });
+
   it('updates presence mode on writability or draft change without restarting the SSE stream', async () => {
     const joins: Array<{ sessionId: string; mode: string }> = [];
     let streamStarts = 0;
@@ -830,10 +907,11 @@ describe('startCoeditRoom (presence ownership and delayed leave fencing)', () =>
       stream: (
         _target: string,
         _opts: { entity: string; graph?: string | null; sessionId?: string },
-        _onEvent: unknown,
+        onEvent: (event: CoeditEvent) => void,
         signal: AbortSignal,
       ) => {
         streamStarts++;
+        onEvent({ type: 'presence', action: 'snapshot', editors: [] });
         return new Promise<void>((resolve) => {
           if (signal.aborted) return resolve();
           signal.addEventListener('abort', () => resolve(), { once: true });
@@ -877,5 +955,190 @@ describe('startCoeditRoom (presence ownership and delayed leave fencing)', () =>
     ]);
 
     await room.stop();
+  });
+});
+
+describe('co-editing read access after admission', () => {
+  const peer: CoeditEditor = {
+    sessionId: 'other',
+    user: 'Sam',
+    displayName: 'Sam',
+    mode: 'viewing',
+    joinedAt: 1,
+    lastSeen: 1,
+  };
+  const reply = {
+    dataset: 'uni',
+    branch: 'feat',
+    graph: null,
+    entity: 'urn:item',
+    ttlSeconds: 45,
+    editors: [peer],
+  };
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function open(post: (mode: string) => Promise<void>) {
+    vi.useFakeTimers();
+    const modes: string[] = [];
+    const leave = vi.fn(async () => {});
+    const onEditors = vi.fn();
+    const onReload = vi.fn();
+    const onStatus = vi.fn();
+    const close = Promise.withResolvers<void>();
+    let send: ((ev: CoeditEvent) => void) | undefined;
+    let busy = false;
+    const room = startCoeditRoom(
+      {
+        target: 'uni@feat',
+        entity: reply.entity,
+        graph: null,
+        canEdit: true,
+        drafting: true,
+        getDisplayName: () => 'Alice',
+        getFrameCommit: () => 1,
+        ownCommits: new Set(),
+        onEditors,
+        onReload,
+        onStatus,
+      },
+      {
+        join: async (_, req) => {
+          modes.push(req.mode!);
+          await post(req.mode!);
+          return reply;
+        },
+        leave,
+        stream: async (_, _opts, emit, signal) => {
+          if (busy) throw new ApiError(429, 'Stream capacity reached');
+          const first = !send;
+          send = emit;
+          emit({ type: 'presence', action: 'snapshot', editors: [peer] });
+          if (first) await close.promise;
+          else
+            await new Promise<void>((resolve) =>
+              signal.addEventListener('abort', () => resolve(), { once: true }),
+            );
+        },
+      },
+    );
+    return {
+      room,
+      modes,
+      leave,
+      onEditors,
+      onReload,
+      onStatus,
+      send: (ev: CoeditEvent) => send!(ev),
+      disconnect: () => {
+        busy = true;
+        close.resolve();
+      },
+      resume: () => {
+        busy = false;
+      },
+    };
+  }
+
+  it('clears peers through stream backoff and waits for readmission before posting', async () => {
+    const r = open(async () => {});
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.onEditors).toHaveBeenLastCalledWith([peer]);
+      r.disconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect.soft(r.onEditors).toHaveBeenLastCalledWith([]);
+      await vi.advanceTimersByTimeAsync(46_000);
+      expect(r.onEditors).toHaveBeenLastCalledWith([]);
+      expect(r.modes).toEqual(['editing']);
+      r.resume();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(r.modes).toEqual(['editing', 'editing']);
+      expect(r.onEditors).toHaveBeenLastCalledWith([peer]);
+    } finally {
+      await r.room.stop();
+    }
+  });
+
+  it.each([
+    [403, 403, ['editing', 'viewing']],
+    [403, 404, ['editing', 'viewing']],
+    [404, 403, ['editing']],
+  ] as const)(
+    'stops on editing %i and any subsequent viewing refusal %i',
+    async (edit, view, expected) => {
+      const r = open(async (mode) => {
+        throw new ApiError(mode === 'editing' ? edit : view, 'Denied');
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(45_000);
+        expect(r.modes).toEqual(expected);
+        expect(r.onEditors).toHaveBeenLastCalledWith([]);
+        expect(r.onStatus).toHaveBeenLastCalledWith(expect.any(String));
+        expect(r.leave).toHaveBeenCalledTimes(1);
+      } finally {
+        await r.room.stop();
+      }
+    },
+  );
+
+  it('keeps a later viewing heartbeat and live updates when an editing refusal arrives late', async () => {
+    const delayed = Promise.withResolvers<void>();
+    const r = open(async (mode) => {
+      if (mode === 'editing') await delayed.promise;
+    });
+    try {
+      r.room.setDrafting(false);
+      await vi.advanceTimersByTimeAsync(0);
+      delayed.reject(new ApiError(403, 'Cannot edit'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(r.modes).toEqual(['editing', 'viewing']);
+      r.send({
+        type: 'delta',
+        commit: 2,
+        parentCommit: 1,
+        graph: null,
+        entity: reply.entity,
+        added: [],
+        removed: [],
+        truncated: false,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(r.onReload).toHaveBeenCalledTimes(1);
+      r.room.setDrafting(true);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(r.modes.slice(1)).not.toContain('editing');
+      expect(r.leave).not.toHaveBeenCalled();
+      r.disconnect();
+      await vi.advanceTimersByTimeAsync(0);
+      r.resume();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(r.modes.at(-1)).toBe('viewing');
+      expect(r.onEditors).toHaveBeenLastCalledWith([peer]);
+    } finally {
+      await r.room.stop();
+    }
+  });
+
+  it('allows editing again after writability is restored and ignores the old refusal', async () => {
+    const delayed = Promise.withResolvers<void>();
+    let first = true;
+    const r = open(async () => {
+      if (first) {
+        first = false;
+        await delayed.promise;
+      }
+    });
+    try {
+      r.room.setCanEdit(false);
+      r.room.setCanEdit(true);
+      delayed.reject(new ApiError(403, 'Old edit grant'));
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(r.modes).toEqual(['editing', 'viewing', 'editing', 'editing']);
+      expect(r.leave).not.toHaveBeenCalled();
+    } finally {
+      await r.room.stop();
+    }
   });
 });

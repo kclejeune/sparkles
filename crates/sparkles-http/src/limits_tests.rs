@@ -194,6 +194,25 @@ async fn bodies_have_a_ceiling_per_request_class() {
     assert_eq!(count(&st), before + 200);
 }
 
+#[tokio::test]
+async fn preview_representation_obeys_the_update_body_ceiling() {
+    let (_d, st, app) = server(|st| {
+        st.limits.max_update_body_bytes = Some(256);
+    });
+    let ds = st.get("c").unwrap();
+    let head = ds.store.head_commit().seq;
+    let envelope = |n| json!({ "previewUpdate": padded(INSERT, n) }).to_string();
+    let ct = crate::sparql::UPDATE_PREVIEW;
+    let r = send(&app, post("/c/update", ct, chunked(envelope(512)))).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text());
+    assert!(r.error().contains("--max-update-body-mb"), "{}", r.error());
+
+    let r = send(&app, post("/c/update", ct, envelope(100))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(count(&st), 0);
+    assert_eq!(ds.store.head_commit().seq, head);
+}
+
 const FORM: &str = "application/x-www-form-urlencoded";
 
 fn get(uri: &str) -> Request<Body> {

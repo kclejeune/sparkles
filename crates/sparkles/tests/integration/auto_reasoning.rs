@@ -519,3 +519,752 @@ fn the_time_budget_bounds_the_owl_ql_rewriting() {
     };
     assert_eq!(e.code(), "reasoning-budget", "{e}");
 }
+
+mod named_freshness {
+    use super::*;
+    use sparkles::history::{At, Retention};
+    use sparkles::reasoning::reasoner::{GraphRef, Inputs, ProfileRequest};
+    use sparkles::store::{Store, StoreOptions};
+    use std::path::Path;
+
+    const ADD: &str = "INSERT DATA { GRAPH <urn:onto> { <http://ex.org/y> a <http://ex.org/C> } }";
+    const REMOVE: &str =
+        "DELETE DATA { GRAPH <urn:onto> { <http://ex.org/y> a <http://ex.org/C> } }";
+    const OTHER: &str =
+        "INSERT DATA { GRAPH <urn:other> { <http://ex.org/y> a <http://ex.org/C> } }";
+
+    fn seed(ds: &Dataset) -> u64 {
+        ds.update("INSERT DATA { <http://ex.org/x> a <http://ex.org/C> .
+            GRAPH <urn:onto> { <http://ex.org/C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/B> } }").unwrap();
+        let record = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                inputs: Inputs {
+                    ontology_graphs: vec![GraphRef::Named("urn:onto".into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .record;
+        assert!(
+            record
+                .watched_graphs
+                .unwrap()
+                .iter()
+                .any(|g| g == "urn:onto")
+        );
+        record.commit.unwrap()
+    }
+
+    fn at(ds: &Dataset, n: u64, seq: u64, stale: bool) {
+        let f = ds.reasoning().freshness_at(seq).unwrap();
+        assert_eq!(f.stale, Some(stale), "at {seq}: {f:?}");
+        assert_eq!(f.commits_since, seq.checked_sub(n));
+        if stale && seq > n {
+            assert!(f.reason.unwrap().ends_with("since materialization"));
+        }
+    }
+
+    #[test]
+    fn reversal_is_stale_in_every_read_order_and_after_reopen() {
+        for (warm, reopen, query_first) in [
+            (false, false, false),
+            (false, false, true),
+            (true, false, false),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ds = Dataset::open(dir.path()).unwrap();
+            let n = seed(&ds);
+            ds.update(ADD).unwrap();
+            if warm {
+                at(&ds, n, n + 1, true);
+            }
+            ds.update(REMOVE).unwrap();
+            if reopen {
+                let uid = ds.snapshot().generation.uid;
+                drop(ds);
+                ds = Dataset::open(dir.path()).unwrap();
+                assert_ne!(ds.snapshot().generation.uid, uid);
+            }
+            assert_eq!(ds.snapshot().commit, n + 2);
+            let check_status = || {
+                let status = ds.reasoning().status().unwrap();
+                assert_eq!(status.freshness.stale, Some(true));
+                assert_eq!(status.freshness.commits_since, Some(2));
+            };
+            if !query_first {
+                check_status();
+            }
+            let opts = auto(&ds, None);
+            let (rows, header, read) = answers(&ds, &opts);
+            assert_eq!(rows, ["<http://ex.org/x>"]);
+            assert!(!read && header.is_some());
+            let plan = reason_node(&ds, &opts);
+            assert!(plan.description.contains("stale"));
+            assert_eq!(counter(&plan, "materialization"), "not read");
+            assert_eq!(counter(derive_nodes(&plan)[0], "source"), "derived");
+            check_status();
+            at(&ds, n, n + 1, true);
+            at(&ds, n, n, false);
+            at(&ds, n, n + 2, true);
+            let request = ds.reasoning().record().unwrap().rerun().unwrap();
+            let new = ds.reasoning().run(&request).unwrap().record.commit.unwrap();
+            assert_eq!(new, ds.snapshot().commit);
+            at(&ds, new, new, false);
+            assert!(answers(&ds, &opts).2);
+        }
+    }
+
+    #[test]
+    fn earlier_targets_do_not_inherit_later_changes() {
+        for change_log in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ds = Dataset::open_with(
+                dir.path(),
+                StoreOptions {
+                    change_log,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let n = seed(&ds);
+            ds.update(OTHER).unwrap();
+            ds.update(ADD).unwrap();
+            ds.update(REMOVE).unwrap();
+            ds.update("INSERT DATA { GRAPH <urn:other> { <urn:s> a <urn:T> } }")
+                .unwrap();
+            assert_eq!(ds.snapshot().commit, n + 4);
+            for (seq, stale) in [
+                (n + 4, true),
+                (n + 2, true),
+                (n + 1, false),
+                (n + 3, true),
+                (n, false),
+                (n - 1, true),
+                (n + 4, true),
+            ] {
+                at(&ds, n, seq, stale);
+            }
+            if change_log {
+                ds.store().compact().unwrap();
+                at(&ds, n, n + 4, true);
+            }
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn independent_openings_cannot_share_positive_or_negative_answers() {
+        for (a_first, advance) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (left, right) = (dir.path().join("a"), dir.path().join("b"));
+            let n = seed(&Dataset::open(&left).unwrap());
+            copy_dir(&left, &right);
+            let a = Dataset::open(&left).unwrap();
+            let b = Dataset::open(&right).unwrap();
+            a.update(OTHER).unwrap();
+            b.update(ADD).unwrap();
+            assert_eq!(a.store().dataset_id(), b.store().dataset_id());
+            assert_eq!(a.snapshot().commit, b.snapshot().commit);
+            assert!(!a.store().shares_family_with(b.store()));
+            assert_ne!(a.snapshot().generation.uid, b.snapshot().generation.uid);
+            if a_first {
+                at(&a, n, n + 1, false);
+            }
+            if advance {
+                b.update(OTHER).unwrap();
+            }
+            let (rows, _, read) = answers(&b, &auto(&b, None));
+            assert!(!read);
+            assert_eq!(rows, ["<http://ex.org/x>", "<http://ex.org/y>"]);
+            at(&b, n, b.snapshot().commit, true);
+            at(&a, n, n + 1, false);
+            assert!(answers(&a, &auto(&a, None)).2);
+        }
+    }
+
+    #[test]
+    fn a_missing_middle_commit_cannot_be_hidden_by_pins_or_a_warm_negative() {
+        for warm in [false, true] {
+            let ds = Dataset::from_store(Store::in_memory(StoreOptions {
+                change_log: false,
+                ..Default::default()
+            }));
+            ds.store()
+                .set_retention(Retention {
+                    keep_commits: Some(10),
+                    ..Default::default()
+                })
+                .unwrap();
+            let n = seed(&ds);
+            ds.store()
+                .create_snapshot("baseline", &At::Head, None)
+                .unwrap();
+            ds.update(OTHER).unwrap();
+            ds.update("INSERT DATA { GRAPH <urn:other> { <urn:s> a <urn:T> } }")
+                .unwrap();
+            if warm {
+                at(&ds, n, n + 2, false);
+            }
+            ds.store().set_retention(Retention::default()).unwrap();
+            assert!(
+                !ds.store()
+                    .history()
+                    .reconstructable
+                    .iter()
+                    .any(|&(lo, hi)| lo <= n + 1 && n + 1 <= hi)
+            );
+            let f = ds.reasoning().status().unwrap().freshness;
+            assert_eq!(f.stale, Some(true));
+            assert_eq!(f.commits_since, Some(2));
+            assert_eq!(
+                f.reason.as_deref(),
+                Some("the changes since the materialization can no longer be read")
+            );
+        }
+    }
+
+    #[test]
+    fn exact_names_and_transaction_boundaries_control_staleness() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update("INSERT DATA { <urn:o> <http://www.w3.org/2002/07/owl#imports> <urn:missing*> }")
+            .unwrap();
+        materialize(&ds, Profile::Rdfs);
+        let n = ds.snapshot().commit;
+        let record = ds.reasoning().record().unwrap();
+        assert!(
+            record
+                .watched_graphs
+                .unwrap()
+                .iter()
+                .any(|g| g == "urn:missing*")
+        );
+        ds.update(
+            "INSERT DATA { GRAPH <urn:missing*> { <urn:x> a <urn:A> } };
+                   DELETE DATA { GRAPH <urn:missing*> { <urn:x> a <urn:A> } };
+                   INSERT DATA { GRAPH <urn:missing2> { <urn:x> a <urn:A> } }",
+        )
+        .unwrap();
+        assert_eq!(ds.snapshot().commit, n + 1);
+        at(&ds, n, n + 1, false);
+        ds.update("INSERT DATA { GRAPH <urn:missing*> { <urn:x> a <urn:A> } }")
+            .unwrap();
+        ds.update("DELETE DATA { GRAPH <urn:missing*> { <urn:x> a <urn:A> } }")
+            .unwrap();
+        at(&ds, n, n + 3, true);
+    }
+
+    #[test]
+    fn a_log_reset_invalidates_an_unchanged_head() {
+        let ds = Dataset::memory();
+        let n = seed(&ds);
+        ds.update(OTHER).unwrap();
+        at(&ds, n, n + 1, false);
+        for enabled in [false, true] {
+            ds.store()
+                .set_change_log_settings(sparkles::store::ChangeLogSettings {
+                    enabled: Some(enabled),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(ds.snapshot().commit, n + 1);
+            assert_eq!(ds.reasoning().status().unwrap().freshness.stale, Some(true));
+        }
+    }
+
+    #[test]
+    fn summarized_bulk_commits_are_checked_against_their_parents() {
+        use sparkles::store::{HistoryQuery, UnrecordedReason};
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open_with(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 10,
+                change_log_bulk_max_quads: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ds.store()
+            .set_retention(Retention {
+                keep_commits: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        ds.update("INSERT DATA { GRAPH <urn:onto> { <urn:s> a <urn:T> } }")
+            .unwrap();
+        let n = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                inputs: Inputs {
+                    data_graphs: vec![GraphRef::Named("urn:onto".into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .record
+            .commit
+            .unwrap();
+        for (graph, stale) in [("urn:other", false), ("urn:onto", true)] {
+            let body: String = (0..40)
+                .map(|i| format!("<urn:x{i}> <urn:p> \"{i}\" <{graph}> .\n"))
+                .collect();
+            ds.load_str(&body, RdfFormat::NQuads).unwrap();
+            let head = ds.store().head_commit();
+            assert!(head.bulk);
+            let page = ds
+                .store()
+                .history_changes(&HistoryQuery::default())
+                .unwrap();
+            assert!(
+                page.unrecorded
+                    .iter()
+                    .any(|u| u.reason == UnrecordedReason::Bulk
+                        && u.from <= head.seq
+                        && head.seq <= u.to)
+            );
+            at(&ds, n, head.seq, stale);
+        }
+        // Neither end is live after reopening and advancing once more. Read
+        // the later target first so it cannot lend its change to the earlier one.
+        drop(ds);
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(OTHER).unwrap();
+        assert_eq!(ds.snapshot().commit, n + 3);
+        for (seq, stale) in [(n + 2, true), (n + 1, false), (n + 3, true)] {
+            at(&ds, n, seq, stale);
+        }
+    }
+
+    #[test]
+    fn reversed_named_edit_cannot_trigger_the_fresh_rl_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.load_str(
+            "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+                     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                     @prefix ex: <http://ex.org/> .
+                     ex:C a owl:Class ; rdfs:subClassOf ex:B .
+                     ex:x a ex:C .",
+            RdfFormat::Turtle,
+        )
+        .unwrap();
+        ds.update("INSERT DATA { GRAPH <urn:onto> { <http://ex.org/B> a <http://www.w3.org/2002/07/owl#Class> } }").unwrap();
+        ds.set_query_reasoning(Some(QuerySetting {
+            default: Some("auto".into()),
+            profile: Some("auto".into()),
+            stale: Some("allow".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let req = ReasonRequest {
+            profile_request: Some(ProfileRequest::Auto),
+            inputs: Inputs {
+                ontology_graphs: vec![GraphRef::Named("urn:onto".into())],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        ds.reasoning().run(&req).unwrap();
+        let mut opts = auto(&ds, None);
+        let check = |opts: &QueryOptions, expected: &str| {
+            assert_eq!(
+                ds.query_routing_status(opts).unwrap().unwrap()["resolvedProfile"],
+                expected
+            );
+            let (rows, _, read) = answers(&ds, opts);
+            assert_eq!(rows, ["<http://ex.org/x>"]);
+            assert_eq!(read, expected == "owl-rl");
+        };
+        check(&opts, "owl-rl");
+        ds.update(ADD).unwrap();
+        ds.update(REMOVE).unwrap();
+        check(&opts, "owl-ql");
+        check(&opts, "owl-ql");
+        opts.no_cache = true;
+        check(&opts, "owl-ql");
+        ds.reasoning().run(&req).unwrap();
+        opts.no_cache = false;
+        check(&opts, "owl-rl");
+    }
+
+    fn stage_capture(ds: &Dataset, path: &Path) {
+        let cap = ds.store().replication_capture("i17-stage").unwrap();
+        for file in &cap.files {
+            let dst = path.join(&file.path);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            let mut bytes = vec![0; file.len as usize];
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let read = file.read_at(offset as u64, &mut bytes[offset..]).unwrap();
+                assert_ne!(read, 0);
+                offset += read;
+            }
+            std::fs::write(dst, bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn pinned_auto_and_replacement_read_their_own_rows() {
+        use sparkles::replication::{PrimaryRef, Role};
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local");
+        let upstream = dir.path().join("upstream");
+        let stage = dir.path().join("stage");
+        let n = seed(&Dataset::open(&local).unwrap());
+        copy_dir(&local, &upstream);
+        let primary = Dataset::open(&upstream).unwrap();
+        let replica = Dataset::open(&local).unwrap();
+        primary.update(OTHER).unwrap();
+        replica.update(ADD).unwrap();
+        replica.store().flush_change_log().unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: PrimaryRef {
+                    url: "http://127.0.0.1:3030".into(),
+                    dataset: "ds".into(),
+                },
+            })
+            .unwrap();
+        let pinned = replica.snapshot();
+        let mut opts = auto(&replica, None);
+        opts.no_cache = true;
+        stage_capture(&primary, &stage);
+        replica.store().adopt_generation(&stage).unwrap();
+        let replacement = replica.snapshot();
+        assert_eq!(pinned.commit, n + 1);
+        assert_eq!(replacement.commit, pinned.commit);
+        assert_ne!(replacement.generation.uid, pinned.generation.uid);
+        let read = |snap| {
+            let result = sparkles::sparql::query(snap, Q, &opts).unwrap();
+            let rows: Vec<_> = result
+                .rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.values()[0].as_ref().unwrap().to_string())
+                .collect();
+            (rows, result.reasoning().unwrap().reads_inferred())
+        };
+        let (rows, inferred) = read(replacement.clone());
+        assert_eq!(rows, ["<http://ex.org/x>"]);
+        assert!(inferred);
+        let (rows, inferred) = read(pinned);
+        assert_eq!(rows, ["<http://ex.org/x>", "<http://ex.org/y>"]);
+        assert!(!inferred);
+        assert!(read(replacement).1);
+    }
+
+    #[test]
+    fn same_head_adoption_supersedes_both_log_answers_across_reopen() {
+        use sparkles::replication::{PrimaryRef, Role};
+        for warm in [false, true] {
+            for upstream_changed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let local = dir.path().join("local");
+                let upstream = dir.path().join("upstream");
+                let stage = dir.path().join("stage");
+                let n = seed(&Dataset::open(&local).unwrap());
+                copy_dir(&local, &upstream);
+                let primary = Dataset::open(&upstream).unwrap();
+                let mut replica = Dataset::open(&local).unwrap();
+                primary
+                    .update(if upstream_changed { ADD } else { OTHER })
+                    .unwrap();
+                replica
+                    .update(if upstream_changed { OTHER } else { ADD })
+                    .unwrap();
+                assert_eq!(primary.dataset_id(), replica.dataset_id());
+                assert_eq!(primary.snapshot().commit, n + 1);
+                assert_eq!(replica.snapshot().commit, n + 1);
+                replica.store().flush_change_log().unwrap();
+                replica
+                    .set_role(Role::Replica {
+                        primary: PrimaryRef {
+                            url: "http://127.0.0.1:3030".into(),
+                            dataset: "ds".into(),
+                        },
+                    })
+                    .unwrap();
+                if warm {
+                    at(&replica, n, n + 1, !upstream_changed);
+                }
+                stage_capture(&primary, &stage);
+                replica.store().adopt_generation(&stage).unwrap();
+                for reopen in [false, true] {
+                    if reopen {
+                        drop(replica);
+                        replica = Dataset::open(&local).unwrap();
+                    }
+                    assert!(
+                        replica
+                            .store()
+                            .replication_file()
+                            .min_history_generation
+                            .is_some()
+                    );
+                    assert_eq!(replica.snapshot().commit, n + 1);
+                    let (rows, _, read) = answers(&replica, &auto(&replica, None));
+                    if upstream_changed {
+                        assert_eq!(rows, ["<http://ex.org/x>", "<http://ex.org/y>"]);
+                    } else {
+                        assert_eq!(rows, ["<http://ex.org/x>"]);
+                    }
+                    assert_eq!(read, !upstream_changed, "warm={warm} reopen={reopen}");
+                    at(&replica, n, n, false);
+                    at(&replica, n, n + 1, upstream_changed);
+                }
+                // A second replacement starts from a compacted base. Its WAL
+                // cannot prove N, even though the original local log still can.
+                let floor = replica
+                    .store()
+                    .replication_file()
+                    .min_history_generation
+                    .unwrap();
+                primary.store().compact().unwrap();
+                let next = dir.path().join("stage-again");
+                stage_capture(&primary, &next);
+                replica.store().adopt_generation(&next).unwrap();
+                for reopen in [false, true] {
+                    if reopen {
+                        drop(replica);
+                        replica = Dataset::open(&local).unwrap();
+                    }
+                    assert!(
+                        replica
+                            .store()
+                            .replication_file()
+                            .min_history_generation
+                            .unwrap()
+                            > floor
+                    );
+                    let f = replica.reasoning().freshness_at(n + 1).unwrap();
+                    assert_eq!(f.stale, Some(true));
+                    assert_eq!(
+                        f.reason.as_deref(),
+                        Some("the changes since the materialization can no longer be read")
+                    );
+                    assert!(!answers(&replica, &auto(&replica, None)).2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_witness_does_not_certify_the_gap_before_it() {
+        for earlier_first in [false, true] {
+            let ds = Dataset::memory();
+            let n = seed(&ds);
+            let toggle = |enabled| {
+                ds.store()
+                    .set_change_log_settings(sparkles::store::ChangeLogSettings {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            };
+            toggle(false);
+            ds.update(OTHER).unwrap();
+            toggle(true);
+            ds.update(ADD).unwrap();
+            ds.store().flush_change_log().unwrap();
+            let gap = || {
+                let f = ds.reasoning().freshness_at(n + 1).unwrap();
+                assert_eq!(f.stale, Some(true));
+                assert_eq!(f.commits_since, Some(1));
+                assert_eq!(
+                    f.reason.as_deref(),
+                    Some("the changes since the materialization can no longer be read")
+                );
+            };
+            if earlier_first {
+                gap();
+            }
+            at(&ds, n, n + 2, true);
+            gap();
+            at(&ds, n, n + 2, true);
+        }
+    }
+
+    #[test]
+    fn a_refused_record_is_never_decoded_by_the_gap_reader() {
+        use sparkles::store::{ChangeLogReadEvent, set_changelog_read_observer};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let ds = Dataset::memory();
+        let n = seed(&ds);
+        // One transaction. A matching graph key forces a record read and the
+        // unrelated literal alone exceeds the decoded-record allowance.
+        use oxrdf::{Literal, NamedNode, Quad};
+        use sparkles::store::{HistoryBound, HistoryQuery};
+        let iri = |s: &str| NamedNode::new(s).unwrap();
+        let mut tx = ds.store().write();
+        for (graph, value) in [
+            ("urn:onto", "small".to_owned()),
+            ("urn:other", "x".repeat((16 << 20) + 1)),
+        ] {
+            let q = Quad::new(
+                iri("urn:x"),
+                iri("urn:p"),
+                Literal::new_simple_literal(value),
+                iri(graph),
+            );
+            let ids = tx.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(tx.insert(ids).unwrap());
+        }
+        tx.commit().unwrap();
+        ds.store().flush_change_log().unwrap();
+        assert_eq!(ds.snapshot().commit, n + 1);
+        let page = HistoryQuery {
+            from: Some(HistoryBound::Commit(n + 1)),
+            graphs: vec![iri("urn:onto").into()],
+            limit: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            ds.store().published_history_changes(&page, 16 << 20),
+            Err(sparkles::Error::BudgetExceeded(_))
+        ));
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let seen = decodes.clone();
+        set_changelog_read_observer(Some(Arc::new(move |event| {
+            if event == ChangeLogReadEvent::RecordDecode {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let f = ds.reasoning().freshness_at(n + 1).unwrap();
+        set_changelog_read_observer(None);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
+        assert_eq!(f.stale, Some(true));
+        assert_eq!(
+            f.reason.as_deref(),
+            Some("the changes since the materialization can no longer be read")
+        );
+    }
+
+    fn start_auto(
+        ds: &Dataset,
+        stop: std::sync::Arc<dyn Fn() -> sparkles::Result<()> + Send + Sync>,
+    ) -> sparkles::Result<()> {
+        let provider = auto(ds, None).reasoning.unwrap();
+        provider
+            .start(sparkles::sparql::reasoning::SessionRequest {
+                snap: ds.snapshot(),
+                readable: None,
+                stop,
+                max_memory: None,
+                memory_parent: None,
+                no_cache: true,
+            })
+            .map(drop)
+    }
+
+    #[test]
+    fn cancellation_reaches_auto_while_an_unrelated_writer_is_held() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open_with(
+            dir.path(),
+            StoreOptions {
+                change_log: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        seed(&ds);
+        ds.update(OTHER).unwrap();
+        let writer = ds.store().write();
+        let (tx, rx) = mpsc::channel();
+        let other = ds.clone();
+        let thread = std::thread::spawn(move || {
+            let polls = AtomicUsize::new(0);
+            // The original code enters an uninterruptible writer wait after
+            // the fourth successful poll. The next poll must run while held.
+            let result = start_auto(
+                &other,
+                Arc::new(move || {
+                    if polls.fetch_add(1, Ordering::Relaxed) >= 4 {
+                        Err(sparkles::Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                }),
+            );
+            // A second, uncancelled retained-state comparison must also finish
+            // before the writer is released. Its graph is unrelated.
+            let clean = other
+                .reasoning()
+                .freshness_at(other.snapshot().commit)
+                .unwrap()
+                .stale;
+            tx.send((result, clean)).unwrap();
+        });
+        let before_release = rx.recv_timeout(Duration::from_secs(3));
+        drop(writer);
+        thread.join().unwrap();
+        assert!(
+            matches!(
+                before_release,
+                Ok((Err(sparkles::Error::Cancelled), Some(false)))
+            ),
+            "{before_release:?}"
+        );
+    }
+
+    #[test]
+    fn auto_stops_inside_a_log_scan_before_decoding_the_record() {
+        use sparkles::store::{ChangeLogReadEvent, set_changelog_read_observer};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let ds = Dataset::memory();
+        seed(&ds);
+        ds.update(ADD).unwrap();
+        ds.store().flush_change_log().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let decoded = Arc::new(AtomicBool::new(false));
+        let (cancel, read) = (cancelled.clone(), decoded.clone());
+        set_changelog_read_observer(Some(Arc::new(move |event| match event {
+            ChangeLogReadEvent::CandidateCheck => cancel.store(true, Ordering::Relaxed),
+            ChangeLogReadEvent::RecordDecode => read.store(true, Ordering::Relaxed),
+            _ => {}
+        })));
+        let result = start_auto(
+            &ds,
+            Arc::new(move || {
+                if cancelled.load(Ordering::Relaxed) {
+                    Err(sparkles::Error::Timeout)
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        set_changelog_read_observer(None);
+        assert!(matches!(result, Err(sparkles::Error::Timeout)));
+        assert!(!decoded.load(Ordering::Relaxed));
+    }
+}

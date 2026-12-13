@@ -42,107 +42,118 @@ pub(super) async fn reason(
         Ok(n)
     };
     let mut max_inferred = query.get("maxInferred").map(max_inferred_of).transpose()?;
-    let (profile_name, rules, rerun, vocabularies, geo_default_geometry, full) =
-        if content_type(&headers) == "application/json" && !body.is_empty() {
-            let v: J = serde_json::from_slice(&body)
-                .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-            let mut i = serde_json::Map::new();
-            for k in ["dataGraphs", "ontologyGraphs", "imports", "locationMapping"] {
-                if !v[k].is_null() {
-                    i.insert(k.into(), v[k].clone());
-                }
+    let (
+        profile_name,
+        rules,
+        rerun,
+        vocabularies,
+        geo_default_geometry,
+        full,
+        promotion_ceiling_str,
+    ) = if content_type(&headers) == "application/json" && !body.is_empty() {
+        let v: J = serde_json::from_slice(&body)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let mut i = serde_json::Map::new();
+        for k in ["dataGraphs", "ontologyGraphs", "imports", "locationMapping"] {
+            if !v[k].is_null() {
+                i.insert(k.into(), v[k].clone());
             }
-            if !i.is_empty() {
-                asked_inputs = Some(
-                    serde_json::from_value(J::Object(i))
-                        .map_err(|e| bad(format!("input graphs: {e}")))?,
-                );
-            }
-            refresh |= v["refreshImports"].as_bool().unwrap_or(false);
-            match &v["threads"] {
-                J::Null => {}
-                J::Number(n) => threads = Some(threads_of(&n.to_string())?),
-                _ => return Err(bad("threads must be a positive number".into())),
-            }
-            match &v["maxInferred"] {
-                J::Null => {}
-                J::Number(n) => max_inferred = Some(max_inferred_of(&n.to_string())?),
-                _ => return Err(bad("maxInferred must be a positive number".into())),
-            }
-            let vocabularies = match &v["vocabularies"] {
-                J::Null => Vec::new(),
-                J::Array(a) => a
-                    .iter()
-                    .map(|x| x.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| {
-                        err(
-                            StatusCode::BAD_REQUEST,
-                            "vocabularies must be an array of names",
-                        )
-                    })?,
-                _ => {
-                    return Err(err(
+        }
+        if !i.is_empty() {
+            asked_inputs = Some(
+                serde_json::from_value(J::Object(i))
+                    .map_err(|e| bad(format!("input graphs: {e}")))?,
+            );
+        }
+        refresh |= v["refreshImports"].as_bool().unwrap_or(false);
+        match &v["threads"] {
+            J::Null => {}
+            J::Number(n) => threads = Some(threads_of(&n.to_string())?),
+            _ => return Err(bad("threads must be a positive number".into())),
+        }
+        match &v["maxInferred"] {
+            J::Null => {}
+            J::Number(n) => max_inferred = Some(max_inferred_of(&n.to_string())?),
+            _ => return Err(bad("maxInferred must be a positive number".into())),
+        }
+        let vocabularies = match &v["vocabularies"] {
+            J::Null => Vec::new(),
+            J::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    err(
                         StatusCode::BAD_REQUEST,
                         "vocabularies must be an array of names",
-                    ));
-                }
-            };
-            (
-                v["profile"].as_str().unwrap_or("rdfs").to_string(),
-                v["rules"].as_str().map(str::to_string),
-                v["rerun"].as_bool().unwrap_or(false),
-                vocabularies,
-                v["geoDefaultGeometry"].as_bool().unwrap_or(false),
-                v["full"].as_bool().unwrap_or(false),
-            )
-        } else {
-            let mut p = Params::default();
-            p.extend_form(&body);
-            let (data, onto) = (p.all("dataGraph"), p.all("ontologyGraph"));
-            if !data.is_empty() || !onto.is_empty() || p.get("imports").is_some() {
-                let graphs = |v: Vec<String>| {
-                    v.iter()
-                        .map(|g| sparkles_reasoner::GraphRef::parse(g))
-                        .collect::<Result<Vec<_>, _>>()
-                };
-                let mut i = sparkles_reasoner::Inputs::default();
-                if !data.is_empty() {
-                    i.data_graphs = graphs(data).map_err(bad)?;
-                }
-                i.ontology_graphs = graphs(onto).map_err(bad)?;
-                if let Some(m) = p.get("imports") {
-                    i.imports = m.parse().map_err(bad)?;
-                }
-                asked_inputs = Some(i);
+                    )
+                })?,
+            _ => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "vocabularies must be an array of names",
+                ));
             }
-            refresh |= p.get("refreshImports").is_some_and(truthy);
-            if let Some(t) = p.get("threads") {
-                threads = Some(threads_of(t)?);
-            }
-            if let Some(n) = p.get("maxInferred") {
-                max_inferred = Some(max_inferred_of(n)?);
-            }
-            (
-                p.get("profile").unwrap_or("rdfs").to_string(),
-                p.get("rules").map(str::to_string),
-                p.get("rerun").is_some_and(truthy),
-                p.all("vocabulary"),
-                p.get("geoDefaultGeometry").is_some_and(truthy),
-                p.get("full").is_some_and(truthy),
-            )
         };
+        (
+            v["profile"].as_str().unwrap_or("rdfs").to_string(),
+            v["rules"].as_str().map(str::to_string),
+            v["rerun"].as_bool().unwrap_or(false),
+            vocabularies,
+            v["geoDefaultGeometry"].as_bool().unwrap_or(false),
+            v["full"].as_bool().unwrap_or(false),
+            v["promotionCeiling"].as_str().map(str::to_string),
+        )
+    } else {
+        let mut p = Params::default();
+        p.extend_form(&body);
+        let (data, onto) = (p.all("dataGraph"), p.all("ontologyGraph"));
+        if !data.is_empty() || !onto.is_empty() || p.get("imports").is_some() {
+            let graphs = |v: Vec<String>| {
+                v.iter()
+                    .map(|g| sparkles_reasoner::GraphRef::parse(g))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let mut i = sparkles_reasoner::Inputs::default();
+            if !data.is_empty() {
+                i.data_graphs = graphs(data).map_err(bad)?;
+            }
+            i.ontology_graphs = graphs(onto).map_err(bad)?;
+            if let Some(m) = p.get("imports") {
+                i.imports = m.parse().map_err(bad)?;
+            }
+            asked_inputs = Some(i);
+        }
+        refresh |= p.get("refreshImports").is_some_and(truthy);
+        if let Some(t) = p.get("threads") {
+            threads = Some(threads_of(t)?);
+        }
+        if let Some(n) = p.get("maxInferred") {
+            max_inferred = Some(max_inferred_of(n)?);
+        }
+        (
+            p.get("profile").unwrap_or("rdfs").to_string(),
+            p.get("rules").map(str::to_string),
+            p.get("rerun").is_some_and(truthy),
+            p.all("vocabulary"),
+            p.get("geoDefaultGeometry").is_some_and(truthy),
+            p.get("full").is_some_and(truthy),
+            p.get("promotionCeiling").map(str::to_string),
+        )
+    };
     let rerun = rerun || query.get("rerun").is_some_and(truthy);
     let full = full || query.get("full").is_some_and(truthy);
     let recorded = if rerun {
-        // the recorded profile, including its custom rules, extras and input graphs
+        // the recorded profile selector (`auto` or explicit), including its custom rules,
+        // extras and input graphs
         let record = ds.read_reasoning();
         let info = record
             .as_ref()
             .ok_or_else(|| err(StatusCode::CONFLICT, "no recorded reasoning to re-run"))?;
         let conflict = |e: sparkles::Error| err(StatusCode::CONFLICT, e.to_string());
         Some((
-            info.profile().map_err(conflict)?,
+            info.profile_request().map_err(conflict)?,
+            info.parsed_promotion_ceiling().map_err(conflict)?,
             info.extras().map_err(conflict)?,
             info.run_inputs().map_err(conflict)?,
         ))
@@ -150,23 +161,29 @@ pub(super) async fn reason(
         None
     };
     let inputs = match (&recorded, asked_inputs) {
-        (Some((_, _, i)), None) => i.clone(),
+        (Some((_, _, _, i)), None) => i.clone(),
         (_, Some(i)) => i,
         (None, None) => Default::default(),
     };
     inputs.validate().map_err(|e| bad(format!("{e:#}")))?;
     let extras = match &recorded {
-        Some((_, e, _)) => e.clone(),
+        Some((_, _, e, _)) => e.clone(),
         None => sparkles_reasoner::Extras::parse(&vocabularies, geo_default_geometry)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?,
     };
     extras
         .validate()
         .map_err(|e| err(StatusCode::NOT_IMPLEMENTED, format!("{e:#}")))?;
-    let profile: sparkles_reasoner::Profile = if let Some((p, _, _)) = recorded {
+    let promotion_ceiling = match promotion_ceiling_str {
+        Some(s) => sparkles_reasoner::parse_promotion_ceiling(&s).map_err(bad)?,
+        None => recorded.as_ref().and_then(|(_, c, _, _)| c.clone()),
+    };
+    let profile_request: sparkles_reasoner::ProfileRequest = if let Some((p, _, _, _)) = recorded {
         p
     } else if profile_name == "rules" {
-        sparkles_reasoner::Profile::Rules(rules.unwrap_or_default())
+        sparkles_reasoner::ProfileRequest::Explicit(sparkles_reasoner::Profile::Rules(
+            rules.unwrap_or_default(),
+        ))
     } else {
         profile_name.parse().map_err(|_| {
             err(
@@ -175,13 +192,16 @@ pub(super) async fn reason(
             )
         })?
     };
-    sparkles_reasoner::refuse_query_only(&profile)
-        .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string()))?;
+    if let Some(p) = profile_request.explicit() {
+        sparkles_reasoner::refuse_query_only(p)
+            .map_err(|e| err_code(StatusCode::BAD_REQUEST, "reasoning-profile", e.to_string()))?;
+    }
     task_start_check(&st, None, &name)?;
-    let task = sparkles_runtime::reasoning::start_reason(
+    let task = sparkles_runtime::reasoning::start_reason_request(
         &st,
         ds,
-        profile,
+        profile_request,
+        promotion_ceiling,
         extras,
         inputs,
         sparkles_runtime::reasoning::Trigger::Request,
@@ -245,10 +265,25 @@ pub(super) async fn reason_auto_set(
             .map(Some)
             .ok_or_else(|| bad(&format!("{k} must be a number of seconds"))),
     };
+    let promotion_ceiling = match &v["promotionCeiling"] {
+        J::Null => None,
+        J::String(s) => {
+            #[cfg(feature = "reasoning")]
+            sparkles_reasoner::parse_promotion_ceiling(s)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+            Some(s.clone())
+        }
+        _ => {
+            return Err(bad(
+                "promotionCeiling must be a profile name or \"unbounded\"",
+            ));
+        }
+    };
     let setting = sparkles_runtime::state::AutoSetting {
         enabled,
         debounce_seconds: secs("debounceSeconds")?,
         max_delay_seconds: secs("maxDelaySeconds")?,
+        promotion_ceiling,
     };
     set_auto(&st, &name, Some(setting)).await
 }
@@ -372,10 +407,16 @@ fn query_setting_json(st: Option<&AppState>, ds: &Dataset, p: &Principal) -> J {
     {
         body["tables"] = tables;
     }
-    // under owl-ql, the profile check of the ontology the caller can read (spec F17 §7)
+    // under auto or owl-ql, expose live routing resolution and/or QL profile check for
+    // the graphs the caller can read (spec F17 §7)
     #[cfg(feature = "reasoning")]
     if let Some(st) = st {
         let opts = CallerContext::for_caller(st, ds, p).read_options();
+        match ds.dataset.query_routing_status(&opts) {
+            Ok(Some(routing)) => body["routing"] = routing,
+            Ok(None) => {}
+            Err(e) => body["routing"] = json!({ "error": e.to_string() }),
+        }
         match ds.dataset.owl_ql_status(&opts) {
             Ok(Some(check)) => body["owlQl"] = check,
             Ok(None) => {}

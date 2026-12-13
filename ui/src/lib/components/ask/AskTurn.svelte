@@ -8,6 +8,7 @@
   import { routingLines, summaryParts, graphColumns } from '$lib/ask';
   import { chipText, foldLines, type ThreadTurn } from '$lib/ask-thread';
   import { triplesToGraph } from '$lib/graph';
+  import { graphRows } from '$lib/query-result';
   import { fmtInt } from '$lib/format';
   import Icon from '../Icon.svelte';
   import ResultTable from '../ResultTable.svelte';
@@ -76,8 +77,9 @@
   const reportTitle = (iri: string) =>
     turn.global?.reports.find((r) => r.iri === iri)?.title ?? iri;
   /** The graph of a CONSTRUCT or DESCRIBE result. */
+  const statements = $derived(res?.triples || res?.quads ? graphRows(res) : null);
   const tripleGraph = $derived(
-    res?.triples ? triplesToGraph(res.triples, prefixes, { maxNodes: 120 }) : null,
+    statements ? triplesToGraph(statements, prefixes, { maxNodes: 120 }) : null,
   );
 
   const graph = $derived.by(() => {
@@ -296,7 +298,7 @@
                 {#if rerunNote}<p class="small faint">{rerunNote}</p>{/if}
               {:else if res?.boolean != null}
                 <p>{res.boolean ? 'Yes' : 'No'}</p>
-              {:else if tripleGraph && !res?.triples?.length}
+              {:else if tripleGraph && !statements?.length}
                 <p class="small faint">The query ran and made no triples.</p>
                 {#if rerunNote}<p class="small faint">{rerunNote}</p>{/if}
               {:else if tripleGraph}
@@ -307,7 +309,7 @@
                     showControls={false}
                   />
                 </div>
-                <p class="small faint">{fmtInt(res?.triples?.length ?? 0)} triples</p>
+                <p class="small faint">{fmtInt(statements?.length ?? 0)} triples</p>
                 {#if rerunNote}<p class="small faint">{rerunNote}</p>{/if}
               {:else if turn.result?.query}
                 <p class="small faint">

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sparkles_core::access::GraphAccess;
 use sparkles_core::id::{self, Id, Tag};
 use sparkles_core::index::Perm;
+use sparkles_core::sparql::reasoning::SessionPolicy;
 use sparkles_core::store::{Chunk, Snapshot, Store, TermKind};
 use sparkles_incremental::footprint::{FGraph, Footprint};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -835,6 +836,12 @@ impl Resolved {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static UNCONTROLLED_IMPORT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static IMPORT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The `owl:imports` objects in graph `g` of `snap`. A strict read fails on a scan
 /// error or an object it cannot decode, and a lenient one skips them.
 fn imports_in(
@@ -846,6 +853,8 @@ fn imports_in(
     let Some(p) = snap.lookup_iri(OWL_IMPORTS) else {
         return Ok(Vec::new());
     };
+    #[cfg(test)]
+    UNCONTROLLED_IMPORT_SCANS.set(UNCONTROLLED_IMPORT_SCANS.get() + 1);
     let keys = match snap.scan_keys(Perm::Pos, &[p.0]) {
         Ok(keys) => keys,
         Err(e) if strict => {
@@ -920,12 +929,71 @@ pub fn resolve_readable_iri(
 pub(crate) fn resolve_session_inputs_controlled(
     snap: &Snapshot,
     inputs: &Inputs,
-    readable: Option<&GraphAccess>,
+    readable: Option<&SessionPolicy>,
     warnings: &mut WorkingWarnings,
     budget: &Arc<Budget>,
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<(Vec<Id>, Held)> {
-    resolve_inputs_controlled_inner(snap, inputs, readable, Some(warnings), None, budget, check)
+    let result = resolve_read_inputs(snap, inputs, readable, Some(warnings), budget, check)?;
+    Ok((result.ids, result.held))
+}
+
+/// Keep the graph ID vector admitted across routing or TBox lookup. Missing
+/// imports block QL but routing doesn't need to retain their lexical forms.
+pub(crate) struct ReadInputs {
+    pub(crate) ids: Vec<Id>,
+    pub(crate) unresolved: bool,
+    held: Held,
+}
+
+pub(crate) fn resolve_read_inputs(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: Option<&SessionPolicy>,
+    warnings: Option<&mut WorkingWarnings>,
+    budget: &Arc<Budget>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<ReadInputs> {
+    let allows = |iri: Option<&str>| {
+        readable.is_none_or(|a| match iri {
+            None => a.allows_default(),
+            Some(iri) => a.allows_named_iri(iri),
+        })
+    };
+    resolve_inputs_controlled_inner(snap, inputs, &allows, warnings, None, budget, check)
+}
+
+pub(crate) fn named_graphs(
+    snap: &Snapshot,
+    ids: &[Id],
+    budget: &Arc<Budget>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Held, Vec<oxrdf::NamedNode>)> {
+    let ctrl = Control {
+        budget,
+        check: std::cell::RefCell::new(check),
+    };
+    let mut held = Held::new(budget);
+    let mut names = Vec::new();
+    for &id in ids {
+        ctrl.check()?;
+        if id != Id::DEFAULT_GRAPH
+            && let Some((name, mut charge)) = decode_iri_controlled(snap, id, &ctrl)?
+        {
+            push_vec_controlled(
+                &mut names,
+                oxrdf::NamedNode::new_unchecked(name),
+                &mut held,
+                &ctrl,
+            )?;
+            held.try_merge(&mut charge)?;
+        }
+    }
+    // The old graph_set order is observable in the rewritten algebra.
+    crate::router::polled_heapsort_by(&mut names, &mut 0, &|| ctrl.check(), |a, b| {
+        a.as_str().cmp(b.as_str())
+    })?;
+    Ok((held, names))
 }
 
 /// Controlled graph and `owl:imports` resolution returning resolved graph IDs and the
@@ -950,10 +1018,15 @@ pub fn resolve_ids_controlled_with_parent(
     check: &mut dyn FnMut() -> anyhow::Result<()>,
 ) -> anyhow::Result<(Vec<Id>, usize)> {
     let budget = Budget::with_parent(max_memory, memory_parent);
-    let (graphs, held) =
-        resolve_inputs_controlled_inner(snap, inputs, readable, None, None, &budget, check)?;
-    let bytes = held.bytes();
-    Ok((graphs, bytes))
+    let allows = |iri: Option<&str>| {
+        readable.is_none_or(|a| match iri {
+            None => a.read.default_graph(),
+            Some(iri) => a.read.allows_named_iri(iri),
+        })
+    };
+    let result =
+        resolve_inputs_controlled_inner(snap, inputs, &allows, None, None, &budget, check)?;
+    Ok((result.ids, result.held.bytes()))
 }
 
 /// Convert resolved graph IDs (plus any extra [`GraphRef`] entries) into a retained
@@ -1016,28 +1089,80 @@ struct MissingImports {
     held: Held,
 }
 
+/// Visit the selected graph's import objects in POS order. A failed index read
+/// discards the graph's partial discovery. Request control errors still propagate.
+fn scan_import_objects(
+    snap: &Snapshot,
+    predicate: Id,
+    graph: Id,
+    ctrl: &Control<'_>,
+    mut visit: impl FnMut(Id) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let failure = std::cell::RefCell::new(None);
+    let fail = |err| {
+        failure.replace(Some(err));
+        sparkles_core::Error::Cancelled
+    };
+    let mut steps = 0usize;
+    let scanned = snap.scan_checked(
+        Perm::Pos,
+        &[predicate.0],
+        || ctrl.check().map_err(fail),
+        |chunk| {
+            let mut row = |key: [u64; 4]| -> sparkles_core::Result<()> {
+                #[cfg(test)]
+                IMPORT_ROWS.set(IMPORT_ROWS.get() + 1);
+                steps = steps.wrapping_add(1);
+                if steps.is_multiple_of(32) {
+                    ctrl.check().map_err(fail)?;
+                }
+                let quad = Perm::Pos.to_quad(&key);
+                if quad[3] == graph {
+                    visit(quad[2]).map_err(fail)?;
+                }
+                Ok(())
+            };
+            match chunk {
+                Chunk::Block(block, start, end) => {
+                    for i in start..end {
+                        row(block.key(i))?;
+                    }
+                }
+                Chunk::Row(key) => row(key)?,
+            }
+            Ok(true)
+        },
+    );
+    if let Some(err) = failure.into_inner() {
+        return Err(err);
+    }
+    match scanned {
+        Ok(()) => Ok(true),
+        Err(
+            e @ (sparkles_core::Error::Cancelled
+            | sparkles_core::Error::Timeout
+            | sparkles_core::Error::BudgetExceeded(_)),
+        ) => Err(e.into()),
+        Err(_) => Ok(false),
+    }
+}
+
 fn resolve_inputs_controlled_inner(
     snap: &Snapshot,
     inputs: &Inputs,
-    readable: Option<&GraphAccess>,
+    allows: &dyn Fn(Option<&str>) -> bool,
     mut warnings: Option<&mut WorkingWarnings>,
     mut missing: Option<&mut MissingImports>,
     budget: &Arc<Budget>,
     check: &mut dyn FnMut() -> anyhow::Result<()>,
-) -> anyhow::Result<(Vec<Id>, Held)> {
+) -> anyhow::Result<ReadInputs> {
     let ctrl = Control {
         budget,
         check: std::cell::RefCell::new(check),
     };
-    let allows_ref = |g: &GraphRef| {
-        readable.is_none_or(|a| match g {
-            GraphRef::Default => a.read.default_graph(),
-            GraphRef::Named(iri) => a.read.allows_named_iri(iri),
-        })
-    };
-    let allows_named = |iri: &str| readable.is_none_or(|a| a.read.allows_named_iri(iri));
-
+    let allows_named = |iri: &str| iri != INFERRED_GRAPH && allows(Some(iri));
     ctrl.check()?;
+    let mut unresolved = false;
     let mut state_held = Held::new(budget);
     let mut graphs_held = Held::new(budget);
     let mut graphs: Vec<Id> = Vec::new();
@@ -1047,11 +1172,22 @@ fn resolve_inputs_controlled_inner(
     let mut seen_configured: Vec<&GraphRef> = Vec::new();
     for g in inputs.data_graphs.iter().chain(&inputs.ontology_graphs) {
         ctrl.check()?;
-        if seen_configured.contains(&g) {
+        let mut duplicate = false;
+        for chunk in seen_configured.chunks(32) {
+            ctrl.check()?;
+            if chunk.contains(&g) {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
             continue;
         }
         push_vec_controlled(&mut seen_configured, g, &mut state_held, &ctrl)?;
-        if !allows_ref(g) {
+        if !allows(match g {
+            GraphRef::Default => None,
+            GraphRef::Named(iri) => Some(iri),
+        }) {
             continue;
         }
         match g.try_id_controlled(snap, &ctrl)? {
@@ -1083,57 +1219,30 @@ fn resolve_inputs_controlled_inner(
 
         while let Some(g) = queue.pop_front() {
             ctrl.check()?;
-            let mut objects: Vec<Id> = Vec::new();
-            let mut objects_held = Held::new(budget);
-            let mut scan_err: Option<anyhow::Error> = None;
-            let scan_res = snap.scan(Perm::Pos, &[owl_imports.0], |chunk| {
-                if let Err(err) = ctrl.check() {
-                    scan_err = Some(err);
-                    return Ok(false);
+            // Stage just the distinct IRIs this graph contributes. POS places rows
+            // with the same object together even after filtering by graph.
+            let mut staged_held = Held::new(budget);
+            let mut staged = Vec::new();
+            let mut last_iri = None;
+            let mut count = import_count;
+            let mut capped = stopped;
+            let mut missing_graph = false;
+            let warning_start = warnings.as_ref().map_or(0, |w| w.len());
+            let missing_start = missing.as_ref().map_or(0, |m| m.names.len());
+            let scan = scan_import_objects(snap, owl_imports, g, &ctrl, |obj_id| {
+                if last_iri == Some(obj_id)
+                    || seen_iris.contains(&obj_id)
+                    || (capped && (warnings.is_none() || snap.term_kind(obj_id) == TermKind::Iri))
+                {
+                    return Ok(());
                 }
-                let mut visit = |k: [u64; 4]| -> bool {
-                    let q = Perm::Pos.to_quad(&k);
-                    if q[3] == g
-                        && let Err(err) =
-                            push_vec_controlled(&mut objects, q[2], &mut objects_held, &ctrl)
-                    {
-                        scan_err = Some(err);
-                        return false;
-                    }
-                    true
-                };
-                Ok(match chunk {
-                    Chunk::Block(b, s, e) => (s..e).all(|i| visit(b.key(i))),
-                    Chunk::Row(k) => visit(k),
-                })
-            });
-            if let Some(err) = scan_err {
-                return Err(err);
-            }
-            match scan_res {
-                Ok(()) => {}
-                Err(
-                    e @ (sparkles_core::Error::Cancelled
-                    | sparkles_core::Error::Timeout
-                    | sparkles_core::Error::BudgetExceeded(_)),
-                ) => return Err(e.into()),
-                Err(_) => continue,
-            }
-
-            for obj_id in objects {
-                ctrl.check()?;
-                if seen_iris.contains(&obj_id) {
-                    continue;
-                }
-                if stopped && snap.term_kind(obj_id) == TermKind::Iri {
-                    continue;
-                }
-                let Some((obj, _obj_held)) =
+                let Some((obj, mut obj_held)) =
                     decode_import_object_controlled(snap, obj_id, warnings.is_some(), &ctrl)?
                 else {
-                    continue;
+                    return Ok(());
                 };
-                match obj {
+                let iri = match obj {
+                    ImportObject::Iri(iri) => iri,
                     ImportObject::NonIri(term) => {
                         if let Some(warnings) = warnings.as_deref_mut() {
                             push_warning(
@@ -1142,73 +1251,109 @@ fn resolve_inputs_controlled_inner(
                                 &ctrl,
                             )?;
                         }
+                        return Ok(());
                     }
-                    ImportObject::Iri(iri) => {
-                        insert_id_set_controlled(&mut seen_iris, obj_id, &mut state_held, &ctrl)?;
-                        if import_count >= MAX_IMPORTS {
-                            if let Some(warnings) = warnings.as_deref_mut() {
-                                push_warning(
-                                    warnings,
-                                    format_args!(
-                                        "more than {MAX_IMPORTS} imports: <{iri}> and later ones were not followed"
-                                    ),
-                                    &ctrl,
-                                )?;
-                            }
-                            stopped = true;
-                            continue;
-                        }
-                        import_count += 1;
-                        let mut resolved_id = None;
-                        if allows_named(&iri) && has_quads_controlled(snap, obj_id, &ctrl)? {
-                            resolved_id = Some(obj_id);
-                        } else if !inputs.location_mapping.is_empty()
-                            && let Some((location, _loc_held)) =
-                                inputs.location_mapping.map_controlled(&iri, &ctrl)?
-                            && allows_named(&location)
-                            && let Some(loc_id) = lookup_iri_controlled(snap, &location, &ctrl)?
-                            && has_quads_controlled(snap, loc_id, &ctrl)?
-                        {
-                            resolved_id = Some(loc_id);
-                        }
-                        if let Some(gid) = resolved_id {
-                            if insert_id_set_controlled(
-                                &mut graph_set,
-                                gid,
-                                &mut state_held,
-                                &ctrl,
-                            )? {
-                                push_vec_controlled(&mut graphs, gid, &mut graphs_held, &ctrl)?;
-                                push_deque_controlled(&mut queue, gid, &mut state_held, &ctrl)?;
-                            }
-                        } else {
-                            if let Some(warnings) = warnings.as_deref_mut() {
-                                push_warning(
-                                    warnings,
-                                    format_args!("owl:imports <{iri}> did not resolve to a graph"),
-                                    &ctrl,
-                                )?;
-                            }
-                            if let Some(missing) = missing.as_deref_mut() {
-                                missing.held.try_grow(iri.capacity())?;
-                                push_vec_controlled(
-                                    &mut missing.names,
-                                    iri,
-                                    &mut missing.held,
-                                    &ctrl,
-                                )?;
-                            }
-                        }
+                };
+                last_iri = Some(obj_id);
+                let mapped = inputs.location_mapping.map_controlled(&iri, &ctrl)?;
+                if iri == INFERRED_GRAPH
+                    || mapped
+                        .as_ref()
+                        .is_some_and(|(name, _)| name == INFERRED_GRAPH)
+                {
+                    if let Some(warnings) = warnings.as_deref_mut() {
+                        push_warning(
+                            warnings,
+                            format_args!(
+                                "owl:imports <{iri}> targets the inferred graph and was ignored"
+                            ),
+                            &ctrl,
+                        )?;
+                        // Keep ignored IDs only for warning deduplication across graphs.
+                        push_vec_controlled(&mut staged, (obj_id, None), &mut staged_held, &ctrl)?;
                     }
+                    return Ok(());
+                }
+                if count >= MAX_IMPORTS {
+                    if let Some(warnings) = warnings.as_deref_mut() {
+                        push_warning(
+                            warnings,
+                            format_args!(
+                                "more than {MAX_IMPORTS} imports: <{iri}> and later ones were not followed"
+                            ),
+                            &ctrl,
+                        )?;
+                    }
+                    capped = true;
+                    return Ok(());
+                }
+                count += 1;
+                let resolved_id =
+                    if allows_named(&iri) && has_quads_controlled(snap, obj_id, &ctrl)? {
+                        Some(obj_id)
+                    } else if let Some((location, _loc_held)) = mapped
+                        && allows_named(&location)
+                        && let Some(loc_id) = lookup_iri_controlled(snap, &location, &ctrl)?
+                        && has_quads_controlled(snap, loc_id, &ctrl)?
+                    {
+                        Some(loc_id)
+                    } else {
+                        None
+                    };
+                if resolved_id.is_none() {
+                    missing_graph = true;
+                    if let Some(warnings) = warnings.as_deref_mut() {
+                        push_warning(
+                            warnings,
+                            format_args!("owl:imports <{iri}> did not resolve to a graph"),
+                            &ctrl,
+                        )?;
+                    }
+                    if let Some(missing) = missing.as_deref_mut() {
+                        missing.held.try_merge(&mut obj_held)?;
+                        push_vec_controlled(&mut missing.names, iri, &mut missing.held, &ctrl)?;
+                    }
+                }
+                push_vec_controlled(&mut staged, (obj_id, resolved_id), &mut staged_held, &ctrl)
+            });
+            if !matches!(&scan, Ok(true)) {
+                if let Some(warnings) = warnings.as_deref_mut() {
+                    warnings.truncate(warning_start);
+                }
+                if let Some(missing) = missing.as_deref_mut() {
+                    let bytes = missing.names[missing_start..]
+                        .iter()
+                        .map(String::capacity)
+                        .sum();
+                    missing.names.truncate(missing_start);
+                    missing.held.shrink(bytes);
+                }
+                scan?;
+                continue;
+            }
+            import_count = count;
+            stopped = capped;
+            unresolved |= missing_graph;
+            for (iri, graph) in staged {
+                ctrl.check()?;
+                insert_id_set_controlled(&mut seen_iris, iri, &mut state_held, &ctrl)?;
+                if let Some(gid) = graph
+                    && insert_id_set_controlled(&mut graph_set, gid, &mut state_held, &ctrl)?
+                {
+                    push_vec_controlled(&mut graphs, gid, &mut graphs_held, &ctrl)?;
+                    push_deque_controlled(&mut queue, gid, &mut state_held, &ctrl)?;
                 }
             }
         }
     }
 
-    graphs.sort_unstable();
-    graphs.dedup();
-    let graphs_held = graphs_held.split(graphs_held.bytes());
-    Ok((graphs, graphs_held))
+    // The set already made the IDs unique.
+    crate::router::polled_heapsort_by(&mut graphs, &mut 0, &|| ctrl.check(), Id::cmp)?;
+    Ok(ReadInputs {
+        ids: graphs,
+        unresolved,
+        held: graphs_held.split(graphs_held.bytes()),
+    })
 }
 
 /// Which source resolved an import (spec U12, import resolution).
@@ -1480,7 +1625,7 @@ fn closure(
         return Ok((r, edges));
     }
     let exists = |name: &str| -> anyhow::Result<bool> {
-        Ok(id(&GraphRef::Named(name.to_string()))?.is_some())
+        Ok(name != INFERRED_GRAPH && id(&GraphRef::Named(name.to_string()))?.is_some())
     };
     // import IRI → what it resolved to, so a second importer gets the same edge
     let mut seen: BTreeMap<String, (Vec<String>, Option<Via>)> = BTreeMap::new();
@@ -1534,6 +1679,13 @@ fn closure(
                 continue;
             }
             let location = inputs.location_mapping.map(&iri);
+            if iri == INFERRED_GRAPH || location == INFERRED_GRAPH {
+                warnings.push(format!(
+                    "owl:imports <{iri}> targets the inferred graph and was ignored"
+                ));
+                seen.insert(iri.clone(), (Vec::new(), None));
+                continue;
+            }
             if location != iri {
                 admit(128 + location.len() * 4)?;
             }
@@ -1882,7 +2034,7 @@ pub fn fetch_imports_with_names(
         resolve_inputs_controlled_inner(
             &store.snapshot(),
             inputs,
-            None,
+            &|_| true,
             None,
             Some(&mut missing),
             &budget,

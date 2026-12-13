@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { poll, type PollEnv } from './poll';
+import { poll, type PollEnv, type PollRetry } from './poll';
 
 /** A document whose visibility the test sets. */
 class FakeDocument extends EventTarget {
@@ -55,6 +55,32 @@ describe('poll', () => {
     expect(fn).toHaveBeenCalledTimes(1);
     await advance(3000);
     expect(fn).toHaveBeenCalledTimes(4);
+    p.stop();
+  });
+
+  it('pauses only automatic repeats until the current caller check settles', async () => {
+    const first = Promise.withResolvers<void>();
+    const latest = Promise.withResolvers<void>();
+    const fn = vi.fn((retry: PollRetry) => {
+      retry.deferUntil(fn.mock.calls.length === 1 ? first.promise : latest.promise);
+      return true;
+    });
+    const other = vi.fn(() => true);
+    const independent = poll(other, { interval: 1000 }, env);
+    const p = poll(fn, { interval: 1000 }, env);
+    await advance(2000);
+    expect(fn).toHaveBeenCalledTimes(1);
+    await p.refresh();
+    expect(fn).toHaveBeenCalledTimes(2);
+    expect(other).toHaveBeenCalledTimes(3);
+    first.resolve();
+    await advance(2000);
+    expect(fn).toHaveBeenCalledTimes(2);
+    latest.resolve();
+    await advance(1000);
+    expect(fn).toHaveBeenCalledTimes(3);
+    expect(other).toHaveBeenCalledTimes(6);
+    independent.stop();
     p.stop();
   });
 

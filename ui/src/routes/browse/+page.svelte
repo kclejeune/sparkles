@@ -2040,8 +2040,9 @@
                             <button
                               type="button"
                               class="btn xs ghost"
-                              onclick={() => {
+                              onclick={(e) => {
                                 whyTarget = {
+                                  opener: e.currentTarget,
                                   kind: 'class',
                                   classIri: term!.iri,
                                   commit: term!.commit,
@@ -2076,8 +2077,9 @@
                                   <button
                                     type="button"
                                     class="btn xs ghost"
-                                    onclick={() => {
+                                    onclick={(e) => {
                                       whyTarget = {
+                                        opener: e.currentTarget,
                                         kind: 'triple',
                                         badge: 'Inferred SubClassOf',
                                         triple: {
@@ -2104,8 +2106,9 @@
                                   <button
                                     type="button"
                                     class="btn xs ghost"
-                                    onclick={() => {
+                                    onclick={(e) => {
                                       whyTarget = {
+                                        opener: e.currentTarget,
                                         kind: 'triple',
                                         badge: 'Inferred EquivalentTo',
                                         triple: {
@@ -2138,8 +2141,9 @@
                             nameOf={(i) => linker.name(i)}
                             compact
                             onopen={(i) => void goto(hrefOf(i))}
-                            onjustify={(i, role) => {
+                            onjustify={(i, role, opener) => {
                               whyTarget = {
+                                opener,
                                 kind: 'class',
                                 classIri: i,
                                 commit: term!.commit,

@@ -389,6 +389,16 @@ pub(crate) trait ReadControl {
     fn no_wait(&self) -> bool {
         false
     }
+    /// A leader dropping a reconstruction cannot fail a second time.
+    /// Allow an interruptible reader to defer contended flight cleanup.
+    fn no_wait_on_settle(&self) -> bool {
+        self.no_wait()
+    }
+    /// A freshness proof needs current retained evidence even for a reused
+    /// state. Its replay cannot depend on transactions after the selector.
+    fn require_retained_prefix(&self) -> bool {
+        false
+    }
     /// Optional external memory admission hook for callers whose memory budget is
     /// enforced outside [`ReadLimit::memory`] (such as [`Store::changed_ids_metered`]).
     /// `bytes` is the total live bytes required under this `ReadLimit` tree.
@@ -1058,7 +1068,10 @@ impl Flight {
                 return Ok(outcome);
             }
             check()?;
-            let mut gate = self.gate.lock();
+            let Some(mut gate) = self.gate.try_lock_for(std::time::Duration::from_millis(10))
+            else {
+                continue;
+            };
             if let Some(outcome) = self.settled() {
                 return Ok(outcome);
             }
@@ -3084,6 +3097,29 @@ mod tests {
             Err(Error::Timeout)
         ));
         assert_eq!(timed_out.used(), 0);
+    }
+
+    #[test]
+    fn a_blocked_flight_waiter_rechecks_its_stop_at_the_gate() {
+        let flight = Flight::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = flight.gate.lock();
+            scope.spawn(|| {
+                let mut first = true;
+                let r = flight.wait(|| {
+                    if std::mem::take(&mut first) {
+                        Ok(())
+                    } else {
+                        Err(Error::Cancelled)
+                    }
+                });
+                tx.send(matches!(r, Err(Error::Cancelled))).unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(held);
+            assert_eq!(result, Ok(true));
+        });
     }
 
     /// A no-wait reader reads a flight's outcome, and its leader settles it, while a

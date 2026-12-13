@@ -22,7 +22,8 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
     let graphs = || strings().desc("`default` or graph IRIs.");
     let imports = || string_enum(&["none", "dataset", "fetch"]);
     put_obj! { put, "ReasonRequest", "A reasoning run: the profile, its rules and extras, and the input graphs.", "input-graphs-and-imports" => {
-        "profile": string().default_val("rdfs").examples(json!(["rdfs", "rdfs-simple", "owl-rl", "rules"])),
+        "profile": string().default_val("rdfs").examples(json!(["auto", "rdfs", "rdfs-simple", "owl-rl", "rules"])),
+        "promotionCeiling": string().examples(json!(["rdfs-simple", "rdfs", "owl-rl", "unbounded"])) => "Maximum profile automatic routing may promote to.",
         "rules": string() => "The rules of the `rules` profile, in Jena's rule syntax.",
         "vocabularies": strings().examples(json!([["geosparql"]])) => "Built-in vocabularies added to the profile.",
         "geoDefaultGeometry": boolean(),
@@ -40,6 +41,7 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
         *"enabled": boolean(),
         "debounceSeconds": num().min(0),
         "maxDelaySeconds": num().min(0),
+        "promotionCeiling": string().examples(json!(["rdfs-simple", "rdfs", "owl-rl", "unbounded"])) => "Maximum profile automatic scheduled reruns may promote to.",
     }};
     put_closed! { put, "ClassifyPayload", "The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification.", "automatic-classification" => {
         "graph": one_of([string(), strings()]) => "The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`.",
@@ -82,7 +84,8 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "QueryReasoningSetting", "The dataset's query-time reasoning setting: the mode of a query that names none, the profile and rules that derive on demand, the input graphs, the budget of a derivation and the policy for a stale materialization.", "automatic-choice" => {
         "queryReasoningFormat": int1(),
         "default": string_enum(&["auto", "demand", "materialized", "false"]),
-        "profile": string_enum(&["rdfs", "rdfs-simple", "owl-rl", "rules"]),
+        "profile": string_enum(&["auto", "rdfs", "rdfs-simple", "owl-rl", "owl-ql", "rules"]),
+        "requestedProfile": string(),
         "rules": string() => "The Jena rule text of the profile `rules`.",
         "inputs": obj_schema! {
             "dataGraphs": graphs(),
@@ -90,8 +93,21 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
             "imports": imports(),
             "locationMapping": location_mapping(),
         } => "The input graphs, as a reasoning request names them.",
-        "budget": obj_schema! { "maxDerived": int1(), "maxMillis": int1() },
+        "budget": obj_schema! { "maxDerived": int1(), "maxMillis": int1(), "maxUnion": int1() },
         "stale": string_enum(&["derive", "allow"]),
+        "routing": one_of([
+            obj_schema! {
+                *"requestedProfile": string(),
+                *"resolvedProfile": string(),
+                *"routerVersion": int1(),
+                *"routeReasons": strings(),
+                *"sourceCommit": int(),
+                *"accessScope": string_enum(&["all", "restricted"]),
+                *"programDigest": string(),
+                "outsideRlAxioms": int0(),
+            },
+            obj_schema! { *"error": string() },
+        ]) => "The live routing decision or its error for an automatic profile. Only responses include this field.",
         "tables": any_object("The process-wide cache of derived tables, for callers with the metrics permission (responses only)."),
     }};
     put_obj! { put, "DiagnosticsReport", "OWL 2 RL inconsistency checks and their findings.", "reasoning-status-and-diagnostics" => {

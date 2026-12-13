@@ -18,9 +18,10 @@
 use super::{Atom, CBuiltin, CHead, CRule, Limits, Slot, incremental_blocker};
 use crate::budget::{Budget, BudgetFailure, Held, table_bytes, table_grown};
 use crate::builtins::{BuiltinKind, same_value};
-use crate::facts::Memo;
+use crate::facts::{BaseCursor, Memo};
 use crate::graph::{Graph, Triple};
 use crate::terms::{Kind, Terms};
+use crate::tier::CandsCursor;
 use oxrdf::Term;
 use oxrdf::vocab::{rdf, rdfs};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -504,13 +505,16 @@ impl SpanningEqualityPlan {
                 &mut scratch,
                 &mut poll,
             )?;
-            for (class, props, orig_len) in keys {
-                poll.tick()?;
-                if props.iter().any(|&p| g.count_p(p, 0, de) == 0) {
-                    continue;
+            'keys: for (class, props, orig_len) in keys {
+                let mut changed = schema_delta || type_delta;
+                for &p in &props {
+                    poll.tick()?;
+                    if g.count_p(p, 0, de) == 0 {
+                        continue 'keys;
+                    }
+                    changed = changed || g.count_p(p, ds, de) > 0;
                 }
-                let any_prop_delta = props.iter().any(|&p| g.count_p(p, ds, de) > 0);
-                if !schema_delta && !type_delta && !any_prop_delta {
+                if !changed {
                     continue;
                 }
                 let mut emit_key = |ri: usize, not_literal: bool| -> Result<(), BudgetFailure> {
@@ -885,14 +889,7 @@ fn sort_and_dedup_polled(v: &mut Vec<u64>, poll: &mut Poll<'_>) -> anyhow::Resul
     if n <= 1 {
         return Ok(());
     }
-    let slice = v.as_mut_slice();
-    for start in (0..n / 2).rev() {
-        sift_down_polled(slice, start, n, poll)?;
-    }
-    for end in (1..n).rev() {
-        slice.swap(0, end);
-        sift_down_polled(slice, 0, end, poll)?;
-    }
+    sort_polled_by_key(v, poll, |v| v)?;
     let mut write = 1usize;
     for read in 1..n {
         poll.tick()?;
@@ -905,11 +902,28 @@ fn sort_and_dedup_polled(v: &mut Vec<u64>, poll: &mut Poll<'_>) -> anyhow::Resul
     Ok(())
 }
 
-fn sift_down_polled(
+fn sort_polled_by_key<K: Ord>(
+    slice: &mut [u64],
+    poll: &mut Poll<'_>,
+    key: impl Fn(u64) -> K,
+) -> anyhow::Result<()> {
+    let n = slice.len();
+    for start in (0..n / 2).rev() {
+        sift_down_polled(slice, start, n, poll, &key)?;
+    }
+    for end in (1..n).rev() {
+        slice.swap(0, end);
+        sift_down_polled(slice, 0, end, poll, &key)?;
+    }
+    Ok(())
+}
+
+fn sift_down_polled<K: Ord>(
     slice: &mut [u64],
     mut root: usize,
     end: usize,
     poll: &mut Poll<'_>,
+    key: &impl Fn(u64) -> K,
 ) -> anyhow::Result<()> {
     loop {
         poll.tick()?;
@@ -918,12 +932,12 @@ fn sift_down_polled(
             break;
         }
         let right = left + 1;
-        let largest = if right < end && slice[right] > slice[left] {
+        let largest = if right < end && key(slice[right]) > key(slice[left]) {
             right
         } else {
             left
         };
-        if slice[largest] > slice[root] {
+        if key(slice[largest]) > key(slice[root]) {
             slice.swap(root, largest);
             root = largest;
         } else {
@@ -1912,35 +1926,76 @@ fn collect_has_key_schemas(
     heads.sort_unstable();
     heads.dedup();
 
-    let mut out: Vec<(u64, SmallVec<[u64; 4]>, usize)> = Vec::new();
+    let max_len = if want_multi {
+        usize::MAX
+    } else if want_2 {
+        2
+    } else {
+        usize::from(want_1)
+    };
+    let mut out = Vec::new();
+    // Keep only cells on this path active. A shared tail must be visited again
+    // when another first/rest combination reaches it.
+    let mut scratch = Held::new(held.budget());
+    let mut active = FxHashSet::default();
+    let mut stack: Vec<KeyCell> = Vec::new();
+    let mut props: SmallVec<[u64; 8]> = SmallVec::new();
     for (class, head) in heads {
-        poll.tick()?;
-        let mut visited: SmallVec<[u64; 16]> = SmallVec::new();
-        let mut props: SmallVec<[u64; 8]> = SmallVec::new();
-        walk_key_list(
-            g,
-            vocab,
-            class,
-            head,
-            de,
-            want_1,
-            want_2,
-            want_multi,
-            &mut visited,
-            &mut props,
-            &mut out,
-            held,
-            poll,
-        )?;
-        if visited.spilled() {
-            let bytes = visited.capacity() * size_of::<u64>();
-            drop(visited);
-            held.shrink(bytes);
-        }
-        if props.spilled() {
-            let bytes = props.capacity() * size_of::<u64>();
-            drop(props);
-            held.shrink(bytes);
+        let mut descend = Some(head);
+        loop {
+            poll.tick()?;
+            if let Some(cell) = descend.take()
+                && props.len() < max_len
+                && !active.contains(&cell)
+                && let Some(frame) = key_cell(g, vocab, cell, de, &mut memo, &mut scratch, poll)?
+            {
+                set_insert_charged(&mut active, &mut scratch, cell)?;
+                smallvec_push_charged(&mut props, &mut scratch, frame.firsts[0])?;
+                push_charged(&mut stack, &mut scratch, frame)?;
+            }
+            let Some(frame) = stack.last_mut() else {
+                break;
+            };
+            if frame.rest == frame.rests.len() {
+                frame.rest = 0;
+                frame.first += 1;
+                if frame.first == frame.firsts.len() {
+                    let done = stack.pop().unwrap();
+                    active.remove(&done.cell);
+                    props.pop();
+                    drop_charged_vec(done.firsts, &mut scratch);
+                    drop_charged_vec(done.rests, &mut scratch);
+                    continue;
+                }
+                *props.last_mut().unwrap() = frame.firsts[frame.first];
+            }
+            let next = frame.rests[frame.rest];
+            frame.rest += 1;
+            if next != vocab.rdf_nil {
+                descend = Some(next);
+                continue;
+            }
+            // The rule depends on path length before repeated properties collapse.
+            let len = props.len();
+            let wanted = match len {
+                1 => want_1,
+                2 => want_2,
+                _ => want_multi,
+            };
+            if wanted {
+                let key: SmallVec<[u64; 4]> = if len > 4 {
+                    held.try_grow(len * size_of::<u64>())?;
+                    let mut values = props.to_vec();
+                    sort_and_dedup_polled(&mut values, poll)?;
+                    SmallVec::from_vec(values)
+                } else {
+                    let mut values = SmallVec::from_slice(&props);
+                    values.sort_unstable();
+                    values.dedup();
+                    values
+                };
+                push_charged(&mut out, held, (class, key, len))?;
+            }
         }
     }
     out.sort_unstable();
@@ -1948,44 +2003,27 @@ fn collect_has_key_schemas(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_key_list(
+struct KeyCell {
+    cell: u64,
+    firsts: Vec<u64>,
+    rests: Vec<u64>,
+    first: usize,
+    rest: usize,
+}
+
+fn key_cell(
     g: &Graph,
     vocab: &Vocab,
-    class: u64,
     cell: u64,
     de: u32,
-    want_1: bool,
-    want_2: bool,
-    want_multi: bool,
-    visited: &mut SmallVec<[u64; 16]>,
-    props: &mut SmallVec<[u64; 8]>,
-    out: &mut Vec<(u64, SmallVec<[u64; 4]>, usize)>,
+    memo: &mut BaseMemo<'_>,
     held: &mut Held,
     poll: &mut Poll<'_>,
-) -> anyhow::Result<()> {
-    poll.tick()?;
-    if visited.contains(&cell) {
-        return Ok(());
-    }
-    // If we only want lengths 1 and 2 (multi disabled), stop descending past length 2.
-    let max_len = if want_multi {
-        usize::MAX
-    } else if want_2 {
-        2
-    } else if want_1 {
-        1
-    } else {
-        0
-    };
-    if props.len() >= max_len {
-        return Ok(());
-    }
+) -> anyhow::Result<Option<KeyCell>> {
     let mut firsts: Vec<u64> = Vec::new();
-    let mut f_memo = BaseMemo::new(g);
     scan_triples(
         g,
-        &mut f_memo,
+        memo,
         Some(cell),
         vocab.rdf_first,
         None,
@@ -2003,16 +2041,14 @@ fn walk_key_list(
     )?;
     if firsts.is_empty() {
         drop_charged_vec(firsts, held);
-        return Ok(());
+        return Ok(None);
     }
-    firsts.sort_unstable();
-    firsts.dedup();
+    sort_and_dedup_polled(&mut firsts, poll)?;
 
     let mut rests: Vec<u64> = Vec::new();
-    let mut r_memo = BaseMemo::new(g);
     scan_triples(
         g,
-        &mut r_memo,
+        memo,
         Some(cell),
         vocab.rdf_rest,
         None,
@@ -2028,76 +2064,16 @@ fn walk_key_list(
     if rests.is_empty() {
         drop_charged_vec(rests, held);
         drop_charged_vec(firsts, held);
-        return Ok(());
+        return Ok(None);
     }
-    rests.sort_unstable();
-    rests.dedup();
-
-    smallvec_push_charged(visited, held, cell)?;
-    let firsts_bytes = firsts.capacity() * size_of::<u64>();
-    let rests_bytes = rests.capacity() * size_of::<u64>();
-    let res = (|| -> anyhow::Result<()> {
-        for &p in &firsts {
-            smallvec_push_charged(props, held, p)?;
-            let len = props.len();
-            let inner = (|| -> anyhow::Result<()> {
-                for &next in &rests {
-                    poll.tick()?;
-                    if next == vocab.rdf_nil {
-                        let wanted = match len {
-                            1 => want_1,
-                            2 => want_2,
-                            _ => want_multi,
-                        };
-                        if wanted {
-                            let spill_bytes = if props.len() > 4 {
-                                props.len() * size_of::<u64>()
-                            } else {
-                                0
-                            };
-                            if spill_bytes > 0 {
-                                held.try_grow(spill_bytes)?;
-                            }
-                            let mut dedup_props: SmallVec<[u64; 4]> =
-                                SmallVec::from_slice(props.as_slice());
-                            let actual_spill = if dedup_props.spilled() {
-                                dedup_props.capacity() * size_of::<u64>()
-                            } else {
-                                0
-                            };
-                            if actual_spill > spill_bytes {
-                                held.try_grow(actual_spill - spill_bytes)?;
-                            } else if spill_bytes > actual_spill {
-                                held.shrink(spill_bytes - actual_spill);
-                            }
-                            dedup_props.sort_unstable();
-                            dedup_props.dedup();
-                            push_charged(out, held, (class, dedup_props, len))?;
-                        }
-                    } else if len < max_len {
-                        walk_key_list(
-                            g, vocab, class, next, de, want_1, want_2, want_multi, visited, props,
-                            out, held, poll,
-                        )?;
-                    }
-                }
-                Ok(())
-            })();
-            props.pop();
-            inner?;
-        }
-        Ok(())
-    })();
-    visited.pop();
-    drop(rests);
-    if rests_bytes > 0 {
-        held.shrink(rests_bytes);
-    }
-    drop(firsts);
-    if firsts_bytes > 0 {
-        held.shrink(firsts_bytes);
-    }
-    res
+    sort_and_dedup_polled(&mut rests, poll)?;
+    Ok(Some(KeyCell {
+        cell,
+        firsts,
+        rests,
+        first: 0,
+        rest: 0,
+    }))
 }
 
 // ====================================================== Rule evaluators ===
@@ -2517,17 +2493,12 @@ fn eval_has_key(
         emitter.work_held.try_grow(std::mem::size_of_val(props))?;
     }
     let mut ordered: SmallVec<[u64; 4]> = SmallVec::from_slice(props);
-    ordered.sort_unstable_by_key(|&p| (g.count_p(p, 0, de), p));
+    sort_polled_by_key(&mut ordered, poll, |p| (g.count_p(p, 0, de), p))?;
     if g.count_p(ordered[0], 0, de) == 0 {
         return Ok(());
     }
 
     if !full {
-        let any_delta =
-            g.count_p(rdf_type, ds, de) > 0 || ordered.iter().any(|&p| g.count_p(p, ds, de) > 0);
-        if !any_delta {
-            return Ok(());
-        }
         // Collect touched subjects `x` from delta `(x, rdf:type, class)` or any delta `(x, p_i, _)`.
         let mut memo = BaseMemo::new(g);
         let mut check_memo = BaseMemo::new(g);
@@ -2550,6 +2521,7 @@ fn eval_has_key(
             )?;
         }
         for &p in &ordered {
+            poll.tick()?;
             if g.count_p(p, ds, de) > 0 {
                 scan_triples(
                     g,
@@ -2839,10 +2811,7 @@ fn eval_has_key_n_full(
     let mut check_memo = BaseMemo::new(g);
     let mut anchors: FxHashMap<SmallVec<[u64; 4]>, BucketAnchor> = FxHashMap::default();
     let mut in_class: FxHashMap<u64, bool> = FxHashMap::default();
-    if props.len() > 4 {
-        emitter.work_held.try_grow(std::mem::size_of_val(props))?;
-    }
-    let mut key_buf: SmallVec<[u64; 4]> = SmallVec::with_capacity(props.len());
+    let mut tuples = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
     scan_triples_emit(
         g,
         &mut memo0,
@@ -2870,87 +2839,171 @@ fn eval_has_key_n_full(
             if !ok {
                 return Ok(true);
             }
-            key_buf.clear();
-            key_buf.push(t0[2]);
-            let go = recurse_key_tuples(
-                g,
-                x,
-                props,
-                1,
-                de,
-                not_literal,
-                &mut key_buf,
-                &mut anchors,
-                emitter,
-                poll,
-            )?;
-            Ok(go)
+            tuples.visit(x, Some(t0[2]), poll, |key, poll| {
+                if let Some(anchor) = anchors.get_mut(key.as_slice()) {
+                    return anchor.feed(x, emitter, poll);
+                }
+                map_reserve_one_charged(&mut anchors, emitter.work_held)?;
+                if key.len() > 4 {
+                    emitter.work_held.try_grow(key.len() * size_of::<u64>())?;
+                }
+                let anchor = BucketAnchor::new(x, emitter.terms, not_literal, emitter.work_held)?;
+                anchors.insert(key.clone(), anchor);
+                Ok(true)
+            })
         },
     )?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn recurse_key_tuples(
-    g: &Graph,
-    x: u64,
-    props: &[u64],
-    idx: usize,
+/// A suspended (subject, property, ?) scan. Keep only a small batch per
+/// property, so a wide value set can still stop at the first capped bucket.
+enum KeyCursor<'g> {
+    Base {
+        cursor: BaseCursor,
+        batch: [Triple; 4],
+        pending: std::ops::Range<usize>,
+    },
+    Derived(CandsCursor<'g>),
+}
+
+/// Depth-first Cartesian product in scan order, shared by full and delta keys.
+/// The full scan already bound the first value. The delta scan binds all of them.
+struct KeyTuples<'g> {
+    memo: BaseMemo<'g>,
+    props: &'g [u64],
     de: u32,
-    not_literal: bool,
-    key_buf: &mut SmallVec<[u64; 4]>,
-    anchors: &mut FxHashMap<SmallVec<[u64; 4]>, BucketAnchor>,
-    emitter: &mut Emitter<'_>,
-    poll: &mut Poll<'_>,
-) -> anyhow::Result<bool> {
-    if idx == props.len() {
-        if let Some(anchor) = anchors.get_mut(key_buf.as_slice()) {
-            return anchor.feed(x, emitter, poll);
+    key: SmallVec<[u64; 4]>,
+    stack: SmallVec<[KeyCursor<'g>; 2]>,
+    held: Held,
+}
+
+impl<'g> KeyTuples<'g> {
+    fn new(
+        g: &'g Graph,
+        props: &'g [u64],
+        de: u32,
+        budget: &Arc<Budget>,
+    ) -> Result<Self, BudgetFailure> {
+        let mut held = Held::new(budget);
+        if props.len() > 4 {
+            held.try_grow(std::mem::size_of_val(props))?;
         }
-        map_reserve_one_charged(anchors, emitter.work_held)?;
-        if key_buf.len() > 4 {
-            emitter
-                .work_held
-                .try_grow(key_buf.len() * size_of::<u64>())?;
-        }
-        let anchor = BucketAnchor::new(x, emitter.terms, not_literal, emitter.work_held)?;
-        anchors.insert(key_buf.clone(), anchor);
-        return Ok(true);
+        Ok(Self {
+            memo: BaseMemo::new(g),
+            props,
+            de,
+            key: SmallVec::with_capacity(props.len()),
+            stack: SmallVec::new(),
+            held,
+        })
     }
-    let mut memo = BaseMemo::new(g);
-    let mut go = true;
-    scan_triples_emit(
-        g,
-        &mut memo,
-        Some(x),
-        props[idx],
-        None,
-        0,
-        de,
-        emitter,
-        poll,
-        |t, emitter, poll| {
-            key_buf.push(t[2]);
-            let cont = recurse_key_tuples(
-                g,
-                x,
-                props,
-                idx + 1,
-                de,
-                not_literal,
-                key_buf,
-                anchors,
-                emitter,
-                poll,
-            )?;
-            key_buf.pop();
-            if !cont {
-                go = false;
+
+    fn visit(
+        &mut self,
+        x: u64,
+        first: Option<u64>,
+        poll: &mut Poll<'_>,
+        mut visit: impl FnMut(&SmallVec<[u64; 4]>, &mut Poll<'_>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let g = self.memo.g;
+        self.key.clear();
+        self.key.extend(first);
+        let prefix = self.key.len();
+        debug_assert!(self.stack.is_empty() && prefix < self.props.len());
+        loop {
+            poll.tick()?;
+            // Descend only after the previous property supplied a value.
+            if self.stack.len() + prefix == self.key.len() {
+                let p = self.props[self.key.len()];
+                if g.is_hidden(p) || g.equiv().is_some_and(|e| e.same_as_id() == p) {
+                    // No tuple can satisfy this property.
+                    self.clear_stack();
+                    return Ok(true);
+                }
+                let frame = if g.reads_base(0, self.de)
+                    && let Some(base) = g.base()
+                {
+                    KeyCursor::Base {
+                        cursor: base.cursor(Some(x), Some(p), None),
+                        batch: [[0; 3]; 4],
+                        pending: 0..0,
+                    }
+                } else {
+                    self.derived(x, p)?
+                };
+                smallvec_push_charged(&mut self.stack, &mut self.held, frame)?;
             }
-            Ok(cont)
-        },
-    )?;
-    Ok(go)
+            let value = match self.stack.last_mut().unwrap() {
+                KeyCursor::Base {
+                    cursor,
+                    batch,
+                    pending,
+                } => {
+                    if std::ops::Range::is_empty(pending) {
+                        let n = g.base().unwrap().next_batch_metered(
+                            &mut self.memo.memo,
+                            cursor,
+                            &mut |_| poll.check(),
+                            batch,
+                            |t| g.base_triple_visible(t),
+                        )?;
+                        if n == 0 {
+                            let frame = self.derived(x, self.props[self.key.len()])?;
+                            *self.stack.last_mut().unwrap() = frame;
+                            continue;
+                        }
+                        *pending = 0..n;
+                    }
+                    batch[pending.next().unwrap()][2]
+                }
+                KeyCursor::Derived(cursor) => {
+                    let Some(row) = cursor.next() else {
+                        self.pop_frame();
+                        if self.stack.is_empty() {
+                            return Ok(true);
+                        }
+                        self.key.pop();
+                        continue;
+                    };
+                    if g.dead_rows() > 0 && !g.alive(row) {
+                        continue;
+                    }
+                    g.triple(row)[2]
+                }
+            };
+            self.key.push(value);
+            if self.key.len() == self.props.len() {
+                if !visit(&self.key, poll)? {
+                    self.clear_stack();
+                    return Ok(false);
+                }
+                self.key.pop();
+            }
+        }
+    }
+
+    fn derived(&mut self, x: u64, p: u64) -> Result<KeyCursor<'g>, BudgetFailure> {
+        let (cands, _) =
+            self.memo
+                .g
+                .try_cands_charged(Some(x), Some(p), None, 0, self.de, &mut self.held)?;
+        Ok(KeyCursor::Derived(cands.into_cursor()))
+    }
+
+    fn pop_frame(&mut self) {
+        if let Some(KeyCursor::Derived(cursor)) = self.stack.pop() {
+            let spill = cursor.spilled_bytes();
+            drop(cursor);
+            self.held.shrink(spill);
+        }
+    }
+
+    fn clear_stack(&mut self) {
+        while !self.stack.is_empty() {
+            self.pop_frame();
+        }
+    }
 }
 
 /// Small-delta multi-key evaluator: enumerate key tuples for `touched_x`, then for each
@@ -2970,26 +3023,15 @@ fn eval_has_key_multi_delta(
 ) -> anyhow::Result<()> {
     let mut tuples: FxHashSet<SmallVec<[u64; 4]>> = FxHashSet::default();
     let mut ordered_tuples: Vec<SmallVec<[u64; 4]>> = Vec::new();
-    if props.len() > 4 {
-        emitter.work_held.try_grow(std::mem::size_of_val(props))?;
-    }
-    let mut buf: SmallVec<[u64; 4]> = SmallVec::with_capacity(props.len());
+    let mut scan = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
     for &x in touched_x {
         poll.tick()?;
-        buf.clear();
-        collect_subject_tuples(
-            g,
-            x,
-            props,
-            0,
-            de,
-            &mut buf,
-            &mut tuples,
-            &mut ordered_tuples,
-            emitter.work_held,
-            poll,
-        )?;
+        scan.visit(x, None, poll, |key, _| {
+            record_subject_tuple(key, &mut tuples, &mut ordered_tuples, emitter.work_held)?;
+            Ok(true)
+        })?;
     }
+    drop(scan);
     drop(tuples);
     ordered_tuples.sort_unstable();
     let mut memo0 = BaseMemo::new(g);
@@ -3037,69 +3079,42 @@ fn eval_has_key_multi_delta(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_subject_tuples(
-    g: &Graph,
-    x: u64,
-    props: &[u64],
-    idx: usize,
-    de: u32,
-    buf: &mut SmallVec<[u64; 4]>,
+fn record_subject_tuple(
+    buf: &SmallVec<[u64; 4]>,
     seen: &mut FxHashSet<SmallVec<[u64; 4]>>,
     out: &mut Vec<SmallVec<[u64; 4]>>,
     held: &mut Held,
-    poll: &mut Poll<'_>,
 ) -> anyhow::Result<()> {
-    if idx == props.len() {
-        if !seen.contains(buf.as_slice()) {
-            let spill_each = if buf.len() > 4 {
-                buf.len() * size_of::<u64>()
-            } else {
-                0
-            };
-            if spill_each > 0 {
-                // Pre-admit both spilled clones (`seen` and `out`) before cloning.
-                held.try_grow(spill_each * 2)?;
-            }
-            let t1 = buf.clone();
-            let t2 = buf.clone();
-            let actual_spill = (if t1.spilled() {
-                t1.capacity() * size_of::<u64>()
-            } else {
-                0
-            }) + (if t2.spilled() {
-                t2.capacity() * size_of::<u64>()
-            } else {
-                0
-            });
-            if actual_spill > spill_each * 2 {
-                held.try_grow(actual_spill - spill_each * 2)?;
-            } else if spill_each * 2 > actual_spill {
-                held.shrink(spill_each * 2 - actual_spill);
-            }
-            set_insert_charged(seen, held, t1)?;
-            push_charged(out, held, t2)?;
+    if !seen.contains(buf.as_slice()) {
+        let spill_each = if buf.len() > 4 {
+            buf.len() * size_of::<u64>()
+        } else {
+            0
+        };
+        if spill_each > 0 {
+            // Pre-admit both spilled clones (`seen` and `out`) before cloning.
+            held.try_grow(spill_each * 2)?;
         }
-        return Ok(());
+        let t1 = buf.clone();
+        let t2 = buf.clone();
+        let actual_spill = (if t1.spilled() {
+            t1.capacity() * size_of::<u64>()
+        } else {
+            0
+        }) + (if t2.spilled() {
+            t2.capacity() * size_of::<u64>()
+        } else {
+            0
+        });
+        if actual_spill > spill_each * 2 {
+            held.try_grow(actual_spill - spill_each * 2)?;
+        } else if spill_each * 2 > actual_spill {
+            held.shrink(spill_each * 2 - actual_spill);
+        }
+        set_insert_charged(seen, held, t1)?;
+        push_charged(out, held, t2)?;
     }
-    let mut memo = BaseMemo::new(g);
-    scan_triples(
-        g,
-        &mut memo,
-        Some(x),
-        props[idx],
-        None,
-        0,
-        de,
-        held,
-        poll,
-        |t, held, poll| {
-            buf.push(t[2]);
-            collect_subject_tuples(g, x, props, idx + 1, de, buf, seen, out, held, poll)?;
-            buf.pop();
-            Ok(true)
-        },
-    )
+    Ok(())
 }
 
 // ====================================================== Rule shape matchers ===
@@ -4513,36 +4528,102 @@ mod tests {
     }
 
     #[test]
-    fn collect_subject_tuples_pre_admits_spilled_clones() {
+    fn key_list_backtracks_over_firsts_rests_and_cycles() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let v = Vocab::new(&terms).unwrap();
         let mut g = Graph::default();
-        let x = 10u64;
-        let props = [100u64, 101, 102, 103, 104, 105];
-        let mut facts = Vec::new();
-        for (i, &p) in props.iter().enumerate() {
-            facts.push([x, p, 200 + i as u64]);
-        }
-        g.add_batch(facts);
+        g.add_batch([
+            [10, v.owl_has_key, 20],
+            [20, v.rdf_first, 101],
+            [20, v.rdf_first, 102],
+            [20, v.rdf_rest, v.rdf_nil],
+            [20, v.rdf_rest, 21],
+            [21, v.rdf_first, 101],
+            [21, v.rdf_rest, 20],
+            [21, v.rdf_rest, v.rdf_nil],
+        ]);
+        let mut held = Held::new(&Budget::unlimited());
+        let mut poll = Poll::new(None, None, None);
+        let schemas =
+            collect_has_key_schemas(&g, &v, true, true, true, g.len(), &mut held, &mut poll)
+                .unwrap();
+        let paths: Vec<_> = schemas
+            .iter()
+            .map(|(_, key, len)| (key.to_vec(), *len))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (vec![101], 1),
+                (vec![101], 2),
+                (vec![101, 102], 2),
+                (vec![102], 1)
+            ]
+        );
+    }
 
+    #[test]
+    fn key_tuple_stack_is_charged_and_polls_during_descent() {
+        let mut g = Graph::default();
+        let props: Vec<_> = (100..2148).collect();
+        g.add_batch(props.iter().map(|&p| [10, p, 20]));
+        // The key buffer fits, but the first stack spill does not.
+        let tight = Budget::new(Some(std::mem::size_of_val(props.as_slice()) + 64));
+        let mut scan = KeyTuples::new(&g, &props, g.len(), &tight).unwrap();
+        let mut poll = Poll::new(None, None, None);
+        let err = scan
+            .visit(10, None, &mut poll, |_, _| panic!("unexpected tuple"))
+            .unwrap_err();
+        assert!(BudgetFailure::from_anyhow(&err).is_some());
+        drop(scan);
+        assert_eq!(tight.used(), 0);
+
+        let cancel = AtomicBool::new(true);
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        let budget = Budget::unlimited();
+        let mut scan = KeyTuples::new(&g, &props, g.len(), &budget).unwrap();
+        let err = scan
+            .visit(10, Some(20), &mut poll, |_, _| panic!("unexpected tuple"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(poll.ticks, 1024);
+        drop(scan);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn key_tuple_scan_backtracks_and_honours_the_bucket_cap() {
+        let mut g = Graph::default();
+        g.add_batch([
+            [10, 101, 1],
+            [10, 101, 2],
+            [10, 102, 3],
+            [10, 102, 4],
+            [10, 103, 5],
+        ]);
+        let mut scan = KeyTuples::new(&g, &[101, 102, 103], g.len(), &Budget::unlimited()).unwrap();
+        let mut poll = Poll::new(None, None, None);
+        let mut values = Vec::new();
+        let completed = scan
+            .visit(10, None, &mut poll, |key, _| {
+                values.push(key.to_vec());
+                Ok(values.len() < 3)
+            })
+            .unwrap();
+        assert!(!completed);
+        assert_eq!(values, [[1, 3, 5], [1, 4, 5], [2, 3, 5]]);
+    }
+
+    #[test]
+    fn collect_subject_tuples_pre_admits_spilled_clones() {
         // Spilled clones for 6-element tuple need 2 * 6 * 8 = 96 bytes before cloning.
         let tight = Budget::new(Some(64));
         let mut held = Held::new(&tight);
-        let mut buf: SmallVec<[u64; 4]> = SmallVec::new();
-        let mut seen: FxHashSet<SmallVec<[u64; 4]>> = FxHashSet::default();
-        let mut out: Vec<SmallVec<[u64; 4]>> = Vec::new();
-        let mut poll = Poll::new(None, None, None);
-        let err = collect_subject_tuples(
-            &g,
-            x,
-            &props,
-            0,
-            g.len(),
-            &mut buf,
-            &mut seen,
-            &mut out,
-            &mut held,
-            &mut poll,
-        )
-        .unwrap_err();
+        let buf = SmallVec::from_slice(&[200, 201, 202, 203, 204, 205]);
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        let err = record_subject_tuple(&buf, &mut seen, &mut out, &mut held).unwrap_err();
         assert!(
             BudgetFailure::from_anyhow(&err).is_some(),
             "expected budget failure, got {err:#}"

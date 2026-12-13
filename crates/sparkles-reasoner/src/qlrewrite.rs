@@ -58,7 +58,7 @@ use sparkles_core::error::Result;
 use sparkles_core::id::Id;
 use sparkles_core::index::Perm;
 use sparkles_core::sparql::exec::PlanInfo;
-use sparkles_core::sparql::reasoning::{GuardedRewritten, Rewritten, SessionRequest};
+use sparkles_core::sparql::reasoning::{GuardedRewritten, Rewritten, SessionRead};
 use sparkles_core::store::{Chunk, Snapshot};
 use sparkles_owl::model::{
     AxiomKind, ClassExpression as Ce, DataRange, ObjectPropertyExpression as Ope,
@@ -119,10 +119,6 @@ fn factoring_enabled() -> bool {
         true
     }
 }
-
-/// An estimate of the bytes one terminology triple takes while the axioms are parsed: the
-/// triple, its parsed structure and its share of the ontology's indexes.
-const TRIPLE_BYTES: usize = 512;
 
 /// The most axioms outside the profile that a TBox names in its warnings.
 const MAX_LISTED: usize = 20;
@@ -202,8 +198,10 @@ pub struct Tbox {
     pub outside: Vec<String>,
     /// the number of axioms outside OWL 2 QL
     pub outside_count: usize,
-    /// the axioms of OWL 2 QL that the rewriting does not use, as messages
+    /// the axioms of OWL 2 QL that the rewriting does not use, as messages, at most [`MAX_LISTED`]
     pub unused: Vec<String>,
+    /// the number of axioms of OWL 2 QL that the rewriting does not use
+    pub unused_count: usize,
     /// the terminology triples that map to no OWL axiom and state no inclusion the
     /// rewriting reads, such as a triple of a restriction without its property
     pub unmapped: usize,
@@ -213,24 +211,510 @@ pub struct Tbox {
     /// itself maps to an axiom and is not counted, and neither is one whose terms are
     /// declared with conflicting kinds, which the rewriting does not read.
     pub untyped: usize,
+    // The builder's admission follows the payload until routing drops it or an active
+    // query moves it into ChargedTbox.
+    build_held: Option<crate::budget::Held>,
+}
+
+type BuildResult<T, E> = std::result::Result<T, E>;
+
+/// One counter spans mapping, recovery and closure. Only growth of the
+/// container being changed is visited, regardless of the TBox size.
+struct BuildControl<'a, E> {
+    held: Option<crate::budget::Held>,
+    steps: usize,
+    stop: &'a dyn Fn() -> BuildResult<(), E>,
+    map_oom: &'a dyn Fn(crate::budget::BudgetFailure) -> E,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Admission immediately after a physical reserve and before returning old credit.
+    static RESIZED_TABLE: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    static BUILD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<E> BuildControl<'_, E> {
+    fn tick(&mut self) -> BuildResult<(), E> {
+        #[cfg(test)]
+        BUILD_VISITS.set(BUILD_VISITS.get() + 1);
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps & 31 == 0 {
+            (self.stop)()?;
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: usize) -> BuildResult<(), E> {
+        if let Some(h) = &mut self.held {
+            h.try_grow(bytes).map_err(self.map_oom)?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        if let Some(h) = &mut self.held {
+            h.shrink(bytes);
+        }
+    }
+
+    // An unused inclusion may contain a wide data range. Poll while both
+    // measuring its Debug representation and writing the admitted string.
+    fn unused_text(&mut self, ax: &AxiomKind) -> BuildResult<String, E> {
+        use std::fmt::{self, Write};
+        struct Chunks<F>(F);
+        impl<F: FnMut(&str) -> fmt::Result> Write for Chunks<F> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                (self.0)(s)
+            }
+        }
+        let mut text = String::new();
+        for measure in [true, false] {
+            let mut bytes = 0usize;
+            let mut error = None;
+            let mut writer = Chunks(|s: &str| {
+                self.tick().map_err(|e| {
+                    error = Some(e);
+                    fmt::Error
+                })?;
+                if measure {
+                    bytes = bytes.saturating_add(s.len());
+                } else {
+                    text.push_str(s);
+                }
+                Ok(())
+            });
+            if write!(writer, "{ax:?}").is_err() {
+                return Err(error.expect("diagnostic writer failed without cancellation"));
+            }
+            if measure {
+                self.charge(bytes)?;
+                text.reserve_exact(bytes);
+            }
+        }
+        Ok(text)
+    }
+
+    fn table<T>(
+        &mut self,
+        cap: usize,
+        len: usize,
+        reserve: impl FnOnce() -> usize,
+    ) -> BuildResult<(), E> {
+        use sparkles_budget::sizes::{table_bytes_for, table_grown};
+        if let Some(h) = &mut self.held
+            && len == cap
+        {
+            let next = table_bytes_for::<T>(table_grown(cap, len, 1));
+            h.try_grow(next).map_err(self.map_oom)?;
+            // reserve allocates the replacement and frees the old table.
+            // Parent trimming must not run until both operations have finished.
+            let actual = table_bytes_for::<T>(reserve());
+            #[cfg(test)]
+            RESIZED_TABLE.set((cap, actual, h.bytes()));
+            if actual > next {
+                h.try_grow(actual - next).map_err(self.map_oom)?;
+            } else {
+                h.shrink(next - actual);
+            }
+            h.shrink(table_bytes_for::<T>(cap));
+        }
+        Ok(())
+    }
+
+    fn map_slot<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        map: &mut FxHashMap<K, V>,
+    ) -> BuildResult<(), E> {
+        self.table::<(K, V)>(map.capacity(), map.len(), || {
+            map.reserve(1);
+            map.capacity()
+        })
+    }
+
+    fn push<T>(&mut self, v: &mut Vec<T>, item: T) -> BuildResult<(), E> {
+        if let Some(h) = &mut self.held
+            && v.len() == v.capacity()
+        {
+            let old = v.capacity();
+            let new = old.saturating_mul(2).max(4);
+            h.try_grow(new.saturating_mul(size_of::<T>()))
+                .map_err(self.map_oom)?;
+            v.reserve_exact(new - old);
+            h.shrink(old.saturating_mul(size_of::<T>()));
+        }
+        v.push(item);
+        Ok(())
+    }
+
+    fn insert<T: Eq + std::hash::Hash>(
+        &mut self,
+        set: &mut FxHashSet<T>,
+        item: T,
+    ) -> BuildResult<(), E> {
+        if !set.contains(&item) {
+            self.table::<T>(set.capacity(), set.len(), || {
+                set.reserve(1);
+                set.capacity()
+            })?;
+            set.insert(item);
+        }
+        Ok(())
+    }
+
+    fn edge<K: Eq + std::hash::Hash, V: Eq>(
+        &mut self,
+        map: &mut FxHashMap<K, Vec<V>>,
+        key: K,
+        value: V,
+    ) -> BuildResult<(), E> {
+        self.tick()?;
+        if !map.contains_key(&key) {
+            self.map_slot(map)?;
+        }
+        let list = map.entry(key).or_default();
+        for item in list.iter() {
+            self.tick()?;
+            if *item == value {
+                return Ok(());
+            }
+        }
+        self.push(list, value)
+    }
+}
+
+struct TboxBuilder<'a, E> {
+    t: Tbox,
+    work: BuildControl<'a, E>,
+}
+
+impl<E> TboxBuilder<'_, E> {
+    fn sym(&mut self, iri: &str) -> BuildResult<u32, E> {
+        self.work.tick()?;
+        if let Some(&s) = self.t.index.get(iri) {
+            return Ok(s);
+        }
+        let s = self.t.names.len() as u32;
+        self.work.charge(iri.len().saturating_mul(2))?;
+        self.work.map_slot(&mut self.t.index)?;
+        self.work.push(&mut self.t.names, Some(iri.to_owned()))?;
+        self.t.index.insert(iri.to_owned(), s);
+        Ok(s)
+    }
+
+    fn fresh(&mut self) -> BuildResult<u32, E> {
+        self.work.push(&mut self.t.names, None)?;
+        Ok((self.t.names.len() - 1) as u32)
+    }
+
+    fn add_concept(&mut self, sub: Basic, sup: Basic) -> BuildResult<(), E> {
+        if sub != sup {
+            self.t.extended |= matches!(sub, Basic::Top | Basic::DataExists(..));
+            self.work.edge(&mut self.t.concepts, sup, sub)?;
+        }
+        Ok(())
+    }
+
+    fn add_role(&mut self, sub: Role, sup: Role) -> BuildResult<(), E> {
+        let (sub, sup) = if sup.inv {
+            (sub.inverse(), sup.inverse())
+        } else {
+            (sub, sup)
+        };
+        if sub != sup {
+            self.work.edge(&mut self.t.roles, sup.p, sub)?;
+        }
+        Ok(())
+    }
+
+    fn role(&mut self, r: &Ope) -> BuildResult<Role, E> {
+        let role = Role {
+            p: self.sym(r.named().as_str())?,
+            inv: matches!(r, Ope::InverseOf(_)),
+        };
+        self.work.insert(&mut self.t.objects, role.p)?;
+        Ok(role)
+    }
+
+    fn add_range(&mut self, sub: Basic, p: u32, range: &DataRange) -> BuildResult<(), E> {
+        self.work.tick()?;
+        match range {
+            DataRange::Datatype(t) if t.as_str() != RDFS_LITERAL => {
+                let d = self.sym(t.as_str())?;
+                self.add_concept(sub, Basic::DataExists(p, d))?;
+            }
+            DataRange::IntersectionOf(rs) => {
+                for r in rs {
+                    self.add_range(sub, p, r)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The basic concept of a subclass expression, if OWL 2 QL allows it there and the
+    /// rewriting uses it. `owl:Thing` is [`Basic::Top`], and a data existential whose
+    /// range is a datatype other than `rdfs:Literal` is [`Basic::DataExists`].
+    fn sub_basic(&mut self, c: &Ce) -> BuildResult<Option<Basic>, E> {
+        Ok(match c {
+            Ce::Class(a) if a.as_str() == OWL_THING => Some(Basic::Top),
+            Ce::Class(a) => Some(Basic::Class(self.sym(a.as_str())?)),
+            Ce::ObjectSomeValuesFrom(r, f) if matches!(&**f, Ce::Class(t) if t.as_str() == OWL_THING) => {
+                Some(Basic::Exists(self.role(r)?))
+            }
+            Ce::DataSomeValuesFrom(us, DataRange::Datatype(t)) if us.len() == 1 => {
+                let p = self.sym(us[0].as_str())?;
+                Some(if t.as_str() == RDFS_LITERAL {
+                    Basic::Exists(Role { p, inv: false })
+                } else {
+                    Basic::DataExists(p, self.sym(t.as_str())?)
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// `sub ⊑ sup` for a superclass expression `sup`. Returns whether it was used.
+    fn add_super(&mut self, sub: Basic, sup: &Ce) -> BuildResult<bool, E> {
+        self.work.tick()?;
+        Ok(match sup {
+            Ce::Class(a) if a.as_str() == OWL_THING => true,
+            Ce::Class(a) => {
+                let a = self.sym(a.as_str())?;
+                self.add_concept(sub, Basic::Class(a))?;
+                true
+            }
+            Ce::ObjectIntersectionOf(cs) => {
+                let mut used = true;
+                for c in cs {
+                    used &= self.add_super(sub, c)?;
+                }
+                used
+            }
+            // a negative inclusion: no answer of a consistent ontology changes
+            Ce::ObjectComplementOf(_) => true,
+            Ce::ObjectSomeValuesFrom(r, f) => {
+                let r = self.role(r)?;
+                match &**f {
+                    Ce::Class(t) if t.as_str() == OWL_THING => {
+                        self.add_concept(sub, Basic::Exists(r))?;
+                        true
+                    }
+                    Ce::Class(a) => {
+                        // B ⊑ ∃R.A as Q ⊑ R, B ⊑ ∃Q and ∃Q⁻ ⊑ A
+                        let a = self.sym(a.as_str())?;
+                        let q = Role {
+                            p: self.fresh()?,
+                            inv: false,
+                        };
+                        self.add_role(q, r)?;
+                        self.add_concept(sub, Basic::Exists(q))?;
+                        self.add_concept(Basic::Exists(q.inverse()), Basic::Class(a))?;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            // a value of the data property, and one in each datatype of its range, which a
+            // data existential with that datatype on the left of an inclusion reads
+            Ce::DataSomeValuesFrom(us, range) if us.len() == 1 => {
+                let p = self.sym(us[0].as_str())?;
+                self.add_concept(sub, Basic::Exists(Role { p, inv: false }))?;
+                self.add_range(sub, p, range)?;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    fn add_axiom(&mut self, ax: &AxiomKind) -> BuildResult<(), E> {
+        use AxiomKind as K;
+        let used = match ax {
+            K::SubClassOf(sub, sup) => match self.sub_basic(sub)? {
+                Some(b) => self.add_super(b, sup)?,
+                None => false,
+            },
+            K::EquivalentClasses(cs) => {
+                let mut used = true;
+                for (i, a) in cs.iter().enumerate() {
+                    for (j, b) in cs.iter().enumerate() {
+                        self.work.tick()?;
+                        if i != j {
+                            used &= match self.sub_basic(a)? {
+                                Some(x) => self.add_super(x, b)?,
+                                None => false,
+                            };
+                        }
+                    }
+                }
+                used
+            }
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
+                let (a, b) = (self.role(a)?, self.role(b)?);
+                self.add_role(a, b)?;
+                true
+            }
+            K::EquivalentObjectProperties(rs) => {
+                for r in rs {
+                    let a = self.role(r)?;
+                    for other in rs {
+                        let b = self.role(other)?;
+                        self.add_role(a, b)?;
+                    }
+                }
+                true
+            }
+            K::InverseObjectProperties(a, b) => {
+                let (a, b) = (self.role(a)?, self.role(b)?);
+                self.add_role(a, b.inverse())?;
+                self.add_role(b, a.inverse())?;
+                true
+            }
+            K::SymmetricObjectProperty(r) => {
+                let r = self.role(r)?;
+                self.add_role(r, r.inverse())?;
+                true
+            }
+            // every individual is related to itself, which the rewriting answers with the
+            // individuals of the data (`Atom::Top`)
+            K::ReflexiveObjectProperty(r) => {
+                let r = self.role(r)?;
+                self.work.insert(&mut self.t.reflexive, r.p)?;
+                self.t.extended = true;
+                true
+            }
+            K::ObjectPropertyDomain(r, c) => {
+                let r = self.role(r)?;
+                self.add_super(Basic::Exists(r), c)?
+            }
+            K::ObjectPropertyRange(r, c) => {
+                let r = self.role(r)?;
+                self.add_super(Basic::Exists(r.inverse()), c)?
+            }
+            K::SubDataPropertyOf(a, b) => {
+                let (a, b) = (self.sym(a.as_str())?, self.sym(b.as_str())?);
+                self.add_role(Role { p: a, inv: false }, Role { p: b, inv: false })?;
+                true
+            }
+            K::EquivalentDataProperties(us) => {
+                for u in us {
+                    let a = self.sym(u.as_str())?;
+                    for other in us {
+                        let b = self.sym(other.as_str())?;
+                        self.add_role(Role { p: a, inv: false }, Role { p: b, inv: false })?;
+                    }
+                }
+                true
+            }
+            K::DataPropertyDomain(u, c) => {
+                let u = Role {
+                    p: self.sym(u.as_str())?,
+                    inv: false,
+                };
+                self.add_super(Basic::Exists(u), c)?
+            }
+            // negative inclusions, datatypes of values, declarations and annotations change
+            // no answer of a consistent ontology; assertions are data, which the rewritten
+            // query reads where it is stored
+            K::DisjointClasses(_)
+            | K::DisjointObjectProperties(_)
+            | K::DisjointDataProperties(_)
+            | K::IrreflexiveObjectProperty(_)
+            | K::AsymmetricObjectProperty(_)
+            | K::DataPropertyRange(..)
+            | K::DatatypeDefinition(..)
+            | K::Declaration(_)
+            | K::DifferentIndividuals(_)
+            | K::ClassAssertion(..)
+            | K::ObjectPropertyAssertion(..)
+            | K::DataPropertyAssertion(..)
+            | K::NegativeObjectPropertyAssertion(..)
+            | K::NegativeDataPropertyAssertion(..)
+            | K::AnnotationAssertion(..)
+            | K::SubAnnotationPropertyOf(..)
+            | K::AnnotationPropertyDomain(..)
+            | K::AnnotationPropertyRange(..) => true,
+            _ => false,
+        };
+        if !used {
+            self.t.unused_count += 1;
+            if self.t.unused.len() < MAX_LISTED {
+                let text = self.work.unused_text(ax)?;
+                self.work.push(&mut self.t.unused, text)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The inclusion of a terminology triple that maps to no OWL axiom because a term of
+    /// it is not declared, read as OWL 2 QL reads the axiom it would be with a
+    /// declaration. A range that is a datatype makes the property a data property, whose
+    /// range changes no answer.
+    fn add_untyped(&mut self, c: &Untyped<'_>) -> BuildResult<(), E> {
+        let role = |t: &mut Self, iri: &str| -> BuildResult<Role, E> {
+            Ok(Role {
+                p: t.sym(iri)?,
+                inv: false,
+            })
+        };
+        match *c {
+            Untyped::SubProperty(s, o) => {
+                let (a, b) = (role(self, s)?, role(self, o)?);
+                self.add_role(a, b)?;
+            }
+            Untyped::EquivalentProperty(s, o) => {
+                let (a, b) = (role(self, s)?, role(self, o)?);
+                self.add_role(a, b)?;
+                self.add_role(b, a)?;
+            }
+            Untyped::Inverse(s, o) => {
+                let (a, b) = (role(self, s)?, role(self, o)?);
+                self.add_role(a, b.inverse())?;
+                self.add_role(b, a.inverse())?;
+            }
+            Untyped::Domain(s, o) => {
+                let r = role(self, s)?;
+                if o != OWL_THING {
+                    let c = self.sym(o)?;
+                    self.add_concept(Basic::Exists(r), Basic::Class(c))?;
+                }
+            }
+            Untyped::DataRange(_) => {}
+            Untyped::Range(s, o) => {
+                let r = role(self, s)?;
+                if o != OWL_THING {
+                    let c = self.sym(o)?;
+                    self.add_concept(Basic::Exists(r.inverse()), Basic::Class(c))?;
+                }
+            }
+            Untyped::SubClass(s, o) => {
+                let c = self.sym(s)?;
+                if o != OWL_THING {
+                    let d = self.sym(o)?;
+                    self.add_concept(Basic::Class(c), Basic::Class(d))?;
+                }
+            }
+            Untyped::EquivalentClass(s, o) => {
+                let (c, d) = (self.sym(s)?, self.sym(o)?);
+                self.add_concept(Basic::Class(c), Basic::Class(d))?;
+                self.add_concept(Basic::Class(d), Basic::Class(c))?;
+            }
+            Untyped::Symmetric(s) => {
+                let r = role(self, s)?;
+                self.add_role(r, r.inverse())?;
+            }
+            Untyped::Reflexive(s) => {
+                let r = role(self, s)?;
+                self.work.insert(&mut self.t.reflexive, r.p)?;
+                self.t.extended = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Tbox {
-    fn sym(&mut self, iri: &str) -> u32 {
-        if let Some(&s) = self.index.get(iri) {
-            return s;
-        }
-        let s = self.names.len() as u32;
-        self.names.push(Some(iri.to_string()));
-        self.index.insert(iri.to_string(), s);
-        s
-    }
-
-    fn fresh(&mut self) -> u32 {
-        self.names.push(None);
-        (self.names.len() - 1) as u32
-    }
-
     fn lookup(&self, iri: &str) -> Option<u32> {
         self.index.get(iri).copied()
     }
@@ -256,247 +740,6 @@ impl Tbox {
             .is_some_and(|v| !v.is_empty())
     }
 
-    fn add_concept(&mut self, sub: Basic, sup: Basic) {
-        if sub != sup {
-            self.extended |= matches!(sub, Basic::Top | Basic::DataExists(..));
-            let v = self.concepts.entry(sup).or_default();
-            if !v.contains(&sub) {
-                v.push(sub);
-            }
-        }
-    }
-
-    /// `sub ⊑ sup` between roles.
-    fn add_role(&mut self, sub: Role, sup: Role) {
-        let (sub, sup) = if sup.inv {
-            (sub.inverse(), sup.inverse())
-        } else {
-            (sub, sup)
-        };
-        if sub != sup {
-            let v = self.roles.entry(sup.p).or_default();
-            if !v.contains(&sub) {
-                v.push(sub);
-            }
-        }
-    }
-
-    /// The role of an object property expression, whose property is an object property.
-    fn role(&mut self, r: &Ope) -> Role {
-        let role = match r {
-            Ope::Property(p) => Role {
-                p: self.sym(p.as_str()),
-                inv: false,
-            },
-            Ope::InverseOf(p) => Role {
-                p: self.sym(p.as_str()),
-                inv: true,
-            },
-        };
-        self.objects.insert(role.p);
-        role
-    }
-
-    /// The basic concept of a subclass expression, if OWL 2 QL allows it there and the
-    /// rewriting uses it. `owl:Thing` is [`Basic::Top`], and a data existential whose
-    /// range is a datatype other than `rdfs:Literal` is [`Basic::DataExists`].
-    fn sub_basic(&mut self, c: &Ce) -> Option<Basic> {
-        match c {
-            Ce::Class(a) if a.as_str() == OWL_THING => Some(Basic::Top),
-            Ce::Class(a) => Some(Basic::Class(self.sym(a.as_str()))),
-            Ce::ObjectSomeValuesFrom(r, f) if matches!(&**f, Ce::Class(t) if t.as_str() == OWL_THING) => {
-                Some(Basic::Exists(self.role(r)))
-            }
-            Ce::DataSomeValuesFrom(us, DataRange::Datatype(t)) if us.len() == 1 => {
-                let p = self.sym(us[0].as_str());
-                Some(if t.as_str() == RDFS_LITERAL {
-                    Basic::Exists(Role { p, inv: false })
-                } else {
-                    Basic::DataExists(p, self.sym(t.as_str()))
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// `sub ⊑ sup` for a superclass expression `sup`. Returns whether it was used.
-    fn add_super(&mut self, sub: Basic, sup: &Ce) -> bool {
-        match sup {
-            Ce::Class(a) if a.as_str() == OWL_THING => true,
-            Ce::Class(a) => {
-                let a = self.sym(a.as_str());
-                self.add_concept(sub, Basic::Class(a));
-                true
-            }
-            Ce::ObjectIntersectionOf(cs) => {
-                let mut used = true;
-                for c in cs {
-                    used &= self.add_super(sub, c);
-                }
-                used
-            }
-            // a negative inclusion: no answer of a consistent ontology changes
-            Ce::ObjectComplementOf(_) => true,
-            Ce::ObjectSomeValuesFrom(r, f) => {
-                let r = self.role(r);
-                match &**f {
-                    Ce::Class(t) if t.as_str() == OWL_THING => {
-                        self.add_concept(sub, Basic::Exists(r));
-                        true
-                    }
-                    Ce::Class(a) => {
-                        // B ⊑ ∃R.A as Q ⊑ R, B ⊑ ∃Q and ∃Q⁻ ⊑ A
-                        let a = self.sym(a.as_str());
-                        let q = Role {
-                            p: self.fresh(),
-                            inv: false,
-                        };
-                        self.add_role(q, r);
-                        self.add_concept(sub, Basic::Exists(q));
-                        self.add_concept(Basic::Exists(q.inverse()), Basic::Class(a));
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            // a value of the data property, and one in each datatype of its range, which a
-            // data existential with that datatype on the left of an inclusion reads
-            Ce::DataSomeValuesFrom(us, range) if us.len() == 1 => {
-                let p = self.sym(us[0].as_str());
-                self.add_concept(sub, Basic::Exists(Role { p, inv: false }));
-                let mut datatypes = Vec::new();
-                fn collect<'a>(r: &'a DataRange, out: &mut Vec<&'a str>) {
-                    match r {
-                        DataRange::Datatype(t) => out.push(t.as_str()),
-                        DataRange::IntersectionOf(rs) => rs.iter().for_each(|r| collect(r, out)),
-                        _ => {}
-                    }
-                }
-                collect(range, &mut datatypes);
-                for d in datatypes {
-                    if d != RDFS_LITERAL {
-                        let d = self.sym(d);
-                        self.add_concept(sub, Basic::DataExists(p, d));
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn add_axiom(&mut self, ax: &AxiomKind) {
-        use AxiomKind as K;
-        let used = match ax {
-            K::SubClassOf(sub, sup) => match self.sub_basic(sub) {
-                Some(b) => self.add_super(b, sup),
-                None => false,
-            },
-            K::EquivalentClasses(cs) => {
-                let cs: Vec<&Ce> = cs.iter().collect();
-                let mut used = true;
-                for (i, a) in cs.iter().enumerate() {
-                    for (j, b) in cs.iter().enumerate() {
-                        if i != j {
-                            used &= match self.sub_basic(a) {
-                                Some(x) => self.add_super(x, b),
-                                None => false,
-                            };
-                        }
-                    }
-                }
-                used
-            }
-            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
-                let (a, b) = (self.role(a), self.role(b));
-                self.add_role(a, b);
-                true
-            }
-            K::EquivalentObjectProperties(rs) => {
-                let rs: Vec<Role> = rs.iter().map(|r| self.role(r)).collect();
-                for &a in &rs {
-                    for &b in &rs {
-                        self.add_role(a, b);
-                    }
-                }
-                true
-            }
-            K::InverseObjectProperties(a, b) => {
-                let (a, b) = (self.role(a), self.role(b));
-                self.add_role(a, b.inverse());
-                self.add_role(b, a.inverse());
-                true
-            }
-            K::SymmetricObjectProperty(r) => {
-                let r = self.role(r);
-                self.add_role(r, r.inverse());
-                true
-            }
-            // every individual is related to itself, which the rewriting answers with the
-            // individuals of the data (`Atom::Top`)
-            K::ReflexiveObjectProperty(r) => {
-                let r = self.role(r);
-                self.reflexive.insert(r.p);
-                self.extended = true;
-                true
-            }
-            K::ObjectPropertyDomain(r, c) => {
-                let r = self.role(r);
-                self.add_super(Basic::Exists(r), c)
-            }
-            K::ObjectPropertyRange(r, c) => {
-                let r = self.role(r);
-                self.add_super(Basic::Exists(r.inverse()), c)
-            }
-            K::SubDataPropertyOf(a, b) => {
-                let (a, b) = (self.sym(a.as_str()), self.sym(b.as_str()));
-                self.add_role(Role { p: a, inv: false }, Role { p: b, inv: false });
-                true
-            }
-            K::EquivalentDataProperties(us) => {
-                let us: Vec<u32> = us.iter().map(|u| self.sym(u.as_str())).collect();
-                for &a in &us {
-                    for &b in &us {
-                        self.add_role(Role { p: a, inv: false }, Role { p: b, inv: false });
-                    }
-                }
-                true
-            }
-            K::DataPropertyDomain(u, c) => {
-                let u = Role {
-                    p: self.sym(u.as_str()),
-                    inv: false,
-                };
-                self.add_super(Basic::Exists(u), c)
-            }
-            // negative inclusions, datatypes of values, declarations and annotations change
-            // no answer of a consistent ontology; assertions are data, which the rewritten
-            // query reads where it is stored
-            K::DisjointClasses(_)
-            | K::DisjointObjectProperties(_)
-            | K::DisjointDataProperties(_)
-            | K::IrreflexiveObjectProperty(_)
-            | K::AsymmetricObjectProperty(_)
-            | K::DataPropertyRange(..)
-            | K::DatatypeDefinition(..)
-            | K::Declaration(_)
-            | K::DifferentIndividuals(_)
-            | K::ClassAssertion(..)
-            | K::ObjectPropertyAssertion(..)
-            | K::DataPropertyAssertion(..)
-            | K::NegativeObjectPropertyAssertion(..)
-            | K::NegativeDataPropertyAssertion(..)
-            | K::AnnotationAssertion(..)
-            | K::SubAnnotationPropertyOf(..)
-            | K::AnnotationPropertyDomain(..)
-            | K::AnnotationPropertyRange(..) => true,
-            _ => false,
-        };
-        if !used && self.unused.len() < MAX_LISTED {
-            self.unused.push(format!("{ax:?}"));
-        }
-    }
-
     /// The TBox of the OWL 2 QL axioms among `triples`, the terminology of an ontology.
     pub fn from_triples(triples: Vec<oxrdf::Triple>) -> Tbox {
         Tbox::from_triples_checked(triples, &|| Ok(())).expect("no stop function fails")
@@ -516,67 +759,136 @@ impl Tbox {
                 ..Default::default()
             },
         );
+        Tbox::from_ontology_checked(&ontology, stop)
+    }
+
+    /// Build a [`Tbox`] from an already-parsed OWL ontology, polling `stop` every 32 steps.
+    pub(crate) fn from_ontology_checked(
+        ontology: &sparkles_owl::read::Ontology,
+        stop: &dyn Fn() -> Result<()>,
+    ) -> Result<Tbox> {
+        Self::from_ontology_polled(ontology, None, stop, |e| {
+            sparkles_core::Error::Component(Box::new(sparkles_core::error::ComponentError::new(
+                "reasoner",
+                crate::query::BUDGET_CODE,
+                e.to_string(),
+            )))
+        })
+    }
+
+    /// Build a [`Tbox`] from an already-parsed OWL ontology, admitting scratch and TBox
+    /// memory against `budget` and polling `stop` every 32 steps.
+    pub(crate) fn from_ontology_checked_with_budget(
+        ontology: &sparkles_owl::read::Ontology,
+        budget: &Arc<crate::budget::Budget>,
+        stop: &dyn Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<Tbox> {
+        Self::from_ontology_polled(ontology, Some(budget), stop, anyhow::Error::from)
+    }
+
+    fn from_ontology_polled<E>(
+        ontology: &sparkles_owl::read::Ontology,
+        budget: Option<&Arc<crate::budget::Budget>>,
+        stop: &dyn Fn() -> std::result::Result<(), E>,
+        map_oom: impl Fn(crate::budget::BudgetFailure) -> E,
+    ) -> std::result::Result<Tbox, E> {
         stop()?;
-        let part =
-            sparkles_owl::profiles::partition(&ontology, sparkles_owl::profiles::Profile::Ql);
-        stop()?;
-        let mut t = Tbox {
-            unmapped: ontology.unmapped.len(),
-            ..Default::default()
+        let mut builder = TboxBuilder {
+            t: Tbox {
+                unmapped: ontology.unmapped.len(),
+                ..Default::default()
+            },
+            work: BuildControl {
+                held: budget.map(crate::budget::Held::new),
+                steps: 0,
+                stop,
+                map_oom: &map_oom,
+            },
         };
-        let outside = part.outside_axioms();
-        t.outside_count = outside.len();
-        for v in part.outside.iter().take(MAX_LISTED) {
-            t.outside.push(v.message.clone());
-        }
-        for (i, ax) in part.inside.iter().enumerate() {
-            if i % 256 == 255 {
-                stop()?;
+        let axiom_bytes = ontology.axioms.len().saturating_mul(64);
+        builder.work.charge(axiom_bytes)?;
+        for ax in ontology.axioms.keys() {
+            builder.work.tick()?;
+            let mut outside = false;
+            sparkles_owl::profiles::visit_ql_axiom(ax, &mut |event| {
+                builder.work.tick()?;
+                if let Some((_, message)) = event {
+                    outside = true;
+                    if builder.t.outside.len() < MAX_LISTED {
+                        use std::fmt::Write;
+                        let bytes =
+                            crate::budget::format_len(format_args!("{message} in OWL 2 QL"))
+                                .map_err(builder.work.map_oom)?;
+                        builder.work.charge(bytes)?;
+                        let mut text = String::with_capacity(bytes);
+                        write!(text, "{message} in OWL 2 QL")
+                            .expect("writing to String cannot fail");
+                        builder.work.push(&mut builder.t.outside, text)?;
+                    }
+                }
+                Ok::<(), E>(())
+            })?;
+            if outside {
+                builder.t.outside_count += 1;
+            } else {
+                builder.t.axioms += 1;
+                builder.add_axiom(&ax.kind)?;
             }
-            t.axioms += 1;
-            t.add_axiom(&ax.kind);
         }
+        builder.work.release(axiom_bytes);
         stop()?;
         // a triple that maps to no axiom, such as the subproperty triple of an undeclared
         // property, still states a DL-Lite inclusion between named classes or properties
-        let datatypes: FxHashSet<&str> = ontology
-            .triples
-            .iter()
-            .filter(|x| {
-                x.predicate.as_ref() == oxrdf::vocab::rdf::TYPE
-                    && matches!(&x.object, Term::NamedNode(c) if c.as_str() == RDFS_DATATYPE)
-            })
-            .filter_map(|x| match &x.subject {
-                oxrdf::NamedOrBlankNode::NamedNode(n) => Some(n.as_str()),
-                _ => None,
-            })
-            .collect();
-        let candidates: Vec<Untyped<'_>> = ontology
-            .unmapped
-            .iter()
-            .filter_map(|&ix| ontology.triples.get(ix))
-            .filter_map(|x| Untyped::of(x, &datatypes))
-            .collect();
+        let mut datatypes: FxHashSet<&str> = FxHashSet::default();
+        for x in &ontology.triples {
+            builder.work.tick()?;
+            if x.predicate.as_ref() == oxrdf::vocab::rdf::TYPE
+                && matches!(&x.object, Term::NamedNode(c) if c.as_str() == RDFS_DATATYPE)
+                && let oxrdf::NamedOrBlankNode::NamedNode(n) = &x.subject
+            {
+                builder.work.insert(&mut datatypes, n.as_str())?;
+            }
+        }
+        let mut candidates: Vec<Untyped<'_>> = Vec::new();
+        for &ix in &ontology.unmapped {
+            builder.work.tick()?;
+            if let Some(x) = ontology.triples.get(ix)
+                && let Some(c) = Untyped::of(x, &datatypes)
+            {
+                builder.work.push(&mut candidates, c)?;
+            }
+        }
         // the kinds the recovered triples give their terms, with those the reader knows:
         // a triple is read only when no term of it has kinds that conflict
         let mut kinds = UntypedKinds::new(&ontology.typing);
         for c in &candidates {
-            c.imply(&mut kinds);
+            builder.work.tick()?;
+            c.imply(&mut kinds, &mut builder.work)?;
         }
-        for (i, c) in candidates.iter().enumerate() {
-            if i % 256 == 255 {
-                stop()?;
-            }
+        for c in &candidates {
+            builder.work.tick()?;
             if c.consistent(&kinds) {
                 for p in c.object_properties().into_iter().flatten() {
-                    let p = t.sym(p);
-                    t.objects.insert(p);
+                    let p = builder.sym(p)?;
+                    builder.work.insert(&mut builder.t.objects, p)?;
                 }
-                t.add_untyped(c);
-                t.unmapped -= 1;
-                t.untyped += 1;
+                builder.add_untyped(c)?;
+                builder.t.unmapped -= 1;
+                builder.t.untyped += 1;
             }
         }
+        use sparkles_budget::sizes::table_bytes_for;
+        let scratch = table_bytes_for::<(&str, u8)>(kinds.implied.capacity())
+            .saturating_add(table_bytes_for::<&str>(datatypes.capacity()))
+            .saturating_add(
+                candidates
+                    .capacity()
+                    .saturating_mul(size_of::<Untyped<'_>>()),
+            );
+        drop(kinds);
+        drop(candidates);
+        drop(datatypes);
+        builder.work.release(scratch);
         stop()?;
         // the object properties the declarations and the lenient reader's typing name,
         // among the properties of the inclusions
@@ -586,228 +898,173 @@ impl Tbox {
             .iter()
             .chain(&ontology.typing.inferred)
         {
+            builder.work.tick()?;
             if k.has(sparkles_owl::EntityKind::ObjectProperty)
                 && !ontology
                     .typing
                     .kinds(iri)
                     .has(sparkles_owl::EntityKind::DataProperty)
-                && let Some(p) = t.lookup(iri)
+                && let Some(p) = builder.t.lookup(iri)
             {
-                t.objects.insert(p);
+                builder.work.insert(&mut builder.t.objects, p)?;
             }
         }
-        t.close_datatypes();
+        builder.t.close_datatypes_polled(&mut builder.work)?;
         stop()?;
-        Ok(t)
+        builder.t.build_held = builder.work.held;
+        Ok(builder.t)
     }
 
     /// `∃p.d' ⊑ ∃p.d` for each datatype `d'` within a datatype `d` of a data existential
     /// on the left of an inclusion, where some basic concept implies `∃p.d'`
     /// ([`Tbox::narrower`]).
-    fn close_datatypes(&mut self) {
-        let mut left: Vec<u32> = self
-            .concepts
-            .values()
-            .flatten()
-            .filter_map(|b| match *b {
-                Basic::DataExists(_, d) => Some(d),
-                _ => None,
-            })
-            .collect();
-        left.sort_unstable();
-        left.dedup();
-        let implied: Vec<(u32, u32)> = self
-            .concepts
-            .iter()
-            .filter(|(_, subs)| !subs.is_empty())
-            .filter_map(|(k, _)| match *k {
-                Basic::DataExists(p, d) => Some((p, d)),
-                _ => None,
-            })
-            .collect();
+    fn close_datatypes_polled<E>(&mut self, work: &mut BuildControl<'_, E>) -> BuildResult<(), E> {
+        let mut left: Vec<u32> = Vec::new();
+        for subs in self.concepts.values() {
+            for b in subs {
+                work.tick()?;
+                if let Basic::DataExists(_, d) = *b {
+                    work.push(&mut left, d)?;
+                }
+            }
+        }
+        crate::router::polled_heapsort_by(&mut left, &mut work.steps, work.stop, |a, b| a.cmp(b))?;
+        crate::router::polled_dedup(&mut left, &mut work.steps, work.stop)?;
+        let mut implied: Vec<(u32, u32)> = Vec::new();
+        for (k, subs) in &self.concepts {
+            work.tick()?;
+            if !subs.is_empty()
+                && let Basic::DataExists(p, d) = *k
+            {
+                work.push(&mut implied, (p, d))?;
+            }
+        }
+        let scratch_bytes = implied
+            .capacity()
+            .saturating_mul(size_of::<(u32, u32)>())
+            .saturating_add(left.capacity().saturating_mul(size_of::<u32>()));
         for (p, narrow) in implied {
-            let Some(sub) = self.names[narrow as usize].clone() else {
+            work.tick()?;
+            let Some(sub) = self.names[narrow as usize].as_deref() else {
                 continue;
             };
             for &d in &left {
+                work.tick()?;
                 if d == narrow {
                     continue;
                 }
-                if let Some(sup) = self.names[d as usize].as_deref()
-                    && datatype_within(&sub, sup)
-                {
-                    let v = self.narrower.entry((p, d)).or_default();
-                    if !v.contains(&narrow) {
-                        v.push(narrow);
+                if let Some(sup) = self.names[d as usize].as_deref() {
+                    // datatype_members expands a fixed set of built-ins or copies
+                    // each supplied name. Only one pair is live at a time.
+                    let scratch = 4096usize
+                        .saturating_add(sub.len())
+                        .saturating_add(sup.len());
+                    work.charge(scratch)?;
+                    let within = datatype_within(sub, sup);
+                    work.release(scratch);
+                    if within {
+                        work.edge(&mut self.narrower, (p, d), narrow)?;
                     }
                 }
             }
         }
-    }
-
-    /// The inclusion of a terminology triple that maps to no OWL axiom because a term of
-    /// it is not declared, read as OWL 2 QL reads the axiom it would be with a
-    /// declaration. A range that is a datatype makes the property a data property, whose
-    /// range changes no answer.
-    fn add_untyped(&mut self, c: &Untyped<'_>) {
-        let role = |t: &mut Tbox, iri: &str| Role {
-            p: t.sym(iri),
-            inv: false,
-        };
-        match *c {
-            Untyped::SubProperty(s, o) => {
-                let (a, b) = (role(self, s), role(self, o));
-                self.add_role(a, b);
-            }
-            Untyped::EquivalentProperty(s, o) => {
-                let (a, b) = (role(self, s), role(self, o));
-                self.add_role(a, b);
-                self.add_role(b, a);
-            }
-            Untyped::Inverse(s, o) => {
-                let (a, b) = (role(self, s), role(self, o));
-                self.add_role(a, b.inverse());
-                self.add_role(b, a.inverse());
-            }
-            Untyped::Domain(s, o) => {
-                let r = role(self, s);
-                if o != OWL_THING {
-                    let c = self.sym(o);
-                    self.add_concept(Basic::Exists(r), Basic::Class(c));
-                }
-            }
-            Untyped::DataRange(_) => {}
-            Untyped::Range(s, o) => {
-                let r = role(self, s);
-                if o != OWL_THING {
-                    let c = self.sym(o);
-                    self.add_concept(Basic::Exists(r.inverse()), Basic::Class(c));
-                }
-            }
-            Untyped::SubClass(s, o) => {
-                let c = self.sym(s);
-                if o != OWL_THING {
-                    let d = self.sym(o);
-                    self.add_concept(Basic::Class(c), Basic::Class(d));
-                }
-            }
-            Untyped::EquivalentClass(s, o) => {
-                let (c, d) = (self.sym(s), self.sym(o));
-                self.add_concept(Basic::Class(c), Basic::Class(d));
-                self.add_concept(Basic::Class(d), Basic::Class(c));
-            }
-            Untyped::Symmetric(s) => {
-                let r = role(self, s);
-                self.add_role(r, r.inverse());
-            }
-            Untyped::Reflexive(s) => {
-                let r = role(self, s);
-                self.reflexive.insert(r.p);
-                self.extended = true;
-            }
-        }
+        drop(left);
+        work.release(scratch_bytes);
+        Ok(())
     }
 
     /// The TBox of the terminology in `graphs` of `snap`: the triples of the structural
     /// predicates of OWL and RDFS and the `rdf:type` triples of their structural types.
-    /// The triples read, about [`TRIPLE_BYTES`] each while the axioms are parsed, are
-    /// charged to `budget`.
-    pub(crate) fn read(
+    fn read(
         snap: &Snapshot,
         graphs: &[Id],
         stop: &dyn Fn() -> Result<()>,
         budget: &Arc<crate::budget::Budget>,
     ) -> Result<Tbox> {
-        // Declared before `triples` so payload drops before held credit returns.
-        let mut held = crate::budget::Held::new(budget);
+        use crate::budget::Held;
+        use crate::router::{decode_term_admitted, read_ontology_admitted};
+        let check = || stop().map_err(anyhow::Error::new);
+        let error = |e| crate::query::session_compile_error(e, "the OWL 2 QL axioms");
+        // Keep the decoded triple storage charged until the parser and builder finish.
+        let mut decoded = BuildControl {
+            held: Some(Held::new(budget)),
+            steps: 0,
+            stop: &check,
+            map_oom: &anyhow::Error::from,
+        };
         let mut triples = Vec::new();
-        let (mut visited, mut kept) = (0usize, 0usize);
-        // each key as the scan visits it: the stop function and the budget are checked
-        // as the scan goes, and only the triples of the input graphs are charged
-        let mut each = |k: sparkles_core::index::Key| -> Result<()> {
-            visited += 1;
-            if visited.is_multiple_of(4096) {
-                stop()?;
-            }
-            let q = Perm::Pos.to_quad(&k);
-            if !graphs.contains(&q[3]) {
-                return Ok(());
-            }
-            if kept.is_multiple_of(1024) {
-                held.try_grow(1024 * TRIPLE_BYTES)
-                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
-            }
-            kept += 1;
-            let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
-                (snap.term(q[0]), snap.term(q[1]), snap.term(q[2]))
-            else {
-                return Ok(());
-            };
-            let s = match s {
-                Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                _ => return Ok(()),
-            };
-            triples.push(oxrdf::Triple::new(s, p, o));
-            Ok(())
-        };
-        let mut scan = |prefix: &[u64]| -> Result<()> {
-            snap.scan(Perm::Pos, prefix, |c| {
-                match c {
-                    Chunk::Block(b, s, e) => {
-                        for i in s..e {
-                            each(b.key(i))?;
-                        }
-                    }
-                    Chunk::Row(k) => each(k)?,
+        {
+            let mut visited = 0usize;
+            let mut each = |k: sparkles_core::index::Key| -> anyhow::Result<()> {
+                visited = visited.wrapping_add(1);
+                if visited.is_multiple_of(32) {
+                    check()?;
                 }
-                Ok(true)
-            })
-        };
-        for p in sparkles_owl::vocab::STRUCTURAL_PREDICATES {
-            if let Some(id) = snap.lookup_iri(p) {
-                scan(&[id.0])?;
+                let q = Perm::Pos.to_quad(&k);
+                if !graphs.contains(&q[3]) {
+                    return Ok(());
+                }
+                let held = decoded.held.as_mut().expect("metered decoding");
+                let (Some(s), Some(Term::NamedNode(p)), Some(o)) = (
+                    decode_term_admitted(snap, q[0], 1, held, &check)?,
+                    decode_term_admitted(snap, q[1], 1, held, &check)?,
+                    decode_term_admitted(snap, q[2], 1, held, &check)?,
+                ) else {
+                    return Ok(());
+                };
+                let s = match s {
+                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                    Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+                    _ => return Ok(()),
+                };
+                decoded.push(&mut triples, oxrdf::Triple::new(s, p, o))
+            };
+            let mut scan = |prefix: &[u64]| -> Result<()> {
+                snap.scan_checked(Perm::Pos, prefix, stop, |c| {
+                    match c {
+                        Chunk::Block(b, s, e) => {
+                            for i in s..e {
+                                each(b.key(i)).map_err(error)?;
+                            }
+                        }
+                        Chunk::Row(k) => each(k).map_err(error)?,
+                    }
+                    Ok(true)
+                })
+            };
+            for p in sparkles_owl::vocab::STRUCTURAL_PREDICATES {
+                if let Some(id) = snap.lookup_iri(p) {
+                    scan(&[id.0])?;
+                }
             }
-        }
-        if let Some(ty) = snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str()) {
-            for c in sparkles_owl::vocab::STRUCTURAL_TYPES {
-                if let Some(id) = snap.lookup_iri(c) {
-                    scan(&[ty.0, id.0])?;
+            if let Some(ty) = snap.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str()) {
+                for c in sparkles_owl::vocab::STRUCTURAL_TYPES {
+                    if let Some(id) = snap.lookup_iri(c) {
+                        scan(&[ty.0, id.0])?;
+                    }
                 }
             }
         }
         stop()?;
-        Tbox::from_triples_checked(triples, stop)
-    }
-
-    /// An estimate of the bytes the TBox holds.
-    fn approx_bytes(&self) -> usize {
-        let names: usize = self
-            .names
-            .iter()
-            .map(|n| 2 * n.as_ref().map_or(0, |s| s.len()) + 64)
-            .sum();
-        let lists: usize = self
-            .concepts
-            .values()
-            .map(|v| v.len() * 12 + 48)
-            .sum::<usize>()
-            + self.roles.values().map(|v| v.len() * 8 + 40).sum::<usize>();
-        names
-            + lists
-            + self.reflexive.len() * 16
-            + self.objects.len() * 16
-            + self
-                .narrower
-                .values()
-                .map(|v| v.len() * 4 + 48)
-                .sum::<usize>()
-            + self
-                .outside
-                .iter()
-                .chain(&self.unused)
-                .map(|m| m.len())
-                .sum::<usize>()
+        decoded
+            .charge(triples.len().saturating_mul(size_of::<u32>()))
+            .map_err(error)?;
+        let graph_of = vec![0; triples.len()];
+        let mut parse_held = Held::new(budget);
+        // Preserve read_graph's union, triple order and OWL reader options.
+        let ontology = read_ontology_admitted(
+            triples,
+            graph_of,
+            &[0],
+            sparkles_owl::ReadOptions {
+                terminology_only: true,
+                ..Default::default()
+            },
+            &mut parse_held,
+            &check,
+        )
+        .map_err(error)?;
+        Self::from_ontology_checked_with_budget(&ontology, budget, &check).map_err(error)
     }
 
     /// The warnings a query under the TBox carries: the axioms it does not use.
@@ -831,11 +1088,14 @@ impl Tbox {
                 self.unmapped
             ));
         }
-        if !self.unused.is_empty() {
+        if self.unused_count > 0 {
             out.push(format!(
-                "{} axioms of OWL 2 QL are not used by the rewriting, such as: {}",
-                self.unused.len(),
-                self.unused[0]
+                "{} axioms of OWL 2 QL are not used by the rewriting{}",
+                self.unused_count,
+                match self.unused.first() {
+                    Some(m) => format!(", such as: {m}"),
+                    None => String::new(),
+                }
             ));
         }
         out
@@ -843,7 +1103,7 @@ impl Tbox {
 }
 
 /// A terminology triple that the OWL reader left unmapped and that states a DL-Lite
-/// inclusion between named classes or properties, as [`Tbox::add_untyped`] reads it.
+/// inclusion between named classes or properties, as [`TboxBuilder::add_untyped`] reads it.
 #[derive(Clone, Copy, Debug)]
 enum Untyped<'a> {
     SubProperty(&'a str, &'a str),
@@ -898,8 +1158,17 @@ impl<'a> UntypedKinds<'a> {
         out
     }
 
-    fn imply(&mut self, iri: &'a str, bit: u8) {
+    fn imply<E>(
+        &mut self,
+        iri: &'a str,
+        bit: u8,
+        work: &mut BuildControl<'_, E>,
+    ) -> BuildResult<(), E> {
+        if !self.implied.contains_key(iri) {
+            work.map_slot(&mut self.implied)?;
+        }
         *self.implied.entry(iri).or_default() |= bit;
+        Ok(())
     }
 
     /// Whether terms of the kinds `k` can be one property of the inclusions: no
@@ -947,13 +1216,18 @@ impl<'a> Untyped<'a> {
     }
 
     /// Record the kinds the triple gives its terms.
-    fn imply(&self, kinds: &mut UntypedKinds<'a>) {
+    fn imply<E>(
+        &self,
+        kinds: &mut UntypedKinds<'a>,
+        work: &mut BuildControl<'_, E>,
+    ) -> BuildResult<(), E> {
         for p in self.object_properties().into_iter().flatten() {
-            kinds.imply(p, K_OBJECT);
+            kinds.imply(p, K_OBJECT, work)?;
         }
         if let Untyped::DataRange(s) = *self {
-            kinds.imply(s, K_DATA);
+            kinds.imply(s, K_DATA, work)?;
         }
+        Ok(())
     }
 
     /// Whether the kinds of the triple's terms, declared, typed by the reader or implied
@@ -1432,16 +1706,32 @@ const INDIVIDUALS_BYTES: usize = 4096;
 /// of the snapshot it was last checked against, and the TBox.
 #[derive(Clone)]
 struct Kept {
-    key: String,
+    generation: u64,
+    graphs: Arc<[Id]>,
     commit: u64,
     delta: sparkles_core::store::Delta,
     tbox: Arc<Tbox>,
+    bytes: usize,
+}
+
+impl Kept {
+    fn matches(&self, generation: u64, graphs: &[Id]) -> bool {
+        self.generation == generation && self.graphs.as_ref() == graphs
+    }
 }
 
 /// The TBoxes of recent views. A TBox serves every commit of its view whose terminology
 /// triples in the input graphs are those of the commit it was read at.
 static TBOXES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 const KEPT_TBOXES: usize = 8;
+
+#[cfg(test)]
+pub(crate) fn kept_generation(generation: u64) -> bool {
+    TBOXES
+        .lock()
+        .iter()
+        .any(|entry| entry.generation == generation)
+}
 
 /// Drop the kept TBoxes.
 pub fn clear() {
@@ -1456,7 +1746,7 @@ pub fn clear() {
 fn keep(e: Kept) {
     let evicted: Vec<Kept> = {
         let mut kept = TBOXES.lock();
-        match kept.iter_mut().find(|k| k.key == e.key) {
+        match kept.iter_mut().find(|k| k.matches(e.generation, &e.graphs)) {
             Some(k) => {
                 if e.commit > k.commit {
                     *k = e;
@@ -1485,7 +1775,7 @@ pub(crate) fn clear_for_test() {
     clear();
 }
 
-/// An active OWL 2 QL TBox whose estimated memory stays charged to the calling budget
+/// An active OWL 2 QL TBox whose memory stays charged to the calling budget
 /// until this guard drops. Declared with `tbox` before `_held` so payload drops first.
 pub struct ChargedTbox {
     pub(crate) tbox: Arc<Tbox>,
@@ -1493,6 +1783,7 @@ pub struct ChargedTbox {
     /// patterns read beside the query's default graph, as demand derivation reads its
     /// premises from them
     pub(crate) graphs: Vec<NamedNode>,
+    _graphs_held: crate::budget::Held,
     _held: crate::budget::Held,
 }
 
@@ -1552,55 +1843,44 @@ fn terminology_changed(
 /// runs the profile check of F17 §7 on them, which records the commit in
 /// [`Tbox::checked_at`] and logs the axioms outside OWL 2 QL.
 pub(crate) fn tbox_charged(
-    req: &SessionRequest,
+    req: &SessionRead,
     inputs: &Inputs,
     budget: &Arc<crate::budget::Budget>,
 ) -> Result<ChargedTbox> {
     let snap = &req.snap;
-    let readable = |g: &inputs::GraphRef| match &req.readable {
-        Some(access) if !access.reads_all() => match g {
-            inputs::GraphRef::Default => access.read.default_graph(),
-            inputs::GraphRef::Named(iri) => access.read.allows_named_iri(iri),
-        },
-        _ => true,
-    };
-    let resolved = match &req.readable {
-        Some(access) if !access.reads_all() => {
-            inputs::resolve_readable_iri(snap, inputs, &readable)
-        }
-        _ => inputs::resolve(snap, inputs),
-    };
-    let ids = match &req.readable {
-        Some(access) if !access.reads_all() => resolved.readable_ids(snap, &readable),
-        _ => resolved.ids(snap),
-    };
-    let named: Vec<NamedNode> = resolved
-        .graph_set()
-        .into_iter()
-        .filter(|g| readable(g) && g.id(snap).is_some())
-        .filter_map(|g| match g {
-            inputs::GraphRef::Named(iri) => Some(NamedNode::new_unchecked(iri)),
-            inputs::GraphRef::Default => None,
-        })
-        .collect();
-    let key = (snap.cacheable && !req.no_cache).then(|| {
-        format!(
-            "{}|{}|{:?}",
-            snap.generation.uid,
-            snap.mask_key().unwrap_or(""),
-            ids
-        )
-    });
+    let mut check = || (req.stop)().map_err(anyhow::Error::new);
+    let error = |e| crate::query::session_compile_error(e, "the OWL 2 QL input graphs");
+    let resolved = inputs::resolve_read_inputs(
+        snap,
+        inputs,
+        req.readable.as_ref(),
+        None,
+        budget,
+        &mut check,
+    )
+    .map_err(error)?;
+    let ids = &resolved.ids;
+    let (_graphs_held, named) =
+        inputs::named_graphs(snap, ids, budget, &mut check).map_err(error)?;
+    // A kept entry owns a delta on both insertion and refresh.
+    let cacheable = snap.cacheable && !snap.has_mask() && !req.no_cache;
+    let generation = snap.generation.uid;
     let mut replaced = false;
-    if let Some(k) = &key {
+    if cacheable {
         // a copy of the entry is checked outside the lock, and the entry stays kept
         // meanwhile, so concurrent queries neither miss it nor keep it twice
-        let found = TBOXES.lock().iter().find(|e| e.key == *k).cloned();
+        let found = TBOXES
+            .lock()
+            .iter()
+            .find(|e| e.matches(generation, ids))
+            .cloned();
         if let Some(mut e) = found {
             let same = e.commit == snap.commit
                 || (snap.dvocab_len >= e.tbox.dvocab_len
-                    && terminology_changed(&e, snap, &ids, &*req.stop) == Some(false));
+                    && terminology_changed(&e, snap, ids, &*req.stop) == Some(false));
             if same {
+                let _held = crate::budget::Held::try_new(budget, e.bytes)
+                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
                 // the anchor moves to the latest commit, whose delta later walks start at
                 let t = e.tbox.clone();
                 if snap.commit > e.commit {
@@ -1610,11 +1890,10 @@ pub(crate) fn tbox_charged(
                 } else {
                     drop(e);
                 }
-                let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
-                    .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
                 return Ok(ChargedTbox {
                     tbox: t,
                     graphs: named,
+                    _graphs_held,
                     _held,
                 });
             }
@@ -1623,9 +1902,15 @@ pub(crate) fn tbox_charged(
     }
     // the TBox and the triples it is read from live while the query plans, so the
     // query's memory budget bounds them
-    let mut t = Tbox::read(snap, &ids, &*req.stop, budget)?;
+    let mut t = Tbox::read(snap, ids, &*req.stop, budget)?;
     t.checked_at = snap.commit;
     t.dvocab_len = snap.dvocab_len;
+    t.build_held
+        .as_mut()
+        .expect("admitted TBox build")
+        .try_grow(size_of::<Tbox>() + 2 * size_of::<usize>())
+        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
+    let _held = t.build_held.take().expect("admitted TBox build");
     let t = Arc::new(t);
     if replaced {
         if t.outside_count > 0 {
@@ -1648,19 +1933,25 @@ pub(crate) fn tbox_charged(
             );
         }
     }
-    let _held = crate::budget::Held::try_new(budget, t.approx_bytes())
-        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
-    if let Some(k) = key {
+    if cacheable {
+        let _key = crate::budget::Held::try_new_exact(
+            budget,
+            std::mem::size_of_val(ids.as_slice()).saturating_add(2 * size_of::<usize>()),
+        )
+        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL cache key"))?;
         keep(Kept {
-            key: k,
+            generation,
+            graphs: Arc::from(ids.as_slice()),
             commit: snap.commit,
             delta: snap.delta.clone(),
             tbox: t.clone(),
+            bytes: _held.bytes(),
         });
     }
     Ok(ChargedTbox {
         tbox: t,
         graphs: named,
+        _graphs_held,
         _held,
     })
 }
@@ -3662,7 +3953,9 @@ struct Rewriter<'a> {
     counts: FxHashMap<String, i64>,
     /// the named input graphs whose stored facts the rewritten patterns read beside the
     /// query's default graph
-    graphs: Vec<NamedNode>,
+    graphs: &'a [NamedNode],
+    /// Heap added by the named GRAPH and UNION wrappers for one read_in triple.
+    graph_bytes: usize,
     fresh: usize,
     /// a property path's warning has been given
     path_warned: bool,
@@ -3956,7 +4249,7 @@ impl Rewriter<'_> {
         let mut groups_held = crate::budget::Held::new(&self.budget);
         let mut groups: Vec<(Vec<u32>, Vec<Rendered>)> = Vec::new();
         // each triple pattern is read in the default graph and each named input graph
-        let graphs = self.graphs.clone();
+        let graphs = self.graphs;
         let graph_factor = 1 + graphs.len();
         let tp = |t: T, rw: &mut Self| -> TermPattern {
             match t {
@@ -3996,6 +4289,18 @@ impl Rewriter<'_> {
             (self.stop)()?;
             let est_bytes = estimate_rendered_bytes(q, &bgp.consts, &names, |s| iri(s).len())
                 .saturating_mul(graph_factor);
+            // Only individuals have already expanded their graphs while
+            // the temporary branch is live. Each one reads three patterns.
+            let est_bytes = if graphs.is_empty() {
+                est_bytes
+            } else {
+                let tops = q
+                    .atoms
+                    .iter()
+                    .filter(|a| matches!(a, Atom::Top(T::Var(_))))
+                    .count();
+                est_bytes.saturating_add(self.graph_bytes.saturating_mul(3).saturating_mul(tops))
+            };
             groups_held
                 .try_grow(est_bytes)
                 .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
@@ -4029,7 +4334,7 @@ impl Rewriter<'_> {
                     // other individual atom in a branch
                     Atom::Top(T::Var(v)) => {
                         let x = names[v as usize].clone();
-                        tops.push(individuals(&x, &graphs, || self.fresh_var()));
+                        tops.push(individuals(&x, graphs, || self.fresh_var()));
                         continue;
                     }
                     Atom::Top(_) => continue,
@@ -4079,7 +4384,7 @@ impl Rewriter<'_> {
         let render = |b: &Rendered| -> GraphPattern {
             let (pf_patterns, plain_patterns): (Vec<TriplePattern>, Vec<TriplePattern>) =
                 b.patterns.iter().cloned().partition(is_pf);
-            let mut gp = read_in(plain_patterns, &graphs);
+            let mut gp = read_in(plain_patterns, graphs);
             for e in &b.extra {
                 gp = if matches!(&gp, GraphPattern::Bgp { patterns } if patterns.is_empty()) {
                     e.clone()
@@ -4148,15 +4453,28 @@ impl Rewriter<'_> {
             self.stop,
         )?;
         let mut wider_ids: Vec<usize> = Vec::new();
+        let branch_bytes = |bytes: usize, b: &Rendered| {
+            let bytes = bytes.saturating_add(b.bytes().saturating_mul(graph_factor));
+            if graphs.is_empty() {
+                return bytes;
+            }
+            let reads = b
+                .patterns
+                .iter()
+                .filter(|tp| !is_pf(tp))
+                .count()
+                .saturating_add(b.extra.len().saturating_mul(3));
+            bytes.saturating_add(self.graph_bytes.saturating_mul(reads))
+        };
         let mut copies = 0usize;
         let mut bytes = 0usize;
         for (set, group) in &groups {
             mask_index.strict_supersets(set, &mut wider_ids, self.stop)?;
-            bytes = bytes.saturating_add(group.iter().map(Rendered::bytes).sum::<usize>());
+            bytes = group.iter().fold(bytes, branch_bytes);
             for &w_idx in &wider_ids {
                 let g = &groups[w_idx].1;
                 copies += g.len();
-                bytes = bytes.saturating_add(g.iter().map(Rendered::bytes).sum::<usize>());
+                bytes = g.iter().fold(bytes, branch_bytes);
             }
         }
         if copies > self.max_union {
@@ -4171,9 +4489,8 @@ impl Rewriter<'_> {
         // anti-join copy into a candidate reservation while `groups_held` stays charged
         // for the overlapping temporary `Rendered` state, transferring to `self.emitted_held`
         // only after lowering succeeds.
-        let mut bgp_emitted =
-            crate::budget::Held::try_new(&self.budget, bytes.saturating_mul(graph_factor))
-                .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+        let mut bgp_emitted = crate::budget::Held::try_new(&self.budget, bytes)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
         let mut parts = Vec::with_capacity(groups.len());
         for (set, group) in &groups {
             (self.stop)()?;
@@ -4975,7 +5292,25 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
                 .saturating_mul(size_of::<Option<spargebra::term::GroundTerm>>()),
         )
         .saturating_add(512);
-    let emitted_held = crate::budget::Held::try_new(budget, algebra_bytes).map_err(memory_error)?;
+    // Borrow the configured names during rewriting. Admit the owned inputs
+    // returned with the query and size read_in's prefixed copies separately.
+    let mut input_bytes = std::mem::size_of_val(graphs);
+    let mut graph_bytes = 0usize;
+    for (i, graph) in graphs.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            stop()?;
+        }
+        let len = graph.as_str().len();
+        input_bytes = input_bytes.saturating_add(len);
+        // Each UNION boxes both arms, and GRAPH boxes its inner BGP.
+        graph_bytes = graph_bytes
+            .saturating_add(3 * size_of::<GraphPattern>())
+            .saturating_add(sparkles_core::sparql::reasoning::INPUT_GRAPH_PREFIX.len())
+            .saturating_add(len);
+    }
+    let emitted_held =
+        crate::budget::Held::try_new(budget, algebra_bytes.saturating_add(input_bytes))
+            .map_err(memory_error)?;
     let binding_bytes = bound.iter().fold(0usize, |bytes, (name, term)| {
         bytes
             .saturating_add(96 + name.len() * 2)
@@ -5005,7 +5340,8 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         extensions,
         bound: bound.iter().cloned().collect(),
         counts,
-        graphs: graphs.to_vec(),
+        graphs,
+        graph_bytes,
         fresh: 0,
         path_warned: false,
         derive: Vec::new(),
@@ -5082,7 +5418,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
             derive: rw.derive,
             nodes: rw.nodes,
             warnings: rw.warnings,
-            inputs: rw.graphs,
+            inputs: graphs.to_vec(),
         },
         memory_guard,
     )))

@@ -92,3 +92,66 @@ async fn stored_query_runs_take_the_query_time_reasoning_parameters() {
     .await;
     assert_eq!((http, stored), (true, true));
 }
+
+#[tokio::test]
+async fn graph_scope_pins_union_and_protocol_dataset_across_formats() {
+    async fn run(s: &Server, params: &str, accept: &str) -> (String, String, String) {
+        let (r, h) = send_h(
+            &s.app,
+            Request::post(format!("/ds/sparql?{params}"))
+                .header(header::CONTENT_TYPE, "application/sparql-query")
+                .header(header::ACCEPT, accept)
+                .body(Body::from("SELECT DISTINCT ?s WHERE { ?s ?p ?o }"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        (
+            h["sparkles-commit"].to_str().unwrap().into(),
+            h["sparkles-graph-scope"].to_str().unwrap().into(),
+            r.text(),
+        )
+    }
+
+    let native = "application/x-sparkles+json";
+    let mut scopes = Vec::new();
+    for union_default_graph in [false, true] {
+        let s = server_with(
+            StoreOptions {
+                union_default_graph,
+                ..Default::default()
+            },
+            |_| {},
+            Some(("ds", DbType::Mem)),
+        );
+        load_rdf(
+            &s.state.get("ds").unwrap().store,
+            DATA,
+            oxrdfio::RdfFormat::TriG,
+        );
+        let (commit, scope, rows) = run(&s, "execution=eager", native).await;
+        assert_eq!(rows.contains("example.org/dave"), union_default_graph);
+        assert_eq!(scope, format!("union={union_default_graph}"));
+        scopes.push((commit.clone(), scope.clone()));
+
+        let graphs = "default-graph-uri=urn:empty&default-graph-uri=http://example.org/g1&named-graph-uri=urn:n";
+        let (_, selected, rows) = run(&s, graphs, native).await;
+        assert!(rows.contains("example.org/dave"));
+        assert_ne!(scope, selected);
+        for mode in ["eager", "streaming", "auto"] {
+            let params = format!("at=commit:{commit}&execution={mode}&{graphs}");
+            let (at, export, csv) = run(&s, &params, "text/csv").await;
+            assert_eq!(commit, at);
+            assert_eq!(selected, export);
+            assert!(csv.contains("example.org/dave"));
+        }
+        for changed in [
+            "default-graph-uri=urn:empty&default-graph-uri=http://example.org/g1",
+            "default-graph-uri=urn:empty&named-graph-uri=http://example.org/g1&named-graph-uri=urn:n",
+        ] {
+            assert_ne!(selected, run(&s, changed, "text/csv").await.1);
+        }
+    }
+    assert_eq!(scopes[0].0, scopes[1].0);
+    assert_ne!(scopes[0].1, scopes[1].1);
+}

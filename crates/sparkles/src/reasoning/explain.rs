@@ -222,7 +222,7 @@ pub fn explain(ds: &Dataset, req: &ExplainRequest) -> Result<Explanation> {
     }
     #[cfg(feature = "reasoning")]
     {
-        let rec = ds.reasoning_record();
+        let rec = ds.reasoning_record_with(&|| check_controls(req, deadline))?;
         let use_demand = if req.mode == ExplainMode::WhyNot
             || req.source == Some(ExplainSource::Demand)
             || req.profile.is_some()
@@ -231,7 +231,11 @@ pub fn explain(ds: &Dataset, req: &ExplainRequest) -> Result<Explanation> {
         } else if req.source.is_none()
             && let Some(r) = rec.as_ref()
         {
-            if super::freshness(r, store, head.commit).stale != Some(false)
+            if super::freshness::checked_snapshot_freshness(r, store, &head, &|| {
+                check_controls(req, deadline)
+            })?
+            .stale
+                != Some(false)
                 || !readable_iri(access, &head, super::INFERRED_GRAPH)
             {
                 true
@@ -434,8 +438,16 @@ pub fn explain(ds: &Dataset, req: &ExplainRequest) -> Result<Explanation> {
                 freshness: {
                     #[cfg(feature = "reasoning")]
                     {
-                        ds.reasoning_record()
-                            .map(|r| super::freshness(&r, store, head.commit))
+                        ds.reasoning_record_with(&|| check_controls(req, deadline))?
+                            .map(|r| {
+                                super::freshness::checked_snapshot_freshness(
+                                    &r,
+                                    store,
+                                    &head,
+                                    &|| check_controls(req, deadline),
+                                )
+                            })
+                            .transpose()?
                     }
                     #[cfg(not(feature = "reasoning"))]
                     {
@@ -494,7 +506,7 @@ fn materialized_for(
     let access = req.access.as_ref();
     let max_trees = query.max_trees.clamp(1, MAX_TREES);
     let max_depth = req.max_depth.min(MAX_DEPTH);
-    if let Some(rec) = ds.reasoning_record() {
+    if let Some(rec) = ds.reasoning_record_with(&|| check_controls(req, deadline))? {
         check_controls(req, deadline)?;
         let (snap, read_at_head) = match rec.commit {
             Some(c) if c != head.commit => match store.snapshot_at(
@@ -692,7 +704,12 @@ fn materialized_for(
                 commit: snap.commit,
                 source: Some(ExplainSource::Materialized),
                 read_at_head,
-                freshness: Some(super::freshness(&rec, store, head.commit)),
+                freshness: Some(super::freshness::checked_snapshot_freshness(
+                    &rec,
+                    store,
+                    head,
+                    &|| check_controls(req, deadline),
+                )?),
                 why_not: None,
             }));
         }

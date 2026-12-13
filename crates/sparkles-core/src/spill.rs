@@ -63,6 +63,7 @@ const HEADER_BYTES: usize = 32;
 const FRAME_HEADER_BYTES: usize = 16;
 /// The most rows of one frame.
 pub const FRAME_ROWS: usize = 4096;
+const _: () = assert!(FRAME_ROWS <= u16::MAX as usize);
 /// The step in which a query reserves disk from the server.
 pub const EXTENT: u64 = 64 << 20;
 /// The marker file of a process directory.
@@ -684,6 +685,39 @@ impl QuerySpill {
         }
     }
 
+    /// The file keeps the key allocation and the native AES-GCM context
+    /// until its last reader closes. AWS-LC's EVP_AEAD_CTX has a 564-byte
+    /// state union. Allow 1 KiB for the context, alignment and allocator overhead.
+    pub(crate) fn file_key_bytes(&self) -> u64 {
+        if self.spill.encrypted {
+            (size_of::<FrameKey>() + 2 * size_of::<usize>() + 1024) as u64
+        } else {
+            0
+        }
+    }
+
+    /// Largest encoded payload that a reader can retain for this frame.
+    pub(crate) fn frame_payload_bytes(&self, columns: usize, rows: usize) -> u64 {
+        let deltas = rows.clamp(1, FRAME_ROWS) * 10;
+        let encoded = 4 + lz4_flex::block::get_maximum_output_size(deltas);
+        let tag = if self.spill.encrypted { TAG_BYTES } else { 0 };
+        columns.saturating_mul(4 + encoded).saturating_add(tag) as u64
+    }
+
+    /// Peak heap storage of `SpillWriter::frame`, excluding the file key.
+    /// At most 4096 ten-byte deltas fit the LZ4 small-input dictionary.
+    pub(crate) fn frame_writer_bytes(&self, columns: usize, rows: usize) -> u64 {
+        let rows = rows.clamp(1, FRAME_ROWS);
+        let deltas = rows * 10;
+        let encoded = 4 + lz4_flex::block::get_maximum_output_size(deltas);
+        let frame = self.frame_payload_bytes(columns, rows);
+        // Each growing Vec can double while its old allocation still lives.
+        // The compressor allocates the output at its upper bound and shrinks it.
+        let dictionary = 4096 * size_of::<u16>();
+        let scratch = dictionary + rows * size_of::<u64>() + 3 * deltas + 2 * encoded;
+        frame.saturating_mul(3).saturating_add(scratch as u64)
+    }
+
     /// Start a spill file of `columns` columns.
     pub fn create(self: &Arc<Self>, kind: SpillKind, columns: usize) -> Result<SpillWriter> {
         let columns_u32 =
@@ -812,6 +846,20 @@ impl SpillWriter {
         Ok(())
     }
 
+    /// Exact size of one candidate frame before sealing. Measuring consumes
+    /// no nonce or disk reservation and uses the admitted writer scratch.
+    pub(crate) fn frame_bytes(&mut self, columns: &[Vec<Id>], rows: std::ops::Range<usize>) -> u64 {
+        let mut bytes = FRAME_HEADER_BYTES + if self.key.is_some() { TAG_BYTES } else { 0 };
+        let mut values = Vec::with_capacity(rows.len());
+        for column in columns {
+            values.clear();
+            values.extend(column[rows.clone()].iter().map(|id| id.0));
+            bytes = bytes
+                .saturating_add(4 + crate::index::encode_column(&values, &mut self.scratch).len());
+        }
+        bytes as u64
+    }
+
     fn frame(&mut self, columns: &[&[Id]], range: std::ops::Range<usize>) -> Result<()> {
         let mut payload = std::mem::take(&mut self.buffer);
         payload.clear();
@@ -868,6 +916,7 @@ impl SpillWriter {
             rows: self.rows,
             frames: self.frames,
             max_frame_rows: self.max_frame_rows,
+            source_frame_rows: self.max_frame_rows as u16,
             bytes: std::mem::take(&mut self.bytes),
         })
     }
@@ -976,6 +1025,9 @@ pub struct SpillRun {
     rows: u64,
     frames: u64,
     max_frame_rows: usize,
+    /// Largest original frame before any raw sort merges. The short
+    /// layout stays available independently of the actual reader bound.
+    pub(crate) source_frame_rows: u16,
     bytes: u64,
 }
 

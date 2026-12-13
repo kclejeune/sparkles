@@ -8,7 +8,9 @@
   import { watchTabStrips } from '$lib/tabstrip';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { provideDatasetCreateRecovery } from '$lib/dataset-create.svelte';
   import { poll } from '$lib/poll';
+  import { provideUploadDrafts } from '$lib/upload-drafts.svelte';
   import { reviewCounts } from '$lib/review-count.svelte';
   import { watchCount } from '$lib/watch-count.svelte';
   import NavLinks from '$components/NavLinks.svelte';
@@ -17,6 +19,8 @@
   import AskDrawer from '$components/ask/AskDrawer.svelte';
 
   let { children } = $props();
+  provideUploadDrafts();
+  provideDatasetCreateRecovery();
 
   // sign-in and CLI approval pages render without the shell
   const bare = $derived(/^\/ui\/(login|cli)(\/|$)/.test(page.url.pathname));
@@ -25,14 +29,14 @@
   $effect(() => {
     const ds = app.current;
     if (!ds || bare) return;
-    const p = poll(() => reviewCounts.refresh(ds), { interval: 60_000 });
+    const p = poll((retry) => reviewCounts.refresh(ds, retry), { interval: 60_000 });
     return () => p.stop();
   });
 
   // the unread matches of the caller's watches, on the top bar, at most once a minute
   $effect(() => {
     if (bare) return;
-    const p = poll(() => watchCount.refresh(), { interval: 60_000 });
+    const p = poll((retry) => watchCount.refresh(retry), { interval: 60_000 });
     return () => p.stop();
   });
 
@@ -44,8 +48,8 @@
     // While the page is visible: the connection status every 30 s, and the dataset list
     // (other clients write too) every 30 s while it changes, backing off to 5 min while
     // it does not. Pages refresh it at once after their own changes.
-    const pinger = poll(() => app.ping(), { interval: 30_000 });
-    const datasets = poll(() => app.refreshDatasets(), {
+    const pinger = poll((retry) => app.ping(retry), { interval: 30_000 });
+    const datasets = poll((retry) => app.refreshDatasets(retry), {
       interval: 30_000,
       maxIdle: 300_000,
     });

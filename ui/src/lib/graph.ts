@@ -3,6 +3,7 @@ import { iriForm } from './iri-form.svelte';
 import { preferredLabel, type Label } from './rendering';
 import type { GEdge, GNode } from './components/GraphView.svelte';
 import type { Mark } from './rowdiff';
+import { graphName, type Quad } from './query-result';
 import { displayEntity, literalText, RDF_TYPE, RDFS_LABEL, termKey, type PrefixMap } from './rdf';
 
 export type Triple = [Term, Term, Term];
@@ -42,7 +43,7 @@ export function kindOf(t: Term): GNode['kind'] {
  * two states, and a node is added or removed when every triple it appears in is.
  */
 export function triplesToGraph(
-  triples: Triple[],
+  triples: (Triple | Quad)[],
   prefixes: PrefixMap,
   opts: { hideTypes?: boolean; hideLiterals?: boolean; maxNodes?: number; marks?: Mark[] } = {},
 ): GraphBuild {
@@ -97,7 +98,7 @@ export function triplesToGraph(
     return true;
   };
 
-  triples.forEach(([s, p, o], i) => {
+  triples.forEach(([s, p, o, graph], i) => {
     const isType = p.type === 'uri' && p.value === RDF_TYPE;
     if (opts.hideTypes && isType) return;
     if (
@@ -106,7 +107,7 @@ export function triplesToGraph(
         (p.type === 'uri' && LABEL_PREDICATES.has(p.value) && labels.has(termKey(s))))
     ) {
       // A label statement is redundant only when the caption actually displays it.
-      if (opts.hideLiterals || caption(s, termKey(s)) === o.value) {
+      if (opts.hideLiterals || (!graph && caption(s, termKey(s)) === o.value)) {
         ensure(s, termKey(s));
         count(termKey(s), opts.marks?.[i]);
         return;
@@ -119,12 +120,18 @@ export function triplesToGraph(
     const mark = opts.marks?.[i];
     count(sid, mark);
     count(oid, mark);
+    const label = p.type === 'uri' ? shortLabel(p.value, prefixes) : nodeLabel(p, prefixes);
     edges.push({
       id: `e${i}:${sid}|${termKey(p)}|${oid}`,
       source: sid,
       target: oid,
-      label: p.type === 'uri' ? shortLabel(p.value, prefixes) : nodeLabel(p, prefixes),
-      title: p.type === 'uri' ? p.value : undefined,
+      graph: graph ? termKey(graph) : null,
+      label: graph ? `${label} · ${nodeLabel(graph, prefixes)}` : label,
+      title: graph
+        ? `${termKey(p)} in ${graphName(graph)}`
+        : p.type === 'uri'
+          ? p.value
+          : undefined,
       isType,
       triple: [s, p, o],
       ...(mark ? { change: mark } : {}),

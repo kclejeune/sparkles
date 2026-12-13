@@ -324,6 +324,44 @@ async fn if_match_guards_graph_store_writes() {
 }
 
 #[tokio::test]
+async fn reviewed_apply_needs_a_live_service_and_cannot_fall_back_to_raw_update() {
+    let s = server().await;
+    let tag = get(&s.app, "/h/data?default", &[]).await.etag();
+    let text = "INSERT DATA { <urn:new> <urn:p> 1 }";
+    let envelope = json!({"applyUpdate": text, "datasetId": s.id()}).to_string();
+    let fields = [
+        ("content-type", "application/vnd.sparkles.update-apply+json"),
+        ("if-match", tag.as_str()),
+    ];
+    let r = call(&s.app, "POST", "/$/datasets/h?state=offline", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = call(&s.app, "POST", "/h/update", &fields, &envelope).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    let r = call(&s.app, "POST", "/$/datasets/h?state=active", &[], "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(s.head(), 2);
+    update(&s.app, "INSERT DATA { <urn:other> <urn:p> 1 }").await;
+    let r = call(&s.app, "POST", "/h/update", &fields, &envelope).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(s.head(), 3);
+
+    // An old-style request with the very same stale tag is unconditional.
+    let r = call(
+        &s.app,
+        "POST",
+        "/h/update",
+        &[
+            ("content-type", "application/sparql-update"),
+            ("if-match", tag.as_str()),
+        ],
+        text,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(s.head(), 4);
+}
+
+#[tokio::test]
 async fn concurrent_writers_with_the_same_tag_commit_once() {
     let s = server().await;
     let tag = get(&s.app, "/h/data?default", &[]).await.etag();

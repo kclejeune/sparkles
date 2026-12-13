@@ -3,6 +3,8 @@
 // sets and stored shapes, normalized to one result type, and turned into badges.
 import {
   ApiError,
+  branches,
+  receiptOf,
   request,
   type DiffQuad,
   type GuardReport,
@@ -13,8 +15,20 @@ import {
   type ShexResult,
   type Term,
 } from './api';
+import { splitTarget } from './branches';
+import {
+  changed,
+  listedRevision,
+  revisionTag,
+  sameRevision,
+  sameTarget,
+  servingRevision,
+  type Revision,
+} from './reviewed-revision';
 import { fmtInt } from './format';
 import { termKey, WELL_KNOWN, type PrefixMap } from './rdf';
+
+export type { Revision } from './reviewed-revision';
 
 const enc = encodeURIComponent;
 
@@ -150,11 +164,50 @@ export type OverlaySource =
 
 /** What the dataset offers the caller: a guard of a language, no guard, or no overlay. */
 export type GuardProbe =
-  | { state: 'shacl' | 'shex' | 'none' }
+  | { state: 'shacl'; revision: Revision }
+  | { state: 'shex' | 'none' }
   | { state: 'restricted' | 'unavailable'; message: string };
 
 /** The reason shown when the caller's grants cover part of the dataset (§11.2). */
 export const RESTRICTED_TEXT = 'Validation needs access to every graph';
+
+/** A ShEx or absent guard answers the SHACL probe with an error, which has
+ * no serving identity. Resolve the selected branch before reading its configuration. */
+export async function branchRevision(target: string, signal: AbortSignal): Promise<Revision> {
+  const { name } = splitTarget(target);
+  return listedRevision(target, await branches(name, signal).catch(() => null));
+}
+
+/** Give early feedback before Apply and recheck before handing text to Query. */
+export async function confirmHead(target: string, expected: Revision, signal: AbortSignal) {
+  if (!sameRevision(await branchRevision(target, signal), expected)) throw new Error(changed);
+}
+
+/** Write receipts describe the commit. The headers identify which branch served it,
+ * including a no-op at a head inherited from another branch. */
+export async function confirmedReceipt(target: string, expected: Revision, res: Response) {
+  const body = await res.json().catch(() => null);
+  const receipt = receiptOf(body);
+  const served = servingRevision(target, res.headers);
+  if (
+    res.status !== 200 ||
+    res.headers.has('Sparkles-Dry-Run') ||
+    res.headers.has('Sparkles-Dry-Run-Outcome') ||
+    !receipt ||
+    body.dryRun !== undefined ||
+    body.outcome !== undefined ||
+    body.error !== undefined ||
+    !sameTarget(served, expected) ||
+    body.dataset !== splitTarget(target).name ||
+    body.datasetId !== served.datasetId ||
+    receipt.commit.seq !== served.commit ||
+    (receipt.committed
+      ? receipt.commit.parent !== expected.commit || served.commit <= expected.commit
+      : served.commit !== expected.commit)
+  )
+    throw new Error(changed);
+  return receipt;
+}
 
 const PROBE_NODE = '<urn:x-sparkles:overlay-probe>';
 
@@ -165,15 +218,16 @@ const PROBE_NODE = '<urn:x-sparkles:overlay-probe>';
  */
 export async function probeGuard(ds: string, signal?: AbortSignal): Promise<GuardProbe> {
   try {
-    await request(`/${enc(ds)}/shacl?shapes=guard`, {
+    const res = await request(`/${enc(ds)}/shacl?shapes=guard`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: new URLSearchParams({ target: PROBE_NODE }).toString(),
       signal,
     });
-    return { state: 'shacl' };
+    return { state: 'shacl', revision: servingRevision(ds, res.headers) };
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
+    if (e.code === 'no-such-branch') return { state: 'unavailable', message: e.message };
     if (e.status === 404) return { state: 'none' };
     if (e.status === 400 && /validates ShEx/.test(e.message)) return { state: 'shex' };
     if (e.status === 403)
@@ -223,6 +277,8 @@ export type ValidateOpts = {
   signal?: AbortSignal;
   /** Called after each batch with the results so far. */
   onbatch?: (results: VResult[], done: number, total: number) => void;
+  /** The target already confirmed by the guard probe or an earlier validation. */
+  expected?: Revision;
 };
 
 /** Validate one batch of nodes against a source. */
@@ -232,7 +288,7 @@ async function batch(
   lang: 'shacl' | 'shex',
   nodes: Term[],
   opts: ValidateOpts,
-): Promise<VResult[]> {
+): Promise<{ results: VResult[]; revision: Revision }> {
   const q = new URLSearchParams();
   if (opts.at) q.set('at', opts.at);
   if (lang === 'shex') {
@@ -246,8 +302,9 @@ async function batch(
       }).toString(),
       signal: opts.signal,
     });
+    const revision = servingRevision(ds, res.headers);
     const report = (await res.json()) as ShexReport;
-    return report.results.flatMap(fromShex);
+    return { results: report.results.flatMap(fromShex), revision };
   }
   let res: Response;
   if (source.kind === 'editor') {
@@ -272,8 +329,9 @@ async function batch(
       signal: opts.signal,
     });
   }
+  const revision = servingRevision(ds, res.headers);
   const report = (await res.json()) as ShaclReport;
-  return report.results.map(fromShacl);
+  return { results: report.results.map(fromShacl), revision };
 }
 
 /**
@@ -286,17 +344,25 @@ export async function validateNodes(
   lang: 'shacl' | 'shex',
   nodes: Term[],
   opts: ValidateOpts = {},
-): Promise<VResult[]> {
+): Promise<{ results: VResult[]; revision: Revision | undefined }> {
   const size = source.kind === 'editor' ? EDITOR_BATCH : BATCH;
   const all: VResult[] = [];
   const parts = chunks(nodes, size);
   let done = 0;
+  let revision: Revision | undefined;
   for (const part of parts) {
-    all.push(...(await batch(ds, source, lang, part, opts)));
+    const page = await batch(ds, source, lang, part, opts);
+    if (
+      (opts.expected && !sameTarget(opts.expected, page.revision)) ||
+      (revision && !sameRevision(revision, page.revision))
+    )
+      throw new Error(changed);
+    revision = page.revision;
+    all.push(...page.results);
     done += part.length;
     opts.onbatch?.(all, done, nodes.length);
   }
-  return all;
+  return { results: all, revision };
 }
 
 // --- badges ------------------------------------------------------------------------
@@ -416,30 +482,162 @@ export type WritePreview = {
   error?: string;
 };
 
-/**
- * A dry run of an update (`dryRun=true`), listing up to `changes` changed quads. A dry
- * run the guard would reject answers 422 with the preview as its body, which is returned
- * like any other preview.
- */
+const PREVIEW = 'application/vnd.sparkles.update-preview+json';
+const APPLY = 'application/vnd.sparkles.update-apply+json';
+
+// Keep form delimiters out of both bodies even if a peer loses the media type.
+function envelope(body: Record<string, string>) {
+  return JSON.stringify(body).replaceAll('&', '\\u0026');
+}
+
+/** Only the writer can check this condition atomically. Once sent, a write must
+ * finish independently of the panel's abortable reads. */
+export function applyUpdate(ds: string, sparql: string, reviewed: Revision) {
+  return request(`/${enc(ds)}/update?receipt=true`, {
+    method: 'POST',
+    redirect: 'error',
+    headers: {
+      'Content-Type': APPLY,
+      Accept: 'application/json',
+      'If-Match': revisionTag(reviewed),
+    },
+    body: envelope({ applyUpdate: sparql, datasetId: reviewed.datasetId }),
+  });
+}
+
+const previewStatus = new Map([
+  ['commit', 200],
+  ['no-change', 200],
+  ['rejected', 422],
+  ['precondition-failed', 412],
+  ['storage-refused', 507],
+]);
+
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const term = (s: string) => typeof s === 'string' && s.length > 0;
+
+type UpdateReport = WritePreview & {
+  dataset: string;
+  datasetId: string;
+  committed: boolean;
+  commit: { seq: number; parent: number | null; inserted: number; deleted: number };
+  storage?: { status: string };
+  precondition?: { status: string };
+};
+
+function validSummary({ changes, commit, wouldCommit, head }: UpdateReport, limit: number) {
+  if (!commit || !count(commit.inserted) || !count(commit.deleted)) return false;
+  if (!changes || !count(commit.seq)) return false;
+  if (wouldCommit ? commit.parent !== head || commit.seq <= head : commit.seq !== head)
+    return false;
+  const { quads, total, truncated } = changes;
+  const partial = total > limit;
+  if (
+    !Array.isArray(quads) ||
+    !count(total) ||
+    changes.limit !== limit ||
+    quads.length !== Math.min(total, limit) ||
+    truncated !== partial ||
+    !quads.every(
+      (q) =>
+        q &&
+        (q.op === '+' || q.op === '-') &&
+        term(q.subject) &&
+        term(q.predicate) &&
+        term(q.object) &&
+        (q.graph === null || term(q.graph)),
+    )
+  )
+    return false;
+  // On a no-op the commit describes the inherited head, not the proposed changes.
+  if (!wouldCommit) return total === 0;
+  const added = quads.filter((q) => q.op === '+').length;
+  return (
+    commit.inserted + commit.deleted === total &&
+    added <= commit.inserted &&
+    quads.length - added <= commit.deleted
+  );
+}
+
+function validGuard(guard: WritePreview['validation']) {
+  if (guard === undefined) return true;
+  return (
+    !!guard &&
+    ['passed', 'warned', 'rejected', 'skipped', 'bypassed'].includes(guard.status ?? '') &&
+    (guard.truncated === undefined || typeof guard.truncated === 'boolean') &&
+    (guard.total === undefined || count(guard.total)) &&
+    (guard.results === undefined ||
+      (Array.isArray(guard.results) &&
+        guard.results.every((r) => r && typeof r === 'object' && !Array.isArray(r))))
+  );
+}
+
+/** A marked refusal is a report too. Apply support comes only from this response's
+ * Accept-Post, never from the body or a previous preview. */
 export async function previewUpdate(
   ds: string,
   sparql: string,
+  expected: Revision,
   changes = 20,
   signal?: AbortSignal,
-): Promise<WritePreview> {
+): Promise<{ report: WritePreview; canApply: boolean }> {
+  let headers: Headers;
+  let status: number;
+  let body: unknown;
   try {
-    const res = await request(`/${enc(ds)}/update?dryRun=true&changes=${changes}`, {
+    const res = await request(`/${enc(ds)}/update?changes=${changes}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/sparql-update', Accept: 'application/json' },
-      body: sparql,
+      redirect: 'error',
+      headers: { 'Content-Type': PREVIEW, Accept: 'application/json' },
+      body: envelope({ previewUpdate: sparql }),
       signal,
     });
-    return (await res.json()) as WritePreview;
+    headers = res.headers;
+    status = res.status;
+    body = await res.json();
   } catch (e) {
-    if (e instanceof ApiError && e.body && (e.body as { dryRun?: unknown }).dryRun === true)
-      return e.body as unknown as WritePreview;
-    throw e;
+    if (!(e instanceof ApiError)) throw e;
+    if (e.status === 415 || (e.status === 400 && /missing '?update'? parameter/i.test(e.message)))
+      throw new Error('This server does not support safe update previews.');
+    if (!e.headers || e.body?.dryRun !== true) throw e;
+    headers = e.headers;
+    status = e.status;
+    body = e.body;
   }
+  const served = servingRevision(ds, headers);
+  const report = body as UpdateReport;
+  if (
+    !sameRevision(expected, served) ||
+    report?.dataset !== splitTarget(ds).name ||
+    report.datasetId !== served.datasetId ||
+    report.head !== served.commit
+  )
+    throw new Error(changed);
+  if (
+    headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
+    headers.get('Sparkles-Dry-Run') !== 'true' ||
+    headers.get('Sparkles-Dry-Run-Outcome') !== report.outcome ||
+    previewStatus.get(report.outcome) !== status ||
+    report.dryRun !== true ||
+    report.committed !== false ||
+    typeof report.wouldCommit !== 'boolean' ||
+    (report.outcome === 'rejected' && !report.wouldCommit) ||
+    (status === 200 &&
+      (report.wouldCommit !== (report.outcome === 'commit') ||
+        report.error !== undefined ||
+        report.validation?.status === 'rejected' ||
+        (report.storage !== undefined && report.storage?.status !== 'fits') ||
+        (report.precondition !== undefined && report.precondition?.status !== 'passed'))) ||
+    !validGuard(report.validation) ||
+    !validSummary(report, changes)
+  )
+    throw new Error('The server did not return a consistent update preview. Apply is disabled.');
+  const canApply =
+    headers
+      .get('Accept-Post')
+      ?.split(',')
+      .some((type) => type.trim().toLowerCase() === APPLY) ?? false;
+  return { report, canApply: report.outcome === 'commit' && canApply };
 }
 
 const valueOf = (t: unknown): string => {

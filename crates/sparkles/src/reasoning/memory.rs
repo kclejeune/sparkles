@@ -27,10 +27,12 @@ impl Memory {
         }
     }
 
+    #[cfg(feature = "ontology")]
     pub fn query(opts: &crate::sparql::QueryOptions) -> Self {
         Self::query_after(opts, 0)
     }
 
+    #[cfg(feature = "ontology")]
     pub fn query_after(opts: &crate::sparql::QueryOptions, overlap: u64) -> Self {
         let parent = opts
             .grant
@@ -44,14 +46,17 @@ impl Memory {
         )
     }
 
+    #[cfg(feature = "ontology")]
     pub fn parent(&self) -> Option<ParentHandle> {
         self.credit.as_ref().map(LiveCredit::parent)
     }
 
+    #[cfg(feature = "ontology")]
     pub fn remaining(&self) -> Option<u64> {
         self.limit.map(|limit| limit.saturating_sub(self.bytes))
     }
 
+    #[cfg(feature = "ontology")]
     pub fn limit(&self) -> Option<u64> {
         self.limit
     }
@@ -72,6 +77,7 @@ impl Memory {
         }
     }
 
+    #[cfg(feature = "ontology")]
     pub fn split(&mut self, bytes: u64) -> Result<Self> {
         self.cover(bytes)?;
         let credit = self
@@ -97,6 +103,7 @@ impl Memory {
         Ok(())
     }
 
+    #[cfg(feature = "ontology")]
     pub fn into_lease(self) -> Option<sparkles_budget::MemoryLease> {
         self.credit.map(LiveCredit::into_lease)
     }

@@ -601,6 +601,12 @@ impl QueryResult {
         self.inner.ctx.calls_algorithm()
     }
 
+    /// The C08 warning selected with this result's materialization.
+    #[doc(hidden)]
+    pub fn read_warning(&self) -> Option<reasoning::ReadWarning> {
+        self.inner.ctx.read_warning
+    }
+
     /// Borrow query-time reasoning metadata while the actual result stays live.
     pub fn reasoning(&self) -> Option<&reasoning::Applied> {
         self.inner.ctx.reasoning.as_deref()

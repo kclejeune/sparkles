@@ -5,6 +5,62 @@ use super::*;
 pub(crate) mod parse_cache;
 
 use sparkles::sparql::update::ParsedUpdate;
+use sparkles_runtime::http::dry_run::Mode as DryRunMode;
+
+pub(super) const UPDATE_PREVIEW: &str = "application/vnd.sparkles.update-preview+json";
+const UPDATE_APPLY: &str = "application/vnd.sparkles.update-apply+json";
+
+/// The revision before execution, if the query included the inferred graph.
+/// A changed record cannot describe the warning for a previous read.
+#[derive(Clone, Copy)]
+pub(super) struct QueryInferences(Option<u64>);
+
+impl QueryInferences {
+    pub(super) fn new(ds: &Dataset, opts: &QueryOptions) -> Self {
+        Self((!opts.default_graph_extra.is_empty()).then(|| ds.dataset.query_config_revision()))
+    }
+
+    pub(super) fn headers(
+        self,
+        response: Response,
+        ds: &Dataset,
+        seq: u64,
+        historical: bool,
+        applied: Option<&sparkles::sparql::reasoning::Applied>,
+        warning: Option<sparkles::sparql::reasoning::ReadWarning>,
+    ) -> Response {
+        use sparkles::sparql::reasoning::Materialization;
+        let mut response = with_reasoning(response, applied);
+        if historical {
+            return with_historical_stale_read(response, applied);
+        }
+        let Some(applied) = applied else {
+            return with_inferences(response, ds, self.0.is_some(), seq);
+        };
+        // Only the executor saw the pinned generation. Looking up freshness
+        // by commit here can describe a replacement at the same position.
+        if matches!(applied.materialization, Materialization::StaleRead { .. }) {
+            use sparkles::sparql::reasoning::ReadWarning;
+            // The executor owns the classification. The unchanged record can
+            // only add a count if its UUID still matches in one guarded read.
+            let value = match warning {
+                Some(ReadWarning::Unknown) => header::HeaderValue::from_static("unknown"),
+                Some(ReadWarning::Stale) => self
+                    .0
+                    .and_then(|revision| ds.try_reasoning_commits_since(revision, seq))
+                    .and_then(|n| {
+                        header::HeaderValue::from_str(&format!("stale; commits-since={n}")).ok()
+                    })
+                    .unwrap_or_else(|| header::HeaderValue::from_static("stale")),
+                None => header::HeaderValue::from_static("stale"),
+            };
+            response
+                .headers_mut()
+                .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, value);
+        }
+        response
+    }
+}
 
 pub(super) async fn dataset_root(
     st: St,
@@ -17,6 +73,18 @@ pub(super) async fn dataset_root(
 ) -> ApiResult {
     let mut params = Params::from_query(&uri);
     let ct = content_type(&headers);
+    if method == Method::POST && ct == UPDATE_APPLY {
+        return Err(err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "reviewed updates must be sent to the update endpoint",
+        ));
+    }
+    if method == Method::POST && ct == UPDATE_PREVIEW {
+        return Err(err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "SPARQL Update previews must be sent to the update endpoint",
+        ));
+    }
     // the auth layer granted a form POST read access, since only its body tells a query
     // from an update: every other operation is re-checked here
     let form = method == Method::POST && ct == "application/x-www-form-urlencoded";
@@ -181,6 +249,53 @@ pub(super) enum Ran {
     Cursor(Box<sparkles::sparql::QueryExecution>),
 }
 
+pub(super) const SPARKLES_GRAPH_SCOPE: &str = "sparkles-graph-scope";
+
+/// A commit does not pin the store's union setting. Bind it and the protocol
+/// dataset to every result format without echoing arbitrary graph IRIs in headers.
+fn graph_scope(ds: &Dataset, opts: &QueryOptions) -> header::HeaderValue {
+    use sha2::{Digest, Sha256};
+
+    let union = opts
+        .union_default_graph
+        .unwrap_or(ds.store.options().union_default_graph);
+    let scope = if union { "union=true" } else { "union=false" };
+    let lists = [
+        &opts.default_graph_uris,
+        &opts.named_graph_uris,
+        &opts.default_graph_extra,
+    ];
+    let restricted = opts
+        .graphs
+        .as_deref()
+        .filter(|view| !view.reads_everything());
+    if restricted.is_none() && lists.iter().all(|list| list.is_empty()) {
+        return header::HeaderValue::from_static(scope);
+    }
+    // Frame both the lists and their elements so moving an IRI between roles
+    // or splitting one IRI into two changes the digest.
+    let mut hash = Sha256::new();
+    for list in lists {
+        hash.update((list.len() as u64).to_be_bytes());
+        for iri in list {
+            hash.update((iri.len() as u64).to_be_bytes());
+            hash.update(iri.as_bytes());
+        }
+    }
+    // A different caller can see a different subset of the same graphs at
+    // the same commit. Use the read cache keys, never the caller's credentials.
+    if let Some(view) = restricted {
+        let read = view.read_key();
+        hash.update((read.len() as u64).to_be_bytes());
+        hash.update(read.as_bytes());
+        if let Some(rules) = &view.triples {
+            hash.update(rules.read_key().as_bytes());
+        }
+    }
+    let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    header::HeaderValue::from_str(&format!("{scope};graphs={digest}")).expect("ASCII graph scope")
+}
+
 /// Run a query as `/{ds}/sparql` does: the request's budgets, graph view, result format
 /// and history parameters, with `bindings` as initial bindings (stored queries).
 #[allow(clippy::too_many_arguments)]
@@ -207,6 +322,11 @@ pub async fn run_query(
     let mut opts = CallerContext::for_caller(&st, &ds, &p)
         .options(&params, sparkles_runtime::auth::Endpoint::Query);
     query_reasoning(&st, &ds, &params, &mut opts)?;
+    let scope = graph_scope(&ds, &opts);
+    let with_scope = |mut resp: Response| {
+        resp.headers_mut().insert(SPARKLES_GRAPH_SCOPE, scope);
+        resp
+    };
     opts.aggregate_errors = aggregate_errors_param(&params)?.or(opts.aggregate_errors);
     // budgets the request asked for, never above the server's
     let asked = budgets::Overrides::parse(&params)?;
@@ -264,12 +384,13 @@ pub async fn run_query(
                 io,
             },
         )
-        .await;
+        .await
+        .map(with_scope);
     }
     let rfmt = rdf_format(&params, &headers, false);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
-    let with_extra = !opts.default_graph_extra.is_empty();
+    let inferences = QueryInferences::new(&ds, &opts);
     let at = history::at_param(&params)?;
     let timeout = opts.timeout;
     // a query that was quick last time runs in place (see `inline`); past states are
@@ -354,7 +475,7 @@ pub async fn run_query(
             cursor::run_auto_pool(ds.clone(), auto_req).await?
         };
         match outcome {
-            cursor::AutoOutcome::Responded(resp) => return Ok(resp),
+            cursor::AutoOutcome::Responded(resp) => return Ok(with_scope(resp)),
             cursor::AutoOutcome::Eager {
                 result,
                 seq,
@@ -375,6 +496,8 @@ pub async fn run_query(
                 let t0 = sparkles_runtime::otel::start();
                 let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
                 let seq = snap.commit;
+                #[cfg(all(test, feature = "reasoning"))]
+                crate::router_tests::reasoning::change_on_read(&ds, false);
                 let ran = parse_cache::query_with_plan_cached(snap, &query, &opts);
                 let r = match ran {
                     Ok(r) => r,
@@ -413,6 +536,8 @@ pub async fn run_query(
     let algorithmic = r.uses_algorithms();
     let metadata = r.clone();
     let derived = metadata.reasoning();
+    #[cfg(all(test, feature = "reasoning"))]
+    crate::router_tests::reasoning::change_on_read(&ds, true);
     let query_ms = r.timing.total_ms;
     let cells = r.len().saturating_mul(r.variables().len().max(3));
     let is_graph = !matches!(r.kind, QueryKind::Select | QueryKind::Ask);
@@ -570,21 +695,18 @@ pub async fn run_query(
         );
     }
     let resp = history::history_headers(resp, resolved.as_ref(), &uri);
-    let resp = with_reasoning(resp, derived);
-    // freshness is reported for the live state only, and for a stale materialization
-    // that `auto` read at a historical commit
-    let mut resp = match &resolved {
-        Some(r) if r.historical => with_historical_stale_read(resp, derived),
-        _ => with_inferences(
-            resp,
-            &ds,
-            with_extra && derived.as_ref().is_none_or(|a| a.reads_inferred()),
-            seq,
-        ),
-    };
+    let mut resp = inferences.headers(
+        resp,
+        &ds,
+        seq,
+        resolved.as_ref().is_some_and(|r| r.historical),
+        derived,
+        metadata.read_warning(),
+    );
     if let Some(abort) = abort {
         resp.extensions_mut().insert(abort);
     }
+    let mut resp = with_scope(resp);
     match deferred {
         Some(deferred) => {
             resp.extensions_mut().insert(deferred);
@@ -704,7 +826,14 @@ pub(super) async fn update_endpoint(
     let ds = dataset(&st, &name)?;
     let mut params = Params::from_query(&uri);
     let ct = content_type(&headers);
+    let mut reviewed = None;
     let update = match ct.as_str() {
+        UPDATE_PREVIEW => preview_update(&params, &body)?,
+        UPDATE_APPLY => {
+            let (update, head) = apply_update(&params, &headers, &body)?;
+            reviewed = Some((ds.clone(), head));
+            update
+        }
         "application/sparql-update" => String::from_utf8_lossy(&body).into_owned(),
         "application/x-www-form-urlencoded" => {
             params.extend_form(&body);
@@ -716,7 +845,174 @@ pub(super) async fn update_endpoint(
     if update.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing 'update' parameter"));
     }
-    execute_update(st, ds, p, params, headers, update, |_| Ok(())).await
+    let dry_run = if ct == UPDATE_PREVIEW {
+        DryRunMode::Required
+    } else {
+        DryRunMode::Optional
+    };
+    let mut reviewed_source = None;
+    let mut response =
+        execute_update_with_mode(st, ds, p, params, headers, update, dry_run, |opts| {
+            if let Some((ds, head)) = reviewed {
+                head.require(&mut opts.write);
+                reviewed_source = branches::reviewed_write(&ds, &mut opts.write);
+            }
+            Ok(())
+        })
+        .await?;
+    if let Some(source) = reviewed_source {
+        source.attach(&mut response);
+    }
+    if dry_run == DryRunMode::Required && response.headers().contains_key(dry_run::SPARKLES_DRY_RUN)
+    {
+        response.headers_mut().insert(
+            "accept-post",
+            header::HeaderValue::from_static(UPDATE_APPLY),
+        );
+    }
+    Ok(response)
+}
+
+struct ReviewedHead {
+    owner: uuid::Uuid,
+    branch: uuid::Uuid,
+    seq: u64,
+}
+
+impl ReviewedHead {
+    fn require(self, opts: &mut sparkles::guard::WriteOptions) {
+        let prior = opts.precondition.take();
+        opts.precondition = Some(sparkles::guard::Precondition::new(move |base| {
+            if let Some(check) = &prior {
+                check.check(base)?;
+            }
+            if (base.dataset_id, base.branch_id, base.commit) != (self.owner, self.branch, self.seq)
+            {
+                return Err(Error::PreconditionFailed(
+                    "the reviewed dataset, branch or head changed".into(),
+                ));
+            }
+            Ok(())
+        }));
+    }
+}
+
+/// Apply admits one concrete branch tag. The general HTTP list parser also
+/// accepts wildcards and ignores malformed entries.
+fn reviewed_tag(headers: &HeaderMap) -> Option<(uuid::Uuid, u64)> {
+    let mut values = headers.get_all(header::IF_MATCH).into_iter();
+    let tag = values.next()?.to_str().ok()?;
+    if values.next().is_some() || headers.contains_key(header::IF_NONE_MATCH) {
+        return None;
+    }
+    let (branch, seq) = tag
+        .strip_prefix("W/\"")?
+        .strip_suffix(":ttl\"")?
+        .split_once(':')?;
+    let branch = branch.parse().ok()?;
+    let seq = seq.parse().ok()?;
+    (tag == conditional::etag(branch, seq, "ttl")).then_some((branch, seq))
+}
+
+fn apply_update(
+    params: &Params,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> ApiResult<(String, ReviewedHead)> {
+    if [
+        "update",
+        "query",
+        "previewUpdate",
+        "applyUpdate",
+        "dryRun",
+        "changes",
+        "entailments",
+    ]
+    .iter()
+    .any(|key| params.has(key))
+        || headers.contains_key(dry_run::SPARKLES_DRY_RUN)
+        || headers.contains_key("accept-datetime")
+        || headers.contains_key(history::SPARKLES_AT)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "reviewed updates cannot select another operation, history or a dry run",
+        ));
+    }
+    let (branch, seq) = reviewed_tag(headers).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "reviewed updates require a single If-Match branch tag",
+        )
+    })?;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Apply {
+        apply_update: String,
+        dataset_id: String,
+    }
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "expected a reviewed update object",
+        ));
+    }
+    let apply: Apply = serde_json::from_slice(body).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid reviewed update: {e}"),
+        )
+    })?;
+    let owner = apply
+        .dataset_id
+        .parse::<uuid::Uuid>()
+        .ok()
+        .filter(|id| id.to_string() == apply.dataset_id)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "expected a canonical datasetId UUID",
+            )
+        })?;
+    Ok((apply.apply_update, ReviewedHead { owner, branch, seq }))
+}
+
+fn preview_update(params: &Params, body: &[u8]) -> ApiResult<String> {
+    if ["update", "query", "previewUpdate"]
+        .iter()
+        .any(|key| params.has(key))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "update previews cannot have a query-string operation selector",
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Preview {
+        #[serde(rename = "previewUpdate")]
+        update: String,
+    }
+    // Serde also accepts positional fields for a struct. This representation is an object.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "expected an update preview object",
+        ));
+    }
+    let preview: Preview = serde_json::from_slice(body).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid update preview: {e}"),
+        )
+    })?;
+    if preview.update.trim().is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "'previewUpdate' must not be empty",
+        ));
+    }
+    Ok(preview.update)
 }
 
 /// Run SPARQL Update `update` on `ds` for `p` as `/{ds}/update` does: the server's
@@ -731,6 +1027,30 @@ pub async fn execute_update(
     params: Params,
     headers: HeaderMap,
     update: String,
+    adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
+) -> ApiResult {
+    execute_update_with_mode(
+        st,
+        ds,
+        p,
+        params,
+        headers,
+        update,
+        DryRunMode::Optional,
+        adjust,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_update_with_mode(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    params: Params,
+    headers: HeaderMap,
+    update: String,
+    dry_run: DryRunMode,
     adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
 ) -> ApiResult {
     sparkles_runtime::obs::log_query_text(&update);
@@ -762,7 +1082,8 @@ pub async fn execute_update(
     );
     // a SERVICE call to this server in the update's WHERE runs in process, as this caller
     self_service::install(&st, &mut opts, &p);
-    opts.write = validation::write_options(&st, &params, &headers, opts.timeout)?;
+    opts.write =
+        validation::write_options_with_dry_run(&st, &params, &headers, opts.timeout, dry_run)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
     adjust(&mut opts)?;

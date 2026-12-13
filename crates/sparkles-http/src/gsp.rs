@@ -677,6 +677,12 @@ pub(super) async fn upload(
     // template that read the dataset (`lookup=true`) then commits only on that state
     wopts.opts.precondition =
         conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
+    let reviewed_source = if headers.contains_key(header::IF_MATCH) && wopts.opts.dry_run.is_none()
+    {
+        branches::reviewed_write(&ds, &mut wopts.opts)
+    } else {
+        None
+    };
     // a template's lookups read what the caller may read
     let lookup_grants = wopts.opts.graphs.clone();
     let dry = wopts
@@ -873,14 +879,18 @@ pub(super) async fn upload(
         if !tables.is_empty() {
             body["tables"] = tables.into();
         }
-        Ok(write_report(Op::Upload, count).attach(write_response(
+        let mut response = write_report(Op::Upload, count).attach(write_response(
             &ds,
             StatusCode::OK,
             Some(body),
             &receipt,
             wanted,
             restricted,
-        )))
+        ));
+        if let Some(source) = reviewed_source {
+            source.attach(&mut response);
+        }
+        Ok(response)
     })
     .await
     .map_err(|e| with_timeout(e, timeout))

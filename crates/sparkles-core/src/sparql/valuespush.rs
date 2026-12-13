@@ -26,9 +26,12 @@
 //! The rewrite also looks into the `GRAPH` operands of a join, whose inner join the
 //! planner flattens into the group without planning it on its own.
 
+use super::ctx::{Charge, Ctx};
+use crate::error::Result;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
-use spargebra::algebra::{Expression, Function, GraphPattern};
+use spargebra::algebra::{Expression, Function, GraphPattern, PropertyPathExpression};
 use spargebra::term::{GroundTerm, NamedNodePattern, TriplePattern, Variable};
 
 /// The most rows of the tables moved into the branches, over every table of the join.
@@ -65,6 +68,349 @@ pub(super) fn rewrite(
         count: OnceCell::new(),
     }
     .rewrite(gp)
+}
+
+/// Restrict every eligible operand before planning the join. The original
+/// tables and other unchanged operands stay borrowed, even for COUNT(DISTINCT).
+pub(super) struct WalkJoin<'g, 'c> {
+    pub operands: Vec<Cow<'g, GraphPattern>>,
+    _credit: Charge<'c>,
+}
+
+/// Bound both the group scratch and the time spent in a single derived Clone.
+const MAX_WALK_BYTES: u64 = 1 << 20;
+const MAX_ARM_BYTES: u64 = 64 << 10;
+
+pub(super) fn restrict_walks<'g, 'c>(
+    ctx: &'c Ctx,
+    gp: &'g GraphPattern,
+    calls: &dyn Fn(&[TriplePattern]) -> bool,
+    distinct_count: bool,
+) -> Result<Option<WalkJoin<'g, 'c>>> {
+    use GraphPattern as GP;
+    if !matches!(gp, GP::Join { .. }) {
+        return Ok(None);
+    }
+    // Count before allocating, with the same boundaries as collect. A
+    // service that consumes the preceding join must keep that boundary.
+    fn count(ctx: &Ctx, gp: &GP, candidate: &mut bool) -> Result<usize> {
+        match gp {
+            GP::Join { left, right } => {
+                ctx.check()?;
+                if super::enhancer::is_loop(right)
+                    || super::spatialsearch::is_spatial_search_gp(right)
+                {
+                    return Ok(usize::MAX);
+                }
+                Ok(count(ctx, left, candidate)?.saturating_add(count(ctx, right, candidate)?))
+            }
+            other => {
+                *candidate |= walk_target(other);
+                Ok(1)
+            }
+        }
+    }
+    let mut candidate = false;
+    let n = count(ctx, gp, &mut candidate)?;
+    let slots = (n as u64).saturating_mul(
+        (size_of::<&GP>() + size_of::<Cow<GP>>() + size_of::<(&Variable, &oxrdf::NamedNode)>())
+            as u64,
+    );
+    if !candidate || slots > MAX_WALK_BYTES {
+        return Ok(None);
+    }
+    let Some(credit) = ctx.try_charge_optional(slots) else {
+        return Ok(None);
+    };
+    let mut operands = Vec::with_capacity(n);
+    flatten(gp, &mut operands);
+    let mut sources = Vec::with_capacity(operands.len());
+    for &table in &operands {
+        ctx.check()?;
+        match table {
+            GP::Values {
+                variables,
+                bindings,
+            } if bindings.len() <= MAX_ROWS => {
+                let [source] = variables.as_slice() else {
+                    continue;
+                };
+                let Some([Some(GroundTerm::NamedNode(iri))]) = bindings.first().map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                if iri.as_str().len() as u64 > MAX_ARM_BYTES / 2 {
+                    continue;
+                }
+                let mut fixed = true;
+                for chunk in bindings.chunks(128) {
+                    ctx.check()?;
+                    if !chunk.iter().all(|row| *row == bindings[0]) {
+                        fixed = false;
+                        break;
+                    }
+                }
+                if fixed {
+                    sources.push((source, iri));
+                }
+            }
+            GP::Extend {
+                inner,
+                variable,
+                expression: Expression::NamedNode(iri),
+            } if matches!(&**inner, GP::Bgp { patterns } if patterns.is_empty()) => {
+                sources.push((variable, iri));
+            }
+            _ => {}
+        }
+    }
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    // Only a pure mandatory join under COUNT(DISTINCT ?v) can discard walk
+    // multiplicity. Every other use, including COUNT(*), keeps the bag.
+    let distinct = distinct_count
+        && operands.iter().all(|o| match o {
+            GP::Values { .. } => true,
+            GP::Bgp { patterns } => !calls(patterns),
+            GP::Path {
+                path: PropertyPathExpression::Alternative(..),
+                ..
+            } => true,
+            _ => false,
+        });
+    let mut out = Vec::with_capacity(operands.len());
+    let mut changed = false;
+    for target in operands {
+        ctx.check()?;
+        out.push(Cow::Borrowed(target));
+        if !walk_target(target) {
+            continue;
+        }
+        let Some((start, leaves, syntax)) = walk_shape(target) else {
+            continue;
+        };
+        let Some(&(source, iri)) = sources.iter().find(|(v, _)| *v == start) else {
+            continue;
+        };
+        // Each leaf adds an Extend and two copies of the fixed IRI. The
+        // original subject slot pays for the variable on the Extend.
+        let mut bytes = syntax.saturating_add(leaves.saturating_mul(
+            (size_of::<GP>() as u64).saturating_add((iri.as_str().len() as u64).saturating_mul(2)),
+        ));
+        let project = if distinct {
+            let GP::Path {
+                object: spargebra::term::TermPattern::Variable(end),
+                ..
+            } = target
+            else {
+                continue;
+            };
+            bytes = bytes.saturating_add(
+                (2 * size_of::<GP>()
+                    + 2 * size_of::<Variable>()
+                    + source.as_str().len()
+                    + end.as_str().len()) as u64,
+            );
+            Some(end)
+        } else {
+            None
+        };
+        let previous = credit.bytes();
+        let total = previous.saturating_add(bytes);
+        if bytes > MAX_ARM_BYTES || total > MAX_WALK_BYTES || !credit.try_resize_optional(total) {
+            continue;
+        }
+        ctx.check()?;
+        if let Some(restricted) = restrict_arm(target, source, iri, calls) {
+            let restricted = if let Some(end) = project {
+                GP::Distinct {
+                    inner: Box::new(GP::Project {
+                        inner: Box::new(restricted),
+                        variables: vec![source.clone(), end.clone()],
+                    }),
+                }
+            } else {
+                restricted
+            };
+            *out.last_mut().unwrap() = Cow::Owned(restricted);
+            changed = true;
+        } else {
+            // A rejected arm stays borrowed. Its partial copies have dropped.
+            credit.resize(previous)?;
+        }
+        ctx.check()?;
+    }
+    Ok(changed.then_some(WalkJoin {
+        operands: out,
+        _credit: credit,
+    }))
+}
+
+fn walk_target(gp: &GraphPattern) -> bool {
+    matches!(
+        gp,
+        GraphPattern::Path {
+            path: PropertyPathExpression::Alternative(..),
+            ..
+        } | GraphPattern::Project { .. }
+            | GraphPattern::Distinct { .. }
+    )
+}
+
+/// Inspect only the syntax that restrict_arm can copy. In particular, never
+/// size an unrelated VALUES hidden inside a subquery. Bound the structural
+/// work between cancellation checks even before the byte estimate is known.
+fn walk_shape(gp: &GraphPattern) -> Option<(&Variable, u64, u64)> {
+    use super::walk::{Algebra, visit_algebra_inline};
+    use GraphPattern as GP;
+    use PropertyPathExpression as PP;
+    use spargebra::term::TermPattern as T;
+    fn finite(p: &PP, left: &mut usize) -> Option<()> {
+        *left = left.checked_sub(1)?;
+        match p {
+            PP::NamedNode(_) => Some(()),
+            PP::Sequence(a, b) | PP::Alternative(a, b) => {
+                finite(a, left)?;
+                finite(b, left)
+            }
+            _ => None,
+        }
+    }
+    let mut layout = super::checked_layout::Layout::unchecked(false);
+    let mut left = 256usize;
+    let mut leaves = 0;
+    let mut start = None;
+    visit_algebra_inline(Algebra::Pattern(gp), |item| {
+        left = left.checked_sub(1).ok_or(())?;
+        let subject = match item {
+            Algebra::Pattern(GP::Path { subject, path, .. }) => {
+                finite(path, &mut left).ok_or(())?;
+                Some(subject)
+            }
+            Algebra::Pattern(GP::Bgp { patterns }) => {
+                left = left.checked_sub(patterns.len()).ok_or(())?;
+                Some(&patterns.first().ok_or(())?.subject)
+            }
+            Algebra::Pattern(GP::Group { aggregates, .. }) if aggregates.len() != 1 => {
+                return Err(());
+            }
+            Algebra::Pattern(GP::Project { variables, .. } | GP::Group { variables, .. }) => {
+                left = left.checked_sub(variables.len()).ok_or(())?;
+                None
+            }
+            Algebra::Pattern(
+                GP::Union { .. } | GP::Distinct { .. } | GP::Filter { .. } | GP::Extend { .. },
+            ) => None,
+            Algebra::Pattern(_) | Algebra::Expr(Expression::Exists(_)) => return Err(()),
+            _ => None,
+        };
+        if let Some(subject) = subject {
+            let T::Variable(v) = subject else {
+                return Err(());
+            };
+            if start.is_some_and(|s| s != v) {
+                return Err(());
+            }
+            start = Some(v);
+            leaves += 1;
+        }
+        layout.syntax_item(item).map_err(|_| ())
+    })
+    .ok()?;
+    Some((start?, leaves, layout.bytes()))
+}
+
+pub(super) fn fixed_filter(expr: &Expression) -> bool {
+    !reads(expr, &[])
+}
+
+fn restrict_arm(
+    gp: &GraphPattern,
+    source: &Variable,
+    iri: &oxrdf::NamedNode,
+    calls: &dyn Fn(&[TriplePattern]) -> bool,
+) -> Option<GraphPattern> {
+    use GraphPattern as GP;
+    use spargebra::algebra::{AggregateExpression, AggregateFunction};
+    use spargebra::term::TermPattern as T;
+    let child = |gp| restrict_arm(gp, source, iri, calls).map(Box::new);
+    let bind = |walk| GP::Extend {
+        inner: Box::new(walk),
+        variable: source.clone(),
+        expression: Expression::NamedNode(iri.clone()),
+    };
+    Some(match gp {
+        GP::Project { inner, variables } if variables.contains(source) => GP::Project {
+            inner: child(inner)?,
+            variables: variables.clone(),
+        },
+        GP::Distinct { inner } => GP::Distinct {
+            inner: child(inner)?,
+        },
+        GP::Group {
+            inner,
+            variables,
+            aggregates,
+        } if variables.contains(source)
+            && matches!(aggregates.as_slice(), [(v, AggregateExpression::FunctionCall {
+                name: AggregateFunction::Min, expr: Expression::Variable(_), ..
+            })] if v != source) =>
+        {
+            GP::Group {
+                inner: child(inner)?,
+                variables: variables.clone(),
+                aggregates: aggregates.clone(),
+            }
+        }
+        GP::Extend {
+            inner,
+            variable,
+            expression,
+        } if variable != source
+            && matches!(expression, Expression::Literal(_) | Expression::Variable(_)) =>
+        {
+            GP::Extend {
+                inner: child(inner)?,
+                variable: variable.clone(),
+                expression: expression.clone(),
+            }
+        }
+        GP::Filter { inner, expr } if !reads(expr, &[]) => GP::Filter {
+            inner: child(inner)?,
+            expr: expr.clone(),
+        },
+        GP::Union { left, right } => GP::Union {
+            left: child(left)?,
+            right: child(right)?,
+        },
+        GP::Path {
+            subject: T::Variable(s),
+            path,
+            object: T::Variable(o),
+        } if s == source && o != source => bind(GP::Path {
+            subject: T::NamedNode(iri.clone()),
+            path: path.clone(),
+            object: T::Variable(o.clone()),
+        }),
+        // The parser lowers a sequence to a BGP with blank intermediates.
+        GP::Bgp { patterns }
+            if matches!(patterns.first().map(|t| &t.subject), Some(T::Variable(s)) if s == source)
+                && matches!(patterns.last().map(|t| &t.object), Some(T::Variable(o)) if o != source)
+                && patterns
+                    .iter()
+                    .all(|t| matches!(t.predicate, NamedNodePattern::NamedNode(_)))
+                && patterns.windows(2).all(|pair| {
+                    matches!(&pair[0].object, T::BlankNode(_)) && pair[0].object == pair[1].subject
+                })
+                && !calls(patterns) =>
+        {
+            let mut patterns = patterns.clone();
+            patterns[0].subject = T::NamedNode(iri.clone());
+            bind(GP::Bgp { patterns })
+        }
+        _ => return None,
+    })
 }
 
 struct Cx<'a> {
@@ -492,6 +838,110 @@ mod tests {
             GraphPattern::Project { inner, .. } => *inner,
             p => p,
         }
+    }
+
+    #[test]
+    fn rejected_walk_releases_credit_for_the_next_target() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = MAX_WALK_BYTES;
+        let join = |middle| {
+            joined(vec![
+                body("SELECT * WHERE { VALUES ?s { <urn:fixed> } }"),
+                body("SELECT * WHERE { ?s (<urn:p>|<urn:q>) ?a }"),
+                body(middle),
+                body("SELECT * WHERE { ?s (<urn:p>|<urn:q>) ?b }"),
+            ])
+        };
+        let unrelated = join("SELECT * WHERE { ?t (<urn:p>|<urn:q>) ?t }");
+        let rejected = join("SELECT * WHERE { ?s (<urn:p>|<urn:q>) ?s }");
+        let baseline = ctx.live_bytes();
+        for distinct in [false, true] {
+            let control = restrict_walks(&ctx, &unrelated, &no_calls, distinct)
+                .unwrap()
+                .unwrap();
+            let needed = ctx.live_bytes() - baseline;
+            drop(control);
+            // The middle arm needs the same trial credit as the last arm,
+            // but its endpoint is the source, so it must stay borrowed.
+            let hold = ctx.charge(ctx.memory_room() - needed).unwrap();
+            let walks = restrict_walks(&ctx, &rejected, &no_calls, distinct)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(walks.operands[1], Cow::Owned(_)));
+            assert!(matches!(walks.operands[2], Cow::Borrowed(_)));
+            assert!(matches!(walks.operands[3], Cow::Owned(_)));
+            drop(walks);
+            drop(hold);
+            assert_eq!(ctx.live_bytes(), baseline);
+            ctx.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn walk_restrictions_borrow_large_tables_and_poll_each_target() {
+        use super::super::ctx::CHECKS;
+        use crate::store::Store;
+        use std::sync::atomic::Ordering;
+        let store = Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = MAX_WALK_BYTES;
+        let source = body("SELECT * WHERE { VALUES ?s { <urn:fixed> } }");
+        let path = body("SELECT * WHERE { ?s (<urn:p>|<urn:q>) ?o }");
+        let table = GraphPattern::Values {
+            variables: vec![Variable::new("other").unwrap()],
+            bindings: vec![vec![None]; 100_000],
+        };
+        let mut operands = vec![source];
+        operands.extend(std::iter::repeat_n(path, 64));
+        operands.push(table);
+        let join = joined(operands);
+        let GraphPattern::Join { right, .. } = &join else {
+            unreachable!()
+        };
+        let baseline = ctx.live_bytes();
+        for distinct in [false, true] {
+            let checks = CHECKS.get();
+            let (walks, stats) = crate::test_alloc::record_alloc_stats(|| {
+                restrict_walks(&ctx, &join, &no_calls, distinct)
+                    .unwrap()
+                    .unwrap()
+            });
+            assert!(stats.total_alloc < MAX_WALK_BYTES as usize, "{stats:?}");
+            assert!(CHECKS.get() - checks >= 2 * 64);
+            assert!(
+                matches!(walks.operands.last(), Some(Cow::Borrowed(t)) if std::ptr::eq(*t, &**right))
+            );
+            assert!(walks.operands[1..65].iter().all(|op| matches!(
+                (distinct, op),
+                (false, Cow::Owned(GraphPattern::Extend { .. }))
+                    | (true, Cow::Owned(GraphPattern::Distinct { .. }))
+            )));
+            assert!(ctx.live_bytes() > baseline);
+            drop(walks);
+            assert_eq!(ctx.live_bytes(), baseline);
+        }
+        let hold = ctx.charge(ctx.memory_room() - 128).unwrap();
+        assert!(
+            restrict_walks(&ctx, &join, &no_calls, false)
+                .unwrap()
+                .is_none()
+        );
+        drop(hold);
+        ctx.check().unwrap();
+        // A projected BGP invokes the property-function guard during the
+        // final rewrite, after all 64 earlier replacements are live.
+        let projected = pattern("SELECT ?s ?o WHERE { ?s <urn:p> ?o }");
+        let join = joined(vec![join, projected]);
+        let cancel = |_: &[TriplePattern]| {
+            ctx.cancel.store(true, Ordering::Relaxed);
+            false
+        };
+        assert!(matches!(
+            restrict_walks(&ctx, &join, &cancel, false),
+            Err(crate::Error::Cancelled)
+        ));
+        assert_eq!(ctx.live_bytes(), baseline);
     }
 
     #[test]

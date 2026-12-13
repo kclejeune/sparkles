@@ -141,12 +141,14 @@ ORDER BY ?name`,
   );
   await page.getByRole('button', { name: /^Options\b/ }).click();
   await page.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('demand');
-  await page.getByRole('combobox', { name: 'Reasoning profile' }).selectOption('rdfs');
+  const profile = page.getByRole('combobox', { name: 'Reasoning profile', exact: true });
+  await profile.selectOption('rdfs');
   await page.getByRole('button', { name: /^Run\b/ }).click();
   await expect(page.locator('.badge.derivation')).toBeVisible();
   await expect(results.getByRole('row').nth(3)).toBeVisible();
   await page.getByRole('button', { name: /^Options\b/ }).click();
-  await expect(page.getByRole('combobox', { name: 'Reasoning profile' })).toBeVisible();
+  await expect(profile).toBeVisible();
+  await expect(profile).toHaveValue('rdfs');
   await shoot(page, 'query-reasoning');
 });
 

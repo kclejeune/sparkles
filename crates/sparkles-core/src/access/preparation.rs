@@ -231,6 +231,7 @@ pub struct Preparation {
 // Only checked source construction creates this view over a genuine root.
 #[derive(Clone)]
 struct QueryControl {
+    session_stop: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     cancellation: Option<crate::task::Cancellation>,
     deadline: Option<std::time::Instant>,
@@ -492,6 +493,7 @@ impl Preparation {
                 context_bytes: bytes,
                 cancellation: opts.cancellation.clone(),
                 original_controls: Some(QueryControl {
+                    session_stop: None,
                     cancel,
                     cancellation,
                     deadline,
@@ -662,12 +664,70 @@ impl Preparation {
         }
         let mut view = self.clone();
         view.query = Some(QueryControl {
+            session_stop: None,
             cancel,
             cancellation,
             deadline,
         });
         view.check()?;
         Ok(view)
+    }
+
+    /// Lend a session stop to synchronous preparations on this thread. Use
+    /// the scoped callback registry only for zero-byte polls. The supplied
+    /// allowance still governs all reservations, including nested reads.
+    pub(crate) fn with_borrowed_stop<R>(
+        poll: &dyn Fn() -> Result<()>,
+        run: impl FnOnce(&dyn Fn(u64) -> Result<Self>) -> R,
+    ) -> R {
+        struct Poll<'a>(&'a dyn Fn() -> Result<()>);
+        impl ExternalBudget for Poll<'_> {
+            fn admit_external(&self, bytes: u64) -> Result<()> {
+                debug_assert_eq!(bytes, 0);
+                (self.0)()
+            }
+
+            fn release_external(&self, _: u64) {}
+        }
+
+        with_external_budget(&Poll(poll), |token| {
+            run(&|bytes| {
+                token.admit(0)?;
+                // Include the callback and flag allocations before either is made.
+                const EXTRA: u64 = 128;
+                if bytes < CONTEXT_BYTES + EXTRA {
+                    return Err(memory(bytes));
+                }
+                let mut prep = Self::new(Control::none(), bytes)?;
+                // Include this backing in used() if a cold proof retains it.
+                prep.reserve_bytes(EXTRA).map_err(|_| memory(bytes))?;
+                prep.query = Some(QueryControl {
+                    session_stop: Some(Arc::new(move || token.admit(0))),
+                    cancel: None,
+                    cancellation: None,
+                    deadline: None,
+                });
+                Ok(prep)
+            })
+        })
+    }
+
+    /// A reasoning provider receives an opaque stop callback instead of the
+    /// original flags. Poll it at the same checkpoints as other read controls.
+    pub(crate) fn for_session(req: &crate::sparql::reasoning::SessionRequest) -> Result<Self> {
+        let limit = req.max_memory.unwrap_or(u64::MAX);
+        let mut prep = match &req.memory_parent {
+            Some(parent) => Self::with_parent(Control::none(), limit, parent.clone(), None)?,
+            None => Self::new(Control::none(), limit)?,
+        };
+        prep.query = Some(QueryControl {
+            session_stop: Some(req.stop.clone()),
+            cancel: None,
+            cancellation: None,
+            deadline: None,
+        });
+        prep.check()?;
+        Ok(prep)
     }
 
     /// Configured memory limit of this preparation.
@@ -1093,14 +1153,19 @@ impl Preparation {
     /// order. This is distinct from byte-only admission through an existing parent.
     pub fn check_work(&self) -> std::result::Result<(), sparkles_budget::WorkStopped> {
         use sparkles_budget::WorkStopped;
+        self.check().map_err(|error| match error {
+            Error::Timeout => WorkStopped::Timeout,
+            _ => WorkStopped::Cancelled,
+        })
+    }
+
+    /// Poll this request's cancellation and absolute deadline. Keep component
+    /// errors from reasoning providers, including their derivation time limit.
+    pub fn check(&self) -> Result<()> {
         if let Some(original) = &self.inner.inherited_controls {
-            original.check_work()?;
+            original.check()?;
         }
-        self.inner
-            .control
-            .cancel
-            .check()
-            .map_err(|_| WorkStopped::Cancelled)?;
+        self.inner.control.cancel.check()?;
         if let Some(deadline) = self.inner.control.deadline {
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -1112,40 +1177,35 @@ impl Preparation {
                     None => true,
                 };
                 if expired {
-                    return Err(WorkStopped::Timeout);
+                    return Err(Error::Timeout);
                 }
             }
         }
         if let Some(cancellation) = &self.inner.cancellation {
-            cancellation.check().map_err(|_| WorkStopped::Cancelled)?;
+            cancellation.check()?;
         }
         for query in self.inner.original_controls.iter().chain(self.query.iter()) {
+            if let Some(stop) = &query.session_stop {
+                stop()?;
+            }
             if query
                 .cancel
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Relaxed))
             {
-                return Err(WorkStopped::Cancelled);
+                return Err(Error::Cancelled);
             }
             if let Some(cancellation) = &query.cancellation {
-                cancellation.check().map_err(|_| WorkStopped::Cancelled)?;
+                cancellation.check()?;
             }
             if query
                 .deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline)
             {
-                return Err(WorkStopped::Timeout);
+                return Err(Error::Timeout);
             }
         }
         Ok(())
-    }
-
-    /// Poll this request's cancellation and absolute deadline.
-    pub fn check(&self) -> Result<()> {
-        self.check_work().map_err(|stopped| match stopped {
-            sparkles_budget::WorkStopped::Cancelled => Error::Cancelled,
-            sparkles_budget::WorkStopped::Timeout => Error::Timeout,
-        })
     }
 
     /// The cancellation, deadline and progress of this request.

@@ -2200,13 +2200,31 @@ impl Catalog {
     /// Whether a commit after `after`, up to `at`, may have changed the default graph. A
     /// commit the catalog no longer holds counts as a change.
     pub fn default_graph_changed(&self, after: u64, at: u64) -> bool {
+        self.default_graph_changed_with(after, at, &crate::budgeted::Unlimited)
+            .expect("unlimited catalog read")
+    }
+
+    pub(crate) fn default_graph_changed_with<C: crate::budgeted::Control>(
+        &self,
+        after: u64,
+        at: u64,
+        control: &C,
+    ) -> Result<bool> {
         if self.last_default <= after {
-            return false;
+            return Ok(false);
         }
         if self.last_default <= at {
-            return true;
+            return Ok(true);
         }
-        (after + 1..=at).any(|s| self.get(s).is_none_or(|c| c.default_graph))
+        for seq in after + 1..=at {
+            if C::CHECKS && seq.is_multiple_of(1024) {
+                control.check(0)?;
+            }
+            if self.get(seq).is_none_or(|c| c.default_graph) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn latest_provenance_break(&self, after: u64, through: u64) -> Option<u64> {

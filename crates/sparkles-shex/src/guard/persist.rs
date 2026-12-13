@@ -39,6 +39,7 @@ use sparkles_core::id::{Id, Tag};
 use sparkles_core::store::Snapshot;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"SPXTYP01";
 
@@ -392,7 +393,7 @@ impl ShexEngine {
         let h = Self::header(model, snap, head, hash);
         if let Some(t) = read(root, snap, &h, model.schema.ir().pairs.len()) {
             *self.saved.lock() = Some(t.commit);
-            *self.typing.lock() = Some(t);
+            *self.typing.lock() = Some(Arc::new(t));
         }
     }
 
@@ -446,7 +447,7 @@ impl ShexEngine {
     pub(super) fn rekey_typing(&self, old: &Snapshot, new: &Snapshot) {
         let mut typing = self.typing.lock();
         if let Some(t) = typing.as_ref() {
-            *typing = translate(t, old, new);
+            *typing = translate(t, old, new).map(Arc::new);
         }
     }
 }

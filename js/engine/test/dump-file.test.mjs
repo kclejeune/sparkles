@@ -1,0 +1,232 @@
+import assert from 'node:assert/strict';
+import {
+  chmod,
+  chown,
+  link,
+  lstat,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { constants, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
+import {
+  Dataset,
+  factory,
+  InvalidInputError,
+  QueryTimeoutError,
+  StorageError,
+  UnsupportedError,
+} from '../dist/index.js';
+
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'sparkles-dump-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ds = Dataset.memory();
+  t.after(() => ds.close());
+  await ds.load('<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> <urn:g> .\n', { format: 'nq' });
+  const path = join(dir, 'out.nq.gz');
+  await writeFile(path, 'old');
+  return { dir, ds, path };
+}
+
+test('dumpToFile validates options before touching the destination', async (t) => {
+  const { dir, ds, path } = await fixture(t);
+  for (const options of [
+    { format: 'invalid' },
+    { compression: 'invalid' },
+    { format: 'nq', compression: 'invalid' },
+    { fromGraph: { termType: 'NamedNode', value: 'not an IRI' } },
+    { fromGraph: factory.literal('urn:g') },
+  ]) {
+    await assert.rejects(ds.dumpToFile(path, options), InvalidInputError);
+    assert.equal(await readFile(path, 'utf8'), 'old');
+    await assert.rejects(ds.dumpToFile(join(dir, 'missing', 'out.nq'), options), InvalidInputError);
+  }
+  await assert.rejects(ds.dumpToFile(path, { format: 'ofn' }), UnsupportedError);
+  await assert.rejects(ds.dumpToFile(join(dir, 'no-extension')), InvalidInputError);
+  assert.equal(await readFile(path, 'utf8'), 'old');
+  assert.deepEqual(await readdir(dir), ['out.nq.gz']);
+});
+
+test('dumpToFile infers compression independently and honors explicit overrides', async (t) => {
+  const { dir, ds, path } = await fixture(t);
+  const options = { format: 'nt', fromGraph: factory.namedNode('urn:g') };
+  assert.equal(await ds.dumpToFile(path, options), 1n);
+  const graph = gunzipSync(await readFile(path)).toString();
+  assert.equal(graph.trim(), '<urn:b> <urn:p> <urn:o> .');
+  assert.equal(await ds.dumpToFile(path, { ...options, compression: 'none' }), 1n);
+  assert.equal(await readFile(path, 'utf8'), graph);
+  assert.equal(await ds.dumpToFile(path, { compression: 'none' }), 2n);
+  assert.match(await readFile(path, 'utf8'), /<urn:g>/);
+  const other = join(dir, 'other.nq');
+  assert.equal(await ds.dumpToFile(other, { compression: 'gzip' }), 2n);
+  assert.deepEqual(gunzipSync(await readFile(other)), await readFile(path));
+  assert.deepEqual((await readdir(dir)).sort(), ['other.nq', 'out.nq.gz']);
+});
+
+for (const before of [true, false]) {
+  const title = before
+    ? 'abort before the native dump preserves old bytes'
+    : 'abort after publication returns the dump count';
+  test(title, async (t) => {
+    const { dir, ds, path } = await fixture(t);
+    const handle = ds.handle;
+    const original = handle.dumpFile;
+    t.after(() => {
+      handle.dumpFile = original;
+    });
+    const controller = new AbortController();
+    handle.dumpFile = async function (...args) {
+      if (before) controller.abort();
+      const result = await original.apply(this, args);
+      if (!before) controller.abort();
+      return result;
+    };
+    const output = ds.dumpToFile(path, { signal: controller.signal });
+    if (before) {
+      await assert.rejects(output, (error) => error === controller.signal.reason);
+      assert.equal(await readFile(path, 'utf8'), 'old');
+    } else {
+      assert.equal(await output, 2n);
+      assert.match(gunzipSync(await readFile(path)).toString(), /<urn:g>/);
+    }
+    assert.deepEqual(await readdir(dir), ['out.nq.gz']);
+  });
+}
+
+test(
+  'a path dump follows an existing symlink and retains file permissions',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { dir, ds, path } = await fixture(t);
+    const link = join(dir, 'alias.nt');
+    await symlink(path, link);
+    await chmod(path, 0o640);
+    assert.equal(await ds.dumpToFile(link), 1n);
+    assert.ok((await lstat(link)).isSymbolicLink());
+    assert.equal((await stat(path)).mode & 0o777, 0o640);
+    assert.equal((await readFile(path, 'utf8')).trim(), '<urn:a> <urn:p> <urn:o> .');
+  },
+);
+
+for (const inherited of [true, false]) {
+  const kind = inherited ? 'inherited' : 'non-enumerable';
+  function controls(key, value) {
+    const holder = Object.defineProperty({}, key, { get: () => value, enumerable: inherited });
+    return inherited ? Object.create(holder) : holder;
+  }
+
+  test(`dumpToFile observes the ${kind} signal before starting`, async (t) => {
+    const { ds, path } = await fixture(t);
+    // Even a storage error used as the abort reason must retain its identity.
+    const reason = new StorageError('stop');
+    await assert.rejects(
+      ds.dumpToFile(path, controls('signal', AbortSignal.abort(reason))),
+      (error) => error === reason,
+    );
+    assert.equal(await readFile(path, 'utf8'), 'old');
+  });
+
+  test(`dumpToFile observes the ${kind} timeout before native work`, async (t) => {
+    const { ds, path } = await fixture(t);
+    const handle = ds.handle;
+    const original = handle.dumpFile;
+    t.after(() => {
+      handle.dumpFile = original;
+    });
+    handle.dumpFile = async function (...args) {
+      // The operation's timer is registered before this timer of equal delay.
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      return original.apply(this, args);
+    };
+    await assert.rejects(ds.dumpToFile(path, controls('timeout', 1)), QueryTimeoutError);
+    assert.equal(await readFile(path, 'utf8'), 'old');
+  });
+}
+
+test('dumpToFile reports the OS error and the requested path for a missing parent', async (t) => {
+  const { ds, dir } = await fixture(t);
+  const path = join(dir, 'missing', 'out.nq');
+  await assert.rejects(ds.dumpToFile(path), (error) => {
+    assert.ok(error instanceof StorageError);
+    assert.equal(error.details.code, 'ENOENT');
+    assert.equal(typeof error.details.errno, 'number');
+    if (process.platform !== 'win32') assert.equal(error.details.errno, constants.errno.ENOENT);
+    assert.equal(error.details.path, path);
+    assert.ok(error.message.includes(path));
+    assert.doesNotMatch(error.message, /\.sparkles-out-/);
+    return true;
+  });
+  assert.deepEqual(await readdir(dir), ['out.nq.gz']);
+});
+
+test(
+  'a replacement keeps the original Unix user, group and access bits',
+  { skip: !process.getgroups },
+  async (t) => {
+    const { ds, path } = await fixture(t);
+    const { uid, gid } = await stat(path);
+    const other = process.getgroups().find((group) => group !== gid);
+    if (other === undefined) return t.skip('requires a second group');
+    try {
+      await chown(path, uid, other);
+    } catch (e) {
+      if (['EPERM', 'EINVAL', 'ENOTSUP'].includes(e.code))
+        return t.skip('cannot set a second group');
+      throw e;
+    }
+    await chmod(path, 0o640);
+    assert.equal((await stat(path)).gid, other);
+    assert.equal(await ds.dumpToFile(path), 2n);
+    const replaced = await stat(path);
+    assert.equal(replaced.uid, uid);
+    assert.equal(replaced.gid, other);
+    assert.equal(replaced.mode & 0o777, 0o640);
+    assert.match(gunzipSync(await readFile(path)).toString(), /<urn:g>/);
+  },
+);
+
+test(
+  'dumpToFile leaves hard-link aliases intact and refuses dangling symlinks',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { ds, path, dir } = await fixture(t);
+    const alias = join(dir, 'alias.nq');
+    await link(path, alias);
+    assert.equal(await ds.dumpToFile(path), 2n);
+    assert.equal(await readFile(alias, 'utf8'), 'old');
+    const dangling = join(dir, 'dangling.nq');
+    await symlink('missing', dangling);
+    await assert.rejects(ds.dumpToFile(dangling), StorageError);
+    assert.ok((await lstat(dangling)).isSymbolicLink());
+    assert.deepEqual((await readdir(dir)).sort(), ['alias.nq', 'dangling.nq', 'out.nq.gz']);
+  },
+);
+
+test('dumpToFile propagates an abort reason without inspecting its prototype', async (t) => {
+  const { ds, path } = await fixture(t);
+  const reason = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        throw new Error('unexpected inspection');
+      },
+    },
+  );
+  const signal = AbortSignal.abort(reason);
+  let caught;
+  try {
+    await ds.dumpToFile(path, { signal });
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(caught, reason);
+  assert.equal(await readFile(path, 'utf8'), 'old');
+});

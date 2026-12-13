@@ -74,6 +74,32 @@ export async function choosePathEnd(
 
 export const whyPanel = (page: Page) => page.getByTestId('why-panel');
 
+/** Check the computed ring after scoped component styles and forced colors take effect. */
+export async function expectKeyboardRing(stop: Locator, bin?: Locator) {
+  const page = stop.page();
+  await expect(stop).toBeFocused();
+  for (const colorScheme of ['light', 'dark'] as const) {
+    for (const forcedColors of ['none', 'active'] as const) {
+      await page.emulateMedia({ colorScheme, forcedColors });
+      const expected = await page.evaluate(() => {
+        const probe = document.createElement('span');
+        probe.style.outline = '2px solid var(--focus-ring)';
+        document.body.append(probe);
+        const outline = getComputedStyle(probe).outline;
+        probe.remove();
+        return outline;
+      });
+      expect(expected).toContain('solid 2px');
+      await expect(stop).toHaveCSS('outline', expected);
+      if (bin) {
+        const marker = await bin.evaluate((el) => getComputedStyle(el, '::after').outline);
+        expect(marker).toBe(expected);
+      }
+    }
+  }
+  await page.emulateMedia({ colorScheme: null, forcedColors: null });
+}
+
 /**
  * Returns the viewport coordinates of the midpoint of the Cytoscape edge from `from` to `to`.
  * Matches labels strictly by default; set `matchPrefixed: true` to also accept `:${want}`.

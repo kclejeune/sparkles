@@ -3,7 +3,7 @@
 // many of them are mounted. It polls fast while a task runs and backs off while none does.
 
 import * as api from './api';
-import { poll, type Poller } from './poll';
+import { poll, type Poller, type PollRetry } from './poll';
 
 /** While a task is queued or running. */
 const BUSY_MS = 1000;
@@ -29,7 +29,7 @@ class TaskFeed {
   subscribe(fn: Listener): () => void {
     this.#listeners.add(fn);
     if (!this.#poller)
-      this.#poller = poll(() => this.#load(), {
+      this.#poller = poll((retry) => this.#load(retry), {
         interval: BUSY_MS,
         idle: IDLE_MS,
         maxIdle: MAX_IDLE_MS,
@@ -49,9 +49,9 @@ class TaskFeed {
     return this.#poller?.refresh() ?? Promise.resolve();
   }
 
-  async #load(): Promise<boolean> {
+  async #load(retry: PollRetry): Promise<boolean> {
     try {
-      const list = await api.listTasks();
+      const list = await api.listTasks(retry);
       list.sort((a, b) => (b.startedAt ?? '').localeCompare(a.startedAt ?? ''));
       this.tasks = list;
       this.error = null;

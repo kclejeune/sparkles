@@ -21,6 +21,18 @@ pub(crate) fn prepare_read_only(
     prepare_input(Input::Legacy { original, snap }, preparation, false)
 }
 
+/// A reasoning session can already carry the physical mask that core made
+/// after binding the guards. Still verify its policy key in prepare_input.
+pub(crate) fn prepare_session(
+    original: &GraphAccess,
+    snap: &Arc<Snapshot>,
+    preparation: &Preparation,
+) -> Result<PreparedView> {
+    // A session owns its own mask. Sharing the weak cache here would
+    // couple unrelated callers' credits and cancellation callbacks.
+    prepare_input(Input::Session { original, snap }, preparation, false)
+}
+
 pub(crate) fn prepare_rebuild(
     original: &GraphAccess,
     snap: &Arc<Snapshot>,
@@ -90,6 +102,10 @@ enum Input<'a> {
         original: &'a GraphAccess,
         snap: &'a Arc<Snapshot>,
     },
+    Session {
+        original: &'a GraphAccess,
+        snap: &'a Arc<Snapshot>,
+    },
     Rebuild {
         original: &'a GraphAccess,
         snap: &'a Arc<Snapshot>,
@@ -110,6 +126,7 @@ impl Input<'_> {
     fn original(&self) -> &GraphAccess {
         match self {
             Self::Legacy { original, .. }
+            | Self::Session { original, .. }
             | Self::Rebuild { original, .. }
             | Self::Transaction { original, .. } => original,
             Self::Selected(selected) => selected.policy(),
@@ -119,7 +136,9 @@ impl Input<'_> {
 
     fn snapshot(&self) -> &Arc<Snapshot> {
         match self {
-            Self::Legacy { snap, .. } | Self::Rebuild { snap, .. } => snap,
+            Self::Legacy { snap, .. } | Self::Session { snap, .. } | Self::Rebuild { snap, .. } => {
+                snap
+            }
             Self::Selected(selected) => selected.snapshot(),
             Self::Evidence { evidence, .. } => evidence.shared_snapshot(),
             Self::Transaction { txn, .. } => txn.snapshot(),
@@ -135,7 +154,9 @@ impl Input<'_> {
         Option<crate::store::bound_read_source::PreparedTxn>,
     ) {
         match self {
-            Self::Legacy { .. } | Self::Rebuild { .. } => (None, None, None, None),
+            Self::Legacy { .. } | Self::Session { .. } | Self::Rebuild { .. } => {
+                (None, None, None, None)
+            }
             Self::Selected(selected) => (Some(selected.into_identity()), None, None, None),
             Self::Evidence {
                 evidence, identity, ..
@@ -181,7 +202,20 @@ fn prepare_input(
     let original = input.original();
     let snap = input.snapshot();
     preparation.stage("preparing permission view")?;
-    original.check_bound_snapshot(snap)?;
+    if matches!(&input, Input::Session { .. }) && snap.has_mask() && !original.read.undecided() {
+        let source = snap
+            .mask
+            .as_ref()
+            .and_then(|mask| mask.source)
+            .filter(|base| {
+                base.dataset_id == snap.dataset_id
+                    && base.generation_uid == snap.generation.uid
+                    && base.commit == snap.commit
+            });
+        original.check_binding(snap, source)?;
+    } else {
+        original.check_bound_snapshot(snap)?;
+    }
     // For Legacy inputs, the caller owns and pays for the input snapshot. Selected,
     // Evidence and Transaction inputs already carry their own admitted reservations.
     let mut held = preparation.reserve(PreparedView::header_bytes()?)?;
@@ -354,8 +388,20 @@ fn prepare_input(
             hidden.truncate(kept);
         }
     }
-    let (snapshot, derived) = apply_controlled(snap, hidden, &key, preparation)?;
-    held.merge(derived);
+    let (mut snapshot, derived) = apply_controlled(snap, hidden, &key, preparation)?;
+    if matches!(&input, Input::Session { .. }) {
+        // Still unpublished. The fixed snapshot admission covers the Arc
+        // backing. Retain only the physical allocation, never the view itself.
+        let hold = Arc::new(derived);
+        let fresh = Arc::get_mut(&mut snapshot).expect("new session snapshot");
+        fresh.delta.retain_session_mask(hold.clone());
+        let mask = fresh.mask.as_mut().expect("new session mask");
+        Arc::get_mut(mask)
+            .expect("unshared session mask")
+            .session_hold = Some(hold);
+    } else {
+        held.merge(derived);
+    }
     preparation.check()?;
     if use_controlled_cache
         && let Some(slot) = snap
@@ -1555,6 +1601,7 @@ fn apply_controlled(
         delta,
         counts: Default::default(),
         mask: Some(Arc::new(Mask {
+            source: Some(crate::access::BoundSnapshot::of(snap)),
             id: MASK_IDS.fetch_add(1, Ordering::Relaxed),
             key,
             hidden,
@@ -1562,6 +1609,7 @@ fn apply_controlled(
             #[cfg(feature = "text")]
             text_delta: Mask::text_delta(snap),
             cache_link: std::sync::OnceLock::new(),
+            session_hold: None,
         })),
         ..snap.clone()
     });

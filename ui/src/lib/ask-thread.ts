@@ -19,6 +19,7 @@ import type {
 } from './ask-api';
 import { askFailure, MAX_TURNS, nextStep, type Turn } from './ask';
 import { fmtInt } from './format';
+import { resultLength } from './api';
 
 /** What a page lends the questions asked from it, shown as a removable chip. */
 /** What a page lends a question: the resource or query it shows. */
@@ -270,7 +271,7 @@ export function foldLines(t: ThreadTurn): {
 } {
   const q = t.result?.query;
   const rows = t.result?.results;
-  const nRows = rows?.rows?.length ?? rows?.triples?.length;
+  const nRows = rows?.rows || rows?.triples || rows?.quads ? resultLength(rows) : undefined;
   const cited = new Set(t.summary?.citations ?? []).size;
   const reports = t.global?.reports.length ?? 0;
   const src: string[] = [];

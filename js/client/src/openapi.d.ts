@@ -4946,7 +4946,7 @@ export interface paths {
         put?: never;
         /**
          * Run a SPARQL update
-         * @description The SPARQL 1.1 Update protocol, with an `application/sparql-update` body or a form. `using-graph-uri` and `using-named-graph-uri` are the `USING` and `USING NAMED` of every operation.
+         * @description The SPARQL 1.1 Update protocol, with an `application/sparql-update` body or a form. `using-graph-uri` and `using-named-graph-uri` are the `USING` and `USING NAMED` of every operation. The `application/vnd.sparkles.update-preview+json` representation requires a dry run on this route. Omit `update`, `query` and `previewUpdate` from the URI. A false or invalid explicit dry-run flag is rejected. The `application/vnd.sparkles.update-apply+json` representation requires a single If-Match tag. It rejects If-None-Match, operation selectors, history and dry-run controls with 400. Use receipt=true for the ordinary write receipt.
          */
         post: operations["update"];
         delete?: never;
@@ -4961,7 +4961,7 @@ export interface paths {
         put?: never;
         /**
          * Upload files
-         * @description A multipart upload of RDF files, CSV or TSV tables mapped to triples, and the files an R2RML, RML or YARRRML mapping reads, in one commit. The format comes from each file name or content type. A plain `text/csv` or `text/tab-separated-values` body is one table. A mapping file source without its part is `400` with code `mapping-source-missing`.
+         * @description A multipart upload of RDF files, CSV or TSV tables mapped to triples, and the files an R2RML, RML or YARRRML mapping reads, in one commit. The format comes from each file name or content type. A plain `text/csv` or `text/tab-separated-values` body is one table. A mapping file source without its part is `400` with code `mapping-source-missing`. When the branch list advertises `uploadBranchIfMatch`, a reviewed upload sends the serving branch UUID and head in If-Match. A stale tag or changed branch name at publication gives 412.
          */
         post: operations["upload"];
         delete?: never;
@@ -5568,6 +5568,14 @@ export interface components {
             debounceSeconds?: number;
             enabled: boolean;
             maxDelaySeconds?: number;
+            /**
+             * @description Maximum profile automatic scheduled reruns may promote to.
+             * @example rdfs-simple
+             * @example rdfs
+             * @example owl-rl
+             * @example unbounded
+             */
+            promotionCeiling?: string;
         };
         /** @description A backup: the summary plus its manifest's files, blobs and upload statistics. */
         Backup: {
@@ -5769,6 +5777,11 @@ export interface components {
             dataset: string;
             datasetId: string;
             exemptPredicates?: string[];
+            /**
+             * @description The upload endpoint enforces If-Match against the serving branch and verifies its selected name through publication.
+             * @constant
+             */
+            uploadBranchIfMatch?: true;
         };
         BranchPatch: {
             /** @description A new name: the branch keeps its id, commits and storage. */
@@ -12229,6 +12242,7 @@ export interface components {
             budget?: {
                 maxDerived?: number;
                 maxMillis?: number;
+                maxUnion?: number;
             };
             /** @enum {string} */
             default?: "auto" | "demand" | "materialized" | "false";
@@ -12249,8 +12263,23 @@ export interface components {
                 ontologyGraphs?: string[];
             };
             /** @enum {string} */
-            profile?: "rdfs" | "rdfs-simple" | "owl-rl" | "rules";
+            profile?: "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "owl-ql" | "rules";
             queryReasoningFormat?: number;
+            requestedProfile?: string;
+            /** @description The live routing decision or its error for an automatic profile. Only responses include this field. */
+            routing?: {
+                /** @enum {string} */
+                accessScope: "all" | "restricted";
+                outsideRlAxioms?: number;
+                programDigest: string;
+                requestedProfile: string;
+                resolvedProfile: string;
+                routeReasons: string[];
+                routerVersion: number;
+                sourceCommit: number;
+            } | {
+                error: string;
+            };
             /** @description The Jena rule text of the profile `rules`. */
             rules?: string;
             /** @enum {string} */
@@ -12348,12 +12377,21 @@ export interface components {
             ontologyGraphs?: string[];
             /**
              * @default rdfs
+             * @example auto
              * @example rdfs
              * @example rdfs-simple
              * @example owl-rl
              * @example rules
              */
             profile: string;
+            /**
+             * @description Maximum profile automatic routing may promote to.
+             * @example rdfs-simple
+             * @example rdfs
+             * @example owl-rl
+             * @example unbounded
+             */
+            promotionCeiling?: string;
             /** @description Load again the imports that earlier runs fetched. */
             refreshImports?: boolean;
             /** @description Re-run the recorded profile, rules, extras and input graphs. */
@@ -12378,6 +12416,7 @@ export interface components {
                 debounceSeconds?: number;
                 enabled: boolean;
                 maxDelaySeconds?: number;
+                promotionCeiling?: string;
                 scheduledAt?: string;
                 /** @enum {string} */
                 source: "server" | "dataset";
@@ -12405,6 +12444,8 @@ export interface components {
                 }[];
                 ontologyGraphs?: string[];
             };
+            /** @description Exact count of validated OWL axioms outside OWL 2 RL. */
+            outsideRlAxioms?: number;
             /**
              * @example rdfs
              * @example rdfs-simple
@@ -12412,6 +12453,26 @@ export interface components {
              * @example rules
              */
             profile: string;
+            /** @description Hex digest of the effective resolved program, extras, and input policy. */
+            programDigest?: string;
+            promotionCeiling?: string;
+            /**
+             * @example auto
+             * @example rdfs
+             * @example rdfs-simple
+             * @example owl-rl
+             * @example rules
+             */
+            requestedProfile?: string;
+            /**
+             * @example rdfs
+             * @example rdfs-simple
+             * @example owl-rl
+             * @example rules
+             */
+            resolvedProfile?: string;
+            routeReasons?: string[];
+            routerVersion?: number;
             run?: {
                 baseScans?: number;
                 changes?: {
@@ -12429,8 +12490,17 @@ export interface components {
                 /** @enum {string} */
                 method: "full" | "incremental";
                 peakBytes?: number;
+                previousProfile?: string;
+                programDigest?: string;
+                requestedProfile?: string;
+                resolvedProfile?: string;
+                routeReasons?: string[];
+                routerVersion?: number;
+                sourceCommit?: number;
                 threads?: number;
             };
+            /** @description The base snapshot commit inspected and read before committing. */
+            sourceCommit?: number;
             stale: boolean | null;
             staleReason?: string;
             vocabularies?: string[];
@@ -15483,6 +15553,7 @@ export interface components {
             content: {
                 "application/json": components["schemas"]["WriteCount"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
                 "application/rdf-patch": string;
+                "application/x-sparkles+json": components["schemas"]["WriteCount"] & components["schemas"]["Receipt"];
             };
         };
     };
@@ -15581,12 +15652,12 @@ export interface components {
         prefix: string;
         /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
         profile: "io";
-        /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
-        queryReasoning: "true" | "false" | "materialized" | "demand";
+        /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
+        queryReasoning: "true" | "false" | "materialized" | "demand" | "auto";
         /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
         reasoning: boolean;
-        /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
-        reasoningProfile: "rdfs" | "rdfs-simple" | "owl-rl";
+        /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
+        reasoningProfile: "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "owl-ql";
         /** @description Add a commit receipt to the body. */
         receipt: boolean;
         /** @description A commit: `42`, `commit:42` or `head`. */
@@ -30593,9 +30664,9 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -30809,9 +30880,9 @@ export interface operations {
                 "named-graph-uri"?: components["parameters"]["namedGraphUri"];
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -33215,9 +33286,9 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -33303,9 +33374,9 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -33632,9 +33703,9 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -33720,9 +33791,9 @@ export interface operations {
                 format?: components["parameters"]["format"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
+                /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `auto` chooses per pattern between materialized inferences and derivation. `false` reads the asserted data alone and also turns RDFS on read off. */
                 reasoning?: components["parameters"]["queryReasoning"];
-                /** @description The rules of `reasoning=demand`. The default is the profile of the last materialization. */
+                /** @description The rules of `reasoning=demand` or `reasoning=auto`. `auto` selects the entailment profile from the visible schema at query time. The default is the profile of the last materialization. */
                 reasoningProfile?: components["parameters"]["reasoningProfile"];
                 /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
                 maxDerived?: components["parameters"]["maxDerived"];
@@ -34056,6 +34127,8 @@ export interface operations {
                 threads?: number;
             };
             header?: {
+                /** @description Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates do not enforce this condition. */
+                "If-Match"?: string;
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
@@ -34071,6 +34144,19 @@ export interface operations {
         requestBody: {
             content: {
                 "application/sparql-update": string;
+                "application/vnd.sparkles.update-apply+json": {
+                    /** @description The complete nonblank SPARQL Update as reviewed. */
+                    applyUpdate: string;
+                    /**
+                     * Format: uuid
+                     * @description The owner UUID from Sparkles-Dataset-Id.
+                     */
+                    datasetId: string;
+                };
+                "application/vnd.sparkles.update-preview+json": {
+                    /** @description The complete SPARQL Update, including its prologue. The string must contain non-whitespace text. */
+                    previewUpdate: string;
+                };
                 "application/x-www-form-urlencoded": {
                     update: string;
                     "using-graph-uri"?: string[];
@@ -34081,9 +34167,11 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The update's statistics, with a receipt or a dry run's report when asked. */
+            /** @description An ordinary update's statistics or receipt. With the preview-only representation or a dry-run flag, a marked C15 report for a commit or no change, or RDF Patch when preferred by Accept. */
             200: {
                 headers: {
+                    /** @description The marked preview-only response advertises support for conditional Apply. */
+                    "Accept-Post"?: "application/vnd.sparkles.update-apply+json";
                     /** @description The branch, when it is not `main`. */
                     "Sparkles-Branch"?: string;
                     /** @description The branch's id, when it is not `main`. */
@@ -34092,12 +34180,18 @@ export interface operations {
                     "Sparkles-Commit"?: number;
                     /** @description The dataset id. */
                     "Sparkles-Dataset-Id"?: string;
+                    /** @description Present and true on a dry-run report. */
+                    "Sparkles-Dry-Run"?: true;
+                    /** @description The outcome on a dry-run report. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
                     "application/rdf-patch": string;
-                    "application/x-sparkles+json": components["schemas"]["UpdateResult"];
+                    "application/rdf-patch+thrift": string;
+                    "application/x-sparkles+json": components["schemas"]["UpdateResult"] & components["schemas"]["Receipt"];
+                    "text/rdf-patch": string;
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -34106,12 +34200,99 @@ export interface operations {
             404: components["responses"]["NotFound"];
             405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
-            412: components["responses"]["PreconditionFailed"];
+            /** @description Apply returns precondition-failed when the reviewed owner, branch or head differs or the selected branch was renamed before publication. A dry run that evaluates a failed precondition returns a marked report. */
+            412: {
+                headers: {
+                    /** @description The marked preview-only response advertises support for conditional Apply. */
+                    "Accept-Post"?: "application/vnd.sparkles.update-apply+json";
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description Present and true on a dry-run report. */
+                    "Sparkles-Dry-Run"?: true;
+                    /** @description The outcome on a dry-run report. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    } & (components["schemas"]["Error"] | (components["schemas"]["DryRunReport"] & {
+                        /** @constant */
+                        outcome: "precondition-failed";
+                    }));
+                };
+            };
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
-            422: components["responses"]["Unprocessable"];
+            /** @description A write validation rejection or a marked dry-run report with outcome rejected. */
+            422: {
+                headers: {
+                    /** @description The marked preview-only response advertises support for conditional Apply. */
+                    "Accept-Post"?: "application/vnd.sparkles.update-apply+json";
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description Present and true on a dry-run report. */
+                    "Sparkles-Dry-Run"?: true;
+                    /** @description The outcome on a dry-run report. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    } & (components["schemas"]["Error"] | (components["schemas"]["DryRunReport"] & {
+                        /** @constant */
+                        outcome: "rejected";
+                    }));
+                    "text/turtle": string;
+                };
+            };
+            429: components["responses"]["TooManyRequests"];
+            501: components["responses"]["NotImplemented"];
             503: components["responses"]["Unavailable"];
-            507: components["responses"]["InsufficientStorage"];
+            /** @description A budget or storage error or a marked dry-run report with outcome storage-refused. */
+            507: {
+                headers: {
+                    /** @description The marked preview-only response advertises support for conditional Apply. */
+                    "Accept-Post"?: "application/vnd.sparkles.update-apply+json";
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description Present and true on a dry-run report. */
+                    "Sparkles-Dry-Run"?: true;
+                    /** @description The outcome on a dry-run report. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                    } & (components["schemas"]["BudgetError"] | (components["schemas"]["Error"] & {
+                        /** @constant */
+                        code: "storage-full";
+                    }) | (components["schemas"]["DryRunReport"] & {
+                        /** @constant */
+                        outcome: "storage-refused";
+                    }));
+                };
+            };
             default: components["responses"]["Error"];
         };
     };

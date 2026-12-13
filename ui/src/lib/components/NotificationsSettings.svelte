@@ -10,7 +10,7 @@
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { fmtTime } from '$lib/format';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import { listSecrets, putSecret, secretState, type SecretInfo } from '$lib/models-settings';
   import {
     CHANNEL_TYPES,
@@ -117,9 +117,9 @@
     buildSecretFields(secrets, { noun: 'value', put: putSecret, afterStore: loadSecrets }),
   );
 
-  async function loadStatus(): Promise<boolean> {
+  async function loadStatus(retry?: PollRetry): Promise<boolean> {
     try {
-      status = await notificationStatus();
+      status = await notificationStatus(undefined, retry);
       statusError = null;
       return status.queued > 0 || status.channels.some((c) => c.inFlight);
     } catch (e) {

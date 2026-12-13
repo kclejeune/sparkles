@@ -737,10 +737,6 @@
     border-radius: var(--r-sm);
     padding: 2px;
   }
-  .hist:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
-  }
   .bin {
     position: relative;
     flex: 1;
@@ -775,8 +771,13 @@
     /* the brush is shading as well as colour */
     background: var(--spark-soft);
   }
-  .hist:focus-visible .bin.focus {
-    box-shadow: inset 0 -3px 0 var(--focus);
+  /* Paint the cursor above the bars, even when a bin fills the histogram. */
+  .hist:focus-visible .bin.focus::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
   .track {
     position: relative;
@@ -811,10 +812,6 @@
     border: 2px solid var(--spark);
     cursor: ew-resize;
     touch-action: none;
-  }
-  .handle:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 2px;
   }
   .axis {
     display: flex;

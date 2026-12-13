@@ -1,4 +1,6 @@
 <script lang="ts" module>
+  import type { Mark } from '$lib/rowdiff';
+
   /** A node of the WebGL view: its radius, colour and starting position. */
   export type LNode = {
     key: string;
@@ -14,6 +16,9 @@
     paths?: number[];
   };
   export type LEdge = {
+    graph?: string | null;
+    label?: string;
+    change?: Mark;
     key: string;
     source: string;
     target: string;
@@ -39,6 +44,13 @@
   import type Sigma from 'sigma';
   import type { LayoutStart, LayoutTick } from '$lib/layout.worker';
   import { NO_ENCODING, OTHER, readPalette, sizeFactor, type Encoding } from '$lib/lens';
+  import {
+    drawStatement,
+    edgeDisplay,
+    LARGE_GRAPH_OPTIONS,
+    largeEdgeType,
+    syncLargeEdges,
+  } from '$lib/large-edges';
   import { placeAdded } from '$lib/path-overlay';
 
   let {
@@ -134,6 +146,8 @@
     text2: '#888',
     surface: '#fff',
     edge: '#ccc',
+    added: '#080',
+    removed: '#c00',
     spark: '#e5a117',
     onSpark: '#1a1300',
   };
@@ -153,6 +167,8 @@
       text2: cssVar('--text-2'),
       surface: cssVar('--surface'),
       edge: cssVar('--border-strong'),
+      added: cssVar('--added'),
+      removed: cssVar('--removed'),
       spark: cssVar('--spark'),
       onSpark: cssVar('--on-spark'),
     };
@@ -326,7 +342,7 @@
     ctx.textBaseline = 'middle';
     const focus = hovered ?? selected;
     for (const key of lens.inferred) {
-      if (!graph.hasEdge(key)) continue;
+      if (!graph.hasEdge(key) || graph.getEdgeAttribute(key, 'offset')) continue;
       const [s, t] = graph.extremities(key);
       const a = place(s);
       const b = place(t);
@@ -470,7 +486,7 @@
   }
 
   function edgeType() {
-    return edges.length > 5000 ? 'line' : 'arrow';
+    return largeEdgeType(edges.length);
   }
 
   async function mount() {
@@ -479,12 +495,14 @@
       import('sigma'),
     ]);
     if (!host || destroyed) return;
-    graph = new GraphCtor({ type: 'directed', multi: false, allowSelfLoops: false });
+    graph = new GraphCtor(LARGE_GRAPH_OPTIONS);
     readColors();
     try {
       renderer = new SigmaCtor(graph, host, {
         allowInvalidContainer: true,
         renderEdgeLabels: false,
+        defaultDrawEdgeLabel: (ctx, edge, a, b, settings) =>
+          drawStatement(ctx, edge, a, b, settings, colors),
         enableEdgeEvents: !!onedge,
         defaultEdgeType: edgeType(),
         defaultEdgeColor: colors.edge,
@@ -540,10 +558,15 @@
         },
         edgeReducer: (key, data) => {
           const res = { ...data };
+          if (data.change === 'added' || data.change === 'removed') {
+            res.color = data.change === 'added' ? colors.added : colors.removed;
+            res.size = 2;
+          }
           // the overlay draws the inferred edges dashed
           if (dashOverlay() && lens.inferred.has(key)) {
-            res.hidden = true;
-            return res;
+            if (data.label == null) res.hidden = true;
+            else res.inferred = true;
+            return edgeDisplay(res, colors.edge);
           }
           const outside = (() => {
             if (!nearMarks || !near || !graph) return false;
@@ -554,19 +577,19 @@
             if (onPath(data.paths as number[] | undefined) && outside) {
               res.color = colors.edge;
               res.zIndex = 1;
-              return res;
+              return edgeDisplay(res, colors.edge);
             }
             if (onPath(data.paths as number[] | undefined)) {
               res.color = colors.spark;
               res.size = Math.max(2.5, (data.size as number) ?? 1);
               res.zIndex = 3;
               res.hidden = false;
-              return res;
+              return edgeDisplay(res, colors.edge);
             }
             if (pathFocus != null) {
               res.color = colors.edge;
               res.hidden = edges.length > 2000;
-              return res;
+              return edgeDisplay(res, colors.edge);
             }
           }
           if (near && graph) {
@@ -583,7 +606,7 @@
               res.color = colors.edge;
             }
           }
-          return res;
+          return edgeDisplay(res, colors.edge);
         },
       });
     } catch (e) {
@@ -797,17 +820,6 @@
     return Math.round(Math.min(Math.max(60, 30 + chars * 7), side / 4));
   }
 
-  /** Add `paths` to the path numbers of a drawn edge. */
-  function mergePaths(key: string, paths: number[]) {
-    if (!graph) return;
-    const had = (graph.getEdgeAttribute(key, 'paths') as number[] | undefined) ?? [];
-    graph.setEdgeAttribute(
-      key,
-      'paths',
-      [...new Set([...had, ...paths])].sort((a, b) => a - b),
-    );
-  }
-
   function countPaths() {
     let n = 0;
     graph?.forEachNode((_k, a) => {
@@ -817,6 +829,13 @@
       if ((a.paths as number[] | undefined)?.length) n++;
     });
     pathCount = n;
+  }
+
+  function syncEdges(g: Graph, view: Sigma) {
+    // A path refresh can cross the arrow threshold without a new layout.
+    view.setSetting('defaultEdgeType', edgeType());
+    view.setSetting('renderEdgeLabels', syncLargeEdges(g, edges));
+    countPaths();
   }
 
   /** Rebuild the graph from the props, keeping the positions of nodes already drawn. */
@@ -838,22 +857,7 @@
         ...(n.paths?.length ? { paths: n.paths } : {}),
       });
     }
-    for (const e of edges) {
-      if (e.source === e.target || !graph.hasNode(e.source) || !graph.hasNode(e.target)) continue;
-      if (graph.hasEdge(e.source, e.target)) {
-        // one edge per pair is drawn: it carries the paths of the others
-        if (e.paths?.length) mergePaths(graph.edge(e.source, e.target)!, e.paths);
-        continue;
-      }
-      graph.addEdgeWithKey(e.key, e.source, e.target, {
-        size: e.size ?? 1,
-        weight: e.size ?? 1,
-        ...(e.color ? { color: e.color } : {}),
-        ...(e.paths?.length ? { paths: e.paths } : {}),
-      });
-    }
-    countPaths();
-    renderer.setSetting('defaultEdgeType', edgeType());
+    syncEdges(graph, renderer);
     renderer.setSetting('hideEdgesOnMove', edges.length > 50000);
     renderer.setSetting('stagePadding', stagePadding());
     allLabels = nodes.length <= ALL_LABELS;
@@ -917,28 +921,7 @@
         fixed: !bulk,
       });
     }
-    const wantE = new Set(edges.map((e) => e.key));
-    g.forEachEdge((k) => {
-      if (!wantE.has(k)) g.dropEdge(k);
-      else g.removeEdgeAttribute(k, 'paths');
-    });
-    // the drawn edges first, then the paths of the other edges of the same pair, so that
-    // the one drawn edge of a pair carries the paths of all of them in any order
-    const merge: LEdge[] = [];
-    for (const e of edges) {
-      if (e.source === e.target || !g.hasNode(e.source) || !g.hasNode(e.target)) continue;
-      const a = {
-        size: e.size ?? 1,
-        weight: e.size ?? 1,
-        ...(e.paths?.length ? { paths: e.paths } : {}),
-        ...(e.color ? { color: e.color } : {}),
-      };
-      if (g.hasEdge(e.key)) g.mergeEdgeAttributes(e.key, a);
-      else if (!g.hasEdge(e.source, e.target)) g.addEdgeWithKey(e.key, e.source, e.target, a);
-      else if (e.paths?.length) merge.push(e);
-    }
-    for (const e of merge) mergePaths(g.edge(e.source, e.target)!, e.paths!);
-    countPaths();
+    syncEdges(g, renderer);
     setFocusSet();
     renderer.refresh();
     // the picture was laid out already and holds still, so a short run settles the new nodes

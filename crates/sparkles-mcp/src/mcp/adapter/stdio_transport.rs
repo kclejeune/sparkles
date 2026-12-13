@@ -4,14 +4,13 @@ use super::Adapter;
 #[cfg(any(test, feature = "failpoints", not(unix)))]
 use super::stdio_commit::GenericAsyncWrite;
 use super::stdio_commit::{
-    EnqueueRaw, InFlightCheck, ObservedCommitAttempt, STDIO_EOF_DRAIN_TIMEOUT, StdioWrite,
-    StdioWritePayload,
+    EnqueueRaw, InFlightCheck, ObservedCommitAttempt, StdioWrite, StdioWritePayload,
 };
 use super::stdio_writer::{StdioWriterGuard, StdioWriterHandle};
 #[cfg(unix)]
 use super::unix_stdout;
-use crate::mcp::McpServer;
 use crate::mcp::retained::ResponseSlot;
+use crate::mcp::{McpServer, STDIO_EOF_DRAIN_TIMEOUT};
 use rmcp::model::{
     ClientJsonRpcMessage, ClientNotification, GetExtensions, RequestId, ServerJsonRpcMessage,
 };

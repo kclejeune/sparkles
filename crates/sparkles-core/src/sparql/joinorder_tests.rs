@@ -305,3 +305,156 @@ fn groups_sharing_more_than_128_variables_plan_greedily() {
     assert!(!got.is_empty(), "{q}");
     assert_eq!(got, reference(|| answer(&snap, &q, Optimizations::ALL)));
 }
+
+#[test]
+fn path_bridges_and_bounded_sources_avoid_unrelated_products() {
+    use super::opt_tests::{has_desc, has_op, load, solutions};
+    use std::fmt::Write;
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::from(
+        "@prefix ex: <http://ex.org/> .
+        ex:src ex:knows ex:a, ex:b, ex:src .
+        ex:a ex:knows ex:b, ex:c .
+        ex:b ex:knows ex:c, ex:a .
+        ex:c ex:knows ex:src, ex:c ; ex:city ex:x .
+        ex:x ex:country ex:y . ex:y ex:name 'here' .
+        ex:t ex:name 'tag' . ex:article ex:creator ex:c ; ex:tag ex:t .
+        ex:m0 ex:reply ex:m1 . ex:m1 ex:reply ex:m0 .
+        ex:l0 ex:comment ex:m0 .",
+    );
+    for i in 0..64 {
+        writeln!(
+            data,
+            "ex:f{i} ex:post ex:m{i} ; ex:mod ex:u{i} .
+            ex:u{i} ex:city ex:x ; ex:likes ex:l{i} .
+            ex:m{i} ex:tag ex:t ; ex:creator ex:u{i} .
+            ex:l{i} ex:postLink ex:m{i} .
+            ex:u{i} ex:knows ex:u{}, ex:u{}, ex:u{} .",
+            (i + 1) % 64,
+            (i + 2) % 64,
+            (i + 3) % 64
+        )
+        .unwrap();
+    }
+    load(&store, &data, RdfFormat::Turtle);
+    store.compact().unwrap();
+    let snap = store.snapshot();
+    let off = Optimizations {
+        batched_paths: false,
+        ..Optimizations::ALL
+    };
+    let queries = [
+        (
+            "BI03",
+            "SELECT ?forum (COUNT(DISTINCT ?msg) AS ?n) WHERE {
+            ?forum ex:post ?post ; ex:mod ?mod . ?mod ex:city/ex:country ?country .
+            ?country ex:name 'here' . ?msg ex:reply* ?post . ?msg ex:tag ?tag . ?tag ex:name 'tag'
+        } GROUP BY ?forum",
+        ),
+        (
+            "BI06",
+            "SELECT ?person (COUNT(DISTINCT ?liker) AS ?n) WHERE {
+            ?tag ex:name 'tag' . ?msg ex:tag ?tag ; ex:creator ?person .
+            ?liker ex:likes ?like . ?like ex:postLink|ex:comment ?msg
+        } GROUP BY ?person",
+        ),
+        (
+            "BI10",
+            "SELECT ?expert ?name (COUNT(DISTINCT ?msg) AS ?n) WHERE {
+            VALUES ?src { ex:src }
+            ?src (ex:knows/ex:knows|ex:knows/ex:knows/ex:knows) ?expert .
+            FILTER(?src != ?expert)
+            ?expert ex:city/ex:country ?country . ?country ex:name 'here' .
+            ?msg ex:creator ?expert ; ex:tag ?tag . ?tag ex:name ?name
+        } GROUP BY ?expert ?name",
+        ),
+        (
+            "IC1",
+            "SELECT ?dst ?distance WHERE {
+            VALUES ?src { ex:src }
+            { SELECT ?src ?dst (MIN(?d) AS ?distance) WHERE {
+                { ?src ex:knows ?dst BIND(1 AS ?d) } UNION
+                { ?src ex:knows/ex:knows ?dst BIND(2 AS ?d) } UNION
+                { ?src ex:knows/ex:knows/ex:knows ?dst BIND(3 AS ?d) }
+                FILTER(?src != ?dst)
+            } GROUP BY ?src ?dst }
+        }",
+        ),
+    ];
+    for (name, body) in queries {
+        let text = format!("{PREFIXES}{body}");
+        let opts = QueryOptions {
+            no_cache: true,
+            max_rows: Some(320),
+            ..Default::default()
+        };
+        let generic = QueryOptions {
+            optimizations: Some(off),
+            ..opts.clone()
+        };
+        let expected = answer(&snap, body, off);
+        assert!(!expected.is_empty());
+        assert!(
+            matches!(query(snap.clone(), &text, &generic), Err(crate::Error::BudgetExceeded(b))
+            if b.kind == crate::BudgetKind::Rows),
+            "{name} control must exceed the cap"
+        );
+        let got = query(snap.clone(), &text, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(solutions(&got), expected, "{name}");
+        assert!(
+            !has_desc(got.plan(), "cross product"),
+            "{name}: {:#?}",
+            got.plan()
+        );
+        if name != "BI03" {
+            assert!(has_op(got.plan(), "Union"), "{name}");
+        }
+        let mut cursor = select_cursor(
+            snap.clone(),
+            &text,
+            &opts,
+            &CursorOptions {
+                batch_rows: 11,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                rows.push(
+                    batch
+                        .row(i)
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .map(|v| v.as_ref().map_or("UNDEF".to_string(), ToString::to_string))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        rows.sort();
+        assert_eq!(rows, expected, "{name} cursor");
+    }
+    // Preserve alternative overlap, repeated walks, and once-only VALUES
+    // multiplicity. Open sources and a hidden subselect key must not be bound.
+    for body in [
+        "SELECT ?msg ?like WHERE { ?liker ex:likes ?like . ?like ex:postLink|ex:comment ?msg . ?msg ex:tag ?tag }",
+        "SELECT ?dst (COUNT(*) AS ?ways) WHERE { VALUES ?src { ex:src ex:src }
+            ?src (ex:knows/ex:knows|ex:knows/ex:knows/ex:knows) ?dst } GROUP BY ?dst",
+        "SELECT ?dst (COUNT(DISTINCT ?other) AS ?n) WHERE { VALUES ?src { ex:src ex:src }
+            ?src (ex:knows|ex:knows/ex:knows) ?dst . ?src (ex:knows|ex:knows/ex:knows) ?other
+            FILTER(?dst != ?other) } GROUP BY ?dst",
+        "SELECT ?src ?dst WHERE { VALUES ?src { ex:src UNDEF } ?src (ex:knows|ex:knows/ex:knows) ?dst }",
+        "SELECT ?src ?dst WHERE { VALUES ?src { ex:src } { SELECT DISTINCT ?dst WHERE {
+            { ?src ex:knows ?dst } UNION { ?src ex:knows/ex:knows ?dst } } } }",
+        "SELECT ?s ?o WHERE { ?s ex:tag ex:t . ?o ex:tag ex:t . ?s ^ex:reply* ?o . ?s ex:reply* ?o }",
+    ] {
+        assert_eq!(
+            answer(&snap, body, Optimizations::ALL),
+            answer(&snap, body, off),
+            "{body}"
+        );
+    }
+}

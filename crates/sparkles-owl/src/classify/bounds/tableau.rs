@@ -1528,6 +1528,7 @@ impl Kb {
     ) -> Result<Option<()>, Error> {
         // the names and datatype definitions
         let mut supported = true;
+        let mut visited = 0usize;
         let mut def_map: FxHashMap<Datatype, Arc<DataRange>> = FxHashMap::default();
         let is_top_sub = |ax: &K| {
             matches!(
@@ -1552,8 +1553,11 @@ impl Kb {
                     .need(size_of::<Datatype>() + size_of::<Arc<DataRange>>() + 64, s)?;
                 def_map.insert(dt.clone(), Arc::new(range.clone()));
             }
-            let mut failed = None;
             visit_axiom_entities(ax, &mut |e| {
+                if visited.is_multiple_of(32) {
+                    poll(s.limits)?;
+                }
+                visited += 1;
                 match e {
                     EntityRef::Class(c) => {
                         if !matches!(
@@ -1561,12 +1565,8 @@ impl Kb {
                             crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
                         ) && !self.atom_of.contains_key(c)
                         {
-                            if let Err(e) = self
-                                .mem
-                                .need(4 * (size_of::<Class>() + size_of::<Vec<u32>>() + 16), s)
-                            {
-                                failed.get_or_insert(e);
-                            }
+                            self.mem
+                                .need(4 * (size_of::<Class>() + size_of::<Vec<u32>>() + 16), s)?;
                             self.atom_of.insert(c.clone(), self.atoms.len() as u32);
                             self.atoms.push(c.clone());
                         }
@@ -1579,12 +1579,10 @@ impl Kb {
                         ) {
                             supported = false;
                         } else if !self.properties.contains_key(p) {
-                            if let Err(e) = self.mem.need(
+                            self.mem.need(
                                 4 * size_of::<ObjectProperty>() + 16 * size_of::<Vec<u32>>(),
                                 s,
-                            ) {
-                                failed.get_or_insert(e);
-                            }
+                            )?;
                             let at = self.properties.len() as u32;
                             self.properties.insert(p.clone(), at);
                         }
@@ -1597,30 +1595,23 @@ impl Kb {
                         ) {
                             supported = false;
                         } else if !self.data_properties.contains_key(p) {
-                            if let Err(e) = self
-                                .mem
-                                .need(4 * size_of::<DataProperty>() + 8 * size_of::<DataProp>(), s)
-                            {
-                                failed.get_or_insert(e);
-                            }
+                            self.mem.need(
+                                4 * size_of::<DataProperty>() + 8 * size_of::<DataProp>(),
+                                s,
+                            )?;
                             let at = self.data_properties.len();
                             self.data_properties.insert(p.clone(), at);
                         }
                     }
                     EntityRef::NamedIndividual(n) => {
                         let ind = Individual::Named(n.clone());
-                        if let Err(e) = self.register_ind(&ind, s) {
-                            failed.get_or_insert(e);
-                        }
+                        self.register_ind(&ind, s)?;
                     }
                     EntityRef::AnonymousIndividual => {}
                     _ => {}
                 }
                 Ok::<(), Error>(())
             })?;
-            if let Some(e) = failed {
-                return Err(e);
-            }
             if !supported {
                 return Ok(None);
             }
@@ -2368,7 +2359,7 @@ impl Kb {
             let next = polls.get() + 1;
             polls.set(next);
             if next.is_multiple_of(32) {
-                s.spend_and_poll(32)
+                s.spend_with_poll_interval(32, 32)
             } else {
                 Ok(true)
             }
@@ -10853,6 +10844,29 @@ impl Drop for OwnedAxioms<'_> {
     }
 }
 
+// Stable, interruptible intersection of the unprocessed suffix with a model.
+// Keep the prefix in place so consuming one candidate never shifts a whole row.
+fn filter_candidates(
+    open: &mut Vec<u32>,
+    start: usize,
+    mut keep: impl FnMut(u32) -> bool,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    let mut write = start;
+    for read in start..open.len() {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(false);
+        }
+        let d = open[read];
+        if keep(d) {
+            open[write] = d;
+            write += 1;
+        }
+    }
+    open.truncate(write);
+    Ok(true)
+}
+
 fn rows_of(
     kb: &mut Kb,
     seed: &[&Class],
@@ -10862,6 +10876,7 @@ fn rows_of(
     candidates: Option<&[Option<Vec<u32>>]>,
     s: &Scratch<'_>,
 ) -> Result<Option<(Vec<K>, usize)>, Error> {
+    poll(s.limits)?;
     let mut out = OwnedAxioms {
         meter: s.meter,
         axioms: Vec::new(),
@@ -10877,12 +10892,16 @@ fn rows_of(
     };
     let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
     for class in &kb.atoms {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
         node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
     }
     let mut cache_guard = CacheGuard {
         meter: s.meter,
         cache: ModelCache::new(),
     };
+    let mut held = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
     let mut open: Vec<u32> = Vec::new();
     let mut proved: Vec<u32> = Vec::new();
@@ -10891,6 +10910,9 @@ fn rows_of(
         .into_iter()
         .chain(seed.iter().map(|&class| Some(class)))
     {
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
         let (me, mine, below) = match subject {
             None => (None, rows.top, thing()),
             Some(class) => {
@@ -10920,19 +10942,27 @@ fn rows_of(
             // An upper bound left this class satisfiable, and every possible superclass
             // outside `low_rows` lies in `extras`.
             for (d, &dn) in node_of.iter().enumerate() {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 let d = d as u32;
                 if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
                 {
-                    open.push(d);
+                    held.push_vec(&mut open, d, s)?;
                 }
             }
-            // Refute against already-harvested models
+            // Refute against already-harvested models.
             for label in &cache_guard.cache.labels {
-                if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
-                    open.retain(|d| label.binary_search(d).is_ok());
-                    if open.is_empty() {
-                        break;
-                    }
+                if open.is_empty() {
+                    break;
+                }
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
+                if me.is_none_or(|a| label.binary_search(&a).is_ok())
+                    && !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
+                {
+                    return Ok(None);
                 }
             }
             if open.is_empty() {
@@ -10962,22 +10992,43 @@ fn rows_of(
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
-                open.retain(|d| atoms.binary_search(d).is_ok());
+                if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
+                    return Ok(None);
+                }
             }
         } else {
+            let mut seed_from = |source: &[u32], open: &mut Vec<u32>| -> Result<bool, Error> {
+                for &d in source {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(false);
+                    }
+                    if Some(d) != me && !known(d) {
+                        held.push_vec(open, d, s)?;
+                    }
+                }
+                Ok(true)
+            };
             let mut seen_sat = false;
             for label in &cache_guard.cache.labels {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
                     if !seen_sat {
                         seen_sat = true;
-                        open.extend(
-                            label
-                                .iter()
-                                .copied()
-                                .filter(|&d| Some(d) != me && !known(d)),
-                        );
-                    } else {
-                        open.retain(|d| label.binary_search(d).is_ok());
+                        if !seed_from(label, &mut open)? {
+                            return Ok(None);
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
+                    }
+                    if open.is_empty() {
+                        break;
                     }
                 }
             }
@@ -11004,23 +11055,26 @@ fn rows_of(
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
-                open.extend(
-                    atoms
-                        .iter()
-                        .copied()
-                        .filter(|&d| Some(d) != me && !known(d)),
-                );
+                if !seed_from(&atoms, &mut open)? {
+                    return Ok(None);
+                }
             }
         }
         proved.clear();
-        while let Some(&d) = open.first() {
-            let follows = proved.iter().any(|&p| {
+        let mut next = 0;
+        'candidate: while let Some(&d) = open.get(next) {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(None);
+            }
+            next += 1;
+            for &p in &proved {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 let (n, m) = (node_of[p as usize], node_of[d as usize]);
-                n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
-            });
-            if follows {
-                open.remove(0);
-                continue;
+                if n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m) {
+                    continue 'candidate;
+                }
             }
             root.truncate(usize::from(me.is_some()));
             root.push(kb.intern(Con::Not(d), s)?);
@@ -11040,15 +11094,20 @@ fn rows_of(
                 return Ok(None);
             };
             if sat {
-                open.retain(|c| atoms.binary_search(c).is_ok());
-                open.retain(|&c| c != d);
+                if !filter_candidates(
+                    &mut open,
+                    next,
+                    |c| c != d && atoms.binary_search(&c).is_ok(),
+                    s,
+                )? {
+                    return Ok(None);
+                }
             } else {
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
                 )?;
-                proved.push(d);
-                open.remove(0);
+                held.push_vec(&mut proved, d, s)?;
             }
         }
     }
@@ -12034,6 +12093,8 @@ pub(super) fn settle_batch(
         let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
             Ok(()) => {
                 combined.extend(refs.iter().copied().chain(subs.iter()));
+                #[cfg(test)]
+                tests::BATCH_STAGE.set("reader");
                 Kb::read(&combined, s)
             }
             Err(e) => Err(e),
@@ -12479,6 +12540,8 @@ fn batch_of(
         .iter()
         .map(|(x, cands)| (Some(*x), cands.as_slice()));
     for (subj_opt, cands) in top_iter.chain(class_iter) {
+        #[cfg(test)]
+        tests::BATCH_STAGE.set("class pair");
         poll(s.limits)?;
         if *work == 0 {
             complete = false;

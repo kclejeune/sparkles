@@ -116,9 +116,10 @@ const GRAPHS: &[(&str, &str)] = &[
         "construct",
         "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(!isLiteral(?o) || STRLEN(STR(?o)) < 100) }",
     ),
+    // Keep the fixture's subject order, including the first row seen by cursor send limits.
     (
         "construct-mixed",
-        "CONSTRUCT { ?s ?p ?o . GRAPH ?g { ?s <urn:ex:in> ?o } } WHERE { GRAPH ?g { ?s ?p ?o } }",
+        "CONSTRUCT { ?s ?p ?o . GRAPH ?g { ?s <urn:ex:in> ?o } } WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?s",
     ),
     (
         "construct-none",

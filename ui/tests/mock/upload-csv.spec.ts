@@ -53,7 +53,7 @@ test('a CSV upload sends its base IRI, key column and mapping', async ({ page })
   const url = new URL(req.url());
   expect(url.searchParams.get('base')).toBe('http://example.org/people/');
   expect(url.searchParams.get('key')).toBe('id');
-  await expect(page.getByText(/2 rows from 1 table/)).toBeVisible();
+  await expect(panel.getByRole('status')).toContainText('2 rows from 1 table');
 
   // the rows are in the dataset under the base IRI
   const ask = 'ASK { <http://example.org/people/7> <http://example.org/people/name> "Ann" }';
@@ -61,4 +61,61 @@ test('a CSV upload sends its base IRI, key column and mapping', async ({ page })
     headers: { Accept: 'application/sparql-results+json' },
   });
   expect((await r.json()).boolean).toBe(true);
+});
+
+test('the CSV base IRI survives reload for its principal and dataset', async ({ page }) => {
+  let user = 'sam';
+  let csrfToken = 'first-session';
+  await page.route('**/$/auth/config', (route) =>
+    route.fulfill({ json: { enabled: true, methods: ['password'] } }),
+  );
+  await page.route('**/$/whoami', (route) =>
+    route.fulfill({
+      json: {
+        authEnabled: true,
+        principal: { kind: 'user', name: user },
+        method: 'session',
+        csrfToken,
+        server: [],
+        datasets: { scratch: 'write', foaf: 'write' },
+        canMintTokens: false,
+        logout: true,
+      },
+    }),
+  );
+  const panel = page.locator('section.panel', {
+    has: page.getByRole('heading', { name: 'Upload data' }),
+  });
+  const base = panel.getByRole('textbox', { name: /Base IRI/ });
+  const selectCSV = () =>
+    panel.locator('input[type=file][multiple]').setInputFiles({
+      name: 'people.csv',
+      mimeType: 'text/csv',
+      buffer: Buffer.from(PEOPLE),
+    });
+
+  await page.goto('/ui/datasets/scratch');
+  await selectCSV();
+  await base.fill('urn:sam:upload:');
+  await panel.getByRole('button', { name: 'Upload 1 file', exact: true }).click();
+  await expect(panel.getByRole('status')).toContainText('Uploaded 1 file');
+  csrfToken = 'replacement-session';
+  await page.reload();
+  await selectCSV();
+  await expect(base).toHaveValue('urn:sam:upload:');
+
+  await page.goto('/ui/datasets/foaf');
+  await selectCSV();
+  await expect(base).toHaveValue('');
+  user = 'pat';
+  csrfToken = 'pat-session';
+  await page.goto('/ui/datasets/scratch');
+  await selectCSV();
+  await expect(base).toHaveValue('');
+
+  user = 'sam';
+  csrfToken = 'third-session';
+  await page.reload();
+  await selectCSV();
+  await expect(base).toHaveValue('urn:sam:upload:');
 });

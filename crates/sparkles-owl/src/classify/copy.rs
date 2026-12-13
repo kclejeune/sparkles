@@ -14,12 +14,21 @@ pub fn copy_axiom_checked<E>(
     axiom: &AxiomKind,
     mut admit: impl FnMut(usize) -> Result<(), E>,
 ) -> Result<AxiomKind, E> {
-    Copier {
-        admit: &mut admit,
-        copy_remaining: TEXT_POLL_BYTES,
-        comparison_steps: 0,
-    }
-    .axiom(axiom)
+    Copier::new(&mut admit).axiom(axiom)
+}
+
+pub(super) fn copy_range_checked<E>(
+    range: &DataRange,
+    mut admit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<DataRange, E> {
+    Copier::new(&mut admit).range(range)
+}
+
+pub(super) fn copy_class_checked<E>(
+    class: &ClassExpression,
+    mut admit: impl FnMut(usize) -> Result<(), E>,
+) -> Result<ClassExpression, E> {
+    Copier::new(&mut admit).class(class)
 }
 
 const TEXT_POLL_BYTES: usize = 64 * 1024;
@@ -30,7 +39,15 @@ struct Copier<'a, E> {
     comparison_steps: usize,
 }
 
-impl<E> Copier<'_, E> {
+impl<'a, E> Copier<'a, E> {
+    fn new(admit: &'a mut dyn FnMut(usize) -> Result<(), E>) -> Self {
+        Self {
+            admit,
+            copy_remaining: TEXT_POLL_BYTES,
+            comparison_steps: 0,
+        }
+    }
+
     fn text(&mut self, value: &str) -> Result<String, E> {
         (self.admit)(value.len())?;
         let mut out = String::with_capacity(value.len());

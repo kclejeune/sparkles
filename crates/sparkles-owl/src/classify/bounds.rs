@@ -129,22 +129,30 @@ struct Scratch<'a> {
 impl Scratch<'_> {
     /// Charges entries read, polls, and says whether the call is still within its bound.
     fn spend(&self, n: usize) -> Result<bool, Error> {
+        self.spend_with_poll_interval(n, RANGE_POLL_STEP)
+    }
+
+    /// Charge even a block that took the caller over budget. Poll at each crossed interval.
+    fn spend_with_poll_interval(&self, n: usize, interval: usize) -> Result<bool, Error> {
         let before = self.work.get();
         let now = before.saturating_add(n);
         self.work.set(now);
-        if before / RANGE_POLL_STEP != now / RANGE_POLL_STEP {
+        if before / interval != now / interval {
             poll(self.limits)?;
         }
         Ok(now <= ROW_WORK)
     }
 
-    /// Charges entries read, polls cancellation directly, and says whether the call is still
-    /// within its bound.
+    /// Reserve work before a scan. A refused scan reads nothing and leaves the
+    /// remaining budget available to the final guard. Always poll on refusal.
     fn spend_and_poll(&self, n: usize) -> Result<bool, Error> {
         poll(self.limits)?;
         let now = self.work.get().saturating_add(n);
+        if now > ROW_WORK {
+            return Ok(false);
+        }
         self.work.set(now);
-        Ok(now <= ROW_WORK)
+        Ok(true)
     }
 
     fn grow(&self, bytes: usize) -> Result<(), Error> {
@@ -4734,6 +4742,11 @@ fn classify_inner(
             Ok(cap.count > before)
         };
 
+    const FULL_TABLEAU_CAP: usize = 3500;
+    const SMALL_OPEN: usize = 64;
+    let large_ontology = rows.len() > FULL_TABLEAU_CAP;
+    let max_batch_module: usize = if rows.len() <= 200_000 { 32_768 } else { 8_192 };
+
     // The rows that a run of Tier D on the module of the classes left gives them, or
     // `None` when the module does not settle them.
     let settle = |open: &[u32],
@@ -4744,10 +4757,15 @@ fn classify_inner(
                   tableau: &mut usize|
      -> Result<Option<Rows>, Error> {
         // whether the row of `owl:Thing` is open, which no class of the seed stands for
-        let top_open = open.contains(&low_rows.top);
+        let wide = large_ontology && open.len() > SMALL_OPEN;
+        let mut top_open = false;
         let mut seed: Vec<&Class> = Vec::new();
         for &x in open {
+            top_open |= x == low_rows.top;
             for c in &low_tax.node(x as usize).classes {
+                if wide && !s.spend(1)? {
+                    return Ok(None);
+                }
                 if !matches!(
                     c.as_str(),
                     crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
@@ -4767,9 +4785,11 @@ fn classify_inner(
                     poll(limits)?;
                 }
                 if let Some((class, members)) = enumerated(ax) {
-                    let half = K::SubClassOf(class.clone(), members.clone());
-                    s.grow(dl_reduce::axiom_retained_heap_bytes(&half))?;
-                    s.push(&mut halves, half)?;
+                    let mut tick = |_: usize| poll(limits);
+                    let bytes = dl_reduce::ce_retained_bytes_poll(class, &mut tick)?
+                        .saturating_add(dl_reduce::ce_retained_bytes_poll(members, &mut tick)?);
+                    s.grow(bytes)?;
+                    s.push(&mut halves, K::SubClassOf(class.clone(), members.clone()))?;
                 }
             }
             let mut terminology: Vec<&K> = Vec::new();
@@ -4954,6 +4974,9 @@ fn classify_inner(
         let Some(module) = module else {
             return Ok(None);
         };
+        if wide && module.len() > max_batch_module {
+            return Ok(None);
+        }
         *settled = seed.len();
         // Try the SROIQ(D) tableau directly on small/medium modules before running Tier D
         // saturation on the module, avoiding doomed Tier D conclusion/memory blowups while
@@ -5175,7 +5198,6 @@ fn classify_inner(
             work: Cell::new(0),
         };
         let res = (|| -> Result<Option<Rows>, Error> {
-            let max_batch_module: usize = if rows.len() <= 200_000 { 32_768 } else { 8_192 };
             const SINGLETON_MODULE_CAP: usize = 65_536;
             const UNSAT_BATCH_SIZE: usize = 32;
             const BACKUP_BATCH_SIZE: usize = 16;
@@ -6021,8 +6043,6 @@ fn classify_inner(
     // The rounds of guarded bounds, each made once: while no bound is consistent or
     // the bounds leave the types of an individual apart, and once more for the classes
     // that a module does not settle.
-    const FULL_TABLEAU_CAP: usize = 3500;
-    let large_ontology = rows.len() > FULL_TABLEAU_CAP;
     let rounds = if large_ontology {
         [(0u8, false), (1u8, true), (2u8, true)]
     } else {
@@ -6031,6 +6051,7 @@ fn classify_inner(
     let mut round = 0;
     let mut generators = Rows::default();
     let mut last_batched_work: Option<(usize, usize, usize, usize)> = None;
+    let mut tried_wide_terminology = false;
     loop {
         // Early handoff on large ontologies: once consistency is proved (`cap.count > 0`)
         // and the remaining open obligations are already small, settle them directly via
@@ -6200,7 +6221,7 @@ fn classify_inner(
         // First try the existing terminology / single-module settlement when small, then
         // batched signature-preserving star/bottom modules on large ontologies or after
         // guarded rounds are exhausted.
-        if (!large_ontology || open.len() <= 64)
+        if (!large_ontology || open.len() <= SMALL_OPEN)
             && let Some(rows) = settle(
                 &open,
                 &cap,
@@ -6234,6 +6255,42 @@ fn classify_inner(
         }
         effort.settled = 0;
         effort.tableau = 0;
+        // A batch can decline even when one bottom module of the terminology
+        // settles every open class. Consistency and all individual types are
+        // settled here. Retry once, without a full-ontology fallback or any
+        // partial batch answers, while the folded bounds are still live.
+        if large_ontology && open.len() > SMALL_OPEN && plain_roles && !tried_wide_terminology {
+            tried_wide_terminology = true;
+            if s.spend_and_poll(rows.len().saturating_mul(2))? {
+                let mark = meter.mark();
+                let result = settle(
+                    &open,
+                    &cap,
+                    false,
+                    &mut effort.runs,
+                    &mut effort.settled,
+                    &mut effort.tableau,
+                );
+                let kept = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.as_ref())
+                    .map_or(0, Rows::bytes);
+                meter.settle(mark, 0, kept);
+                match result {
+                    Ok(Some(rows)) => {
+                        meter.free(vec_bytes(&open));
+                        generators = rows;
+                        break;
+                    }
+                    Ok(None) | Err(Error::Memory { .. }) => {
+                        effort.settled = 0;
+                        effort.tableau = 0;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let before = open.len();
         meter.free(vec_bytes(&open));
         drop(open);

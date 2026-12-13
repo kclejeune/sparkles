@@ -11,9 +11,12 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
   body: JSON.stringify(body),
 });
 
-export const authConfig = () => json<AuthConfig>('/$/auth/config', { cache: 'no-store' });
+// These reads implement the 401 hook. A refusal here is the reload's own error.
+const callerRead = { cache: 'no-store', onUnauthorized: () => {} } as const;
 
-export const whoami = () => json<Whoami>('/$/whoami', { cache: 'no-store' });
+export const authConfig = () => json<AuthConfig>('/$/auth/config', callerRead);
+
+export const whoami = () => json<Whoami>('/$/whoami', callerRead);
 
 /** Password or token sign-in: the server answers with a session cookie. */
 export async function login(body: { user: string; password: string } | { token: string }) {

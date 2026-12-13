@@ -93,6 +93,8 @@ configuration conversion, read-only GraphQL, versioned stored queries, a DCAT 3
 and an OLS4 REST subset. [Access controls](server/README.md#access-control-and-security)
 enforce dataset, graph, branch, endpoint and triple grants across Basic, OIDC, API-token,
 trusted-proxy and TLS authentication.
+[Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) can require the
+selected branch and head to match at publication.
 
 ### AI and agents
 

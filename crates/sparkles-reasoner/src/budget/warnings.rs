@@ -107,6 +107,12 @@ impl WorkingWarnings {
         Ok(())
     }
 
+    pub fn truncate(&mut self, len: usize) {
+        let bytes = self.values[len..].iter().map(String::capacity).sum();
+        self.values.truncate(len);
+        self.held.shrink(bytes);
+    }
+
     /// The existing public report surface is migrated separately in675 phase3.
     /// This explicit boundary is never evidence of retained-output enforcement.
     pub fn into_legacy_report(self) -> Vec<String> {

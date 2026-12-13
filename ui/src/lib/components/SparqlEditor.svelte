@@ -44,7 +44,7 @@
     docId: string;
     value: string;
     onchange: (value: string) => void;
-    onrun: () => void;
+    onrun: (event: KeyboardEvent) => void;
     /** Format the document (Shift+Alt+F). */
     onformat?: () => void;
     completion: CompletionData;
@@ -139,9 +139,20 @@
 
   function extensions(): Extension {
     return [
+      // A keymap command loses the event, including its repeat and IME flags.
+      // Handle the chord before CodeMirror's default Mod-Enter inserts a blank line.
+      Prec.highest(
+        EditorView.domEventHandlers({
+          keydown(e, view) {
+            if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey)
+              return false;
+            if (view.hasFocus && !view.composing && e.target === view.contentDOM) onrun(e);
+            return true;
+          },
+        }),
+      ),
       Prec.highest(
         keymap.of([
-          { key: 'Mod-Enter', run: () => (onrun(), true), preventDefault: true },
           // VS Code's binding (Mod-Shift-f is left alone: Firefox and some IMEs use it)
           {
             key: 'Shift-Alt-f',

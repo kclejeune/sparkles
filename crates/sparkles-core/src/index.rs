@@ -2708,6 +2708,24 @@ impl PermIndex {
             let m = &self.blocks[b];
             let mask = columns(b);
             let whole = m.first >= *lo_key && m.last <= *hi_key;
+            if C::ACCOUNTS {
+                // Use only nonblocking cache operations. Bound each decode before
+                // allocation and keep the admitted block alive through the visitor.
+                let (start, end) = self.bounded_parts(b, lo_key, hi_key);
+                for part in start..end {
+                    let segment = self.segs.as_ref().map(|_| part);
+                    let block = self.read_part_with(cache, b, segment, mask, control, 0)?;
+                    let (s, e) = if whole {
+                        (0, block.len())
+                    } else {
+                        block.key_range(lo_key, hi_key)
+                    };
+                    if s < e && !f(&block, s, e)? {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
             if !whole && let Some(span) = self.read_span(cache, b, lo_key, hi_key, mask) {
                 // a few rows of the block: the segments that can hold them, one by one
                 if !self
@@ -3040,6 +3058,18 @@ impl PermIndex {
         Ok(found)
     }
 
+    /// A bounded scan visits independent frames, even for a dense block.
+    /// An unsegmented column has just one frame.
+    fn bounded_parts(&self, b: usize, lo: &Key, hi: &Key) -> (usize, usize) {
+        self.segs.as_ref().map_or((0, 1), |directory| {
+            let n = directory.count(b);
+            (
+                partition(n, |s| directory.first_key(b, s) <= *lo).saturating_sub(1),
+                partition(n, |s| directory.first_key(b, s) <= *hi).max(1),
+            )
+        })
+    }
+
     /// A permission preparation reads one admitted segment at a time. Cache access
     /// is nonblocking; contention causes a controlled local decode, never a wait
     /// inside the shared cache. Dense-reader hints do not enlarge the segment.
@@ -3060,13 +3090,7 @@ impl PermIndex {
             if SKIP_FIRST && skip_through(block_last) {
                 continue;
             }
-            let (s0, s1) = self.segs.as_ref().map_or((0, 1), |directory| {
-                let n = directory.count(b);
-                (
-                    partition(n, |s| directory.first_key(b, s) <= *lo).saturating_sub(1),
-                    partition(n, |s| directory.first_key(b, s) <= *hi).max(1),
-                )
-            });
+            let (s0, s1) = self.bounded_parts(b, lo, hi);
             for part in s0..s1 {
                 if SKIP_FIRST {
                     preparation.check()?;
@@ -3145,29 +3169,49 @@ impl PermIndex {
         let segment = self.segs.as_ref().map(|directory| {
             partition(directory.count(b), |s| directory.first_key(b, s) <= *key).saturating_sub(1)
         });
+        let block = self.read_part_with(cache, b, segment, ALL_COLS, limit, held)?;
+        let (start, end) = block.prefix_range(key);
+        Ok(start < end)
+    }
+
+    /// A bounded range scan and a bounded point probe share the same local
+    /// decoder. The caller keeps this part's allowance separate from any
+    /// nested work until the block drops.
+    fn read_part_with<C: crate::budgeted::Control>(
+        &self,
+        cache: &BlockCache,
+        b: usize,
+        segment: Option<usize>,
+        mask: ColMask,
+        limit: &C,
+        held: u64,
+    ) -> Result<Block> {
         let rows = segment.map_or(self.blocks[b].rows as usize, |s| {
             let (start, end) = self.segment_rows(b, s);
             end - start
         });
-        // Four output columns, old+replacement varint scratch and reference-count
+        // Selected output columns, old+replacement varint scratch and reference-count
         // headers. This is admitted before touching any cache/decode allocation.
         let workspace = (rows as u64)
-            .saturating_mul(4 * 8 + 2 * 10)
+            .saturating_mul(u64::from((mask & ALL_COLS).count_ones()) * 8 + 2 * 10)
             .saturating_add(1024);
         limit.check(held.saturating_add(workspace))?;
         let mut scratch = Vec::new();
         let mut columns = std::array::from_fn(|_| empty_col());
         for (column, output) in columns.iter_mut().enumerate() {
+            if mask & (1 << column) == 0 {
+                continue;
+            }
             limit.check(held.saturating_add(workspace))?;
             let part = segment.map_or(WHOLE, |s| s as u32 + 1);
             let cache_key = cache.key(self, b, column, part);
-            if let Some(cached) = cache.cache.get(&cache_key) {
+            if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
                 *output = cached;
                 continue;
             }
             if let Some(s) = segment
-                && let Some(whole) = cache.cache.get(&cache.key(self, b, column, WHOLE))
+                && let Ok(Some(whole)) = cache.cache.try_get(&cache.key(self, b, column, WHOLE))
             {
                 let (start, end) = self.segment_rows(b, s);
                 *output = Col::from(whole[start..end].to_vec());
@@ -3221,16 +3265,15 @@ impl PermIndex {
                 crate::ioacct::column_decoded(self.perm, rows, length);
             }
             if cache.fill {
-                cache.cache.insert(cache_key, output.clone());
+                let _ = cache.cache.try_insert(cache_key, output.clone());
             }
         }
         let block = Block {
             cols: columns,
             rows,
         };
-        let (start, end) = block.prefix_range(key);
         limit.check(held.saturating_add(workspace))?;
-        Ok(start < end)
+        Ok(block)
     }
 
     /// Point lookup of a full key.
@@ -3326,6 +3369,45 @@ mod tests {
         let (d2, i2) = write(false);
         assert!(i3.segmented() && !i2.segmented());
         (d3, i3, d2, i2)
+    }
+
+    #[test]
+    fn bounded_ranges_admit_each_frame_before_decoding() {
+        let options = crate::history::HistoryOptions::default();
+        let keys = run_keys();
+        let (_d3, segmented, _d2, whole) = both_layouts(&keys);
+        for (index, rows) in [(&segmented, SEG_ROWS), (&whole, BLOCK_ROWS)] {
+            let cache = BlockCache::new(8 << 20);
+            let workspace = rows as u64 * 52 + 1024;
+            let read = |held| {
+                let limit = crate::history::ReadLimit {
+                    options: &options,
+                    memory: Some(workspace + 42),
+                    held,
+                };
+                let mut next = 33;
+                let end = 3 * BLOCK_ROWS + 12;
+                index.for_each_key_range_masked_with(
+                    &cache,
+                    &keys[next],
+                    &keys[end],
+                    |_| ALL_COLS,
+                    &limit,
+                    |block, a, b| {
+                        for i in a..b {
+                            assert_eq!(block.key(i), keys[next]);
+                            next += 1;
+                        }
+                        Ok(true)
+                    },
+                )?;
+                Ok::<_, Error>(next)
+            };
+            let refused = read(43);
+            assert_eq!(cache.misses(), 0, "{refused:?}");
+            assert!(matches!(refused, Err(Error::BudgetExceeded(_))));
+            assert_eq!(read(42).unwrap(), 3 * BLOCK_ROWS + 13);
+        }
     }
 
     #[test]

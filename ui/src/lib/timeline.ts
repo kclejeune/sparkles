@@ -10,6 +10,15 @@ import { diffSummary, readable } from './history';
 /** A readable or unreadable stretch of commits, both ends included. */
 export type Range = { from: number; to: number };
 
+export type HistoryRefusal = {
+  /** The commit that could not be read, when the server names it. */
+  seq?: number;
+  /** The head through which the refusal describes availability. */
+  head?: number;
+  /** The ranges a read could see at the time of the refusal. */
+  readable?: readonly Range[];
+};
+
 /** One stop of the slider: a commit, or the head when no commit of the track is the head. */
 export type Stop = {
   seq: number;
@@ -223,17 +232,15 @@ export function goneRanges(stops: readonly Stop[]): Range[] {
 }
 
 /**
- * The track after a read answered `history-gone`: the stops outside `ranges` become
- * unreadable (`ranges` are the readable ranges of the error body). A body without ranges
- * only rules out the stop that failed.
+ * Apply a refusal through its head, preserving the catalog's flags for newer stops.
+ * A body without a head or ranges only rules out the named stop.
  */
-export function markGone(track: Track, seq: number, ranges?: readonly Range[]): Track {
-  const stops = track.stops.map((s) => ({
-    ...s,
-    readable: ranges
-      ? s.readable && (s.head || inRanges(s.seq, ranges))
-      : s.readable && s.seq !== seq,
-  }));
+export function markGone(track: Track, { seq, head, readable }: HistoryRefusal): Track {
+  const stops = track.stops.map((stop) => {
+    if (!stop.readable || stop.head || (head != null && stop.seq > head)) return stop;
+    const available = head != null && readable ? inRanges(stop.seq, readable) : stop.seq !== seq;
+    return available ? stop : { ...stop, readable: false };
+  });
   return { ...track, stops, oldestReadable: oldestReadable(stops), gone: goneRanges(stops) };
 }
 
@@ -385,6 +392,17 @@ export function zoomView(
   let from = Math.round(c - share * (next - 1));
   from = Math.min(Math.max(0, from), n - next);
   return { from, to: from + next - 1 };
+}
+
+/** Pan to the selected stop indices, widening only for a pair farther apart than the view. */
+export function revealHandles(view: View, right: number, left = right): View {
+  if (right < 0 || left < 0) return view;
+  const first = Math.min(left, right);
+  const last = Math.max(left, right);
+  if (first >= view.from && last <= view.to) return view;
+  const span = Math.max(view.to - view.from, last - first);
+  const from = Math.min(first, Math.max(view.from, last - span));
+  return { from, to: from + span };
 }
 
 /** The domain value of a stop on the chosen axis. */
@@ -583,11 +601,7 @@ export function goneTitle(track: Track, g: Range): string {
 
 // --- failed reads ------------------------------------------------------------------------------
 
-export type TimeFailure = {
-  /** The commit that could not be read, when the server names it. */
-  seq?: number;
-  /** The ranges a read can still see, from the error body. */
-  readable?: Range[];
+export type TimeFailure = HistoryRefusal & {
   title: string;
   detail?: string;
 };
@@ -619,6 +633,7 @@ export function timeFailure(e: unknown): TimeFailure | null {
   const body = err.body ?? {};
   if (err.status === 410 && (err.code === 'history-gone' || body.code === 'history-gone')) {
     const seq = typeof body.commit === 'number' ? body.commit : undefined;
+    const head = typeof body.head === 'number' ? body.head : undefined;
     const readable = asRanges(body.reconstructable);
     const oldest =
       typeof body.oldestReconstructable === 'number' ? body.oldestReconstructable : null;
@@ -629,6 +644,7 @@ export function timeFailure(e: unknown): TimeFailure | null {
         : undefined;
     return {
       seq,
+      head,
       readable,
       title:
         seq != null ? `Commit ${seq} is no longer available` : 'That commit is no longer available',

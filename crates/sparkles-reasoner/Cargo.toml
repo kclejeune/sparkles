@@ -9,6 +9,8 @@ license.workspace = true
 # The plan probe, a diagnostic that times every atom order of each rule plan
 # (`bench_plan_probe`). It perturbs the run it measures, so it is for measurements only.
 plan-probe = []
+# Deterministic fault injection for this crate's integration tests.
+failpoints = []
 
 [dependencies]
 sparkles-core.workspace = true
@@ -35,6 +37,7 @@ smallvec.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+sparkles-reasoner = { workspace = true, features = ["failpoints"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

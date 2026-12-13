@@ -8,7 +8,7 @@
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { LatestRun } from '$lib/supersede';
   import { parsePredicateList, TEXT_PREDICATES } from '$lib/textsearch';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import Icon from './Icon.svelte';
   import IndexActionBar from './IndexActionBar.svelte';
   import IndexFacts from './IndexFacts.svelte';
@@ -59,10 +59,10 @@
   let now = $state(Date.now());
   const runs = new LatestRun();
 
-  async function load() {
+  async function load(retry?: PollRetry) {
     const owns = runs.claim('text');
     try {
-      const s = await api.textStatus(target);
+      const s = await api.textStatus(target, undefined, retry);
       if (!owns()) return;
       loaded = s ? { kind: 'enabled', status: s } : { kind: 'disabled' };
       error = null;

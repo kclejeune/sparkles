@@ -10662,13 +10662,9 @@ where
         return RegionEnumStatus::Budget;
     }
 
-    let entry_mark = hooks.held();
-
     // Build reverse role-subsumption adjacency (`role_sub[u]` = roles `r` with `r ⊑ u`).
     let sub_outer = nroles.saturating_mul(size_of::<Vec<usize>>());
-    let sub_edges: usize = interface.role_sup.iter().map(Vec::len).sum();
     let role_ws_bytes = sub_outer
-        .saturating_add(sub_edges.saturating_mul(size_of::<usize>()))
         .saturating_add(nroles.saturating_mul(size_of::<i8>() + 2 * size_of::<usize>()))
         .saturating_add(nroles.saturating_mul(size_of::<(usize, usize, u8)>()));
     if !hooks.take(role_ws_bytes) {
@@ -10681,12 +10677,14 @@ where
         for &u in sups {
             setup_steps += 1;
             if setup_steps.is_multiple_of(32) && hooks.poll(1) {
-                drop(role_sub);
-                hooks.release_to(entry_mark);
                 return RegionEnumStatus::Stopped;
             }
             if u < nroles && u != r {
+                let Some(old_bytes) = admit_vec_push(&role_sub[u], hooks) else {
+                    return RegionEnumStatus::Stopped;
+                };
                 role_sub[u].push(r);
+                hooks.release(old_bytes);
             }
         }
     }
@@ -10694,18 +10692,6 @@ where
     // Build predicate clause occurrence index (`told.clauses` followed by `interface.role_clauses`).
     let n_told_clauses = told.clauses.len();
     let total_clauses = n_told_clauses.saturating_add(interface.role_clauses.len());
-    let pred_clause_edges: usize = told
-        .clauses
-        .iter()
-        .map(Vec::len)
-        .sum::<usize>()
-        .saturating_add(
-            interface
-                .role_clauses
-                .iter()
-                .map(|c| c.literals.len())
-                .sum::<usize>(),
-        );
     let pred_ws_bytes = npreds
         .saturating_mul(
             size_of::<i8>()
@@ -10713,47 +10699,35 @@ where
                 + size_of::<Vec<usize>>()
                 + size_of::<(usize, usize, u8)>(),
         )
-        .saturating_add(pred_clause_edges.saturating_mul(size_of::<usize>()))
         .saturating_add(total_clauses.saturating_mul(size_of::<bool>()));
     if !hooks.take(pred_ws_bytes) {
-        drop(role_sub);
-        hooks.release_to(entry_mark);
         return RegionEnumStatus::Stopped;
     }
 
     let mut pred_clauses: Vec<Vec<usize>> = vec![Vec::new(); npreds];
-    for (ci, cl) in told.clauses.iter().enumerate() {
-        for &(p, _) in cl {
+    let clauses = told
+        .clauses
+        .iter()
+        .map(Vec::as_slice)
+        .chain(interface.role_clauses.iter().map(|c| c.literals.as_slice()));
+    for (ci, clause) in clauses.enumerate() {
+        for &(p, _) in clause {
             setup_steps += 1;
             if setup_steps.is_multiple_of(32) && hooks.poll(1) {
-                drop((role_sub, pred_clauses));
-                hooks.release_to(entry_mark);
                 return RegionEnumStatus::Stopped;
             }
-            if p < npreds {
-                pred_clauses[p].push(ci);
-            }
-        }
-    }
-    for (ri, rc) in interface.role_clauses.iter().enumerate() {
-        let ci = n_told_clauses + ri;
-        for &(p, _) in &rc.literals {
-            setup_steps += 1;
-            if setup_steps.is_multiple_of(32) && hooks.poll(1) {
-                drop((role_sub, pred_clauses));
-                hooks.release_to(entry_mark);
-                return RegionEnumStatus::Stopped;
-            }
-            if p < npreds {
-                pred_clauses[p].push(ci);
+            if let Some(posts) = pred_clauses.get_mut(p) {
+                let Some(old_bytes) = admit_vec_push(posts, hooks) else {
+                    return RegionEnumStatus::Stopped;
+                };
+                posts.push(ci);
+                hooks.release(old_bytes);
             }
         }
     }
     for list in &mut pred_clauses {
         setup_steps += 1;
         if setup_steps.is_multiple_of(32) && hooks.poll(1) {
-            drop((role_sub, pred_clauses));
-            hooks.release_to(entry_mark);
             return RegionEnumStatus::Stopped;
         }
         list.sort_unstable();
@@ -10843,20 +10817,13 @@ where
             && rc.role < nroles
             && !assign_role(rc.role, -1, &mut rval, &mut rtrail, &mut rqueue)
         {
-            hooks.release_to(entry_mark);
             return RegionEnumStatus::Complete;
         }
     }
     match propagate_roles(&mut rval, &mut rtrail, &mut rqueue, hooks) {
         Ok(true) => {}
-        Ok(false) => {
-            hooks.release_to(entry_mark);
-            return RegionEnumStatus::Complete;
-        }
-        Err(st) => {
-            hooks.release_to(entry_mark);
-            return st;
-        }
+        Ok(false) => return RegionEnumStatus::Complete,
+        Err(st) => return st,
     }
 
     let assign_pred = |p: usize,
@@ -10898,6 +10865,9 @@ where
         if npreds == 0 {
             if regions_emitted >= budget.max_regions {
                 return Err(RegionEnumStatus::Budget);
+            }
+            if !hooks.take(region_heap_bytes) {
+                return Err(RegionEnumStatus::Stopped);
             }
             regions_emitted += 1;
             let rk = RegionKey {
@@ -11137,6 +11107,9 @@ where
                 if regions_emitted >= budget.max_regions {
                     return Err(RegionEnumStatus::Budget);
                 }
+                if !hooks.take(region_heap_bytes) {
+                    return Err(RegionEnumStatus::Stopped);
+                }
                 regions_emitted += 1;
                 let mut pos = WordSet::new(npreds);
                 let mut neg = WordSet::new(npreds);
@@ -11181,7 +11154,7 @@ where
 
     // Iterative role mask DFS: branch +1 then -1.
     let mut role_from = 0usize;
-    let status = loop {
+    'roles: loop {
         if hooks.poll(1) {
             break RegionEnumStatus::Stopped;
         }
@@ -11248,24 +11221,7 @@ where
                             break;
                         }
                         Ok(false) => {}
-                        Err(st) => {
-                            let _ = region_heap_bytes;
-                            drop((
-                                role_sub,
-                                pred_clauses,
-                                rval,
-                                rtrail,
-                                rqueue,
-                                rstack,
-                                pval,
-                                ptrail,
-                                pqueue,
-                                pstack,
-                                clause_active,
-                            ));
-                            hooks.release_to(entry_mark);
-                            return st;
-                        }
+                        Err(st) => break 'roles st,
                     }
                 }
             }
@@ -11273,23 +11229,7 @@ where
         if !resumed {
             break RegionEnumStatus::Complete;
         }
-    };
-
-    let _ = region_heap_bytes;
-    drop((
-        role_sub,
-        pred_clauses,
-        rval,
-        rtrail,
-        rqueue,
-        rstack,
-        pval,
-        ptrail,
-        pqueue,
-        pstack,
-        clause_active,
-    ));
-    status
+    }
 }
 
 /// Enumerates all disjointness-pruned, upward-closed regions for `interface` and `told`,
@@ -11309,9 +11249,6 @@ where
     let mut tracker = HookTracker::new(hooks);
     let status = enumerate_regions_tracked(interface, told, budget, &mut tracker, |rk, tr| {
         let b = rk.heap_bytes();
-        if !tr.take(b) {
-            return Err(RegionEnumStatus::Stopped);
-        }
         let ok = emit(rk);
         tr.release(b);
         if ok {
@@ -11342,10 +11279,6 @@ pub(crate) fn enumerate_regions_collected(
             return Err(RegionEnumStatus::Stopped);
         };
         let elem_bytes = rk.heap_bytes();
-        if !tr.take(elem_bytes) {
-            // Release newly admitted vec buffer if it grew on this push.
-            return Err(RegionEnumStatus::Stopped);
-        }
         out.push(rk);
         if old_cap_bytes > 0 {
             tr.release(old_cap_bytes);
@@ -13652,6 +13585,272 @@ mod tests {
             solve_qcr(&qcr_cons, &[], &built.bg, SolveBudget::default(), &|| false),
             QcrOutcome::Unsat
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RegionEventKind {
+        Granted,
+        Refused,
+        Released,
+        Cancelled,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RegionEvent {
+        kind: RegionEventKind,
+        bytes: usize,
+        held: usize,
+        live: usize,
+        reallocations: usize,
+    }
+
+    struct MeasuredRegionHooks {
+        cap: usize,
+        held: usize,
+        peak: usize,
+        events: Vec<RegionEvent>,
+        cancel_after_grant: Option<usize>,
+        cancel_armed: bool,
+    }
+
+    impl MeasuredRegionHooks {
+        fn record(&mut self, kind: RegionEventKind, bytes: usize) {
+            use crate::classify::numeric::tests::sample;
+
+            let heap = sample();
+            assert!(self.events.len() < self.events.capacity());
+            self.events.push(RegionEvent {
+                kind,
+                bytes,
+                held: self.held,
+                live: heap.live,
+                reallocations: heap.realloc_events,
+            });
+        }
+    }
+
+    impl SolveHooks for MeasuredRegionHooks {
+        fn grow(&mut self, bytes: usize) -> bool {
+            use crate::classify::numeric::tests::admit_add;
+
+            if bytes > self.cap - self.held {
+                self.record(RegionEventKind::Refused, bytes);
+                return false;
+            }
+            self.record(RegionEventKind::Granted, bytes);
+            self.held += bytes;
+            self.peak = self.peak.max(self.held);
+            admit_add(bytes as isize);
+            if self.cancel_after_grant == Some(bytes) {
+                self.cancel_armed = true;
+            }
+            true
+        }
+
+        fn release(&mut self, bytes: usize) {
+            use crate::classify::numeric::tests::admit_add;
+
+            self.held -= bytes;
+            admit_add(-(bytes as isize));
+            self.record(RegionEventKind::Released, bytes);
+        }
+
+        fn poll_work(&mut self, _: usize) -> bool {
+            if self.cancel_armed {
+                self.record(RegionEventKind::Cancelled, 0);
+            }
+            self.cancel_armed
+        }
+    }
+
+    fn measured_counted_regions(
+        interface: &CountInterface,
+        told: &CountTold,
+        cap: usize,
+        cancel_after_grant: Option<usize>,
+        expected: (RegionEnumStatus, usize),
+    ) -> MeasuredRegionHooks {
+        use crate::classify::numeric::tests::{admit_begin, admit_end, measure};
+
+        let mut hooks = MeasuredRegionHooks {
+            cap,
+            held: 0,
+            peak: 0,
+            events: Vec::with_capacity(256),
+            cancel_after_grant,
+            cancel_armed: false,
+        };
+        admit_begin();
+        let (outcome, heap) = measure(|| {
+            let (status, regions, retained) =
+                enumerate_regions_collected(interface, told, CountBudget::default(), &mut hooks);
+            let len = regions.len();
+            assert_eq!(retained, hooks.held);
+            assert_eq!(
+                retained,
+                regions.capacity() * size_of::<RegionKey>()
+                    + regions.iter().map(RegionKey::heap_bytes).sum::<usize>()
+            );
+            drop(regions);
+            hooks.release(retained);
+            (status, len)
+        });
+        let (_, deficit) = admit_end();
+        assert_eq!(deficit, 0, "unbooked region memory at cap {cap}");
+        assert!(heap.peak <= cap);
+        assert_eq!(heap.live, 0);
+        assert_eq!(hooks.held, 0);
+        for event in &hooks.events {
+            if event.kind == RegionEventKind::Released {
+                assert!(
+                    event.live <= event.held,
+                    "credit released before deallocation: {event:?}"
+                );
+            }
+        }
+        assert_eq!(outcome, expected);
+        hooks
+    }
+
+    fn region_admission_interface(role_sup: Vec<Vec<usize>>, preds: Vec<u32>) -> CountInterface {
+        CountInterface {
+            roles: (0..role_sup.len() as u32).collect(),
+            role_disjoint: vec![Vec::new(); role_sup.len()],
+            role_sup,
+            preds,
+            rows: Vec::new(),
+            observers: Vec::new(),
+            role_clauses: Vec::new(),
+            forced_false_anon: Vec::new(),
+            forced_true_anon: Vec::new(),
+            anchors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn counted_regions_admit_bitsets_and_posting_capacity_before_allocation() {
+        for (role_sup, preds, clauses, expected) in [
+            (vec![vec![0]], vec![], vec![], 1),
+            (vec![vec![0]], vec![0, 1], vec![], 4),
+            (
+                vec![vec![0, 1], vec![1], vec![2]],
+                vec![0, 1],
+                vec![vec![(0, true)]],
+                10,
+            ),
+        ] {
+            let interface = region_admission_interface(role_sup, preds);
+            let told = CountTold {
+                clauses,
+                ..CountTold::default()
+            };
+            let run =
+                |cap, expected| measured_counted_regions(&interface, &told, cap, None, expected);
+            let complete = (RegionEnumStatus::Complete, expected);
+            let peak = run(usize::MAX, complete).peak;
+            run(peak, complete);
+            run(peak - 1, (RegionEnumStatus::Stopped, 0));
+        }
+    }
+
+    #[test]
+    fn counted_regions_keep_collected_credit_on_backtrack_cancel() {
+        let interface = region_admission_interface(vec![vec![0]], vec![]);
+        let column_bytes = 4 * size_of::<RegionKey>();
+        let result = measured_counted_regions(
+            &interface,
+            &CountTold::default(),
+            usize::MAX,
+            Some(column_bytes),
+            (RegionEnumStatus::Stopped, 0),
+        );
+        let collected = result
+            .events
+            .iter()
+            .find(|e| e.kind == RegionEventKind::Granted && e.bytes == column_bytes)
+            .expect("the collector must request its first output buffer");
+        let cancelled = result
+            .events
+            .iter()
+            .find(|e| e.kind == RegionEventKind::Cancelled)
+            .expect("cancellation must be polled after the first region entered the collector");
+        // The next poll is on the negative role branch. The temporary role mask has been
+        // dropped and the collector still holds its buffer and the cloned region mask.
+        assert_eq!(
+            cancelled.live,
+            collected.live + column_bytes - size_of::<u64>()
+        );
+        assert_eq!(cancelled.held, cancelled.live);
+    }
+
+    #[test]
+    fn counted_region_posting_replacements_hold_old_credit_and_honor_refusal() {
+        let role_sup = std::iter::once(vec![0])
+            .chain((1..=5).map(|role| vec![0, role]))
+            .collect();
+        let old_bytes = size_of::<[usize; 4]>();
+        let new_bytes = size_of::<[usize; 8]>();
+        for (interface, told, expected) in [
+            (
+                region_admission_interface(role_sup, vec![]),
+                CountTold::default(),
+                32,
+            ),
+            (
+                region_admission_interface(vec![vec![0]], vec![0]),
+                CountTold {
+                    clauses: vec![vec![(0, true)]; 5],
+                    ..CountTold::default()
+                },
+                1,
+            ),
+        ] {
+            // Each case grows exactly one setup posting list from four to eight entries of
+            // capacity. Keeping the types in separate cases identifies the rejected request.
+            let complete = measured_counted_regions(
+                &interface,
+                &told,
+                usize::MAX,
+                None,
+                (RegionEnumStatus::Complete, expected),
+            );
+            let first = complete
+                .events
+                .iter()
+                .position(|e| e.kind == RegionEventKind::Granted && e.bytes == old_bytes)
+                .expect("the posting must begin with a four-entry buffer");
+            let initial = complete.events[first];
+            let replacement = complete.events[first + 1];
+            let release = complete.events[first + 2];
+            assert_eq!(replacement.kind, RegionEventKind::Granted);
+            assert_eq!(replacement.bytes, new_bytes);
+            assert_eq!(replacement.held, initial.held + old_bytes);
+            assert_eq!(replacement.live, initial.live + old_bytes);
+            assert_eq!(release.kind, RegionEventKind::Released);
+            assert_eq!(release.bytes, old_bytes);
+            assert_eq!(release.held, replacement.held + new_bytes - old_bytes);
+            assert_eq!(release.live, replacement.live + new_bytes - old_bytes);
+            assert_eq!(release.reallocations, replacement.reallocations + 1);
+
+            let refused = measured_counted_regions(
+                &interface,
+                &told,
+                replacement.held + new_bytes - 1,
+                None,
+                (RegionEnumStatus::Stopped, 0),
+            );
+            assert_eq!(refused.events[..=first], complete.events[..=first]);
+            assert_eq!(
+                refused.events[first + 1],
+                RegionEvent {
+                    kind: RegionEventKind::Refused,
+                    ..replacement
+                }
+            );
+            assert!(refused.events[first + 2..].iter().all(|e| {
+                e.kind == RegionEventKind::Released && e.reallocations == replacement.reallocations
+            }));
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ import { expectNoSidewaysScroll, phone } from '../phone';
 import {
   cyEdgeMidpoint as edgeOn,
   drawnGraph as drawn,
+  expectKeyboardRing,
   openExplore,
   whyPanel as panel,
 } from '../helpers/explore';
@@ -63,9 +64,9 @@ test('A10: a click on a dashed edge shows its tree, and Show on graph draws the 
 }) => {
   await open(page, 'why1');
   await expect
-    .poll(async () => (await drawn(page)).nodes.some(([l]) => l === 'Manager'))
+    .poll(async () => (await drawn(page)).nodes.some(([l]) => l === `${EX}Manager`))
     .toBe(true);
-  const at = await edgeOn(page, 'alice', 'Manager');
+  const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   await expect(panel(page)).toBeVisible();
   const tree = panel(page).getByRole('tree', { name: 'Derivation' });
@@ -80,7 +81,7 @@ test('A10: a click on a dashed edge shows its tree, and Show on graph draws the 
 
   // alice a Employee: rdfs3 by the range of reportsTo, the shallower derivation first, and
   // A7's rdfs9 over the rdfs2 subtree as the next one, whose top rule differs
-  const at2 = await edgeOn(page, 'alice', 'Employee');
+  const at2 = await edgeOn(page, `${EX}alice`, `${EX}Employee`);
   await page.mouse.click(at2.x, at2.y);
   await expect(tree).toBeVisible();
   const root = tree.locator('> li');
@@ -119,7 +120,7 @@ test('stale inferences say so above the tree', async ({ page, request }) => {
   });
   expect(u.ok()).toBe(true);
   await open(page, 'why2');
-  const at = await edgeOn(page, 'alice', 'Manager');
+  const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   await expect(panel(page).getByRole('note')).toContainText(
     /These inferences are out of date\. This tree shows them as computed at commit \d+\. 1 commit since\./,
@@ -211,7 +212,7 @@ test('Expand refuses a subtree from inferences computed since the tree was read'
     });
   });
   await open(page, 'why1');
-  const at = await edgeOn(page, 'alice', 'Manager');
+  const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   const tree = panel(page).getByRole('tree', { name: 'Derivation' });
   await expect(tree.locator('li.ref')).toHaveCount(1);
@@ -234,7 +235,7 @@ test('a triple with no visible derivation says only that', async ({ page }) => {
     }),
   );
   await open(page, 'why1');
-  const at = await edgeOn(page, 'alice', 'Manager');
+  const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   await expect(panel(page).getByRole('status')).toHaveText('No derivation found.');
   await expect(panel(page).getByRole('tree')).toHaveCount(0);
@@ -250,7 +251,7 @@ test('A12: the keyboard opens Why? from the properties with W, and Escape closes
   await why.focus();
   await page.keyboard.press('w');
   await expect(panel(page)).toBeVisible();
-  await expect(panel(page).getByRole('heading', { name: 'Why is this inferred?' })).toBeFocused();
+  await expectKeyboardRing(panel(page).getByRole('heading', { name: 'Why is this inferred?' }));
   // Tab reaches Show on graph, past the close button and the triple's terms
   const show = panel(page).getByRole('button', { name: 'Show on graph' });
   for (let i = 0; i < 8 && !(await show.evaluate((b) => b === document.activeElement)); i++)
@@ -366,7 +367,7 @@ test('a mixed historical generalized ref expands using its original read', async
     });
   });
   await open(page, 'why1');
-  const at = await edgeOn(page, 'alice', 'Manager');
+  const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   const tree = panel(page).getByRole('tree', { name: 'Derivation' });
   await expect(tree.locator('li.ref')).toHaveCount(1);

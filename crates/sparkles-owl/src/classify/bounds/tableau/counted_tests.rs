@@ -1390,6 +1390,144 @@ fn build_count_told_inner_loop_polls_cancellation() {
 }
 
 #[test]
+fn counted_region_cap_checks_all_2048_and_4096_union_assignments() {
+    let default_budget = CountBudget::default();
+    assert_eq!(default_budget.max_regions, 2048);
+
+    for (fillers, assignments) in [(11, 2048), (12, 4096)] {
+        let names: Vec<_> = (0..fillers).map(|i| format!(":B{i}")).collect();
+        let mut body = format!(
+            "SubClassOf(:A ObjectMinCardinality(100 :r ObjectUnionOf({})))",
+            names.join(" "),
+        );
+        for name in &names {
+            write!(body, " SubClassOf(:A ObjectMaxCardinality(8 :r {name}))").unwrap();
+        }
+        let axioms = ontology(&body);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+
+        scratch(|s| {
+            let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, s)
+                .unwrap()
+                .unwrap();
+            let (role, union) = kb
+                .cons
+                .iter()
+                .find_map(|c| match *c {
+                    Con::Least(100, r, q) => Some((r, q)),
+                    _ => None,
+                })
+                .expect("minimum over the union must compile");
+            assert!(kb.counted.is_counted_role(role));
+            let mut preds: Vec<_> = (0..fillers)
+                .map(|i| {
+                    let atom = kb.atom_of[&class(&format!("B{i}"))];
+                    let pred = kb.intern(Con::Atom(atom), s).unwrap();
+                    assert!(kb.cons.iter().any(|c| matches!(*c, Con::Most(8, r, q)
+                        if r == role && q == pred)));
+                    pred
+                })
+                .collect();
+
+            let mut work = WORK;
+            let mut search = Search::new(&mut kb, s, &mut work);
+            let (union, union_positive) = search.canonical_pred(union).unwrap().unwrap();
+            preds.push(union);
+            let (told, told_credit) = search.build_count_told(&preds).unwrap();
+            let interface = CountInterface {
+                roles: vec![role],
+                role_sup: vec![vec![0]],
+                role_disjoint: vec![vec![]],
+                preds,
+                rows: Vec::new(),
+                observers: Vec::new(),
+                role_clauses: Vec::new(),
+                forced_false_anon: Vec::new(),
+                forced_true_anon: Vec::new(),
+                anchors: Vec::new(),
+            };
+
+            let mut collect = |budget, expected| {
+                let mut hooks = CountSolveHooks::new(&mut search.mem, search.s, search.work);
+                let (status, regions, retained) =
+                    dl_card::enumerate_regions_collected(&interface, &told, budget, &mut hooks);
+                assert_eq!(status, expected);
+                assert_eq!(hooks.err, None);
+                assert!(!hooks.work_exhausted);
+                assert_eq!(hooks.held, retained);
+                if status == RegionEnumStatus::Complete {
+                    assert_eq!(regions.len(), assignments);
+                    let mut seen = vec![false; assignments];
+                    for region in &regions {
+                        assert!(region.roles.get(0));
+                        let mut mask = 0;
+                        for bit in 0..fillers {
+                            let pos = region.positive.get(bit);
+                            assert_ne!(pos, region.negative.get(bit));
+                            mask |= usize::from(pos) << bit;
+                        }
+                        let pos = region.positive.get(fillers);
+                        assert_ne!(pos, region.negative.get(fillers));
+                        assert_eq!(pos == union_positive, mask != 0);
+                        assert!(
+                            !std::mem::replace(&mut seen[mask], true),
+                            "duplicate mask {mask}"
+                        );
+                    }
+                    assert!(seen.into_iter().all(|present| present));
+                } else {
+                    assert_eq!(regions.capacity(), 0);
+                    assert_eq!(retained, 0);
+                }
+                drop(regions);
+                hooks.release(retained);
+                assert_eq!(hooks.held, 0);
+                drop(hooks);
+                assert_eq!(search.mem.other, told_credit);
+            };
+
+            if fillers == 11 {
+                collect(default_budget, RegionEnumStatus::Complete);
+            } else {
+                collect(default_budget, RegionEnumStatus::Budget);
+                collect(
+                    CountBudget {
+                        max_regions: 4096,
+                        ..default_budget
+                    },
+                    RegionEnumStatus::Complete,
+                );
+                // The streaming observer witnesses the default cap being filled before
+                // the next leaf causes Budget and the collector discards its prefix.
+                let mut emitted = 0;
+                let mut hooks = CountSolveHooks::new(&mut search.mem, search.s, search.work);
+                let status = dl_card::enumerate_regions_pruned(
+                    &interface,
+                    &told,
+                    default_budget,
+                    &mut hooks,
+                    |_| {
+                        emitted += 1;
+                        true
+                    },
+                );
+                assert_eq!(status, RegionEnumStatus::Budget);
+                assert_eq!(emitted, 2048);
+                assert_eq!(hooks.err, None);
+                assert!(!hooks.work_exhausted);
+                assert_eq!(hooks.held, 0);
+            }
+
+            drop(told);
+            search.mem.give(told_credit);
+            assert_eq!(search.mem.other, 0);
+            drop(search);
+            kb.mem.free(s);
+        });
+    }
+}
+
+#[test]
 fn same_row_contradiction_honors_complete_and_proved_infeasible_gate() {
     let body = "\
         Declaration(ObjectProperty(:r)) \

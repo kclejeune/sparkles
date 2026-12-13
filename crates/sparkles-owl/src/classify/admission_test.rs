@@ -1,5 +1,6 @@
 use parking_lot::Mutex;
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -193,6 +194,44 @@ pub(super) enum Point {
         peak_entries: usize,
     },
     HornPhase2Memory,
+    NoTrackRetry,
+    Phase2ReseedSource {
+        target: super::Ex,
+        parent: super::Ex,
+        parent_real: bool,
+    },
+    Phase2InitialTransferAdmission {
+        reseeds: usize,
+        admitted: bool,
+    },
+    Phase2TransferReserve {
+        later: bool,
+        used: usize,
+    },
+    Phase2ReseedQueued {
+        target: super::Ex,
+        parent: super::Ex,
+    },
+    Phase2Marking {
+        tracked: bool,
+        sheddable: bool,
+        later: bool,
+        merge_pairs: usize,
+        before: usize,
+        peak: usize,
+        stop: Option<super::saturate::Stop>,
+    },
+    WorldOptionalAdmission {
+        proposed: usize,
+    },
+    Phase2KeyMerges {
+        before: usize,
+        peak: usize,
+        tracked: bool,
+        kept_deps: bool,
+        optional_refused: bool,
+        merges: usize,
+    },
     BoundsFallbackShed,
     InvalidateScratch {
         slots: usize,
@@ -255,6 +294,34 @@ pub(super) fn with_hook<T>(hook: impl FnMut(Point) + 'static, run: impl FnOnce()
 
 pub(super) fn with_point_hook<T>(hook: impl FnMut(Point) + 'static, run: impl FnOnce() -> T) -> T {
     with_hook(hook, run)
+}
+
+pub(super) fn cancel_in_saturation<T>(
+    attempt: usize,
+    run: impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) -> T,
+) -> T {
+    let armed = Arc::new(AtomicBool::new(false));
+    let cancel = armed.clone();
+    let mut starts = 0;
+    let result = with_point_hook(
+        move |point| {
+            if point == Point::SaturationStart {
+                starts += 1;
+                if starts == attempt {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        },
+        || {
+            let polled = armed.clone();
+            run(Arc::new(move || polled.load(Ordering::Relaxed)))
+        },
+    );
+    assert!(
+        armed.load(Ordering::Relaxed),
+        "saturation attempt {attempt} never began"
+    );
+    result
 }
 
 pub(super) fn has_hook() -> bool {

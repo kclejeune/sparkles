@@ -1,10 +1,18 @@
 import type * as RDF from '@rdfjs/types';
-import { Bindings, BudgetExceededError, RdfSyntaxError, factory } from '@sparkles-rdf/common';
+import {
+  Bindings,
+  BudgetExceededError,
+  RdfSyntaxError,
+  factory,
+  isVariableName,
+} from '@sparkles-rdf/common';
 import type { BodyReader } from './transport.js';
 
 const LIMIT = 64 << 20;
 const pnBase =
   'A-Za-z\\u00C0-\\u00D6\\u00D8-\\u00F6\\u00F8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C-\\u200D\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
+const lateHeadUnits = 8 << 20;
+const lateHeadRows = 10_000;
 const blankStart = new RegExp(
   `^[${pnBase}_0-9][${pnBase}_0-9\\-\\u00b7\\u0300-\\u036f\\u203f\\u2040.]*`,
   'u',
@@ -99,8 +107,23 @@ export function queryTerm(value: unknown, f: RDF.DataFactory, depth = 0): RDF.Te
   }
 }
 
+interface LateHeadAdmission {
+  phase: 'off' | 'row-start' | 'row';
+  units: number;
+  rows: number;
+}
+
+function lateHeadBudgetExceeded(): never {
+  throw new BudgetExceededError(
+    'SPARQL JSON before head.vars exceeds 10,000 rows or 8 Mi UTF-16 token units',
+  );
+}
+
 // Keep one token/row at a time; tokens may span UTF-8 chunks.
-async function* tokens(reader: Pick<BodyReader, 'read'>): AsyncGenerator<string> {
+async function* tokens(
+  reader: Pick<BodyReader, 'read'>,
+  lateHead: LateHeadAdmission,
+): AsyncGenerator<string> {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let buffer = '';
   let eof = false;
@@ -120,15 +143,32 @@ async function* tokens(reader: Pick<BodyReader, 'read'>): AsyncGenerator<string>
       await more();
       continue;
     }
-    if ('{}[]:,'.includes(buffer[0])) {
-      yield buffer[0];
+    const first = buffer[0];
+    if (lateHead.phase === 'row-start') {
+      if (first === ']') lateHead.phase = 'off';
+      else {
+        if (lateHead.rows === 0) lateHeadBudgetExceeded();
+        if (first !== '{') malformed('Expected a SPARQL JSON object');
+        lateHead.rows--;
+        lateHead.phase = 'row';
+      }
+    }
+    const staging = lateHead.phase === 'row';
+    const limit = staging ? lateHead.units : LIMIT;
+    if ('{}[]:,'.includes(first)) {
+      if (staging) {
+        if (limit === 0) lateHeadBudgetExceeded();
+        lateHead.units--;
+      }
+      yield first;
       buffer = buffer.slice(1);
       continue;
     }
     let end = -1;
-    if (buffer[0] === '"') {
+    if (first === '"') {
       let escaped = false;
-      for (let i = 1; i < buffer.length; i++) {
+      const scanEnd = Math.min(buffer.length, limit);
+      for (let i = 1; i < scanEnd; i++) {
         if (!escaped && buffer[i] === '"') {
           end = i + 1;
           break;
@@ -137,17 +177,24 @@ async function* tokens(reader: Pick<BodyReader, 'read'>): AsyncGenerator<string>
         else escaped = false;
       }
     } else {
-      const m = /^[^ \t\r\n{}\[\]:,]+(?=[ \t\r\n{}\[\]:,])/.exec(buffer);
+      // Look one character beyond the allowance for the token delimiter.
+      const m = /^[^ \t\r\n{}\[\]:,]+(?=[ \t\r\n{}\[\]:,])/.exec(
+        buffer.length > limit ? buffer.slice(0, limit + 1) : buffer,
+      );
       if (m) end = m[0].length;
       else if (eof) end = buffer.length;
     }
+    const size = end < 0 ? buffer.length : end;
+    if (size > limit || (staging && end < 0 && first === '"' && size === limit)) {
+      if (staging) lateHeadBudgetExceeded();
+      throw new BudgetExceededError('SPARQL JSON token exceeds 64 MiB');
+    }
     if (end < 0) {
       if (eof) malformed('Incomplete SPARQL JSON');
-      if (buffer.length > LIMIT) throw new BudgetExceededError('SPARQL JSON token exceeds 64 MiB');
       await more();
       continue;
     }
-    if (end > LIMIT) throw new BudgetExceededError('SPARQL JSON token exceeds 64 MiB');
+    if (staging) lateHead.units -= end;
     const token = buffer.slice(0, end);
     buffer = buffer.slice(end);
     yield token;
@@ -209,16 +256,28 @@ class JsonTokens {
 }
 export async function* jsonRows(
   reader: Pick<BodyReader, 'read'>,
-  variables: RDF.Variable[],
+  metadata: { variables?: readonly RDF.Variable[] },
   f: RDF.DataFactory,
 ): AsyncGenerator<Bindings, boolean | undefined> {
-  const input = new JsonTokens(tokens(reader));
+  const lateHead: LateHeadAdmission = { phase: 'off', units: lateHeadUnits, rows: lateHeadRows };
+  const input = new JsonTokens(tokens(reader, lateHead));
   await input.expect('{');
   let key = await input.next();
   let kind: 'boolean' | 'bindings' | undefined;
   let answer: boolean | undefined;
-  let seenHead = false;
+  let declared: Set<string> | undefined;
+  const staged: Record<string, unknown>[] = [];
   const seen = new Set<string>();
+  const nextRow = () => {
+    if (!declared) lateHead.phase = 'row-start';
+    return input.next();
+  };
+  const checkBinding = (value: Record<string, unknown>, names: Set<string>) => {
+    if (Object.keys(value).some((name) => !names.has(name)))
+      malformed('Binding is absent from the variable list');
+  };
+  const decodeBinding = (value: Record<string, unknown>) =>
+    new Bindings(Object.entries(value).map(([k, v]) => [k, queryTerm(v, f)]));
   while (key !== '}') {
     const name = input.key(key);
     if (seen.has(name)) malformed('Duplicate SPARQL JSON member');
@@ -226,23 +285,24 @@ export async function* jsonRows(
     await input.expect(':');
     if (name === 'head') {
       const head = object(await input.value());
-      seenHead = true;
       if (head.vars !== undefined) {
-        if (
-          !Array.isArray(head.vars) ||
-          head.vars.some((v) => typeof v !== 'string' || !/^[\p{L}_\d][\p{L}\p{N}_]*$/u.test(v)) ||
-          new Set(head.vars).size !== head.vars.length
-        )
+        if (!Array.isArray(head.vars) || !head.vars.every(isVariableName))
           malformed('Invalid SPARQL variable list');
-        variables.splice(
-          0,
-          variables.length,
-          ...head.vars.map((v) => (f.variable ?? factory.variable!).call(f, v as string)),
+        declared = new Set(head.vars);
+        if (declared.size !== head.vars.length) malformed('Invalid SPARQL variable list');
+        for (const value of staged) checkBinding(value, declared);
+        metadata.variables = Object.freeze(
+          head.vars.map((v) => (f.variable ?? factory.variable!).call(f, v)),
         );
+        for (const value of staged) yield decodeBinding(value);
+        staged.length = 0;
+      } else if (kind === 'bindings') {
+        malformed('Missing SELECT variable list');
       }
     } else if (name === 'results') {
       if (kind) malformed('Mixed ASK and SELECT results');
       kind = 'bindings';
+      if (seen.has('head') && !declared) malformed('Missing SELECT variable list');
       await input.expect('{');
       let resultKey = await input.next();
       let bindings = false;
@@ -253,23 +313,20 @@ export async function* jsonRows(
           if (bindings) malformed('Duplicate bindings array');
           bindings = true;
           await input.expect('[');
-          let row = await input.next();
+          let row = await nextRow();
           while (row !== ']') {
             const value = object(await input.value(row));
-            if (
-              seenHead &&
-              Object.keys(value).some((name) => !variables.some((v) => v.value === name))
-            )
-              malformed('Binding is absent from the variable list');
-            if (!seenHead)
-              for (const name of Object.keys(value))
-                if (!variables.some((v) => v.value === name))
-                  variables.push((f.variable ?? factory.variable!).call(f, name));
-            yield new Bindings(Object.entries(value).map(([k, v]) => [k, queryTerm(v, f)]));
+            if (declared) {
+              checkBinding(value, declared);
+              yield decodeBinding(value);
+            } else {
+              lateHead.phase = 'off';
+              staged.push(value);
+            }
             row = await input.next();
             if (row === ']') break;
             if (row !== ',') malformed('Invalid bindings array');
-            row = await input.next();
+            row = await nextRow();
             if (row === ']') malformed('Trailing bindings comma');
           }
         } else await input.value();
@@ -294,6 +351,7 @@ export async function* jsonRows(
     if (key === '}') malformed('Trailing SPARQL JSON comma');
   }
   if (!kind) malformed('Missing SPARQL query results');
+  if (kind === 'bindings' && !declared) malformed('Missing SELECT variable list');
   if ((await input.take()) !== undefined) malformed('Trailing SPARQL JSON data');
   return answer;
 }

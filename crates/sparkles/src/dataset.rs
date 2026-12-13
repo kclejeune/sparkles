@@ -165,6 +165,14 @@ impl From<StoreOptions> for DatasetOptions {
     }
 }
 
+/// C08 response metadata for a materialization that Auto was allowed to read.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InferenceWarning {
+    Unknown,
+    Stale(Option<u64>),
+}
+
 /// The state of an open dataset beside its store: what [`Dataset::open`] reads from the
 /// dataset's directory and what the dataset keeps between calls.
 ///
@@ -348,6 +356,40 @@ impl DatasetState {
         &self,
     ) -> parking_lot::MappedRwLockReadGuard<'_, Option<ReasoningRecord>> {
         parking_lot::RwLockReadGuard::map(self.reasoning.read(), |record| &record.value)
+    }
+
+    /// Describe an Auto warning without waiting for a publisher or reading
+    /// history again. None means this request cannot use the current record.
+    /// Unknown means the unchanged record itself has no comparable position.
+    #[doc(hidden)]
+    pub fn try_inference_warning(&self, revision: u64, at: u64) -> Option<InferenceWarning> {
+        let guard = self.reasoning.try_read()?;
+        // Record writers advance the revision before dropping the write guard.
+        if revision != self.query_config_revision.load(Ordering::Acquire) {
+            return None;
+        }
+        let record = guard.value.as_ref()?;
+        if record.inherited_stale {
+            return Some(InferenceWarning::Stale(None));
+        }
+        let Some(commit) = record.commit else {
+            return Some(InferenceWarning::Unknown);
+        };
+        if record.position_source.as_deref() != Some("commit")
+            || record.dataset_id.as_deref() != Some(self.store.dataset_id().to_string().as_str())
+        {
+            return Some(InferenceWarning::Unknown);
+        }
+        Some(InferenceWarning::Stale(at.checked_sub(commit)))
+    }
+
+    /// Count commits for an already established stale read.
+    #[doc(hidden)]
+    pub fn try_reasoning_commits_since(&self, revision: u64, at: u64) -> Option<u64> {
+        match self.try_inference_warning(revision, at)? {
+            InferenceWarning::Stale(count) => count,
+            InferenceWarning::Unknown => None,
+        }
     }
 
     pub(crate) fn recorded_reasoning(&self) -> Arc<RecordedReasoning> {
@@ -921,6 +963,27 @@ impl Dataset {
         self.inner.read_reasoning().clone()
     }
 
+    /// Read the record for a request without waiting past its stop condition.
+    #[cfg(feature = "reasoning")]
+    pub(crate) fn reasoning_record_with(
+        &self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<ReasoningRecord>> {
+        loop {
+            check()?;
+            if let Some(guard) = self
+                .inner
+                .reasoning
+                .try_read_for(std::time::Duration::from_millis(10))
+            {
+                let record = Arc::clone(&*guard);
+                drop(guard);
+                check()?;
+                return Ok(record.value.clone());
+            }
+        }
+    }
+
     /// The query-time reasoning setting (spec F17 §2.2), if any.
     pub fn query_reasoning(&self) -> Option<crate::reasoning::QuerySetting> {
         self.inner.query_reasoning.read().clone()
@@ -1026,13 +1089,61 @@ impl Dataset {
     /// when the dataset's query-time profile is another.
     #[cfg(feature = "reasoning")]
     pub fn owl_ql_status(&self, opts: &QueryOptions) -> Result<Option<serde_json::Value>> {
-        use crate::sparql::reasoning::SessionRequest;
+        use sparkles_reasoner::{Profile, ProfileRequest};
         let Some(setting) = self.query_reasoning() else {
             return Ok(None);
         };
-        if !matches!(setting.profile()?, Some(sparkles_reasoner::Profile::OwlQl)) {
+        let profile = setting.profile_request()?;
+        if !matches!(
+            profile,
+            Some(ProfileRequest::Explicit(Profile::OwlQl) | ProfileRequest::Auto)
+        ) {
             return Ok(None);
         }
+        let req = self.reasoning_status_request(opts)?;
+        if matches!(profile, Some(ProfileRequest::Auto))
+            && self.routing_for_request(&setting, &req)?["resolvedProfile"] != "owl-ql"
+        {
+            return Ok(None);
+        }
+        let reasoner = self.query_reasoner(Some(Profile::OwlQl))?;
+        let Some(t) = reasoner.owl_ql_tbox_for_read(&req)? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::json!({
+            "axioms": t.axioms,
+            "outsideCount": t.outside_count,
+            "outside": t.outside,
+            "unused": t.unused,
+            "unmapped": t.unmapped,
+            "untyped": t.untyped,
+            "checkedAt": t.checked_at,
+        })))
+    }
+
+    /// Resolve a query-time `"auto"` profile setting against the current snapshot as the
+    /// caller of `opts` reads it, returning its snapshot-qualified routing decision.
+    #[cfg(feature = "reasoning")]
+    pub fn query_routing_status(&self, opts: &QueryOptions) -> Result<Option<serde_json::Value>> {
+        let Some(setting) = self.query_reasoning() else {
+            return Ok(None);
+        };
+        if !matches!(
+            setting.profile_request()?,
+            Some(sparkles_reasoner::ProfileRequest::Auto)
+        ) {
+            return Ok(None);
+        }
+        let req = self.reasoning_status_request(opts)?;
+        self.routing_for_request(&setting, &req).map(Some)
+    }
+
+    #[cfg(feature = "reasoning")]
+    fn reasoning_status_request(
+        &self,
+        opts: &QueryOptions,
+    ) -> Result<crate::sparql::reasoning::SessionRead> {
+        use crate::sparql::reasoning::SessionRequest;
         let opts = crate::overview::one_deadline(opts)?;
         let cancel = opts.cancel.clone();
         let cancellation = opts.cancellation.clone();
@@ -1053,39 +1164,80 @@ impl Dataset {
             Ok(())
         };
         stop()?;
-        let reasoner = self.query_reasoner(None)?;
         let snap = self.snapshot();
-        let readable = opts
-            .graphs
-            .as_ref()
-            .filter(|a| !a.reads_all())
-            .map(|a| a.bound(&snap));
+        if let Some(policy) = &opts.graphs {
+            policy.validate_bound_snapshot(&snap)?;
+        }
         let memory_parent = opts.grant.as_ref().map(|g| g.memory_parent()).or_else(|| {
             opts.pool
                 .as_ref()
                 .or(self.inner.pool.as_ref())
                 .map(|p| p.work_parent())
         });
-        let req = SessionRequest {
+        SessionRequest {
             snap,
-            readable,
+            readable: opts.graphs.clone(),
             stop: Arc::new(stop),
             max_memory: opts.max_memory_bytes,
             memory_parent,
             no_cache: opts.no_cache,
+        }
+        .prepare_read_only()
+    }
+
+    #[cfg(feature = "reasoning")]
+    fn routing_for_request(
+        &self,
+        setting: &crate::reasoning::QuerySetting,
+        req: &crate::sparql::reasoning::SessionRead,
+    ) -> Result<serde_json::Value> {
+        let access_scope = if req.readable.is_some() || req.snap.has_mask() {
+            "restricted"
+        } else {
+            "all"
         };
-        let Some(t) = reasoner.owl_ql_tbox_guarded(&req)? else {
-            return Ok(None);
+        let record = self.reasoning_record_with(&*req.stop)?;
+        let inputs = match setting.run_inputs()? {
+            Some(i) => i,
+            None => match &record {
+                Some(r) => r.run_inputs()?,
+                None => Default::default(),
+            },
         };
-        Ok(Some(serde_json::json!({
-            "axioms": t.axioms,
-            "outsideCount": t.outside_count,
-            "outside": t.outside,
-            "unused": t.unused,
-            "unmapped": t.unmapped,
-            "untyped": t.untyped,
-            "checkedAt": t.checked_at,
-        })))
+        let extras = match &record {
+            Some(r) => r.extras()?,
+            None => Default::default(),
+        };
+        let allow_materialized = setting.default.as_deref() == Some("auto");
+        let provider = crate::reasoning::auto::AutoProfileProvider::new(
+            self.clone(),
+            inputs.clone(),
+            extras.clone(),
+            allow_materialized,
+            setting.stale_allowed(),
+            setting.budget.max_derived,
+            setting.budget.max_union,
+            self.inner.pool.clone(),
+        );
+        let decision = provider.resolve_prepared(req)?;
+        let digest = sparkles_reasoner::effective_program_digest(
+            &decision.resolved_profile,
+            &extras,
+            &inputs,
+        );
+        let mut out = serde_json::json!({
+            "requestedProfile": decision.requested_profile,
+            "resolvedProfile": decision.resolved_profile.name(),
+            "routerVersion": decision.router_version,
+            "routeReasons": decision.route_reasons,
+            "sourceCommit": decision.source_commit,
+            "accessScope": access_scope,
+            "programDigest": digest,
+        });
+        if decision.coverage.outside_rl_axioms > 0 {
+            out["outsideRlAxioms"] = decision.coverage.outside_rl_axioms.into();
+        }
+        Ok(out)
     }
 
     /// Where a clone was made from: the `origin.json` of a persistent clone, or what an
@@ -1262,7 +1414,7 @@ impl Dataset {
         let record = RecordedReasoning::admit(raw_record, self.inner.pool.as_ref())?;
         *self.inner.rdfs.write() = rdfs;
         *self.inner.query_reasoning.write() = query_reasoning;
-        *self.inner.reasoning.write() = Arc::new(record);
+        self.inner.replace_reasoning(Arc::new(record));
         match crate::write_guard::install(&self.inner.store) {
             Ok(g) => {
                 if g.is_none() {
@@ -2790,6 +2942,227 @@ mod tests {
     use super::*;
     use crate::io::RdfFormat;
     use oxrdf::{Literal, NamedNodeRef};
+
+    fn check_followed_record_publication(fail_validation: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update("INSERT DATA { <urn:x> a <urn:C> }").unwrap();
+        let mut record = ReasoningRecord {
+            profile: "rdfs".into(),
+            commit: Some(ds.snapshot().commit),
+            position_source: Some("commit".into()),
+            dataset_id: Some(ds.store().dataset_id().to_string()),
+            ..Default::default()
+        };
+        ds.state().set_reasoning(Some(record.clone())).unwrap();
+        ds.update("INSERT DATA { <urn:y> a <urn:D> }").unwrap();
+        let head = ds.snapshot().commit;
+        let before = ds.query_config_revision();
+        let count = |revision| ds.state().try_reasoning_commits_since(revision, head);
+        assert_eq!(count(before), Some(1));
+        record.commit = Some(head);
+        crate::reasoning::write_record(dir.path(), Some(&record)).unwrap();
+        assert_eq!(count(before), Some(1));
+        if fail_validation {
+            // The validator is installed after the reasoning record is published.
+            std::fs::write(dir.path().join("validation.json"), b"{").unwrap();
+            assert!(ds.reload_followed_settings().is_err());
+            assert!(ds.guard_error().unwrap().contains("validation.json"));
+        } else {
+            ds.reload_followed_settings().unwrap();
+        }
+        assert_eq!(ds.reasoning_record().unwrap().commit, Some(head));
+        assert_eq!(count(before), None);
+        let after = ds.query_config_revision();
+        assert_ne!(before, after);
+        assert_eq!(count(after), Some(0));
+        if !fail_validation {
+            ds.reload_followed_settings().unwrap();
+            assert_eq!(
+                count(after),
+                None,
+                "even an identical republication retires the revision"
+            );
+        }
+    }
+
+    #[test]
+    fn followed_settings_reload_retires_the_previous_count() {
+        check_followed_record_publication(false);
+    }
+
+    #[test]
+    fn failed_validator_install_still_retires_the_previous_count() {
+        check_followed_record_publication(true);
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn session_warnings_survive_record_replacement_and_contention() {
+        use crate::reasoning::{QuerySetting, ReasonRequest};
+        use crate::sparql::reasoning::ReadWarning;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update("INSERT DATA { <http://ex.org/x> a <http://ex.org/C> }")
+            .unwrap();
+        // A backward rule forces the session path even for the forward type pattern.
+        let rules = "@prefix ex: <http://ex.org/>.
+            [fwd: (?x rdf:type ex:C) -> (?x rdf:type ex:B)]
+            [bwd: (?x ex:knows ?y) <- (?x rdf:type ex:B), (?y rdf:type ex:B)]";
+        let record = ds
+            .reasoning()
+            .run(&ReasonRequest {
+                profile: sparkles_reasoner::Profile::Rules(rules.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .record;
+        ds.set_query_reasoning(Some(QuerySetting {
+            default: Some("auto".into()),
+            stale: Some("allow".into()),
+            budget: crate::reasoning::setting::Budget {
+                max_millis: Some(30_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+        ds.update("INSERT DATA { <http://ex.org/y> a <http://ex.org/C> }")
+            .unwrap();
+        let mut opts = ds
+            .inference_view(ds.default_reasoning_mode())
+            .unwrap()
+            .query_options();
+        opts.no_cache = true;
+        let read = || {
+            let result = ds
+                .query_with("SELECT ?s { ?s a <http://ex.org/B> }", &opts)
+                .unwrap();
+            assert_eq!(result.len(), 1);
+            assert!(result.reasoning().unwrap().reads_inferred());
+            result
+        };
+        let stale = read();
+        let mut legacy = record.clone();
+        legacy.commit = None;
+        ds.state().set_reasoning(Some(legacy)).unwrap();
+        let unknown = read();
+        ds.state().set_reasoning(Some(record)).unwrap();
+        let revision = ds.query_config_revision();
+        let seq = ds.snapshot().commit;
+        assert_eq!(
+            ds.state().try_reasoning_commits_since(revision, seq),
+            Some(1)
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = ds.inner.reasoning.write();
+            scope.spawn(|| {
+                tx.send((
+                    stale.read_warning(),
+                    unknown.read_warning(),
+                    ds.state().try_reasoning_commits_since(revision, seq),
+                ))
+                .unwrap();
+            });
+            let seen = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(writer);
+            assert_eq!(
+                seen,
+                Ok((Some(ReadWarning::Stale), Some(ReadWarning::Unknown), None))
+            );
+        });
+    }
+
+    #[test]
+    fn stale_header_count_requires_an_unchanged_available_record() {
+        let ds = Dataset::memory();
+        let record = ReasoningRecord {
+            commit: Some(7),
+            position_source: Some("commit".into()),
+            dataset_id: Some(ds.store().dataset_id().to_string()),
+            ..Default::default()
+        };
+        ds.state().set_reasoning(Some(record.clone())).unwrap();
+        let revision = ds.query_config_revision();
+        let count = |at| ds.state().try_reasoning_commits_since(revision, at);
+        let warning = |at| ds.state().try_inference_warning(revision, at);
+        assert_eq!(warning(6), Some(InferenceWarning::Stale(None)));
+        assert_eq!(warning(7), Some(InferenceWarning::Stale(Some(0))));
+        assert_eq!(warning(9), Some(InferenceWarning::Stale(Some(2))));
+        assert_eq!(count(6), None);
+        assert_eq!(count(7), Some(0));
+        assert_eq!(count(9), Some(2));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = ds.inner.reasoning.write();
+            scope.spawn(|| tx.send(warning(9)).unwrap());
+            let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(writer);
+            assert_eq!(result, Ok(None));
+        });
+        ds.state().set_reasoning(Some(record.clone())).unwrap();
+        assert_eq!(count(9), None);
+        assert_eq!(warning(9), None);
+        for invalid in [
+            ReasoningRecord {
+                inherited_stale: true,
+                ..record.clone()
+            },
+            ReasoningRecord {
+                position_source: None,
+                ..record.clone()
+            },
+            ReasoningRecord {
+                dataset_id: Some("foreign".into()),
+                ..record.clone()
+            },
+            ReasoningRecord {
+                commit: None,
+                ..record
+            },
+        ] {
+            let expected = if invalid.inherited_stale {
+                InferenceWarning::Stale(None)
+            } else {
+                InferenceWarning::Unknown
+            };
+            ds.state().set_reasoning(Some(invalid)).unwrap();
+            let current = ds.query_config_revision();
+            assert_eq!(ds.state().try_inference_warning(current, 9), Some(expected));
+            assert_eq!(ds.state().try_reasoning_commits_since(current, 9), None);
+            assert_eq!(warning(9), None);
+        }
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn routing_stops_while_the_reasoning_record_is_locked() {
+        use std::time::{Duration, Instant};
+        let ds = Dataset::memory();
+        ds.set_query_reasoning(Some(crate::reasoning::QuerySetting {
+            default: Some("auto".into()),
+            profile: Some("auto".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let held = ds.inner.reasoning.write();
+            scope.spawn(|| {
+                let opts = QueryOptions {
+                    deadline: Some(Instant::now() + Duration::from_millis(100)),
+                    ..Default::default()
+                };
+                tx.send(ds.query_routing_status(&opts)).unwrap();
+            });
+            let stopped = rx.recv_timeout(Duration::from_secs(3));
+            drop(held);
+            assert!(matches!(stopped, Ok(Err(Error::Timeout))), "{stopped:?}");
+        });
+    }
 
     #[cfg(feature = "reasoning")]
     #[test]

@@ -265,6 +265,10 @@ async fn versions_and_preconditions() {
     assert_eq!(old["description"], "People at least minAge years old");
     let r = get(&s.app, "/t/queries/adults?version=1&minAge=40", "text/csv").await;
     assert_eq!(r.header("sparkles-query-version"), "1");
+    assert_eq!(
+        r.header("sparkles-query-digest"),
+        first["version"]["digest"]
+    );
     // delete, conditionally
     let r = send(
         &s.app,

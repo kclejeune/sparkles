@@ -6,7 +6,7 @@
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { LatestRun } from '$lib/supersede';
   import { baselineBadge, checkLine, fallbackText, firstResult } from '$lib/write-validation';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import Icon from './Icon.svelte';
   import ValidationConfigForm from './ValidationConfigForm.svelte';
   import { toasts } from '$lib/app.svelte';
@@ -62,11 +62,11 @@
   }
   const runs = new LatestRun();
 
-  async function load() {
+  async function load(retry?: PollRetry) {
     const owns = runs.claim('validation');
     const captured = target;
     try {
-      const v = await api.writeValidation(captured);
+      const v = await api.writeValidation(captured, undefined, retry);
       if (!owns() || captured !== target) return;
       response = { target: captured, value: v ? { kind: 'on', v } : { kind: 'off' } };
       failure = null;
@@ -97,8 +97,8 @@
     // less often while they do not move
     let last = '';
     const p = poll(
-      async () => {
-        await load();
+      async (retry) => {
+        await load(retry);
         const counters = JSON.stringify(loaded?.kind === 'on' ? loaded.v.status : null);
         const changed = last !== '' && counters !== last;
         last = counters;

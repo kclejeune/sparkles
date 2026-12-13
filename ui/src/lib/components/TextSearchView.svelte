@@ -7,7 +7,7 @@
   import { shortLabel } from '$lib/graph';
   import { displayIri, type PrefixMap } from '$lib/rdf';
   import { LatestRun } from '$lib/supersede';
-  import { poll } from '$lib/poll';
+  import { poll, type PollRetry } from '$lib/poll';
   import { textErrorHint, textSearch, type TextHit } from '$lib/textsearch';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
@@ -45,10 +45,10 @@
   let ctl: AbortController | null = null;
   let debounce: ReturnType<typeof setTimeout> | undefined;
 
-  async function loadStatus(name: string) {
+  async function loadStatus(name: string, retry?: PollRetry) {
     const owns = runs.claim('text-status');
     try {
-      const next = await api.textStatus(name);
+      const next = await api.textStatus(name, undefined, retry);
       if (!owns() || name !== ds) return;
       status = next;
       statusError = null;
@@ -121,7 +121,7 @@
 
   onMount(() => {
     if (query.trim()) void run();
-    const recovery = poll(() => loadStatus(ds), {
+    const recovery = poll((retry) => loadStatus(ds, retry), {
       interval: 2000,
       when: () => !!status && typeof status === 'object' && status.state === 'rebuilding',
       target: () => panel,

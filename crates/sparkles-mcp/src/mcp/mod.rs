@@ -91,6 +91,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+const DEFAULT_MAX_CONCURRENT: usize = 4;
+const STDIO_EOF_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `sparkles mcp` arguments.
 #[derive(clap::Args, Debug)]
 pub struct McpArgs {
@@ -161,7 +164,7 @@ pub struct McpArgs {
     #[arg(long, value_name = "N", default_value_t = 1 << 20)]
     pub mcp_max_bytes: usize,
     /// Tool calls that run at once; further calls wait for a slot
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_CONCURRENT)]
     pub max_concurrent: usize,
     /// Do not offer this tool (repeatable)
     #[arg(long, value_name = "NAME")]
@@ -259,7 +262,7 @@ impl Default for McpConfig {
             query_memory_bytes: Some(2 << 30),
             allow_service: false,
             allow_update: false,
-            max_concurrent: 4,
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
             disabled: BTreeSet::new(),
             profiles: Vec::new(),
             only: None,

@@ -12,7 +12,7 @@ const binary = process.env.SPARKLES_CLIENT_TEST_SERVER_BIN;
 test(
   'real Sparkles server: memory branch isolation, streaming queries, snapshots, GSP ETags, history and typed administration',
   { skip: !binary, timeout: 30_000 },
-  async () => {
+  async (t) => {
     const directory = await mkdtemp(join(tmpdir(), 'sparkles-client-server-'));
     const proxyRequests = [];
     const proxy = http.createServer((request, response) => {
@@ -86,6 +86,25 @@ test(
       assert.equal(page.head, 2n);
       const next = await branch.commits({ limit: 1, before: 2n });
       assert.equal(next.commits[0].seq, 1n);
+      const preview = await branch.previewUpdate('INSERT DATA { <urn:preview> <urn:p> 1 }', {
+        changes: 1,
+      });
+      assert.equal(preview.outcome, 'commit');
+      assert.equal(preview.committed, false);
+      assert.equal(preview.head, 2n);
+      assert.equal(preview.changes.total, 1n);
+      assert.equal(await branch.ask('ASK { <urn:preview> <urn:p> 1 }'), false);
+      assert.equal((await branch.commits({ limit: 1 })).head, 2n);
+      await assert.rejects(
+        branch.batch([
+          'INSERT DATA { <urn:partial> <urn:p> 1 } # keep the separator outside the comment',
+          'LOAD <urn:unsupported-scheme>',
+          'INSERT DATA { <urn:partial> <urn:p> 2 }',
+        ]),
+        /LOAD/,
+      );
+      assert.equal(await branch.ask('ASK { <urn:partial> <urn:p> ?o }'), false);
+      assert.equal((await branch.commits({ limit: 1 })).head, 2n);
       const graph = factory.namedNode('urn:g');
       await branch.graphs.put(graph, '<urn:g-s> <urn:p> "graph" .', {
         contentType: 'application/n-triples',
@@ -115,6 +134,12 @@ test(
         async () => (await branch.select('SELECT ?s WHERE { ?s ?p ?o }', { maxRows: 1 })).toArray(),
         BudgetExceededError,
       );
+      const batch = await branch.batch([
+        'PREFIX ex: <urn:> INSERT DATA { ex:batch ex:p "first; part" };',
+        'INSERT DATA { ex:batch ex:p "second part" }',
+      ]);
+      assert.equal(batch.inserted, 2n);
+      assert.equal(batch.receipt.commit.seq, (await branch.commits({ limit: 1 })).head);
       const administrative = await client.api.GET('/$/datasets/{name}', {
         params: { path: { name: 'wiki' } },
       });
@@ -125,6 +150,54 @@ test(
       });
       assert.equal(renamed.response.status, 200);
       assert(await client.dataset('wiki', 'renamed').ask('ASK { <urn:t> <urn:p> 2 }'));
+
+      await t.test('preview preserves combined WAL guard and quota refusals', async () => {
+        const ds = 'guarded';
+        const created = await client.api.POST('/$/datasets', {
+          body: { dbName: ds, dbType: 'persistent' },
+        });
+        assert.equal(created.response.status, 201, JSON.stringify(created.error));
+        const params = { path: { ds } };
+        const guard = await client.api.PUT('/$/validation/{ds}', {
+          params,
+          body: {
+            mode: 'reject',
+            shapes: {
+              format: 'text/turtle',
+              inline: `@prefix sh: <http://www.w3.org/ns/shacl#> .
+<urn:shape> a sh:NodeShape ; sh:targetClass <urn:Person> ;
+  sh:property [ sh:path <urn:name> ; sh:minCount 1 ] .`,
+            },
+          },
+        });
+        assert.equal(guard.response.status, 200, JSON.stringify(guard.error));
+        const quota = await client.api.GET('/$/quota/{ds}', { params });
+        assert.equal(quota.response.status, 200, JSON.stringify(quota.error));
+        const limit = quota.data.usedBytes + 10;
+        const limited = await client.api.PUT('/$/quota/{ds}', {
+          params,
+          body: { maxBytes: limit },
+        });
+        assert.equal(limited.response.status, 200, JSON.stringify(limited.error));
+
+        const dataset = client.dataset(ds);
+        const { head } = await dataset.commits({ limit: 1 });
+        const preview = await dataset.previewUpdate(
+          `INSERT DATA { <urn:alice> a <urn:Person> ; <urn:padding> "${'x'.repeat(1024)}" }`,
+        );
+        assert.equal(preview.outcome, 'rejected');
+        assert.equal(preview.committed, false);
+        assert.equal(preview.wouldCommit, true);
+        assert.equal(preview.head, head);
+        assert.equal(preview.commit.seq, head + 1n);
+        assert.equal(preview.commit.bulk, false);
+        assert.equal(preview.validation?.status, 'rejected');
+        assert.equal(preview.storage.status, 'refused');
+        assert.equal(preview.storage.limit, limit);
+        assert(preview.storage.projected > limit);
+        assert.equal((await dataset.commits({ limit: 1 })).head, head);
+        assert.equal(await dataset.ask('ASK { <urn:alice> a <urn:Person> }'), false);
+      });
     } finally {
       if (server) await stopServer(server);
       restoreProxy?.();

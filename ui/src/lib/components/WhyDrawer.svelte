@@ -2,7 +2,7 @@
   import type { MaterializationPin, WhyTriple } from '$lib/why';
   import type { DiagnosticFinding, JustificationInputs } from '$lib/api';
 
-  export type WhyDrawerTarget =
+  type ProofTarget =
     | {
         kind: 'triple';
         triple: WhyTriple;
@@ -30,6 +30,11 @@
         pinnedMaterialization?: MaterializationPin | null;
         past?: boolean;
       };
+
+  export type WhyDrawerTarget = ProofTarget & {
+    /** The control that opened the proof, when the caller has one. */
+    opener?: HTMLElement;
+  };
 </script>
 
 <script lang="ts">
@@ -60,6 +65,9 @@
     onclose: () => void;
   } = $props();
 
+  const uid = $props.id();
+  const titleId = `why-drawer-title-${uid}`;
+  let backdropPress = false;
   let sameAsPair = $state<{ s: string; o: string } | null>(null);
 
   $effect(() => {
@@ -80,193 +88,239 @@
       : null,
   );
 
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && target) {
-      e.preventDefault();
-      e.stopPropagation();
-      onclose();
+  function ownFocus(dialog: HTMLDialogElement) {
+    const doc = dialog.ownerDocument;
+    const previous = doc.activeElement;
+    const opener =
+      target?.opener ??
+      (previous instanceof HTMLElement && previous !== doc.body ? previous : null);
+    const candidates: HTMLElement[] = opener ? [opener] : [];
+    for (let ancestor = opener?.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      if (ancestor.matches('[tabindex], dialog')) candidates.push(ancestor);
     }
+    const workspace = dialog.closest<HTMLElement>('main[tabindex]');
+    if (workspace) candidates.push(workspace);
+
+    backdropPress = false;
+    dialog.showModal();
+
+    return {
+      destroy() {
+        dialog.close();
+        // Native close can restore the previously focused element even when a different
+        // control invoked the proof. Removing the dialog can also leave focus on the body.
+        queueMicrotask(() => {
+          const active = doc.activeElement;
+          if (
+            active &&
+            active !== previous &&
+            active !== doc.body &&
+            active !== doc.documentElement
+          )
+            return;
+          for (const candidate of candidates) {
+            if (!candidate.isConnected) continue;
+            if (candidate !== doc.activeElement) candidate.focus({ preventScroll: true });
+            if (candidate.contains(doc.activeElement)) break;
+          }
+        });
+      },
+    };
+  }
+
+  function hitBackdrop(e: MouseEvent, dialog: HTMLDialogElement) {
+    if (e.target !== dialog) return false;
+    const { left, right, top, bottom } = dialog.getBoundingClientRect();
+    return e.clientX < left || e.clientX >= right || e.clientY < top || e.clientY >= bottom;
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
-
 {#if target}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="why-backdrop" onclick={onclose} data-testid="why-drawer-backdrop">
-    <div
-      class="why-drawer"
-      role="dialog"
-      tabindex="-1"
-      aria-modal="true"
-      aria-label="Why? Proof and Justification"
-      data-testid="why-drawer"
-      onclick={(e) => e.stopPropagation()}
-    >
-      {#if target.kind === 'triple'}
-        <div class="drawer-banner">
+  <dialog
+    class="why-drawer"
+    data-testid="why-drawer"
+    aria-labelledby={titleId}
+    use:ownFocus
+    oncancel={(e) => {
+      e.preventDefault();
+      onclose();
+    }}
+    onkeydown={(e) => {
+      // The browser routes the close request to the top modal. Keep page shortcuts from
+      // handling the key that generated it.
+      if (e.key === 'Escape') e.stopPropagation();
+    }}
+    onpointerdown={(e) => {
+      backdropPress = e.isPrimary && e.button === 0 && hitBackdrop(e, e.currentTarget);
+    }}
+    onpointercancel={() => (backdropPress = false)}
+    onclick={(e) => {
+      const dismiss = backdropPress && e.detail > 0 && hitBackdrop(e, e.currentTarget);
+      backdropPress = false;
+      if (dismiss) onclose();
+    }}
+  >
+    <div class="drawer-head">
+      <div class="head-meta">
+        <!-- svelte-ignore a11y_autofocus (initial focus for the proof dialog) -->
+        <h2 id={titleId} tabindex="-1" autofocus>
+          {#if target.kind === 'triple'}
+            <Icon name="info" size={15} /> Why is this inferred?
+          {:else if target.kind === 'class'}
+            <Icon name="alert" size={15} /> {target.title ?? 'Class justification'}
+          {:else}
+            <Icon name="merge" size={15} /> Why are these owl:sameAs?
+          {/if}
+        </h2>
+        {#if target.kind === 'triple'}
           <div class="banner-title">
             <span class="badge inferred">{target.badge ?? 'Inferred triple'}</span>
             {#if target.title}<span class="faint small">{target.title}</span>{/if}
           </div>
+        {:else if target.kind === 'class' && target.subtitle}
+          <span class="faint small">{target.subtitle}</span>
+        {:else if target.kind === 'sameAs'}
+          <span class="faint small">Identity equivalence derivation</span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        class="btn sm icon ghost"
+        aria-label={target.kind === 'triple' ? 'Close Why?' : 'Close Why? drawer'}
+        title="Close (Escape)"
+        onclick={onclose}
+      >
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+    {#if target.kind === 'triple'}
+      <div class="drawer-body">
+        <WhyPanel
+          {ds}
+          triple={target.triple}
+          {prefixes}
+          past={target.past}
+          pinnedMaterialization={target.pinnedMaterialization ?? null}
+          {onshow}
+          {onopen}
+          embedded
+        />
+      </div>
+    {:else if target.kind === 'class'}
+      <div class="drawer-target">
+        <span class="badge danger">Unsatisfiable</span>
+        {#if onopen}
+          <button
+            type="button"
+            class="iri-btn mono"
+            title={target.classIri}
+            onclick={() => {
+              onopen(target.classIri);
+              onclose();
+            }}
+          >
+            {displayIri(target.classIri, prefixes)}
+          </button>
+        {:else}
+          <code class="mono" title={target.classIri}>{displayIri(target.classIri, prefixes)}</code>
+        {/if}
+      </div>
+      <div class="drawer-body padded">
+        <JustificationPanel
+          {ds}
+          classIri={target.finding ? undefined : target.classIri}
+          finding={target.finding}
+          commit={target.commit}
+          profile={target.profile}
+          inputs={target.inputs}
+          scopeNotice={target.scopeNotice}
+          {prefixes}
+          autoStart
+          onopen={onopen
+            ? (iri) => {
+                onopen(iri);
+                onclose();
+              }
+            : undefined}
+        />
+      </div>
+    {:else}
+      {#if target.cluster && target.cluster.length > 2}
+        <div class="cluster-bar" aria-label="Equivalence cluster members">
+          <span class="faint small">Cluster ({target.cluster.length} equivalent IRIs):</span>
+          <div class="cluster-chips">
+            {#each target.cluster as member (member)}
+              <button
+                type="button"
+                class="cluster-chip mono"
+                class:active={sameAsPair?.s === member || sameAsPair?.o === member}
+                title={member}
+                onclick={() => {
+                  if (member !== target.subject) {
+                    sameAsPair = { s: target.subject, o: member };
+                  } else {
+                    const other = target.cluster?.find((m) => m !== member);
+                    if (other) sameAsPair = { s: member, o: other };
+                  }
+                }}
+              >
+                {displayIri(member, prefixes)}
+              </button>
+            {/each}
+          </div>
         </div>
+      {/if}
+      {#if activeSameAsTriple}
         <div class="drawer-body">
           <WhyPanel
             {ds}
-            triple={target.triple}
+            triple={activeSameAsTriple}
             {prefixes}
             past={target.past}
             pinnedMaterialization={target.pinnedMaterialization ?? null}
             {onshow}
             {onopen}
-            {onclose}
+            embedded
           />
         </div>
-      {:else if target.kind === 'class'}
-        <div class="drawer-head">
-          <div class="head-meta">
-            <h2>
-              <Icon name="alert" size={15} />
-              {target.title ?? 'Class justification'}
-            </h2>
-            {#if target.subtitle}
-              <span class="faint small">{target.subtitle}</span>
-            {/if}
-          </div>
-          <button
-            type="button"
-            class="btn sm icon ghost"
-            aria-label="Close Why? drawer"
-            title="Close (Escape)"
-            onclick={onclose}
-          >
-            <Icon name="x" size={14} />
-          </button>
-        </div>
-        <div class="drawer-target">
-          <span class="badge danger">Unsatisfiable</span>
-          {#if onopen}
-            <button
-              type="button"
-              class="iri-btn mono"
-              title={target.classIri}
-              onclick={() => {
-                onopen(target.classIri);
-                onclose();
-              }}
-            >
-              {displayIri(target.classIri, prefixes)}
-            </button>
-          {:else}
-            <code class="mono" title={target.classIri}>{displayIri(target.classIri, prefixes)}</code
-            >
-          {/if}
-        </div>
-        <div class="drawer-body padded">
-          <JustificationPanel
-            {ds}
-            classIri={target.finding ? undefined : target.classIri}
-            finding={target.finding}
-            commit={target.commit}
-            profile={target.profile}
-            inputs={target.inputs}
-            scopeNotice={target.scopeNotice}
-            {prefixes}
-            autoStart
-            onopen={onopen
-              ? (iri) => {
-                  onopen(iri);
-                  onclose();
-                }
-              : undefined}
-          />
-        </div>
-      {:else if target.kind === 'sameAs'}
-        <div class="drawer-head">
-          <div class="head-meta">
-            <h2>
-              <Icon name="merge" size={15} />
-              Why are these owl:sameAs?
-            </h2>
-            <span class="faint small">Identity equivalence derivation</span>
-          </div>
-          <button
-            type="button"
-            class="btn sm icon ghost"
-            aria-label="Close Why? drawer"
-            title="Close (Escape)"
-            onclick={onclose}
-          >
-            <Icon name="x" size={14} />
-          </button>
-        </div>
-        {#if target.cluster && target.cluster.length > 2}
-          <div class="cluster-bar" aria-label="Equivalence cluster members">
-            <span class="faint small">Cluster ({target.cluster.length} equivalent IRIs):</span>
-            <div class="cluster-chips">
-              {#each target.cluster as member (member)}
-                <button
-                  type="button"
-                  class="cluster-chip mono"
-                  class:active={sameAsPair?.s === member || sameAsPair?.o === member}
-                  title={member}
-                  onclick={() => {
-                    if (member !== target.subject) {
-                      sameAsPair = { s: target.subject, o: member };
-                    } else {
-                      const other = target.cluster?.find((m) => m !== member);
-                      if (other) sameAsPair = { s: member, o: other };
-                    }
-                  }}
-                >
-                  {displayIri(member, prefixes)}
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-        {#if activeSameAsTriple}
-          <div class="drawer-body">
-            <WhyPanel
-              {ds}
-              triple={activeSameAsTriple}
-              {prefixes}
-              past={target.past}
-              pinnedMaterialization={target.pinnedMaterialization ?? null}
-              {onshow}
-              {onopen}
-              {onclose}
-            />
-          </div>
-        {/if}
       {/if}
-    </div>
-  </div>
+    {/if}
+  </dialog>
 {/if}
 
 <style>
-  .why-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    background: color-mix(in srgb, var(--bg, #000) 42%, transparent);
-    display: flex;
-    justify-content: flex-end;
-  }
   .why-drawer {
+    position: fixed;
+    inset: 0 0 0 auto;
+    margin: 0;
+    padding: 0;
     width: min(560px, 94vw);
-    height: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: none;
     background: var(--surface);
+    color: var(--text);
+    border: 0;
     border-left: 1px solid var(--border-strong);
     box-shadow: -8px 0 28px color-mix(in srgb, #000 22%, transparent);
-    display: flex;
     flex-direction: column;
-    min-height: 0;
+    overflow: hidden;
+  }
+  .why-drawer[open] {
+    display: flex;
     animation: slide-in 0.16s ease-out;
   }
-  @media (prefers-reduced-motion: reduce) {
+  .why-drawer::backdrop {
+    background: var(--scrim);
+  }
+  @media (max-width: 760px) {
     .why-drawer {
+      width: 100%;
+      border: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .why-drawer[open] {
       animation: none;
     }
   }
@@ -279,12 +333,6 @@
       transform: translateX(0);
       opacity: 1;
     }
-  }
-  .drawer-banner {
-    padding: 8px 16px 0;
-    display: flex;
-    align-items: center;
-    gap: 8px;
   }
   .banner-title {
     display: flex;
@@ -301,6 +349,8 @@
     border-bottom: 1px solid var(--border);
   }
   .head-meta {
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: grid;
     gap: 2px;
   }
@@ -312,6 +362,7 @@
     gap: 6px;
   }
   .drawer-target {
+    overflow-wrap: anywhere;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -347,6 +398,8 @@
     gap: 5px;
   }
   .cluster-chip {
+    max-width: 100%;
+    overflow-wrap: anywhere;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--text-2);

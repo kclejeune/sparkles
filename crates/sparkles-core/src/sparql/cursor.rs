@@ -1633,7 +1633,8 @@ impl Buffer {
             for _ in chunk {
                 let mut col = Vec::new();
                 if rows > 0 {
-                    col.reserve_exact(rows);
+                    col.try_reserve_exact(rows)
+                        .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
                     col_bytes = col_bytes.saturating_add(col.capacity() as u64 * 8);
                 }
                 cols.push(col);
@@ -2416,6 +2417,15 @@ impl QueryExecution {
             Self::Select(c) => c.reasoning(),
             Self::Graph(c) => c.reasoning(),
             Self::Eager(r) | Self::Ask(r) => r.result().inner.ctx.reasoning.clone(),
+        }
+    }
+    /// The C08 warning selected with this execution's materialization.
+    #[doc(hidden)]
+    pub fn read_warning(&self) -> Option<super::reasoning::ReadWarning> {
+        match self {
+            Self::Select(c) => c.ctx.read_warning,
+            Self::Graph(c) => c.read_warning(),
+            Self::Eager(r) | Self::Ask(r) => r.result().read_warning(),
         }
     }
     /// Whether this execution's query calls a graph algorithm.

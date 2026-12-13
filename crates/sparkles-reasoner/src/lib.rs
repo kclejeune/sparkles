@@ -48,6 +48,7 @@ mod predicate_components;
 pub mod qlrewrite;
 pub mod query;
 mod reuse;
+pub mod router;
 pub mod shacl_af;
 mod specialize;
 pub mod tables;
@@ -71,6 +72,10 @@ pub use parser::{
     owl_program, parse_rules, rules_text, uses_program,
 };
 pub use predicate_components::DerivedCounts;
+pub use router::{
+    ProfileRequest, ROUTER_VERSION, RouteCoverage, RouteDecision, RouteIntent, RouteOptions,
+    RouteRow, effective_program_digest, parse_promotion_ceiling,
+};
 pub use sparkles_budget::ParentHandle;
 
 use anyhow::Context as _;
@@ -320,6 +325,14 @@ pub struct ReasonOptions {
     /// read. An error fails the run, and a long check observes [`cancel`](Self::cancel)
     /// itself.
     pub inspect: Option<InspectFn>,
+    /// Called once under the writer lock with the snapshot and resolved inputs before
+    /// deriving, to resolve an automatic profile selection against the exact snapshot the
+    /// rules read. When `None`, `ProfileRequest::Auto` runs the built-in router directly.
+    pub resolve_profile: Option<ResolveProfileFn>,
+    /// Optional ceiling bounding upward profile promotion for `ProfileRequest::Auto`
+    /// materializations (for example, keeping scheduled reruns at or below the previous
+    /// resolved profile). Demotion is never blocked.
+    pub promotion_ceiling: Option<Profile>,
     /// How existential rules (TGDs) evaluate triggers: [`ChaseMode::Restricted`] by
     /// default (spec C24 §6.5) or [`ChaseMode::SemiOblivious`].
     pub chase_mode: ChaseMode,
@@ -332,6 +345,13 @@ pub struct ReasonOptions {
 /// A check of the state a run reads ([`ReasonOptions::inspect`]).
 pub type InspectFn =
     Arc<dyn Fn(&Arc<sparkles_core::store::Snapshot>) -> anyhow::Result<Vec<String>> + Send + Sync>;
+
+/// A profile resolver hook run under the writer lock ([`ReasonOptions::resolve_profile`]).
+pub type ResolveProfileFn = Arc<
+    dyn Fn(&Arc<sparkles_core::store::Snapshot>, &inputs::Resolved) -> anyhow::Result<RouteDecision>
+        + Send
+        + Sync,
+>;
 
 impl Default for ReasonOptions {
     fn default() -> Self {
@@ -353,6 +373,8 @@ impl Default for ReasonOptions {
             witnesses: None,
             inferred_change: false,
             inspect: None,
+            resolve_profile: None,
+            promotion_ceiling: None,
             chase_mode: ChaseMode::Restricted,
             require_weakly_acyclic: true,
         }
@@ -377,6 +399,11 @@ impl fmt::Debug for ReasonOptions {
             .field("sampled_planning", &self.sampled_planning)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
+            .field(
+                "resolve_profile",
+                &self.resolve_profile.as_ref().map(|_| "…"),
+            )
+            .field("promotion_ceiling", &self.promotion_ceiling)
             .field("chase_mode", &self.chase_mode)
             .field("require_weakly_acyclic", &self.require_weakly_acyclic)
             .finish()
@@ -386,7 +413,24 @@ impl fmt::Debug for ReasonOptions {
 /// Outcome of a reasoning run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReasonReport {
+    /// Legacy profile name: always equal to the **resolved** executable profile.
     pub profile: String,
+    /// Requested profile selector (`"auto"` or explicit profile name).
+    pub requested_profile: Option<String>,
+    /// Resolved executable profile name (matches [`profile`](Self::profile)).
+    pub resolved_profile: Option<String>,
+    /// Router version used when [`requested_profile`](Self::requested_profile) is `"auto"`.
+    pub router_version: Option<u32>,
+    /// Canonical sorted route reasons when automatic routing ran.
+    pub route_reasons: Vec<String>,
+    /// Base snapshot commit (`seq`) inspected and read before committing output.
+    pub source_commit: Option<u64>,
+    /// Hex digest of the effective resolved program, extras, and input policy.
+    pub program_digest: Option<String>,
+    /// Exact count of validated OWL axioms outside the RL envelope, when inspected.
+    pub outside_rl_axioms: Option<usize>,
+    /// Previous resolved profile when an incremental run fell back due to a route/program change.
+    pub previous_profile: Option<String>,
     /// number of rules that were run (after flattening nested rules and skipping
     /// unsupported ones)
     pub rules: usize,
@@ -2799,15 +2843,43 @@ pub fn materialize_incremental_prepared_with_memory(
     opts: &ReasonOptions,
     prepare: impl FnOnce(&Resolved, &[String], &mut PreparationMemory<'_>) -> anyhow::Result<()> + Send,
 ) -> anyhow::Result<ReasonReport> {
+    let request = ProfileRequest::Explicit(profile.clone());
+    materialize_request_prepared_with_memory(store, &request, extras, inc, opts, prepare)
+}
+
+/// [`materialize_incremental`] for a [`ProfileRequest`] (`Auto` or explicit [`Profile`]),
+/// resolving `Auto` inside the writer lock against the exact snapshot the rules read.
+pub fn materialize_request_incremental(
+    store: &Store,
+    request: &ProfileRequest,
+    extras: &Extras,
+    inc: Incremental<'_>,
+    opts: &ReasonOptions,
+) -> anyhow::Result<ReasonReport> {
+    materialize_request_prepared_with_memory(store, request, extras, inc, opts, |_, _, _| Ok(()))
+}
+
+/// [`materialize_incremental_prepared_with_memory`] for a [`ProfileRequest`].
+#[doc(hidden)]
+pub fn materialize_request_prepared_with_memory(
+    store: &Store,
+    request: &ProfileRequest,
+    extras: &Extras,
+    inc: Incremental<'_>,
+    opts: &ReasonOptions,
+    prepare: impl FnOnce(&Resolved, &[String], &mut PreparationMemory<'_>) -> anyhow::Result<()> + Send,
+) -> anyhow::Result<ReasonReport> {
     extras.validate()?;
     opts.inputs.validate()?;
-    refuse_query_only(profile)?;
+    if let Some(p) = request.explicit() {
+        refuse_query_only(p)?;
+    }
     let t0 = Instant::now();
     run_materialization(opts, |exec| {
         materialize_admitted(
             exec,
             store,
-            profile,
+            request,
             extras,
             inc,
             opts,
@@ -2819,6 +2891,7 @@ pub fn materialize_incremental_prepared_with_memory(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn materialize_contract(
     store: &Store,
     profile: &Profile,
@@ -2827,15 +2900,29 @@ pub(crate) fn materialize_contract(
     opts: &ReasonOptions,
     controls: &contract::ContractControls,
 ) -> anyhow::Result<contract::MaterializeOutcome> {
+    let request = ProfileRequest::Explicit(profile.clone());
+    materialize_request_contract(store, &request, extras, inc, opts, controls)
+}
+
+pub(crate) fn materialize_request_contract(
+    store: &Store,
+    request: &ProfileRequest,
+    extras: &Extras,
+    inc: Incremental<'_>,
+    opts: &ReasonOptions,
+    controls: &contract::ContractControls,
+) -> anyhow::Result<contract::MaterializeOutcome> {
     extras.validate()?;
     opts.inputs.validate()?;
-    refuse_query_only(profile)?;
+    if let Some(p) = request.explicit() {
+        refuse_query_only(p)?;
+    }
     let t0 = Instant::now();
     run_materialization(opts, |exec| {
         materialize_admitted(
             exec,
             store,
-            profile,
+            request,
             extras,
             inc,
             opts,
@@ -2876,10 +2963,11 @@ pub(crate) fn materialize_with_exec(
     opts.inputs.validate()?;
     refuse_query_only(profile)?;
     let t0 = Instant::now();
+    let request = ProfileRequest::Explicit(profile.clone());
     materialize_admitted(
         exec,
         store,
-        profile,
+        &request,
         extras,
         Incremental::default(),
         opts,
@@ -2910,7 +2998,7 @@ struct UpdateTelemetry {
 fn materialize_admitted(
     exec: &pool::Exec,
     store: &Store,
-    profile: &Profile,
+    request: &ProfileRequest,
     extras: &Extras,
     inc: Incremental<'_>,
     opts: &ReasonOptions,
@@ -3013,7 +3101,57 @@ fn materialize_admitted(
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .map_or(0, |r| r.base_moved() as u64);
-    let inspected = match &opts.inspect {
+    // Resolve the profile request under the writer lock against the exact snapshot the
+    // rules will read (Fable steer #1).
+    let (resolved_profile_owned, route_decision) = if let Some(resolver) = &opts.resolve_profile {
+        progress(opts, 0.03, "selecting reasoning profile");
+        let decision = resolver(&snap, &resolved)?;
+        let p = decision.resolved_profile.clone();
+        (p, Some(decision))
+    } else if request.is_auto() {
+        progress(opts, 0.03, "selecting reasoning profile");
+        let route_budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+        let cancel = opts.cancel.clone();
+        let stop = move || -> anyhow::Result<()> {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                anyhow::bail!("reasoning cancelled");
+            }
+            Ok(())
+        };
+        let ids = resolved.ids(&snap);
+        let decision = router::route_request(
+            &snap,
+            &resolved,
+            &ids,
+            request,
+            RouteIntent::Materialize,
+            &RouteOptions {
+                promotion_ceiling: opts.promotion_ceiling.clone(),
+            },
+            &route_budget,
+            &stop,
+        )?;
+        let p = decision.resolved_profile.clone();
+        (p, Some(decision))
+    } else {
+        let p = request
+            .explicit()
+            .expect("non-auto request carries explicit profile")
+            .clone();
+        (p, None)
+    };
+    refuse_query_only(&resolved_profile_owned)?;
+    let profile = &resolved_profile_owned;
+    let route_meta = RouteMeta::of(
+        request,
+        profile,
+        extras,
+        &opts.inputs,
+        snap.commit,
+        route_decision.as_ref(),
+        controls.prior_state.as_ref(),
+    );
+    let mut inspected = match &opts.inspect {
         Some(f) => {
             // the first progress report says the run holds the lock, so that a waiting
             // write can supersede it during the check
@@ -3022,6 +3160,9 @@ fn materialize_admitted(
         }
         None => Vec::new(),
     };
+    if let Some(decision) = &route_decision {
+        inspected.extend(decision.warnings.iter().cloned());
+    }
     let digest = rules_digest(profile, extras);
     if let Profile::ShaclAf(cfg) = profile {
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
@@ -3255,7 +3396,7 @@ fn materialize_admitted(
             fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes,
         };
-        let finished = finish(
+        let mut finished = finish(
             exec,
             store,
             txn,
@@ -3273,8 +3414,10 @@ fn materialize_admitted(
             Some(&mut shacl_guard),
             prepare,
         )?;
+        route_meta.apply(&mut finished.report);
         return Ok(contract::MaterializeOutcome {
             report: finished.report,
+            resolved_profile: profile.clone(),
             committed_epoch: finished.committed_epoch,
             fallback_reason,
             delta_source,
@@ -3328,7 +3471,7 @@ fn materialize_admitted(
                     &mut cache_guard.receipt,
                 ) {
                     Ok((done, telemetry)) => {
-                        let finished = finish(
+                        let mut finished = finish(
                             exec,
                             store,
                             txn,
@@ -3346,8 +3489,10 @@ fn materialize_admitted(
                             Some(&mut cache_guard),
                             prepare,
                         )?;
+                        route_meta.apply(&mut finished.report);
                         return Ok(contract::MaterializeOutcome {
                             report: finished.report,
+                            resolved_profile: profile.clone(),
                             committed_epoch: finished.committed_epoch,
                             fallback_reason: None,
                             delta_source,
@@ -3487,7 +3632,7 @@ fn materialize_admitted(
             }
         }
     };
-    let finished = finish(
+    let mut finished = finish(
         exec,
         store,
         txn,
@@ -3505,8 +3650,10 @@ fn materialize_admitted(
         Some(&mut cache_guard),
         prepare,
     )?;
+    route_meta.apply(&mut finished.report);
     Ok(contract::MaterializeOutcome {
         report: finished.report,
+        resolved_profile: profile.clone(),
         committed_epoch: finished.committed_epoch,
         fallback_reason,
         delta_source,
@@ -4121,6 +4268,7 @@ pub(crate) struct TestWriteFullSpoolStats {
 }
 
 /// Fault modes for post-translation published Z-set ID validation tests.
+#[cfg(any(test, feature = "failpoints"))]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestPostTranslationZSetFault {
@@ -4132,8 +4280,10 @@ pub enum TestPostTranslationZSetFault {
 }
 
 thread_local! {
+    #[cfg(any(test, feature = "failpoints"))]
     static TEST_POST_COMMIT_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
         const { std::cell::RefCell::new(None) };
+    #[cfg(any(test, feature = "failpoints"))]
     static TEST_POST_TRANSLATION_ZSET_FAULT: std::cell::Cell<Option<TestPostTranslationZSetFault>> =
         const { std::cell::Cell::new(None) };
     #[cfg(test)]
@@ -4158,6 +4308,7 @@ pub(crate) fn test_take_write_full_spool_stats() -> Option<TestWriteFullSpoolSta
 
 /// Install a thread-local callback invoked immediately after `commit_with_snapshot()` and
 /// before post-commit epoch capture. For deterministic concurrency tests.
+#[cfg(any(test, feature = "failpoints"))]
 #[doc(hidden)]
 pub fn test_set_post_commit_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
     TEST_POST_COMMIT_HOOK.with(|slot| {
@@ -4166,6 +4317,7 @@ pub fn test_set_post_commit_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
 }
 
 /// Install a thread-local post-translation Z-set validation fault. For tests.
+#[cfg(any(test, feature = "failpoints"))]
 #[doc(hidden)]
 pub fn test_set_post_translation_zset_fault(fault: Option<TestPostTranslationZSetFault>) {
     TEST_POST_TRANSLATION_ZSET_FAULT.with(|slot| slot.set(fault));
@@ -4248,6 +4400,69 @@ fn decode_txn_triple(
         anyhow::bail!("staged triple has non-IRI predicate {p}");
     };
     Ok(Triple::new(s, p, o))
+}
+
+struct RouteMeta {
+    requested_profile: String,
+    resolved_profile: String,
+    router_version: Option<u32>,
+    route_reasons: Vec<String>,
+    source_commit: u64,
+    program_digest: String,
+    outside_rl_axioms: Option<usize>,
+    previous_profile: Option<String>,
+}
+
+impl RouteMeta {
+    fn of(
+        request: &ProfileRequest,
+        profile: &Profile,
+        extras: &Extras,
+        inputs: &Inputs,
+        source_commit: u64,
+        decision: Option<&RouteDecision>,
+        prior_state: Option<&contract::DerivationStateId>,
+    ) -> Self {
+        let resolved_profile = match profile {
+            Profile::ShaclAf(c) => c.text(),
+            _ => profile.name().to_string(),
+        };
+        let previous_profile = prior_state
+            .map(|s| s.program.profile.clone())
+            // ProgramIdentity keeps the bare profile family. The digest covers its options.
+            .filter(|prev| prev != profile.name());
+        let (requested_profile, router_version, route_reasons, outside_rl_axioms) = match decision {
+            Some(d) => (
+                d.requested_profile.clone(),
+                Some(d.router_version),
+                d.route_reasons.clone(),
+                (d.coverage.outside_rl_axioms > 0).then_some(d.coverage.outside_rl_axioms),
+            ),
+            None => (request.persisted_name(), None, Vec::new(), None),
+        };
+        RouteMeta {
+            requested_profile,
+            resolved_profile,
+            router_version,
+            route_reasons,
+            source_commit,
+            program_digest: router::effective_program_digest(profile, extras, inputs),
+            outside_rl_axioms,
+            previous_profile,
+        }
+    }
+
+    fn apply(&self, report: &mut ReasonReport) {
+        report.profile.clone_from(&self.resolved_profile);
+        report.requested_profile = Some(self.requested_profile.clone());
+        report.resolved_profile = Some(self.resolved_profile.clone());
+        report.router_version = self.router_version;
+        report.route_reasons = self.route_reasons.clone();
+        report.source_commit = Some(self.source_commit);
+        report.program_digest = Some(self.program_digest.clone());
+        report.outside_rl_axioms = self.outside_rl_axioms;
+        report.previous_profile = self.previous_profile.clone();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4393,6 +4608,7 @@ fn finish(
     if let Some(guard) = cache_guard {
         guard.disarm();
     }
+    #[cfg(any(test, feature = "failpoints"))]
     if let Some(hook) = TEST_POST_COMMIT_HOOK.with(|slot| slot.borrow().clone()) {
         hook();
     }
@@ -4448,28 +4664,35 @@ fn finish(
     if let Some(parity_cfg) = &controls.parity
         && parity_cfg.mode == contract::ParityMode::CompareAgainstBoundedFull
         && parity_cfg.verify_zset
-        && let Some(mut zset) = inferred_change.take()
+        && let Some(zset) = inferred_change.take()
     {
+        #[cfg(any(test, feature = "failpoints"))]
         let fault = TEST_POST_TRANSLATION_ZSET_FAULT.with(|slot| slot.get());
-        if matches!(fault, Some(TestPostTranslationZSetFault::CorruptId))
-            && let Some((ids, _)) = zset.first_mut()
-        {
-            ids[0] = Id::UNDEF;
-        }
-        let validation = if matches!(fault, Some(TestPostTranslationZSetFault::StorageError)) {
-            Err(anyhow::anyhow!(
-                "injected post-publication membership probe storage error"
-            ))
-        } else if let Some((change_triples, _)) = &done.written.change_triples {
-            let post_budget = Budget::new(parity_cfg.limits.max_memory_bytes);
-            contract::validate_emitted_zset_in_snapshot_budgeted(
-                &committed_snap,
-                &zset,
-                change_triples,
-                Some(&post_budget),
-            )
-        } else {
-            Ok(None)
+        #[cfg(any(test, feature = "failpoints"))]
+        let zset = {
+            let mut zset = zset;
+            if matches!(fault, Some(TestPostTranslationZSetFault::CorruptId))
+                && let Some((ids, _)) = zset.first_mut()
+            {
+                ids[0] = Id::UNDEF;
+            }
+            zset
+        };
+        let validation = match &done.written.change_triples {
+            #[cfg(any(test, feature = "failpoints"))]
+            _ if matches!(fault, Some(TestPostTranslationZSetFault::StorageError)) => Err(
+                anyhow::anyhow!("injected post-publication membership probe storage error"),
+            ),
+            Some((change_triples, _)) => {
+                let post_budget = Budget::new(parity_cfg.limits.max_memory_bytes);
+                contract::validate_emitted_zset_in_snapshot_budgeted(
+                    &committed_snap,
+                    &zset,
+                    change_triples,
+                    Some(&post_budget),
+                )
+            }
+            None => Ok(None),
         };
         match validation {
             Ok(None) => {
@@ -4576,6 +4799,7 @@ fn finish(
             _ => None,
         },
         rule_groups: done.rule_groups,
+        ..Default::default()
     };
     tracing::info!(
         profile = %report.profile,
@@ -6371,8 +6595,57 @@ pub fn infer_compressed_with(
     extras: &Extras,
     opts: &ReasonOptions,
 ) -> anyhow::Result<CompressedClosure> {
+    let request = ProfileRequest::Explicit(profile.clone());
+    infer_compressed_request_with(snap, &request, extras, opts)
+}
+
+/// [`infer_compressed_with`] for a [`ProfileRequest`] (`Auto` or explicit [`Profile`]).
+pub fn infer_compressed_request_with(
+    snap: Arc<Snapshot>,
+    request: &ProfileRequest,
+    extras: &Extras,
+    opts: &ReasonOptions,
+) -> anyhow::Result<CompressedClosure> {
     admitted(opts, |exec| {
         let t0 = Instant::now();
+        opts.inputs.validate()?;
+        let resolved = inputs::resolve(&snap, &opts.inputs);
+        let ids = resolved.ids(&snap);
+        let (profile_owned, decision) = if let Some(resolver) = &opts.resolve_profile {
+            let d = resolver(&snap, &resolved)?;
+            (d.resolved_profile.clone(), Some(d))
+        } else if request.is_auto() {
+            let route_budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+            let cancel = opts.cancel.clone();
+            let stop = move || -> anyhow::Result<()> {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("reasoning cancelled");
+                }
+                Ok(())
+            };
+            let d = router::route_request(
+                &snap,
+                &resolved,
+                &ids,
+                request,
+                RouteIntent::Materialize,
+                &RouteOptions {
+                    promotion_ceiling: opts.promotion_ceiling.clone(),
+                },
+                &route_budget,
+                &stop,
+            )?;
+            (d.resolved_profile.clone(), Some(d))
+        } else {
+            (
+                request
+                    .explicit()
+                    .expect("non-auto request carries explicit profile")
+                    .clone(),
+                None,
+            )
+        };
+        let profile = &profile_owned;
         refuse_query_only(profile)?;
         if let Profile::ShaclAf(_) = profile {
             anyhow::bail!(
@@ -6380,20 +6653,43 @@ pub fn infer_compressed_with(
                  holds the terms its rules compute"
             );
         }
-        opts.inputs.validate()?;
-        let resolved = inputs::resolve(&snap, &opts.inputs);
-        let ids = resolved.ids(&snap);
+        let source_commit = snap.commit;
         let d = derive(exec, snap, profile, extras, &ids, opts)?;
         let same_as_id = d.terms.id_for(&Term::NamedNode(NamedNode::new_unchecked(
             equiv::OWL_SAME_AS,
         )))?;
+        let mut warnings = d.warnings.into_legacy_report();
+        if let Some(dec) = &decision {
+            warnings.extend(dec.warnings.iter().cloned());
+        }
         let report = ReasonReport {
             profile: profile.name().to_string(),
+            requested_profile: Some(
+                decision
+                    .as_ref()
+                    .map(|dec| dec.requested_profile.clone())
+                    .unwrap_or_else(|| request.persisted_name()),
+            ),
+            resolved_profile: Some(profile.name().to_string()),
+            router_version: decision.as_ref().map(|dec| dec.router_version),
+            route_reasons: decision
+                .as_ref()
+                .map(|dec| dec.route_reasons.clone())
+                .unwrap_or_default(),
+            source_commit: Some(source_commit),
+            program_digest: Some(router::effective_program_digest(
+                profile,
+                extras,
+                &opts.inputs,
+            )),
+            outside_rl_axioms: decision.as_ref().and_then(|dec| {
+                (dec.coverage.outside_rl_axioms > 0).then_some(dec.coverage.outside_rl_axioms)
+            }),
             rules: d.rules,
             iterations: d.iterations,
             inferred: d.graph.live_triples() as u64,
             millis: t0.elapsed().as_millis() as u64,
-            warnings: d.warnings.into_legacy_report(),
+            warnings,
             receipt: None,
             inputs: Some(resolved),
             peak_bytes: d.budget.peak() as u64,

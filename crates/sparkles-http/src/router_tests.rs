@@ -40,7 +40,7 @@ mod loads;
 mod mappings;
 mod query_defaults;
 #[cfg(feature = "reasoning")]
-mod reasoning;
+pub(super) mod reasoning;
 mod recreate;
 mod rename;
 mod sd;

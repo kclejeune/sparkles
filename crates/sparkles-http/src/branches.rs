@@ -323,6 +323,44 @@ pub fn branch_json(b: &BranchInfo) -> J {
     })
 }
 
+/// Keep prefixes within the same publication checks as the data. For a named
+/// branch, retain the actual store identity and the name the hook verifies.
+/// Only a successful write may use this source. A later rename must not change
+/// the name on the receipt, even if it happens before the handler returns.
+pub(super) fn reviewed_write(
+    ds: &Arc<Dataset>,
+    opts: &mut sparkles::guard::WriteOptions,
+) -> Option<ServingSource> {
+    use sparkles::guard::PublishHook;
+
+    opts.stage_transactional_load_prefixes();
+    let selected = current().filter(|name| name != MAIN)?;
+    let source = ServingSource {
+        owner: ds.store.owner_dataset_id(),
+        branch: ds.store.branch_id(),
+        name: selected.clone(),
+    };
+    let ds = ds.clone();
+    let check = PublishHook::branch_metadata(move || {
+        if ds
+            .store
+            .branch_identity()
+            .is_some_and(|(name, _)| name == selected)
+        {
+            Ok(())
+        } else {
+            Err(Error::PreconditionFailed(
+                "the reviewed branch name changed before publication".into(),
+            ))
+        }
+    });
+    opts.before_publish = Some(match opts.before_publish.take() {
+        Some(prior) => PublishHook::compose(prior, check),
+        None => check,
+    });
+    Some(source)
+}
+
 /// `GET /$/branches/{ds}`: the branches the caller may see, `main` first.
 pub async fn list(
     State(st): St,
@@ -330,14 +368,13 @@ pub async fn list(
     Extension(p): Extension<Principal>,
 ) -> ApiResult {
     let ds = main_dataset(&st, &name)?;
-    let n = name.clone();
-    let v = blocking(move || Ok(ds.store.branches()?)).await?;
+    let owner = ds.clone();
+    let v = blocking(move || Ok(owner.store.branches()?)).await?;
     let branches: Vec<J> = v
         .iter()
-        .filter(|b| p.level(&on_branch(&n, &b.name)).is_some())
+        .filter(|b| p.level(&on_branch(&name, &b.name)).is_some())
         .map(branch_json)
         .collect();
-    let ds = main_dataset(&st, &name)?;
     let exempt: Vec<String> = ds
         .store
         .merge_exempt()?
@@ -348,6 +385,7 @@ pub async fn list(
         "dataset": name,
         "datasetId": ds.store.dataset_id(),
         "branches": branches,
+        "uploadBranchIfMatch": true,
         "exemptPredicates": exempt,
     }))
     .into_response())
