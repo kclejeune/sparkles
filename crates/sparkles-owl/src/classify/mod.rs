@@ -23529,6 +23529,10 @@ impl Saturation {
                     cleared += 1;
                 }
                 c.clear();
+                #[cfg(test)]
+                if use_horn && e == TOP {
+                    admission_test::hit(admission_test::Point::HornTopCleared);
+                }
                 mark_mod(e);
                 if let Some(out) = cleared_out.as_deref_mut() {
                     out.push_named(&self.interner, e);

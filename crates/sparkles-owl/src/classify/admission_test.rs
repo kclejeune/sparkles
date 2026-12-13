@@ -190,6 +190,7 @@ pub(super) enum Point {
     InvalidateLargeCoreEnd,
     InvalidateClosureStart,
     InvalidateClosureEnd,
+    HornTopCleared,
     HornForwardScratch {
         real_broken: bool,
         slots: usize,

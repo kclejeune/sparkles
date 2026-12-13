@@ -5096,6 +5096,22 @@ fn data_attempts_leave_out_the_check_for_checker_components() {
     );
 }
 
+// The invalidation closure can clear other contexts too. Observe the retained
+// owl:Thing root directly, before phase two could supply a missing Real.
+fn count_horn_top_clears<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = count.clone();
+    let out = admission_test::with_hook(
+        move |point| {
+            if point == admission_test::Point::HornTopCleared {
+                seen.set(seen.get() + 1);
+            }
+        },
+        run,
+    );
+    (out, count.get())
+}
+
 #[test]
 fn promoting_a_declared_horn_individual_keeps_nominals_in_expression_order() {
     let base = axioms(
@@ -5118,7 +5134,8 @@ fn promoting_a_declared_horn_individual_keeps_nominals_in_expression_order() {
             added: &[edit],
             removed: &[],
         };
-        let out = sat.classify(&rows, Some(change), &lim).unwrap();
+        let (out, top_clears) =
+            count_horn_top_clears(|| sat.classify(&rows, Some(change), &lim).unwrap());
         assert!(out.complete && out.stats.incremental);
         let noms = &sat.index.as_ref().unwrap().nominals;
         assert_eq!(noms.len(), 2);
@@ -5126,7 +5143,7 @@ fn promoting_a_declared_horn_individual_keeps_nominals_in_expression_order() {
         if i == 1 {
             assert_eq!(out.stats.cleared, 0);
         } else {
-            assert_eq!(out.stats.cleared, 1, "only owl:Thing needs replay");
+            assert_eq!(top_clears, 1);
         }
         assert_horn_top_real(&sat);
         let mut fresh = Saturation::new();
@@ -5193,14 +5210,15 @@ fn promoting_a_declared_horn_individual_propagates_real_to_an_old_successor() {
                         removed: &delta,
                     }
                 };
-                let out = sat.classify(&rows, Some(change), &lim).unwrap();
+                let (out, top_clears) =
+                    count_horn_top_clears(|| sat.classify(&rows, Some(change), &lim).unwrap());
                 assert!(out.complete && sat.excluded().is_empty());
                 assert_eq!(out.stats.tier, Tier::Horn);
                 if i == 0 {
                     // Only the plain run changes its dominated-successor rules.
                     assert_eq!(out.stats.incremental, functional);
                     if functional {
-                        assert_eq!(out.stats.cleared, 1);
+                        assert_eq!(top_clears, 1);
                     }
                 }
                 if i == 1 {
