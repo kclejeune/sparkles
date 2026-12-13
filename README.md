@@ -1,16 +1,16 @@
 # Sparkles ✨
 
-Sparkles is a graph database and ontology workbench written in Rust. Curators
-can try a rule change on a branch and run the same SPARQL queries their
-applications use to see which answers change.
+Sparkles is an RDF database and ontology workbench written in Rust. It combines
+[Apache Jena and Fuseki](docs/COMPARISON.md#fuseki-migration-checklist) compatibility
+with a compressed columnar index inspired by [QLever](https://github.com/ad-freiburg/qlever).
+One binary provides a SPARQL server, CLI and optional web UI. The same engine
+also runs inside [Rust, Python, Node.js and JVM applications](docs/integrations/README.md#libraries-and-bindings).
 
-**Who engraved *Salt Marsh*?** A museum links two names for the same artist.
-Suddenly her catalog includes a print made four years after she died.
-The names match. The engraving credit is wrong.
+Use a branch to edit data or OWL axioms, check the results against SHACL shapes
+and rerun the queries your application uses before merging. A snapshot keeps
+the earlier graph available so you can reproduce an answer and see what changed.
 
-[Work through the collection](docs/examples/museum/README.md) to see how a
-curator tests the link on a branch, a developer checks which works appear in
-a SPARQL query, and an AI assistant cites the source behind each answer.
+[Get started](#getting-started) · [Browse the guides](https://sparkles.kclj.io/) · [Compare benchmarks](docs/BENCHMARKS.md)
 
 > [!WARNING]
 > **Sparkles is experimental.** There are no releases or published binding packages.
