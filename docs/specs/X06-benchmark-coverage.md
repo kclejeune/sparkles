@@ -1590,6 +1590,37 @@ resolve and profiles any repeated instruction or latency increase before choosin
 No row is removed merely because its increase is below the push gate.
 
 
+### Atlas query costs after reasoning integration
+
+Item 328 tracks the comparison of `516bb774` with `3a3a37a1` on `atlas`. Both
+release binaries came from `stanley` with the same compiler and runtime libraries.
+All 30 queries returned matching answers on 100,000 generated people. No execution
+median rose by 10%. The largest relative execution increase was 5.3% on `star-lookup`.
+
+The table gives increases in microseconds between the two medians. A dash means
+the later build was faster or tied in at least one of the four A, B, B, A rounds
+or its median increase was at most 0.5 µs. Each process served 20 timed requests
+per query after three warmups. HTTP time includes execution.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `class-predicates` | — | 44.00 |
+| `exists-join` | 8.35 | — |
+| `group-avg` | 24.70 | 43.50 |
+| `lang-filter` | — | 1.50 |
+| `optional-chain` | 91.73 | — |
+| `optional-count` | 3.66 | — |
+| `order-by-full` | 330.72 | 1003.00 |
+| `star-join` | 23.66 | 22.50 |
+| `star-lookup` | 3.38 | — |
+
+Item 328 also covers execution and HTTP increases on any of the 30 queries in the
+Atlas verification of the commit introducing this section against `516bb774`.
+Before the next batch that changes query execution, repeat the comparison in
+both orders on a quiet Intel host. Bisect persistent execution costs with the same data and query plans.
+For increases confined to HTTP, measure response encoding and transfer separately.
+Check each recovery against the original answers and rerun all 30 queries.
+
 ### BIND reuse across cursor batches
 
 Automatic streaming of large groupings exposed a difference from eager expression reuse.
