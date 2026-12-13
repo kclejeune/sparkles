@@ -1140,6 +1140,7 @@ pub(crate) struct TierProgram<'a> {
 /// What the deletion of one update keeps across its rounds.
 struct Deletion {
     plans: Plans,
+    bodies: BodyIndex,
     /// the plans' charge
     _plans_held: Held,
     /// operator-maintained transitive and equivalence relations for this deletion
@@ -1261,10 +1262,11 @@ impl<'a> Program for TierProgram<'a> {
         let Some(bound) = d.bound.as_ref() else {
             anyhow::bail!("the consequences of facts that no round decided");
         };
-        let _held = consequences_into(
+        consequences_into(
             c,
             cx.rules,
             &d.plans,
+            &d.bodies,
             facts,
             cx.limits,
             Some(bound),
@@ -1617,6 +1619,7 @@ impl<'a> Program for TierProgram<'a> {
                 .as_ref()
                 .map_or((0, 0), |b| (b.visits(), b.peak_held()));
             self.del = Some(Deletion {
+                bodies: BodyIndex::new(rules, &plans, cx.limits)?,
                 plans,
                 _plans_held: plans_held,
                 ops,
@@ -1937,6 +1940,7 @@ pub(crate) fn dred_overdeletion(
         .collect();
     c.graph.add_batch(back);
     let plans = Plans::new(&mut c.graph, rules)?;
+    let bodies = BodyIndex::new(rules, &plans, limits)?;
     let mut gone: FxHashSet<Triple> = FxHashSet::default();
     let mut frontier: Vec<Triple> = removed
         .iter()
@@ -1944,7 +1948,7 @@ pub(crate) fn dred_overdeletion(
         .copied()
         .collect();
     while !frontier.is_empty() {
-        let (next, _held) = consequences(c, rules, &plans, &frontier, limits, None)?;
+        let (next, _held) = consequences(c, rules, &plans, &bodies, &frontier, limits, None)?;
         for t in &frontier {
             c.graph.kill(t)?;
         }
@@ -2090,130 +2094,184 @@ impl Plans {
     }
 }
 
-/// The heads (in the closure) of the rule instances with a body atom in `dead`, whose
-/// rows are still live. Each instance the evaluations match counts as a visit of
-/// `bound`.
+/// The enabled first atoms of forward plans. Kept only by deletion, so
+/// backward-only consumers of Plans need no additional index.
+struct BodyIndex {
+    by_pred: FxHashMap<u64, Vec<(usize, usize)>>,
+    wildcard: Vec<(usize, usize)>,
+    _held: Held,
+}
+
+fn check_dispatch(limits: &Limits) -> anyhow::Result<()> {
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    Ok(())
+}
+
+impl BodyIndex {
+    fn new(rules: &[CRule], plans: &Plans, limits: &Limits) -> anyhow::Result<Self> {
+        let mut held = Held::new(&limits.budget);
+        let mut by_pred = FxHashMap::default();
+        let mut wildcard = Vec::new();
+        for (ri, forward) in plans.forward.iter().enumerate() {
+            check_dispatch(limits)?;
+            for (d, plan) in forward.iter().enumerate() {
+                if d % 256 == 0 {
+                    check_dispatch(limits)?;
+                }
+                if plan.is_none() {
+                    continue;
+                }
+                let bucket = match rules[ri].atoms[d].p {
+                    Slot::Const(p) => {
+                        reserve_map_charged(&mut by_pred, &p, &mut held)?;
+                        by_pred.entry(p).or_default()
+                    }
+                    _ => &mut wildcard,
+                };
+                push_charged(bucket, (ri, d), &mut held)?;
+            }
+        }
+        Ok(Self {
+            by_pred,
+            wildcard,
+            _held: held,
+        })
+    }
+}
+
 fn consequences(
     c: &Closure,
     rules: &[CRule],
     plans: &Plans,
+    bodies: &BodyIndex,
     dead: &[Triple],
     limits: &Limits,
     bound: Option<&Bound>,
 ) -> anyhow::Result<(Vec<Triple>, Held)> {
     let mut out = Vec::new();
-    let mut held = consequences_into(c, rules, plans, dead, limits, bound, &mut |t| {
-        out.push(t);
-        Ok(())
+    let mut held = Held::new(&limits.budget);
+    consequences_into(c, rules, plans, bodies, dead, limits, bound, &mut |t| {
+        Ok(push_charged(&mut out, t, &mut held)?)
     })?;
-    held.try_grow(out.capacity() * size_of::<Triple>())?;
     Ok((out, held))
 }
 
-/// [`consequences`], giving each distinct head to `push` once. The returned charge is
-/// what the heads' evaluation still holds, nothing once the heads are given.
+/// Read the old state throughout. Route a bounded block of rows once and
+/// borrow its predicate ranges, including the whole block for wildcards.
+/// Eval unifies the subject and object as well as repeated variables.
 #[allow(clippy::too_many_arguments)]
 fn consequences_into(
     c: &Closure,
     rules: &[CRule],
     plans: &Plans,
+    bodies: &BodyIndex,
     dead: &[Triple],
     limits: &Limits,
     bound: Option<&Bound>,
     push: &mut dyn FnMut(Triple) -> anyhow::Result<()>,
-) -> anyhow::Result<Held> {
+) -> anyhow::Result<()> {
     let g = &c.graph;
-    let rows: Vec<u32> = dead.iter().filter_map(|t| g.position(t)).collect();
-    let mut work: Vec<(usize, usize, Vec<u32>)> = Vec::new();
-    for (ri, r) in rules.iter().enumerate() {
-        if plans.forward[ri].is_empty() {
+    let abort = AtomicBool::new(false);
+    let visit = |n: u64| -> anyhow::Result<()> {
+        if let Some(b) = bound {
+            b.add(n)?;
+        }
+        check_dispatch(limits)
+    };
+    let mut seen = FxHashSet::default();
+    let mut held = Held::new(&limits.budget);
+    let mut rows = Vec::new();
+    type Output = (Vec<Triple>, Held, Option<anyhow::Error>);
+    for block in dead.chunks(1024) {
+        visit(0)?;
+        rows.clear();
+        for t in block {
+            if let Some(row) = g.position(t) {
+                push_charged(&mut rows, row, &mut held)?;
+            }
+        }
+        visit(0)?;
+        if rows.is_empty() {
             continue;
         }
-        for (d, a) in r.atoms.iter().enumerate() {
-            if plans.forward[ri][d].is_none() {
-                continue;
+        rows.sort_unstable_by_key(|&row| g.triple(row)[1]);
+        let groups = rows
+            .chunk_by(|&a, &b| g.triple(a)[1] == g.triple(b)[1])
+            .filter_map(|group| {
+                bodies
+                    .by_pred
+                    .get(&g.triple(group[0])[1])
+                    .map(|bucket| (group, bucket))
+            })
+            .chain(std::iter::once((rows.as_slice(), &bodies.wildcard)));
+        let mut tasks = groups
+            .flat_map(|(group, bucket)| {
+                bucket
+                    .iter()
+                    .flat_map(move |&(ri, d)| group.chunks(256).map(move |ids| (ri, d, ids)))
+            })
+            .peekable();
+        while tasks.peek().is_some() {
+            let mut wave = Held::new(&limits.budget);
+            let mut work = Vec::new();
+            for task in tasks.by_ref().take(32) {
+                let bindings = rules[task.0].nvars.saturating_mul(size_of::<u64>());
+                wave.try_grow(size_of::<Output>().saturating_add(bindings))?;
+                push_charged(&mut work, task, &mut wave)?;
+                visit(0)?;
             }
-            let fits = |x: Slot, v: u64| !matches!(x, Slot::Const(k) if k != v);
-            let mine: Vec<u32> = rows
-                .iter()
-                .copied()
-                .filter(|&row| {
-                    let t = g.triple(row);
-                    fits(a.s, t[0]) && fits(a.p, t[1]) && fits(a.o, t[2])
+            let mut heads: Vec<Output> = work
+                .par_iter()
+                .map(|&(ri, d, ids)| {
+                    let r = &rules[ri];
+                    let steps = plans.forward[ri][d].as_ref().unwrap();
+                    let mut ev = Eval::new(
+                        g,
+                        &c.terms,
+                        r,
+                        steps,
+                        g.len(),
+                        &abort,
+                        limits.cancel.as_deref(),
+                        usize::MAX,
+                        Mode::Existing {
+                            visit: Some(&visit),
+                        },
+                        &limits.budget,
+                    );
+                    ev.set_deadline(limits.deadline);
+                    let mut b = vec![0u64; r.nvars];
+                    ev.run(0, &mut b, Some(First::Rows(Cands::ids(ids))));
+                    if ev.err.is_none()
+                        && let Err(e) = visit(std::mem::take(&mut ev.visits))
+                    {
+                        ev.err = Some(e);
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    let (out, h) = ev.take_out();
+                    (out, h, ev.err.take())
                 })
                 .collect();
-            for ch in mine.chunks(256) {
-                work.push((ri, d, ch.to_vec()));
+            if let Some(e) = preferred_error(heads.iter_mut().filter_map(|h| h.2.take())) {
+                return Err(e);
+            }
+            visit(0)?;
+            for (out, _charge, _) in heads {
+                for (j, t) in out.into_iter().enumerate() {
+                    if j % 256 == 0 {
+                        visit(0)?;
+                    }
+                    if insert_set_charged(&mut seen, t, &mut held)? {
+                        visit(0)?;
+                        push(t)?;
+                    }
+                }
             }
         }
     }
-    let abort = AtomicBool::new(false);
-    let mut held = Held::try_new(
-        &limits.budget,
-        work.iter()
-            .map(|w| w.2.len() * 4 + size_of::<(usize, usize, Vec<u32>)>())
-            .sum(),
-    )?;
-    type Heads = (Vec<Triple>, Held, Option<anyhow::Error>);
-    // each instance the evaluations match counts as a visit of the deletion
-    let visit = |n: u64| -> anyhow::Result<()> {
-        match bound {
-            Some(b) => b.add(n).map_err(anyhow::Error::from),
-            None => Ok(()),
-        }
-    };
-    let visit: &engine::Visit<'_> = &visit;
-    let mut heads: Vec<Heads> = work
-        .par_iter()
-        .map(|(ri, d, rows)| {
-            let r = &rules[*ri];
-            let steps = plans.forward[*ri][*d].as_ref().unwrap();
-            let mut ev = Eval::new(
-                g,
-                &c.terms,
-                r,
-                steps,
-                g.len(),
-                &abort,
-                limits.cancel.as_deref(),
-                usize::MAX,
-                Mode::Existing { visit: Some(visit) },
-                &limits.budget,
-            );
-            let mut b = vec![0u64; r.nvars];
-            ev.run(0, &mut b, Some(First::Rows(Cands::ids(rows))));
-            if ev.err.is_none()
-                && let Err(e) = visit(std::mem::take(&mut ev.visits))
-            {
-                ev.err = Some(e);
-                abort.store(true, Ordering::Relaxed);
-            }
-            let (out, h) = ev.take_out();
-            (out, h, ev.err.take())
-        })
-        .collect();
-    if let Some(e) = preferred_error(heads.iter_mut().filter_map(|h| h.2.take())) {
-        return Err(e);
-    }
-    let n: usize = heads.iter().map(|h| h.0.len()).sum();
-    if let Some(b) = bound {
-        // the heads are held now
-        b.add(0)?;
-    }
-    // the heads, deduplicated
-    held.try_grow(table_bytes(table_grown(0, 0, n), size_of::<Triple>()))?;
-    let mut seen: FxHashSet<Triple> = FxHashSet::with_capacity_and_hasher(n, Default::default());
-    // the errors were taken above
-    for (h, hh, _) in heads {
-        for t in h {
-            if seen.insert(t) {
-                push(t)?;
-            }
-        }
-        drop(hh);
-    }
-    drop(seen);
-    Ok(held.split(0))
+    visit(0)
 }
 
 /// The error that parallel work of the deletion returns: the first [`Fallback`], since a
@@ -2943,7 +3001,7 @@ impl Search {
 // ---------------------------------------------------- per-list & cost helpers ----
 
 /// Push `x` onto `v`, charging any reallocation to `held` before it occurs.
-fn push_charged<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> Result<(), BudgetFailure> {
+pub(crate) fn push_charged<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> Result<(), BudgetFailure> {
     let (cap, len) = (v.capacity(), v.len());
     let grown = vec_grown(cap, len, 1, size_of::<T>());
     if grown > 0 {
@@ -2956,7 +3014,7 @@ fn push_charged<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> Result<(), BudgetFa
 }
 
 /// Insert `x` into `set`, charging any table growth to `held` before it occurs.
-fn insert_set_charged<T: Eq + std::hash::Hash>(
+pub(crate) fn insert_set_charged<T: Eq + std::hash::Hash>(
     set: &mut FxHashSet<T>,
     x: T,
     held: &mut Held,

@@ -1832,7 +1832,8 @@ fn consequences_from_a_generator_stop_at_the_bound() {
     let plans = Plans::new(&mut c.graph, &rules).unwrap();
     let lim = limits();
     let bound = Bound::new(&lim.budget, 2 * VISIT_BATCH, usize::MAX);
-    let e = consequences(&c, &rules, &plans, &[dead], &lim, Some(&bound)).unwrap_err();
+    let bodies = BodyIndex::new(&rules, &plans, &lim).unwrap();
+    let e = consequences(&c, &rules, &plans, &bodies, &[dead], &lim, Some(&bound)).unwrap_err();
     assert!(e.is::<Fallback>(), "{e:#}");
     // a batch past the bound, and not the rest of the product
     assert!(
@@ -2493,4 +2494,81 @@ fn jena_rules_match_full() {
     for seed in 1..25 {
         differential(rules, true, false, seed, 25);
     }
+}
+
+#[test]
+fn dispatch_routes_only_enabled_predicates_and_deduplicates_across_waves() {
+    let store = Store::in_memory(StoreOptions::default());
+    let terms = Terms::new(store.snapshot());
+    let mut text = String::from("@prefix ex: <http://ex.org/>.\n");
+    for i in 0..100 {
+        text.push_str(&format!("[r{i}: (?x ex:p{i} ?y) -> (ex:a ex:q ex:b)]\n"));
+    }
+    text.push_str("[wild: (?x ?p ?y) -> (ex:b ex:q ex:a)]");
+    let rules = compiled(&text, &terms);
+    let id = |s: &str| {
+        terms
+            .id_for(&oxrdf::NamedNode::new_unchecked(format!("{EX}{s}")).into())
+            .unwrap()
+    };
+    let (a, b, p, q) = (id("a"), id("b"), id("p0"), id("q"));
+    let mut g = Graph::default();
+    let dead: Vec<_> = (10_000..13_000).map(|n| [n, p, b]).collect();
+    g.try_add_batch(dead.clone()).unwrap();
+    g.try_add_batch(vec![[a, q, b], [b, q, a]]).unwrap();
+    let mut c = Closure::new(g, terms).unwrap();
+    let plans = Plans::new_without(&mut c.graph, &rules, |ri| ri == 1).unwrap();
+    let lim = limits();
+    let bodies = BodyIndex::new(&rules, &plans, &lim).unwrap();
+    assert_eq!(bodies.by_pred.len(), 99);
+    assert_eq!(bodies.by_pred[&p].len(), 1);
+    assert_eq!(bodies.wildcard.len(), 1);
+    let bound = Bound::new(&lim.budget, u64::MAX, usize::MAX);
+    let (mut out, _held) =
+        consequences(&c, &rules, &plans, &bodies, &dead, &lim, Some(&bound)).unwrap();
+    out.sort_unstable();
+    let mut expected = vec![[a, q, b], [b, q, a]];
+    expected.sort_unstable();
+    assert_eq!(out, expected);
+    assert_eq!(bound.visits(), 2 * dead.len() as u64);
+}
+
+#[test]
+fn dispatch_admits_before_growth_polls_and_releases_on_failure() {
+    let store = Store::in_memory(StoreOptions::default());
+    let terms = Terms::new(store.snapshot());
+    let rules = compiled("[r: (?s ?p ?o) -> (?s ?p ?o)]", &terms);
+    let mut g = Graph::default();
+    let t = [10_000, 20_000, 30_000];
+    g.try_add_batch(vec![t]).unwrap();
+    let mut c = Closure::new(g, terms).unwrap();
+    let plans = Plans::new(&mut c.graph, &rules).unwrap();
+    let tiny = Limits {
+        budget: Budget::new(Some(1)),
+        ..limits()
+    };
+    assert!(BodyIndex::new(&rules, &plans, &tiny).is_err());
+    let bodies = BodyIndex::new(&rules, &plans, &limits()).unwrap();
+    let err = consequences(&c, &rules, &plans, &bodies, &[t], &tiny, None).unwrap_err();
+    assert!(BudgetFailure::from_anyhow(&err).is_some());
+    assert_eq!(tiny.budget.used(), 0);
+    let cancel = Arc::new(AtomicBool::new(true));
+    let lim = Limits {
+        cancel: Some(cancel.clone()),
+        ..limits()
+    };
+    let err = consequences(&c, &rules, &plans, &bodies, &[[0; 3]], &lim, None).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    cancel.store(false, Ordering::Relaxed);
+    let bound = Bound::new(&lim.budget, u64::MAX, 0);
+    let err = consequences(&c, &rules, &plans, &bodies, &[t], &lim, Some(&bound)).unwrap_err();
+    assert!(err.is::<Fallback>());
+    assert_eq!(bound.visits(), 0);
+    assert_eq!(lim.budget.used(), 0);
+    let err = consequences_into(&c, &rules, &plans, &bodies, &[t], &lim, None, &mut |_| {
+        anyhow::bail!("sink stopped")
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "sink stopped");
+    assert_eq!(lim.budget.used(), 0);
 }

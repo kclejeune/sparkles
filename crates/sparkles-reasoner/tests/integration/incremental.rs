@@ -436,6 +436,77 @@ fn compaction_restarts_and_bulk_loads() {
 }
 
 #[test]
+fn wide_deletion_cancels_before_publication_and_retries_against_full_closure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let s = Store::in_memory(StoreOptions::default());
+    let p = Profile::Rules(
+        "@prefix ex: <http://ex.org/>.
+        [direct: (?x ex:p ?y) -> (?x ex:q ?y)]
+        [other: (?x ex:keep ?y) -> (?x ex:q ?y)]
+        [next: (?x ex:q ?y) -> (?x ex:r ?y)]"
+            .into(),
+    );
+    let deleted: Vec<_> = (0..3073)
+        .map(|i| t(&format!("ex:i{i}"), "ex:p", "ex:o"))
+        .collect();
+    let keep: Vec<_> = (0..3073)
+        .step_by(3)
+        .map(|i| t(&format!("ex:i{i}"), "ex:keep", "ex:o"))
+        .collect();
+    change(&s, &deleted, &[]);
+    change(&s, &keep, &[]);
+    let cache = Cache::default();
+    let since = run(&s, &p, None, Some(&cache)).receipt.unwrap().commit.seq;
+    let previous = inferred(&s);
+    assert_eq!(previous.len(), 2 * deleted.len());
+    change(&s, &[], &deleted);
+    let commit = s.snapshot().commit;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let options = ReasonOptions {
+        cancel: Some(cancel.clone()),
+        progress: Some(Arc::new(move |_, msg| {
+            if msg == "writing inferred graph (incremental)" {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })),
+        ..Default::default()
+    };
+    let result = materialize_incremental(
+        &s,
+        &p,
+        &Extras::default(),
+        Incremental {
+            since: Some(since),
+            cache: Some(&cache),
+        },
+        &options,
+    );
+    assert!(
+        cancel.load(Ordering::Relaxed),
+        "expected an incremental write"
+    );
+    let Err(err) = result else {
+        panic!("cancelled deletion committed")
+    };
+    assert!(format!("{err:#}").contains("cancel"), "{err:#}");
+    assert_eq!(s.snapshot().commit, commit);
+    assert_eq!(inferred(&s), previous);
+
+    let report = run(&s, &p, Some(since), Some(&cache));
+    assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
+    assert_eq!(report.inferred as usize, 2 * keep.len());
+    check(
+        &s,
+        &p,
+        &report,
+        "wide deletion with surviving alternative supports",
+    );
+}
+
+#[test]
 fn large_deletions_use_cost_estimate_not_fixed_ratio() {
     let s = Store::in_memory(StoreOptions::default());
     let data: String = (0..12_000)
