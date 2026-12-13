@@ -528,14 +528,33 @@ fn prove(kb: &Schema<'_>, s: &Scratch<'_>) -> Check<Vec<Bits>> {
         drop((g, probes));
         s.meter.settle(mark, 0, 0);
     }
+    let bytes = vec_bytes(&common);
+    drop(common);
+    s.meter.free(bytes);
     Ok(lower)
 }
 
 fn project(kb: &Schema<'_>, lower: &[Bits], s: &Scratch<'_>) -> Check<Vec<K>> {
     let mut rows = Vec::new();
-    s.grow(vocab::OWL_THING.len())?;
+    let mut scratch = Held::new(s.meter);
+    scratch.grow(vocab::OWL_THING.len(), s)?;
     let top = Class::thing();
     let name = |i: usize| if i == 0 { &top } else { kb.classes[i - 1] };
+    // Property declarations alone do not intern roles. Tautological inclusions
+    // keep even names used only by eliminated assertions and class expressions.
+    for &p in kb.properties.keys() {
+        step(s)?;
+        s.grow(2 * p.as_str().len())?;
+        s.push(
+            &mut rows,
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(p.into()), p.into()),
+        )?;
+    }
+    for &p in kb.data_properties.keys() {
+        step(s)?;
+        s.grow(2 * p.as_str().len())?;
+        s.push(&mut rows, K::SubDataPropertyOf(p.clone(), p.clone()))?;
+    }
     let classes = &lower[kb.initial.len()..];
     for (i, &row) in classes.iter().enumerate() {
         step(s)?;
@@ -544,10 +563,11 @@ fn project(kb: &Schema<'_>, lower: &[Bits], s: &Scratch<'_>) -> Check<Vec<K>> {
             if j == 0 {
                 continue;
             }
-            s.grow(name(i).as_str().len() + name(j).as_str().len())?;
             let a = if i == j {
+                s.grow(name(i).as_str().len())?;
                 K::Declaration(Entity::Class(name(i).clone()))
             } else {
+                s.grow(name(i).as_str().len() + name(j).as_str().len())?;
                 K::SubClassOf(name(i).clone().into(), name(j).clone().into())
             };
             s.push(&mut rows, a)?;
@@ -584,6 +604,21 @@ fn project(kb: &Schema<'_>, lower: &[Bits], s: &Scratch<'_>) -> Check<Vec<K>> {
     Ok(rows)
 }
 
+fn checked_projection(rows: &[&K], s: &Scratch<'_>) -> Check<Vec<K>> {
+    let mark = s.meter.mark();
+    let mut kept = 0;
+    let result = (|| {
+        let kb = Schema::read(rows, s)?;
+        let lower = prove(&kb, s)?;
+        let before = s.meter.mark();
+        let owned = project(&kb, &lower, s)?;
+        kept = s.meter.mark() - before;
+        Ok(owned)
+    })();
+    s.meter.settle(mark, 0, kept);
+    result
+}
+
 fn attempt(sat: &mut Saturation, rows: &[&K], session: &Session<'_>) -> Check<(Taxonomy, Stats)> {
     let start = Instant::now();
     let retained = sat.pre_plan_live_bytes_poll(session.held, session.limits)?;
@@ -600,10 +635,7 @@ fn attempt(sat: &mut Saturation, rows: &[&K], session: &Session<'_>) -> Check<(T
         limits: session.limits,
         work: Cell::new(0),
     };
-    let kb = Schema::read(rows, s)?;
-    let lower = prove(&kb, s)?;
-    let owned = project(&kb, &lower, s)?;
-    drop((kb, lower));
+    let owned = checked_projection(rows, s)?;
     let mut refs = Vec::new();
     for ax in &owned {
         step(s)?;
@@ -621,6 +653,14 @@ fn attempt(sat: &mut Saturation, rows: &[&K], session: &Session<'_>) -> Check<(T
                 | K::InverseObjectProperties(..)
                 | K::SymmetricObjectProperty(_)
                 | K::TransitiveObjectProperty(_)
+                | K::ReflexiveObjectProperty(_)
+                | K::IrreflexiveObjectProperty(_)
+                | K::AsymmetricObjectProperty(_)
+                | K::FunctionalObjectProperty(_)
+                | K::InverseFunctionalObjectProperty(_)
+                | K::DisjointObjectProperties(_)
+                | K::FunctionalDataProperty(_)
+                | K::DisjointDataProperties(_)
         ) {
             s.push(&mut refs, ax)?;
         }

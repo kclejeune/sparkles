@@ -193,3 +193,92 @@ fn refusal_and_stop_during_model_construction_are_distinct() {
     ));
     assert_eq!(timed.work.get(), 32);
 }
+
+#[test]
+fn finite_projection_preserves_empty_and_assertion_only_properties() {
+    let axioms = ontology(&format!(
+        r#"{BASE}
+        SubObjectPropertyOf(:r :s)
+        DisjointObjectProperties(:r :s)
+        ObjectPropertyAssertion(:onlyHere :p :red)
+        DataPropertyAssertion(:tag :p "red")"#
+    ));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    let session = Session {
+        limits: &Limits::default(),
+        admitted: &Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let (_, stats) = attempt(&mut sat, &rows, &session).unwrap();
+    assert!(stats.bounds_certified);
+    let mut empty = None;
+    let mut only_here = false;
+    let mut tag = false;
+    for object in [true, false] {
+        assert_eq!(
+            sat.visit_property_hierarchy(object, &mut |p, bottom, up| {
+                match p {
+                    "urn:bounds:r" if object => {
+                        empty = Some(bottom);
+                        let mut found = false;
+                        for q in up {
+                            found |= q == "urn:bounds:s";
+                        }
+                        assert!(found);
+                    }
+                    "urn:bounds:onlyHere" if object => only_here = true,
+                    "urn:bounds:tag" if !object => tag = true,
+                    _ => {}
+                }
+                true
+            }),
+            Some(true)
+        );
+    }
+    assert_eq!(empty, Some(true));
+    assert!(only_here && tag);
+}
+
+#[test]
+fn finite_projection_releases_large_string_closure_before_exact_run() {
+    use std::fmt::Write;
+    let mut body = BASE.to_owned();
+    for i in 0..4096 {
+        writeln!(body, r#"DataPropertyAssertion(:tag :p "v{i}")"#).unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let kb = Schema::read(&rows, &s).unwrap();
+    assert!(meter.live() < meter.peak() / 4, "data closure retained");
+    let before = meter.live();
+    let lower = prove(&kb, &s).unwrap();
+    assert_eq!(meter.live(), before + vec_bytes(&lower));
+    drop((kb, lower));
+    meter.settle(0, 0, 0);
+    let projected = checked_projection(&rows, &s).unwrap();
+    assert_eq!(meter.live(), vec_bytes(&projected) + heap(&projected));
+    drop(projected);
+    let mut sat = Saturation::new();
+    let cap = sat.pre_plan_live_bytes_poll(0, s.limits).unwrap() + meter.peak();
+    let session = Session {
+        limits: &Limits {
+            max_memory: Some(cap),
+            ..Limits::default()
+        },
+        admitted: &Arc::new(AtomicUsize::new(0)),
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let (_, stats) = attempt(&mut sat, &rows, &session).unwrap();
+    assert!(stats.bounds_certified && stats.peak_memory <= cap);
+}

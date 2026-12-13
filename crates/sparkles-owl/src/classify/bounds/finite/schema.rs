@@ -56,9 +56,9 @@ pub(super) struct Schema<'a> {
     pub edges: Vec<(usize, usize, usize)>,
     pub negative: Vec<(usize, usize, usize)>,
     pub different: FxHashSet<(usize, usize)>,
-    properties: FxHashMap<&'a ObjectProperty, usize>,
+    pub(super) properties: FxHashMap<&'a ObjectProperty, usize>,
     data: Vec<Data>,
-    data_properties: FxHashMap<&'a DataProperty, usize>,
+    pub(super) data_properties: FxHashMap<&'a DataProperty, usize>,
     aliases: FxHashMap<&'a NamedIndividual, &'a NamedIndividual>,
 }
 
@@ -115,7 +115,11 @@ impl<'a> Schema<'a> {
     }
 
     fn role(&mut self, p: &'a ObjectPropertyExpression, s: &Scratch<'_>) -> Check<usize> {
-        let name = p.named();
+        Ok(self.object_role(p.named(), s)?
+            ^ usize::from(matches!(p, ObjectPropertyExpression::InverseOf(_))))
+    }
+
+    fn object_role(&mut self, name: &'a ObjectProperty, s: &Scratch<'_>) -> Check<usize> {
         require(!matches!(
             name.as_str(),
             vocab::OWL_TOP_OBJECT_PROPERTY | vocab::OWL_BOTTOM_OBJECT_PROPERTY
@@ -129,7 +133,7 @@ impl<'a> Schema<'a> {
             s.hash_map_insert(&mut self.properties, name, r)?;
             r
         };
-        Ok(id + usize::from(matches!(p, ObjectPropertyExpression::InverseOf(_))))
+        Ok(id)
     }
 
     fn data_role(&mut self, p: &'a DataProperty, s: &Scratch<'_>) -> Check<usize> {
@@ -292,6 +296,22 @@ impl<'a> Schema<'a> {
                 K::Declaration(Entity::Class(c)) => {
                     kb.class(c, s)?;
                 }
+                K::Declaration(Entity::ObjectProperty(p))
+                    if !matches!(
+                        p.as_str(),
+                        vocab::OWL_TOP_OBJECT_PROPERTY | vocab::OWL_BOTTOM_OBJECT_PROPERTY
+                    ) =>
+                {
+                    kb.object_role(p, s)?;
+                }
+                K::Declaration(Entity::DataProperty(p))
+                    if !matches!(
+                        p.as_str(),
+                        vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+                    ) =>
+                {
+                    kb.data_role(p, s)?;
+                }
                 K::Declaration(_) => (),
                 // An alias may occur nowhere else. Give every spelling a
                 // realization row, including groups without other facts.
@@ -436,8 +456,11 @@ impl<'a> Schema<'a> {
                     let id = kb.atom(c, s)?;
                     kb.data[a].domain.add(id);
                 }
-                K::DataPropertyRange(_, DataRange::Datatype(d))
-                    if d.as_str() == vocab::RDFS_LITERAL => {}
+                K::DataPropertyRange(p, DataRange::Datatype(d))
+                    if d.as_str() == vocab::RDFS_LITERAL =>
+                {
+                    kb.data_role(p, s)?;
+                }
                 K::SubDataPropertyOf(_, p) if p.as_str() == vocab::OWL_TOP_DATA_PROPERTY => (),
                 K::SubDataPropertyOf(p, q) => {
                     let (a, b) = (kb.data_role(p, s)?, kb.data_role(q, s)?);
@@ -481,6 +504,7 @@ impl<'a> Schema<'a> {
                 kb.above[a].add(c);
             }
         }
+        let range_bytes = vec_bytes(&ranges);
         for (r, set) in ranges {
             step(s)?;
             let mut found = false;
@@ -494,6 +518,7 @@ impl<'a> Schema<'a> {
             }
             require(found)?;
         }
+        s.meter.free(range_bytes);
         // A symmetric transitive role used only for assertions and domain/range
         // can be closed implicitly. Completing the connected components changes
         // neither endpoint set. All other transitive roles use explicit joins.
@@ -527,7 +552,12 @@ impl<'a> Schema<'a> {
                 kb.chain(r, r, r, s)?;
             }
         }
-        kb.close_data(values, s)?;
+        // Data closure only updates inline domain bits in the existing labels.
+        let mark = s.meter.mark();
+        let bytes = vec_bytes(&values);
+        let result = kb.close_data(values, s);
+        s.meter.settle(mark, bytes, 0);
+        result?;
         kb.close_classes(s)?;
         Ok(kb)
     }

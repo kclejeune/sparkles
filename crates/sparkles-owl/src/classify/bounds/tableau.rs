@@ -155,6 +155,15 @@ enum Stop {
     Fail(Error),
 }
 
+impl From<ScanStop> for Stop {
+    fn from(e: ScanStop) -> Self {
+        match e {
+            ScanStop::Over => Stop::Over,
+            ScanStop::Caller(e) => Stop::Fail(e),
+        }
+    }
+}
+
 impl From<Error> for Stop {
     fn from(e: Error) -> Self {
         Stop::Fail(e)
@@ -8242,7 +8251,7 @@ impl Search<'_, '_, '_> {
         }
     }
 
-    fn is_pure_nominal_concept(&self, c: u32) -> Result<bool, Error> {
+    fn is_pure_nominal_concept(&self, c: u32) -> Result<bool, Stop> {
         Ok(match &self.kb.cons[c as usize] {
             Con::Nom(_) => true,
             Con::Or(ds) => {
@@ -9008,7 +9017,7 @@ impl Search<'_, '_, '_> {
     ) -> Result<Vec<(u32, Vec<u32>, u32)>, Stop> {
         let mut scratch = Held::new(self.s.meter);
         let mut edges = Vec::new();
-        let mut collect = |rep, r, dep| -> Result<(), Error> {
+        let mut collect = |rep, r, dep| -> Result<(), Stop> {
             self.s.scan_step()?;
             if self.kb.counted.role_in_comp(r, comp) {
                 scratch.push_vec(&mut edges, (rep, r, dep), self.s)?;
@@ -11211,18 +11220,19 @@ impl Search<'_, '_, '_> {
     }
 
     /// Collects real named class IDs in the label of `rep(node_id)`.
-    fn node_atoms(&self, node_id: u32, out: &mut Vec<u32>) {
+    fn node_atoms(&self, node_id: u32, out: &mut Vec<u32>) -> Result<(), ScanStop> {
         out.clear();
         let rep = self.rep(node_id);
         let real = self.kb.atoms.len() as u32;
         for &(c, _) in &self.st.nodes[rep as usize].label {
+            self.s.scan_step()?;
             if let Con::Atom(a) = self.kb.cons[c as usize]
                 && a < real
             {
                 out.push(a);
             }
         }
-        out.sort_unstable();
+        dl_rules::sort_polled(out, &mut |_| self.s.scan_step())
     }
 }
 
@@ -11250,36 +11260,36 @@ impl ModelCache {
         search: &Search<'_, '_, '_>,
         blocked: &[bool],
         s: &Scratch<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), ScanStop> {
         if search.st.count.used_blocking {
             return Ok(());
         }
         let real = search.kb.atoms.len() as u32;
         let mut buf: Vec<u32> = Vec::new();
+        let mut scratch = Held::new(s.meter);
         for (idx, node) in search.st.nodes.iter().enumerate() {
             if self.labels.len() >= MAX_HARVESTED {
                 break;
             }
+            s.scan_step()?;
             if node.pruned || node.merged_into != u32::MAX || blocked[idx] {
                 continue;
-            }
-            if idx.is_multiple_of(32) {
-                poll(s.limits)?;
             }
             buf.clear();
             let mut h = 0u64;
             for &(c, _) in &node.label {
+                s.scan_step()?;
                 if let Con::Atom(a) = search.kb.cons[c as usize]
                     && a < real
                 {
-                    buf.push(a);
+                    scratch.push_vec(&mut buf, a, s)?;
                     h = h.wrapping_add(mix(a));
                 }
             }
             if buf.is_empty() {
                 continue;
             }
-            buf.sort_unstable();
+            dl_rules::sort_polled(&mut buf, &mut |_| s.scan_step())?;
             if self.seen.contains_key(&h) {
                 continue;
             }
@@ -11324,36 +11334,47 @@ fn run_test(
     let mut search = Search::new(kb, s, &mut local_work);
     let verdict = search.run(root, with_root, ind_assert);
     atoms.clear();
-    if let Ok(Some(true)) = verdict {
+    let capture = || -> Result<(), ScanStop> {
+        if !matches!(verdict, Ok(Some(true))) {
+            return Ok(());
+        }
         if let Some((ind, _)) = ind_assert {
             let x = search.st.nom_node[ind as usize];
-            search.node_atoms(x, atoms);
+            search.node_atoms(x, atoms)?;
         } else if search.st.test_root != u32::MAX {
-            search.node_atoms(search.st.test_root, atoms);
+            search.node_atoms(search.st.test_root, atoms)?;
         }
         if !search.st.count.used_blocking {
             if let Some(cache) = harvest {
                 match search.ensure_blocking() {
                     Ok(()) => cache.harvest(&search, &search.blocked_cache, s)?,
-                    Err(Stop::Fail(e)) => return Err(e),
+                    Err(Stop::Fail(e)) => return Err(e.into()),
                     Err(Stop::Over | Stop::Clash(_)) => {}
                 }
             }
             if let Some(ind_open) = ind_models {
                 let mut buf = Vec::new();
                 for (i, open) in ind_open.iter_mut().enumerate() {
+                    s.scan_step()?;
                     if open.is_empty() {
                         continue;
                     }
                     let x = search.st.nom_node[i];
-                    search.node_atoms(x, &mut buf);
-                    open.retain(|d| buf.binary_search(d).is_ok());
+                    search.node_atoms(x, &mut buf)?;
+                    if !filter_candidates(open, 0, |d| buf.binary_search(&d).is_ok(), s)? {
+                        return Err(ScanStop::Over);
+                    }
                 }
             }
         }
-    }
+        Ok(())
+    };
+    let captured = ScanStop::finish(capture());
     drop(search);
     *work = (*work).saturating_sub(before_work - local_work);
+    if captured?.is_none() {
+        return Ok(None);
+    }
     verdict
 }
 
@@ -12109,9 +12130,12 @@ pub(super) struct BatchQueries<'a> {
 }
 
 /// Outcome of [`settle_batch`].
-pub(super) struct BatchResult {
+pub(super) struct BatchResult<'m> {
+    // Only axiom heaps move to the accumulated proof. The four decision vectors
+    // release their backing storage together on every exit from the consumer.
+    decisions: Held<'m>,
     /// Soundly entailed `SubClassOf` and `ClassAssertion` axioms proved by this batch.
-    pub(super) proved: Vec<K>,
+    pub(super) proved: MeteredAxioms<'m>,
     /// `unsat_nodes` proved satisfiable in a star module (require bottom-module backup).
     pub(super) sat_unsat_open: Vec<u32>,
     /// Lower-bound nodes newly proved `⊑ owl:Nothing` in this batch.
@@ -12735,59 +12759,60 @@ fn prune_pure_polarity<'a>(
 /// and caller meter. Returns `Ok(None)` if the module is outside the SROIQ(D) fragment,
 /// is inconsistent, or exceeds the work budget.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn settle_batch(
+pub(super) fn settle_batch<'m>(
     module: &[&K],
     queries: &BatchQueries<'_>,
     low: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
     work: &mut usize,
-    s: &Scratch<'_>,
-) -> Result<Option<BatchResult>, Error> {
+    s: &Scratch<'m>,
+) -> Result<Option<BatchResult<'m>>, Error> {
     let mark = s.meter.mark();
-    let pruned = if !queries.is_bottom_module && module.len() >= 64 {
-        prune_pure_polarity(module, queries, low, s)?
-    } else {
-        None
-    };
-    let kb_opt = if let Some((refs, subs, pbytes)) = pruned {
-        let mut combined: Vec<&K> = Vec::new();
-        let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
-            Ok(()) => {
-                combined.extend(refs.iter().copied().chain(subs.iter()));
-                #[cfg(test)]
-                tests::BATCH_STAGE.set("reader");
-                Kb::read(&combined, s)
-            }
-            Err(e) => Err(e),
+    let found = (|| {
+        let pruned = if !queries.is_bottom_module && module.len() >= 64 {
+            prune_pure_polarity(module, queries, low, s)?
+        } else {
+            None
         };
-        let combined_bytes = vec_bytes(&combined);
-        drop(combined);
-        drop(refs);
-        drop(subs);
-        s.meter.free(pbytes.saturating_add(combined_bytes));
-        r?
-    } else {
-        Kb::read(module, s)?
-    };
-    let Some(mut kb) = kb_opt else {
-        debug_assert_eq!(s.meter.mark(), mark);
-        return Ok(None);
-    };
-    if kb.inconsistent {
+        let kb_opt = if let Some((refs, subs, pbytes)) = pruned {
+            let mut combined: Vec<&K> = Vec::new();
+            let r = match s.reserve(&mut combined, refs.len().saturating_add(subs.len())) {
+                Ok(()) => {
+                    combined.extend(refs.iter().copied().chain(subs.iter()));
+                    #[cfg(test)]
+                    tests::BATCH_STAGE.set("reader");
+                    Kb::read(&combined, s)
+                }
+                Err(e) => Err(e),
+            };
+            let combined_bytes = vec_bytes(&combined);
+            drop(combined);
+            drop(refs);
+            drop(subs);
+            s.meter.free(pbytes.saturating_add(combined_bytes));
+            r?
+        } else {
+            Kb::read(module, s)?
+        };
+        let Some(mut kb) = kb_opt else {
+            debug_assert_eq!(s.meter.mark(), mark);
+            return Ok(None);
+        };
+        if kb.inconsistent {
+            kb.mem.free(s);
+            debug_assert_eq!(s.meter.mark(), mark);
+            return Ok(None);
+        }
+        let found = ScanStop::finish(batch_of(&mut kb, queries, low, rows, individuals, work, s))
+            .map(Option::flatten);
         kb.mem.free(s);
-        debug_assert_eq!(s.meter.mark(), mark);
-        return Ok(None);
-    }
-    let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
-    kb.mem.free(s);
+        found
+    })();
     let kept = match &found {
-        Ok(Some(res)) => vec_bytes(&res.proved)
-            .saturating_add(heap(&res.proved))
-            .saturating_add(vec_bytes(&res.sat_unsat_open))
-            .saturating_add(vec_bytes(&res.proved_unsat))
-            .saturating_add(vec_bytes(&res.settled_unsat))
-            .saturating_add(vec_bytes(&res.settled_class_pairs)),
+        Ok(Some(res)) => vec_bytes(&res.proved.axioms)
+            .saturating_add(res.proved.heap)
+            .saturating_add(res.decisions.bytes),
         Ok(None) | Err(_) => 0,
     };
     s.meter.settle(mark, 0, kept);
@@ -12795,20 +12820,17 @@ pub(super) fn settle_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn batch_of(
+fn batch_of<'m>(
     kb: &mut Kb,
     queries: &BatchQueries<'_>,
     low: &Taxonomy,
     rows: &Closure,
     individuals: &[&NamedIndividual],
     work: &mut usize,
-    s: &Scratch<'_>,
-) -> Result<Option<BatchResult>, Error> {
-    let mut out = OwnedAxioms {
-        meter: s.meter,
-        axioms: Vec::new(),
-        heap: 0,
-    };
+    s: &Scratch<'m>,
+) -> Result<Option<BatchResult<'m>>, ScanStop> {
+    let mut out = MeteredAxioms::new(s.meter);
+    let mut decisions = Held::new(s.meter);
     let mut sat_unsat_open: Vec<u32> = Vec::new();
     let mut proved_unsat: Vec<u32> = Vec::new();
     let mut settled_unsat: Vec<u32> = Vec::new();
@@ -12831,6 +12853,7 @@ fn batch_of(
     };
     let mut node_of: Vec<u32> = Vec::with_capacity(kb.atoms.len());
     for class in &kb.atoms {
+        s.scan_step()?;
         node_of.push(low.node_of(class).map_or(u32::MAX, |n| n as u32));
     }
 
@@ -12849,17 +12872,13 @@ fn batch_of(
                            atoms: &mut Vec<u32>,
                            work: &mut usize,
                            tests: &mut usize|
-     -> Result<Option<bool>, Error> {
+     -> Result<Option<bool>, ScanStop> {
         if let Some(&ans) = top_cache.get(&d) {
             return Ok(Some(ans));
         }
         // Any harvested model containing a node without `d` immediately refutes `⊤ ⊑ d`.
-        if cache
-            .labels
-            .iter()
-            .any(|label| label.binary_search(&d).is_err())
-        {
-            top_cache.insert(d, false);
+        if s.scan_any(&cache.labels, |label| Ok(label.binary_search(&d).is_err()))? {
+            s.hash_map_insert(&mut top_cache, d, false)?;
             return Ok(Some(false));
         }
         let not_d = kb.intern(Con::Not(d), s)?;
@@ -12879,7 +12898,7 @@ fn batch_of(
             return Ok(None);
         };
         let ans = !sat;
-        top_cache.insert(d, ans);
+        s.hash_map_insert(&mut top_cache, d, ans)?;
         Ok(Some(ans))
     };
 
@@ -12903,23 +12922,23 @@ fn batch_of(
             }
             break;
         }
-        if proved_unsat.iter().any(|&u| rows.has(x, u)) {
+        if s.scan_any(&proved_unsat, |&u| Ok(rows.has(x, u)))? {
             if allow_partial_unsat {
-                s.push(&mut settled_unsat, x)?;
+                decisions.push_vec(&mut settled_unsat, x, s)?;
             }
             continue;
         }
         let Some(class) = low.node(x as usize).classes.first() else {
             if allow_partial_unsat {
-                s.push(&mut settled_unsat, x)?;
+                decisions.push_vec(&mut settled_unsat, x, s)?;
             }
             continue;
         };
         let Some(&a) = kb.atom_of.get(class) else {
             if !queries.is_bottom_module {
-                s.push(&mut sat_unsat_open, x)?;
+                decisions.push_vec(&mut sat_unsat_open, x, s)?;
                 if allow_partial_unsat {
-                    s.push(&mut settled_unsat, x)?;
+                    decisions.push_vec(&mut settled_unsat, x, s)?;
                 }
             } else {
                 // `class` does not appear in its own bottom module: only `⊤ ⊑ D` could apply.
@@ -12954,15 +12973,21 @@ fn batch_of(
                 if let Some(first_label) = cache_guard.cache.labels.first() {
                     open.clear();
                     for &d in first_label.iter() {
+                        s.scan_step()?;
                         let dn = node_of[d as usize];
                         if dn != u32::MAX && !rows.has(x, dn) {
-                            open.push(d);
+                            s.push(&mut open, d)?;
                         }
                     }
                     for label in &cache_guard.cache.labels[1..] {
-                        open.retain(|d| label.binary_search(d).is_ok());
+                        s.scan_step()?;
+                        if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
+                        {
+                            return Ok(None);
+                        }
                     }
                     for &d in &open {
+                        s.scan_step()?;
                         let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
                         let mut sub_work = cap;
                         let ans = entails_top(
@@ -12994,7 +13019,7 @@ fn batch_of(
                     }
                 }
                 if node_done && allow_partial_unsat {
-                    s.push(&mut settled_unsat, x)?;
+                    decisions.push_vec(&mut settled_unsat, x, s)?;
                 }
                 if !node_done && *work == 0 {
                     break;
@@ -13005,21 +13030,25 @@ fn batch_of(
         let mut seen_sat = false;
         open.clear();
         for label in &cache_guard.cache.labels {
+            s.scan_step()?;
             if label.binary_search(&a).is_ok() {
                 if !seen_sat {
                     seen_sat = true;
                     if queries.is_bottom_module {
-                        open.extend(label.iter().copied().filter(|&d| {
-                            d != a && {
-                                let dn = node_of[d as usize];
-                                dn == u32::MAX || !rows.has(x, dn)
+                        for &d in label.iter() {
+                            s.scan_step()?;
+                            let dn = node_of[d as usize];
+                            if d != a && (dn == u32::MAX || !rows.has(x, dn)) {
+                                s.push(&mut open, d)?;
                             }
-                        }));
+                        }
                     } else {
                         break;
                     }
-                } else if queries.is_bottom_module {
-                    open.retain(|d| label.binary_search(d).is_ok());
+                } else if queries.is_bottom_module
+                    && !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)?
+                {
+                    return Ok(None);
                 }
             }
         }
@@ -13052,25 +13081,26 @@ fn batch_of(
             };
             if !sat {
                 out.push(K::SubClassOf(C::Class(class.clone()), nothing()), s)?;
-                s.push(&mut proved_unsat, x)?;
+                decisions.push_vec(&mut proved_unsat, x, s)?;
                 if allow_partial_unsat {
-                    s.push(&mut settled_unsat, x)?;
+                    decisions.push_vec(&mut settled_unsat, x, s)?;
                 }
                 continue;
             }
             if queries.is_bottom_module {
-                open.extend(atoms.iter().copied().filter(|&d| {
-                    d != a && {
-                        let dn = node_of[d as usize];
-                        dn == u32::MAX || !rows.has(x, dn)
+                for &d in atoms.iter() {
+                    s.scan_step()?;
+                    let dn = node_of[d as usize];
+                    if d != a && (dn == u32::MAX || !rows.has(x, dn)) {
+                        s.push(&mut open, d)?;
                     }
-                }));
+                }
             }
         }
         if !queries.is_bottom_module {
-            s.push(&mut sat_unsat_open, x)?;
+            decisions.push_vec(&mut sat_unsat_open, x, s)?;
             if allow_partial_unsat {
-                s.push(&mut settled_unsat, x)?;
+                decisions.push_vec(&mut settled_unsat, x, s)?;
             }
             continue;
         }
@@ -13079,18 +13109,19 @@ fn batch_of(
         let below = C::Class(class.clone());
         let mut root = [atom_a, 0u32];
         let mut node_done = true;
-        while let Some(&d) = open.first() {
+        let mut cursor = 0;
+        while let Some(&d) = open.get(cursor) {
+            cursor += 1;
+            s.scan_step()?;
             let dn = node_of[d as usize];
             if dn == u32::MAX || rows.has(x, dn) {
-                open.remove(0);
                 continue;
             }
-            let follows = proved.iter().any(|&p| {
+            let follows = s.scan_any(&proved, |&p| {
                 let pn = node_of[p as usize];
-                pn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
-            });
+                Ok(pn != u32::MAX && pn != rows.bottom && rows.has(pn, dn))
+            })?;
             if follows {
-                open.remove(0);
                 continue;
             }
             root[1] = kb.intern(Con::Not(d), s)?;
@@ -13118,19 +13149,19 @@ fn batch_of(
                 break;
             };
             if sat {
-                open.retain(|c| atoms.binary_search(c).is_ok());
-                open.retain(|&c| c != d);
+                if !filter_candidates(&mut open, cursor, |c| atoms.binary_search(&c).is_ok(), s)? {
+                    return Ok(None);
+                }
             } else {
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
                 )?;
-                proved.push(d);
-                open.remove(0);
+                s.push(&mut proved, d)?;
             }
         }
         if node_done && allow_partial_unsat {
-            s.push(&mut settled_unsat, x)?;
+            decisions.push_vec(&mut settled_unsat, x, s)?;
         }
         if !node_done && *work == 0 {
             break;
@@ -13139,7 +13170,10 @@ fn batch_of(
 
     // Phase 2: named-individual type obligations.
     if !queries.ind_pairs.is_empty() {
-        let mut ind_open: Vec<Vec<u32>> = vec![Vec::new(); kb.individuals.len()];
+        let mut ind_scratch = Held::new(s.meter);
+        let mut ind_open: Vec<Vec<u32>> = Vec::new();
+        ind_scratch.reserve_vec(&mut ind_open, kb.individuals.len(), s)?;
+        ind_open.resize_with(kb.individuals.len(), Vec::new);
         let mut active_inds: Vec<(usize, u32)> = Vec::new();
         let mut total_ind_cands = 0usize;
         for (ind_idx, cand_nodes) in queries.ind_pairs {
@@ -13149,25 +13183,27 @@ fn batch_of(
                 let list = &mut ind_open[ind_id as usize];
                 let before = list.len();
                 for &dn in cand_nodes {
+                    s.scan_step()?;
                     let Some(d_cls) = low.node(dn as usize).classes.first() else {
                         continue;
                     };
                     if let Some(&d_atom) = kb.atom_of.get(d_cls) {
-                        list.push(d_atom);
+                        ind_scratch.push_vec(list, d_atom, s)?;
                     }
                 }
-                list.sort_unstable();
+                dl_rules::sort_polled(list, &mut |_| s.scan_step())?;
                 list.dedup();
                 if list.len() > before {
                     total_ind_cands += list.len() - before;
                     if before == 0 {
-                        active_inds.push((*ind_idx, ind_id));
+                        ind_scratch.push_vec(&mut active_inds, (*ind_idx, ind_id), s)?;
                     }
                 }
             } else {
                 // Individual is absent from `M` (unconstrained in consistent `M`):
                 // `M ⊨ D(a)` iff `M ⊨ ⊤ ⊑ D`.
                 for &dn in cand_nodes {
+                    s.scan_step()?;
                     let Some(d_cls) = low.node(dn as usize).classes.first() else {
                         continue;
                     };
@@ -13215,11 +13251,12 @@ fn batch_of(
             proved.clear();
             let ind = Individual::Named(individuals[ind_idx].clone());
             while let Some(&d) = ind_open[ind_id as usize].first() {
+                s.scan_step()?;
                 let dn = node_of[d as usize];
-                let follows = proved.iter().any(|&p| {
+                let follows = s.scan_any(&proved, |&p| {
                     let pn = node_of[p as usize];
-                    pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
-                });
+                    Ok(pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn))
+                })?;
                 if follows {
                     ind_open[ind_id as usize].remove(0);
                     continue;
@@ -13241,13 +13278,15 @@ fn batch_of(
                     return Ok(None);
                 };
                 if sat {
-                    ind_open[ind_id as usize].retain(|&c| c != d);
+                    if !filter_candidates(&mut ind_open[ind_id as usize], 0, |c| c != d, s)? {
+                        return Ok(None);
+                    }
                 } else {
                     out.push(
                         K::ClassAssertion(C::Class(kb.atoms[d as usize].clone()), ind.clone()),
                         s,
                     )?;
-                    proved.push(d);
+                    s.push(&mut proved, d)?;
                     ind_open[ind_id as usize].remove(0);
                 }
             }
@@ -13297,11 +13336,12 @@ fn batch_of(
             break;
         }
         if let Some(x) = subj_opt
-            && proved_unsat.iter().any(|&u| rows.has(x, u))
+            && s.scan_any(&proved_unsat, |&u| Ok(rows.has(x, u)))?
         {
             if allow_partial {
                 for &dn in cands {
-                    s.push(&mut settled_class_pairs, (x, dn))?;
+                    s.scan_step()?;
+                    decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                 }
             }
             continue;
@@ -13315,6 +13355,7 @@ fn batch_of(
                 let Some(&a) = kb.atom_of.get(c_cls) else {
                     // Subject `C` is absent from `M`: `M ⊨ C ⊑ D` iff `M ⊨ ⊤ ⊑ D`.
                     for &dn in cands {
+                        s.scan_step()?;
                         let Some(d_cls) = low.node(dn as usize).classes.first() else {
                             continue;
                         };
@@ -13345,7 +13386,7 @@ fn batch_of(
                             }
                         }
                         if allow_partial {
-                            s.push(&mut settled_class_pairs, (x, dn))?;
+                            decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                         }
                     }
                     continue;
@@ -13359,10 +13400,12 @@ fn batch_of(
         }
         open.clear();
         let mut missing_target_dns: Vec<u32> = Vec::new();
+        let mut missing = Held::new(s.meter);
         for &dn in cands {
+            s.scan_step()?;
             if rows.has(mine, dn) {
                 if allow_partial && let Some(x) = subj_opt {
-                    s.push(&mut settled_class_pairs, (x, dn))?;
+                    decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                 }
                 continue;
             }
@@ -13370,33 +13413,37 @@ fn batch_of(
                 continue;
             };
             match kb.atom_of.get(d_cls) {
-                Some(&d_atom) if Some(d_atom) != me => open.push(d_atom),
+                Some(&d_atom) if Some(d_atom) != me => s.push(&mut open, d_atom)?,
                 Some(_) => {
                     if allow_partial && let Some(x) = subj_opt {
-                        s.push(&mut settled_class_pairs, (x, dn))?;
+                        decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                     }
                 }
-                None => missing_target_dns.push(dn),
+                None => missing.push_vec(&mut missing_target_dns, dn, s)?,
             }
         }
         let has_missing_target = !missing_target_dns.is_empty();
-        open.sort_unstable();
+        dl_rules::sort_polled(&mut open, &mut |_| s.scan_step())?;
         open.dedup();
         let mut seen_subj_sat = false;
         for label in &cache_guard.cache.labels {
+            s.scan_step()?;
             if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
                 seen_subj_sat = true;
                 if allow_partial && let Some(x) = subj_opt {
                     for &d in &open {
+                        s.scan_step()?;
                         if label.binary_search(&d).is_err() {
                             let dn = node_of[d as usize];
                             if dn != u32::MAX {
-                                s.push(&mut settled_class_pairs, (x, dn))?;
+                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                             }
                         }
                     }
                 }
-                open.retain(|d| label.binary_search(d).is_ok());
+                if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                    return Ok(None);
+                }
             }
         }
         if seen_subj_sat
@@ -13404,7 +13451,8 @@ fn batch_of(
             && let Some(x) = subj_opt
         {
             for &dn in &missing_target_dns {
-                s.push(&mut settled_class_pairs, (x, dn))?;
+                s.scan_step()?;
+                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
             }
         }
         // If any candidate target is absent from `M` (and subject is a named class not yet
@@ -13427,10 +13475,11 @@ fn batch_of(
                 Some(false) => {
                     if let Some(x) = subj_opt {
                         out.push(K::SubClassOf(below.clone(), nothing()), s)?;
-                        s.push(&mut proved_unsat, x)?;
+                        decisions.push_vec(&mut proved_unsat, x, s)?;
                         if allow_partial {
                             for &dn in cands {
-                                s.push(&mut settled_class_pairs, (x, dn))?;
+                                s.scan_step()?;
+                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                             }
                         }
                         continue;
@@ -13441,19 +13490,23 @@ fn batch_of(
                     if allow_partial && let Some(x) = subj_opt {
                         if !seen_subj_sat {
                             for &dn in &missing_target_dns {
-                                s.push(&mut settled_class_pairs, (x, dn))?;
+                                s.scan_step()?;
+                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                             }
                         }
                         for &d in &open {
+                            s.scan_step()?;
                             if atoms.binary_search(&d).is_err() {
                                 let dn = node_of[d as usize];
                                 if dn != u32::MAX {
-                                    s.push(&mut settled_class_pairs, (x, dn))?;
+                                    decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                                 }
                             }
                         }
                     }
-                    open.retain(|d| atoms.binary_search(d).is_ok());
+                    if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
                 }
                 None => {
                     if !allow_partial {
@@ -13473,7 +13526,10 @@ fn batch_of(
             }
         }
         proved.clear();
-        while let Some(&d) = open.first() {
+        let mut cursor = 0;
+        while let Some(&d) = open.get(cursor) {
+            cursor += 1;
+            s.scan_step()?;
             if *work == 0 {
                 complete = false;
                 if !allow_partial {
@@ -13482,18 +13538,17 @@ fn batch_of(
                 break;
             }
             let dn = node_of[d as usize];
-            let follows = proved.iter().any(|&p| {
+            let follows = s.scan_any(&proved, |&p| {
                 let pn = node_of[p as usize];
-                pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn)
-            });
+                Ok(pn != u32::MAX && dn != u32::MAX && pn != rows.bottom && rows.has(pn, dn))
+            })?;
             if follows {
                 if allow_partial
                     && let Some(x) = subj_opt
                     && dn != u32::MAX
                 {
-                    s.push(&mut settled_class_pairs, (x, dn))?;
+                    decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                 }
-                open.remove(0);
                 continue;
             }
             root.truncate(usize::from(me.is_some()));
@@ -13515,7 +13570,6 @@ fn batch_of(
                 if !allow_partial {
                     return Ok(None);
                 }
-                open.remove(0);
                 if *work == 0 {
                     break;
                 }
@@ -13524,32 +13578,33 @@ fn batch_of(
             if sat {
                 if allow_partial && let Some(x) = subj_opt {
                     if dn != u32::MAX {
-                        s.push(&mut settled_class_pairs, (x, dn))?;
+                        decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                     }
-                    for &c in &open {
-                        if c != d && atoms.binary_search(&c).is_err() {
+                    for &c in &open[cursor..] {
+                        s.scan_step()?;
+                        if atoms.binary_search(&c).is_err() {
                             let cn = node_of[c as usize];
                             if cn != u32::MAX {
-                                s.push(&mut settled_class_pairs, (x, cn))?;
+                                decisions.push_vec(&mut settled_class_pairs, (x, cn), s)?;
                             }
                         }
                     }
                 }
-                open.retain(|c| atoms.binary_search(c).is_ok());
-                open.retain(|&c| c != d);
+                if !filter_candidates(&mut open, cursor, |c| atoms.binary_search(&c).is_ok(), s)? {
+                    return Ok(None);
+                }
             } else {
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
                 )?;
-                proved.push(d);
+                s.push(&mut proved, d)?;
                 if allow_partial
                     && let Some(x) = subj_opt
                     && dn != u32::MAX
                 {
-                    s.push(&mut settled_class_pairs, (x, dn))?;
+                    decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                 }
-                open.remove(0);
             }
         }
     }
@@ -13562,7 +13617,8 @@ fn batch_of(
         return Ok(None);
     }
     Ok(Some(BatchResult {
-        proved: out.into_vec(),
+        decisions,
+        proved: out,
         sat_unsat_open,
         proved_unsat,
         settled_unsat,

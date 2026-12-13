@@ -5382,8 +5382,28 @@ fn dl15687c_routing_uses_the_explicit_tableau_boundary() {
     };
     assert!(matches!(
         has_large_object_cardinality(&rows, &s),
-        Err(Error::Cancelled)
+        Err(ScanStop::Caller(Error::Cancelled))
     ));
     assert_eq!(s.work.get(), 32);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn pruning_declines_when_the_fixed_point_exhausts_row_work() {
+    let axioms = ontology("SubClassOf(:B :C) SubClassOf(:A :B) ClassAssertion(:A :p)");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let pruned = prune_disconnected_abox(&rows, &s).unwrap().unwrap();
+    assert_eq!(pruned.len(), 2);
+    drop(pruned);
+    // Leave enough work for the initial scan, but not the final fixed-point pass.
+    s.work.set(ROW_WORK - (s.work.get() - rows.len() - 1));
+    assert!(prune_disconnected_abox(&rows, &s).unwrap().is_none());
+    assert_eq!(s.work.get(), ROW_WORK + 1);
     assert_eq!(meter.live(), 0);
 }

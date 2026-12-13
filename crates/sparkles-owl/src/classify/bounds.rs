@@ -2469,22 +2469,44 @@ impl<T> std::ops::Deref for HeldVec<'_, T> {
     }
 }
 
+/// Row exhaustion declines the optional proof. A caller stop must propagate.
+#[derive(Debug)]
+enum ScanStop {
+    Over,
+    Caller(Error),
+}
+
+impl From<Error> for ScanStop {
+    fn from(error: Error) -> Self {
+        Self::Caller(error)
+    }
+}
+
+impl ScanStop {
+    fn finish<T>(result: Result<T, Self>) -> Result<Option<T>, Error> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Self::Over) => Ok(None),
+            Err(Self::Caller(error)) => Err(error),
+        }
+    }
+}
+
 impl Scratch<'_> {
     /// Keep the same cadence across short axioms, nested loops and tableau scans.
-    fn scan_step(&self) -> Result<(), Error> {
-        let next = self.work.get().saturating_add(1);
-        self.work.set(next);
-        if next.is_multiple_of(32) {
-            poll(self.limits)?;
+    fn scan_step(&self) -> Result<(), ScanStop> {
+        if self.spend_with_poll_interval(1, 32)? {
+            Ok(())
+        } else {
+            Err(ScanStop::Over)
         }
-        Ok(())
     }
 
     fn scan_any<T>(
         &self,
         xs: impl IntoIterator<Item = T>,
-        mut test: impl FnMut(T) -> Result<bool, Error>,
-    ) -> Result<bool, Error> {
+        mut test: impl FnMut(T) -> Result<bool, ScanStop>,
+    ) -> Result<bool, ScanStop> {
         for x in xs {
             self.scan_step()?;
             if test(x)? {
@@ -2498,8 +2520,8 @@ impl Scratch<'_> {
     fn expr_any<'a>(
         &self,
         root: &'a C,
-        mut test: impl FnMut(&'a C) -> Result<bool, Error>,
-    ) -> Result<bool, Error> {
+        mut test: impl FnMut(&'a C) -> Result<bool, ScanStop>,
+    ) -> Result<bool, ScanStop> {
         let mut held = Held::new(self.meter);
         let mut stack = Vec::new();
         let mut current = Some(root);
@@ -2533,7 +2555,7 @@ impl Scratch<'_> {
 }
 
 /// Maxima and exact bounds also need the successor of the bound for their negation.
-fn has_large_object_cardinality(triggers: &[&K], s: &Scratch<'_>) -> Result<bool, Error> {
+fn has_large_object_cardinality(triggers: &[&K], s: &Scratch<'_>) -> Result<bool, ScanStop> {
     let large = |root| {
         s.expr_any(root, |e| {
             Ok(match e {
@@ -2579,7 +2601,7 @@ fn prune_disconnected_abox<'a, 'm>(
     s: &Scratch<'m>,
 ) -> Result<Option<HeldVec<'m, &'a K>>, Error> {
     let mark = s.meter.mark();
-    let result = prune_disconnected_abox_inner(module, s);
+    let result = ScanStop::finish(prune_disconnected_abox_inner(module, s)).map(Option::flatten);
     let retained = result
         .as_ref()
         .ok()
@@ -2592,7 +2614,7 @@ fn prune_disconnected_abox<'a, 'm>(
 fn prune_disconnected_abox_inner<'a>(
     module: &[&'a K],
     s: &Scratch<'_>,
-) -> Result<Option<Vec<&'a K>>, Error> {
+) -> Result<Option<Vec<&'a K>>, ScanStop> {
     use crate::vocab::{OWL_NOTHING, OWL_THING, OWL_TOP_DATA_PROPERTY, OWL_TOP_OBJECT_PROPERTY};
 
     let is_top_op = |p: &ObjectPropertyExpression| p.named().as_str() == OWL_TOP_OBJECT_PROPERTY;
@@ -2859,7 +2881,7 @@ fn prune_disconnected_abox_inner<'a>(
             }
             Ok(false)
         })?;
-        Ok::<_, Error>(!rejected)
+        Ok::<_, ScanStop>(!rejected)
     };
 
     for &idx in &abox_idxs {
@@ -2917,7 +2939,7 @@ fn prune_disconnected_abox_inner<'a>(
         ap: &FxHashSet<&str>,
         ad: &FxHashSet<&str>,
         s: &Scratch<'_>,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, ScanStop> {
         s.scan_step()?;
         Ok(match e {
             C::Class(c) => {
@@ -5982,6 +6004,14 @@ fn classify_inner(
         }
     };
 
+    let counted_gap = |s: &Scratch<'_>| {
+        if skip_plain_uppers {
+            Ok(Some(true))
+        } else {
+            ScanStop::finish(has_large_object_cardinality(&triggers, s))
+        }
+    };
+
     // Batched signature-preserving module settlement for any combination of open class
     // subsumptions (`C ⊑ D`), `unsat_in_all` classes (with top-down bottom propagation and
     // bottom-module backup when satisfiable), and open named-individual types (`D(a)`).
@@ -6006,12 +6036,10 @@ fn classify_inner(
         let res = (|| -> Result<Option<Rows>, Error> {
             // Keep the wider module budget for ordinary batches. Counted probes
             // share a tableau work bound and need smaller multi-seed modules.
-            let max_batch_module =
-                if skip_plain_uppers || has_large_object_cardinality(&triggers, &s)? {
-                    4_096
-                } else {
-                    max_batch_module
-                };
+            let Some(large) = counted_gap(&s)? else {
+                return Ok(None);
+            };
+            let max_batch_module = if large { 4_096 } else { max_batch_module };
             const SINGLETON_MODULE_CAP: usize = 65_536;
             const UNSAT_BATCH_SIZE: usize = 16;
             const BACKUP_BATCH_SIZE: usize = 16;
@@ -6229,7 +6257,7 @@ fn classify_inner(
                             }
                         }
                     }
-                    push_proved(&mut proved_all, res.proved)?;
+                    res.proved.transfer_into(&mut proved_all, &s)?;
                     if res.complete {
                         total_settled += batch.len();
                         m.free(&meter);
@@ -6291,7 +6319,12 @@ fn classify_inner(
                     )?;
                 } else if is_bottom {
                     let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
-                    push_proved(&mut proved_all, h_rows.axioms)?;
+                    MeteredAxioms {
+                        meter: &meter,
+                        heap: h_rows.bytes() - vec_bytes(&h_rows.axioms),
+                        axioms: h_rows.axioms,
+                    }
+                    .transfer_into(&mut proved_all, &s)?;
                 } else {
                     s.push(&mut need_bottom_backup, x)?;
                 }
@@ -6399,7 +6432,7 @@ fn classify_inner(
                     for u in res.proved_unsat {
                         mark_unsat_subtree(u, &kids, &mut proved_unsat);
                     }
-                    push_proved(&mut proved_all, res.proved)?;
+                    res.proved.transfer_into(&mut proved_all, &s)?;
                     if res.complete {
                         m.free(&meter);
                         continue;
@@ -6457,7 +6490,12 @@ fn classify_inner(
                     )?;
                 } else {
                     let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
-                    push_proved(&mut proved_all, h_rows.axioms)?;
+                    MeteredAxioms {
+                        meter: &meter,
+                        heap: h_rows.bytes() - vec_bytes(&h_rows.axioms),
+                        axioms: h_rows.axioms,
+                    }
+                    .transfer_into(&mut proved_all, &s)?;
                 }
             }
 
@@ -6693,7 +6731,7 @@ fn classify_inner(
                     |idxs: &[usize],
                      module_axioms: &[&K],
                      shared_work: &mut usize|
-                     -> Result<Option<tableau::BatchResult>, Error> {
+                     -> Result<Option<tableau::BatchResult<'_>>, Error> {
                         let mut top_cands: Vec<u32> = Vec::new();
                         let mut class_map: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
                         let mut ind_map: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
@@ -6771,8 +6809,8 @@ fn classify_inner(
                     for u in res.proved_unsat {
                         mark_unsat_subtree(u, &kids, &mut proved_unsat);
                     }
-                    record_proved_subs(&res.proved, &low_tax, &kids, &mut proved_sub);
-                    push_proved(&mut proved_all, res.proved)?;
+                    record_proved_subs(res.proved.as_slice(), &low_tax, &kids, &mut proved_sub);
+                    res.proved.transfer_into(&mut proved_all, &s)?;
                     if res.complete {
                         total_settled += combined.len();
                         for &idx in &combined {
@@ -6826,8 +6864,8 @@ fn classify_inner(
                         for u in res.proved_unsat {
                             mark_unsat_subtree(u, &kids, &mut proved_unsat);
                         }
-                        record_proved_subs(&res.proved, &low_tax, &kids, &mut proved_sub);
-                        push_proved(&mut proved_all, res.proved)?;
+                        record_proved_subs(res.proved.as_slice(), &low_tax, &kids, &mut proved_sub);
+                        res.proved.transfer_into(&mut proved_all, &s)?;
                         if res.complete {
                             total_settled += batch_idxs.len();
                             for &idx in &batch_idxs {
@@ -7226,7 +7264,9 @@ fn classify_inner(
         let added = guard(2, true, &mut cap, &mut effort.runs)?
             || (!cap.broken && guard(1, true, &mut cap, &mut effort.runs)?)
             || (!cap.broken && guard(0, true, &mut cap, &mut effort.runs)?);
-        let has_counted_gap = skip_plain_uppers || has_large_object_cardinality(&triggers, &s)?;
+        let Some(has_counted_gap) = counted_gap(&s)? else {
+            return Ok(None);
+        };
         if !added || cap.broken {
             if !cap.broken && cap.count > 0 && has_counted_gap && plain_roles {
                 let cur_work = cap.open_work(&low_tax, &low_rows);

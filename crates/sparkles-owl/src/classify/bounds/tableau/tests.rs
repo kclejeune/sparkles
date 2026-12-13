@@ -2290,16 +2290,16 @@ fn prune_pure_polarity_redundant_def_subclass_preserves_entailments() {
         .unwrap()
         .expect("settle_batch must succeed");
     assert!(
-        res.proved.iter().any(|ax| matches!(
+        res.proved.as_slice().iter().any(|ax| matches!(
             ax,
             K::SubClassOf(C::Class(a), C::Class(b))
                 if a == &class("Q") && b == &class("PinnedSup")
         )),
         "Q <= PinnedSup must still be proved after polarity pruning; got {:?}",
-        res.proved
+        res.proved.as_slice()
     );
     assert!(
-        !res.proved.iter().any(|ax| matches!(
+        !res.proved.as_slice().iter().any(|ax| matches!(
             ax,
             K::SubClassOf(C::Class(a), C::Class(b))
                 if a == &class("Q") && b == &class("Filler")
@@ -2557,4 +2557,118 @@ fn can_subset_block_polls_every_32_nfa_transitions() {
 
     kb.mem.free(&setup_s);
     assert_eq!(setup_meter.live(), 0);
+}
+
+fn batch_test_taxonomy() -> (Taxonomy, Closure, Vec<u32>) {
+    let body = (0..65)
+        .map(|i| format!("Declaration(Class(:C{i})) "))
+        .collect::<String>();
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let low = Saturation::new()
+        .classify(&rows, None, &Limits::default())
+        .unwrap()
+        .taxonomy;
+    let closed = scratch(|s| closure(&low, false, s).unwrap().unwrap());
+    let nodes = (0..65)
+        .map(|i| low.node_of(&class(&format!("C{i}"))).unwrap() as u32)
+        .collect();
+    (low, closed, nodes)
+}
+
+#[test]
+fn absent_subject_batch_charges_and_polls_inside_64_candidates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let pairs = [(nodes[0], nodes[1..].to_vec())];
+    let queries = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            BATCH_STAGE.get() == "class pair" && polls.fetch_add(1, Ordering::Relaxed) > 0
+        })),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    BATCH_STAGE.set("reader");
+    let mut work = BATCH_WORK;
+    assert!(matches!(
+        settle_batch(&[], &queries, &low, &closed, &[], &mut work, &s),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(s.work.get(), 32);
+    assert_eq!(meter.live(), 0);
+    let s = Scratch {
+        limits: &Limits::default(),
+        work: Cell::new(ROW_WORK - 32),
+        ..s
+    };
+    assert!(
+        settle_batch(&[], &queries, &low, &closed, &[], &mut work, &s)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn consecutive_satisfiable_batches_release_all_result_scratch() {
+    let (low, closed, nodes) = batch_test_taxonomy();
+    scratch(|s| {
+        let mut work = BATCH_WORK;
+        for seeds in nodes[..32].chunks(16) {
+            let queries = BatchQueries {
+                top_candidates: &[],
+                class_pairs: &[],
+                unsat_nodes: seeds,
+                ind_pairs: &[],
+                is_bottom_module: true,
+            };
+            let result = settle_batch(&[], &queries, &low, &closed, &[], &mut work, s)
+                .unwrap()
+                .unwrap();
+            assert!(result.complete && result.proved.as_slice().is_empty());
+            assert_eq!(result.settled_unsat.len(), seeds.len());
+            assert!(s.meter.live() >= std::mem::size_of_val(seeds));
+            drop(result);
+            assert_eq!(s.meter.live(), 0);
+        }
+    });
+}
+
+#[test]
+fn batch_transfers_only_the_live_proof_heap() {
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let axioms = ontology("SubClassOf(:C0 :C1)");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let queries = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &[],
+        unsat_nodes: &nodes[..1],
+        ind_pairs: &[],
+        is_bottom_module: true,
+    };
+    scratch(|s| {
+        let mut work = BATCH_WORK;
+        let mut proofs = Vec::new();
+        {
+            let result = settle_batch(&rows, &queries, &low, &closed, &[], &mut work, s)
+                .unwrap()
+                .unwrap();
+            assert!(result.complete && !result.proved.as_slice().is_empty());
+            result.proved.transfer_into(&mut proofs, s).unwrap();
+        }
+        assert_eq!(s.meter.live(), vec_bytes(&proofs) + heap(&proofs));
+    });
 }
