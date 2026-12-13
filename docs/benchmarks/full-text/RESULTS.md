@@ -4,23 +4,19 @@ description: Published full-text SPARQL query and text index cost results for Sp
 
 # Full-text search results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Comparison summary
 
-Sparkles is fastest on all seven queries at 1.05M and on six of seven at 10.5M, against
-Fuseki with jena-text and QLever.
+Seven queries test how term frequency and result size affect search time.
+Sparkles and QLever tie within 10% on `common-count` at 10.5M triples.
 
 ## Full-text search
 
-The comparison uses Sparkles' Tantivy-backed `text:query`, Fuseki's Lucene-backed
-jena-text and QLever's `ql:contains-word`. Sparkles and Jena index `foaf:name`,
-`ex:title` and `rdfs:label`, with English stemming of titles. QLever indexes all literals
-and joins on predicates, searches the indexed form for the stemmed case, and does not
-highlight. Hit sets and counts agree, except on `common-top10` and `highlight`, where
-the record compares only result counts. Scores and the order of tied hits are not
-compared. Times are TSV HTTP means ± standard deviation in ms, over ten runs at 1.05M and
-five runs after one warm-up at 10.5M. `scripts/bench-text.sh` reproduces the run.
+HTTP TSV means ± σ in ms under the [reference setup](../reference/README.md#setup)
+(10.5M ran without CPU/cgroup isolation, see [Run environment](#run-environment)).
+Sparkles and Fuseki index three predicates while QLever indexes all literals and returns
+unhighlighted text for `highlight`. `common-top10` and `highlight` verify counts only.
 
 | query | sparkles 1.05M | jena-fuseki 1.05M | qlever 1.05M | sparkles 10.5M | jena-fuseki 10.5M | qlever 10.5M |
 |---|---:|---:|---:|---:|---:|---:|
@@ -32,24 +28,15 @@ five runs after one warm-up at 10.5M. `scripts/bench-text.sh` reproduces the run
 | highlight | **11.4 ± 0.3** | 103.7 ± 10.1 | 15.0 ± 1.9 | **70.6 ± 0.5** | 841.8 ± 46.2 | 94.8 ± 6.5 |
 | stemmed | **3.9 ± 0.2** | 11.1 ± 1.3 | 6.2 ± 0.3 | **5.4 ± 0.3** | 53.5 ± 0.9 | 18.6 ± 2.6 |
 
-*Measured on Forge; the 1.05M runs ran under a 12 GiB limit with clients pinned to
-CPU 11, while the 10.5M runs ran without that isolation (revisions, dates and raw record
-in [Run environment](#run-environment)).*
-
-QLever's lead on `common-count` at 10.5M, which counts 49,837 hits, is within 10%. The
-highlight form returns plain literals in QLever and marked words in Sparkles and Jena.
-Index build times and sizes are under [Index builds](../loading/RESULTS.md#index-builds).
+Index build times and disk sizes appear in [Index builds](../loading/RESULTS.md#index-builds).
 
 ### Full-text index and observability, 10.5M triples
 
-The full-text index commits staged documents when a text query needs them, on a tick of
-about one second, or when about 16,000 changes are staged. It syncs to disk at most once a
-second and replays the WAL after a crash, so a write does not wait for the index.
-
-Access logging and Prometheus metrics are on by default. With both on, the canonical 28
-queries at 10.5M summed to 1,027 ms of means, against 1,031 ms with
-`--no-access-log --no-metrics`. Under 16 clients the server answered 225 star joins per
-second with them on and 239 with them off, in a single pair of runs.
+The full-text index commits staged documents on text queries, every ~1 s or at ~16,000
+changes, syncing at most once per second with WAL replay on crash so writes do not block.
+Default access logging and Prometheus metrics left the 28-query sum unchanged (1,027 ms vs
+1,031 ms with `--no-access-log --no-metrics`) and measured 225 vs 239 star joins/s under
+16 clients in a single pair of runs.
 
 ## Run environment
 

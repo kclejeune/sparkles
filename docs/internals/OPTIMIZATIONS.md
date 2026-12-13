@@ -4,7 +4,7 @@ description: Operator fast paths, their eligibility rules and cost-model paramet
 
 # Query optimization reference
 
-[ARCHITECTURE.md](../ARCHITECTURE.md#query-execution-and-where-optimizations-live)
+The [architecture guide](../ARCHITECTURE.md#query-execution-and-where-optimizations-live)
 explains the query pipeline. This reference describes when the planner selects
 each optimization, how it estimates costs and what local measurements show.
 For engine comparisons and methodology, see the [benchmark reports](../BENCHMARKS.md).
@@ -30,6 +30,10 @@ check and a generic fallback, and `EXPLAIN` reports which paths ran.
   * [Aggregation and top-k](#aggregation-and-top-k)
   * [Join operators, paths and star fusion](#join-operators-paths-and-star-fusion)
 * [Cold reads](#cold-reads)
+* [Execution, filter and serialization fast paths](#execution-filter-and-serialization-fast-paths)
+* [Spatial and full-text optimizations](#spatial-and-full-text-optimizations)
+* [Bulk loading and mapping optimizations](#bulk-loading-and-mapping-optimizations)
+* [Reasoning and OWL classification fast paths](#reasoning-and-owl-classification-fast-paths)
 
 ## Optimizations adopted from QLever
 

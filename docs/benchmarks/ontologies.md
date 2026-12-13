@@ -1,23 +1,38 @@
 ---
-description: How long does it take to build the class hierarchy after parsing an ontology?
+description: Compare OWL 2 QL query answers, RL derived facts and EL and DL class hierarchies.
 ---
 
 # Reasoning and classification
 
-How long does it take to build the class hierarchy after parsing an ontology?
+A reference check compares the output of a specific task. Two reasoners can
+agree on the class hierarchy while returning different sets of facts about individuals.
 
-![Single-thread classification of GO took 279 ms in Sparkles and 1,182 ms in ELK.](../images/benchmark-ontologies.svg)
+| OWL 2 profile | What the comparison established |
+|---|---|
+| [QL](reasoning/RESULTS.md#owl-2-ql-query-answers) | All 14 LUBM(1) queries matched Sparkles' own materialization of the QL fragment. The benchmark has no independent Ontop result. |
+| [RL](reasoning/RESULTS.md#against-nemo) | All four materialization workloads finished at both thread counts. The first-round graphs matched Nemo triple for triple with aligned rules. |
+| [EL](el-classification/RESULTS.md#agreement) | All 298 ORE EL class hierarchies matched both ELK and Konclude. |
+| [DL](el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) | All 47 Horn ontologies with individuals matched Konclude. HermiT completed 44 and agreed on all 44. |
 
-Both classifiers returned the same hierarchy for [51,986 Gene Ontology classes](el-classification/RESULTS.md#against-elk).
-With eight threads the medians fell to 77 ms for Sparkles and 579 ms for ELK.
-For an editor, the more relevant cost may be [reclassifying after an edit](el-classification/RESULTS.md#incremental-classification-against-elk).
+The [classification checks](el-classification/RESULTS.md#classification-coverage)
+found a complete hierarchy for MONDO and partial hierarchies for both OWL2Bench DL sizes.
+The [RL scale tests](reasoning/RESULTS.md#owl2bench)
+measure how much data fits in memory.
+
+## Class hierarchies and ontology edits
+
+[Classification](el-classification/RESULTS.md#against-elk) builds a class hierarchy.
+The tests compare time, memory and agreement with ELK, Konclude, Whelk and HermiT.
+The ROBOT comparison times the whole workflow, including file I/O. For editing workflows,
+see [incremental EL classification](el-classification/RESULTS.md#incremental-classification-against-elk),
+[incremental native DL](el-classification/RESULTS.md#incremental-native-dl-classification) and
+[restart reload](el-classification/RESULTS.md#kept-classification-reload).
 
 ## When queries need inferred facts
 
-[Materializing OWL 2 RL on LUBM-100](reasoning/RESULTS.md#against-nemo) added 10.9 million
-triples in 21.1 seconds on 20 threads. Sparkles started with loaded data.
-Nemo included parsing and used less peak memory in seven of eight cases.
-
-The [LUBM query results](reasoning/RESULTS.md) measure requests against the completed graph.
+[Materialization](reasoning/RESULTS.md#against-nemo) derives facts before queries run.
+[LUBM](reasoning/RESULTS.md#lubm100) tests queries over a university graph with those
+facts stored. [Query-time reasoning](reasoning/RESULTS.md#query-time-reasoning-latency)
+derives facts as queries need them.
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

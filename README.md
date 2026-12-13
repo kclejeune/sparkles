@@ -91,10 +91,9 @@ describes the storage layout and query engine.
 
 ## Performance
 
-How long does it take to rebuild a hierarchy, rerun a query or load the full
-dataset? The [benchmark reports](docs/BENCHMARKS.md) measure these steps separately.
-The results below come from [Forge](docs/benchmarks/reference/README.md), an Intel
-Core i5-13500 with 16 GiB of RAM.
+The [benchmark reports](docs/BENCHMARKS.md) measure ontology classification,
+warm HTTP queries and bulk loading separately on [Forge](docs/benchmarks/reference/README.md),
+an Intel Core i5-13500 with 16 GiB of RAM.
 
 | Task | Observed result |
 |---|---|
@@ -143,9 +142,10 @@ the ontology browser, and the thesaurus and SHACL shape editors.
 
 ## Getting started
 
-**Load one book and count its triples with SPARQL.** The source build needs
-Git and the [pinned Rust toolchain](rust-toolchain.toml). Linux also needs
-system CA certificates. To include the optional [web UI](#web-ui), follow the
+This quickstart builds Sparkles from source, loads one book triple and counts it
+with SPARQL. Building from source requires Git and the
+[pinned Rust toolchain](rust-toolchain.toml). Linux also requires system CA
+certificates. To include the optional [web UI](#web-ui), follow the
 [Node.js and pnpm steps](docs/GETTING-STARTED.md#build-from-source) before `cargo build`.
 
 ```sh

@@ -55,6 +55,8 @@ Sparkles cannot open TDB2 files or Lucene indexes directly. Check the
 
 ## Library boundaries and entry points
 
+The crate graph separates core storage and query execution from optional domain engines and server orchestration.
+
 ![Multi-caller crate boundaries from embedded and server callers through the sparkles Rust facade to extracted domain crates, sparkles-core, and sparkles-io](images/crate-boundaries.svg)
 
 Arrows indicate integration boundaries rather than an exhaustive Cargo dependency graph. Some satellites operate directly on core snapshots, while the formatter operates on syntax alone without a live store. The server also invokes satellite crates and lower-level APIs where process orchestration requires them.
@@ -99,6 +101,8 @@ with the [bindings matrix](../crates/sparkles/bindings.toml) when choosing an in
 
 ## Storage: immutable indexes with transactional overlays
 
+Reads scan immutable compressed base generations overlaid with an in-memory delta, while writes serialize through a write-ahead log and publish new snapshots atomically.
+
 ![Storage and write path: incoming writes pass through write guards, a checksummed WAL, and an in-memory delta overlay before atomic ArcSwap MVCC commit publication to concurrent readers, while online compaction folds deltas into immutable gen-NNNN base generations in the background](images/storage-write-path.svg)
 
 ### Terms stay compact without losing RDF identity
@@ -128,6 +132,8 @@ The bulk builder uses Rayon, partial vocabulary merges, bounded sort chunks and 
 Primary implementations live in [IDs](../crates/sparkles-core/src/id.rs), [vocabularies](../crates/sparkles-core/src/vocab.rs), [indexes and read hints](../crates/sparkles-core/src/index.rs), [builder](../crates/sparkles-core/src/builder.rs) and [store](../crates/sparkles-core/src/store.rs).
 
 ## Query execution and where optimizations live
+
+Each query moves from SPARQL algebra through cost-based join ordering into either eager columnar tables or a streaming, disk-spilling cursor.
 
 ![Query execution pipeline from SPARQL AST and query context through the cost planner, mode router, eager tables or streaming cursor with disk spill, and columnar scans to term resolution and serialization](images/query-execution-pipeline.svg)
 
@@ -258,6 +264,8 @@ sequenceDiagram
 
 Compaction prevents growing deltas from dominating scan cost without blocking writers during the rebuild. The compactor translates IDs into the new generation's vocabulary and replays concurrent commits into the replacement WAL under their original sequence numbers, so physical compaction never mints a logical data commit. Automatic policies trigger from delta size, WAL size, age or idle time, with the server handling scheduling and the engine owning the build, catch-up, atomic switch and generation reclamation governed by active snapshots and history holds.
 
+History replay, linked branches and backup capture all rely on generation holds to keep immutable base files from being reclaimed while still referenced.
+
 ![History (AS OF), Branches and Merges, and Backups converging on immutable generation holds](images/generations-branches-backups.svg)
 
 ### History, diffs and change feeds
@@ -310,6 +318,8 @@ and [spatial](../crates/sparkles-core/src/store/geo.rs) indexes for recovery beh
 The [reasoning API](../crates/sparkles/src/reasoning/mod.rs) reports [inference freshness](specs/C08-inference-freshness.md).
 
 ## Server policy, agents and tooling reuse the engine
+
+HTTP endpoints, MCP tools, Ask and document ingestion share the engine’s access checks. The caller’s permissions determine which data each interface can read.
 
 ![Access control, Ask, and ingestion flow through caller-scoped tools, engine views, and review branches into Transactions and RDF Storage](images/access-ask-ingestion-flow.svg)
 

@@ -4,15 +4,14 @@ description: Methodology for bulk index builds, compressed RDF input, validation
 
 # Loading and index builds
 
-The bulk comparison times one load per engine and input, including preparation
-such as `oxigraph optimize`. Oxigraph reads N-Triples from standard input.
-The DBpedia case covers 1.24 billion input lines and includes file-cache pages
-in the memory peak. Jena and Oxigraph have no measurements at that scale.
-
-The [RDF Thrift and Protobuf comparison](runs/2026-10-31-jena-syntaxes-atlas/README.md)
-times the whole `sparkles load` command over five interleaved loads per build.
-Each starts from a conversion of 5,263,584 generated triples. Both builds stored
-5,263,576 quads in every round. That check establishes equal counts only.
-The [query suites](../README.md#core-sparql-suites) check returned answers separately.
+Bulk comparisons time one full load per engine and input (including required post-steps
+such as `oxigraph optimize`) under the [reference setup](../reference/README.md#setup).
+Oxigraph reads N-Triples from standard input to preserve blank node labels, which is slower
+than its parallel `--file` loader. The 14 GiB limit for full DBpedia includes file-cache
+pages. GNU time reports peak process RSS separately. Jena and Oxigraph have no
+measurements at this scale.
+Additional sections measure compressed inputs, Jena binary/XML syntaxes (count-checked on
+5.26M quads), Python streaming loads, secondary indexes, validation, partial compaction,
+mappings and bulk SPARQL `LOAD`.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#engine-comparison)

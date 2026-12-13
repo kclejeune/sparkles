@@ -4,24 +4,21 @@ description: Published Sparkles results on WatDiv query templates and instances 
 
 # WatDiv results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Comparison summary
 
-At 10.97M triples, Sparkles has the lowest displayed mean on 19 templates and shares the lowest on S7,
-with a geometric mean of 4.63 ms against 6.97 ms for Fluree, 13.6 ms for Fuseki, 16.2 ms
-for Oxigraph and 17.9 ms for QLever. A [rerun](#l1-l3-and-s7-rerun) of L1, L3 and S7 found
-a lower geometric mean for Sparkles on all three. The [10% tie rule](../../BENCHMARKS.md#reading-the-comparisons)
-applies to comparisons. Bold values mark the lowest unrounded means.
+Across 20 templates (88 instances) at 10.97M triples, Sparkles holds the lowest displayed
+mean on 19 templates and ties Fluree on `S7` within the [10% tie rule](../../BENCHMARKS.md#reading-the-comparisons).
+A [paired rerun](#l1-l3-and-s7-rerun) on `L1`, `L3` and `S7` gave Sparkles the lower
+geometric mean on all three in every round.
 
 ## WatDiv
 
-WatDiv v0.6 basic testing at scale 100 has 10,973,381 triples and 20 templates with
-five instances each, except C1 to C3, which have one, for 88 instances. Times are
-geometric means over each template's ten-run instance means after two warm-up requests,
-and category means weight templates equally. Every engine's answers agreed by RDF value
-multiset for every instance. Agreement is against the other engines, rather than an
-independent reference oracle. `mise run bench:watdiv 100` reproduces the run.
+Bold marks the lowest unrounded mean. Every engine agreed by RDF value multiset on all 88
+instances (peer agreement only, without an independent oracle). `C3` returns 419,866 rows
+and includes the full HTTP response. See [Run environment](#run-environment) for revisions
+and records.
 
 | template | instances | sparkles (ms) | jena-fuseki (ms) | qlever (ms) | fluree (ms) | oxigraph (ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -54,25 +51,15 @@ independent reference oracle. `mise run bench:watdiv 100` reproduces the run.
 | **complex (C)** | 3 of 3 | **14.1** | 314 | 84.3 | 31.6 | 621 |
 | **all templates** | 20 of 20 | **4.63** | 13.6 | 17.9 | 6.97 | 16.2 |
 
-*Measured on Forge; commit revisions, dates and the WatDiv raw record appear in
-[Run environment](#run-environment).*
-
-Sparkles has the lowest mean on 19 of the 20 templates and on 81 of 88 instances.
-Fluree's S7 mean is 0.04% lower, a tie. Fluree has the lower mean on L1-1, L1-5, F2-1,
-F5-1, S6-5, S7-1 and S7-2, and Oxigraph on S7-1 and S7-2. The L1-1 difference puts
-Sparkles 11% slower in this run, while the others are within 5%. C3 returns 419,866 rows
-and includes the complete response.
+At the instance level, Sparkles had the lowest mean on 81 of 88 instances. The only peer
+lead outside 5% in the full run was Fluree on `L1-1` (11% faster), which did not recur
+in the rerun below.
 
 ### L1, L3 and S7 rerun
 
-A rerun on Forge timed the L1, L3 and S7 instances of Sparkles and Fluree again in three
-rounds, each with fresh servers. Sparkles had the lower mean on L1-1 in every round, 3.57
-to 3.71 ms against 3.57 to 3.80 ms, and the lower geometric mean on all three templates in
-every round. A Sparkles server spends about 0.29 ms on L1-1, the least of the L1
-instances, and the rest of each request is the cost of the `curl` process. The 11%
-difference of the full run did not recur.
-
-*Measured on Forge (see [Run environment](#run-environment)).*
+A three-round paired rerun with fresh servers gave Sparkles the lower geometric mean on
+`L1`, `L3` and `S7` and the lower mean on `L1-1` (3.57–3.71 ms vs 3.57–3.80 ms) in every
+round. Server execution on `L1-1` is ~0.29 ms, with `curl` startup accounting for the rest.
 
 WatDiv was created by G. Aluç, O. Hartig, M. T. Özsu and K. Daudjee, “Diversified Stress
 Testing of RDF Data Management Systems,” ISWC 2014.

@@ -1,24 +1,20 @@
 ---
-description: What does a single lookup cost through the Jena API?
+description: In-process JVM, Python and Node.js binding benchmarks and natural-language Ask evaluations.
 ---
 
 # Client libraries and Ask
 
-What does a single lookup cost through the Jena API?
+The [language binding benchmarks](bindings/RESULTS.md) measure in-process queries and graph
+operations over 105,302 triples through [JVM (Jena)](bindings/RESULTS.md#jvm),
+[Python](bindings/RESULTS.md#python) and [Node.js](bindings/RESULTS.md#nodejs). Every
+timing includes consuming all returned rows and terms. Native-binding call overhead favors
+host-language in-memory stores such as Jena TIM on the smallest single lookups, while larger
+joins favor Sparkles. `export-500k` verifies row counts only.
 
-![Star lookup in ms. Jena in memory 0.426, TDB2 and Sparkles on disk 0.739 each, Sparkles in memory 0.800.](../images/benchmark-applications.svg)
+## Natural-language questions
 
-Jena’s in-memory store finished this small lookup first. On the same
-[105,302-triple graph](bindings/RESULTS.md#jvm), a two-hop count took 1.239 ms
-with Sparkles on disk and 56.3 ms with TDB2. The mix of calls matters.
-
-## Choose the boundary to measure
-
-[Python](bindings/RESULTS.md#python) and [Node.js](bindings/RESULTS.md#nodejs)
-include the cost of consuming results. The export test checks row counts only.
-
-For [natural-language questions](natural-language/RESULTS.md#ask-across-providers),
-compare answer quality and cost per correct answer on the same question set.
-The [scoring rules](natural-language/README.md) explain how the harness handles clarification and provider costs.
+The [provider comparison](natural-language/RESULTS.md#ask-across-providers) measures
+accuracy and cost on 150 held-out QALD-9-plus questions about DBpedia. The QALD test
+set and Text2SPARQL’25 serve as regression checks. See [how answers are scored](natural-language/README.md).
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

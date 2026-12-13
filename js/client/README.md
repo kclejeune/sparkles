@@ -103,6 +103,8 @@ Omitting the graph selects the default graph. Supply the RDF body and
 `contentType` for PUT or POST. To guard a replacement, pass the ETag from a
 prior GET as `ifMatch` on PUT.
 
+Use the typed `client.api` handle to call `/$/` administration endpoints directly.
+
 ```js
 const { data, error, response } = await client.api.GET('/$/datasets/{ds}', {
   params: { path: { ds: 'books' } },

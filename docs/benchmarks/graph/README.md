@@ -4,14 +4,10 @@ description: Methodology for path search, weighted pair search and graph algorit
 
 # Paths and graph algorithms
 
-How far is person 0 from person 999,999 in the 10.5M-triple `foaf:knows`
-graph? The path search returns the 17 edges of a shortest directed path. A property-path
-ASK answers only whether a path exists. The warm Sparkles server runs each
-query once to warm up and then 31 times, interleaved, with the result cache off.
-Each sample includes a new HTTP connection and the complete TSV response.
-
-An independent traversal checks reachability, distance, path counts and
-returned edges. The [weighted comparison](RESULTS.md#weighted-pair-searches)
-uses unit or `ex:km` edge weights. Its medians cover server execution alone.
+These Sparkles-only benchmarks compare `SERVICE path:search` with SPARQL property paths
+on the 1.05M and 10.5M synthetic `foaf:knows` graphs (31 interleaved warm HTTP requests
+after 1 warm-up, checked against an independent traversal), time server-side
+[weighted pair searches](RESULTS.md#weighted-pair-searches), and measure in-process graph
+algorithms on a 1M-node, 5M-edge uniform random graph.
 
 [Manual results](RESULTS.md) · [Empty run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Data generator](../../../scripts/gen-data.py) · [Algorithm test](../../../crates/sparkles-core/tests/integration/graph_algorithms_scale.rs)

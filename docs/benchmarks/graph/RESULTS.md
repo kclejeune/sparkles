@@ -4,20 +4,15 @@ description: Published Sparkles results for path search, weighted pair searches 
 
 # Paths and graph algorithms results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Paths and graph algorithms
 
 ### Path search
 
-These Sparkles-only runs compare `SERVICE path:search` with property paths on the
-benchmark's `foaf:knows` graph, with a warm server and the result cache off. Each query
-had one warm-up and 31 measured requests, interleaved with the other queries, and times
-include a fresh HTTP connection and the complete TSV response. Answers were checked
-against an independent traversal of the input: reachability, distances, shortest-path
-counts, five simple-path lengths and every returned edge. The `+` path from person 0
-reaches 89,090 nodes at 1.05M and 892,556 at 10.5M. The last person is 99,999 or 999,999,
-with shortest chains of 12 and 17 edges.
+Sparkles-only HTTP TSV timings (ms, warm server, result cache off) on the `foaf:knows`
+graph (89,090 reachable nodes and 12-edge shortest pair at 1.05M, 892,556 nodes and 17
+edges at 10.5M). Backward and bidirectional searches do not traverse literals.
 
 | query | what it does | 1.05M min | 1.05M median | 10.5M min | 10.5M median |
 |---|---|---:|---:|---:|---:|
@@ -33,20 +28,15 @@ with shortest chains of 12 and 17 edges.
 | `pp-len4` | the same count as a `UNION` of four fixed-length property paths | 0.48 | 0.59 | 0.70 | 0.83 |
 | `ps-any-weighted` | `ps-any` with `path:weight`, by Dijkstra's algorithm | 94.54 | 97.52 | 1,601.75 | 1,615.50 |
 
-Times are in milliseconds. A pair search is 11–41× faster than the property-path ASK,
-because the bidirectional search stops where its frontiers meet. Searching from one
-person to everyone costs 1.4–1.8× the `+` count, since it also keeps path parents and
-levels, and weighted search costs 5.6–6.3× the unweighted search.
-
-Backward and bidirectional searches do not pass through literals.
+Bidirectional pair search runs 11–41× faster than property-path `ASK` by stopping where
+frontiers meet. Full-graph shortest paths cost 1.4–1.8× reachability count, and Dijkstra
+weighted search costs 5.6–6.3× unweighted.
 
 ### Weighted pair searches
 
-[Bidirectional Dijkstra](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24)
-finds the cheapest path and handles spur searches for weighted Yen queries.
-On 10.5M triples, each query bound `path:weight` and `path:cost` between person 0
-and the last person. Each `foaf:knows` edge weighed 1 or carried a reified
-`ex:km` weight from 1 to 100.
+Median server execution times (ms) on 10.5M triples using bidirectional Dijkstra with unit
+or reified `ex:km` (1–100) edge weights
+([study](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24)):
 
 | query | weights | both ends (ms) |
 |---|---|---:|
@@ -57,24 +47,16 @@ and the last person. Each `foaf:knows` edge weighed 1 or carried a reified
 | `ps-pair` with `path:direction path:both` | 1 to 100 | 51.6 |
 | `ps-pair-k5`, five cheapest paths | 1 to 100 | 656.0 |
 
-Times are median server execution times. With unit weights the pair search
-costs about 1.5 times the unweighted `ps-pair` at 2.3 ms. The search with
-`path:maxLength 6` used by the UI hit the million-visit limit. The shortest
-path has 17 edges. The
+`path:maxLength 6` hit the 1M-visit cap on the 17-edge pair. The unidirectional
 [all-shortest search](../../specs/F07-path-search.md#every-cheapest-path-from-both-ends-2026-10-31)
-ran from the source alone in this run, taking 896.8 ms with unit weights.
-
-On Forge, the client and server ran on separate pinned cores in interleaved
-rounds. Unit weights used four rounds of 20 requests, and variable weights used
-two rounds of five. Both five-path cases used one round of three requests.
-See [Run environment](#run-environment).
+took 896.8 ms with unit weights.
 
 ### Graph algorithm polling
 
-The ignored `polling_cost` test of `tests/graph_algorithms_scale.rs` runs each algorithm
-on a random graph with 1,000,000 nodes and 5,000,000 edges, pinned to four cores, under a
-far deadline so that every cancellation check reads the clock. Each run is the fastest of
-three calls, and the table gives the median of eight runs with the slowest and fastest.
+Median of eight runs (best of three calls each, 4 pinned cores on Forge) on a uniform
+random graph of 1M nodes and 5M edges with cancellation polling enabled (at most once per
+64K work units). Uniform random graphs lack high-degree hubs. BFS peaks at 9.1 MB
+workspace.
 
 | Algorithm | Threads | Time (ms) | Range |
 |---|---:|---:|---|
@@ -94,13 +76,6 @@ three calls, and the table gives the median of eight runs with the slowest and f
 | Triangle count | 4 | 241.5 | 237.0–250.1 |
 | K-core | 4 | 252.3 | 251.4–254.5 |
 | FastRP | 4 | 1009.4 | 1003.0–1015.1 |
-
-*Measured on forge.*
-
-Every long loop checks for cancellation and its deadline within bounded work, at most once
-per 64K units, and charges its workspace to the call. Breadth-first search
-charges at most 9.1 MB at its peak on this graph. A unit test keeps it under
-16 bytes a node on a graph of 100,000 nodes of degree 50. The graph is uniform random, so it has no node of very high degree.
 
 ## Run environment
 

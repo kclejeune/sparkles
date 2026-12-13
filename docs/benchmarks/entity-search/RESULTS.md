@@ -8,10 +8,10 @@ description: Published ontology entity search results for typeahead latency, ind
 
 ## Typeahead latency
 
-The typeahead benchmark ran on a quiet Atlas host. Each ontology had 1,560 queries, 60 for
-each prefix length and typo count, each timed five times. Every search answered within
-20 ms, and the 99th percentile stayed under 11 ms in every bucket of ChEBI lite and under
-7 ms in every bucket of GO.
+Quiet Atlas run (1,560 queries per ontology, 5 rounds each). Queries of 1–3 characters
+allow no typos and stay under 1 ms at p99. The slowest ChEBI lite queries are long
+punctuated chemical prefixes with two typos (such as `1-pwxmitole`, with the second slowest
+at 11.9 ms).
 
 | Ontology | Typos | Searches | p50 | p95 | p99 | Max |
 |---|---|---|---|---|---|---|
@@ -24,33 +24,21 @@ each prefix length and typo count, each timed five times. Every search answered 
 | GO | 2 | 1,500 | 2.99 ms | 4.38 ms | 5.66 ms | 6.32 ms |
 | GO | all | 7,800 | 0.99 ms | 4.07 ms | 4.87 ms | 6.77 ms |
 
-The slowest ChEBI lite queries are long prefixes of chemical names with typos, digits
-and punctuation, such as `1-pwxmitole` and `4,4,4-turif`, whose words are short and match
-many words within their edits. ChEBI lite's maximum is one of five rounds of
-`1-pwxmitole`, and the next slowest search took 11.9 ms. Queries of one to three
-characters take no typo and answered within 1 ms at the 99th percentile on both
-ontologies.
-
 ## Index build and memory
+
+The first search on a branch builds and holds a branch-local index in memory (resident
+growth includes allocator slack and multiplies per searched branch):
 
 | Ontology | Quads | Entities | Indexed values | Words | Build | Estimate | Resident growth |
 |---|---|---|---|---|---|---|---|
 | ChEBI lite | 1,994,673 | 238,190 | 731,179 | 324,140 | 1.32 s | 233 MiB | 292 MiB |
 | GO | 1,445,043 | 52,057 | 326,642 | 83,432 | 0.64 s | 99 MiB | 116 MiB |
 
-The first search of a branch builds the index and waits for it, so it took 1.3 s on
-ChEBI lite. The estimate counts the index's own maps and strings, and the resident growth
-also holds the allocator's slack. Each branch that is searched holds its own index, so a
-dataset with several searched branches of the same ontology holds that much memory per
-branch.
-
 ## Maintenance
 
-Fifty commits on each ontology were applied to the index by the search after each one,
-with no full build after the first. The search after a commit took 1.10 ms at the
-median and 2.19 ms at most on ChEBI lite, and 0.25 ms and 1.39 ms on GO, including the
-update. Commits do not wait for the index, which reads their changes only at the next
-search.
+All 50 small commits per ontology updated the index incrementally on the next search
+without full rebuilds, taking 1.10 ms median (2.19 ms max) on ChEBI lite and 0.25 ms
+median (1.39 ms max) on GO. Commits do not wait for index updates.
 
 ## Run environment
 

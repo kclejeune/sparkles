@@ -5,15 +5,14 @@ will gain a new attribution? What will change in the public catalog? If the
 curator later discovers a mistake, can someone still explain why yesterday’s
 catalog gave a different answer?
 
-Graphs and ontologies give us a precise way to ask those questions. Answering
-them in practice often means moving data between an ontology editor, a database
-and application code, then trying to reconstruct which version each tool saw.
-We want people to model, test and use the same knowledge in Sparkles.
+Graphs and ontologies make those questions expressible, yet answering them
+often means copying data between an ontology editor, a database and application
+code, then reconstructing which version each tool saw. Sparkles brings modeling,
+reasoning and querying onto one versioned graph.
 
-That’s why we aim for state-of-the-art reasoning and query performance. If a
-curator can see the consequences of an edit while deciding whether to accept
-it, checking those consequences becomes part of editing. We want that to work
-on the full collection, even as it grows.
+Fast reasoning and query execution keep consequence checks inside the editing
+loop. A curator can see what an edit implies before accepting it, even as a
+collection grows.
 
 The [feature guide](FEATURES.md) explains what works today. Looking for a
 numbered item or an older bookmark? The [engineering index](ROADMAP-DETAILS.md#contents)
@@ -24,8 +23,8 @@ lists the original sections. Existing section links work with
 
 ## Delivery checks
 
-The following five steps come before any remaining work in Waves D, E or F.
-We’ll release improvements as they’re ready. Work on the guides, interface
+These delivery checks come before any remaining work in Waves D, E or F.
+Verified improvements ship as they are ready. Work on the guides, interface
 and client libraries can proceed alongside engine fixes wherever the behavior
 they depend on is stable.
 
@@ -69,12 +68,11 @@ and language bindings.
 
 ### Test the limits
 
-How long until the first useful answer? How much memory does an edit need?
-Can the catalog stay responsive while the collection is being imported?
-[Scale tests](ROADMAP-DETAILS.md#test-the-limits) will measure those costs and
-check the answers against a reference. [Benchmark reports](BENCHMARKS.md)
-should make it easy to see the result, identify comparable workloads and
-reproduce the measurement.
+The planned [scale tests](ROADMAP-DETAILS.md#test-the-limits) will measure
+time to first useful answer, memory per edit and query responsiveness during
+bulk import. Each test should check answers against a reference. The
+[benchmark reports](BENCHMARKS.md) should identify comparable workloads
+and explain how to reproduce each measurement.
 
 ### Decide which extensions to pursue
 
@@ -82,7 +80,7 @@ One proposal would let a developer find the first revision that changed an
 answer, even if a later edit reversed the change. Another would let a reviewer
 test a proposed merge against the answers an application relies on.
 
-For each of the [seven proposals](ROADMAP-DETAILS.md#decide-which-extensions-to-pursue),
+For each [proposal](ROADMAP-DETAILS.md#decide-which-extensions-to-pursue),
 compare a prototype with the simplest existing way to do the job. Record what
 the evidence supports, including when to stop or revisit an idea. This step
 ends when each proposal has a decision.

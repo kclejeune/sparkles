@@ -1,0 +1,372 @@
+{
+  "host": "atlas",
+  "verification_snapshot": "549ea752c82dce6ea70b18d2652a3642cd8989ec",
+  "configuration": {
+    "memory": "12G",
+    "profile": "release",
+    "query_timeout_s": 60,
+    "server": "--no-default-features --features reasoning,mimalloc",
+    "swap": "2G",
+    "threads": 4,
+    "timeout_s": 180
+  },
+  "execution_sha256": "933c177d4a2539effbae0073c8210906e651a5d1ee02d757352f8d93b778924a",
+  "binary_hashes": {
+    "bin/el_classify": "023fd0ce1a39fba547fec988114dc5dcd1a6516e509641bcb10a2c83746c4b3e",
+    "bin/lubm": "01b4412c03b2ebd8f4a299cb265c321de22a37baf93846704bce222e5d7a8f13",
+    "bin/sparkles": "3c7c7c4a2bbebe750df99eca456340211fe0155f6823e25248ee87fa92a226d3"
+  },
+  "rl_materialization": {
+    "owl2bench_rl_u1": {
+      "input_sha256": "8031eba77eaa6593720a347ec3c5e8d42b0c45b6220e534ec129bb7db43b3a20",
+      "status": "ok",
+      "exit_code": 0,
+      "result_sha256": "571b96a69134063f9b21abb4c4deb281af9bcb26400874574dae239bb43eb909",
+      "output": "derived_triples=1400688"
+    },
+    "owl2bench_rl_u5": {
+      "input_sha256": "a19af7538d3601596470ca8a4364b6329c74cc26647cb571b18699ae084bc582",
+      "status": "ok",
+      "exit_code": 0,
+      "result_sha256": "019d2788f54c2718d87ecf62926b44eedeb6486981ff7f5b9764b8775994ee37",
+      "output": "derived_triples=52966139"
+    },
+    "owl2bench_rl_u20": {
+      "input_sha256": "e11d65f2cdbcc45b58ec19366b0876edc24e93c4011008d52b6393dc18773a7f",
+      "status": "timeout",
+      "exit_code": 124,
+      "result_sha256": "2d6893e0524eeab9fb49f8bb35648593f0526ac27355f8a7a25b061142333b97",
+      "output": null
+    }
+  },
+  "ql_execution": {
+    "npd": "queries=28/31",
+    "owl2bench_ql_u1": "queries=10/10",
+    "owl2bench_ql_u5": "queries=10/10"
+  },
+  "ql_tsv_recheck_sha256": "e54fe2552f0ed452d76aa7d8e5a3c4f3498897473bbfc5fe26b0d0c866fc9a3d",
+  "ql_vs_sparkles_rl_u1": {
+    "compared": 10,
+    "different": 1,
+    "equal": 9,
+    "queries": [
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 1427,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 1427,
+          "status": "ok",
+          "stdout_sha256": "87ff583eadaa0a9a4060d0de99f72bfaa718b7c8683f835c9f7064e77eddb51e"
+        },
+        "query": "q1.rq",
+        "rl": {
+          "distinct": 1427,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 1427,
+          "status": "ok",
+          "stdout_sha256": "87ff583eadaa0a9a4060d0de99f72bfaa718b7c8683f835c9f7064e77eddb51e"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 666,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 666,
+          "status": "ok",
+          "stdout_sha256": "f2297ae37c9732c2a8f25eb7e338df1f3377976e830cd86699c54a8fdaf1de04"
+        },
+        "query": "q10.rq",
+        "rl": {
+          "distinct": 666,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 666,
+          "status": "ok",
+          "stdout_sha256": "78bfcd236f3444d57cfdde0b579c6c852feb9ba12db2981c69458340a8662e72"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 2422,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 2422,
+          "status": "ok",
+          "stdout_sha256": "4a571ff6ef9bd52153e5ed486ceb132405a407d382362c685416dc5f901b7687"
+        },
+        "query": "q11.rq",
+        "rl": {
+          "distinct": 2422,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 2422,
+          "status": "ok",
+          "stdout_sha256": "4a571ff6ef9bd52153e5ed486ceb132405a407d382362c685416dc5f901b7687"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 858,
+          "header": [
+            "?x"
+          ],
+          "rc": 0,
+          "rows": 858,
+          "status": "ok",
+          "stdout_sha256": "7ae82fcfa4b4a12007f80e4dc3ff4b9c7876cfe0044cf77dd5b4968e664f3709"
+        },
+        "query": "q19.rq",
+        "rl": {
+          "distinct": 858,
+          "header": [
+            "?x"
+          ],
+          "rc": 0,
+          "rows": 858,
+          "status": "ok",
+          "stdout_sha256": "7ae82fcfa4b4a12007f80e4dc3ff4b9c7876cfe0044cf77dd5b4968e664f3709"
+        },
+        "source": "R11"
+      },
+      {
+        "comparison": {
+          "agree": false,
+          "extra": 3665,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 6490,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 6490,
+          "status": "ok",
+          "stdout_sha256": "0bef4e5a72536e7e29e42b37126d6f0ced7d14ecc396e203afd0e939bd4b3df2"
+        },
+        "query": "q20.rq",
+        "rl": {
+          "distinct": 2825,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 2825,
+          "status": "ok",
+          "stdout_sha256": "2ca6c2ac3cb01c2799ebdcaf52286ae498c4ec864aa39406eabe474e45f1e8c0"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 145,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 145,
+          "status": "ok",
+          "stdout_sha256": "2af1aac36b0f56a5dee1a8f258a5c0c66a604cbb0774134a5e89db2d51329072"
+        },
+        "query": "q21.rq",
+        "rl": {
+          "distinct": 145,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 145,
+          "status": "ok",
+          "stdout_sha256": "2af1aac36b0f56a5dee1a8f258a5c0c66a604cbb0774134a5e89db2d51329072"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 106,
+          "header": [
+            "?s",
+            "?c"
+          ],
+          "rc": 0,
+          "rows": 106,
+          "status": "ok",
+          "stdout_sha256": "8cdfa2c20a477ed8975888fbe71794340fd64927baaa319c79c373e3ab9e8d12"
+        },
+        "query": "q22.rq",
+        "rl": {
+          "distinct": 106,
+          "header": [
+            "?s",
+            "?c"
+          ],
+          "rc": 0,
+          "rows": 106,
+          "status": "ok",
+          "stdout_sha256": "8b2fb760aa6ccbfd2dc20144d72cbd2c8659a0b3e38b20caade799c94f139d57"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 1684,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 1684,
+          "status": "ok",
+          "stdout_sha256": "b601b12052e94f27866ce6eb1308410b387b7c2d4aa7e6e3065725fd1eb9328d"
+        },
+        "query": "q7.rq",
+        "rl": {
+          "distinct": 1684,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 1684,
+          "status": "ok",
+          "stdout_sha256": "07404dbce7ff52d7df133de22858670ccaaf97e3cd8804556c93934cc3d1c7c1"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 6,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 6,
+          "status": "ok",
+          "stdout_sha256": "05776ca4bb84aeff275e12259bdf7281d8ba78f283ba026670d7aa8b1fb09b8c"
+        },
+        "query": "q8.rq",
+        "rl": {
+          "distinct": 6,
+          "header": [
+            "?x",
+            "?y"
+          ],
+          "rc": 0,
+          "rows": 6,
+          "status": "ok",
+          "stdout_sha256": "05776ca4bb84aeff275e12259bdf7281d8ba78f283ba026670d7aa8b1fb09b8c"
+        },
+        "source": "supplement"
+      },
+      {
+        "comparison": {
+          "agree": true,
+          "extra": 0,
+          "missing": 0,
+          "same_header": true
+        },
+        "demand": {
+          "distinct": 0,
+          "header": [
+            "?x"
+          ],
+          "rc": 0,
+          "rows": 0,
+          "status": "ok",
+          "stdout_sha256": "c300bcb2aabdd6a032ca642128e541341aefe18ad6b3f1fa922ea1b491e77858"
+        },
+        "query": "q9.rq",
+        "rl": {
+          "distinct": 0,
+          "header": [
+            "?x"
+          ],
+          "rc": 0,
+          "rows": 0,
+          "status": "ok",
+          "stdout_sha256": "c300bcb2aabdd6a032ca642128e541341aefe18ad6b3f1fa922ea1b491e77858"
+        },
+        "source": "R11"
+      }
+    ]
+  },
+  "q20_self_pairs": "QL 6490 RL 2825 extra self pairs 3665 named individuals 3666 not explicitly named 0 named without self pair 0"
+}

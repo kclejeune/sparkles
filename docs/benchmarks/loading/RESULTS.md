@@ -4,23 +4,19 @@ description: Published bulk loading, compressed input, validation and compaction
 
 # Loading and index builds results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Loading and index builds
 
-Sparkles builds its index in one parallel pass. Parsing and vocabulary merging run on all
-cores, sampled keys divide the partial vocabularies into ranges that merge in parallel,
-and each 64-million-quad chunk is remapped once, sorted by SPO, OSP and PSO and written as
-compressed runs. SOP, OPS and POS derive from those streams by sorting runs of the first
-column, and without named graphs GSPO derives from SPO. Each permutation has its own
-writer, so the input is read once.
+Sparkles builds all index permutations in one parallel pass over 64M-quad chunks without
+re-reading input files.
 
 ### Bulk loading
 
-Load times include each engine's own preparation, such as `oxigraph optimize`, and peak
-RSS comes from GNU time. Each load ran once. Oxigraph reads N-Triples from standard input,
-which keeps blank node labels whole and takes about three times as long as its parallel
-`--file` loader.
+Single loads including engine preparation (peak RSS from GNU time). Oxigraph reads
+standard input (~3× slower than its parallel `--file` loader) to preserve blank nodes.
+DBpedia ran on pinned P-cores under a 14 GiB cap (including file-cache pages), with QLever
+using 8 GB sort memory and no Jena or Oxigraph runs. See [Run environment](#run-environment).
 
 | Load | sparkles | jena (tdb2.tdbloader) | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
@@ -34,20 +30,10 @@ which keeps blank node labels whole and takes about three times as long as its p
 | DBpedia, 1.24B lines, time | **480 s** | — | 1,674 s | 2,919 s | — |
 | DBpedia, peak RSS | **6,059 MiB** | — | 11,401 MiB | 12,366 MiB | — |
 
-*Hosts, commits and run dates for the bulk loading table appear in
-[Run environment](#run-environment).*
-
-The DBpedia load is one load of the complete input with the CPUs pinned to the
-performance cores. Its peak includes file-cache pages counted in the 14 GiB scope, and
-writing the numeric column during the load had no measurable cost. QLever indexed with
-8 GB of sort memory and 5 million triples per batch. Jena and Oxigraph were not measured
-at this scale.
-
 ### Compressed inputs
 
-`sparkles load` read the 1.1 GB N-Triples file of the 10.5M dataset raw and compressed.
-Times are medians of 3 runs, CPU is the load's user and system time, and parallelism is
-CPU divided by wall time.
+Medians of 3 `sparkles load` runs on the 10.5M N-Triples dataset (single-stream
+decompression ahead of the parallel parser adds 0.1–0.5 s):
 
 | Input | File size | Seconds | CPU (s) | Parallelism |
 |---|---:|---:|---:|---:|
@@ -57,13 +43,10 @@ CPU divided by wall time.
 | brotli-5 | 69.0 MB | 4.37 | 36.9 | 8.2 |
 | lz4 | 160.0 MB | 3.99 | 36.2 | 9.0 |
 
-Decompression runs as one stream in front of the parallel parser and adds 0.1–0.5 s.
-
 ### Jena's syntaxes
 
-A single decoder streams quad batches to the parallel encoders. Wall times
-cover the entire `sparkles load` command, including decoding, with medians
-over seven loads at 1.05M and five at 5.26M. No run wrote a temporary file.
+Streaming `sparkles load` medians (7 runs on a shared laptop at 1.05M, 5 runs on quiet
+Atlas at 5.26M, no temporary files):
 
 | File | Wall time | Peak RSS |
 |---|---:|---:|
@@ -74,16 +57,11 @@ over seven loads at 1.05M and five at 5.26M. No run wrote a temporary file.
 | RDF Thrift, 5.26M triples | 5.45 s | 971 MiB |
 | RDF Protobuf, 5.26M triples | 4.94 s | 999 MiB |
 
-The 1.05M runs used the first streaming loader on a shared laptop. The
-5.26M runs used the final loader on quiet Atlas. Its timings include sizing
-each quad as an N-Quads line to bound batches and enforce the decompressed-size
-cap. See [Run environment](#run-environment).
-
 ### Python file objects
 
-`Dataset.load` reads a Python file object once, as a stream, through the bulk loader
-and parallel encoders. Streams ending within 8 MiB use a transaction.
-Each row gives median wall time and peak RSS over five loads into fresh databases.
+Five-load Atlas medians for `Dataset.load` (streams under 8 MiB use a transaction, larger
+N-Triples/gzip streams buffer up to two 256 MiB blocks, and Turtle streams over 128 MiB
+parse single-threaded):
 
 | Input | Wall time | Peak RSS |
 |---|---:|---:|
@@ -94,12 +72,6 @@ Each row gives median wall time and peak RSS over five loads into fresh database
 | N-Triples file object, 20,000 triples | 52 ms | 69 MiB |
 | N-Triples file object, one triple | 6.4 ms | 52 MiB |
 | Gzip N-Triples path, 5M triples | 1.84 s | 1,185 MiB |
-
-Atlas held its heavy-job lock throughout. The 5M and one-triple cases used
-the final build. The others predate the store's pre-publication check.
-N-Triples streams and gzip paths hold up to two 256 MiB blocks at once.
-Uncompressed paths use memory mapping. A single reader parses Turtle streams
-larger than the 128 MiB read-ahead. See [Run environment](#run-environment).
 
 ### Index builds
 
@@ -115,8 +87,6 @@ larger than the 128 MiB read-ahead. See [Run environment](#run-environment).
 | Numeric column added to the DBpedia index by `sparkles vocab-index` | 4.8 s | 20.7 MB |
 | Predicate patterns, DBpedia 50M slice, 41.1M quads | 0.36 s of a 26.0 s load | 24.1 MB, 1.6% of the index |
 
-The vector index uses a half-precision copy of the vectors to build the graph.
-
 ### Validation
 
 | Validation of 1.05M triples, medians of 5 | Parallel | Sequential |
@@ -126,12 +96,8 @@ The vector index uses a half-precision copy of the vectors to build the graph.
 
 ### Partial compaction and the spatial index
 
-Compaction writes a new generation while writes go on. A partial compaction rewrites only
-the index blocks a delta touches. This test loads the 10.5M data, copies the store for each
-delta and compacts once with partial compaction forced and once without. Each delta is 90%
-new `foaf:knows` links and 10% deleted `foaf:age` quads between existing terms.
-Concentrated deltas touch a narrow range of people, and spread deltas choose people at
-random. The generation has 2,254 blocks over seven permutations.
+Partial compaction rewrites only touched index blocks out of 2,254 blocks on the 10.5M
+store (90% new `foaf:knows`, 10% deleted `foaf:age`, 12–66× faster, writer lock 3.0–12.1 ms):
 
 | Delta | Blocks rewritten | Partial build | Full build |
 |---|---:|---:|---:|
@@ -142,19 +108,14 @@ random. The generation has 2,254 blocks over seven permutations.
 | 10,000 spread | 1,223 | 0.597 s | 7.245 s |
 | 100,000 spread | 1,223 | 0.669 s | 7.752 s |
 
-Partial compaction is 12–66× faster in these samples, and the writer lock is held for 3.0
-to 12.1 ms. Automatic selection chooses partial compaction for every delta here.
-
-On 100,000 point features with 500 commits before compaction and 100 during
-the build, the median writer lock at the switch was 4.9 ms without a spatial
-index and 25.3 ms with the spatial base built alongside the generation.
+On 100,000 spatial points (500 prior commits, 100 during build), median writer lock at
+generation switch was 4.9 ms without a spatial index and 25.3 ms with one.
 
 ### Document conversion in a child process
 
-The server converts each PDF and Office document in a child process with resource limits
-([document conversion](../../specs/C18-natural-language-questions-and-ingest.md) §7.1.1). Each figure is over 200 conversions of the
-5 KB DOCX fixture with the release binary, made by the ignored test
-`ingest::isolate::tests::overhead`.
+Isolated PDF/Office conversion overhead over 200 runs of a 5 KB DOCX fixture on a shared
+development laptop (approximate, default `--convert-memory` 2 GiB,
+[spec](../../specs/C18-natural-language-questions-and-ingest.md) §7.1.1):
 
 | 5 KB DOCX | Median | 90th percentile |
 |---|---:|---:|
@@ -162,20 +123,10 @@ The server converts each PDF and Office document in a child process with resourc
 | On a thread, the fallback path | 85 µs | 184 µs |
 | In a child process | 8.5 ms | 9.5 ms |
 
-*Measured on a shared 16-core development laptop, not a quiet machine.*
-
-Starting `/bin/true` took 2 to 4 ms on the same machine, so most of the child's cost is
-starting a process. The child adds about 10 ms to each document, which is small next to
-the model calls of an ingestion. Each running conversion may also use up to
-`--convert-memory`, 2 GiB by default, of address space beside the server.
-
 ### Tables through mappings
 
-A YARRRML mapping of a CSV table runs faster than the default CSV mapping of the same
-table ([mapping specification](../../specs/F19-mappings-and-virtual-graphs.md#outcome)). The table has
-1,000,000 rows of four columns, and both mappings write the same 4,000,000 triples, one
-subject per row and one predicate per column. The figures are medians of three rounds of
-the release binary on a shared Atlas host, so these are not quiet-machine figures.
+Shared-Atlas medians (3 rounds, approximate, 1M rows to 4M triples,
+[spec](../../specs/F19-mappings-and-virtual-graphs.md#outcome)):
 
 | 1,000,000 rows | Wall time | Peak memory |
 |---|---:|---:|
@@ -184,19 +135,15 @@ the release binary on a shared Atlas host, so these are not quiet-machine figure
 | `sparkles load`, the default CSV mapping | 4.12 s | 830 MB |
 | `sparkles load --mapping`, the YARRRML mapping | 2.88 s | 834 MB |
 
-The default CSV mapping passes each cell through CSVW's datatype and URL template steps,
-which the mapping engine does not have. A Parquet file of 10,000,000 rows
-and two columns, 227 MB on disk, maps to 20,000,000 triples in 11.6 s with a peak of
-46 MB, since the file is read one row group at a time.
+A 10M-row, 227 MB Parquet file mapped to 20M triples in 11.6 s at 46 MB peak memory.
 
 ### Bulk SPARQL LOAD
 
-A single-operation SPARQL `LOAD` takes the bulk rebuild path once its estimated quad count
-or probed decompressed stream length exceeds `bulk_threshold` ([storage specification](../../specs/X16-storage-consolidation/SPEC.md#outcome)).
-The table below compares the default bulk threshold against forced transactional execution
-(`bulk_threshold = u64::MAX`) when loading 1,000,000 N-Triples quads (~80 MiB) into a
-1,000-quad seeded store through the ignored `sparql_load_profile` harness in release builds,
-with one process per arm so `VmHWM` measures each arm cleanly.
+Approximate directional Boat comparison (`sparql_load_profile`, 1M N-Triples quads into a
+1,000-quad store) of default bulk rebuild against forced transactional execution
+([spec](../../specs/X16-storage-consolidation/SPEC.md#outcome)). Every bulk arm left an
+empty delta and lock-free snapshot reads. The 1 ms lock probe estimates pre-lock fetch/probe
+time, not full writer hold duration.
 
 | 1,000,000 quads | Bulk wall | Transactional wall | Bulk peak RSS | Transactional peak RSS | First busy sample (bulk HTTP) | Max reader latency (bulk) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -204,15 +151,6 @@ with one process per arm so `VmHWM` measures each arm cleanly.
 | Persistent loopback HTTP `LOAD` | 1.376 s | 2.287 s | 560 MiB | 1,014 MiB | 12.8 ms | 5 to 27 µs |
 | In-memory file `LOAD` | 1.192 s | 2.090 s | 798 MiB | 1,013 MiB | — | 5 to 27 µs |
 | In-memory loopback HTTP `LOAD` | 1.750 s | 2.190 s | 778 MiB | 1,016 MiB | 13.8 ms | 5 to 27 µs |
-
-*Measured on a Boat worker through the ad-hoc `sparql_load_profile` release harness (one
-process per arm; see [Run environment](#run-environment)). Boat worker timings are
-approximate directional figures rather than a quiet Intel host A/B comparison, and are
-recorded directly from the profile harness without a separate raw run file under `runs/`.
-The lock probe polls `try_write_with(no_wait)` every 1 ms and reports the first observed
-busy sample (`first_busy`), which estimates pre-lock fetch and probe time at millisecond
-resolution rather than timing the writer's full hold interval. Every bulk arm left an
-empty delta and kept concurrent snapshot reads lock-free.*
 
 ## Run environment
 

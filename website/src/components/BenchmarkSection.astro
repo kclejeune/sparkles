@@ -22,17 +22,19 @@ const tabSyncKey = `sparkles-bench-${pageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   aria-label={section.heading}
   data-slot="benchmark-deck"
 >
-  <div class="mb-5">
-    <p class="sp-bench-eyebrow m-0 font-mono text-xs font-medium uppercase tracking-[0.06em] text-brand">
-      {section.eyebrow}
-    </p>
-    <h2 class="sp-bench-heading mt-1.5 mb-0 text-lg font-semibold leading-snug tracking-tight text-foreground sm:text-xl">
-      {section.heading}
-    </h2>
-    <p class="mt-1.5 mb-0 max-w-3xl text-sm leading-6 text-muted-foreground">
-      {section.summary}
-    </p>
-  </div>
+  {section.usePageIntro ? <h2 class="sr-only">{section.heading}</h2> : (
+    <div class="mb-5">
+      <p class="sp-bench-eyebrow m-0 font-mono text-xs font-medium uppercase tracking-[0.06em] text-brand">
+        {section.eyebrow}
+      </p>
+      <h2 class="sp-bench-heading mt-1.5 mb-0 text-lg font-semibold leading-snug tracking-tight text-foreground sm:text-xl">
+        {section.heading}
+      </h2>
+      <p class="mt-1.5 mb-0 max-w-3xl text-sm leading-6 text-muted-foreground">
+        {section.summary}
+      </p>
+    </div>
+  )}
 
   {section.tabs && section.tabs.length > 0 ? (
     <div class="sp-bench-tabs">

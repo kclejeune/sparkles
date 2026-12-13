@@ -35,6 +35,8 @@ and [Jena-compatible file and protocol tools](../USAGE.md#file-tools).
 
 Target selection for `sparkles update` prefers `--loc DIR` over `SPARKLES_SERVER`, rejects mixing `--loc` with remote flags (exit status 2), and checks that a qualified dataset name such as `ds@review` agrees with any non-main `--branch`. Running `sparkles update --loc DIR --dry-run` previews changes against a local database without committing ([Previewing a write](../USAGE.md#previewing-a-write)).
 
+The following commands count triples in a local store, preview a deletion without committing, and print the physical plan for a query.
+
 ```sh
 sparkles query --loc ./data/org 'SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }'
 sparkles update --loc ./data/org --dry-run 'DELETE WHERE { ?s <urn:deprecated> true }'
@@ -55,9 +57,7 @@ The formatter preserves comments and verifies that every formatted output parses
 
 The linter checks for undefined or unused prefixes, unused or unbound variables, cartesian products, `SELECT *` with grouping, `FILTER` scope issues, malformed IRIs, language tags, suspicious datatypes, deprecated names, and unmapped JSON-LD terms. Inside Turtle, TriG, and JSON-LD shapes graphs, it validates embedded SPARQL in `sh:select`, `sh:ask`, `sh:construct`, and `sh:update` using `sh:declare` prefixes and pre-bound SHACL variables. Severities are configurable in `.sparklesfmt.toml` or via `--rule`, and `--fix` applies verified safe fixes. Editor guides in [editors.md](../editors.md) cover Neovim, Helix, Emacs, and VS Code.
 
-In the web UI, the Pattern pane stays synchronized beside the formatted SPARQL text editor so graph patterns, optional blocks, and filters can be inspected and edited visually ([Explore and query guide](../visualization/explore-and-query.md#query-page)).
-
-[Read the pattern alongside the query and its results](../visualization/explore-and-query.md#query-page).
+In the web UI, the Pattern pane stays synchronized beside the formatted SPARQL text editor so graph patterns, optional blocks, and filters can be inspected and edited visually alongside results ([Explore and query guide](../visualization/explore-and-query.md#query-page)).
 
 ## Query frontends beyond SPARQL
 

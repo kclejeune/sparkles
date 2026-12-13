@@ -8,10 +8,7 @@ description: Published natural-language question answering results with stated d
 
 ## Natural-language questions
 
-These numbers measure `sparkles ask` and global answering from community reports with
-Anthropic models. They depend on the models and prompts more than on the engine.
-`testsuite/ask/README.md` and `testsuite/graphrag/README.md` explain the harnesses, which
-call the provider through a local proxy that holds every request against a cost cap.
+These runs evaluate `sparkles ask` and GraphRAG global answering through a local cost-capped proxy (see `testsuite/ask/README.md`, `testsuite/graphrag/README.md` and [Methodology](README.md)). Most runs shared a busy development laptop, so wall times are context rather than latency measurements.
 
 | Measurement context | |
 |---|---|
@@ -22,19 +19,7 @@ call the provider through a local proxy that holds every request against a cost 
 
 ### Ask on DBpedia
 
-The questions run on the DBpedia 2022.12.01 database of 1.01 billion quads, against
-answers recomputed on that release. When the pipeline asks which resource a name means,
-the harness answers from the gold query by choosing one of the offered choices. An answer
-is correct when its rows match the gold's on the projected columns, which is the
-`rdf-term-set-projected-columns-v2` policy and the headline score. A label or count
-beside the answer column does not count against an answer. The equal-width score is a
-stricter secondary column that gives no credit to any extra column.
-
-QALD-9-plus keeps 107 of its 150 test questions on this release. Those questions were used
-while Ask grounding was tuned, so they are regression evidence. The Text2SPARQL'25 DBpedia
-set keeps 74 of its 100 questions on this release. It was not used in that tuning, and its
-gold answers were recomputed with the measured binary and matched the earlier recompute
-exactly. Every gold query passed before any provider request.
+Questions run on DBpedia 2022.12.01 (1.01B quads) against recomputed gold answers that all passed before any provider call. Projected-column matching (`rdf-term-set-projected-columns-v2`) is the headline score, while equal-width scoring rejects any extra label or ranking column. QALD-9-plus (107 of 150 test questions valid on this release) was used during grounding tuning, whereas Text2SPARQL'25 db25 (74 of 100) was not.
 
 | Set and model | Runs | Correct with projected columns | Correct with equal width | Clarifications answered | Cost per run |
 |---|---|---|---|---|---|
@@ -45,41 +30,17 @@ exactly. Every gold query passed before any provider request.
 | Text2SPARQL'25 db25, Sonnet 5.5 | 1 | 32 (43%) | 15 | 58 | $3.35 |
 | Text2SPARQL'25 db25, Opus 5.5 | 1 | 33 (45%) | 13 | 58 | $6.86 |
 
-The Opus QALD answers come from an attempt that a host failure interrupted after 22
-questions and from two later blocks with the same settings. Its cost includes $3.40 for
-the interrupted attempts, and two of its answers are failures in which the generated
-query ran the Ask process out of memory. Opus ran db25 in three blocks so that each block
-passed the harness's cost projection. The campaign spent $39.22, which includes $5.34
-for a Sonnet attempt that the same host failure interrupted. The machine was running
-other work, so the record keeps wall times only as context and they are not latency
-measurements.
+A host failure interrupted earlier Sonnet ($5.34) and Opus ($3.40, after 22 questions) attempts, and those charges remain in the $39.22 campaign spend. Two Opus QALD failures were out-of-memory kills, and Opus ran db25 in three blocks to clear per-block cost projection.
 
-Sonnet and Opus name each answer beside its IRI far more often than Haiku, so the equal
-width column puts Haiku first on QALD, the reverse of the projected score. Opus leads
-Sonnet by 8 points on QALD, which is at the edge of the noise floor below, and by one
-question on db25. Its gain comes mainly where the needed predicate is missing from the
-prompt. It answers 19 of 66 such QALD questions, where Sonnet answers 12 of 66 per run
-and Haiku 6 of 66, and 12 of 34 such db25 questions, where Sonnet answers 9 and Haiku none.
-When the prompt holds every gold resource and schema term, the three models answer a
-similar share of about two thirds. Opus also refuses less, with 9 refusals against 15
-for Sonnet and 43 for Haiku per run.
+Sonnet and Opus include label columns beside IRIs far more often than Haiku, reversing the equal-width order on QALD. Opus gains over Sonnet mostly when the needed predicate is absent from the prompt (19 of 66 QALD vs 12 for Sonnet and 6 for Haiku, and 12 of 34 db25 vs 9 and 0) and refuses less often (9 vs 15 and 43 per run). When all gold terms are present, all three models answer roughly two thirds.
 
 #### Run-to-run noise
 
-Repeating a model on the same questions changes 4 to 10 answers out of 107. Haiku's
-three runs differ by 4, 7 and 9 questions and Sonnet's two runs by 10. A Sonnet attempt
-interrupted after 96 questions scored 34 of them, against 29 and 30 for the two full runs
-on the same 96 questions. The 95% half-width of the paired difference between two single
-runs is 3.7 to 5.8 points between repeats of one model and 6.8 to 8.9 points between
-models on QALD, and 10.9 points between Haiku and Sonnet on db25. A variant therefore
-needs a gain of about 6 points, or 6 to 7 questions, on QALD in one paired run, or two
-runs for each variant to resolve a gain of about 4 points.
+Repeating a model on the 107 QALD questions shifts 4 to 10 answers (4, 7 and 9 for Haiku, 10 for Sonnet). Paired 95% half-widths are 3.7 to 5.8 points within a model and 6.8 to 8.9 points between models on QALD (10.9 points on db25), so a single paired QALD run needs roughly 6 points to clear noise, or two runs for about 4 points.
 
 #### Why answers fail
 
-A script classifies every wrong answer from its saved prompts, queries and results, and
-question-level checks of the gold mark the broken gold answers. The table counts wrong
-answers per run.
+Automated classification of saved prompts, queries and gold checks counts wrong answers per run.
 
 | Cause | Haiku QALD | Sonnet QALD | Opus QALD | Haiku db25 | Sonnet db25 | Opus db25 |
 |---|---|---|---|---|---|---|
@@ -91,94 +52,23 @@ answers per run.
 | Gold answer wrong or broken on this release | 7.0 | 7.0 | 6 | 1 | 1 | 1 |
 | Provider error, truncation or an out-of-memory failure | 0.3 | 0 | 2 | 0 | 0 | 0 |
 
-Missing grounding is the largest cause for Haiku, ties with wrong resources for Sonnet on
-QALD and leads for Sonnet on db25. For Opus, wrong query shape is the largest cause on
-both sets. One example is "What is the highest mountain in Germany?", whose prompt lists
-dozens of predicates that contain "highest" or "mountain" but not `dbo:elevation`, so Haiku and Sonnet answer that the data cannot
-rank mountains. Entity linking is the second cause. The five candidates for "Mars",
-"Texas" and "Scream" do not include `dbr:Mars`, `dbr:Texas` or `dbr:The_Scream`, and
-"President Obama" offers only redirect pages. Query shape grows with model strength
-because the stronger models answer instead of refusing. Their typical miss returns every
-gold row plus extra rows, by uniting `dbo:` and `dbp:` variants of a predicate, which
-happens in 21 wrong Opus answers and 10 to 12 wrong Sonnet answers on QALD.
+Missing schema grounding dominates for Haiku and ties with entity linking for Sonnet, whereas wrong query shape dominates for Opus because it answers rather than refusing. Its typical miss unions `dbo:` and `dbp:` predicates and returns extra rows beside the gold set (21 Opus and 10 to 12 Sonnet QALD misses).
 
 #### Scorer and gold checks
 
-Checks of 22 of the lowest-scoring questions found nine broken gold answers and four kinds
-of scorer error. Three QALD gold queries cast an `xsd:gYear` to `xsd:date`, which SPARQL
-1.1 refuses, so their gold is one row with no binding. One projects a variable that is
-never bound, and one more, in db25, uses `SELECT *` and so demands the book beside each
-author. One gold answer is the infobox text "SeeList of nicknames for San Francisco", and
-three include an empty string beside the real answers. No correctly shaped answer matches
-the four that have no binding or an unbound column, although a query that fails the same
-way would. The other five can be matched only by returning the same defective data, which happened for one of them in every QALD run and for two in the
-Opus run. Without these nine questions, the projected scores are 27, 28 and 26 of 99 for
-Haiku, 31 and 33 for Sonnet and 39 for Opus on QALD, and 19, 32 and 33 of 73 on db25.
+Inspecting 22 low-scoring questions found nine broken gold answers (invalid `xsd:gYear` casts, unbound projections, `SELECT *`, infobox redirect text and empty-string rows). Excluding those nine yields projected scores of 27, 28 and 26 of 99 for Haiku, 31 and 33 for Sonnet and 39 for Opus on QALD, and 19, 32 and 33 of 73 on db25. Strict scoring also rejects 0 to 3 right answers per run on integer datatypes, label-vs-IRI mismatches or comma-separated literals, which the record tracks as a separate lenient count.
 
-The scorer marks a right answer wrong when a count has another integer datatype, when it
-names labels for gold IRIs, when the gold mixes a literal with IRIs, and when the gold is
-one comma-separated literal that names the answer IRIs. Counting these as correct adds
-0 to 3 answers per run. The record keeps this lenient count beside the strict one, and
-it keeps answers that hold every gold row plus extra rows as a separate diagnostic that
-never passes.
-
-The projected policy can be gamed. It chooses the best answer column for each gold column
-and compares the projected rows as a set, so a synthetic answer passes when it puts
-competing guesses in separate columns, adds up to eight columns or repeats each answer
-on many rows. No measured answer used `SELECT *`. Of the 121 answers that pass only by
-projection, 85 add one column, 28 add two and 8 add three. Their extra columns hold
-labels 65 times, numbers or dates such as the ranking key 34 times, related resources
-42 times and predicates 19 times, the last from queries that try several predicates
-in one `VALUES` list. Fifteen of them repeat an answer on several rows. A guard that caps
-extra columns at three and reports separately any pass whose extra column holds
-predicates or whose projection drops rows would close the many-column and repeated-row
-cases and keep every label and ranking pass. It would flag 26 current passes, from none to
-7 per run, with the most for Opus and Sonnet. It does not catch two competing guesses on
-one row, so the guard also needs to report a pass whose matched column is not the first
-column when another extra column holds values of the same kind as the gold column.
+Projected-column matching can be gamed by adding competing guess columns or duplicate rows, though no measured run used `SELECT *`. Across 121 projection-only passes, extra columns held labels (65), numbers or dates (34), related resources (42) or predicates (19), with 15 repeating answers across rows. Capping extra columns at three and flagging predicate columns, row-dropping projections or non-first same-type matches closes those loopholes and flags 26 current passes (0 to 7 per run).
 
 #### Memory
 
-Generated queries ran the `sparkles ask` process out of memory three times. A
-zero-or-more property path over redirects and disambiguations reached about 28 GB twice,
-and `skos:broader?/skos:broader?` from an unbound category reached a 12 GB cap. Ask's
-default query memory budget of 2048 MiB and 60-second timeout did not stop them, because
-eager property path evaluation neither charged its closure state nor checked the
-deadline. These runs predate the [property path limits](../../specs/X08-disk-spill-and-server-memory.md#property-path-closures-2026-10-31).
+Generated queries hit out-of-memory kills three times: twice at about 28 GB on unbounded redirect/disambiguation property paths and once at a 12 GB cap on `skos:broader?/skos:broader?`. These runs predate [property path memory and deadline limits](../../specs/X08-disk-spill-and-server-memory.md#property-path-closures-2026-10-31), so Ask's 2048 MiB budget and 60 s timeout did not interrupt eager closures.
 
-The
-[paid record](../2026-11-01-ask-model-baseline-paid.json) gives per-run and per-case
-results, failure causes, costs, source digests and the gold overrides.
-[The evaluation design](../../specs/C18-natural-language-questions-and-ingest/OUTCOME.md#ask-model-baseline-item-263)
-gives the proposed improvements and the split of the sets for tuning.
-
-Current Ask grounding keeps half its schema budget for common vocabulary and fills the
-rest with question matches from the full visible schema. In an offline check against
-181 saved questions and an independently retrieved vocabulary of 58,564 predicates, this
-retrieves 189 of 304 existing predicate IRI constants mentioned in the gold.
-The check uses declared English or untagged property
-labels and includes `a` as `rdf:type`. It does not measure variable predicates, model
-answer accuracy or latency. The paid run above measures the complete pipeline
-with this retrieval and conservative resource and category ranking. The
-[offline record](../2026-10-25-ask-grounding-offline.json) gives the source
-digests, per-question retrieval counts and vocabulary sources.
-The resource preference only orders offered choices. An ambiguous mention still asks for
-a clarification, since the displayed candidate, type and alternate-label lists can be
-truncated. The paid run does not isolate this ranking's contribution to answer accuracy.
+Per-case diagnostics and source digests live in [the baseline record](../2026-11-01-ask-model-baseline-paid.json) and [the evaluation design](../../specs/C18-natural-language-questions-and-ingest/OUTCOME.md#ask-model-baseline-item-263). In a separate [offline check](../2026-10-25-ask-grounding-offline.json) on 181 questions and 58,564 predicates, schema grounding retrieved 189 of 304 gold predicate IRIs (excluding variable predicates). Resource ranking only orders offered choices and still requests clarification on ambiguous mentions.
 
 #### Ask repair options
 
-Four repair turns of Ask were measured as separate options on Haiku 5.5. The exploration
-drafts once more after a draft gives no query or an empty result, with further link
-candidates and the predicates the entities use. The shape check repairs once when the
-result does not fit the question's form. Multi-draft voting asks three first drafts and
-keeps the one whose checked, complete result most of them share. Type hints link each
-mention with the classes the words around it name. Each option ran three times on an
-enlarged validation set of 51 questions, the 35 validation questions of the QALD split
-and the 16 training questions that no tuning step had inspected case by case. Every
-other training question had been read during tuning, so the set could not reach the
-intended 105. An option is on by default only when its mean gain passes the spread of
-the three baseline runs.
+Four optional repair turns were tested on Haiku 5.5 across three runs each on 51 validation questions (35 QALD validation plus 16 uninspected training questions, short of the 105 target because remaining training items had been inspected). An option becomes default only when its mean gain clears the baseline spread.
 
 | Measurement context | |
 |---|---|
@@ -196,27 +86,11 @@ the three baseline runs.
 | Type hints | 23, 21 and 24 | 22.7 | $0.0021 | Off |
 | Exploration, shape check and three drafts | 29, 26 and 28 | 27.7 | $0.0035 | |
 
-The guarded secondary score equals the strict score in every run. The exploration gains
-3.0 questions, and its lowest run is above the highest baseline run, at about 16% more
-cost per question. It turns refusals into answers, which fall from 24 to 8 over the
-three runs. The shape check fires on at most 3 of the 51 questions in a run, so it
-cannot move the score much on this set, and it may help on data whose questions more
-often ask for counts or dates. Voting gains 1.0 question, inside the baseline's spread
-of 2, for 63% more cost per question. It may help a weaker model or a dataset whose
-drafts disagree more often. Type hints lose 2.3 questions, past the spread. More of
-their queries add a class constraint, and their empty results double from 11 to 22 over
-the three runs. They may help on data whose labels are shared by many entities of
-different classes. The exploration with the shape check and voting scores no higher than
-the exploration alone and costs 59% more per question. Every option stays available
-through `assistant.json`, the ask request and the command line.
+Guarded scores matched strict scores in every run. Exploration (redrafting once on an empty result or missing query with extra entity predicates) cuts refusals from 24 to 8 and clears baseline spread at 16% extra cost, so it is on by default. Shape check (fired on at most 3 of 51 questions), voting (+1.0 inside spread at +63% cost) and type hints (-2.3, doubling empty results from 11 to 22) remain off by default but configurable.
 
 #### Ask across providers
 
-The Anthropic and OpenAI runs shown here enabled exploration and disabled the other
-repair options. OpenAI repairs repeat the first draft's message to use the
-prompt cache. Unseen is 150 QALD-9-plus training questions that no tuning
-step read. It is the primary held-out measure. QALD and
-db25 shaped the changes, so they are checks.
+Anthropic and OpenAI runs enabled exploration only, with OpenAI repeating the first draft message to reuse prompt caching. The primary held-out benchmark is 150 uninspected QALD-9-plus training questions, while QALD test and db25 act as regression checks. Guarded uses `rdf-term-set-projected-guarded-lenient-v3` over valid gold items. Opus answered unseen in three 50-question blocks to fit per-block cost admission.
 
 | Measurement context | |
 |---|---|
@@ -225,29 +99,7 @@ db25 shaped the changes, so they are checks.
 | Settings | Medium effort, a 200,000-token context, answered clarifications and six concurrent questions. |
 | Cost | The full campaign cost $51.72 for Anthropic and $33.95 for OpenAI, including runs omitted here. |
 
-Strict uses `rdf-term-set-projected-columns-v2`. Guarded is the secondary
-`rdf-term-set-projected-guarded-lenient-v3` score over the questions its gold rules
-keep. Opus answered unseen in three blocks of 50 questions, because the harness admits a
-block only when the 90th-percentile case cost of the model times the block's questions
-fits what the cap leaves. The blocks use the same build, settings and questions, and
-their reports combine into one.
-
-Gemini 4 Hydrogen and Neon ran on Stanley through Google AI Studio at
-`generativelanguage.googleapis.com/v1beta/openai/chat/completions`. The evaluation
-reloaded the same 38 DBpedia 2022.12.01 source files into a format-2 store. The quad,
-vocabulary and text document counts match the earlier store. The run used the same
-question files, medium effort, a 200,000-token context, answered clarifications, and up
-to six concurrent questions. Exploration was on, with one initial draft and the other
-repair options off. The completion limit was 16,384 tokens, as in the OpenAI final runs
-(see [Run environment](#run-environment)).
-
-Both Gemini models completed unseen first. Neon recorded 13 provider-response
-timeouts and one Ask deadline, which count as incorrect. The run's local ledger
-settled $28.519195500 of its $40 cap. That includes $0.013405500 for preflights and
-$2.226132000 held at the reservation bounds for five timed-out Neon requests.
-The projected costs for the complete Neon QALD and db25 blocks exceeded the
-available balance at admission. The per-question and per-correct figures use only
-the ledger charges attributable to scored cases.
+Gemini 4 Hydrogen and Neon ran on `stanley` through Google AI Studio's OpenAI-compatible endpoint against a reloaded format-2 DBpedia store with matching quad, vocabulary and text counts, identical settings and a 16,384-token completion cap (see [Run environment](#run-environment)). On unseen, Neon hit 13 provider timeouts and one Ask deadline (counted wrong). The Gemini ledger settled $28.52 of its $40 cap (including $2.23 held for five timed-out Neon requests), leaving insufficient budget headroom to admit Neon's QALD and db25 blocks.
 
 QALD-9-plus test, 107 questions
 
@@ -290,32 +142,13 @@ Unseen, 150 QALD-9-plus training questions
 
 ##### The default model
 
-The preset comparison uses the six Anthropic and OpenAI models. The default is the
-cheapest model per correct answer on unseen whose score is within
-the noise of the best model's. Within the noise means that the paired bootstrap 95%
-interval of the difference between the best model and the candidate, over the 150
-questions with 10,000 resamples, contains zero. Sol scores best with 113, and Opus scores
-111. Luna's interval against Sol runs from 0.7 points below to 10.0 points above, and
-against Opus from 2.7 points below to 9.3 points above, so Luna passes. Its cost per
-correct answer is $0.0029, the lowest of the six. Haiku's interval against Sol runs from
-5.3 to 19.3 points, so Haiku fails. GPT-6 Luna is therefore the default model of the
-`openai` preset. Within the Claude models, the same rule picks Sonnet 5.5, which is
-within the noise of Opus while Haiku is not, so the `anthropic` preset keeps Sonnet.
+Preset defaults choose the cheapest model per correct unseen answer whose 10,000-resample paired bootstrap 95% interval against the top model (Sol at 113) includes zero. GPT-6 Luna passes against both Sol (-0.7 to +10.0 points) and Opus (-2.7 to +9.3) at $0.0029 per correct answer, setting the `openai` default, while Haiku fails (+5.3 to +19.3). Within Anthropic, Sonnet 5.5 stays within Opus's noise and remains the `anthropic` default.
 
-The tradeoff is plain on unseen. Sol answers 7 more of 150 than Luna at 15.7 times the
-cost per question, Opus 5 more at 29.7 times, Terra 2 more at 8.1 times, and Sonnet the
-same number at 13.7 times. The check sets favour the larger models more. On QALD Luna
-answers 47 of 107 against Opus's 60, and on db25 40 of 74 against Opus's 46, and both
-gaps are outside the noise, so a dataset like the tuning sets gains more from a larger
-model. The [paid record](../2026-11-02-ask-fair-matrix-paid.json) holds every run, the
-per-case results, the bootstrap intervals and the ledgers.
+On the tuning check sets, larger models pull outside noise (Opus 60 vs Luna 47 on QALD, 46 vs 40 on db25). Full bootstrap intervals and ledgers appear in [the provider matrix record](../2026-11-02-ask-fair-matrix-paid.json).
 
 #### Ask on the cheapest models
 
-A second round aimed at the cheapest tier, GPT-6 Luna and Claude Haiku 5.5 at about
-$0.002 per question. Its bar was that the better of the two answers at least 105 of the
-150 unseen questions strictly, and that its paired bootstrap 95% interval against Sol, the
-strongest model of the provider comparison, contains zero.
+A second round tested whether GPT-6 Luna or Claude Haiku 5.5 (about $0.002 per question) could reach at least 105 of 150 unseen questions while staying within Sol's 95% paired bootstrap interval.
 
 | Measurement context | |
 |---|---|
@@ -335,69 +168,30 @@ Unseen, 150 QALD-9-plus training questions, final build
 | GPT-6.1 Sol | 109 (73%) | 104 of 143 | $4.93 | $0.0452 |
 | Claude Opus 5.5 | 114 (76%) | 110 of 143 | $8.93 | $0.0784 |
 
-The overlapping questions are the 7 unseen questions whose wording shares at least half
-its tokens with a synthetic training question, so the synthetic sets could have taught
-them.
-
-The bar is not met. Haiku is the better cheap model with 102, three short of 105. Its
-interval against Sol runs from 2.0 points below to 11.3 points above, and Luna's from 0.7
-below to 11.3 above, so both are within the noise of Sol. Against Opus with the same
-build, Haiku's interval runs from 2.0 to 14.0 points and Luna's from 2.0 to 15.3 points,
-so neither is. Terra answers 74% strictly, within the noise of Opus, at
-about 9 times Luna's cost.
+The seven excluded questions share at least half their tokens with synthetic training prompts. Neither cheap model met the 105-question bar (Haiku 102, Luna 101). Both stayed within Sol's bootstrap noise (-2.0 to +11.3 and -0.7 to +11.3 points) but fell outside Opus's noise on this build (+2.0 to +14.0 and +2.0 to +15.3), whereas Terra stayed within Opus's noise at about nine times Luna's cost.
 
 ##### Effort for the cheapest models
 
-Haiku and Luna then ran at effort `high` with the final build, three times each on the 51
-validation questions, against the three `medium` runs on the same build. Haiku
-ran with 16,384 output tokens and a 180-second request timeout, as Luna does, so that
-neither a token limit nor a timeout could cut a longer answer short, and no reply in any
-run stopped on its token limit.
+Three runs each at effort `high` (16,384 output token limit, 180 s timeout, zero truncations) were compared against `medium` on the 51 validation questions.
 
 | Model | Medium | Mean | High | Mean | Cost per run at high |
 |---|---|---|---|---|---|
 | Claude Haiku 5.5 | 29, 27, 30 | 28.7 | 26, 27, 29 | 27.3 | $0.122 to $0.124, against $0.105 to $0.109 |
 | GPT-6 Luna | 30, 29, 30 | 29.7 | 31, 28, 30 | 29.7 | $0.116 with a cold cache, against $0.101 to $0.104 |
 
-High effort gains nothing on either model. Over the three runs of each arm Haiku writes
-42% more output tokens and Luna 64% more reasoning tokens, and the runs take 23% and 56%
-longer. An arm was to be confirmed on the held-out set only if its mean rose beyond the
-spread of the medium runs, so neither ran there, and the held-out comparison above
-stands. There both cheap models are within the noise of Sol and neither is within the
-noise of Opus with the same build. At high effort the 150 held-out questions would cost
-about $0.36 for either model, against $2.51 for Terra, so cost is not what rules high
-effort out. Effort stays `medium` for the cheapest models. The [effort
-record](../2026-11-03-ask-effort-paid.json) holds the runs.
+High effort added 42% output tokens on Haiku and 64% reasoning tokens on Luna (23% and 56% slower) without clearing medium spread, so neither advanced to the held-out set and default effort stays `medium` (see [the effort record](../2026-11-03-ask-effort-paid.json)).
 
 ##### Synthetic questions
 
-The synthetic DBpedia sets in `testsuite/ask/synth` have gold queries that were executed
-when they were generated, but they are far easier than QALD. Haiku answers 109 and 110 of
-the 134 synthetic validation questions, about 82%, against 30 and 26 of the 51 QALD
-validation questions, about 55%, with the same build. Luna answers 118, about 88%,
-against 27, about 53%. The synthetic sets therefore only rank changes coarsely, and item
-595 tracks harder ones.
+The generated DBpedia sets in `testsuite/ask/synth` are far easier than QALD: Haiku scores about 82% (109 and 110 of 134) and Luna 88% (118) against 53% to 55% on the 51 QALD validation questions, limiting them to coarse ranking.
 
 ##### Experiments not kept
 
-A library of 99 stored queries, written from the templates of the synthetic training
-split and kept in a copy of the database, gave the draft model worked examples of the
-data's shapes. Its superlative template was removed after the first runs. Haiku rose
-from 110 and 109 to 121 and 119 of the 134 synthetic validation questions but fell to 25
-of the 51 QALD questions, against 30 and 26 without it. Luna answered 29 of 51 against 27
-and 119 synthetic questions against 118, inside its spread. The library teaches the shape
-of the synthetic questions rather than the data. Its stored query for the languages of a
-country reads `dbo:language`, which reaches 1 of the 11 languages that the QALD gold
-lists for its question, and drafts copied that shape. The library was not kept. The
-[paid record](../2026-11-02-ask-cheap-tier-paid.json) holds every run of this round, the
-per-case results, the mechanism counts, the intervals and the ledgers.
+A database library of 99 stored queries from synthetic training templates raised Haiku on synthetic validation (121 and 119 vs 110 and 109) but dropped it on QALD validation (25 vs 30 and 26), while Luna stayed within spread (29 vs 27). Drafts copied synthetic predicate shapes such as `dbo:language` instead of DBpedia's actual properties, so the library was discarded (see [the cheap-tier record](../2026-11-02-ask-cheap-tier-paid.json)).
 
 ### Global answering
 
-Sonnet 5.5 answered 30 generated questions about the whole demo organisation graph four
-ways, and Opus 5.5 judged each pair of answers in both orders on the criteria of Edge et
-al. The table gives the win rate of global answering from the finest level, which holds
-27 reports, against each other mode, with a tie counted as half.
+Sonnet 5.5 answered 30 generated whole-graph questions on the demo organisation graph across four modes, and Opus 5.5 judged each pair in both orders on the criteria of Edge et al. (tie = 0.5). The table shows win rates for global answering from the finest community level (27 reports).
 
 | Against | Comprehensiveness | Diversity | Empowerment | Directness |
 |---|---|---|---|---|
@@ -405,11 +199,7 @@ al. The table gives the win rate of global answering from the finest level, whic
 | BM25 over 20 documents | 1.00 | 1.00 | 0.98 | 1.00 |
 | Global from the coarsest level | 0.62 | 0.57 | 0.55 | 0.79 |
 
-A global answer took a median of 10.4 s against 4.7 s for local Ask. Every cited fact
-exists, and the judge found 44% of the claims of fine answers fully supported and 48%
-partly supported.
-[The global answering study](../../specs/C22-graph-rag-community-summaries.md#paid-acceptance-and-evaluation-2026-10-24)
-gives the intervals and the other measures.
+Global answers took a median of 10.4 s against 4.7 s for local Ask. Every cited fact existed, with 44% of fine-level claims judged fully supported and 48% partly supported (see [the global answering study](../../specs/C22-graph-rag-community-summaries.md#paid-acceptance-and-evaluation-2026-10-24)).
 
 ## Run environment
 

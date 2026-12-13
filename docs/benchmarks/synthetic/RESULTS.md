@@ -4,12 +4,13 @@ description: Published Sparkles results on the 28-query synthetic SPARQL suite o
 
 # Synthetic suite results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Summary
 
-The published comparison used 28 queries over generated data at 1.05 million and 10.5 million
-triples. Medians are over the queries each engine completes.
+These 28 queries cover scans, counts, joins, OPTIONAL, paths, subqueries, grouping,
+sorting, expressions and lookups over generated data at 1.05M and 10.5M triples. Medians
+cover queries each engine completes.
 
 | | 1.05M triples | 10.5M triples |
 |---|---|---|
@@ -27,22 +28,12 @@ triples. Medians are over the queries each engine completes.
 
 ## Synthetic suite
 
-The [reference setup](../reference/README.md#setup) describes the data and
-timing procedure for `mise run bench`. Bold marks the fastest mean. At 1.05M,
-most query times are close to the 3.5 ms cost of `curl` startup and the round trip. Times are mean ± σ in ms over 10 runs after 2 warm-ups.
-
-The recovered Jena `knows-reach` cells use an explicit 256 MiB JVM thread stack with
-an 8 GiB heap under the same 12 GiB server cap. The recovered Fluree `count-all` cell
-uses a fresh isolated server. The [raw records and source-oracle receipt](runs/2026-10-25-error-recovery-forge/validation.json)
-retain ten timed requests after two warm-ups and bind each query to its exact generated
-source. Independent graph traversal verifies 89,090 reachable nodes at 1.05M and 892,556
-at 10.5M. A source triple-set count verifies Fluree's 10,527,319 distinct triples. Raw
-`agrees=null` values remain unchanged; these checks use source reconstruction rather
-than a majority vote. The Fluree and Sparkles `count-all` means differ by less than 10%.
-
-SELECT timers request TSV. Fluree returns a plain TSV dialect while its typed answer
-checks use JSON, so these are native endpoint times with different serialization costs.
-Fluree figures do not establish format-matched latency ratios.
+Times use the [reference setup](../reference/README.md#setup) (mean ± σ in ms, including
+~3.5 ms `curl` overhead, Fluree plain TSV not format-matched). Bold marks the lowest mean.
+Recovered Jena `knows-reach` cells use a 256 MiB JVM stack instead of Fuseki's default
+(which throws `StackOverflowError`), and Fluree's 10.5M `count-all` uses an isolated
+server, both verified by source reconstruction ([receipt](runs/2026-10-25-error-recovery-forge/validation.json)).
+See [Run environment](#run-environment) for revisions and records.
 
 ### Synthetic suite at 1.05M triples
 
@@ -78,9 +69,6 @@ Fluree figures do not establish format-matched latency ratios.
 | expr-agg-arg | **8.3 ± 0.5** | 172.6 ± 1.5 | 15.5 ± 2.2 ‡ | 74.3 ± 3.2 | 300.0 ± 5.6 |
 | **throughput** star-join, 16 clients (queries/s) | **1205** | 114 | 475 | 241 | 25 |
 
-*Measured on Forge; commit revisions, dates and the 1.05M suite record appear in
-[Run environment](#run-environment).*
-
 ### Synthetic suite at 10.5M triples
 
 | query | sparkles (ms) | jena-fuseki (ms) | qlever (ms) | fluree (ms) | oxigraph (ms) |
@@ -115,32 +103,15 @@ Fluree figures do not establish format-matched latency ratios.
 | expr-agg-arg | **27.1 ± 0.9** | 1805.7 ± 27.6 | 92.9 ± 9.0 ‡ | 737.6 ± 6.9 § | 4056.5 ± 46.5 |
 | **throughput** star-join, 16 clients (queries/s) | **239** | 12 | 90 | 22 | 1.7 |
 
-*Measured on Forge; commit revisions, dates and the 10.5M suite record appear in
-[Run environment](#run-environment).*
-
-‡ Same values as different RDF terms. QLever returns integers such as counts and ages as
-`xsd:int`, where the data and the other engines use `xsd:integer`. Sparkles writes
-`xsd:decimal` values in XSD 1.1 canonical form, so the data's `"175000.50"` comes back as
-`"175000.5"`. In `group-avg` the averages agree to 12 significant digits.
-
-§ Timed, but the answer was not checked, because the server had been killed earlier in the
-answer check. Such a time is not ranked.
-
-Fuseki 5.1 fails `knows-reach` (`<person/0> foaf:knows* ?x`) with a `StackOverflowError`
-in its property path engine and answers HTTP 500 at both sizes. Fluree's `optional-chain`
-at 10.5M grows past the 12 GiB memory limit and the kernel kills the server, both in the
-answer check and in the warm-up pass before the timings. The answer check therefore has no
-Fluree answers for the 14 queries after `optional-chain`, and Fluree's `count-all` is an
-error because the server was not running when that query was timed. The harness restarts
-a server that has stopped before it times the next query.
+‡ Same values as different RDF terms (QLever `xsd:int`, Sparkles canonical `xsd:decimal`,
+or `group-avg` matching to 12 digits).
+§ Fluree was OOM-killed on `optional-chain` at 10.5M under the 12 GiB cap during answer
+checking, leaving the 14 subsequent Fluree timings unchecked and unranked.
 
 ### Request latency without client startup
 
-Starting `curl` costs more than most small queries take, so this Sparkles-only run times
-requests from a persistent client instead. Each query had 30 warm-ups and 20 timed
-requests in each of two fresh server processes, and the table gives the pooled median of
-the 40 samples in milliseconds, including HTTP and the full TSV response. The client ran
-on CPU 11 and the server on CPUs 0–9, with the result cache off.
+This Sparkles-only run uses a persistent client (pooled median of 40 timed requests across
+two fresh server processes, including HTTP and TSV delivery) to remove `curl` startup cost.
 
 | Query | 1.05M (ms) | 10.5M (ms) |
 |---|---:|---:|
@@ -175,19 +146,13 @@ on CPU 11 and the server on CPUs 0–9, with the result cache off.
 
 ### Cold starts
 
-Cold mode restarts the server and evicts its files from the OS page cache before each
-query, three times per query, and reports the median request time without process
-startup. Eviction does not guarantee that the device itself is cold. A Sparkles server is
-ready 0.09 s after a restart at both scales. Against Fluree at 1.05M,
-[Cold against Fluree at 1.05M](#cold-against-fluree-at-105m) gives the current figures.
-Against the other engines, the run of all 28 queries found these cold losses:
-
-Jena also completes `knows-reach` with the larger stack after three process restarts
-and file-cache evictions at each scale. Its median request times are 1,417.885 ms and
-20,563.924 ms, with readiness recorded separately. The [cold records](runs/2026-10-25-error-recovery-forge/validation.json)
-retain every request and the source-verified answer fingerprints. Changed-store cells
-keep their own measurements; a loaded-store recovery does not establish a changed-store
-result.
+Cold runs restart the server and evict its files from the OS page cache before each query
+(median of three restarts, excluding process startup). Sparkles reaches ready in 0.09 s.
+Jena with the 256 MiB stack completed cold `knows-reach` in 1,417.9 ms (1.05M) and
+20,563.9 ms (10.5M) ([record](runs/2026-10-25-error-recovery-forge/validation.json)).
+In the initial 28-query cold run, only Oxigraph led Sparkles on sparse lookups (superseded
+by the first-request run below). See [Cold against Fluree at 1.05M](#cold-against-fluree-at-105m)
+for Fluree.
 
 | Query, cold | Faster engine | 1.05M | 10.5M |
 |---|---|---|---|
@@ -196,17 +161,11 @@ result.
 | `values-star` | Oxigraph | 1.51× (8.0 against 5.3 ms) | 1.50× (8.1 against 5.4 ms) |
 | `employee-docs` | Oxigraph at 10.5M | — | 1.07× (14.7 against 13.7 ms) |
 
-*Measured on Forge (see [Run environment](#run-environment)). Medians of three restarts
-are noisy at these sizes.*
-
 #### Cold against Fluree at 1.05M
 
-Sparkles and Fluree 4.2.2 from the repository's pinned package were measured in one run on
-Forge, each loaded fresh from the same data. The cold mode of `bench.sh` ran 7 restarts
-per engine and query in each of three rounds, with the engines in the orders Sparkles then
-Fluree, Fluree then Sparkles, and Sparkles then Fluree. Both engines give the same answers
-to all eight queries. Each cell is the median of 21 samples, followed by the fastest and
-the slowest.
+Three alternating rounds (21 restarts per query and engine, answers identical) timed the
+first request right after readiness and again after a 1 s pause. Each cell shows median
+(min to max) in ms.
 
 | Cold, ms | Sparkles | Fluree |
 |---|---:|---:|
@@ -219,17 +178,6 @@ the slowest.
 | `values-star` | **5.2** (3.4 to 6.0) | 36.5 (27.0 to 44.4) |
 | `path-plus` | **2.5** (1.5 to 3.2) | 29.1 (22.9 to 36.7) |
 
-Fluree answers its readiness check 0.02 s after most restarts, against 0.09 s for
-Sparkles, and its first request then takes 14 to 55 ms. On 28 of the 168 restarts its check
-answered only on the harness's second poll, 0.05 s or more after the start, and the first
-request was faster, with medians of 1.8 ms on `count-all`, 2.1 ms on `distinct-obj` and
-15.1 ms on `employee-docs`. A Fluree store of the same data loaded earlier behaves the same
-way.
-
-The harness sends the timed request as soon as the server answers its readiness check. A
-second run of the same rounds waited 1 s between the readiness check and the request, in a
-copy of the harness with that one change.
-
 | Cold after a 1 s pause, ms | Sparkles | Fluree |
 |---|---:|---:|
 | `count-all` | 10.1 (9.2 to 11.4) | **2.8** (1.1 to 3.3) |
@@ -241,42 +189,15 @@ copy of the harness with that one change.
 | `values-star` | **14.7** (7.5 to 16.5) | 45.9 (36.7 to 58.9) |
 | `path-plus` | **11.0** (9.2 to 12.1) | 36.4 (32.4 to 41.5) |
 
-After the pause Fluree leads `count-all` 3.6 times, and `distinct-obj` is within 10%.
-Every Sparkles query takes 8 to 11 ms longer than without the pause. In the server's own
-`profile=io` timings, `count-all` reads no index block and one vocabulary page, for the
-`rdf:type` lookup of the planner's characteristic sets. That lookup takes 0.2 ms right
-after the readiness check and 7.5 to 8.4 ms after a 1 s pause, while parsing, execution
-and serialization do not change. Pauses of 0.2, 0.5 and 3 s cost the request as much.
-Single direct 4 KiB reads on forge's NVMe drive take 0.1 to 0.5 ms within 50 ms of the
-previous read, while after 0.2 to 1 s without reads some of them take about 8 ms. That is
-consistent with the drive leaving a low-power state, which was not measured directly. The
-harness's cold rows on this page were taken right after a restart, when the drive had just
-been read.
+Right after restart, Fluree reports ready in 0.02 s vs Sparkles' 0.09 s, pushing
+initialization into its first request. After a 0.2–3 s pause, every Sparkles query adds
+8–11 ms on a single vocabulary page read (consistent with NVMe low-power wake latency),
+putting Fluree ahead on `count-all` and within 10% on `distinct-obj`.
 
-Cold `contains` spends 3.9 to 6.4 ms of its 11 to 14 ms in the server on planning, where
-the selectivity sample of its filter decodes four PSO columns. Every sample, harness
-patch, server timing and drive probe is retained in [Run environment](#run-environment).
-
-Sparse point lookups and several small scans lose because warm execution hides their
-first-use reads and block decoding. Sparkles memory-maps its index and vocabulary, and
-these features limit what a cold lookup reads:
-
-* Random-access mappings and explicit read-ahead request only the columns or term ranges
-  a query reads. `SPARKLES_IO_HINTS=off` disables them.
-* A sparse vocabulary index, `vocab.idx`, holds the first key of every 128th front-coded
-  block. It narrows a lookup to one range of offsets and data, and costs 66 KB at 10.5M and
-  8.4 MB of memory at 1.01B quads. The historical ablation disabled it with
-  `SPARKLES_SPARSE_VOCAB=off` on the measured revision.
-* An index join with up to 16,384 keys requests its blocks before it decodes the first, so
-  their reads overlap.
-* A filter, sort or aggregate over non-canonical numeric literals reads 8-byte values from
-  the [numeric column](../dbpedia/RESULTS.md#numeric-literals-in-the-vocabulary) instead of decoding each key
-  from the vocabulary.
-
-Random-access mappings give up the kernel's automatic read-ahead, and the read windows
-described below request it again per scan pass, so dense scans are faster with the
-features than without them as well. These cold medians switch the first two features
-together.
+Turning off Sparkles' random-access I/O hints (`SPARKLES_IO_HINTS=off`) and sparse
+vocabulary index (`vocab.idx`, 66 KB at 10.5M and 8.4 MB at 1.01B) slows both sparse
+lookups and dense scans (medians of 14 samples at 1.01B and 3 at 10.5M,
+[cold-read study](../../specs/X07-cold-sparse-reads.md#remaining-cold-gaps)):
 
 | Cold, median, ms | Both off | Both on (default) |
 |---|---:|---:|
@@ -291,21 +212,9 @@ together.
 | 1.01B `abstract-contains` | 846 | **523** |
 | 1.01B `export-1m` | 22,108 | **1,293** |
 
-*The 1.01B rows are medians of 14 cold samples on a format 3 store measured on Forge with
-`bench-regressions.py --cold`, and the 10.5M rows are older medians of three restarts (see
-[Run environment](#run-environment)).* [The cold-read study](../../specs/X07-cold-sparse-reads.md#dense-reads-at-101b) also
-compares read windows of 1, 4 and 16 MiB at 1.01B, which are within the noise of each
-other except on `label-regex`.
-
-[The cold-read study](../../specs/X07-cold-sparse-reads.md#remaining-cold-gaps) adds one read window per scan
-pass, batched hints for a query's constants and first-scan prefetch, and profiles the
-remaining cold time.
-
-Before reporting ready, `sparkles serve` runs a query over an empty in-memory
-dataset and maps its code into memory. Shared file pages add about 100 MB to
-the resident set. The harness checks `/$/ready` for Sparkles and runs `ASK{}`
-for Oxigraph, exercising its query path. Sparkles led on all five queries in
-two rounds of five restarts per engine and query.
+Pre-warming executable code pages on startup (adding ~100 MB of shared file pages) closed
+the earlier five cold losses against Oxigraph in two five-restart rounds
+([first-request study](../../specs/X07-cold-sparse-reads.md#first-request-after-a-start)):
 
 | Cold, `bench.sh`, median of 10, ms | Oxigraph 1.05M | Sparkles 1.05M | Oxigraph 10.5M | Sparkles 10.5M |
 |---|---:|---:|---:|---:|
@@ -315,14 +224,8 @@ two rounds of five restarts per engine and query.
 | `path-plus` | 2.54 | **2.49** | 2.25 | **1.80** |
 | `star-join` | 1,189.0 | **19.0** | 12,466.8 | **78.6** |
 
-*Measured on Forge with Oxigraph from the repository's pinned packages (revisions in
-[Run environment](#run-environment)). This [first-request run](../../specs/X07-cold-sparse-reads.md#first-request-after-a-start)
-supersedes the five corresponding rows in the 28-query comparison.*
-
-`serve --prewarm` restarts with the blocks and pages that the last run used. Each sample
-below starts a fresh server on an evicted store with the list that a warm pass of the same
-query recorded, and waits for the background read to finish before it sends the query.
-The time to ready stays at 52 ms with and without the prewarm.
+`serve --prewarm` replays recorded pages in the background without delaying the 52 ms
+time-to-ready:
 
 | Cold, forge, median ms | 1.05M off | 1.05M on | Prewarm read | 10.5M off | 10.5M on | Prewarm read |
 |---|---:|---:|---:|---:|---:|---:|
@@ -334,12 +237,10 @@ The time to ready stays at 52 ms with and without the prewarm.
 
 ## Separate Wally optional-chain profile
 
-The unchanged `optional-chain` query at 10.5M triples was also checked on the Wally
-profile with a 26 GiB server cap. Jena uses a 16 GiB heap and 256 MiB stack, and QLever's
-query allowance is 20 GiB. The generated source SHA-256 exactly matches the Forge corpus.
-An independent relation-based oracle reconstructs both nested OPTIONAL joins, preserving
-projected duplicates and unbound fields. All five engines' complete typed JSON answers
-match its 300,191 rows and exact and value fingerprints.
+On Wally (26 GiB cap, Jena 16 GiB heap and 256 MiB stack, QLever 20 GiB budget), all five
+engines matched an independent 300,191-row source oracle on 10.5M `optional-chain`. Fluree
+peaked at 12,067 MiB on its first answer and OOM-killed under repeated warm requests, so
+it has no warm mean. These results remain separate from Forge.
 
 | Engine | Native request mean ± σ ms | Answer and timing disposition |
 |---|---:|---|
@@ -349,28 +250,13 @@ match its 300,191 rows and exact and value fingerprints.
 | Fluree | unavailable | One complete correct answer succeeds. Repeated warm requests exceed the 26 GiB memory-cgroup cap. |
 | Oxigraph | 5448.8 ± 30.7 | Complete source-oracle match. |
 
-The validation receipt retains two warm-ups and three valid timed samples for each of the
-four completed timing cells (see [Run environment](#run-environment)). Fluree's failed
-fast samples are discarded, and its correct single answer does not establish a warm mean.
-Its first answer peaks at 12,067 MiB RSS. Kernel events bind the later failure to the
-memory cgroup. These results remain separate from Forge and do not replace its missing
-Fluree latency. The recovery inventory names the remaining changed-store and
-resource-limited comparisons without inferring success from this run.
-
 ## Eager-against-cursor matrix
 
-`mise run bench:executors` compares eager and streaming execution, as
-[BENCHMARKING.md](../../BENCHMARKING.md#the-eager-against-cursor-matrix) describes. Its
-baseline ran on Forge alone, exercising the 31 queries of `scripts/bench.sh` with
-`execution=eager` and with `execution=streaming` at 1.05M and 10.5M triples, with 12 Rayon
-threads and with one. In every cell the two modes returned the same answer to every query,
-and every timed answer of every server process had the digest of that answer. For
-`export-500k`, a LIMIT without ORDER BY, both modes returned the same number of distinct
-rows, all of them triples of the input. Revisions, summaries and raw results appear in
-[Run environment](#run-environment).
-
-The table gives each query's median eager wall time in milliseconds and the ratio of the
-streaming wall time to it, so a ratio above 1 means streaming execution was slower.
+This [rewrite gate](../../BENCHMARKING.md#the-eager-against-cursor-matrix) baseline
+compares `execution=eager` and `execution=streaming` across 31 queries at 1.05M and 10.5M
+triples (1 and 12 Rayon threads). All cells returned identical answers (distinct input-row
+count for `export-500k`). Columns show eager median wall time (ms) and streaming/eager
+ratio (above 1 means streaming was slower).
 
 | Query | 1.05M, 12 threads | ratio | 1.05M, 1 thread | ratio | 10.5M, 12 threads | ratio | 10.5M, 1 thread | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -407,18 +293,11 @@ streaming wall time to it, so a ratio above 1 means streaming execution was slow
 | values-star | 0.676 | 1.40 | 1.98 | 1.00 | 0.663 | 1.34 | 1.98 | 1.00 |
 | **geometric mean** | | 1.23 | | 1.04 | | 1.15 | | 0.99 |
 
-With 12 threads, a streamed response costs about 0.3 ms more wall time than an eager one
-on the shortest queries, such as `count-all`, `distinct-obj` and `predicate-counts`,
-while the server's execution times of the two modes differ by hundredths of a
-millisecond. The geometric mean of the execution-time ratios is between 0.94 and 1.02 in
-every cell. The one-thread cells hide the fixed cost under their wall-time floor of about
-2 ms, and their shortest queries sometimes come in under that floor, which gives ratios
-such as 1.71 for `count-all` and 0.70 for `path-plus` at 1.05M triples that say nothing
-about the execution modes. Streaming is also slower end to end on the large answers of
-`export-500k`, `optional-chain`, `star-join` and `order-by-full`, by 8% to 51%, where much
-of the time goes to writing the rows. It is faster on the grouped aggregates
-`expr-agg-arg` and `group-avg` in every cell, on `expr-bind-group` in every cell with 12
-threads and at 10.5M triples on `minus` and `not-exists`.
+Server execution times are nearly identical across modes (geometric mean ratio 0.94–1.02).
+On 12 threads, streaming adds ~0.3 ms of response-hand-off wall time on sub-millisecond
+queries and 8–51% on large row exports (`export-500k`, `optional-chain`, `star-join`,
+`order-by-full`), while running faster on grouped aggregates and 10.5M `minus`/`not-exists`.
+One-thread short-query ratios reflect a ~2 ms client wall floor rather than executor cost.
 
 ## Run environment
 

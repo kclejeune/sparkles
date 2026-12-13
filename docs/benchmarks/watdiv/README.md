@@ -4,15 +4,11 @@ description: Methodology for WatDiv query template and instance benchmarks over 
 
 # WatDiv
 
-WatDiv v0.6 at scale 100 generates 10,973,381 triples. The 20 templates
-produce 88 instances. Each instance gets two warm-up requests and ten timed
-HTTP requests. The geometric mean of instance means gives the template time,
-so the overall score weights each template equally, including the three
-complex templates with only one instance each.
-
-All five engines returned the same multiset of RDF values for each instance.
-That agreement preserves duplicate counts but provides no independent check
-against the input. The [L1, L3 and S7 rerun](RESULTS.md#l1-l3-and-s7-rerun)
-compares two engines on just those three templates.
+WatDiv v0.6 (scale 100, 10,973,381 triples) tests 20 query templates across four shapes
+(linear, star, snowflake and complex) with 88 total instances under the
+[reference setup](../reference/README.md#setup). Each template score is the geometric mean
+of its instance means, and category and overall scores weight every template equally
+(including the three single-instance complex templates). All five engines agreed by RDF
+value multiset on all 88 instances, without an independent source oracle.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#watdiv)

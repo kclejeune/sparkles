@@ -4,40 +4,23 @@ description: Published Sparkles results on the 50M-triple slice and full English
 
 # DBpedia results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Comparison summary
 
-On the 50M slice, all five engines agree on 27 content-checked queries.
-Sparkles has the lowest median on 25 warm and all 27 cold. Fluree leads by
-less than 5% on two small warm queries. For `births-by-decade` the
-[paired run](#decimal-arithmetic-and-inline-dates) reports both curl and
-complete-HTTP timings.
-
-At 1.24 billion triples, Sparkles loads English DBpedia in 480 s, against QLever's 1,674 s
-and Fluree's 2,919 s. The comparative tables report lower times than QLever on 29 warm
-queries with agreeing qualified answer checks and on 29 of 31 cold queries.
-On `births-by-decade`, Sparkles and QLever returned 171 groups each. Fluree returned
-165 and is unranked for that query. The cold times include two queries with differing counts.
+All five engines agreed on the 27 queries checked for content on the 50M slice.
+On the full dataset, Fluree returned 165 groups for `births-by-decade` while
+Sparkles and QLever returned 171. The rankings exclude this disagreement
+and [two queries with different triple counts](#why-count-all-and-predicate-counts-differ).
 
 ## DBpedia
 
 ### DBpedia at the 50M slice
 
-The subject-hash slice of DBpedia 2022.12.01 contains 50,143,058 input statements.
-Sparkles and QLever retain 41,127,700 distinct triples. Jena used the TDB2 6.2.0 bulk
-loader and Fuseki 5.1.0 for queries. Warm times are medians of five requests after one
-warm-up, including curl. Cold times are one request after a server restart and file-cache
-eviction. Both use a 600 second request limit. Answer checks ran separately before warm
-timing with a 300 second limit, and their result also qualifies the cold comparison.
-`mise run bench:billion` reproduces the run.
-
-The `births-by-decade` footnote identifies the paired Sparkles and QLever run.
-Fluree's warm medians are lower on `inlinks-count-2`, 3.7 against 3.9 ms, and on `place-union-1`,
-3.9 against 4.0 ms, both within 10%. The slice ranking uses peer agreement. It has no
-independent oracle for the whole suite. Several small-query medians and throughput rates are within 10%.
-`label-regex` is bimodal in Sparkles, near 0.65 ms or near 1.4 ms of server time in a
-given server process.
+Warm medians cover 5 requests after 1 warm-up (including `curl`), and cold times cover 1
+request after restart and cache eviction under a 600 s request limit (300 s answer-check
+limit). `label-regex` is bimodal in Sparkles (~0.65 or ~1.4 ms server time per process).
+See [Run environment](#run-environment) for revisions and records.
 
 | query | Sparkles warm (ms) | Fuseki warm (ms) | QLever warm (ms) | Fluree warm (ms) | Oxigraph warm (ms) |
 |---|---:|---:|---:|---:|---:|
@@ -107,41 +90,18 @@ given server process.
 | sameas-subjects | **6.3** | 325.7 | 25.0 | 67.7 | 17.5 |
 | top-linked | **135.0** | 48716.9 | 576.4 | 6656.7 | 301481.4 ‡ |
 
-*Measured on Forge; commit revisions, dates and the full 50M result record (including
-every timing result, answer fingerprint and SHA-256/size of all 38 input files) appear in
-[Run environment](#run-environment).*
+- † On `count-all` and `predicate-counts`, Jena and Oxigraph merge three pairs of distinct
+  `xsd:float` lexical forms with equal numeric values (41,127,697 vs 41,127,700 triples),
+  leaving both queries unranked because RDF 1.1 distinguishes lexical forms.
+- ‡ Oxigraph's `top-linked` answer check timed out at 300 s, leaving its timing unverified
+  and unranked.
+- ¶ Sparkles and QLever `births-by-decade` come from the
+  [paired decimal-arithmetic run](#decimal-arithmetic-and-inline-dates) (80 matching groups,
+  Sparkles p95 25.6 ms due to one slow pass).
+- § `export-1m` checks row counts only (1M rows) and is unranked.
 
-† On `count-all` and `predicate-counts`, Sparkles, QLever and Fluree have one
-value fingerprint, while Jena and Oxigraph have another, and the collector marks the
-smaller group as `wrong-answer`. Sparkles and QLever count 41,127,700 triples and Jena
-and Oxigraph 41,127,697, two fewer for `geo:lat` and one fewer for `geo:long`. The slice
-has exactly three such pairs, a subject with two `xsd:float` values of one predicate
-whose lexical forms differ but parse to the same number, such as `"37.89527777777778"`
-and `"37.895278"`. Jena and Oxigraph store a float by its value and so merge each pair,
-while RDF 1.1 identifies a literal by its lexical form and datatype, as Sparkles, QLever
-and Fluree do here. These rows stay out of the ranking because the engines answer
-different questions, not because one answer is wrong.
-
-‡ Oxigraph's `top-linked` answer check did not complete within 300 seconds. Its five
-warm timing requests and its cold request all completed within the separate 600
-second limit, but the returned values remain unverified. Its timing is shown
-without ranking it against the engines whose answers agreed.
-
-¶ The Sparkles and QLever cells of `births-by-decade` come from a paired Forge run of
-the decimal-arithmetic build and QLever 0.5.48 over freshly loaded stores of the same
-slice. The other three cells keep the run above. Each engine's warm cell is the median of
-50 timed requests from five passes of ten requests after two warm-ups, and its cold cell
-is the median of five restarts with the store evicted from the page cache. Both engines
-return the same 80 groups with one value fingerprint. One of the five Sparkles passes ran
-at about 24 ms for all ten requests, so its 95th percentile is 25.6 ms. See
-[Run environment](#run-environment) for the revision and sample record.
-
-§ `export-1m` checks the number of returned rows only. All five returned one million
-rows. It is excluded from the content-verified ranking above.
-
-The throughput runs send 64 separate curl requests through 16 workers, with one
-warm-up batch and three measured batches. The rates below use the median batch
-time and include client process overhead.
+Throughput (16 `curl` workers, 64 requests, median of three batches) and single-pass load
+costs on the 50M slice:
 
 | query | Sparkles (q/s) | Fuseki (q/s) | QLever (q/s) | Fluree (q/s) | Oxigraph (q/s) |
 |---|---:|---:|---:|---:|---:|
@@ -156,24 +116,11 @@ time and include client process overhead.
 
 ### DBpedia at 1.24 billion triples
 
-This comparison runs English DBpedia, release 2022.12.01, against QLever and Fluree. The 38 files of
-`scripts/bench-billion/dbpedia-2022.12.tsv` hold 1,237,418,025 lines of N-Triples, 16 GB
-compressed with zstd, which are 1,014,683,275 distinct triples. Sparkles' vocabulary has
-205,941,262 terms. The run uses `mise run bench:billion full` with `RUNS=3`,
-`TIMEOUT=300` and a query memory budget of 8 GB for both engines. Each step runs alone in
-a systemd scope capped at 14 GiB with no swap, so the index of 28.7 GiB does not fit in
-memory. Each query runs once to warm up and then three times. Cold runs restart the server
-and evict its files from the page cache before each query, then measure it once.
-
-Fluree runs with the settings of the 10.5M runs, an 8 GiB import budget and a 4 GiB cache.
-Its import fails on a file larger than its chunk size, because it finds no statement
-boundary where it cuts the file, so the harness splits the input into 370 pieces of at
-most 512 MB first, which is not part of the load time. Fluree's server reached the 14 GiB
-limit during the warm runs, so only four warm queries have Fluree timings, while all 31
-cold queries completed. Of the 29 queries Fluree answered warm, its answers agreed with
-the other engines on 27. On `births-by-decade` it returned 165 rows where Sparkles and
-QLever returned 171, and on `entity-facts-2` it returned the same values as different RDF
-terms.
+Full English DBpedia (1,237,418,025 lines, 1,014,683,275 distinct triples, 205.9M terms,
+28.7 GiB index) runs under a 14 GiB cap with no swap, an 8 GiB query budget and a 300 s
+timeout. Fluree's input was pre-split into 370 pieces of at most 512 MB (excluded from load
+time) to avoid its chunk-boundary import failure, and Fluree hit the 14 GiB cap after four
+warm queries while completing all 31 cold queries.
 
 | query | sparkles (ms) | qlever (ms) | fluree (ms) |
 |---|---:|---:|---:|
@@ -211,19 +158,12 @@ terms.
 | **throughput**, entity-facts-1, 16 clients (q/s) | **1517** | 1064 | — § |
 | **throughput**, place-births-1, 16 clients (q/s) | **830** | 231 | — § |
 
-‡ Same values as different RDF terms, because QLever returns counts as `xsd:int`.
-§ Fluree's server was killed at the 14 GiB limit before it ran these queries warm.
-† The engine's answer differs from the majority, so the query is not ranked for it. On `count-all` and `predicate-counts`, Sparkles and QLever disagree for the reason given [below](RESULTS.md#why-count-all-and-predicate-counts-differ).
-QLever's `count-all` is two triples short of the distinct input, and `predicate-counts` is
-not ranked. The `geo-box` row is the median of 11 warm requests with the
-[numeric column](RESULTS.md#numeric-literals-in-the-vocabulary).
-
-*Measured on Forge; run dates appear in [Run environment](#run-environment).*
-
-Sparkles is faster than QLever on all 29 queries that both rank. `place-union-1` is within
-10%. Under 16 clients it serves 1,517 `entity-facts-1` requests per second against
-QLever's 1,064, and 830 `place-births-1` requests per second against 231. Fluree recorded higher times
-on four warm queries. Three qualify for ranking. Its `births-by-decade` answer differed.
+- ‡ Equal values as different RDF terms (QLever `xsd:int`).
+- § Fluree OOM-killed at the 14 GiB cap.
+- † Unranked answer disagreement (`births-by-decade` 165 vs 171 groups, and `count-all` /
+  `predicate-counts` [explained below](#why-count-all-and-predicate-counts-differ)).
+- `geo-box` uses the median of 11 warm requests with the
+  [numeric column](#numeric-literals-in-the-vocabulary).
 
 | query (cold) | sparkles (ms) | qlever (ms) | fluree (ms) |
 |---|---:|---:|---:|
@@ -259,36 +199,18 @@ on four warm queries. Three qualify for ranking. Its `births-by-decade` answer d
 | sameas-subjects | **9.4** | 38.2 | 772.8 |
 | top-linked | **938.8** | 6538.4 | 57624.6 |
 
-Sparkles recorded lower cold times on 29 of 31 queries, including two with
-different counts. Among the 29 comparable queries, Sparkles recorded lower
-times on 27. QLever recorded lower times on
-`outlink-classes-2`, at 34.9 against 43.8 ms, and `people-no-birthdate` by less than 10%.
-Fluree recorded higher cold times throughout. The `births-by-decade` result remains unranked.
-
 #### Why `count-all` and `predicate-counts` differ
 
-QLever counts 1,014,683,273 triples, and Sparkles and Fluree count 1,014,683,275. QLever folds
-`xsd:float` and `xsd:double` literals whose lexical forms parse to the same number into
-one term. DBpedia has such pairs, for example distinct lexical forms of the same value in
-`geo:lat` and in `dbo:orbitalPeriod`, so QLever merges two pairs of triples that differ
-only in that literal. RDF 1.1 identifies a literal by its lexical form and datatype, so
-Sparkles keeps them as distinct terms and distinct triples, as Jena does. The
-per-predicate counts differ for the same reason, and
-[COMPARISON.md](../../COMPARISON.md#general) lists this among the divergences.
+QLever folds distinct lexical forms of equal `xsd:float` and `xsd:double` values (two pairs
+in `geo:lat` and `dbo:orbitalPeriod`), counting 1,014,683,273 triples where Sparkles and
+Fluree preserve RDF 1.1 lexical identity at 1,014,683,275 ([COMPARISON.md](../../COMPARISON.md#general)).
 
 #### Numeric literals in the vocabulary
 
-Sparkles stores a number inline in its id only when its lexical form is canonical.
-DBpedia writes coordinates as `"48.8566"^^xsd:float` and many counts as `xsd:int` or
-`xsd:nonNegativeInteger`, so 2,057,247 of its numeric literals live in the vocabulary. The
-numeric column, `vocab.num`, holds their exact values next to the vocabulary, so a range
-filter, sort or aggregate over them reads 8 bytes per value instead of decoding each key.
-It costs 20.7 MB on disk beside an 8.0 GB `vocab.dat`, and 4.3 MB of it stays in memory
-while the database is open. The `geo-box` and `country-population` queries of the suite and five extra queries over
-`geo:lat`, `geo:long`, `dbo:populationTotal` and `dbo:elevation` compare the same binary
-with the column and with `SPARKLES_NUMERIC_COLUMN=off`. Cold times are medians of 10
-alternating rounds with a restart and file-cache eviction before each query, and warm
-times are medians of 11 requests. The answers are identical in both modes.
+Non-canonical numeric literals (2,057,247 in DBpedia) live in the vocabulary alongside an
+8-byte numeric column (`vocab.num`, 20.7 MB on disk, 4.3 MB resident) so range filters,
+sorts and aggregates avoid decoding keys. Alternating cold (10 rounds) and warm (11 runs)
+medians with identical answers compare the default against `SPARKLES_NUMERIC_COLUMN=off`:
 
 | 1.01B | cold, with (ms) | cold, without (ms) | warm, with (ms) | warm, without (ms) |
 |---|---:|---:|---:|---:|
@@ -300,66 +222,28 @@ times are medians of 11 requests. The answers are identical in both modes.
 | `pop-range` | **43** | 65 | **7.8** | 17.2 |
 | `elev` | **41** | 54 | **6.7** | 14.0 |
 
-Cold, the column's values are read ahead page by page, so a filter over a few thousand
-values reads only the pages that hold them. `country-population` reads few such literals
-and is within 10% either way.
-
 #### Prefix filtering and large results
 
-The `label-regex` filter, `REGEX(?l, "^The B")`, fixes the start of the label. Sparkles
-uses the sorted vocabulary to narrow the matching ids to ranges before the join, so ids
-outside the range fail without reading their keys. Results above 65,536 rows are
-serialized in chunks of that size. Within a chunk, vocabulary ids are sorted, their pages
-are requested ahead, and front-coded blocks are decoded once, in id order and in parallel.
-Requests for the next chunk overlap the writing of the current one. This holds up to about
-70 MiB of additional memory while an export is written.
+Anchored prefix regexes (`^The B`) narrow vocabulary ID ranges before joins. Exports above
+65,536 rows serialize in 65,536-row chunks sorted by vocabulary ID with overlapped
+read-ahead, adding up to ~70 MiB of memory during export.
 
 ### Cursor expression reuse controls
 
-The [cursor assessment](../2026-10-25-cursor-bind-assessment-forge.json)
-used a Python timer for complete HTTP JSON responses. Its kernel and timer
-differ from the comparative tables. An independent source stream and calendar
-oracle verified all 80 groups and counts on the 50M slice. The full-data check
-preserved 171 groups without independently settling the peer disagreement.
-
-On the full dataset the cache build took 164.6 ms warm and 214.4 ms after
-file-cache eviction. Automatic and forced streaming kept all 171 groups.
-Query-accounted peak memory was about 8.3 MiB. Forced eager execution took
-42.9 ms at about 52.4 MiB. These counters measure query allocations, excluding
-other process memory.
+An earlier Python complete-HTTP JSON [assessment](../2026-10-25-cursor-bind-assessment-forge.json)
+independently verified all 80 `births-by-decade` groups on the 50M slice and kept 171
+groups on full DBpedia (164.6 ms warm / 214.4 ms cold streaming at ~8.3 MiB query-accounted
+peak vs 42.9 ms eager at ~52.4 MiB).
 
 ### Decimal arithmetic and inline dates
 
-`births-by-decade` spends almost all of its time in `FLOOR(YEAR(?d) / 10) * 10`, once
-for each of the slice's 40,790 dated people. Products of a decimal and a nonzero
-integer and quotients of two integers now take one 128-bit operation, decimal results
-pack into inline ids without text, and YEAR and the other date parts read an inline
-date's fields. The [benchmark coverage report](../../specs/X06-benchmark-coverage.md#decimal-arithmetic-and-inline-date-components)
-describes the profile and the tests.
-
-A paired run on Forge measured the decimal-arithmetic build against QLever 0.5.48
-over freshly loaded stores of the same slice. Each engine ran alone, in alternating order,
-and no other build or benchmark ran on the host. The complete-HTTP timer of the cursor
-assessment ran 20 rounds. In each round every engine took three cold requests, each after
-a restart with the store evicted from the page cache, and then one warm process with three
-untimed and 20 timed requests. Sparkles took 3.9 ms warm and 27.5 ms cold, against 17.2
-and 29.3 ms for QLever, over 400 warm requests and 60 cold restarts each. Every request returned the same
-80 groups and counts. The cold medians differ by 6%, which is inside the ten-percent tie
-band, and the cold requests of QLever range from 17 to 62 ms. The hyperfine and curl timer
-of the comparative tables gives 7.1 ms warm and 37.8 ms cold for Sparkles, against 13.5
-and 43.8 ms for QLever. Its curl process adds about 2 ms to each request.
-
-In that paired run, most warm Sparkles processes took 3 to 5 ms, but one of the 20 rounds
-took 15.4 ms for the whole process, and one of the five hyperfine passes took about 24 ms
-for each request. The medians above include these processes. Such a process answered the
-query as an automatic cursor that evaluated its BIND on one thread. Sparkles now maps
-expensive cursor batches over its query pool and runs each text in whichever of its eager
-and cursor modes has been faster. In twelve rounds with the same timer on
-Forge, the hybrid-placement build took 4.77 ms warm with every process under
-5 ms, against 16.78 ms for QLever. Cold medians were 26.3 and 35.1 ms.
-
-On the full Forge store the decimal-arithmetic build took 58.9 ms warm and
-109.5 ms cold and returned all 171 groups.
+Inline 128-bit decimal arithmetic and inline date component reads accelerate
+`births-by-decade`'s `FLOOR(YEAR(?d) / 10) * 10` ([study](../../specs/X06-benchmark-coverage.md#decimal-arithmetic-and-inline-date-components)).
+In a 20-round paired 50M Forge run (80 agreeing groups), complete-HTTP medians were 3.9 ms
+warm and 27.5 ms cold for Sparkles vs 17.2 and 29.3 ms for QLever (cold within 10%). With
+hybrid cursor-batch placement (`bf2b473c`, 12 rounds), every warm Sparkles process stayed
+under 5 ms (4.77 ms vs 16.78 ms warm, 26.3 vs 35.1 ms cold). On full DBpedia, the
+decimal-arithmetic build took 58.9 ms warm and 109.5 ms cold (171 groups).
 
 ## Run environment
 

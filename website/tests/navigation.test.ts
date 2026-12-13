@@ -68,6 +68,23 @@ test("homepage and benchmark overview select one published WatDiv measurement", 
   assert.equal(featured.href, selected.href);
   assert.equal(featured.value, selected.headline);
   assert.equal(featured.value, "4.63 ms");
+
+  const indexSource = fs.readFileSync(
+    path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/pages/index.astro"),
+    "utf8",
+  );
+  const homepageIds = [
+    "overview-watdiv",
+    "overview-tput-10m",
+    "overview-load-dbpedia",
+    "overview-nemo-lubm100",
+    "overview-elk-go",
+    "overview-dl-horn-konclude",
+  ];
+  for (const id of homepageIds) {
+    assert.ok(indexSource.includes(`"${id}"`), `homepage should select ${id}`);
+    assert.ok(overview.some((chart) => chart.id === id), `overview should provide ${id}`);
+  }
 });
 
 test("the chart export includes every panel, its scope, measurements and notes", () => {

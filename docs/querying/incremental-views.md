@@ -33,7 +33,7 @@ A view compiles `SELECT` or `CONSTRUCT` into a Z-set operator circuit covering B
 
 ## Maintained property paths and ordered windows
 
-Two specialized stateful operators keep recursive paths and top-k slices incremental instead of recomputing whole results on every write.
+Specialized stateful operators keep recursive paths and top-k slices incremental instead of recomputing whole results on every write.
 
 | Operator | Behavior and bounds | Measurements |
 |---|---|---|

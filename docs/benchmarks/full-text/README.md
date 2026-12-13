@@ -4,15 +4,14 @@ description: Methodology for full-text SPARQL query and text index cost benchmar
 
 # Full-text search
 
-Seven queries search the 1.05M and 10.5M synthetic datasets. Sparkles and
-Jena index names, titles and labels. QLever indexes all literals and joins
-on the predicate. The HTTP means include TSV delivery over ten requests at
-1.05M and five after one warm-up at 10.5M. The larger run lacks the smaller
-run’s CPU and memory isolation.
-
-The comparison checks hit sets and counts. For `common-top10` and `highlight`
-it checks counts alone. QLever returns plain text for the highlighting case.
-Scores and the order of tied hits are outside the check. The
-[index build measurements](../loading/RESULTS.md#index-builds) cover setup costs.
+Seven BM25 queries run over the 1.05M and 10.5M synthetic datasets comparing Sparkles
+(`text:query`, Tantivy), Fuseki (`jena-text`, Lucene) and QLever (`ql:contains-word`)
+under the [reference setup](../reference/README.md#setup). Sparkles and Fuseki index
+`foaf:name`, `ex:title` (with English stemming) and `rdfs:label`, while QLever indexes all
+literals, joins on predicates and does not highlight. Hit sets and counts match except on
+`common-top10` and `highlight`, which verify counts only (scores and tied-hit order are
+unchecked). The 10.5M run uses 5 requests after 1 warm-up without the 1.05M run's
+CPU/cgroup isolation. See [Index builds](../loading/RESULTS.md#index-builds) for build
+costs.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#full-text-search)

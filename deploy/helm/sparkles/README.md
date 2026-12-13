@@ -4,7 +4,11 @@ This chart runs the Sparkles server on Kubernetes as a StatefulSet with one pod 
 ReadWriteOnce data volume. Sparkles is a single writer on local disk, so the chart never
 runs more than one replica. [docs/USAGE.md](../../../docs/USAGE.md#kubernetes-helm)
 explains installation, configuration, model delivery, OCR, reloads, upgrades, backups and
-sizing. This file lists the values.
+sizing; this file summarizes the chart values.
+
+Install the chart with a locally built server image and a values file. The chart refuses
+to render unless authentication (`auth.enabled=true`) or open network access
+(`server.allowOpenNetwork=true`) is explicitly selected.
 
 ```sh
 helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
@@ -12,14 +16,11 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
   -f my-values.yaml
 ```
 
-The chart refuses to render until you choose between authentication (`auth.enabled`)
-and an open server (`server.allowOpenNetwork=true`).
-
 ## Values
 
 | Key | Default | Description |
 |---|---|---|
-| `image.repository` | `sparkles` | The server image. The project publishes none, so build and push your own. |
+| `image.repository` | `sparkles` | Server image; the project publishes no images, so build and push one from the repository `Dockerfile`. |
 | `image.tag` | the chart's appVersion | The image tag. |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | Pull secrets for private registries. |

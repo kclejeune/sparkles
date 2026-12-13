@@ -19,8 +19,8 @@ For a first run, [build from source](#build-from-source) and follow the
 [quickstart](#quickstart). It starts with one fact about a book so the
 result is easy to check. The same query runs locally and over HTTP.
 
-If you already have Sparkles running, [choose a learning path](LEARN.md)
-to explore queries, reasoning and validation. For a specific command or
+If Sparkles is already running, [choose a learning path](LEARN.md)
+to work through queries, reasoning and validation. For a specific command or
 request, go straight to the [CLI reference](USAGE.md) or [HTTP API](API.md).
 
 > **Sparkles is experimental.** Keep the original data and the steps to
@@ -184,6 +184,9 @@ sparkles update --loc ./uni 'INSERT DATA {
 
 ### Review and merge a label
 
+Start the server against the `uni` dataset so the web workbench can stage an
+ontology edit on a session branch and merge it back to `main`.
+
 ```sh
 sparkles serve --data ./data --loc uni=./uni
 ```
@@ -198,7 +201,13 @@ sparkles serve --data ./data --loc uni=./uni
 For a SKOS dataset, open **Thesaurus**, select a concept and add an alternative
 label. Preview the `skos:altLabel` addition and run the **Validation** checks before merging.
 
-The [Web UI tour](visualization/README.md#web-ui-tour) documents the Ontology, Browse, Thesaurus, SHACL shape and form editors in detail, the [OWL 2 ontologies guide](reasoning/owl-classification.md#owl-2-ontologies) covers classification tiers, DL Query and ROBOT-compatible pipelines, [Write-time validation](reasoning/validation.md#write-time-validation) documents SHACL and ShEx commit guards and [Branches and merges](USAGE.md#branches-and-merges) covers branch commands and conflict rules.
+For full reference on these workflows, see the [Web UI tour](visualization/README.md#web-ui-tour)
+for the Ontology, Browse, Thesaurus, SHACL shape and form editors, the
+[OWL 2 ontologies guide](reasoning/owl-classification.md#owl-2-ontologies) for
+classification tiers, DL Query and ROBOT-compatible pipelines,
+[Write-time validation](reasoning/validation.md#write-time-validation) for SHACL
+and ShEx commit guards, and [Branches and merges](USAGE.md#branches-and-merges)
+for branch commands and conflict rules.
 
 ## Evaluate compatibility
 
@@ -214,7 +223,7 @@ Check feature scope, engine differences and measured tradeoffs before migrating 
 
 Without authentication configured, any reachable client can read, write and administer every dataset. Sparkles refuses to bind a non-loopback address without authentication unless explicitly configured to allow an open network.
 
-Complete these three controls before exposing a server beyond loopback:
+Configure authentication, TLS and query budgets before exposing a server beyond loopback.
 
 1. Configure Basic credentials, Bearer tokens, OIDC or trusted proxy assertions, scoping grants by dataset, named graph or endpoint. Reverse proxies do not protect backend ports that clients can reach directly; see [network exposure](USAGE.md#network-exposure) and [authentication and access control](API.md#authentication-and-access-control).
 2. Enable HTTPS termination directly in Sparkles through rustls or behind a locked-down proxy, as described in [TLS](USAGE.md#tls).

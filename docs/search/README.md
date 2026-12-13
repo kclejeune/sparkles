@@ -68,6 +68,8 @@ SELECT ?doc ?score ?textRank ?vecRank WHERE {
 }
 ```
 
+In the web UI, the [embedding map](../visualization/explore-and-query.md#embedding-map) projects stored vectors to 2D so clusters can be selected into queries or graphs.
+
 ![Embedding map projecting 6,000 64-dimensional freight shipment vectors to 2D by cargo class, with a lasso selecting 1,171 shipments for Use in query or Open as graph](../images/embedding-map.png)
 
 ### Path search
@@ -122,7 +124,7 @@ GeoSPARQL 1.1 and Apache Jena spatial functions run over an exact per-dataset sp
 | Packed Hilbert R-tree | Configured via `geo.json`, `/$/geo/{ds}`, `sparkles index geo`, or `serve --geo`. Stores checksummed v4 R-tree and metric columns in `gen-NNNN/geo/` plus a `--geo-mb` overlay, indexing W3C `wgs84_pos:lat`/`long` pairs by default. |
 | Indexed queries and rewrite | Accelerates Jena `spatial:`/`spatialF:`, `spatial:equals`, spatial `FILTER`s, spatial joins, constant and `LATERAL` per-row k-NN `ORDER BY`, QLever `SERVICE spatialSearch:`, opt-in `queryRewrite`, and `GET /{ds}/geo?bbox=…` tiles ([API.md](../API.md#spatial-joins-and-nearest-neighbours)). |
 
-Regions with 32+ vertices persist polygon approximations to skip exact tests ([optimizations](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations)). Spatial files map directly on open, rebuild automatically if damaged, and are excluded from backups and clones. `EXPLAIN` reports `SpatialScan`, `SpatialPf`, `SpatialJoin`, and `SpatialKnn` plans.
+Regions with 32+ vertices persist polygon approximations to skip exact tests ([optimizations](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations)). Spatial files map directly on open, rebuild automatically if damaged, and are excluded from backups and clones. `EXPLAIN` reports `SpatialScan`, `SpatialPf`, `SpatialJoin`, and `SpatialKnn` plans. For example, this query uses `SpatialKnn` to return the ten nearest places to Dubai.
 
 ```sparql
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>

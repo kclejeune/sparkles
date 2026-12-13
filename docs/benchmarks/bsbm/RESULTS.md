@@ -4,34 +4,25 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 # BSBM results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Comparison summary
 
-In the 10M Explore comparison, the paired `q5` pooled median is 4.65 ms against Fluree's
-5.59 ms, with the closest instance within 4%. The paired `q7` and `q8` medians are 3.78
-and 3.75 ms against Oxigraph's 4.09 and 3.96 ms. Fluree's driver throughput is two to
-three times Sparkles' in both mixes, but it is not ranked because its `q8`, `q11` and
-`q12` answers differ.
-
-In the 10M BI comparison, every engine's `q4` and `q5` averages pass an exact oracle
-within float rounding. The paired `q2` median is 20.54 ms against QLever's 162.30 ms, and
-the paired `q3` median is 25.41 ms against QLever's 27.62 ms. No engine completes a driver
-throughput run with answers qualified against the others.
+At 10M triples, Sparkles holds the lowest median across every ranked Explore and Business
+Intelligence (BI) template. Fluree's Explore and BI driver throughput stays unranked
+because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`,
+`q8` in BI). No engine completed a qualified BI driver run.
 
 ## BSBM
 
-Explore and BI used 10,095,035 triples, 28,480 products and three fixed
-instances per template. Each latency is a pooled median over 30 HTTP samples
-after two warm-ups per instance. Paired cells use 90 samples after ten warm-ups
-per instance. A dagger excludes unresolved answers from ranking. The driver
-requested 50 warm-up mixes and 500 measured mixes per client count.
+Latencies pool 30 HTTP samples across three fixed instances per template (90 samples for
+paired reruns) under the [reference setup](../reference/README.md#setup). A † excludes
+unresolved answer disagreements from ranking. The 100M scale is unmeasured.
 
 ### BSBM Explore at 10M triples
 
-Explore covers eleven templates. SPARQL leaves DESCRIBE results to each
-engine, so the harness skips their answer checks.
-`SPARKLES_ALLOW_GPL_BENCHMARK=1 mise run bench:bsbm 10m` reproduces the run.
+Paired reruns supply `q5` (Sparkles/QLever/Fluree) and `q7`/`q8` (Sparkles/Oxigraph).
+See [Run environment](#run-environment) for revisions and records.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
@@ -47,29 +38,11 @@ engine, so the harness skips their answer checks.
 | q11 | **3.41** | 6.63 | 6.13 | 3.56 † | 3.54 |
 | q12 | **3.65** | 7.18 | 11.96 † | 3.96 † | 3.90 |
 
-*The paired `q5` cells for Sparkles, QLever and Fluree come from the competitive-query
-paired run, the paired `q7` and `q8` cells for Sparkles and Oxigraph come from the first
-pass of the Wave A run, and the remaining
-cells and driver status come from the Explore suite record. Revisions and record links
-appear in [Run environment](#run-environment).*
+Source reconstruction independently confirms Sparkles on `q8`, `q11` and `q12` (where
+Fluree differs on all nine instances and QLever differs on `q12`). `q9` (DESCRIBE) is
+engine-dependent and unranked. On `q5`, the closest single instance is within 4% of Fluree.
 
-Direct checks against the generated triples independently confirm Sparkles' answers to
-all three instances of q8, q11 and q12. The checks reconstruct the selected reviews,
-product offers and CONSTRUCT triples without a SPARQL engine. Fluree's retained value
-fingerprints differ on those nine instances. QLever differs on q12. The
-q9 row is a DESCRIBE whose answers are not compared, so it is not ranked.
-Sparkles has the lower pooled q5 median in both paired passes. The closest instance
-takes a mean of 4.58 ms against Fluree's 4.76 ms, within 4%. Sparkles also has the
-lower pooled q7 and q8 medians in both paired passes against Oxigraph. The second pass
-gives 3.83 and 3.63 ms against 4.03 and 3.93 ms, and all six instances return the same
-answers from both engines.
-
-The standard mix includes DESCRIBE and CONSTRUCT, which the driver
-requests as RDF/XML. QLever refuses that format. The SELECT-only mix omits those
-queries and is reported separately. An error means the driver failed or its result
-counts failed the comparison. Fluree's throughput is two to three times Sparkles' at
-every client count. It is marked with a dagger and not ranked, because its fixed-instance
-answers to q8, q11 and q12 disagree with the other engines.
+Driver throughput (50 warm-up and 500 measured mixes):
 
 | Mix | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
@@ -80,31 +53,16 @@ answers to q8, q11 and q12 disagree with the other engines.
 | SELECT-only QMpH | 4 | 169,528 | 3,237 | error | 329,816 † | 74,102 |
 | SELECT-only QMpH | 16 | 203,454 | error | error | 662,847 † | error |
 
-The recovered Oxigraph one-client SELECT-only cell comes from a fresh isolated Forge
-[driver record](runs/2026-10-25-error-recovery-explore-forge/isolated/oxigraph/results/record.json)
-with a 12 GiB server cap. It completes fifty warm-up mixes and all five hundred measured
-mixes with no timeouts. All nine per-query average result counts exactly match the
-retained Sparkles, Jena and Fluree references. The [validation receipt](runs/2026-10-25-error-recovery-explore-forge/validation.json)
-keeps the official driver version, source hash and raw XML. These counts and the retained
-fixed-instance answer checks screen for differences; they do not prove every generated
-solution correct.
-
-QLever's fresh isolated SELECT-only retry terminates with a native segmentation fault
-after 256 measured mixes. A conservative retry with caching disabled and one query slot
-also terminates with a segmentation fault after 292 measured mixes. Both retain
-`qmph=null`. The earlier failed fixed query answers successfully as JSON and XML in
-isolation, so the incomplete driver result is a server crash rather than an unsupported
-SELECT response format. The [crash-context receipts](runs/2026-10-25-error-recovery-explore-forge/validation.json)
-retain the last requests and actual process signal. The standard mix's RDF/XML refusal
-and the other incomplete driver cells remain missing comparisons.
-
-The 100M scale has not been measured.
+- QLever refuses the standard mix's RDF/XML requests (HTTP 406) and crashed with SIGSEGV
+  in isolated SELECT-only retries after 256–292 mixes ([receipt](runs/2026-10-25-error-recovery-explore-forge/validation.json)).
+- Fluree's throughput stays unranked because its fixed `q8`, `q11` and `q12` answers disagree.
+- Oxigraph's 1-client SELECT-only cell comes from an isolated recovery run matching peer
+  average result counts ([record](runs/2026-10-25-error-recovery-explore-forge/isolated/oxigraph/results/record.json)).
 
 ### BSBM BI at 10M triples
 
-Oxigraph timed out on two `q7` instances, so its pooled cell is a timeout.
-`SPARKLES_ALLOW_GPL_BENCHMARK=1 mise run bench:bsbm 10m --usecase bi` reproduces
-the run.
+Paired reruns supply `q2` (Sparkles/QLever/Fluree) and `q3` (Sparkles/QLever). Oxigraph
+timed out on two `q7` instances.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
@@ -117,51 +75,15 @@ the run.
 | q7 | **52.62** | 74.60 | 59.38 | 210.01 | timeout |
 | q8 | **35.04** | 121.75 | 68.09 † | 202.66 † | 184.04 |
 
-*The paired `q2` cells for Sparkles, QLever and Fluree come from the competitive-query
-paired run, the paired `q3` cells for Sparkles and QLever come from the first final pass
-of the hybrid placement run, and the
-remaining cells and failures come from the BI suite record. Revisions and record links
-appear in [Run environment](#run-environment).*
+- Source oracles (`bi-float-oracle.py`, `bi-answer-oracle.py`) verify all five engines on
+  `q4`–`q7` within binary32 float rounding (allowing tie-breaking variation on `q7`'s
+  inner LIMIT) and confirm Sparkles on `q2`, where Fluree differs and stays unranked.
+  Fluree `q3`/`q8` and QLever `q8` remain unresolved fingerprint disagreements.
+- `q4` is within 10% of Fluree. On `q3`, Sparkles' lead over QLever (1.09×–1.13× across
+  paired passes) depends on hybrid P-core placement, taking 31.46 ms vs QLever's 29.18 ms
+  when an instance schedules on an efficiency core ([placement study](runs/2026-11-02-hybrid-placement-forge/README.md)).
 
-The answer checks compare raw answers captured on atlas, where each engine served the same
-data alone with the same binaries, because QLever's check on forge left q4 to q8 without
-fingerprints. q4 and q5 average `xsd:float` prices, and SPARQL leaves the order of the
-additions open, so engines that add in different orders legitimately return different
-floats. `scripts/bench-bsbm/bi-float-oracle.py` computes the exact mean of the
-float-rounded prices of every q4 and q5 instance from the data and accepts a value
-within the error bound of a float summation in any order. All five engines' q4 and q5
-answers pass it, with the same rows, counts and IRIs. Sparkles, Jena and Oxigraph return
-`xsd:float`, QLever `xsd:decimal` and Fluree `xsd:double`.
-
-`scripts/bench-bsbm/bi-answer-oracle.py` independently computes q6 reviewer scores and
-its HAVING threshold from the same data. All five engines' three q6 captures pass the
-binary32 error bounds. This establishes numeric equivalence for the comparison, rather
-than identical RDF datatypes. The same tool checks every successful retained q7 capture
-against the offer counts and country exclusions. The inner LIMIT orders only by offer
-count. On the third instance 41 products tie for its last 21 places, and the outer
-country filter permits 75 to 85 rows. The 81-row Sparkles, Jena and QLever answers and
-the 79-row Fluree and Oxigraph answers are all valid. The checked Fluree captures total
-80 rows across the three instances. They replace an unavailable 77-row fingerprint in
-the record without changing any timing sample.
-
-The paired q2 answers also pass an independent streamed data oracle for Product
-membership, common-feature counts, anchor exclusion and the complete ordered top ten.
-Its pooled fingerprint matches the published Sparkles answer pool. Fluree's q2 pool
-differs from that independently verified result, and remains unranked.
-
-Fluree's q3 and q8 answers and two QLever q8 answers remain unresolved fingerprint
-disagreements. The q3 and q8 exclusions have no independent data oracle. Sparkles has
-the lowest median on every template. Its q4 lead over Fluree is within 10%. Sparkles is
-1.09 times faster than QLever on q3, where their answers agree, and the second paired
-pass gives 24.25 ms against 27.49 ms, 1.13 times. Its q3 time depends on where the
-threads that serve requests run on the hybrid cores of forge. With the default twenty
-query threads and no placement, the third q3 instance waits on an efficiency core and
-Sparkles took 31.46 ms against QLever's 29.18 ms in the same run, as the
-[hybrid placement run](runs/2026-11-02-hybrid-placement-forge/README.md) records. Its two
-q8 instances whose answers differ from the majority carry a dagger.
-
-The BI driver uses generated parameters beyond the three fixed instances and
-a wall budget of 1,800 s per cell.
+BI driver throughput (generated parameters, 1,800 s wall budget):
 
 | BI QMpH | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
@@ -169,30 +91,15 @@ a wall budget of 1,800 s per cell.
 | Standard mix | 4 | error | timeout | error | 2,174 † | timeout |
 | Standard mix | 16 | error | timeout | error | 3,143 † | timeout |
 
-In this run Sparkles failed all three driver cells. At one and four clients, q4 with
-ProductType6 asked the query pool for about 5.8 GiB, more than the default pool's 5.2 GiB.
-At sixteen clients, q2 instances of about 450 MB each queued for the pool and some exceeded
-the admission wait. The current engine streams that q4 instance and answers it in 15.1 s
-with a peak resident size of 282 MB under the default pool, where eager execution takes
-17.7 s and 8.3 GB, and a request larger than the whole pool answers `507` without
-`Retry-After`. A one-client retry in the error-recovery build first reaches a different budget:
-a generated BI `q6` requests 200,003,584 intermediate rows against the default limit of
-200 million. Enabling spill does not change that row limit. A benchmark-only
-`--max-rows 1000000000` completes that exact query with ten bindings, but the full driver
-still reaches its 1,800 s wall limit after 218 of 500 measured mixes. The starred timeout
-uses this larger row allowance and the 12 GiB server cap. The [raw record and receipt](runs/2026-10-25-error-recovery-forge/validation.json)
-retain the HTTP bodies, exact query, partial-mix count and null throughput. The single
-completed query is a feasibility result without a numeric oracle or competing answer;
-it is not a ranked latency measurement. Other client counts retain their own original
-failures. QLever's driver failed with a refused connection at one client and HTTP 500 at four and
-sixteen clients. Jena and Oxigraph timed out at every client count. Fluree alone completed
-two driver cells, but their result-count check has no successful competing engine to
-compare, and its fixed q2, q3 and q8 answers have unresolved disagreements, so its QMpH figures are not
-ranked.
-
-The [completed recovery inventory](../2026-10-25-query-error-recovery-inventory.json)
-retains every remaining driver or fixed-instance failure with its source and next step.
-A completed single generated query does not fill a missing 500-mix throughput cell.
+- In the baseline run, Sparkles hit the 5.2 GiB query pool cap on `q4` (1 and 4 clients)
+  and admission wait at 16 clients. The current engine streams that `q4` instance in
+  15.1 s at 282 MB peak RSS.
+- A 1-client retry (`*`) hit Sparkles' 200M intermediate row cap on a generated `q6`
+  (200,003,584 rows). Raising the cap to `--max-rows 1000000000` completed that query, but
+  the 500-mix driver still timed out at 1,800 s after 218 mixes ([receipt](runs/2026-10-25-error-recovery-forge/validation.json)).
+- Fluree's 4- and 16-client QMpH values stay unranked because no peer completed for
+  result-count comparison and its fixed `q2`, `q3` and `q8` answers disagree. See the
+  [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) for full cell status.
 
 ## Run environment
 

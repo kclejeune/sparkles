@@ -1,0 +1,188 @@
+{
+  "host": "atlas",
+  "commit": "fe929d19ed7c2bb75f6643a15c8799334177f3f6",
+  "binary_sha256": "4bea04ec9035e62ec0608886dc58ef5b8c8fd46bd8767bb1cac5bcf0f4809590",
+  "command": "el_classify --task classification --threads 4 --taxonomy OUTPUT INPUT",
+  "timeout_seconds": 180,
+  "memory": "12G",
+  "swap": "2G",
+  "comparison": "Byte-identical taxonomy to an archived Sparkles output checked against the listed reasoners. No parity inferred for other outputs.",
+  "owl2bench_and_chebi_comparison_snapshot": "549ea752c82dce6ea70b18d2652a3642cd8989ec",
+  "ore_205_taxonomy_snapshot": "d3aaa3297",
+  "ore_205_reference_sha256": {
+    "hermit": "40fe2ca4b61f3274b6aeda59c06e56ad6f1a69f690e266090a215f2939535562",
+    "konclude": "660d728b04bf5a367d7a7e8c98373b9ed852b1a2f60899c82a8033691d1d6cb0"
+  },
+  "results": {
+    "mondo_first": {
+      "input_sha256": "6d240f435c7b5d8bb0b3b80fb23a04dfced155a92882ea8dc51e65cc54d7c842",
+      "taxonomy_sha256": "91f0508a34f2199f2d37cd805455de301b2930b4e6d17f536abf94591971c689",
+      "exit_code": 0,
+      "oom_kill": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 63607,
+      "unsatisfiable": 47,
+      "outside": 0,
+      "boundsCertified": true
+    },
+    "mondo_repeat": {
+      "input_sha256": "6d240f435c7b5d8bb0b3b80fb23a04dfced155a92882ea8dc51e65cc54d7c842",
+      "taxonomy_sha256": "91f0508a34f2199f2d37cd805455de301b2930b4e6d17f536abf94591971c689",
+      "exit_code": 0,
+      "oom_kill": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 63607,
+      "unsatisfiable": 47,
+      "outside": 0,
+      "boundsCertified": true
+    },
+    "ore_ont_205": {
+      "input_sha256": "dc467ba3ec21b78bcc32b5ba787828baff7f0e0de1a45a3dfefb658fe59419cf",
+      "taxonomy_sha256": "da01c2a258a6b9fb2af6ff1c61bad675aa4d181cd052dbf14c92a2d0c57be9b1",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 5496,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": true,
+      "matching_references": [
+        "konclude",
+        "hermit"
+      ]
+    },
+    "ore_ont_15687": {
+      "input_sha256": "e8e00e63ab8bbef80de3059389b565613c3a79c0210c9ed710cc8703d4849791",
+      "taxonomy_sha256": "76193b076d04c74687274d9f2c97893f141d5e7d4c518bd251007b0b360b9e0a",
+      "exit_code": 0,
+      "complete": false,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 27396,
+      "unsatisfiable": 2848,
+      "outside": 313,
+      "boundsCertified": false
+    },
+    "owl2bench_rl_u1": {
+      "input_sha256": "18fb1876f55cb4ce71844ad64d0cc25b3321bcd143c7ab0ed03c739eb0ab9200",
+      "taxonomy_sha256": "bbbbab70d18c7ea9875a83e5aaaf5965a562798be78dd97a3741b71b244d5641",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 135,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": false,
+      "matching_references": [
+        "hermit",
+        "konclude"
+      ]
+    },
+    "owl2bench_rl_u5": {
+      "input_sha256": "52de3068ab694422b5f74a07b1f74dc055ae411f1e32ecc182b34225e24b00a0",
+      "taxonomy_sha256": "bbbbab70d18c7ea9875a83e5aaaf5965a562798be78dd97a3741b71b244d5641",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 135,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": false,
+      "matching_references": [
+        "konclude"
+      ]
+    },
+    "owl2bench_ql_u1": {
+      "input_sha256": "14291faf7fd960066e9c227a9f0b3b05f1269a74113b3bcb78a7efd5a25dfbe6",
+      "taxonomy_sha256": "3c0c2748085573017d25e26929ad313b3eb3e1c44983cd80e843f8bd835b6f23",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 136,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": false,
+      "matching_references": [
+        "elk",
+        "hermit",
+        "konclude"
+      ]
+    },
+    "owl2bench_ql_u5": {
+      "input_sha256": "f2f8d0f1494b9d9ffa78c65bea65127a7144ee86bee13869c746352379a20262",
+      "taxonomy_sha256": "3c0c2748085573017d25e26929ad313b3eb3e1c44983cd80e843f8bd835b6f23",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 136,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": false,
+      "matching_references": [
+        "hermit",
+        "konclude"
+      ]
+    },
+    "ore_ont_1194": {
+      "input_sha256": "72082c4ce0e5008589256eba0aa50957c04d294ff1e065b18cf014cc59b870e2",
+      "taxonomy_sha256": "126ebb106818cf1d24dccb59849a6d1fddd0b8661043c046261da24089ebe8cc",
+      "exit_code": 0,
+      "complete": false,
+      "completeForTaken": true,
+      "consistency": "unknown",
+      "classes": 70231,
+      "unsatisfiable": 0,
+      "outside": 278,
+      "boundsCertified": false
+    },
+    "owl2bench_dl_u1": {
+      "input_sha256": "8c26e44a1ef74e22a2ee3be17c7ba5e96df008c9b835aa1bbe201a6b939e15f9",
+      "taxonomy_sha256": "76ce8463ccb9f8f97fecb78de1f9e99b40db01b641b5a656740eb31836974ad1",
+      "exit_code": 0,
+      "complete": false,
+      "completeForTaken": true,
+      "consistency": "unknown",
+      "classes": 131,
+      "unsatisfiable": 0,
+      "outside": 19,
+      "boundsCertified": false
+    },
+    "owl2bench_dl_u5": {
+      "input_sha256": "ef31541c170a1576b8a6268cab5a43aad1b775a79e65c9d17662dbb7aa91ca06",
+      "taxonomy_sha256": "76ce8463ccb9f8f97fecb78de1f9e99b40db01b641b5a656740eb31836974ad1",
+      "exit_code": 0,
+      "complete": false,
+      "completeForTaken": true,
+      "consistency": "unknown",
+      "classes": 131,
+      "unsatisfiable": 0,
+      "outside": 19,
+      "boundsCertified": false
+    },
+    "chebi": {
+      "input_sha256": "247545d691634867d9356ddbbd806b654317bc8e168a2e8debad205d3193b6be",
+      "taxonomy_sha256": "0d5e89cfc77947e649b781c4d1dae1b5c00a3d82168e535278e4b7527e1b7f89",
+      "exit_code": 0,
+      "complete": true,
+      "completeForTaken": true,
+      "consistency": "consistent",
+      "classes": 238370,
+      "unsatisfiable": 0,
+      "outside": 0,
+      "boundsCertified": false,
+      "matching_references": [
+        "elk",
+        "konclude"
+      ]
+    }
+  }
+}

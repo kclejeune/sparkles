@@ -1,23 +1,15 @@
 ---
-description: How quickly can a search box return ten hits for a rare term?
+description: Full-text search, ontology typeahead, vector similarity, spatial query and graph traversal benchmarks.
 ---
 
 # Search and graph traversal
 
-How quickly can a search box return ten hits for a rare term?
+The [full-text comparison](full-text/RESULTS.md#full-text-search) tests seven queries
+for rare and common terms. For `common-top10` and `highlight`, only hit counts were checked.
 
-![Mean HTTP latency in ms. Sparkles 5.8, QLever 7.8, Fuseki 15.0.](../images/benchmark-search.svg)
-
-The [full-text test](full-text/RESULTS.md#full-text-search) used 10.5 million triples.
-Counting all 49,837 matches for a common term gave a different result.
-QLever took 13.5 ms and Sparkles took 14.8 ms, within the 10% tie band.
-QLever indexed every literal. Sparkles and Fuseki indexed three predicates.
-
-## Other ways to find a resource
-
-- [Ontology typeahead](entity-search/RESULTS.md#typeahead-latency) shows how typos affect the slowest searches.
-- [Vector search](vector/RESULTS.md) measures how much recall an approximate search trades for speed.
-- [Spatial queries](spatial/RESULTS.md) show where an index helps.
-- [Graph traversal](graph/RESULTS.md) measures the cost of finding a path and returning its edges.
+- [Ontology typeahead](entity-search/RESULTS.md#typeahead-latency) measures prefix and typo-tolerant lookup percentiles and index builds on GO and ChEBI lite.
+- [Vector search](vector/RESULTS.md) compares HNSW approximate recall and latency against exact cosine scan on 100k synthetic vectors (Sparkles only).
+- [Spatial queries](spatial/RESULTS.md) compare indexed against unindexed GeoSPARQL latency and report GeoSPARQL 1.0 compliance (Sparkles only).
+- [Graph traversal](graph/RESULTS.md) compares bidirectional path search against property paths and reports 1M-node graph algorithm timings (Sparkles only).
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

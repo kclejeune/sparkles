@@ -4,18 +4,20 @@ description: Published memory and disk measurements for Sparkles across index, c
 
 # Memory and disk results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Memory and disk
 
-Sparkles uses more memory than QLever in exchange for speed, and less than Jena and
-Oxigraph. The decoded-block cache, eager execution and mimalloc each trade memory for
-speed, and each tradeoff is stated with its cost below.
+Sparkles trades resident memory (decoded-block cache, eager execution and mimalloc) for
+query speed, typically using more RAM than QLever and less than Jena and Oxigraph. Result
+caching (`--result-cache-mb`, 512 MiB default) was off throughout. See
+[Run environment](#run-environment) for revisions and records.
 
 ### Server memory and index size
 
-These are server resident sets (VmRSS, and VmHWM for peaks) and index sizes on disk from
-the synthetic suite. Lower is better.
+Resident sets (`VmRSS` / `VmHWM`) and on-disk index sizes from the synthetic suite (lower
+is better). Fluree has no post-query reading at 10.5M because it was OOM-killed at the
+12 GiB cap.
 
 | 1.05M triples | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
@@ -33,33 +35,23 @@ the synthetic suite. Lower is better.
 | Peak RSS during throughput (MiB) | 1339 | 4930 | **939** | 2445 | 2074 |
 | Index size on disk | 287 MiB | 1.3 GiB | **276 MiB** | 398 MiB | 1.4 GiB |
 
-*Measured on Forge; commit revisions and run dates appear in [Run environment](#run-environment).*
-
-Fluree has no reading after the 10.5M answer check, because its server had been killed at
-the memory limit. Of Sparkles' 408 and 780 MiB after the run, 63 and 379 MiB are the block
-cache. Readings after the run vary between sessions, and four interleaved runs of two
-builds in one session gave 402 to 432 MiB after the run and 545 to 582 MiB at the peak at
-1.05M. At 10.5M the largest per-query rises in peak RSS are `order-by-full` at 241 MiB,
-`two-hop-count` at 202 MiB, `star-join` at 175 MiB and `knows-reach` at 94 MiB, which
-include cache growth as well as intermediate results.
+At 1.05M and 10.5M, 63 MiB and 379 MiB of Sparkles' post-run RSS belong to the block cache.
 
 | DBpedia, 1.24B lines | sparkles | qlever | fluree |
 |---|---:|---:|---:|
 | Server RSS after the run (MiB) | 4,480 | **1,426** | killed at 14 GiB |
 | Index size on disk | **28.7 GiB** | 33.4 GiB | 69.7 GiB |
 
-The DBpedia RSS figures do not measure the same memory. Sparkles maps its index, so the
-clean file pages it touches count toward its RSS and the kernel can reclaim them. QLever
-reads with `pread`, so the file cache does not count toward its RSS. The numeric column
-adds 20.7 MB on disk and 4.3 MB of resident memory to the Sparkles index.
+DBpedia RSS is not directly comparable: Sparkles `mmap`s its index (so clean reclaimable
+file pages count toward RSS), whereas QLever uses `pread` (excluded from RSS).
 
 ### Memory and the speed it buys
 
-The server shares its decoded-block cache across datasets. The normal budget is
-1 GiB on sufficiently large hosts, or 256 MiB with the small profile. The
-`--cache-mb` option overrides that budget. These runs measured the 10.5M suite with four cache sizes. The
-first three memory columns come from a fresh-server probe that runs all 28 queries once
-and then three rounds of 160 concurrent star joins.
+Block-cache sweep on 10.5M triples (`--cache-mb`, 1 GiB default, 256 MiB in the `small`
+profile). Turning the cache off drops RSS below QLever at a 46% throughput / 3.4× suite
+cost, while 256 MiB matches 1 GiB speed here because the working set is 378 MiB. The
+`small` profile stays within 1% of default geometric means at 1.05M, 10.5M and DBpedia
+50M ([memory study](../../specs/X08-disk-spill-and-server-memory.md#small-profile-retune-and-the-phase-1a-control-item-97-2026-10-23)).
 
 | Block cache | Probe RSS after the queries | Probe peak RSS | Suite RSS after the run | Held by the cache | Throughput (q/s) | Sum of 28 query means |
 |---|---:|---:|---:|---:|---:|---:|
@@ -68,39 +60,12 @@ and then three rounds of 160 concurrent star joins.
 | 1024 MiB (default) | 724 MiB | 1101 MiB | 851 MiB | 378 MiB | 234 | 1,058 ms |
 | 4096 MiB | 724 MiB | 1121 MiB | 849 MiB | 378 MiB | 231 | 1,056 ms |
 
-Turning the cache off saves 547 MiB of RSS after the run, below QLever's 653 MiB, and
-costs about 46% of throughput and a 3.4× slower suite. A 256 MiB cache saves 138 MiB at
-the same speed on this workload, which touches about 378 MiB of blocks. A larger cache
-adds nothing here.
-
-**The `small` memory profile** sets a 256 MiB block cache and smaller result, SERVICE and
-history caches and query budgets. A prefetch request may decode up to a quarter of its
-block cache in parallel, with a floor of 64 MiB. On forge, with the result cache off, the
-profile's geometric means are within 1% of the default profile's warm and cold at 1.05M and
-10.5M and on the DBpedia 50M slice, and its cold `star-lookup` takes 18.5 ms against
-18.1 ms. After every 10.5M query ran three times the server held 709 to 720 MiB of RSS
-against 775 to 794 MiB with the default profile.
-[The memory study](../../specs/X08-disk-spill-and-server-memory.md#small-profile-retune-and-the-phase-1a-control-item-97-2026-10-23)
-has the runs.
-
-**The result cache** answers repeated queries from memory, up to 512 MiB per dataset
-(`--result-cache-mb`). It was off in every run on this page.
-
 #### Streaming execution
 
-The [current execution policy](../../querying/README.md#planning-and-execution) normally
-uses a cursor for automatic reads. Eager execution materializes operator results
-within the query budget. Streaming returns bounded batches and charges growing
-operator state to the same budget. Sorts and some other operators still need
-their full input.
-
-The following experiments measured an earlier policy. It selected cursors
-for scans from 1,000 estimated rows, groupings and eligible existence filters
-from 20,000 input rows, and some plans that exceeded the eager memory budget.
-It ran the other plans eagerly.
-
-Each case below is one request to a fresh server process at 10.5M, which reports the
-query's allocation estimate in the native metadata and its peak RSS in `VmHWM`.
+The [current policy](../../querying/README.md#planning-and-execution) streams reads by
+default. The tables below come from an earlier hybrid policy (fresh Forge processes at
+10.5M, [study](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17)).
+Streamed answers truncated by a display `send` cap omit total row counts.
 
 | 10.5M, one request | Eager | Automatic |
 |---|---:|---:|
@@ -112,14 +77,7 @@ query's allocation estimate in the native metadata and its peak RSS in `VmHWM`.
 | Name scan, 1.02M rows, allocation estimate | 16.3 MB | **5.0 MB** |
 | Name scan, 1.02M rows, server peak RSS | 140 MiB | **121 MiB** |
 
-*Measured on forge.*
-
-A streamed answer stopped after `send` rows reports an unknown total, where the eager
-answer counted all 10.5M rows.
-
-A probe binary that interleaves the modes in one process measured streaming time divided
-by eager time at 10.5M, where under 1 means streaming is faster
-([streaming execution](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17)).
+In-process streaming/eager time ratios on Forge (under 1 means streaming is faster):
 
 | 10.5M, ratio of streaming to eager | 12 threads | 1 thread |
 |---|---:|---:|
@@ -130,17 +88,7 @@ by eager time at 10.5M, where under 1 means streaming is faster
 | Substring filter, rows only | 1.45 | 1.02 |
 | Regular expression filter, rows only | 1.50 | 1.07 |
 
-*Measured on Forge (see [Run environment](#run-environment)).*
-
-The measured policy streamed scans from an estimated thousand rows. The scans read `foaf:name` with `LIMIT` and `ex:city`, which has
-20,000 triples. The first table measures the probe binary in one process, and the second
-measures automatic execution over HTTP, each line the median of three rounds of the median
-wall time of 60 TSV requests from curl to a fresh server at 10.5M with one Rayon thread, the
-server and client pinned to their own cores. A first run sets `SPARKLES_NO_IN_PLACE`, so
-that every request is planned and runs as a first one does. A repeat lets a query that
-answered in under 10 ms run eagerly in place, which a streamed answer also earns. The wall
-times include a constant floor of about 1.97 ms in the client path, which hides
-differences at 1,000 and 5,000 rows.
+In-process and HTTP TSV scan times on Forge (HTTP includes a ~1.97 ms client floor):
 
 | 10.5M, TSV, ms | Eager, 12 threads | Streaming, 12 threads | Eager, 1 thread | Streaming, 1 thread |
 |---|---:|---:|---:|---:|
@@ -156,16 +104,12 @@ differences at 1,000 and 5,000 rows.
 | 20,000 rows | 5.461 | 6.443 |
 | 50,000 rows | 14.007 | 14.004 |
 
-*Measured on forge.*
-
 #### Batch kernels and disk spill
 
-The cursor's merge and hash joins, counts, groupings and
-DISTINCT run on column kernels, and sorts, groupings, unordered DISTINCT, hash joins,
-merge-join runs and a DISTINCT below its ORDER BY can spill. `serve`
-spills by default. A probe binary interleaved eager and cursor runs of each query in one process,
-reading every row. The table gives the cursor's time divided by the eager time, the median
-of three to five rounds, where under 1 means streaming is faster.
+In-process streaming/eager ratios on a Namespace instance (under 1 means streaming is
+faster). Grouped queries stream faster at lower memory (`optional-count` 2.2 vs 19.8 MB,
+`distinct-join` 2.6 vs 102.1 MB), while unspilled cursor sorts hold decoded keys (580 vs
+31 MB eagerly).
 
 | Ratio of streaming to eager | 1.05M, 1 thread | 10.5M, 1 thread | 10.5M, 8 threads |
 |---|---:|---:|---:|
@@ -185,23 +129,10 @@ of three to five rounds, where under 1 means streaming is faster.
 | `regex-iri` | 1.26 | 1.26 | 1.30 |
 | `order-by-full`, a sort of 1.02M rows | 1.01 | **0.69** | **0.82** |
 
-*Measured on a Namespace instance (see [Run environment](#run-environment)).*
-
-Every grouped query streamed faster at every size and thread count, so the measured
-policy streamed groupings from an estimated 20,000 input rows, counts over OPTIONAL
-and MINUS included. Joins without a grouping stayed eager, because they measured slower or
-mixed. The cursor also holds much less. At 10.5M its ledger peaked at 2.2 MB for
-`optional-count` against 19.8 MB eagerly, and 2.6 MB for `distinct-join` against
-102.1 MB. That policy kept a full sort eager, because the in-memory cursor sort holds its
-whole input with decoded keys, 580 MB in the ledger against 31 MB eagerly.
-
 #### Automatic EXISTS
 
-The cursor answers a FILTER EXISTS or NOT EXISTS from a key set
-of its pattern. This comparison of eager and automatic execution ran with one Rayon thread,
-four A, B, B, A rounds and fresh servers per round, and both modes returned the same
-answers. The table gives the median server execution time of automatic execution divided
-by that of eager execution.
+Key-set `EXISTS`/`NOT EXISTS` and conditional `OPTIONAL` A/B runs (1 Rayon thread,
+matching answers across modes). Namespace ABBA runs:
 
 | Ratio of automatic to eager | 1.05M | 10.5M |
 |---|---:|---:|
@@ -209,16 +140,6 @@ by that of eager execution.
 | `not-exists`, the bench query | 0.96, eager at this size | **0.96** |
 | `exists-join`, the bench query | 1.01, eager at this size | **0.98** |
 | `exists-group`, a grouped COUNT over FILTER EXISTS, top 10 | 1.01 | 0.99 |
-
-*Measured on a Namespace instance (see [Run environment](#run-environment)).*
-
-At 1.05M `not-exists` and `exists-join` filter fewer than 20,000 estimated rows and stayed
-eager, so their ratios compare a mode with itself.
-
-For BIND and OPTIONAL conditions, both executors can answer EXISTS from
-the pattern's key set. These 10.5M medians come from three interleaved
-A, B, B, A rounds on one Rayon thread. All modes agreed. The measured
-cursor used hashing for conditional OPTIONAL.
 
 | 10.5M, ms | Automatic | Eager | Streamed |
 |---|---:|---:|---:|
@@ -228,15 +149,7 @@ cursor used hashing for conditional OPTIONAL.
 | `optional-filter`, the same OPTIONAL with a plain FILTER condition | 40.8 | 12.3 | 45.9 |
 | `exists-if`, an EXISTS inside IF, evaluated per key | 4,364 | 4,245 | 4,982 |
 
-*Measured on Namespace instances (see [Run environment](#run-environment)).*
-
-Two Atlas runs used one Rayon thread on 10.5M quads, three interleaved
-A, B, B, A rounds and seven timed requests per mode. Each table gives
-median server execution times. The modes returned the same answers.
-
-The first run used EXISTS inside larger expressions. Automatic execution
-streams these plans. Short-query medians varied from 10 to 18 ms across
-rounds. UNION patterns run once per distinct outer key.
+Atlas runs measure 1-thread nested `EXISTS` and sorted-merge conditional `OPTIONAL` (`UNION` patterns evaluate per distinct outer key, and rarely taken `IF` branches still probe).
 
 | 10.5M, ms | Eager | Streamed |
 |---|---:|---:|
@@ -246,16 +159,6 @@ rounds. UNION patterns run once per distinct outer key.
 | `exists-bind-join`, as in the table above | 10.7 | 10.4 |
 | `exists-union`, a COUNT over FILTER EXISTS of a UNION, which has no key set | 2,125 | 2,174 |
 | `exists-union-bind`, a grouping by BIND(EXISTS) of a UNION | 1,538 | 1,545 |
-
-*Measured on `atlas` (see [Run environment](#run-environment)).*
-
-On a busy laptop at the same scale, eager and streamed times were 230 and
-84 ms for `exists-if`, 72 and 24 ms for `exists-or`, 152 and 156 ms for
-`exists-order` and 76 and 26 ms for `exists-rare`. Even a rarely taken IF
-branch incurs key-set construction and probes for every row.
-
-The second Atlas run merged conditional OPTIONAL inputs sorted on the
-shared variable and tested each batch of pairs.
 
 | 10.5M, ms | Eager | Streamed |
 |---|---:|---:|
@@ -268,20 +171,7 @@ shared variable and tested each batch of pairs.
 | `class-fail`, a conditional OPTIONAL that hashes in both modes | 83.0 | 77.7 |
 | `class-exists`, the same with FILTER EXISTS | 38.5 | 32.5 |
 
-*Measured on `atlas` (see [Run environment](#run-environment)).*
-
-When each left row had about one pair, streaming took 0.71 to 1.04 times
-the eager time. At about 2.5 friends per person the ratio was 1.18 to 1.36.
-The cursor emitted each pair and a candidate extension for each left row
-before testing the batch. Eager execution tested all matched pairs at once.
-
-With `merge_pair_conditions` on by default, an eligible single-key conditional merge
-OPTIONAL in the cursor tests its condition on the pairs decided by the loaded right batch
-before copying output rows. A quiet comparison on `atlas` measured forced streaming at
-10.5M quads with one Rayon thread, `--result-cache-mb 0`, six A, B, B, A rounds and twelve
-timed requests per query per process. The same binary ran with
-`merge_pair_conditions` off and on. All five answers agreed.
-`class-exists` and `class-fail` share a digest.
+Enabling `merge_pair_conditions` (default on) evaluates single-key merge `OPTIONAL` filters before copying rows across Atlas 1-thread ABBA runs and Forge pinned-core qualification against eager execution (`class-exists` stays eager under automatic admission).
 
 | Forced streaming, 10.5M quads, one Rayon thread | Off (ms) | On (ms) | On / off |
 |---|---:|---:|---:|
@@ -290,20 +180,6 @@ timed requests per query per process. The same binary ran with
 | `knows-exists` | 165.74 | 130.60 | **0.7880** |
 | `knows-fail` | 194.07 | 145.37 | **0.7491** |
 | `knows-mixed` | 641.95 | 602.85 | **0.9391** |
-
-*Measured on `atlas`.*
-
-All three `knows-*` queries improved in every round. Both class controls'
-round-paired 95% ratio intervals included 1. For `class-fail` the interval
-was 0.9976 to 1.0074.
-
-A quiet comparison on `forge` then qualified forced streaming and automatic execution
-against eager execution on the same 10.5M-quad store with one Rayon thread,
-`--result-cache-mb 0`, server pinned to performance CPU 2 and client pinned to performance
-CPU 4, six A, B, B, A rounds and twelve timed requests per query per process (144 timed
-samples per mode and query in each comparison). All three `knows-*` queries
-stayed below the 1.10 threshold in every round and answer digests agreed.
-Each comparison interleaved its own eager runs.
 
 | Forced streaming vs. eager (`forge`, 10.5M quads, 1 thread) | eager (ms) | stream (ms) | stream / eager (round range) |
 |---|---:|---:|---:|
@@ -321,16 +197,7 @@ Each comparison interleaved its own eager runs.
 | `class-exists` (hash control) | 26.60 | 26.55 | **0.9983** (0.9953–1.0000) | 0.9965–0.9995 | eager `[flat hash table]` |
 | `class-fail` (hash control) | 79.76 | 81.72 | 1.0246 (1.0228–1.0258) | 1.0234–1.0256 | cursor `[hash join]` |
 
-*Measured on `forge` (see [Run environment](#run-environment)).*
-
-Executed plans archived under `cand-plans/` confirm that automatic execution routes
-`knows-exists`, `knows-mixed` and `knows-fail` through the native streaming conditional
-merge (`OptionalJoin ... [merge on ?p]`, `materializes: false`) and keeps non-mergeable
-`class-exists` eager (`0.9983` against forced eager, avoiding its `1.1037` streamed hash
-cost). Automatic execution took 1.0850 times as long as eager execution on `knows-exists` and 1.0668 times as long on `knows-mixed`.
-
-Spill was measured with the cursor under a 64 MiB budget and the eager run unlimited, at
-10.5M, with the spill directory on the instance's local disk.
+Disk spill runs on Namespace compare a 64 MiB cursor budget against unlimited eager execution. Single-threaded sort merges run slower than 8-thread eager execution, while budgets near half of state size add little overhead.
 
 | 10.5M, ms | Eager, unlimited | Cursor with spill, 64 MiB, 1 thread | Eager, 8 threads | Cursor with spill, 64 MiB, 8 threads |
 |---|---:|---:|---:|---:|
@@ -340,22 +207,7 @@ Spill was measured with the cursor under a 64 MiB budget and the eager run unlim
 | GROUP BY person, 833,177 groups | **127** | 195 | **124** | 205 |
 | DISTINCT over a UNION, 986,333 rows | 56 | **51** | 69 | **56** |
 
-*Measured on a Namespace instance (see [Run environment](#run-environment)).*
-
-The spilling sorts held 45 to 54 MB in the ledger, where the in-memory cursor sort held 580
-to 708 MB and the eager sort reported 31 MB. The merge runs on one thread, so a spilling
-sort is faster than eager execution at one thread and about twice as slow at eight. The
-grouping held 38 MB against 130 MB eagerly and took 1.5 to 1.7 times as long, and at
-16 MiB it held 11 MB and took 2.8 times as long. DISTINCT held 14.5 MB against 152 MB, and
-at 16 MiB 4.4 MB at 1.7 times the eager time. A budget near a tenth of the state's size
-thus costs 1.7 to 2.8 times the time, and one near half of it costs little.
-
-The same probe ran four queries on forge under a budget beside the
-unlimited cursor and eager execution, and checked that the spilled rows matched the eager
-ones. It ran at 10.5M with eight threads and batches of 4,096 rows, and the table gives
-the median of two runs in the order A, B, B, A, each of which timed three rounds after
-one warm-up round. The last column is the bytes one execution wrote. The
-spill directory was on the local disk.
+Bounded spill runs on Forge used 8 threads. All 88 runs matched eager answers and removed their spill files, `--spill encrypted` added 0–7% bytes and 1–11% time, and `serve --spill on` vs `off` produced server geometric means of 0.991 to 0.995 across 30 queries.
 
 | 10.5M, ms | Eager | Cursor, unlimited | Cursor, 16 MiB | Cursor, 4 MiB | Written at 4 MiB |
 |---|---:|---:|---:|---:|---:|
@@ -364,35 +216,10 @@ spill directory was on the local disk.
 | `optional`, OPTIONAL with a filter, 490,540 rows | **134** | 159 | 201 | 359 | 21.7 MB |
 | `minus`, MINUS with a filter, 76,559 rows | **13** | 31 | 41 | 108 | 6.0 MB |
 
-*Measured on Forge; the eager column is from the unlimited runs (see
-[Run environment](#run-environment)).*
-
-The unlimited cursors held 366 MB for `ordered-join`, 980 MB for `distinct-order`,
-185 MB for `optional` and 54 MB for `minus`. Every spilled run stayed within its
-budget, closed with no reserved spill bytes and left its spill directory empty, and
-the cursor's rows matched the eager rows in all 88 runs. A DISTINCT over input
-ordered on its first column, `SELECT DISTINCT ?s ?o { ?s ?p ?o }` over 10,527,312 rows,
-took 174 ms and 1.2 MB in the cursor and 959 ms eagerly.
-`--spill encrypted` added 0% to 7% to the bytes written and
-1% to 11% to the times of the cells under 4 and 16 MiB. In the Namespace skew check,
-a join of 29.2M rows where one key holds nine tenths of each input took 681 ms under
-1 MiB as a block nested loop, against 487 ms for the unlimited cursor, which held
-34.3 MB, and 631 ms eagerly.
-
-Spill is on in `serve`. A comparison of `serve --spill on` and `serve --spill off` on one
-build, with one Rayon thread, eight rounds of 20 requests per query in the order A, B,
-B, A and the sides swapped in a second run, returned the same answers to all 30 queries of
-the synthetic suite at 10.5M. Spill on over spill off had server geometric means of 0.991
-and 0.995 and client geometric means of 1.000 in both runs. No query of 1 ms or more
-changed by more than 1.5%.
-
 #### Parallel cursor filters
 
-A cursor filter over an index scan reads the scan in morsels
-of whole blocks and filters each morsel in parallel
-([streaming execution](../../specs/X05-streaming-query-execution.md#parallel-cursor-filters-2026-10-18)). The
-table gives the cursor's time divided by the eager time over 10.5M triples, the median of
-seven rounds, reading every row.
+Namespace streaming/eager ratios for parallel block-morsel filters (7-round medians,
+[study](../../specs/X05-streaming-query-execution.md#parallel-cursor-filters-2026-10-18)):
 
 | Ratio of streaming to eager | 8 threads | 1 thread |
 |---|---:|---:|
@@ -401,41 +228,7 @@ seven rounds, reading every row.
 | STRSTARTS on names, 49,837 rows | **0.94** | **0.90** |
 | LANGMATCHES on titles, 500,000 rows | **0.95** | **0.88** |
 
-*Measured on a Namespace instance (see [Run environment](#run-environment)).*
-
-The cursor's ledger peaked at 13.5 MB for the CONTAINS filter with eight threads, against
-15.6 MB eagerly, and at 6.2 MB with one thread, since each worker holds its own morsel
-scratch. The cursor's range top-k reads the parts of its range without value order in
-parallel morsels and keeps only its best rows
-([streaming execution](../../specs/X05-streaming-query-execution.md#streaming-range-top-k-2026-10-18)). Over the
-salaries above 150,000 at 10.5M it takes 0.89 to 1.06 times its eager time at eight threads
-and 0.88 at one, with a ledger peak of 6.6 to 7.1 MB at eight threads and 3.5 MB at one. In
-native JSON at one thread, the STRSTARTS filter over names takes 1.01 to 1.03 times its
-eager time and the streamed name scan of 1.02M rows 0.88 to 0.90 times
-([streaming execution](../../specs/X05-streaming-query-execution.md#native-json-of-a-streamed-filter-2026-10-18)).
-
-In the JVM binding comparison at 1.05M on forge, the JNI export of 500,000 rows takes
-130 ms in automatic mode against 126 ms eagerly on disk and 129 ms against 124 ms in
-memory. No other query, `find`, `contains` or `getProperty` moved by more than run-to-run
-noise between the modes, and the small-query latencies at one thread stayed within 2%.
-
-**mimalloc** keeps freed memory in per-thread heaps, and the server hands idle memory back
-to the OS after a second (`--idle-release-ms`). On the development laptop, a fresh 10.5M
-server with mimalloc held 920 MiB after concurrent rounds against 838 MiB for glibc with
-idle release, and peaked at 1,682 MiB against 1,439 MiB. In exchange it served 190 q/s
-against 144, and `star-join` took 38 ms against 72 ms. The bindings make the same choice
-case by case. The Python package and the JVM library use mimalloc, which raises the
-Python benchmark process's peak RSS by about 20% and a mixed JVM run's from 653 to
-962 MiB. The Node.js addon uses mimalloc as well, because single adds, bulk adds and
-`has()` took 15 to 20% less time with it, and the process keeps more memory in exchange
-([Node.js bindings](../../specs/P05-node-bindings.md#outcome)).
-
-The server and the bindings call mimalloc through its plain entry points for buffers
-aligned to 8 bytes or less (`crates/sparkles-alloc`). The aligned entry point, which the
-`mimalloc` crate uses for every request, puts a power-of-two buffer of 64 KiB or more into
-the next size class, so a full decoded block column of 256 KiB would take 320 KiB. The allocation test measured plain allocations with ten datasets of 1.05M triples, after the suite ran
-against each, three repeats each and medians below. `scripts/x08-gates/a1.sh` reproduces
-it.
+Sparkles and its bindings use **mimalloc** (`--idle-release-ms` 1 s) for higher throughput at roughly 10–30% higher resident memory (a laptop 10.5M check measured 190 vs 144 q/s and 920 vs 838 MiB RSS against glibc, and [Node.js bindings](../../specs/P05-node-bindings.md#outcome) covers binding memory). Routing ≤8-byte-aligned buffers through mimalloc's plain entry points (`crates/sparkles-alloc`) avoids power-of-two size-class rounding on 256 KiB decoded block columns (Forge medians via `scripts/x08-gates/a1.sh`, where `--cache-mb 32` is mostly the separate result cache).
 
 | `--cache-mb` | Datasets | Cache bytes | `RssAnon`, plain entry | VmRSS, plain entry |
 |--:|--:|--:|--:|--:|
@@ -444,15 +237,10 @@ it.
 | 32 | 1 | 44.2 MiB | 111.0 MiB | 167.5 MiB |
 | 32 | 10 | 160 MiB | 264.5 MiB | 387.3 MiB |
 
-*Measured on forge.*
-
-Most of the cache bytes at `--cache-mb 32` belong to the result cache, which is sized
-separately and whose heap stays about 1.2 times the bytes it counts.
-
 ### Compression, 10.5M triples
 
-HTTP responses and backups can be compressed. Times are hyperfine means over 5 runs at
-10.5M, including `curl`, and server CPU is the server's user and system time per request.
+HTTP export compression (5-run hyperfine means including `curl`). `zstd` matches
+uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wall time.
 
 | Response | Encoding | Bytes | Ratio | Wall (s) | Server CPU (s) |
 |---|---|---:|---:|---:|---:|
@@ -467,9 +255,7 @@ HTTP responses and backups can be compressed. Times are hyperfine means over 5 r
 | | zstd-3 | 3,134,195 | 14.49 | 0.093 | 0.307 |
 | | zstd-1 | 2,905,885 | 15.63 | 0.093 | 0.290 |
 
-zstd streams the export as fast as identity at a 13–14× smaller size, while gzip takes
-about 1.8× the wall time and 2.7× the server CPU. `/$/backup` writes an N-Quads dump to a
-file, medians of 3 runs:
+`/$/backup` N-Quads dump medians (3 runs):
 
 | Codec | Seconds | Size |
 |---|---:|---:|

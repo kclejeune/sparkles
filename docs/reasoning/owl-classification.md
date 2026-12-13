@@ -91,6 +91,8 @@ bytes, up to 4,194,304, when that increases the allowance. Root-derivation and
 clause-queue guards bound the extension. An explicit `Limits::dl_work` takes
 precedence. Every allocation still needs memory admission.
 
+The diagram below summarizes how classification progresses across Tiers E, H and D and falls back through Horn and datatype bounds when budgets are reached.
+
 ![OWL 2 classification flow across Tier E (OWL 2 EL), Tier H (Horn-SHIQ), and Tier D (Disjunctive, Counting, Rooted), with budget-gate fallbacks into Horn bounds and datatype bounds certification producing complete or partial taxonomies](../images/owl-classification-tiers.svg)
 
 ### Completeness, partial results, and benchmarks
@@ -106,10 +108,9 @@ excluded axioms before treating the result as complete for the input.
   took 77 ms for GO and 393 ms for ChEBI lite. ELK took 579 ms and 2,591 ms.
 * On `atlas`, [47 ORE Horn files](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
   gave geometric mean speedups over Konclude of 11.5× at one thread and 12.0× at four.
-* The [ORE 2015 DL coverage study](../benchmarks/el-classification/RESULTS.md#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set)
-  recorded 345 complete results, 38 partial results and one timeout across 384 inputs.
-  The separate [reference comparison](../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)
-  found agreement with Konclude on 249 completed inputs and with HermiT on 236.
+* In [targeted classification checks](../benchmarks/el-classification/RESULTS.md#classification-coverage),
+  MONDO completed twice with the same 47 unsatisfiable classes. Two ORE inputs
+  returned partial taxonomies despite successful process exits.
 
 Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory.
 
@@ -151,11 +152,15 @@ Persistent datasets and branches save kept slots in checksummed `SPKCLSF` v1 fil
 
 OWL 2 EL DL Query expressions saturate incrementally against the matching kept taxonomy; expressions outside EL fall back to demand OWL 2 RL over an in-memory copy unless `elOnly` is set. With `--reasoner ELK`, ROBOT outputs match ROBOT 1.9.11 axiom for axiom on GO and ChEBI lite ([ROBOT comparison](../benchmarks/el-classification/RESULTS.md#robot)), and `--reasoner hermit|jfact` enables strict completeness by default.
 
+The following single-process pipeline classifies `go.owl`, materializes `BFO:0000050` restrictions, and writes the reduced ontology to `y.owl`.
+
 ```sh
 sparkles ontology reason --input go.owl \
-  materialize --term BFO:000050 \
+  materialize --term BFO:0000050 \
   reduce --output y.owl
 ```
+
+In the web UI, the **DL Query** tab evaluates Manchester class expressions directly beside the selected class frame.
 
 ![DL Query tab answering a Manchester class expression beside the Professor frame](../images/ontology-dl-query.png)
 

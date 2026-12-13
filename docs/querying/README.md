@@ -51,6 +51,8 @@ When an argument to `MIN`, `MAX`, `AVG`, or `GROUP_CONCAT` evaluates to an error
 | `sparkles` | Bound values decide result. | Unbound. | Uses lexical form. |
 | `spec` | `MIN` unbound; bound values decide `MAX`. | Returns `0`. | Unbound. |
 
+Suppose a person has two children and only one has a recorded age of 12. The `jena` mode leaves `?oldest` unbound. Both `sparkles` and `spec` return 12.
+
 ```sparql
 SELECT ?person (MAX(?age) AS ?oldest)
 WHERE { ?person :child ?c . OPTIONAL { ?c :age ?age } }
@@ -74,6 +76,8 @@ ARQ syntax extensions are enabled by default and verified against Apache Jena 6.
 
 `SERVICE` and `SERVICE SILENT` follow the server outbound network policy, enforcing public-only defaults on `sparkles serve`, host allowlists, DNS pinning, validated redirects, timeouts, and size caps ([USAGE.md](../USAGE.md#outbound-requests-service-and-load)). Jena's service enhancer prefixes work on `SERVICE` clauses ([API.md](../API.md#service-options-loop-bulk-and-cache), [service enhancer](../specs/G10-service-enhancer.md)): `loop:` runs per solution, `bulk+n:` batches remote calls with single-row retry, `cache:` stores caller-partitioned slices on disk with TTL expiry, `parallel+n:` bounds concurrency, `se:cacheLs`/`se:cacheRm` manage entries, and `urn:x-arq:self` queries the local dataset.
 
+This query sends up to 50 product bindings per request to the remote endpoint and caches the returned labels for the caller.
+
 ```sparql
 SELECT ?item ?label
 WHERE {
@@ -84,7 +88,7 @@ WHERE {
 
 ### Planning and execution
 
-The planner combines persisted subject and bidirectional node characteristic sets, key probes, and algebraic rewrites—single-row constant binding, small-BGP and `VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE` and text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, and block-prefix literal comparisons—to prune intermediate rows ([OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
+The planner combines persisted subject and bidirectional node characteristic sets, key probes, and algebraic rewrites to prune intermediate rows. Those rewrites cover single-row constant binding, small-BGP and `VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE` and text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, and block-prefix literal comparisons ([OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
 
 Automatic execution normally uses a cursor regardless of estimated row count.
 Initial bindings select eager execution in automatic mode. Without an explicit
@@ -111,6 +115,8 @@ Eager and streaming modes share join, grouping, and columnar wire-serialization 
 
 In both modes, a merge OPTIONAL tests its condition on chunks of matched pairs. It
 keeps a left row with unbound right variables when none of its pairs pass.
+
+In the web UI, the **Facets** tab inspects value distributions from the executed query and inserts filters back into the query text.
 
 ![Query page Facets tab brushing join years to insert a triple pattern and FILTER](../images/query-facets.png)
 

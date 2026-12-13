@@ -7241,6 +7241,8 @@ instants pass.
 
 ### Restore
 
+Send a `RestoreRequest` to `POST /$/backups/{ds}/{repo}/{backup}/restore` to create a dataset or replace an existing one.
+
 ```ts
 type RestoreRequest = {
   target?: string;          // the dataset to create (default: {ds}), or to replace
@@ -7290,6 +7292,8 @@ restored one into it. While the in-memory source is still running, it holds the 
 id, so `identity: "auto"` gives the restored copy a new id with `forkedFrom`.
 
 ### Backup types
+
+The repository, policy and backup APIs use these types for configuration and status reports.
 
 ```ts
 type RepositoryConfig = {
@@ -12674,6 +12678,8 @@ nothing and answers `403 {"error":"write access to the triple <s> <p> <o> requir
 * Dry runs are refused like the writes they preview.
 
 #### Limits
+
+Configure triple-protection evaluation caps in `auth.toml`.
 
 ```toml
 [protection_limits]

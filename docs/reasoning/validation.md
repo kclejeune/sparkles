@@ -16,7 +16,7 @@ SHACL 1.2 support covers `sh:targetWhere`, list constraints (`sh:memberShape`, `
 
 ## SHACL rules
 
-The `shacl-af` profile materializes SHACL Advanced Features (`sh:TripleRule` and `sh:SPARQLRule`, passing TopBraid's rule tests) alongside `spin:rule` queries ([API.md](../API.md#input-graphs-and-imports)).
+The `shacl-af` profile materializes SHACL Advanced Features (`sh:TripleRule` and `sh:SPARQLRule`, passing TopBraid's rule tests) alongside `spin:rule` queries ([API.md](../API.md#input-graphs-and-imports)). For example, this command runs one pass of the rules stored in `urn:x:shapes`.
 
 ```sh
 sparkles infer run --loc ./data/org --profile 'shacl-af?shapes=urn:x:shapes&mode=one-pass'
@@ -33,6 +33,8 @@ The default `shex` feature enables [ShEx 2.2 validation](../specs/G02-shex/SPEC.
 ## Write-time validation
 
 SHACL and ShEx write guards validate the candidate state a write would commit. Configure local databases with `sparkles settings validation status|set|disable` ([local CLI examples](../USAGE.md#managing-the-write-time-guard)) or configure server guards via [the validation API](../API.md#write-time-validation) and `serve --validate`. Both guards may run together, each carrying its own mode and baseline while preserving configuration order in combined reports.
+
+The flow below shows how a guard checks candidate writes through localization, baseline comparison and mode enforcement.
 
 ```mermaid
 flowchart TD

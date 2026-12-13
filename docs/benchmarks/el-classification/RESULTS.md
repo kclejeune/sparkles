@@ -4,67 +4,61 @@ description: Published OWL 2 EL and DL classification results comparing Sparkles
 
 # OWL 2 EL and native DL classification results
 
-This [manual report](../README.md#evidence-and-generated-reports) includes
-working measurements where noted. The [methodology](README.md) describes
-the checks. [Run environment and provenance](#run-environment-and-provenance)
-identifies hosts, builds and input digests. Switches reflect the recorded
-builds. The current classifier selects its tier and bounded attempts from
-the input.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Run environment and provenance](#run-environment-and-provenance)
 
 ## Result index
 
-- [Reference agreement](#agreement), [ELK](#against-elk), [ROBOT](#robot) and [other reasoners](#reference-reasoners)
+- [Classification coverage](#classification-coverage), [reference agreement](#agreement), [ELK](#against-elk), [ROBOT](#robot) and [other reasoners](#reference-reasoners)
 - [ORE 2015 DL parity](#ore-2015-dl-held-out-and-final-set), [Horn bounds](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) and [Horn rules against Konclude](#the-horn-rules-with-individuals-against-konclude)
 - [Incremental DL](#incremental-native-dl-classification), [incremental EL](#incremental-classification-against-elk) and [reload](#kept-classification-reload)
 - [Rooted classification](#rooted-classification-by-default), [counting](#counting-by-default-on-ore-2015-dl-development-files) and [object keys](#object-key-encoding-per-key)
 
 ## Checked finite models on the rooted wine ablations
 
-On `wally`, the release `el_classify` example ran with a work limit of
-524,288 on two ablated wine ontologies. One and four threads with cautious
-and eager expansion produced the same taxonomy bytes and certificate counts.
-The search reached its allowance in every configuration. The ordinary classifier
-then returned its partial taxonomy and reported consistency as unknown.
+On `wally` (work limit 524,288, 1 and 4 threads, cautious and eager), both ablated wine
+ontologies hit the search bound and returned partial taxonomies with unknown consistency,
+agreeing with HermiT and Konclude on signature, equivalence nodes and unsatisfiable classes
+while missing 72 transitive subclass pairs each ([details](../../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)).
 
 | Ablated input | Checked models | Excluded axioms | Missing direct edges | Extra direct edges |
 |---|---:|---:|---:|---:|
 | `ore_ont_9890` | 5 | 87 | 25 | 11 |
 | `ore_ont_13545` | 16 | 61 | 25 | 11 |
 
-HermiT 1.4.5.519 and Konclude 0.7.0-1138 independently produced the same
-reference taxonomy for each input. Reference and native taxonomies agree on
-signature, equivalence nodes and unsatisfiable classes. Each partial taxonomy
-misses 72 subclass pairs after transitive closure. The release executable had
-SHA-256 `92f546cfaaf4b1e2ff4715d697fc491ff4257d66a16bc28119e58e41f3af5e7a`.
-The ablated input digests were `5ba013ac17cf83868fcf5efcd214aa71b359a3a0012de3d8f10b6a9c1f2ab349`
-for `9890` and `7347c22705ae9d5e8254d84d005ceaa59512f36ef7e26d37442b8cc7df5e3a28`
-for `13545`.
+## Classification coverage
 
-The [finite-model checks](../../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)
-identify the unresolved queries.
+The [Atlas checks](runs/2026-12-13-coverage/atlas.json) used the same four-thread
+classifier from `fe929d19` with a 180-second limit per input. For each reported
+match, the taxonomy was byte-identical to a Sparkles result checked against
+the named reference. Classification checks the class hierarchy. It does not
+test query answers or materialization.
+
+| Input | Sparkles result | Reference agreement |
+|---|---|---|
+| ChEBI | Complete, 238,370 classes | ELK and Konclude agreed. |
+| OWL2Bench QL and RL, one and five universities each | All four complete | Konclude agreed on all four. HermiT agreed on both QL inputs and RL at one university. |
+| `ore_ont_205` | Complete, 5,496 classes | HermiT and Konclude agreed on the hierarchy and equivalent classes. |
+| MONDO | Both runs complete, 63,607 classes and 47 unsatisfiable classes | Both runs produced identical taxonomies. No complete independent reference was available. |
+| OWL2Bench DL, one and five universities | Both partial, with 19 excluded axioms each | Neither run established consistency for the full input. |
+| `ore_ont_1194` and `ore_ont_15687` | Both partial | Both processes exited successfully, but neither certified the full input. |
+
+The [384-file Forge sweep](runs/2026-12-13-coverage/forge.json) on `00ff1d292`
+recorded 369 complete classifications, 12 partial results, two timeouts and
+one error. It used corrected IRIs in two files. The sweep measured coverage.
+The reference checks below use different builds and input sets.
 
 ## ORE 2015 DL held-out and final set
 
-The sweep ran all 384 inputs from `ore2015_sample.zip` on a Boat worker
-with the release `el_classify` example, four threads and default settings.
-Both reference reasoners read the original functional-style
-files. Konclude used one worker, and the comparison transitively reduced
-its converted hierarchy. The strict check compares equivalence classes and
-the named-class hierarchy, counting any missing class as a difference.
-The sweep records consistency separately. Boat timings are approximate.
-A speed comparison would require a separate run on a quiet Intel host.
+The baseline on build `d8c62b212` covered 384 held-out and final ORE 2015 DL inputs on Boat (4 threads,
+default settings, strict taxonomy parity against Konclude and HermiT, zero soundness
+mismatches on complete results, [analysis](../../specs/F24-owl-classification/SPEC.md#outcome)).
+Both final parse rejects contain invalid IRIs. Boat timings are approximate.
 
 | Split | Inputs | Complete | Partial | Sparkles timeout | Parse rejected | Inconsistent | Konclude exact | HermiT exact | HermiT timeouts | HermiT errors |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Held-out | 197 | 126 | 70 | 1 | 0 | 3 | 126/126 | 120/120 | 4 | 2 |
 | Final | 187 | 123 | 62 | 0 | 2 | 4 | 123/123 | 116/116 | 3 | 4 |
 | Combined | 384 | 249 | 132 | 1 | 2 | 7 | 249/249 | 236/236 | 7 | 6 |
-
-The reference columns count comparisons on complete Sparkles results. There
-were zero soundness mismatches in those comparisons. Both final parse rejects
-contain invalid IRIs. Inconsistency is a separate status and can overlap
-partial coverage. The EL regression check returned complete results for
-298 ORE EL ontologies, GO and ChEBI lite.
 
 | Split | Stratum | Inputs | Parsable | Complete | Partial | Files with open classes | Open classes | Inconsistent | Konclude exact | HermiT exact |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -83,42 +77,24 @@ partial coverage. The EL regression check returned complete results for
 | Final | `el` | 34 | 34 | 34 | 0 | 0 | 0 | 0 | 34 | 33 |
 | Final | `horn` | 71 | 70 | 70 | 0 | 0 | 0 | 0 | 70 | 66 |
 
-The `dl-oiq` stratum accounts for 82 partial results and 749,314 open
-classes across the two splits. The `dl-q` stratum accounts for 34 partial
-results and 267,070 open classes. The counts sum open classes per input.
-Agreement applies only to complete results with a reference. Partial
-results identify omitted axioms or unresolved classes. The
-[classification analysis](../../specs/F24-owl-classification/SPEC.md#outcome)
-discusses the limits of this comparison.
+`dl-oiq` and `dl-q` account for 116 of the 132 partial results. Parity checks cover
+complete results with an available reference only.
 
 ## Horn bounds on the ORE 2015 DL held-out and final set
 
-The [Horn bounds](../../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
-can settle an ontology when a bounded Tier D run falls back. In a separate
-coverage sweep on `forge`, the release `el_classify` example ran the 384
-held-out and final inputs one at a time, using four threads, default
-settings and a 180-second limit per input.
+Adding [Horn bounds](../../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback),
+[guarded bounds](../../specs/F24-owl-classification/SPEC.md#guarded-upper-bounds) and
+[assigned picks](../../specs/F24-owl-classification/SPEC.md#assigned-picks) settles 78
+additional inputs on Forge (4 threads, 180 s limit, 904 s total on a shared host), with
+Tier D settling `ore_ont_1853` directly:
 
 | Configuration | Complete | Partial | Timeout | Settled by the bounds | With a module's rows | Inconsistent among them |
 |---|---:|---:|---:|---:|---:|---:|
 | Assigned picks and lemmas | 345 | 38 | 1 | 78 | 27 | 3 |
 
-With [guarded bounds](../../specs/F24-owl-classification/SPEC.md#guarded-upper-bounds)
-and [assigned picks](../../specs/F24-owl-classification/SPEC.md#assigned-picks),
-the sweep took 904 s. The 26 inputs whose bounds declined took 192 s in total.
-Other sweeps used `forge` between inputs, so these times describe this run only.
-Tier D settled `ore_ont_1853` directly.
-
-Konclude 0.7.0-1138 ran on `atlas` with one worker. The
-[first comparison](runs/2026-12-09-horn-bounds-konclude-atlas/record.json)
-covered 55 of the 78 inputs settled by the bounds and `ore_ont_1853`. It
-used a sanitized copy of `ore_ont_5753`. The
-[second comparison](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json)
-covered the other 23 inputs, 13 settled by guarded bounds and 10 by
-assigned picks. Both runs applied the strict taxonomy check to Konclude's
-reduced hierarchy. The realization check requires the same individuals
-and the same named types for each individual. These runs compare answers
-across hosts. Konclude shared `atlas` with other work in the first run.
+Strict Konclude parity on Atlas across the 79 newly settled inputs
+([first batch](runs/2026-12-09-horn-bounds-konclude-atlas/record.json),
+[second batch](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json)):
 
 | Check | Inputs | Agree |
 |---|---:|---:|
@@ -129,23 +105,16 @@ across hosts. Konclude shared `atlas` with other work in the first run.
 | Consistency, guarded and assigned bounds | 23 | 23 |
 | Named types of individuals, guarded and assigned bounds | 23 | 23 |
 
-The 55 settled inputs in the first run hold 327,439 classes and 124,284 individuals. Both reasoners find
-`ore_ont_12174` and `ore_ont_5753` inconsistent. On `ore_ont_10929` Konclude writes only
-`owl:Thing` for 1,817 individuals that have an asserted class. Sparkles answers every
-type Konclude gives and 3,633 more, of which 1,817 are asserted and 1,816 follow from an
-asserted class and an asserted property value through one definition. The converter of
-`konclude.py` rejects an input with anonymous individuals, so the realization of 31
-inputs was converted from Konclude's output alone, without the input's declarations.
-The 23 inputs of the second run hold 301,499 classes and 34,595 individuals with 263,102
-named types, and both reasoners find `ore_ont_13219` inconsistent. Konclude ends with a
-segmentation fault on `ore_ont_10860`, which stays partial and is not compared.
+The single realization difference is `ore_ont_10929`, where Konclude omits asserted and
+one-step defined types for 1,817 individuals that Sparkles reports. Konclude crashes with
+SIGSEGV on `ore_ont_10860` (uncompared), and 31 inputs with anonymous individuals converted
+Konclude's output without input declarations.
 
 ### Split upper bounds and the SRIQ(D) module tableau
 
-Split upper bounds, a synthetic `owl:Thing` individual for reflexive properties
-or self restrictions, and the SRIQ(D) module tableau settle seven modules.
-On `forge`, the release `el_classify` example classifies all seven inputs completely at four threads
-with cautious expansion within default memory.
+Seven additional modules classify completely on Forge (4 threads, cautious, byte-identical
+across 1/4 threads and cautious/eager, strict taxonomy and realization match with Konclude
+across 189,316 classes). Four other inputs exhausted the memory budget before bounds ran.
 
 | Input | Module axioms | Forge 4-thread cautious time |
 |---|---:|---:|
@@ -155,31 +124,16 @@ with cautious expansion within default memory.
 | `ore_ont_11695` | 43,592 to 43,991 | 13.5 s |
 | `ore_ont_13229`, `ore_ont_5162`, `ore_ont_9791` | 43,592 to 43,991 | 21.4 to 22.2 s |
 
-All seven inputs give byte-identical taxonomy and realization outputs across one and
-four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
-matches all seven strictly on consistency, reduced taxonomy across 189,316 classes with
-zero unentailed and zero missing direct edges, and individual realization.
-On four other inputs the Horn run exhausted its memory budget before
-the classifier could try the bounds.
-
 ## Constructs outside the datatype checker and named data values on the ORE 2015 DL set
 
-The [datatype bounds](../../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
-cover undefined datatypes, literals outside the OWL 2 datatype map and
-`pattern` facets. When minimum cardinality restrictions name the required
-values, the [datatype checker](../../specs/F24-owl-classification/SPEC.md#the-datatype-checker)
-can decide the problem without searching.
-On `forge` the release `el_classify` example classified the 384 held-out and final
-inputs at four threads with default settings and a 180-second limit, one input at a
-time. The [datatype run](runs/2026-12-09-shape-bounds-forge/record.json) used a shared host.
+[Datatype bounds](../../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
+and named-value checks settle undefined datatypes, non-OWL literals and `pattern` facets
+(shared Forge sweep, 4 threads, 180 s limit, SWRL rules excluded,
+[record](runs/2026-12-09-shape-bounds-forge/record.json)):
 
 | Build | Complete | Partial | Timeout | Sweep time |
 |---|---:|---:|---:|---:|
 | With the bounds and the named values | 328 | 56 | 0 | 642 s |
-
-The six cases below gave identical taxonomy and realization bytes on one
-and four threads under both expansion strategies. All four inputs that ran
-the bounds were settled by them.
 
 | Input | Time | How it is settled |
 |---|---:|---|
@@ -190,12 +144,8 @@ the bounds were settled by them.
 | `ore_ont_9600` | 0.02 s | Two bounds cover five patterns. |
 | `ore_ont_2669` | 0.25 s | Horn reasoning proves the lower bound inconsistent for one `rdfs:Literal` value. |
 
-This sweep excluded SWRL rules. `ore_ont_2669` is inconsistent even without
-its rules. For the comparison with rules, see [DL-safe SWRL rule evaluation](#dl-safe-swrl-rule-evaluation).
-
-Konclude 0.7.0-1138 classified and realized the inputs on `atlas` with one worker. It
-does not parse a document with a `DLSafeRule`, so `ore_ont_2669` and `ore_ont_2526`
-were given to it without their rules. The checks are those of the Horn bounds above.
+Konclude parity on Atlas (with `DLSafeRule` stripped from `ore_ont_2669` and `ore_ont_2526`,
+which Konclude does not parse):
 
 | Check | Inputs | Agree |
 |---|---:|---:|
@@ -203,20 +153,12 @@ were given to it without their rules. The checks are those of the Horn bounds ab
 | Consistency | 7 | 7 |
 | Named types of individuals | 7 | 7 |
 
-Both reasoners find `ore_ont_16632`, `ore_ont_3816` and `ore_ont_2669` inconsistent.
-`ore_ont_1270` has 134,316 named types over 40,125 individuals and `ore_ont_12955` 903
-over 408, the same for both, and `ore_ont_2526` without its rules has the same 55.
-`ore_ont_15526` needs a rooted data attempt without individuals and `ore_ont_5107`
-a minimum of 300 successors in the Horn bounds. Konclude classified them in
-0.19 s and 0.03 s respectively on a shared host. These times are approximate.
+For SWRL rules, see [DL-safe SWRL rule evaluation](#dl-safe-swrl-rule-evaluation).
 
 ### DL-safe SWRL rule evaluation
 
-Sparkles parsed typed `DLSafeRule` axioms and classified all three ORE
-2015 DL inputs with SWRL rules in four stages. On `forge`, each ontology
-produced byte-identical taxonomies and realizations on one and four threads
-with both cautious and eager expansion. Konclude could only check the
-rule-free versions of `ore_ont_2526` and `ore_ont_2669`.
+All three ORE 2015 DL files containing `DLSafeRule` axioms produce byte-identical
+taxonomies and realizations on Forge across 1/4 threads and cautious/eager expansion:
 
 | Input | Rules | Outcome | `forge` wall time | Reference comparison |
 |---|---:|---|---:|---|
@@ -226,30 +168,13 @@ rule-free versions of `ore_ont_2526` and `ore_ont_2669`.
 
 ## Incremental native DL classification
 
-On a Boat worker, the release `incremental_classify` example removed and
-restored one axiom at a time in three generated functional-style workloads.
-
-- `horn_indiv_keys_univ_data.ofn` has 11,517 axioms, 3,007 classes and 1,500
-  named individuals. It uses `HasKey`, `owl:topObjectProperty`, inverse and
-  functional data properties and datatype restrictions.
-- `counting_alchiq.ofn` has 3,670 axioms, 1,680 classes and 2,463–2,478
-  contexts. It combines disjunctions with qualified at-most and at-least
-  restrictions.
-- `tierd_data_disj.ofn` has 2,642 axioms, 1,201 classes and 1,881 contexts.
-  It combines disjunctions and datatype restrictions under default counting.
-
-Each configuration ran ten edits and their inverses with
-`--edits 10 --seed 7 --check`. All 120 removals matched a fresh classifier's
-taxonomy and excluded axioms. All 120 restores matched the initial cold
-taxonomy. On `tierd_data_disj.ofn`, removing and restoring one datatype
-restriction required two full classifications. The other 18 operations
-were incremental.
-
-Boat timings are approximate. Both speedups use the median fresh removal
-time as the numerator. Classifier memory comes from `Stats::memory` and
-`Stats::peak_memory` after cold classification and across edits. The process
-measurements use the first edit's `VmRSS` and `VmHWM` from `/proc/self/status`.
-One MiB is 1,048,576 bytes.
+Approximate Boat measurements (`incremental_classify --edits 10 --seed 7 --check`) remove
+and restore 10 axioms across three generated workloads: Horn with individuals/keys/data
+(11,517 axioms, 3,007 classes, 1,500 individuals), counting ALCHIQ (3,670 axioms, 1,680
+classes) and Tier D data+counting (2,642 axioms, 1,201 classes). All 240 edits matched
+fresh classification. On Tier D, 2 of 20 operations removed/restored a datatype restriction
+and triggered a full rebuild (raising peak classifier memory 24.5% during index overlap),
+while retained memory stayed within 0.4% of cold across all rows.
 
 | Workload and mode | Threads | Incremental | Cold (ms) | Fresh removal median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh removal saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -266,40 +191,13 @@ One MiB is 1,048,576 bytes.
 | Tier D data + counting, eager | 1 | 18 / 20 | 7.31 | 6.61 | 2.94 (2.25×) | 3.59 (1.84×) | 0.11 / 2.89 | 4.99 / 4.99 | 5.14 / 6.40 | 25.66 |
 | Tier D data + counting, eager | 4 | 18 / 20 | 15.80 | 12.53 | 4.48 (2.80×) | 4.90 (2.56×) | 0.16 / 6.49 | 4.99 / 4.99 | 5.14 / 6.40 | 29.96 |
 
-The median kept edit clears 4 contexts on TBox edits and 2 contexts on ABox
-edits of `horn_indiv_keys_univ_data.ofn`, 6 contexts on `counting_alchiq.ofn`,
-and 3 contexts on `tierd_data_disj.ofn`. Retained classifier memory stays
-within 0.4% of the cold run across all twelve configurations, and peak
-classifier memory matches the cold run on the Horn workload. The counting
-workload's peak rises by 6,995 bytes with cautious expansion and 1,035 bytes
-with eager expansion at both thread counts. The peak rises from 5.14 MiB to
-6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the old and new indexes overlap
-during comparison.
-
 ### Atlas confirmation
 
-The [Atlas run](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json)
-used the same generated workloads and seeded edits. The record identifies
-the classifier source, benchmark code, release build, workload hashes and
-verified raw archive. Each ABBA position runs in a separate process, pinned to one or four P-cores under
-both host locks. The six Horn cells use three rounds each. The sixteen counting
-cells use five rounds each. Host load was sampled at the start and end.
-
-All 150 removals matched fresh classification and all 150 returns matched the
-initial answer, including consistency, taxonomy, exclusions and coverage. The
-primary matrix reused state on 232 of 240 edits. The remaining eight operations
-remove or restore the sampled Tier D datatype restriction and rebuild.
-
-The timer covers classification through taxonomy completion. It excludes
-parsing, classifier construction and the edit itself. Cold is the first
-classification of the unedited ontology in each process. The kept arm reuses
-one classifier. The fresh arm creates a classifier for each removal in the
-same process. The latency columns give pooled fresh removal, kept removal
-and kept return medians in milliseconds. Later edits omit each process's
-first edit. The speedup columns show the observed minimum and maximum ratios
-across whole ABBA rounds. Each round divides the mean of two fresh process
-medians by the mean of two kept process medians. The first-edit ratios use
-first removal times in place of process medians.
+Pinned P-core ABBA confirmation on Atlas (3 rounds Horn, 5 rounds counting,
+[record](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json)) matched fresh
+classification on all 300 edits (reusing state on 232 of 240 primary edits). Cells show
+pooled fresh removal / kept removal / kept return medians (ms) and min–max round speedups.
+Four-thread Horn cold samples varied substantially, limiting precision for small effects.
 
 | Workload | Threads | Cold kept / fresh | All edits | Later edits | First edit | All-edit round speedup | First-edit round speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -316,17 +214,8 @@ first removal times in place of process medians.
 | Tier D eager | 1 | 7.71 / 7.71 | 7.12 / 2.91 / 2.90 | 7.12 / 2.91 / 2.91 | 7.26 / 2.94 / 2.90 | 2.44–2.45× | 2.43–2.49× |
 | Tier D eager | 4 | 10.07 / 10.07 | 9.64 / 3.03 / 3.04 | 9.63 / 3.02 / 3.03 | 9.67 / 3.30 / 3.12 | 3.10–3.28× | 2.82–3.10× |
 
-The smallest first-edit round speedup was 2.24×. The four-thread Horn cold
-samples varied substantially, so the comparisons support the incremental
-effect in these fixtures. They provide limited precision for smaller effects.
-
-Classifier memory estimates include retained classifier state and taxonomy.
-Process figures use Linux resident memory snapshots and high-water marks
-after resetting the high-water mark before each call. Values are medians in
-MiB. Each edit peak is the median of the maximum per process after initial
-classification. Kept peaks cover both removals and returns, and the final
-kept RSS is the snapshot just after the last return. Fresh peaks cover
-fresh removals. A reset includes the memory already resident before the call.
+Median memory (MiB, `VmHWM` reset before each call, retained classifier memory within
+0.34% of cold):
 
 | Workload | Threads | Classifier retained cold / max edit / final | Classifier peak cold / max edit / fresh max | Classifier peak first removal / return | Process HWM cold / first removal / first return | Process max edit HWM / final RSS / fresh max HWM |
 |---|---:|---:|---:|---:|---:|---:|
@@ -343,16 +232,8 @@ fresh removals. A reset includes the memory already resident before the call.
 | Tier D eager | 1 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 25.79 / 25.79 / 25.79 | 25.79 / 25.79 / 35.78 |
 | Tier D eager | 4 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 28.29 / 30.28 / 30.28 | 30.36 / 30.36 / 52.35 |
 
-The largest increase in median retained classifier memory was under 0.34%. The Tier D
-classifier estimate rose from 5.15 MiB cold to 6.45 MiB on the first edit,
-when old and new indexes overlap. Process memory includes parsed axioms and
-allocator retention.
-
-The control cells remove and restore axioms that invalidate retained state.
-Each removal rebuilds at the original tier. All counting returns and two of
-the three Horn returns rebuild. The third Horn return restores the assertion
-that supported a universal broadcast and reuses state. The return column
-below includes only rebuilds. Edit latency medians are in milliseconds.
+Fallback controls (edits that force a full rebuild, where counting ALCHIQ rebuilds add 10–11%
+over fresh removal while Horn and Tier D stay near parity):
 
 | Control and threads | Fresh removal / kept rebuild removal / kept rebuild return (ms) | Kept/fresh removal medians | Observed kept/fresh round range |
 |---|---:|---:|---:|
@@ -367,64 +248,14 @@ below includes only rebuilds. Edit latency medians are in milliseconds.
 | Tier D eager 1T | 7.08 / 7.10 / 7.11 | 1.003× | 0.999–1.006× |
 | Tier D eager 4T | 9.83 / 9.79 / 9.94 | 0.996× | 0.963–1.010× |
 
-The four-thread Horn support removal uses one conditional-world run in both
-arms. Its kept-removal median was 1,016.49 ms against 918.65 ms fresh, with
-observed round ratios of 1.095–1.121×. The other two four-thread Horn control
-ranges reach parity. The counting ALCHIQ rebuilds cost 10.3–11.4% above fresh
-removal by pooled medians, and the Tier D rebuild medians stay close to fresh.
-
 ## Incremental classification against ELK
 
-The 300 cases in the incremental OWL 2 EL comparison covered 298 ORE 2015
-EL ontologies, Gene Ontology (GO) and ChEBI lite 256. Sparkles ran with
-`--el-only`.
-ELK 0.6.0 used OWL API 5.1.20, Temurin 17.0.20+8 and a 4 GiB heap. The
-[run record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
-identifies the sources, binaries, 67 ELK jars, strict taxonomy checks and
-raw timing and agreement data.
-
-Each engine classified each ontology before an edit, after the edit and
-after undoing it, both with a fresh classifier and with retained state.
-Cases 0–79 ran on `stanley` and 80–299 on `atlas`, all on one thread.
-SHA-256 manifests cover the full set and each case. All 5,400 strict
-comparisons passed. Both engines agreed on consistency in all 900 states.
-`ore_ont_6720` was inconsistent throughout.
-
-Both engines stayed incremental on all 600 edits and restores. Sparkles
-cleared a median of 1 context, with a 90th percentile of 29 and a maximum
-of 8,768. ELK used incremental taxonomy cleaning with no context resets.
-The engines agreed on which edits changed the taxonomy. Of 222 named
-subclass removals, 216 changed it. All 34 synthetic subclass additions
-changed it too. The other 6 named removals and all 44 existential removals
-were redundant, giving 250 changes and 50 unchanged taxonomies.
-
-Sparkles reported complete results on all 298 ORE files. It excluded one
-`InverseObjectProperties` axiom each on GO and ChEBI lite, leaving 18,605
-and 122,226 incomplete classes respectively. Both results were complete
-for the accepted axioms. ELK warned of possible incompleteness on 31 ORE
-files, GO and ChEBI lite.
-
-Timing ran on `atlas` under both host locks in 12 GiB systemd scopes pinned
-to P-core CPU `2` for one thread and CPUs `2,4,6,8` for four. The archive
-includes the systemd journal and lock and build summaries. It lacks
-`/proc/loadavg` samples at the start and end of each run. The
-`--no-coverage` logs also omit per-sample host and affinity data.
-
-Cold and fresh timings include construction and classification. Kept
-timings include mutation, ELK's `flush()` and incremental classification.
-All timings exclude parsing, taxonomy export and ELK stage tracing. GO,
-ChEBI lite and the two synthetic ORE cases used three interleaved ABBA
-rounds with six kept and six fresh processes per engine and thread count.
-The six large ORE files used three rounds in alternating order, with three
-kept and three fresh processes each. All 648 edits per engine in the
-default timing run stayed incremental.
-
-The table gives median times in milliseconds and peak RSS in MiB. The
-memory figures cover different intervals. Sparkles resets Linux `VmHWM`
-after parsing and before each edit. Its median uses the highest captured
-post-parse value across cold classification, edit and restore in each kept
-process. ELK's median uses the cumulative high-water mark from process
-start through restore, including parsing.
+Across 300 EL cases (298 ORE EL, GO and ChEBI lite), all 5,400 strict edit/restore
+comparisons between Sparkles (`--el-only`) and ELK 0.6.0 passed, and both stayed
+incremental on all 600 edits ([record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)).
+Atlas P-core timings below exclude parsing and taxonomy export. Peak RSS intervals differ:
+Sparkles resets `VmHWM` post-parse, while ELK reports cumulative process peak including
+parsing. Retained Sparkles memory grew by at most 6.7%.
 
 | Case | Edit kind | Threads | Sparkles cold / fresh | Sparkles first edit / restore | Sparkles warm idx / sat / tax | ELK cold / fresh | ELK first edit / restore | Peak RSS Sp (max captured) / ELK (cumulative) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -449,36 +280,13 @@ start through restore, including parsing.
 | `ore_ont_2129` | Synthetic add | 1 | 12.5 / 12.5 | 5.2 / 2.2 | 0.8 / 0.0 / 1.2 | 1,011.7 / 1,023.8 | 31.7 / 19.4 | 49 / 301 |
 | `ore_ont_2129` | Synthetic add | 4 | 10.8 / 10.9 | 6.6 / 2.8 | 0.8 / 0.1 / 1.7 | 382.0 / 385.1 | 12.7 / 9.1 | 79 / 315 |
 
-ELK took 1.9–81× as long as Sparkles for cold and fresh classifications.
-For the two synthetic insertion cases, Sparkles took 2.2–7.2 ms across
-edits and restores and ELK took 9.1–31.7 ms, a reported speedup of 1.9–8.6×.
-On `ore_ont_3524`, one-thread removal took 1,293.4 ms in Sparkles and
-20,129.5 ms in ELK, a 15.6× speedup. Four-thread removal took 930.9 ms
-and 1,348.9 ms respectively.
-
-Sparkles' captured post-parse peak was below ELK's cumulative peak in 17
-of 20 configurations. Retained classifier memory grew by at most 6.7% over
-cold classification. The largest increase was 6.67% on four-thread
-`ore_ont_3524`, from 1,033.8 to 1,102.7 MiB. Four-thread `ore_ont_868`
-rose from 1,617.6 to 1,723.7 MiB. One-thread GO and ChEBI lite held steady
-at 113.9 and 588.3 MiB respectively.
-
-Coverage accounted for much of the cost of incremental edits on GO and
-ChEBI lite. In this run, Sparkles recomputed the STAR module for incomplete
-classes after each edit when the result was consistent and complete for
-the accepted axioms but excluded an axiom. ELK ran no coverage pass.
-
-A separate three-round ABBA run on `atlas` disabled coverage with
-`--no-coverage`. Each process removed ten distinct named subclass axioms
-and restored each one, for 480 incremental edits per engine. The driver
-did not report `Stats::coverage`, so the estimate uses the difference
-between the median of three round medians with and without coverage.
-For removals after the first, coverage cost about 798 ms on one thread
-and 779 ms on four for GO, and 955 ms and 985 ms for ChEBI lite.
-
-Each kept process contributes the median of its nine later removals.
-Each ABBA round averages the two process medians per configuration.
-The ranges give the minimum and maximum ratios across the three rounds.
+Sparkles took less time than ELK on fresh classification (1.9–81×), synthetic additions (1.9–8.6×)
+and `ore_ont_3524` removal, while ELK is faster on most large-ontology edits and restores
+(1.5–6.6× on ORE restores). On GO and ChEBI lite, Sparkles' incomplete-class coverage pass
+(which ELK does not run) accounts for ~780–985 ms per edit. Disabling it (`--no-coverage`,
+10 edits/restores per process, 3 ABBA rounds) narrows the gap, though ELK remains 1.9–8.1×
+faster on later removals because Sparkles rebuilds indexes and taxonomy around 0.2–19.8 ms
+saturation:
 
 | Case | Threads | Sparkles `--no-coverage` cold / fresh (ms) | Sparkles later removal / restore (ms) | Sparkles fresh / kept round range | ELK cold / fresh (ms) | ELK later removal / restore (ms) | Sparkles / ELK kept round range |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -487,35 +295,14 @@ The ranges give the minimum and maximum ratios across the three rounds.
 | ChEBI lite 256 | 1 | 1,222.4 / 1,222.9 | 612.4 / 610.2 | 1.99–2.00× | 13,298.7 / 12,957.0 | 119.1 / 113.5 | 4.63–6.01× |
 | ChEBI lite 256 | 4 | 496.8 / 499.0 | 308.2 / 306.9 | 1.62–1.64× | 4,462.2 / 4,482.2 | 38.7 / 37.9 | 7.61–8.07× |
 
-Even without a coverage pass, saturation took only 0.2–19.8 ms. Across
-the twelve large ORE configurations, the first edit took 1.84–6.64× as
-long as the restore. For indexing and taxonomy construction combined,
-the median ratios were 1.86–9.60×. Restores took 139.0–1,486.7 ms in
-Sparkles and 24.4–419.5 ms in ELK, including mutation and ELK's `flush()`.
-Sparkles took 1.53–6.57× as long as ELK on large ORE restores and
-1.86–8.07× as long on later GO and ChEBI lite removals with coverage off.
-
 ## Rooted classification by default
 
-The release `el_classify` example ran on a Boat worker. The
-[DL comparison with HermiT](runs/item-823-rooted-default/ore-dev-hermit-summary.json)
-covered 207 ORE 2015 DL development files. Both configurations rejected
-`ore_ont_9881`, leaving 206 readable files. The other runs covered
-[generated ontologies](runs/item-823-rooted-default/gen3000-report.json)
-and [EL agreement](runs/item-823-rooted-default/el-parity-boat-timing.json)
-on 298 ORE EL files, GO and ChEBI lite. Boat timings are approximate.
-
-The four-thread comparison ran each readable file with rooted classification
-enabled by default and with `--no-rooted`. Of these files, 120 used
-individuals, nominals, keys or value restrictions. Five gained complete
-answers and none lost completeness. Taxonomies changed on `ore_ont_3250`
-and `ore_ont_5857`. All 59 EL-tier files had byte-identical taxonomies.
-
-HermiT 1.4.5.519 finished 96 of the 120 files within 120 s per file.
-Sparkles matched HermiT exactly on 65 of 96 files, including all 49
-complete classifications and 16 of 47 partial ones. None of the 96 had
-an unentailed subsumption, an extra unsatisfiable class or a false
-inconsistency.
+On Boat (206 readable ORE 2015 DL dev files, 3,040 generated/hand DL cases, 302 EL parity
+runs), enabling rooted classification by default matched HermiT on all 49 complete ORE DL
+files (0 unsound subsumptions across 96 HermiT-completed files) and all 2,554 complete
+generated cases (zero EL taxonomy diffs). Files that hit rooted/counting bounds took longer
+(`ore_ont_16462` 622.8 to 10,117.0 ms, `ore_ont_10754` 21.1 to 804.6 ms and 15.4 to 690.5 MiB).
+Full logs are stored in the [DL agreement](runs/item-823-rooted-default/ore-dev-hermit-summary.json), [generated cases](runs/item-823-rooted-default/gen3000-report.json) and [EL agreement](runs/item-823-rooted-default/el-parity-boat-timing.json) records.
 
 | File | Outside (`--no-rooted` to default) | `--no-rooted` 4t ms | Default 4t ms | HermiT 1.4.5.519 parity |
 |---|---:|---:|---:|---|
@@ -527,41 +314,9 @@ inconsistency.
 | `ore_ont_3250` | 19 to 15 | 0.5 | 118.5 | Sound partial (0 extra pairs) |
 | `ore_ont_10006` | 12 to 2 | 69.4 | 1,817.9 | Sound partial (byte-equal to unrooted) |
 
-Rooted classification also increased the time spent on files that hit a
-bound or fell back during setup. On four threads, `ore_ont_16462` took
-10,117.0 ms with rooted classification and 622.8 ms without it.
-`ore_ont_1673` took 8,958.8 ms and 1,045.4 ms respectively. Both files set
-`dl_counting_over` and `dl_rooted_over`. Two others fell back without
-setting `dl_rooted_over`. Time rose from 21.1 to 804.6 ms on `ore_ont_10754`
-and from 74.0 to 1,262.3 ms on `ore_ont_15288`. On `ore_ont_10754` the peak
-estimate rose from 15.4 to 690.5 MiB (16,174,399 to 724,088,029 bytes).
-
-The one-thread comparison covered 3,040 cases, with 250 generated cases
-in each of 12 families using seed `8232026` and 40 hand-written cases.
-HermiT 1.4.5.519 finished 3,019 cases and timed out or failed on 21.
-Sparkles had no errors. It matched HermiT exactly on 2,891 of 3,019 cases,
-including all 2,554 complete classifications and 337 of 465 partial ones.
-None had an unentailed subsumption, an extra unsatisfiable class or a false
-inconsistency.
-
-Across 302 EL parity runs (all 298 `ore-el` files at one thread plus `go.ofn` and
-`chebi_lite.ofn` at one and four threads) and all 59 EL-tier ORE 2015 DL development files,
-default rooted classification produces zero byte-for-byte taxonomy differences against
-`--no-rooted`.
-
-The [EL timing run](runs/item-823-rooted-default/intel-el-atlas-r3.json)
-ran alone on `atlas` under both host locks with a release `el_classify`
-binary built on `wally`. The default and `--no-rooted` configurations
-selected the same tier and produced byte-identical taxonomies on every
-input. Six interleaved ABBA rounds used `--repeat 5` on GO and ChEBI lite
-and `--repeat 3` on the six largest ORE EL files. The processes ran on
-physical P-cores pinned with `taskset -c 0` for one thread and
-`taskset -c 0,2,4,6` for four.
-
-In seven of ten configurations, both paired and round-level 95% bootstrap
-intervals included 1.0. On one thread, rooted classification added 0.67%
-to 0.72% on `ore_ont_1559`, `ore_ont_3524` and `ore_ont_13482`. The Intel
-run covered only EL inputs. The DL development timings remain approximate.
+Pinned P-core Atlas ABBA timing on EL inputs ([record](runs/item-823-rooted-default/intel-el-atlas-r3.json))
+found 7 of 10 configurations within noise and +0.67% to +0.72% on three single-thread ORE
+files:
 
 | File | Threads | `--no-rooted` median ms | Default median ms | Paired median ratio | 95% bootstrap interval | Delta ms |
 |---|---:|---:|---:|---:|---|---:|
@@ -578,10 +333,8 @@ run covered only EL inputs. The DL development timings remain approximate.
 
 ## Per-holder witness inequalities beside counted loops
 
-On Boat, the release `el_classify` binary ran 640 DL fixtures in six
-modes against HermiT 1.4.5.519. Boat timings are approximate.
-No mode reported an error, an unentailed subsumption or a complete taxonomy that
-disagreed with HermiT.
+Across 640 DL fixtures on Boat against HermiT 1.4.5.519, zero modes reported errors or
+unsound subsumptions:
 
 | Mode | Complete | Exact HermiT matches | Excluded axioms | Over bound |
 |---|---:|---:|---:|---:|
@@ -594,44 +347,20 @@ disagreed with HermiT.
 
 ## Counting by default on ORE 2015 DL development files
 
-On Boat, release `el_classify` screened 207 development files on four threads
-with a 300 s limit. The reader rejected `ore_ont_9881`. The default
-classification gave complete taxonomies for `ore_ont_6485`, `ore_ont_6952`
-and `ore_ont_10140`. All three agree with Konclude 0.7.0 when expressed as
-the same subsumptions.
+Screening 206 readable ORE 2015 DL development files on Boat (4 threads, 300 s limit)
+completed `ore_ont_6485`, `ore_ont_6952` and `ore_ont_10140` with exact Konclude parity.
 
 ## Datatype components above the eager cap
 
-On `stanley`, release `el_classify` completed ORE 2015 DL file 6446 at the stock
-counting bound of 262,144 work units on one and four threads. Three of its 34
-datatype components used the local rule. The other components supplied 80
-eager clauses. An unconditional assertion on a named individual contradicts
-the range of its property. The resulting counting run used two work units,
-stored one clause and took all 15 outside-EL axioms. Sparkles and HermiT
-1.4.5.519 agreed on inconsistency and the full taxonomy of 35 classes,
-including the two built-ins.
-
-Two consistent ontologies each require 370 distinct singleton values on one
-property across different classes, with 68,265 possible value pairs. One has a
-functional superproperty and the other has an explicit maximum of one on the
-class that requires both endpoint values. Each includes a functional object
-property to activate counting and a class that can choose either endpoint. At one and four threads both
-classifications took every axiom. The general checker used 3,949 work units
-and the scalar rule used 951. The class requiring both values was unsatisfiable
-in each, and all 375 classes and their subsumptions matched HermiT.
-
-The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
-`ore2015_sample.zip` from Zenodo record 18578. Its SHA-256 is
-`5bec1016e6e08740f1c442e2fa06ba47ad532ddd549f851bfd4ff89742faf55d`.
-The [run record](runs/2026-12-08-above-cap-stanley/README.md) gives the build settings,
-commands and fixture hashes for all three comparisons.
+On `stanley`, Sparkles completed `ore_ont_6446` (15 outside-EL axioms, 35 classes,
+inconsistent) and two 375-class synthetic ontologies (370 singleton values each) within
+the default 262,144 counting bound on 1 and 4 threads, matching HermiT exactly
+([record](runs/2026-12-08-above-cap-stanley/README.md)).
 
 ## Data attempts in counting classification
 
-The release build ran three classifications per process on one
-thread on Boat. These approximate timings cover the ORE 2015 DL development
-set, where 206 files parsed and `ore_ont_9881` did not. All complete answers
-below matched HermiT 1.4.5.519 on subsumptions and unsatisfiable classes.
+Approximate single-thread Boat medians across ORE 2015 DL development files (all complete
+answers matched HermiT):
 
 | File | Mode | Median ms | HermiT 1.4.5.519 parity |
 |---|---|---:|---|
@@ -651,26 +380,10 @@ below matched HermiT 1.4.5.519 on subsumptions and unsatisfiable classes.
 
 ## Kept classification with assertions
 
-The release `kept_assertions_bench` example ran on a Boat worker with
-`bench_abox.ofn`, a synthetic EL ontology. Its 60,668 axioms comprise
-52,668 TBox axioms, 5,000 `ClassAssertion` axioms and 3,000
-`ObjectPropertyAssertion` axioms. The persistent dataset held 112,665 triples.
-
-Each of 11 rounds inserted two assertions, retrieved instances of `:C1`
-with a DL query and deleted the assertions. All 33 checks per configuration
-passed against fresh classification with caching disabled, for 99 of 99
-matches on consistency, completeness, exclusions, reduced taxonomy axioms
-and query results. Deletion also removes the temporary query class and
-individual declarations from saturation. Insertion measures the assertion
-edit alone.
-The classifier estimate column reports each configuration's final insertion
-round `classification.stats.memory` in MiB (bytes divided by 1,048,576) for
-kept and fresh runs. The maximum kept-insertion `classification.stats.peak_memory`
-across the 11 rounds was 27.96 MiB on one thread and 56.18 MiB on four threads.
-These figures reflect classifier statistics only and do not include the facade's
-retained `KeptAssertions` map, auxiliary slot and publication bytes, whole-request
-peak, or process resident memory.
-Boat timings are approximate and lack benchmark-host confirmation.
+Approximate Boat timings on `bench_abox.ofn` (60,668 axioms, 5,000 class assertions, 3,000
+object-property assertions, 112,665 triples, 11 rounds). All 99 checks matched fresh
+classification. Classifier estimates exclude facade maps and process RSS (max kept-insert
+peak was 27.96 MiB on 1 thread and 56.18 MiB on 4).
 
 | Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh classifier estimate (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -680,32 +393,21 @@ Boat timings are approximate and lack benchmark-host confirmation.
 
 ## Rooted at-most agreement
 
-The release classifier on a Boat worker classified 3,000 generated ontologies in
-each set with rooted counting. Each input ran on one and four threads with cautious
-and eager expansion. HermiT 1.4.5.519 checked consistency, unsatisfiable classes and
-the subsumptions between named classes for every complete answer. The
-[run record](runs/2026-11-28-rooted-atmost-boat/record.json)
-identifies the ground counting build and the
-[raw results](runs/2026-11-28-rooted-atmost-boat/agreement.tar.gz)
-include the generators and HermiT references.
+On 6,000 generated ontologies (1/4 threads, cautious/eager, Boat), all complete answers
+matched HermiT ([record](runs/2026-11-28-rooted-atmost-boat/record.json),
+[archive](runs/2026-11-28-rooted-atmost-boat/agreement.tar.gz)). The parser rejected 377
+duplicate-union inputs (collapsing duplicates yielded 1,448 complete matches in 1,508 runs).
 
 | Generated set | Ground counting complete | Ground counting disagreements |
 |---|---:|---:|
 | At-most | 10,128 | 0 |
 | Qualified at-most | 10,710 | 0 |
 
-The parser rejected 377 inputs where duplicate union operands collapse
-to one. Replacing each such union with its operand produced 1,448 complete
-answers in 1,508 runs. All complete answers matched HermiT.
-
 ## Repeated counting products
 
-The release classifier ran the two generated sets above and 23,329 other
-generated and hand-written test inputs on Boat. An attempt is one input in one configuration.
-HermiT 1.4.5.519 checked each complete answer with a reference.
-The [run record](runs/2026-11-28-counting-products-boat/record.json) identifies the build,
-and the [raw results](runs/2026-11-28-counting-products-boat/results.tar.xz) hold every
-row.
+Differential parity on Boat across the two sets above plus 23,329 generated/hand-written
+inputs ([record](runs/2026-11-28-counting-products-boat/record.json),
+[raw](runs/2026-11-28-counting-products-boat/results.tar.xz)):
 
 | Inputs and route | Attempts | Parsed | Complete | Checked | Disagreements |
 |---|---:|---:|---:|---:|---:|
@@ -717,19 +419,9 @@ row.
 
 ## Object-key encoding per key
 
-On Boat, the release classifier ran with one and four workers under the
-same rooted limits. With `SPARKLES_ROOTED_FACTORED_KEYS` unset, Sparkles
-chose the encoding per key. The other two configurations forced either
-pair or factored encoding. HermiT 1.4.5.519 checked the named signature,
-consistency, unsatisfiable classes, equivalences and subsumptions in both
-directions. The comparison also checked incomplete answers for subsumptions
-that HermiT did not derive.
-
-The 95 generated ontologies cover sparse and paired keys with up to 96
-names. The paired cases include every size from 17 to 32. Other cases bound keys
-by a named enumeration or combine two keys. In the `mixed3` family, an
-enumeration limits one key to three or four instances. The other is an
-unbounded sparse key over 64 or 96 names.
+Across 95 generated key ontologies on Boat (1/4 workers, zero unsound subsumptions),
+automatic per-key selection combines pair encoding for bounded keys with factored encoding
+for wide sparse keys:
 
 | Encoding | Exact matches with HermiT out of 190 runs |
 | --- | ---: |
@@ -737,23 +429,8 @@ unbounded sparse key over 64 or 96 names.
 | Pair encoding forced | 110 |
 | Factored encoding forced | 94 |
 
-The per-key choice handles sparse keys with 64 and 96 names, which the pair
-limit refuses, and the three `mixed3`
-ontologies. There the bounded key keeps the pair encoding and the wide key is factored,
-and the runs derive 44,182 to 135,707 conclusions against 130,320 to 315,806 with both
-keys factored. No incomplete answer in
-any arm holds a subsumption that HermiT does not derive.
-
-The paired family finishes with pairs through 21 names, at 465,789 derived conclusions,
-and reaches the rooted work bound from 22 through 48 names in every arm. At 64 names the
-pair limit refuses the key, so the forced pair arm takes the default answer
-while the per-key and forced factored arms reach the work bound. Bounded keys over
-enumerations of six or more names, and the two-property key over four, give no exact
-taxonomy in any arm. Each such run either reaches the work bound or, when the pair limit
-refuses the key, takes the default answer. Controls with the same enumerations and no key
-reach the work bound alone from eight names.
-
-The approximate timings come from one Boat run per configuration with one worker.
+Single-worker approximate Boat timings (paired keys hit the work bound from 22 names,
+bounded enumerations from 6 names):
 
 | Case | Derived conclusions | Classification time | Peak RSS |
 | --- | ---: | --- | --- |
@@ -761,27 +438,20 @@ The approximate timings come from one Boat run per configuration with one worker
 | Sparse, 96 names and 2 properties | 49,361 | 24 ms | 26.3 MiB |
 | Paired, 64 names and 2 properties | work bound | 244 ms | 136 MiB |
 
-The sparse key with 48 names fits the pair limit, so Sparkles chooses
-pairs by default. Forcing the factored encoding gives HermiT's taxonomy
-in 14 to 18 ms at 22 MiB. When a dense key exceeds the pair limit,
-factored encoding reaches the work bound. The ORE development files contain
-no keys. `ore_ont_15803` gives HermiT's taxonomy after 3,778,885 conclusions and 303,372 stored clauses in
-the per-key and forced factored modes on both worker counts.
+Forcing factored encoding on the 48-name sparse case cuts time to 14–18 ms at 22 MiB.
 
 ## Kept classification reload
 
-A persistent dataset saves its kept classification to `<store-root>/kept-classification/`
-in version 1 of the binary `SPKCLSF` format so a restart reloads the kept taxonomy,
-provenance, excluded-axiom records and unmapped sample instead of classifying again.
+Persistent datasets persist kept classifications in `<store-root>/kept-classification/`
+(binary `SPKCLSF` v1) to avoid reclassifying on restart.
 
 ### Kept classification reload after a restart
 
-`crates/sparkles/examples/kept_restart_bench.rs` measured five rounds of cold
-classification against reload after reopening the dataset on `atlas`, running
-on eight classifier threads under a 13 GiB memory scope with no swap and host
-load 0.06 before the first run. SNOMED CT is not available to the project, so
-the run measured the Gene Ontology, ChEBI lite release 256 and a deterministic
-370,001-class OWL 2 EL ontology matching SNOMED CT's class count.
+Five Atlas rounds (8 threads, 13 GiB scope, no swap,
+[record](runs/2026-11-29-kept-restart-atlas-1900f74c/record.json)) compared cold `classify()`,
+reopen-and-reuse `classify()` and direct kept reads (including SHA-256 verification and
+taxonomy validation). SNOMED CT is unavailable to the project, so a 370,001-class synthetic
+EL ontology matches its class count. All rounds produced identical taxonomy fingerprints.
 
 | Ontology | Classes | Quads | File size | Cold `classify` median | Cold classifier stages median | Reload kept read median | Reload `classify` median | Speedup vs cold `classify` | Speedup vs cold stages |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -789,129 +459,52 @@ the run measured the Gene Ontology, ChEBI lite release 256 and a deterministic
 | ChEBI lite (`chebi_lite.ofn`) | 238,150 | 975,615 | 14.83 MB | 2,862.81 ms | 625.61 ms | 78.99 ms | 2,057.41 ms | 36.2x | 7.9x |
 | Synthetic SNOMED-scale EL | 370,001 | 1,405,968 | 18.05 MB | 4,526.21 ms | 1,030.27 ms | 110.62 ms | 3,140.41 ms | 40.9x | 9.3x |
 
-Every round matched the cold run on result identifier, content fingerprint,
-inferred-axiom count and complete taxonomy. A kept read skips RDF graph
-extraction and saturation. The 15.7–110.6 ms read times include SHA-256
-verification, local memory-budget checks and structural taxonomy validation.
-Each dataset used the default unpooled options, without a shared `QueryPool`.
-
-The speedups divide cold `classify` time or cold classifier stage time by
-the kept read time. A direct `classify` call after restart takes longer
-because it opens the ontology to populate `Classified`. It reuses the
-taxonomy without repeating saturation, coverage or disk persistence. The
-[restart record](runs/2026-11-29-kept-restart-atlas-1900f74c/record.json)
-holds the host metadata, binary and input hashes and every round's timings.
+Speedups divide cold times by the direct kept-read median. Calling `classify()` after
+restart still opens the ontology to populate `Classified`, skipping saturation, coverage
+and persistence.
 
 ## Agreement
 
-The classifier's taxonomies equal ELK 0.6.0's on the Gene Ontology, ChEBI lite and all
-298 ontologies of the ORE 2015 EL classification sample. `scripts/el-oracle.py`
-compared each pair over the same classes and found no class whose node differs, no
-difference in the unsatisfiable classes and no missing or extra direct edge. The ORE
-ontologies hold 11,183,153 classes and 13,144,288 direct edges in all, and the largest
-has 981,153 classes. ELK and the classifier both find `ore_ont_6720` inconsistent, and
-both find the same 13, 1 and 18 unsatisfiable classes in `ore_ont_1325`, `ore_ont_2497`
-and `ore_ont_7868`.
-
-In the [ORE comparison with ELK](runs/2026-11-02-ore-elk-agreement-aa0a41a6/record.json),
-Sparkles reported partial use of axioms in 18 ontologies. ELK warned of
-possible incompleteness in 31. The two groups overlap on 13 ontologies.
-The warnings concern object property ranges, nominals, `ObjectHasValue`,
-property assertions and data property axioms. The taxonomies agreed even
-on these inputs. Both reasoners reported excluding one
-`InverseObjectProperties` axiom each on GO and ChEBI lite. Sparkles
-produced the same taxonomy on one and eight threads.
+Sparkles matches ELK 0.6.0 on GO, ChEBI lite and all 298 ORE 2015 EL ontologies
+(11,183,153 classes, 13,144,288 direct edges, 1 and 8 threads, including inconsistent
+`ore_ont_6720`, [record](runs/2026-11-02-ore-elk-agreement-aa0a41a6/record.json)). Both
+exclude one `InverseObjectProperties` axiom each on GO and ChEBI lite. Sparkles also
+matches GO's asserted release hierarchy (57,456 edges) and the transitive reduction of
+ChEBI lite's asserted hierarchy (296,173 direct edges). SNOMED CT was not tested.
 
 ### Complete reasoner
 
-HermiT 1.4.5.519, a complete OWL 2 DL reasoner, checked the 36 ORE ontologies where
-either EL reasoner reports axioms it uses in part or possible incompleteness. Its
-taxonomy equals the classifier's and ELK's on all 36, so neither EL reasoner misses a
-subsumption or an unsatisfiable class there. Four small test ontologies show the
-entailments that ELK misses when a property's range meets an individual. HermiT derives
-a subsumption through a range on an asserted property and one through a range reached
-by `ObjectHasValue`, and it finds an individual in two disjoint ranges inconsistent.
-ELK misses all three, and the classifier derives them. A fourth ontology, where one
-range clashes with a class assertion, is inconsistent for all of them. The tests in
-`crates/sparkles-owl/tests/integration/classify.rs` hold the four cases with HermiT's answers.
+HermiT 1.4.5.519 matched both Sparkles and ELK on all 36 ORE EL files where either EL
+reasoner reported partial axiom use or possible incompleteness. On four small range-plus-individual
+test ontologies (`crates/sparkles-owl/tests/integration/classify.rs`), Sparkles, HermiT,
+Konclude and Whelk derive three entailments/inconsistencies that ELK misses.
 
 ### Complete EL
 
-The [OWL 2 EL coverage test](runs/2026-11-03-el-complete-agreement-c4df06fe/record.json)
-reported no partially used axiom in the 298 ORE ontologies. The classifier
-reports partial use for literals it cannot compare and for property chains
-through the top object property. Its taxonomies matched ELK's on GO,
-ChEBI lite and all 298 ORE ontologies. Konclude agreed on all except
-[GO](#whelk-and-konclude).
-
-A separate test generated 400 random OWL 2 EL ontologies with seed 587
-to exercise cases outside the ORE sample. Each has six classes, four object properties, three data
-properties, four individuals and 8 to 22 axioms. The axioms draw on class and property
-assertions, negative assertions, same and different individuals, `ObjectOneOf` and
-`ObjectHasValue`, domains and ranges, regular chains, transitive and reflexive
-properties, functional data properties, the top object property, data ranges,
-numeric, string and date-time literals, and keys. HermiT finds 76 of them
-inconsistent. The classifier entails exactly HermiT's subsumptions between named
-classes on all 400, reports no axiom as used in part, and agrees with HermiT on which
-ontologies are inconsistent. Konclude stopped with a segmentation fault on 10 of them
-and differs from HermiT on 4 of the other 390. On `case-074` it misses a subsumption
-from a range of `xsd:token` under `rdfs:Literal`, on `case-124` one from the top
-object property, and on `case-075` and `case-261` it takes the `owl:rational` value
-3/2 for an integer. HermiT's answer follows from the axioms in each case, and the
-fixture test keeps the four cases with these reasons. `tests/el_fixtures.rs` checks
-the suite on every test run.
-
-The classifier's direct hierarchy of the Gene Ontology release is also the
-hierarchy that the release asserts, which GO's pipeline computes with ELK. Both sides
-have 57,456 direct subsumptions between named classes, and none is missing or extra.
-For the ChEBI lite release 256, every one of the 300,224 asserted subsumptions between
-named classes is entailed, and every one of the classifier's 296,173 direct
-subsumptions is asserted. ChEBI asserts some edges that other edges imply, so the
-classifier's direct hierarchy is the transitive reduction of the asserted one.
-`scripts/el-oracle.py --asserted` made both of these comparisons.
-
-SNOMED CT is not available to the project and was not used.
+On the [OWL 2 EL coverage run](runs/2026-11-03-el-complete-agreement-c4df06fe/record.json),
+Sparkles reported zero partially used axioms across all 298 ORE EL files and matched ELK
+everywhere (and Konclude everywhere except [GO](#whelk-and-konclude)). On 400 generated
+OWL 2 EL ontologies (seed 587, `tests/el_fixtures.rs`), Sparkles matched HermiT on all
+400 (76 inconsistent), while Konclude crashed on 10 and differed from HermiT on 4.
 
 ### Whelk and Konclude
 
-Konclude 0.7.0-1138, a complete OWL 2 DL reasoner, gives the classifier's taxonomy on all
-298 ORE ontologies and on ChEBI lite, and finds `ore_ont_6720` inconsistent as the
-classifier does. On the Gene Ontology its taxonomy has 7 direct edges that the
-classifier's and ELK's do not, such as filopodium membrane `GO_0031527` under organelle
-membrane `GO_0031090`, and it entails 14 subsumptions between named classes that they do
-not. All 14 follow from `InverseObjectProperties(part_of has_part)`, the one GO
-axiom outside OWL 2 EL, which both EL reasoners leave out and report. Part of is
-transitive, and a membrane-bounded organelle is defined as an organelle that has a
-membrane as a part. A filopodium membrane is part of a filopodium, which is part of the
-actin cytoskeleton, an organelle. The inverse then makes that cytoskeleton a
-membrane-bounded organelle and the membrane an organelle membrane.
-Konclude and Whelk 1.2.1 both agree with HermiT on the four range test
-ontologies, including the two subsumptions and the inconsistency that ELK misses.
-
-Whelk, a second OWL 2 EL reasoner, gives the classifier's taxonomy on GO, ChEBI lite and
-296 of the ORE ontologies. On `ore_ont_412`, a BioTop ontology with 18 two-property chains
-and no axiom outside OWL 2 EL, Whelk entails 20,401 subsumptions between named classes
-where the classifier, ELK and Konclude entail 20,802, and none that they do not, so Whelk
-misses 401 there. Whelk
-exceeded the 12 GiB memory cap of the laptop run on `ore_ont_3524`. The
-[agreement record](runs/2026-11-02-reasoners-agreement-91a7b160/record.json) keeps every
-comparison, the trace of the GO subsumptions and the script that counts entailed
-subsumptions.
+Konclude 0.7.0-1138 matches Sparkles on all 298 ORE EL files and ChEBI lite. On GO,
+Konclude derives 14 additional subsumptions (7 direct edges) via the one non-EL axiom
+`InverseObjectProperties(part_of has_part)` that EL reasoners omit. Whelk 1.2.1 matches
+on GO, ChEBI lite and 296 ORE files, missing 401 subsumptions on `ore_ont_412` and hitting
+the 12 GiB laptop cap on `ore_ont_3524`
+([record](runs/2026-11-02-reasoners-agreement-91a7b160/record.json)).
 
 ## ROBOT
 
-OBO release pipelines classify with ROBOT's `reason`, `reduce`, `relax` and `materialize`
-commands. `sparkles ontology reason`, `reduce`, `relax` and `materialize` take ROBOT
-1.9.11's options and defaults and chain in one process.
+`sparkles ontology reason`, `reduce`, `relax` and `materialize` mirror ROBOT 1.9.11
+defaults and chain in memory without intermediate disk I/O.
 
 ### ROBOT workflows
 
-ROBOT 1.9.11 ran each command with its bundled ELK 0.6.0 on GO and ChEBI lite, from the release's
-RDF/XML file to a written functional-style file, and the Sparkles commands ran on the
-same files with their default options. `scripts/elk-compare/ofn-axioms.py --all`
-compared each pair of outputs after expanding prefixed names and sorting the operands of
-n-ary axioms. The outputs are equal axiom for axiom, annotations included, for every
-command and for the chain `reason relax reduce`.
+All four commands and the `reason relax reduce` chain match ROBOT 1.9.11 (bundled ELK
+0.6.0) axiom for axiom on GO and ChEBI lite, including annotations:
 
 | Output | GO axioms | GO logical axioms | ChEBI lite axioms | ChEBI lite logical axioms |
 |---|---:|---:|---:|---:|
@@ -920,17 +513,9 @@ command and for the chain `reason relax reduce`.
 | `relax` | 617,214 | 91,704 | 1,666,767 | 409,525 |
 | `reason relax reduce` | 622,357 | 96,847 | 1,677,573 | 420,331 |
 
-The logical axioms are every axiom but the declarations and the annotation axioms. In
-every output, each asserted subsumption between named classes is entailed by the
-classifier's taxonomy, and each direct edge of the taxonomy is asserted. `reduce` leaves
-exactly the 57,456 direct subsumptions of GO and the 296,173 of ChEBI lite between named
-classes, which `scripts/el-oracle.py --asserted` compared.
-
-On `forge`, each command ran three times end to end from the release's
-RDF/XML file to the written functional-style file. The table gives the median time in
-seconds and the median peak resident memory in MiB. ROBOT's `reason` figures come from
-the [reference reasoners run](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json) on
-the same host and files, with an 8 GiB heap.
+End-to-end Forge medians (3 runs, RDF/XML to functional-style, seconds and peak RSS MiB,
+ROBOT with 8 GiB heap, [record](runs/2026-11-03-robot-commands-forge-71fcf893/record.json),
+[ROBOT reason](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json)):
 
 | Run | GO time | GO peak RSS | ChEBI lite time | ChEBI lite peak RSS |
 |---|---:|---:|---:|---:|
@@ -941,17 +526,8 @@ the same host and files, with an 8 GiB heap.
 | `sparkles ontology reason relax reduce` | 3.87 | 1,527 | 10.27 | 2,516 |
 | `sparkles ontology classify` | 2.77 | 1,374 | 5.61 | 2,563 |
 
-`sparkles ontology reason` writes the same ontology as `robot reason` 4.1 times as fast
-on GO and 4.0 times on ChEBI lite, in 42% and 30% of its peak resident memory. The
-chain `reason relax reduce` takes 12% more time than `reason` alone on GO and 33% more
-on ChEBI lite. `reduce` classifies the relaxed ontology again in memory, and no file is
-read or written between the commands. `classify` writes the taxonomy only. The
-[run record](runs/2026-11-03-robot-commands-forge-71fcf893/record.json) keeps every
-round, the host, the binary's checksum and the axiom comparison.
-
-The laptop runs give only a rough indication of scale. Each command ran
-once under load. End-to-end time is in seconds and peak resident memory
-in MiB. These figures cannot be compared with the `forge` timings.
+Approximate single-run laptop scale reference for ROBOT commands (8 GiB heap, under load,
+not comparable with Forge):
 
 | Run | GO time | GO peak RSS | ChEBI lite time | ChEBI lite peak RSS |
 |---|---:|---:|---:|---:|
@@ -962,25 +538,11 @@ in MiB. These figures cannot be compared with the `forge` timings.
 | `robot materialize` | 14.4 | 2,106 | 37.7 | 7,509 |
 | `robot reason relax reduce` | 23.2 | 7,088 | 68.4 | 8,612 |
 
-ROBOT ran with an 8 GiB heap. The materialized property was part of, `BFO:0000050`, for
-GO and has role, `RO:0000087`, for ChEBI lite.
-
 ### Materialize
 
-`sparkles ontology materialize` with part of on GO and has role on ChEBI lite writes the
-same ontology as `robot materialize` with ELK, axiom for axiom. The outputs hold 608,460
-axioms on GO and 1,666,767 on ChEBI lite, and neither command adds an axiom, since both
-releases already assert every direct existential superclass for those properties.
-
-On GO, selecting regulates (`RO:0002211`) adds 310 axioms through its
-subproperties. Selecting all object properties adds none on GO and 13
-on ChEBI lite, all with `RO:0018036`. The ROBOT agreement check covered
-only the single-property runs for part of and has role.
-
-On `forge`, each Sparkles command ran three times from the release's RDF/XML
-file to the written functional-style file. The table gives median time in
-seconds and median peak resident memory in MiB. The only ROBOT materialization
-timings are from the loaded laptop.
+Single-property materialization (`BFO:0000050` on GO, `RO:0000087` on ChEBI lite) matches
+`robot materialize` axiom for axiom. Forge medians (3 runs, RDF/XML to functional-style,
+[record](runs/2026-11-03-materialize-forge-81851812/record.json)):
 
 | Run | GO time | GO peak RSS | ChEBI lite time | ChEBI lite peak RSS |
 |---|---:|---:|---:|---:|
@@ -990,19 +552,17 @@ timings are from the loaded laptop.
 | `sparkles ontology materialize --term RO:0002211` | 3.42 | 1,519 | | |
 | `sparkles ontology reason materialize reduce` | 4.14 | 1,530 | | |
 
-One property takes about as long as `reason`, because the classifier runs once with a
-class named for each restriction of that property. Each named restriction holds
-memory, so one property on ChEBI lite adds 318 MiB of peak resident memory to
-`reason`'s, and each of its other eight properties adds about 280 MiB more. On GO, which
-also has nine properties, all of them together add 161 MiB. The
-[run record](runs/2026-11-03-materialize-forge-81851812/record.json) keeps every round,
-the host, the binary's checksum and the axiom comparison.
+Each materialized property adds named restriction classes (~280–318 MiB per property on
+ChEBI lite, 161 MiB across all nine on GO). ROBOT parity covered the single-property runs
+only.
 
 ## File classification
 
-`sparkles ontology classify FILE` reads a single graph into memory without a
-store. The Forge figures are medians over five rounds, from process start to
-exit including taxonomy output. Times are in seconds and peak RSS in MiB.
+End-to-end `sparkles ontology classify FILE` Forge medians (5 rounds, seconds and peak
+RSS MiB). Functional-style parses directly in parallel, whereas RDF/XML spends most of its
+time in single-threaded reverse mapping (0.57 s parse / 1.4 s map on GO, 0.81 s / 2.9 s
+on ChEBI lite on Atlas). Unlike [`robot reason`](#robot-workflows), `classify` writes only
+the taxonomy.
 
 | File | Threads | File path | File path peak RSS |
 |---|---:|---:|---:|
@@ -1015,37 +575,15 @@ exit including taxonomy output. Times are in seconds and peak RSS in MiB.
 | ChEBI lite, RDF/XML | all | 5.93 | 2,503 |
 | | 1 | 6.59 | 2,482 |
 
-The functional-style reader parses in parallel and retains axioms directly.
-For RDF/XML, parallel parsing produces triples that one thread maps back
-to axioms. A separate run on `atlas` measured 0.57 s for parsing and 1.4 s
-for reverse mapping out of 2.9 s on GO. The same stages took 0.81 s and
-2.9 s out of 5.7 s on ChEBI lite.
-
-On `forge`, [`robot reason`](#robot-workflows) took 14.0 s on GO and
-30.6 s on ChEBI lite from RDF/XML, 5.1 and 5.2 times the corresponding
-Sparkles times. ROBOT writes the whole ontology with inferred axioms.
-`sparkles ontology classify` writes only the taxonomy.
-
 ## Reference reasoners
-
-Sparkles, ELK 0.6.0, Konclude 0.7.0-1138, Whelk 1.2.1 and HermiT 1.4.5.519 ran on
-`forge`, one process at a time under the bench lock.
 
 ### The reference reasoners on the benchmark host
 
-The tables give median classification times in seconds, excluding input
-parsing. [Sparkles, ELK and Konclude](runs/2026-11-03-el-scaling-forge-65a7591d/record.json)
-ran five times on GO and ChEBI lite and three times per ORE ontology.
-[Whelk and HermiT](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json)
-ran on one thread. Whelk used the same repetition counts. HermiT ran
-three times on GO and ChEBI lite and once per ORE ontology. Each reasoner
-reused one process for repeated runs except Konclude, which started one
-process per run. Its logged processing time minus parsing includes writing
-the class hierarchy.
-
-All taxonomies matched Sparkles' except on GO, where Konclude and HermiT
-both derived [seven additional direct edges](#whelk-and-konclude) through
-the inverse property.
+Post-parse classification medians on Forge in seconds ([Sparkles, ELK, Konclude](runs/2026-11-03-el-scaling-forge-65a7591d/record.json),
+[Whelk, HermiT](runs/2026-11-03-reasoners-forge-ea96e8f5/record.json)). Konclude's logged
+processing time minus parsing includes writing the hierarchy. All taxonomies matched
+Sparkles except GO, where Konclude and HermiT derive [7 extra direct edges](#whelk-and-konclude)
+via `InverseObjectProperties`.
 
 | Ontology | Threads | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1053,8 +591,6 @@ the inverse property.
 |  | 8 | 0.08 | 0.58 | 1.32 |  |  |
 | ChEBI lite | 1 | 1.05 | 6.61 | 4.24 | 16.47 | 111.55 |
 |  | 8 | 0.39 | 2.59 | 4.16 |  |  |
-
-The ORE columns give the thread count after each tool's name.
 
 | Ontology | Classes | Classifier 1 | Classifier 8 | ELK 1 | ELK 8 | Konclude 1 | Konclude 8 | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -1067,24 +603,13 @@ The ORE columns give the thread count after each tool's name.
 | `ore_ont_14042` | 517,023 | 1.10 | 0.47 | 6.96 | 8.09 | 7.11 | 7.02 | 14.63 | 513.47 |
 | `ore_ont_11395` | 517,023 | 1.09 | 0.49 | 6.96 | 7.03 | 7.09 | 7.09 | 15.14 | 525.19 |
 
-Konclude classified GO in about 1.3 s, ChEBI lite in 4.2 s and the largest
-ORE ontology in 12.4 s on either one or eight threads. Across these inputs,
-ELK took 4.2–8.8 times as long as Sparkles on one thread and 6.6–17 times
-as long on eight. Konclude took 4.0–23 times as long. ELK was slower on
-eight threads than on one for `ore_ont_14042` and `ore_ont_11395`.
-HermiT took 29 s on GO, 112 s on ChEBI lite and up to 525 s on ORE.
-
-Peak memory is each process's peak resident set in MiB, on eight threads where the tool
-uses them. The JVMs ran with fixed heaps of 4 GiB for ELK on GO and ChEBI lite and
-10 GiB on ORE, and 8 to 10 GiB for Whelk and HermiT, so their resident sets follow the
-heap more than their live data.
+Peak RSS (MiB, 8 threads where supported). JVM resident sets reflect fixed heaps (4–10 GiB)
+more than live data:
 
 | Ontology | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|
 | GO | 295 | 2,398 | 713 | 5,167 | 6,011 |
 | ChEBI lite | 988 | 4,452 | 2,233 | 8,372 | 7,351 |
-
-The ORE ontologies' peak memory follows.
 
 | Ontology | Classifier | ELK | Konclude | Whelk | HermiT |
 |---|---:|---:|---:|---:|---:|
@@ -1097,22 +622,13 @@ The ORE ontologies' peak memory follows.
 | `ore_ont_14042` | 1,383 | 7,225 | 4,212 | 9,873 | 8,271 |
 | `ore_ont_11395` | 1,406 | 6,645 | 4,283 | 9,918 | 8,242 |
 
-The run records hold every output line, the oracle's reports, the taxonomy hashes and
-the scripts that ran.
-
 ## Against ELK
 
-ELK 0.6.0 and Sparkles ran alone on `forge` under the benchmark lock.
-Each process classified GO and ChEBI lite five times and each ORE ontology three times.
-Times are the median classification time in ms. The classifier's time starts with the
-axioms read and ends with the taxonomy built. ELK's starts at the creation of the
-reasoner over the OWL API ontology and ends with its class hierarchy, so it leaves out
-the OWL API's load of the file, as the classifier's leaves out its parse. Peak memory is
-each process's peak resident set in MiB, which for the classifier includes the axioms
-read and for ELK the OWL API ontology. ELK ran with a fixed heap of 4 GiB for GO and
-ChEBI lite and 10 GiB for the ORE ontologies. The ORE ontologies are the largest of the
-ORE 2015 EL sample by classification time, and `ore_ont_868`, `ore_ont_9674` and
-`ore_ont_10689` are versions of one ontology.
+Post-parse classification medians (ms) and peak RSS (MiB) on Forge (identical taxonomies
+across all rows and thread counts). ELK used fixed 4 GiB heaps on GO/ChEBI and 10 GiB on
+ORE (live heap after full GC in a [smaller-heap run](runs/2026-11-02-elk-forge-aa0a41a6/record.json)
+was 150 MiB on GO and 688 MiB on ChEBI lite). `ore_ont_868`, `9674` and `10689` are
+versions of one ontology.
 
 | Ontology | Classes | Threads | Classifier | Peak RSS | ELK | ELK peak RSS | ELK time over the classifier's |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1137,26 +653,11 @@ ORE 2015 EL sample by classification time, and `ore_ont_868`, `ore_ont_9674` and
 | `ore_ont_3836` | 58,887 | 1 | 569 | 1,182 | 4,829 | 5,545 | 8.5 |
 | | | 8 | 225 | 1,202 | 4,621 | 5,847 | 20.5 |
 
-The classifier is at least 3.1 times as fast as ELK on every ontology and thread count,
-and the closest case is `ore_ont_13482` on one thread, an ontology of 58,376 classes
-whose 689,540 axioms give 659,619 small contexts. On eight threads it is 6.6 times as
-fast on ChEBI lite and 8.8 to 20.5 times as fast on the ORE ontologies. Its peak
-resident set is below ELK's on every run. The taxonomies of both reasoners agree on
-every ontology and thread count, and each reasoner gives the same taxonomy on one and
-eight threads.
-
-ELK's resident memory reflects its heap setting. In a
-[run with smaller heaps](runs/2026-11-02-elk-forge-aa0a41a6/record.json),
-ELK's live heap after a full collection was 150 MiB for GO and 688 MiB
-for ChEBI lite.
-
 ## Classification time and memory
 
-The table breaks down the last classification in the same `forge` run by
-stage in milliseconds. Index time includes normalization. The estimate is
-the classifier’s peak memory estimate in MiB. A separate four-thread run of
-`el_classify --heap` on a Namespace instance measured peak heap use in MiB
-beyond the input axioms. The counted heap appears once per ontology.
+Stage breakdown (ms) from the same Forge run plus peak post-parse heap (MiB) from a
+separate four-thread Namespace `--heap` run. Estimates stay within 15% of counted heap. On
+8 threads, single-threaded index merging dominates `ore_ont_13482` and `ore_ont_1559`.
 
 | Ontology | Threads | Index | Saturation | Taxonomy | Estimate | Counted heap |
 |---|---:|---:|---:|---:|---:|---:|
@@ -1171,26 +672,10 @@ beyond the input axioms. The counted heap appears once per ontology.
 | `ore_ont_1559` | 1 | 629 | 227 | 113 | 390 | 370 |
 | | 8 | 307 | 48 | 50 | | |
 
-On eight threads, indexing took the most time on `ore_ont_13482` and
-`ore_ont_1559`. On `ore_ont_868`, taxonomy construction took 267 ms and
-indexing 263 ms. Normalization ran in parallel. Merging names and expressions
-and building the index ran on one thread. `ore_ont_13482` has 659,619 small contexts.
-
-The peak estimate was within 15% of the counted heap on each ontology.
-Sparkles reads the axioms in place, so peak RSS includes one copy of them.
-
 ### Reduced automata of the Horn rules
 
-Sparkles uses automata to follow chains of properties. Merging equivalent
-states and dropping redundant or unreachable transitions can reduce the
-number of conclusions the classifier needs to store. The effect depends
-on the ontology.
-
-On Forge, six rounds alternated the order of the baseline and the builds
-with different reductions. All four configurations produced identical
-taxonomy hashes in every round. The table compares the baseline with
-all three reductions enabled on one thread. Times are medians of process
-medians. Memory is median peak resident size.
+Six alternating Forge rounds (1 thread, identical taxonomy hashes) comparing baseline vs
+all three property-chain automaton reductions:
 
 | ORE ontology | Classification time | Peak memory | Conclusions |
 |---|---:|---:|---:|
@@ -1199,65 +684,32 @@ medians. Memory is median peak resident size.
 
 ### Horn individuals
 
-The [Horn rules](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
-cover individuals, functional data properties and top properties. The
-ORE 2015 DL development set contains 73 Horn files. HermiT 1.4.5.519
-classified 68 within 1,200 s per file on the laptop. Of the 47 files using
-these constructs, 44 had a reference. The exceptions were `ore_ont_11311`,
-`ore_ont_16744` and `ore_ont_8737`.
-
-On four threads, Sparkles matched HermiT on 34 files and returned sound
-partial results on 33. The partial runs excluded anonymous individuals
-on 29 files and datatypes outside OWL 2 EL or data cardinalities on four.
-The parser rejected `ore_ont_9881` because of an invalid IRI.
-
-Sparkles matched HermiT's taxonomy on all 300 generated Horn ontologies
-on one and eight threads. The generator used seed 692 and covered nominals,
-inverse roles, functionality, universals, self restrictions and disjoint
-and asymmetric roles.
+Across 73 ORE 2015 DL development Horn files (68 with HermiT references within 1,200 s,
+`ore_ont_9881` rejected for invalid IRI), Sparkles matched HermiT on 34 complete files and
+returned sound partial results on 33 (excluding anonymous individuals on 29 and non-EL
+datatypes/cardinalities on 4), plus 300/300 generated Horn ontologies (seed 692,
+[spec](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)).
 
 ### The Horn rules with individuals against Konclude
 
-Sparkles and Konclude 0.7.0-1138 classified the [47 Horn files](#horn-individuals)
-on `atlas` with one and four threads. The tools alternated order across
-three rounds, with a separate process per tool, file and thread count.
-Each ran alone under both host locks in a 13 GiB scope.
+Three alternating Atlas rounds across all [47 Horn-with-individuals files](#horn-individuals)
+(1 and 4 threads, 13 GiB scope, [record](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json))
+plus a [separate 1-thread HermiT run](runs/2026-12-07-horn-hermit-atlas/record.json)
+(10 GiB heap, 180 s limit). All three reasoners agreed on the 44 HermiT-completed files,
+and Sparkles matched Konclude on the other 3.
 
-Sparkles timed classification without reading the file. Each process
-reported the median of three classifications, except on `ore_ont_8737`
-and `ore_ont_16744`, which ran once per process. As in the
-[reference reasoner comparison](#reference-reasoners), Konclude's logged
-processing time minus parsing includes writing the hierarchy. The table
-gives medians across rounds in milliseconds for files above 40 ms on one
-thread and two assertion-heavy files. The
-[run record](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json)
-covers every file and round.
-
-At both thread counts Sparkles used every axiom and matched HermiT
-1.4.5.519 on all 44 files with a reference. Konclude also matched HermiT
-on all 44. Sparkles matched Konclude on the other three files.
-
-Sparkles took less time than Konclude in every round on every file at
-both thread counts. Across the [47 files](runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json),
-the geometric mean of Sparkles time divided by Konclude time was 0.087
-on one thread and 0.084 on four, corresponding to speedups of 11.5× and
-12.0×. The largest ratio of medians was 0.43 on one-thread `ore_ont_8737`.
-
-Comparing Sparkles' internal read and first classification times with
-Konclude's full process wall time gives geometric mean ratios of 0.18 on
-one thread and 0.15 on four. The maximum was 0.67 on `ore_ont_13762`,
-where both measurements finished within 20 ms. Konclude logs whole
-milliseconds, limiting precision on the ten files it classified in 20 ms
-or less.
-
-On four threads, Sparkles classified the two large OBO files in 1.5 and
-1.8 s with peak resident sets of 2.2 and 2.5 GiB. Konclude used 6.7 and
-7.8 GiB respectively.
+Across all 47 files, Sparkles beat Konclude in every round with geometric mean speedups of
+11.5× (1 thread) and 12.0× (4 threads) post-parse (5.6× and 6.7× including Sparkles read
+time vs Konclude full wall time). Across the 44 HermiT-completed files, geometric means
+were 9.61 / 9.48 ms (Sparkles 1T/4T), 119.5 / 116.6 ms (Konclude 1T/4T) and 390.6 ms
+(HermiT 1T). On the two largest OBO files (4 threads), Sparkles used 2.2 and 2.5 GiB peak
+RSS vs Konclude's 6.7 and 7.8 GiB. Konclude logs whole milliseconds, limiting precision on
+files under 20 ms. Table lists files above 40 ms on 1 thread plus two assertion-heavy files:
 
 | Ontology | Classifier 1 | Konclude 1 | Ratio 1 | Classifier 4 | Konclude 4 | Ratio 4 | HermiT 1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `ore_ont_16744` | 4,352 | 10,811 | 0.40 | 1,790 | 10,920 | 0.16 | timeout (>180 s) |
-| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 | OOM / error |
+| `ore_ont_8737` | 4,100 | 9,557 | 0.43 | 1,529 | 9,400 | 0.16 | error (exit 1) |
 | `ore_ont_3914` | 880 | 5,117 | 0.17 | 501 | 3,642 | 0.14 | 50,890 |
 | `ore_ont_10073` | 154 | 2,326 | 0.07 | 106 | 1,857 | 0.06 | 3,500 |
 | `ore_ont_5481` | 138 | 2,253 | 0.06 | 107 | 1,836 | 0.06 | 3,230 |
@@ -1273,23 +725,11 @@ On four threads, Sparkles classified the two large OBO files in 1.5 and
 | `ore_ont_14375` | 26.9 | 362 | 0.07 | 24.3 | 320 | 0.08 | 1,176 |
 | `ore_ont_10951` | 12.0 | 251 | 0.05 | 12.1 | 245 | 0.05 | 515 |
 
-A [separate HermiT run](runs/2026-12-07-horn-hermit-atlas/record.json)
-on `atlas` used one thread, `-Xms1g -Xmx10g`, a 13 GiB scope and the same
-host locks. HermiT 1.4.5.519 completed the 44 files with taxonomy references.
-It timed out at 180 s on `ore_ont_11311` and `ore_ont_16744` and failed
-during tableau satisfiability with a 10 GiB heap on `ore_ont_8737`.
-
-Across the 44 completed files, geometric mean classification times on one
-and four threads were 9.61 and 9.48 ms for Sparkles and 119.5 and 116.6 ms
-for Konclude. HermiT took 390.6 ms on one thread, 40.6× the one-thread
-Sparkles time and 41.2× the four-thread time.
-
 ### Link products in runs
 
-Sparkles classified `ore_ont_8737` once per thread count on an idle
-`atlas` with a 13 GiB limit and no swap in use. This ontology contains
-2,544,786 axioms of the form `C ⊑ ∃r.D` over a transitive symmetric role
-and has no class hierarchy.
+Single-run Atlas scaling on `ore_ont_8737` (2,544,786 `C ⊑ ∃r.D` axioms over a transitive
+symmetric role, 13 GiB limit). Konclude took 9.49–9.73 s (plus 13.7–14.2 s parse) at
+6.7 GiB RSS across 1, 4 and 12 workers:
 
 | Threads | Classification, s | Saturation, s | Peak resident set, GiB | Peak estimate, GiB | Conclusions taken, billions |
 |---:|---:|---:|---:|---:|---:|
@@ -1297,23 +737,11 @@ and has no class hierarchy.
 | 4 | 14.0 | 13.5 | 5.07 | 2.15 | 1.26 |
 | 12 | 9.4 | 9.0 | 7.86 | 3.48 | 1.32 |
 
-Konclude 0.7.0-1138 classified the same file on `atlas` in 9.49 s with one
-worker, 9.65 s with four and 9.73 s with twelve. Parsing took a separate
-13.7 to 14.2 s. Konclude used 6.7 GiB of resident memory. On four threads
-Sparkles took about 1.4 times as long to classify the file and used about
-three quarters of the memory. On twelve threads Sparkles finished in
-9.4 s and used 7.86 GiB.
-
 ### Guarded Horn rules with individuals
 
-HermiT agrees on the named-class taxonomy of 906 ontologies
-tested at levels 0, 1 and 2 on one thread and level 2 on eight, and of 369
-witness cases tested at all three levels on one and eight threads.
-
-A same-snapshot diagnostic built on Stanley runs the witness
-predicate with and without covered-successor recognition, then compares the
-IRIs of the named classes that reach each result before running any world.
-Each comparison uses one saturated state. All 2,674 processes succeeded.
+HermiT agreed on 906 ontologies (levels 0–2) and 369 witness cases (1 and 8 threads).
+Covered-successor recognition never changed the selected named-class set across 2,674
+diagnostic runs ([record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json)):
 
 | Corpus | Inputs per thread count | Threads | Changed witness sets | Changed named-class sets |
 |---|---:|---:|---:|---:|
@@ -1322,28 +750,12 @@ Each comparison uses one saturated state. All 2,674 processes succeeded.
 | Full generated corpus | 968 | 1 | 18 | 0 |
 | Full generated corpus | 968 | 8 | 16 | 0 |
 
-The full corpus includes 348 of the HermiT-checked cases. The
-`covered_successor_witness.ofn` integration fixture preserves the exact input
-of a checked hand case. With the clause it has one witness and without it
-two, and the world for the same named class is selected in both paths on
-both thread counts. The [witness record](runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json) retains
-the class sets and the diagnostic patch.
-
 ### The bound on the disjunctive attempt beyond the development set
 
-The Boat runs covered the ORE 2015 DL development and final sets and
-disjoint copies of three generated ontologies. They excluded the held-out
-set. Of the final files, 82 contained an axiom outside the Horn fragment.
-Of the other 105, the EL rules classified 55 and the Horn rules classified
-49. The parser rejected `ore_ont_16542`.
-
-Across the two sets, 32 files reached a disjunctive attempt. On one thread
-the default work or width limit stopped nine attempts. A separate file,
-`ore_ont_7192`, exceeded its 6 GiB cap. The table shows one eight-thread
-run of each of the nine with both limits disabled. A diagnostic build
-logged work at 65,536 conclusions, then at each power of two and halfway
-between successive powers. The checkpoints bracket the point at which
-each run exhausted its memory budget.
+On Boat (ORE 2015 DL development and final sets, 32 disjunctive attempts), default limits
+stopped 9 files (`ore_ont_7192` hit its 6 GiB cap). Disabling limits on 8 threads finished
+only 2 of the 9 (`ore_ont_2738` and `ore_ont_1603`), while the other 7 hit memory or the
+900 s timeout ([record](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json)):
 
 | Ontology | Set | Classes | Default bound | Eight threads with the bound off |
 |---|---|---:|---:|---|
@@ -1357,30 +769,9 @@ each run exhausted its memory budget.
 | `ore_ont_541` | development | 59 | 2,097,152 | Passes its memory budget after more than 268 million |
 | `ore_ont_11554` | final | 95 | 2,097,152 | Last checkpoint at 201,326,592 about 644 s after its first, then the 900 s timeout |
 
-`ore_ont_4669` passes its memory budget before its bound in the one-thread default run and
-in the eight-thread run. Across every run with the bound off, `ore_ont_2738` finishes after
-39.4 to 40.2 million conclusions and `ore_ont_1603` after 9.0 to 12.1 million. The release build
-also ran both on one and four threads by default and with the work bound off and the
-default width limit kept. Both give the same taxonomy in every arm, and finishing takes
-the axioms left out from 13 to none and from 86 to 14. In one classification each, whose
-wall times on the Boat worker are approximate, `ore_ont_2738` took 40.9 s on one thread
-and 16.7 s on four with the work bound off against 17.2 and 18.0 s by default, and
-`ore_ont_1603` took 37.3 and 34.2 s against 1.5 and 1.4 s. The generated ontology
-`g02304`, with 11 classes, finishes after 535,722 conclusions on one thread, and its
-attempt on four disjoint copies finishes after 2,142,888 with the bound off but passes the
-floor of 2,097,152 with it. On four threads three copies already pass it, and copies of
-`g00740` and `g01228` behave alike.
-
-The diagnostic build also counted how many conclusions the clause stores kept and how many
-they found subsumed. The comparison below takes the files whose default bound is above the
-floor, labels each by the outcome of its attempt in the eight-thread run above, and reads
-each run at its first checkpoint at or past 2,097,152 conclusions. The matrix ran each such
-file three times per number of threads. The files that finish ran with the bound off. The
-others ran with a bound of 8,388,608, at which 52 of their 54 runs ended, and the other two
-ended at their memory budget. `ore_ont_2738` ran ten more times per number of threads with a
-bound of 2,400,000. The share that the stores drop as subsumed separates the two groups
-within one, four and eight threads, the numbers of threads that measured both, but no one
-share separates them on every number.
+Subsumed-conclusion share at the 2,097,152 checkpoint separates finishing from OOM files
+within each thread count, though no single threshold separates them across all thread
+counts ([clause-store analysis](../../specs/F24-owl-classification/SPEC.md#outcome)):
 
 | Threads | Runs | Files that finish | Files that pass their memory budget |
 |---:|---|---:|---:|
@@ -1389,40 +780,28 @@ share separates them on every number.
 | 4 | 3 per file and 10 more of `ore_ont_2738` | 0.409 to 0.696 | 0.000 to 0.319 |
 | 8 | 3 per file and 10 more of `ore_ont_2738` | 0.390 to 0.678 | 0.000 to 0.287 |
 
-On four and eight threads, `ore_ont_2738` alone set the lower end of the
-range for files that finished. The [analysis of clause stores](../../specs/F24-owl-classification/SPEC.md#outcome)
-also found overlap between the two groups in the largest store size, work
-per store and growth in live clauses from two to four million conclusions.
-The [run record](runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json)
-contains the summaries.
-
 ### Default marker repair and side-table state
 
-The [marker repair and side-table runs](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json)
-used patched measurement builds on a Boat worker. The corpus results
-apply only to the locking, race handling and memory accounting in those
-builds.
-
-Of 18,916 files in 33 generated sets, 18,870 had usable HermiT 1.4.5
-references. Each file with a reference ran twice, once with cautious expansion on one
-thread and once with eager expansion and four threads requested. The default fixed rooted
-steps saturate on one worker. The parser rejected the same 690 files in `fz`
-and `gen` in both configurations, excluding 1,380 rows and leaving 36,360
-usable rows, 18,180 per configuration.
-
-With default marker repair, Sparkles returned 34,810 answers. Only the two
-rows for `s2-g2-150` differed from HermiT. In every setting Sparkles derived
-four subsumptions that HermiT omitted.
-
-With `--no-dl-steps`, four concurrent workers shared the side table.
-Repeated runs on six sets including `av`, `ps` and fixtures, and
-`Classifier` runs on nine sets, produced no HermiT disagreements. The
-study did not measure the cost of the four-worker mutex on Intel hardware.
+Across 18,180 parsed generated files per mode (36,360 usable rows, patched Boat builds,
+[record](runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json)), default marker
+repair returned 34,810 answers matching HermiT except `s2-g2-150` (4 subsumptions HermiT
+omitted). Four-worker side-table runs (`--no-dl-steps`) had zero HermiT disagreements.
+Mutex cost was not measured on Intel hardware.
 
 ## Run environment and provenance
 
 The table gives host, build and input details for each study. Working
 measurements have no linked run archive.
+
+For the [wine ablations](#checked-finite-models-on-the-rooted-wine-ablations),
+the release executable had SHA-256 `92f546cfaaf4b1e2ff4715d697fc491ff4257d66a16bc28119e58e41f3af5e7a`.
+The ablated input digests were `5ba013ac17cf83868fcf5efcd214aa71b359a3a0012de3d8f10b6a9c1f2ab349`
+for `9890` and `7347c22705ae9d5e8254d84d005ceaa59512f36ef7e26d37442b8cc7df5e3a28`
+for `13545`.
+
+The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
+`ore2015_sample.zip` from Zenodo record 18578. Its SHA-256 is
+`5bec1016e6e08740f1c442e2fa06ba47ad532ddd549f851bfd4ff89742faf55d`.
 
 | Study | Host | Build | Inputs and digests | Evidence |
 |---|---|---|---|---|
@@ -1456,27 +835,6 @@ measurements have no linked run archive.
 
 ## Records
 
-The [ELK incremental agreement and timing record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
-covers 300 cases, 80 on `stanley` and 220 on `atlas`. Timing on `atlas`
-used 384 processes with default settings and 96 with coverage disabled
-on GO and ChEBI lite. The archive includes the systemd journal, lock
-commands, timing drivers and binary, jar and workload digests.
-
-The [materialize record](runs/2026-11-03-materialize-forge-81851812/record.json) holds
-every round of `materialize`, `reason` and the chain on GO and ChEBI lite, the binary
-and data hashes, the comparison with ROBOT's materialize outputs and the warnings.
-
-The [reference reasoner agreement record](runs/2026-11-02-reasoners-agreement-91a7b160/record.json)
-holds Whelk's and Konclude's output lines and comparisons on the range test ontologies,
-GO, ChEBI lite and the ORE 2015 sample, the ROBOT runs and their checks, and the trace of
-Konclude's extra GO subsumptions. Its times also come from a loaded laptop.
-
-The [ground-body cut study](../../specs/F24-owl-classification/SPEC.md#outcome)
-reports conclusion counts and agreement with HermiT on 104 generated
-files with ground-body selection disabled. These are synthetic work
-counts without benchmark-host timings.
-
-The [nested-condition study](../../specs/F24-owl-classification/SPEC.md#outcome)
-tested marker repair disabled, sends only and default returns. All 144
-classifications matched HermiT 1.4.5 exactly. With default repair the
-maximum was 147,952 conclusions against a bound of 524,288.
+Additional synthetic studies (ground-body cut and nested-condition marker repair) are
+recorded in the [classification spec outcome](../../specs/F24-owl-classification/SPEC.md#outcome).
+All retained archives above appear in [Run environment and provenance](#run-environment-and-provenance).

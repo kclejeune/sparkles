@@ -65,7 +65,8 @@ A generation holds the immutable base indexes. Ordinary writes add a delta
 backed by the write-ahead log. Compaction builds a replacement while writers
 continue, then briefly takes the writer lock to catch up and switch generations.
 A [bulk load](storage/README.md#transactions-and-durability) can build a generation
-directly. A reader keeps its snapshot through either switch.
+directly. A reader keeps its snapshot through either switch, and superseded
+generations remain on disk until active readers and retention holds release them.
 
 ```mermaid
 stateDiagram-v2
@@ -125,7 +126,7 @@ whether the engine streams rows or collects them first.
 
 ### Derived indexes
 
-Full-text, vector and spatial indexes, materialized inferences and incremental views derive from stored quads and update after commits. They are configured per dataset under three distinct consistency guarantees:
+A query can read a new commit before the reasoner has processed it. The table shows how search indexes and stored inferences relate to the snapshot a query reads.
 
 | Facility | Snapshot alignment | Historical and staleness behavior |
 |---|---|---|

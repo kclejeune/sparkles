@@ -1,22 +1,18 @@
 ---
-description: How long does an application wait for a query over HTTP?
+description: HTTP SPARQL query latency across WatDiv, synthetic, BSBM, SP²Bench and DBpedia workloads.
 ---
 
 # SPARQL queries
 
-How long does an application wait for a query over HTTP?
-
-![WatDiv geometric means in ms. Sparkles 4.63, Fluree 6.97, Fuseki 13.6, Oxigraph 16.2, QLever 17.9.](../images/benchmark-queries.svg)
-
-All five engines returned the same answers on [88 WatDiv queries](watdiv/RESULTS.md#watdiv)
-over 10.97 million triples. The chart weights each of the 20 templates equally.
-The three complex templates had a geometric mean of 14.1 ms on Sparkles, over three times the overall mean.
+[WatDiv](watdiv/RESULTS.md#watdiv) varies how triple patterns connect. The 20 templates
+cover chains, stars, snowflakes and complex joins. All five engines agreed on the
+answers to all 88 query instances.
 
 ## Choose a query shape
 
-- [Synthetic queries](synthetic/RESULTS.md) separate warm lookups, cold starts and concurrent requests.
-- [BSBM](bsbm/RESULTS.md) follows a shopper from product discovery to comparisons and reviews.
-- [SP²Bench](sp2bench/RESULTS.md) stresses joins and large responses. Query 4 returned 1.82 GiB of TSV. The run used a 4 GiB limit after the 1 GiB default rejected the response.
-- [DBpedia](dbpedia/RESULTS.md) shows how real data changes the comparison. Engines disagree on `births-by-decade` on the full dataset.
+- [Synthetic queries](synthetic/RESULTS.md) cover 28 operations across warm lookups, cold starts and 16-client throughput at 1.05M and 10.5M triples.
+- [BSBM](bsbm/RESULTS.md) tests e-commerce Explore and Business Intelligence queries and multi-client mixes at 10M triples. Fluree's driver throughput stays unranked because fixed-instance answers disagree.
+- [SP²Bench](sp2bench/RESULTS.md) stresses large bibliographic joins at 10M triples. `q4` returns 1.82 GiB of TSV under a raised 4 GiB Sparkles response cap instead of the 1 GiB default.
+- [DBpedia](dbpedia/RESULTS.md) tests a 50M-line sample and the full English dataset of 1.24 billion input lines. Engines disagree on `births-by-decade` and on how to count some numeric literals.
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

@@ -217,9 +217,9 @@ For a candidate subclass relation, the two bounds give three cases.
 Such a set of axioms is called a *module*. If the remaining checks exceed a
 limit, Sparkles reports incomplete coverage. The [module comparisons](../benchmarks/el-classification/RESULTS.md#split-upper-bounds-and-the-sriqd-module-tableau)
 check consistency, the class hierarchy and individual types separately.
-Across the measured builds in a [384-input ORE DL sweep](../benchmarks/el-classification/RESULTS.md#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set),
-the number of complete results rose from 266 to 345. A successful process
-exit alone gives no guarantee of a complete taxonomy.
+The [ORE DL sweeps](../benchmarks/el-classification/RESULTS.md#classification-coverage)
+report coverage by build. Check `complete` before comparing taxonomies.
+A successful process exit alone gives no guarantee of a complete taxonomy.
 
 ## Comparisons with other reasoners
 

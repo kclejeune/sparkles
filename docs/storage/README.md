@@ -35,7 +35,7 @@ Readers reject overflowing tenth-byte varints as corruption, and predicate patte
 
 ### Dataset index settings
 
-The `index` settings kind selects `vocabCodec` (`front` or `fsst`) and `patterns` (`true` or `false`) for future generations, merging server flags, `serve --settings` locks, and runtime overrides in `index-settings.json` ([API.md](../API.md#index-settings)).
+The `index` settings kind selects `vocabCodec` (`front` or `fsst`) and `patterns` (`true` or `false`) for future generations, merging server flags, `serve --settings` locks, and runtime overrides in `index-settings.json` ([API.md](../API.md#index-settings)). Inspect or update these settings for a dataset from the CLI.
 
 ```sh
 sparkles settings get org index
@@ -69,6 +69,8 @@ query phase.
 | Bulk loader and threshold | `sparkles load` accepts [RDF files](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams. The [write path](#transactions-and-durability) depends on the operation, its restrictions and the input size. |
 | Tabular and RML mappings | Imports CSV/TSV via default keys, W3C CSVW (270/270 tests pass), or Tarql templates, and runs R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)). |
 
+Load a compressed N-Quads dump or preview a stored mapping import from the CLI.
+
 ```sh
 sparkles load --loc ./data/org dataset.nq.zst
 sparkles map apply org-import --loc ./data/org --dry-run
@@ -95,8 +97,8 @@ flowchart TD
     guard -->|Allow| publish["Commit change"]
 ```
 
-The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) distinguishes
-three cases for inputs that can take either path.
+The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes
+inputs onto the bulk rebuild path under these conditions.
 
 | Input | When Sparkles rebuilds |
 |---|---|

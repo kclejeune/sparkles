@@ -4,7 +4,10 @@
  * published measurements directly from docs/ with valid internal links.
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   BENCHMARK_CHART_PAGE_IDS,
   barWidthPercent,
@@ -32,13 +35,18 @@ describe("benchmark-charts extraction", () => {
     });
   });
 
-  test("covers /benchmarks/ and all published benchmark workload pages in docs-manifest", () => {
-    const workloadPages = DOC_PAGES.filter(
-      (p) => p.id === "benchmarks/index" || (p.id.startsWith("benchmarks/") && p.sources.length === 2),
+  test("covers /benchmarks/, all five category overviews, and all published workload pages in docs-manifest", () => {
+    const nonResultPages = new Set([
+      "benchmarks/methodology",
+      "benchmarks/workloads",
+      "benchmarks/reference",
+    ]);
+    const chartPages = DOC_PAGES.filter(
+      (p) => p.id.startsWith("benchmarks/") && !nonResultPages.has(p.id),
     ).map((p) => p.id);
 
-    assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...workloadPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 18);
+    assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...chartPages].sort());
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 23);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -147,6 +155,7 @@ describe("benchmark-charts extraction", () => {
     assert.equal(ore16744.bars.find((b) => b.label === "Konclude (1T)")!.value, 10811);
 
     const ore8737 = allElCharts.find((c) => c.id === "dl-horn-ore8737")!;
+    assert.match(ore8737.caption!, /HermiT exited with an error/);
     assert.equal(ore8737.bars.find((b) => b.label === "Sparkles (4T)")!.value, 1529);
     assert.equal(ore8737.bars.find((b) => b.label === "Konclude (4T)")!.value, 9400);
 
@@ -238,6 +247,126 @@ describe("benchmark-charts extraction", () => {
       checkedMultiEngineCharts >= 80,
       `expected broad multi-engine badge coverage, checked ${checkedMultiEngineCharts}`,
     );
+  });
+
+  test("builds native Nimbus chart decks for all five category overview pages with report links", () => {
+    const overviewIds = [
+      "benchmarks/queries",
+      "benchmarks/ontologies",
+      "benchmarks/search",
+      "benchmarks/storage",
+      "benchmarks/applications",
+    ] as const;
+
+    for (const id of overviewIds) {
+      const section = getBenchmarkCharts(id);
+      assert.ok(section, `expected chart section for ${id}`);
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      assert.ok(charts.length >= 4, `${id} should include at least 4 charts`);
+      for (const chart of charts) {
+        assert.ok(chart.href, `${id}/${chart.id} must link to its evidence report`);
+        assert.ok(chart.hrefLabel, `${id}/${chart.id} must label its evidence link`);
+      }
+    }
+
+    const queriesCharts = getBenchmarkCharts("benchmarks/queries")!.tabs!.flatMap((t) => t.charts);
+    assert.equal(queriesCharts.find((c) => c.id === "queries-watdiv-all")!.headline, "4.63 ms");
+    assert.equal(queriesCharts.find((c) => c.id === "queries-synth-tput")!.direction, "higher");
+
+    const ontCharts = getBenchmarkCharts("benchmarks/ontologies")!.charts!;
+    const go1t = ontCharts.find((c) => c.id === "ont-go-1t")!;
+    assert.equal(go1t.bars.find((b) => b.label === "Sparkles")!.value, 279);
+    assert.equal(go1t.bars.find((b) => b.label === "ELK 0.6.0")!.value, 1182);
+
+    const searchCharts = getBenchmarkCharts("benchmarks/search")!.tabs!.flatMap((t) => t.charts);
+    const ftRare = searchCharts.find((c) => c.id === "search-ft-rare")!;
+    assert.equal(ftRare.bars.find((b) => b.label === "Sparkles")!.value, 5.8);
+    assert.equal(ftRare.bars.find((b) => b.label === "QLever")!.value, 7.8);
+    assert.equal(ftRare.bars.find((b) => b.label === "Fuseki (Lucene)")!.value, 15);
+    const ftCommon = searchCharts.find((c) => c.id === "search-ft-common")!;
+    assert.equal(ftCommon.badge, "Tie with QLever");
+
+    const storageCharts = getBenchmarkCharts("benchmarks/storage")!.charts!;
+    assert.equal(storageCharts.find((c) => c.id === "storage-load-10m")!.headline, "3.67 s");
+    assert.equal(storageCharts.find((c) => c.id === "storage-load-dbpedia")!.headline, "480 s");
+
+    const appsCharts = getBenchmarkCharts("benchmarks/applications")!.charts!;
+    const jvmStar = appsCharts.find((c) => c.id === "apps-jvm-star")!;
+    assert.equal(jvmStar.badgeTone, "caution");
+    assert.equal(jvmStar.bars.find((b) => b.label === "Jena TIM")!.value, 0.426);
+    assert.equal(jvmStar.bars.find((b) => b.label === "Sparkles (disk)")!.value, 0.739);
+    assert.match(jvmStar.badge!, /above Jena TIM/);
+  });
+
+  test("restores graph weighted pair searches and reasoning incremental/demand panels", () => {
+    const graphTabs = getBenchmarkCharts("benchmarks/graph")!.tabs!;
+    const pathCharts = graphTabs[0]!.charts;
+    const weighted = pathCharts.find((c) => c.id === "graph-weighted-pairs")!;
+    assert.equal(weighted.scale, "log");
+    assert.equal(weighted.bars.length, 6);
+    assert.equal(weighted.bars[0]!.value, 1.4);
+    assert.equal(weighted.bars.at(-1)!.value, 656);
+
+    const reasoningTabs = getBenchmarkCharts("benchmarks/reasoning")!.tabs!;
+    for (const profile of ["OWL 2 RL", "RDFS"]) {
+      const tab = reasoningTabs.find((t) => t.label === `${profile} Materialization`)!;
+      assert.deepEqual(
+        tab.charts.map((c) => c.title).sort(),
+        ["LUBM(10)", "LUBM(100)", "OWL2Bench(1)", "OWL2Bench(5)"].map((input) => `${input} · ${profile}`),
+      );
+    }
+    const incrTab = reasoningTabs.find((t) => t.label === "Incremental & Demand")!;
+    assert.ok(incrTab, "expected Incremental & Demand tab on benchmarks/reasoning");
+    const rlIncr = incrTab.charts.find((c) => c.id === "reas-incr-rl")!;
+    assert.equal(rlIncr.scale, "log");
+    assert.equal(rlIncr.bars.find((b) => b.label === "Change (1k)")!.value, 40.5);
+    assert.equal(rlIncr.bars.find((b) => b.label === "Full materialization")!.value, 20800);
+    const demand = incrTab.charts.find((c) => c.id === "reas-demand-owl2bench")!;
+    assert.equal(demand.bars.length, 4);
+    assert.equal(demand.bars[0]!.value, 8.33);
+  });
+
+  test("every chart subtitle states metric direction and accurately flags log scale", () => {
+    for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
+      const section = getBenchmarkCharts(pageId)!;
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      for (const chart of charts) {
+        assert.match(
+          chart.subtitle,
+          /lower is better|higher is better/i,
+          `${pageId}/${chart.id} subtitle must state direction: "${chart.subtitle}"`,
+        );
+        const scale = chart.scale ?? "linear";
+        if (scale === "log") {
+          assert.match(
+            chart.subtitle,
+            /log scale/i,
+            `${pageId}/${chart.id} uses log scale without stating it in subtitle: "${chart.subtitle}"`,
+          );
+        } else {
+          assert.doesNotMatch(
+            chart.subtitle,
+            /log scale/i,
+            `${pageId}/${chart.id} is linear but subtitle mentions log scale: "${chart.subtitle}"`,
+          );
+        }
+      }
+    }
+  });
+
+  test("BenchmarkChart keeps proportional SVG bars and caveats visible on narrow screens with Nimbus tokens", () => {
+    const componentPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/components/BenchmarkChart.astro",
+    );
+    const source = fs.readFileSync(componentPath, "utf8");
+    assert.doesNotMatch(source, /@container[^{]*\{[^}]*display:\s*none/s, "narrow container query must not hide bars");
+    assert.doesNotMatch(source, /hidden sm:inline-block/, "bar.note caveats must stay visible on mobile");
+    assert.match(source, /sp-bar-fill/);
+    assert.match(source, /barWidthPercent\(bar\.value,\s*values,\s*scale\)/);
+    assert.match(source, /scale === "linear"/, "linear quarter gridlines must be omitted on log charts");
+    assert.match(source, /var\(--nb-brand\)/);
+    assert.match(source, /\[data-mode="dark"\]/);
   });
 
   test("returns undefined for non-benchmark pages", () => {

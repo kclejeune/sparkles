@@ -32,9 +32,7 @@ sparkles query --loc ./books-history 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 
 Named snapshots pin commits across compaction with optional expiry, schedules, and materialization. Retention windows keep recent commits readable within a disk cap via `/$/snapshots`, `/$/history`, and `sparkles snapshot` ([API.md](../API.md#named-snapshots-and-retention)). Historical states reconstruct from sparse WAL anchors (or expiry-ordered in-memory windows), branch timestamp reads inherit parent history strictly before the fork timestamp, and pruned metadata returns `HistoryGone`. In Rust, `Dataset::history()` prepares historical snapshots under memory, cancellation, and deadline limits.
 
-The web UI time slider steps queries across retained commits and highlights added or removed rows in compare mode ([USAGE.md](../USAGE.md#the-time-slider)).
-
-[Compare two team memberships in Query history](../visualization/README.md#did-lea-join-payments).
+The web UI time slider steps queries across retained commits and highlights added or removed rows in compare mode ([USAGE.md](../USAGE.md#the-time-slider)); see the [Query history example](../visualization/README.md#did-lea-join-payments).
 
 ## Diffs, change feeds and history queries
 

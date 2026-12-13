@@ -21,6 +21,7 @@ import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
 const TABLE_NUMBER = "sparkles:table-number";
 const TABLE_HEADING = "sparkles:table-heading";
 const TITLE_REMOVED = "sparkles:docs-title-removed";
+const INTRO_CHECKED = "sparkles:docs-intro-checked";
 const NON_RESULT_BENCHMARK_PAGES = new Set([
   "benchmarks/methodology",
   "benchmarks/workloads",
@@ -49,6 +50,27 @@ function findDirectChild(node: HastNode, tagName: string): HastNode | undefined 
 function textContent(node: HastNode): string {
   if (node.type === "text") return node.value ?? "";
   return (node.children ?? []).map(textContent).join("");
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function hasInteractiveOrMediaChild(node: HastNode): boolean {
+  for (const child of node.children ?? []) {
+    if (child.type === "element") {
+      if (child.tagName === "a" || child.tagName === "img") return true;
+      if (hasInteractiveOrMediaChild(child)) return true;
+    }
+  }
+  return false;
+}
+
+function pageDescription(ctx: { data: Record<string, unknown> }, filePath: string): string | undefined {
+  const astroFm = (ctx.data.astro as { frontmatter?: { description?: unknown } } | undefined)?.frontmatter?.description;
+  if (typeof astroFm === "string" && astroFm.trim()) return astroFm;
+  const manifestDesc = docsSite.sourceOf(filePath)?.page.description;
+  return typeof manifestDesc === "string" && manifestDesc.trim() ? manifestDesc : undefined;
 }
 
 function tableSubject(table: HastNode, heading: string): string {
@@ -194,13 +216,25 @@ export function docsPages(): HastPluginDefinition {
   return {
     name: "sparkles:docs-pages",
     element: {
-      filter: ["h1"],
+      filter: ["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "pre", "blockquote", "table", "div", "hr"],
       visit(node, ctx) {
         if (!ctx.fileURL) return;
-        if (!docsSite.isPageFile(fileURLToPath(ctx.fileURL))) return;
-        if (ctx.data[TITLE_REMOVED]) return;
-        ctx.data[TITLE_REMOVED] = true;
-        ctx.removeNode(node);
+        const filePath = fileURLToPath(ctx.fileURL);
+        if (!docsSite.isPageFile(filePath)) return;
+        const el = node as HastNode;
+        if (el.tagName === "h1" && !ctx.data[TITLE_REMOVED]) {
+          ctx.data[TITLE_REMOVED] = true;
+          ctx.removeNode(node);
+          return;
+        }
+        if (ctx.data[INTRO_CHECKED]) return;
+        ctx.data[INTRO_CHECKED] = true;
+        if (el.tagName !== "p" || hasInteractiveOrMediaChild(el)) return;
+        const description = pageDescription(ctx, filePath);
+        if (!description) return;
+        if (normalizeWhitespace(textContent(el)) === normalizeWhitespace(description)) {
+          ctx.removeNode(node);
+        }
       },
     },
   };

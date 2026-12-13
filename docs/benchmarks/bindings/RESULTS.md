@@ -4,29 +4,22 @@ description: Published benchmark results for the Sparkles JVM, Python and Node.j
 
 # Language bindings results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Comparison summary
 
-Through Jena's own API, Sparkles answers 24 of 28 suite queries faster than TDB2 and
-faster than Jena's in-memory store. The Python package is faster than pyoxigraph on 25 of
-28, and the Node.js package is faster than Oxigraph's JavaScript package on 24 of 28.
+The same 28 queries run through JVM, Python and Node.js bindings. The checks
+compare returned values except for `export-500k`, which checks row counts only.
 
 ## Bindings
 
-On `atlas`, `mise run bench:bindings` loaded 105,302 triples for 10,000 people into
-each library. Each API consumed every row and term. Two processes per engine and
-mode ran on CPUs 0–11, each with one warm-up and five samples per case. Times are
-medians of the process medians.
-
-The [harness](../../../scripts/bench-bindings/bench.py) checked 28 queries and five
-graph operations. All engines agreed by value on 32 cases. For `export-500k`, which
-uses `LIMIT` without `ORDER BY`, the harness checked only row counts. Those counts agreed.
+Medians of process medians in ms including full result consumption (see
+[Run environment](#run-environment)). Losses cluster on small point lookups where
+native-boundary overhead outweighs query work.
 
 ### JVM
 
-Jena's `QueryExec` runs on a `DatasetGraphSparkles`, on disk and in memory, against TDB2
-on disk and Jena's in-memory TIM dataset.
+Jena `QueryExec` on `DatasetGraphSparkles` vs TDB2 and in-memory TIM:
 
 | Case, ms | Sparkles on disk | Sparkles in memory | TDB2 | TIM |
 |---|---:|---:|---:|---:|
@@ -44,14 +37,9 @@ on disk and Jena's in-memory TIM dataset.
 | Peak RSS, load process (MiB) | **149** | 151 | 457 | 416 |
 | Peak RSS, read process (MiB) | **345** | 346 | 472 | 590 |
 
-Over all 28 queries, Sparkles on disk is faster than TDB2 on 24, with a geometric mean
-8.1× faster, and Sparkles in memory is faster than TIM on 24, 5.8× faster. The four
-losses are the small lookups in the last rows, where a query's fixed cost through Jena
-dominates.
-
-Calls that read a few triples go through hand-written JNI entry points. This table gives
-their latency on one thread in microseconds, from the same dataset in memory, against
-TDB2 and TIM.
+Single-thread JNI point-operation medians (µs, in-memory dataset). On four threads,
+Sparkles reaches 1.68M `contains`/s (TDB2 678k), 1.13M `getProperty`/s (657k), 704k
+`find`/s (446k) and 43.2k `ASK`/s (45.5k).
 
 | Operation, µs | Sparkles | TDB2 | TIM |
 |---|---:|---:|---:|
@@ -63,18 +51,10 @@ TDB2 and TIM.
 | `star-lookup` | 233.7 | 209.8 | **115.5** |
 | `values-star` | 195.8 | 101.7 | **88.9** |
 
-On four threads, `contains` reaches 1,680,000 operations per second against TDB2's
-678,000, `getProperty` 1,130,000 against 657,000, and `find` on a subject 704,000 against
-446,000. A small `ASK` reaches 43,200 queries per second against TDB2's 45,500.
-
 ### Python
 
-The native API runs against pyoxigraph 0.5.11, and the rdflib store plugin against
-rdflib's in-memory store. The native export and four small-lookups rows use six fresh
-processes per engine on Forge pinned to six distinct performance cores, with ten warmups
-and thirty samples per process. The remaining rows and the full-suite totals use the
-complete binding comparison (runtime versions and assessment record in
-[Run environment](#run-environment)).
+Native API vs pyoxigraph 0.5.11 and rdflib plugin vs rdflib Memory (`export-500k` and the
+four small lookups use the six-process Forge assessment):
 
 | Case, ms | sparkles | pyoxigraph | rdflib on Sparkles | rdflib Memory |
 |---|---:|---:|---:|---:|
@@ -92,14 +72,9 @@ complete binding comparison (runtime versions and assessment record in
 | Peak RSS, load process (MiB) | 65 | 65 | 127 | 160 |
 | Peak RSS, read process (MiB) | 135 | **97** | 197 | 291 |
 
-Over all 28 queries the native API is faster than pyoxigraph on 25, with a geometric
-mean 7.5× faster. Through rdflib's API the plugin answers every query faster than
-rdflib's own store, by a geometric mean of about 42×.
-
 ### Node.js
 
-`@sparkles-rdf/engine` runs against Oxigraph's JavaScript package and N3.js's `Store`
-queried through Comunica.
+`@sparkles-rdf/engine` vs Oxigraph JS and N3.js with Comunica:
 
 | Case, ms | @sparkles-rdf/engine | oxigraph (JS) | N3.js and Comunica |
 |---|---:|---:|---:|
@@ -117,15 +92,11 @@ queried through Comunica.
 | Peak RSS, load process (MiB) | **94** | 143 | 341 |
 | Peak RSS, read process (MiB) | **238** | 739 | 459 |
 
-Over all 28 queries the engine is faster than Oxigraph's package on 24, with a geometric
-mean 9.9× faster, and faster than N3.js with Comunica on 27.
-
 ### Per-call costs
 
-Calls that touch a few quads, such as a `has()` probe or a single add in a transaction,
-cost more through a native binding than through a store written in the host language.
-These runs use the same 105,000 triples, A/B/B/A order in fresh processes pinned to six
-cores, and four to six process medians per arm.
+Native Python figures use the quiet Forge assessment (10k-triple writes, Sparkles
+transaction vs pyoxigraph `extend` and `extend` vs `bulk_extend`, canonical vs non-canonical
+decimal spelling on 1,020 salary values agreeing by value).
 
 | Python, per call | sparkles | pyoxigraph |
 |---|---:|---:|
@@ -136,18 +107,11 @@ cores, and four to six process medians per arm.
 | `(s ? ?)`, per subject | 11.207 µs | **9.144 µs** |
 | `(? p o)` over 2,982 matches | 3.052 ms | **2.910 ms** |
 
-The native Python costs use the same quiet Forge assessment as the small-query rows.
-Each write sample inserts 10,000 fresh triples. Single-add timings use a Sparkles
-transaction and pyoxigraph's `extend`, while the bulk row uses Sparkles `extend` and
-pyoxigraph `bulk_extend`. Single-add costs are close. All nine read cases agree by value,
-and a separate full export checks every row and term. Decimal lexical spellings differ
-on 1,020 salary values, such as `92059.20` and `92059.2`, while their values agree.
-Actual-write checks confirm stored data, blank-node identity and iterator snapshots.
-The assessment leaves the Python binding unchanged.
-
-Through the rdflib plugin, against rdflib's Memory store, `(? p o)` takes 4.1 ms against
-4.1 ms, iterating every triple 122 ms against 155 ms, a `contains` probe 4.0 µs against
-3.1 µs and `Graph.value` 6.7 µs against 5.1 µs.
+Node.js, rdflib and Jena cloud-instance per-call figures below vary by up to 30% across
+instances ([JVM outcome](../../specs/P04-jvm-bindings/OUTCOME.md)). On rdflib vs Memory:
+`(? p o)` 4.1 vs 4.1 ms, full scan 122 vs 155 ms, `contains` 4.0 vs 3.1 µs, `Graph.value`
+6.7 vs 5.1 µs. On Jena vs TDB2: bound `ASK` 25 vs 27 µs, `SELECT ?o` 22 vs 23 µs, initial
+binding 10 vs 12 µs, `DESCRIBE` 52 vs 36 µs, `DELETE/INSERT WHERE` 4.2 vs 3.9 ms.
 
 | Node.js, per call | @sparkles-rdf/engine | N3.js `Store` |
 |---|---:|---:|
@@ -158,17 +122,6 @@ Through the rdflib plugin, against rdflib's Memory store, `(? p o)` takes 4.1 ms
 | `(s ? ?)`, per subject | **12 µs** | 21 µs |
 | `(? p o)` over 2,983 matches | 2.5 ms | **2.4 ms** |
 | Iterate every quad | **59 ms** | 123 ms |
-
-On the same kind of instance, ordinary Jena use on Sparkles took 25 µs for an `ASK` on a
-bound triple against TDB2's 27 µs, 22 µs for a `SELECT ?o` on a subject against 23 µs,
-10 µs for an initial binding on a parsed query against 12 µs, and 52 µs for a DESCRIBE
-of one resource against 36 µs. A DELETE/INSERT WHERE on one resource in the in-memory
-store took 4.2 ms against TDB2's 3.9 ms, as recorded in the
-[JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md).
-
-*The rdflib, Node.js and Jena per-call figures use cloud instances where runs on different
-instances differed by up to 30%; the native Python figures use the quiet Forge assessment
-(see [Run environment](#run-environment)).*
 
 ## Run environment
 

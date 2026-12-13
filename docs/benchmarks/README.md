@@ -61,6 +61,4 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 | Immutable `RUNS.json` catalogs | Index raw runs by SHA-256 of the record bytes. Legacy records stay at existing paths; new runs live under `<workload>/runs/<run-id>/record.json` beside their manifest and raw outputs. |
 | Generated tables and charts | [Synthetic record tables](synthetic/RECORDS.md) and charts cite explicit source hashes, eligibility rules, and carried-over numbers in [report.json](synthetic/report.json), supplementing manual reports without replacing their contracts. |
 
-Run `python3 scripts/bench-docs.py --check` to verify the catalog hashes and generated synthetic report.
-Run `python3 scripts/benchmark-figures.py --check` to verify the five category charts.
-Omit `--check` from either command to regenerate its outputs.
+Run `python3 scripts/bench-docs.py --check` to verify the catalog hashes and generated synthetic report, or omit `--check` to regenerate its outputs.

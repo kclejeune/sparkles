@@ -501,6 +501,58 @@ describe("joined workload pages", () => {
   });
 });
 
+describe("docsPages presentation deduplication", () => {
+  test("drops a duplicate leading body paragraph matching frontmatter description while keeping prose and links intact", async () => {
+    const astro = fs.realpathSync(fileURLToPath(new URL("../node_modules/astro", import.meta.url)));
+    const { createSatteriMarkdownProcessor } = await import(
+      path.join(astro, "../@astrojs/markdown-satteri/dist/index.js")
+    );
+    const renderer = await createSatteriMarkdownProcessor({
+      hastPlugins: [docsPages()],
+      syntaxHighlight: false,
+    });
+
+    for (const rel of [
+      "benchmarks/queries.md",
+      "benchmarks/ontologies.md",
+      "benchmarks/search.md",
+      "benchmarks/storage.md",
+      "benchmarks/applications.md",
+    ]) {
+      const fullPath = path.join(DOCS_DIR, rel);
+      const raw = fs.readFileSync(fullPath, "utf8");
+      const descMatch = /^description:\s*(.+)$/m.exec(raw);
+      assert.ok(descMatch, `expected description in ${rel}`);
+      const description = descMatch[1]!.trim();
+      const body = raw.replace(/^---[\s\S]*?---\r?\n/, "");
+      const { code } = await renderer.render(body, {
+        fileURL: pathToFileURL(fullPath),
+        frontmatter: { description },
+      });
+      assert.doesNotMatch(code as string, /<h1\b/, `${rel} should drop duplicate H1`);
+      assert.ok(
+        !(code as string).includes(`<p>${description}</p>`),
+        `${rel} should drop duplicate leading description paragraph`,
+      );
+    }
+
+    // Preserves non-matching first paragraphs, paragraphs containing links, and later repeats.
+    const fileURL = pathToFileURL(path.join(DOCS_DIR, "benchmarks/queries.md"));
+    const nonMatching = await renderer.render("# Title\n\nDifferent intro.\n\nExact description.\n", {
+      fileURL,
+      frontmatter: { description: "Exact description." },
+    });
+    assert.ok((nonMatching.code as string).includes("<p>Different intro.</p>"));
+    assert.ok((nonMatching.code as string).includes("<p>Exact description.</p>"));
+
+    const linkedIntro = await renderer.render("# Title\n\n[Exact description.](/benchmarks/)\n", {
+      fileURL,
+      frontmatter: { description: "Exact description." },
+    });
+    assert.ok((linkedIntro.code as string).includes("<a href=\"/benchmarks/\">Exact description.</a>"));
+  });
+});
+
 describe("check-dist", () => {
   test("a reference-style image defined with a GitHub viewer URL fails", () => {
     const { repoRoot } = fixture({

@@ -315,7 +315,14 @@ const platformTabs: readonly ShowcaseTab[] = [
 // Use the same cohorts, caveats and report links as the benchmark overview.
 const measurement = featuredMeasurement();
 const overview = getBenchmarkCharts("benchmarks/index")?.tabs?.flatMap((tab) => tab.charts);
-const results = ["overview-watdiv", "overview-load-dbpedia", "overview-nemo-lubm100", "overview-elk-go"].map((id) => {
+const results = [
+  "overview-watdiv",
+  "overview-tput-10m",
+  "overview-load-dbpedia",
+  "overview-nemo-lubm100",
+  "overview-elk-go",
+  "overview-dl-horn-konclude",
+].map((id) => {
   const chart = overview?.find((entry) => entry.id === id);
   if (!chart) throw new Error(`Missing homepage benchmark: ${id}`);
   return chart;
@@ -511,7 +518,7 @@ const architectureLayers = [
               </p>
             </div>
             <a href={href("/architecture/")} class="sp-link shrink-0 text-sm">
-              Explore the architecture →
+              Architecture guide →
             </a>
           </div>
 
@@ -936,7 +943,7 @@ const architectureLayers = [
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
               <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
-              <LinkButton href={href("/learn/")} variant="secondary" size="lg">Explore the guides</LinkButton>
+              <LinkButton href={href("/learn/")} variant="secondary" size="lg">Learning paths</LinkButton>
             </div>
           </div>
         </div>

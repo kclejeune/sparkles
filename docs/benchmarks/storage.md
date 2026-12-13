@@ -1,21 +1,17 @@
 ---
-description: How long does a bulk import take, and how much memory does it need?
+description: Bulk loading, memory footprint, disk spill, compaction and durable write benchmarks.
 ---
 
 # Loading, writes and memory
 
-How long does a bulk import take, and how much memory does it need?
-
-![One load in seconds. Sparkles 3.67, QLever 9.35, Fluree 10.20, Oxigraph 18.22, TDB2 45.70.](../images/benchmark-storage.svg)
-
-Each engine [loaded the same input once](loading/RESULTS.md#bulk-loading).
-Sparkles finished first. QLever used less peak memory, 1,929 MiB against 2,024 MiB.
-Oxigraph read standard input to preserve blank node labels. Its parallel file loader is faster.
+[Bulk loading](loading/RESULTS.md#bulk-loading) measures the time and peak memory
+needed to turn RDF files into a queryable database. Only Sparkles, QLever and
+Fluree ran on the full English DBpedia dataset.
 
 ## Size a deployment
 
-- [English DBpedia](dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) took 480 seconds to load 1.24 billion input lines under a 14 GiB limit.
-- [Memory and disk](memory/RESULTS.md#memory-and-the-speed-it-buys) separates the cache from index and query memory.
-- [Writes and updates](writes/RESULTS.md) covers commits while readers are active. Compare engines with the same durability settings.
+- [English DBpedia](dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) tests 1.24 billion input lines under a 14 GiB cap where the index exceeds RAM.
+- [Memory and disk](memory/RESULTS.md#memory-and-the-speed-it-buys) separates block-cache budgets, index sizes, streaming execution and disk spill.
+- [Writes and updates](writes/RESULTS.md) measures durable commits, group commit, mixed read/write load and incremental views. Compare write latencies only under matching durability guarantees, since Oxigraph omits WAL fsync by default and QLever keeps updates in memory.
 
 [Comparison methods](reference/README.md) · [All benchmarks](../BENCHMARKS.md)

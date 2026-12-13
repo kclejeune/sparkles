@@ -30,15 +30,17 @@ irreplaceable data outside Sparkles.
 
 ### Full section index
 
-- **Server administration** — [Fuseki clients](#fuseki-and-jena-clients), [migration](#migrating-from-fuseki), [triple protections](#hiding-some-triples-from-some-users), [outbound requests](#outbound-requests-service-and-load), [memory and caches](#memory-and-caches), [notifications](#sending-notifications) and [durable jobs](#running-durable-jobs).
-- **Data tools** — [CLI commands](#command-line-tools), [CSV and TSV](#loading-csv-and-tsv), [RDF mappings](#mappings-r2rml-rml-and-yarrrml), [catalog sources](#resource-catalog-commands), [file tools](#file-tools), [formatting](#formatting), [linting](#linting) and [exit status](#cli-exit-status).
-- **Query interfaces** — [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql) and [linked data](#publishing-linked-data).
-- **Storage** — [Exports](#export-and-clone-a-database), [compaction](#automatic-compaction), [replication](#replication), [backups](#backup-repositories), [encryption](#encrypted-repositories), [integrity](#checking-a-database) and [migration](#upgrading-databases).
-- **Graph analysis** — [Paths](#finding-paths), [algorithms](#graph-algorithms), [embeddings on write](#embeddings-computed-on-write) and [local models](#local-embedding-models).
-- **Explore** — [Overview](#the-explore-overview), [map](#arcs-on-the-map), [facets](#facets-and-use-in-query), [embedding map](#the-embedding-map), [patterns](#the-pattern-pane), [lenses](#lenses-on-the-graph), [validation](#the-validation-overlay), [editing forms](#editing-forms) and [time slider](#the-time-slider).
-- **Agents and models** — [MCP](#mcp-server-llm-agents), [OAuth](#connecting-with-oauth), [memory](#agent-memory), [transcripts](#session-transcripts), [document ingestion](#ingesting-documents-in-the-server), [Ask](#asking-questions-with-a-model), [model settings](#changing-models-and-keys-at-runtime) and [GraphRAG](#community-reports-graphrag).
-- **Embedded libraries and clients** — [Rust](#embedding-the-library), [Python](#python), [Jena](#jvm-apache-jena), [JavaScript and TypeScript](#javascript-and-typescript) and [Rust HTTP](#rust-client).
-- **Deployment** — [Docker](#docker), [Compose](#compose-profiles), [Kubernetes](#kubernetes-helm), [NixOS](#deploying-on-nixos) and [Home Manager](#home-manager).
+| Topic | Sections |
+|---|---|
+| Server administration | [Fuseki clients](#fuseki-and-jena-clients), [migration](#migrating-from-fuseki), [triple protections](#hiding-some-triples-from-some-users), [outbound requests](#outbound-requests-service-and-load), [memory and caches](#memory-and-caches), [notifications](#sending-notifications) and [durable jobs](#running-durable-jobs). |
+| Data tools | [CLI commands](#command-line-tools), [CSV and TSV](#loading-csv-and-tsv), [RDF mappings](#mappings-r2rml-rml-and-yarrrml), [catalog sources](#resource-catalog-commands), [file tools](#file-tools), [formatting](#formatting), [linting](#linting) and [exit status](#cli-exit-status). |
+| Query interfaces | [Stored queries](#stored-queries), [incremental views](#incremental-views), [DESCRIBE](#describe-modes), [aggregate errors](#aggregate-errors), [GraphQL](#graphql) and [linked data](#publishing-linked-data). |
+| Storage | [Exports](#export-and-clone-a-database), [compaction](#automatic-compaction), [replication](#replication), [backups](#backup-repositories), [encryption](#encrypted-repositories), [integrity](#checking-a-database) and [migration](#upgrading-databases). |
+| Graph analysis | [Paths](#finding-paths), [algorithms](#graph-algorithms), [embeddings on write](#embeddings-computed-on-write) and [local models](#local-embedding-models). |
+| Explore | [Overview](#the-explore-overview), [map](#arcs-on-the-map), [facets](#facets-and-use-in-query), [embedding map](#the-embedding-map), [patterns](#the-pattern-pane), [lenses](#lenses-on-the-graph), [validation](#the-validation-overlay), [editing forms](#editing-forms) and [time slider](#the-time-slider). |
+| Agents and models | [MCP](#mcp-server-llm-agents), [OAuth](#connecting-with-oauth), [memory](#agent-memory), [transcripts](#session-transcripts), [document ingestion](#ingesting-documents-in-the-server), [Ask](#asking-questions-with-a-model), [model settings](#changing-models-and-keys-at-runtime) and [GraphRAG](#community-reports-graphrag). |
+| Embedded libraries and clients | [Rust](#embedding-the-library), [Python](#python), [Jena](#jvm-apache-jena), [JavaScript and TypeScript](#javascript-and-typescript) and [Rust HTTP](#rust-client). |
+| Deployment | [Docker](#docker), [Compose](#compose-profiles), [Kubernetes](#kubernetes-helm), [NixOS](#deploying-on-nixos) and [Home Manager](#home-manager). |
 
 See [source builds and testing](DEVELOPMENT.md#building-from-source) for development
 and [architecture](ARCHITECTURE.md) for the engine design.
@@ -995,6 +997,8 @@ sparkles query   --loc db --aggregate-errors spec 'SELECT (MIN(?v) AS ?m) { ?s ?
 
 ### Record a change
 
+Apply SPARQL updates or RDF Patch files directly to a local database.
+
 ```sh
 sparkles update  --loc db 'INSERT DATA { <urn:book> <urn:title> "A book" }' # also LOAD <http…>
 sparkles patch   --loc db changes.rdfp        # apply RDF Patch files, one commit per file
@@ -1230,6 +1234,8 @@ sparkles ontology materialize --input x.owl --term-file terms.txt reduce --outpu
 
 ### Build and inspect search indexes
 
+Build, inspect and manage full-text indexes, spatial indexes and CJK tokenizing dictionaries from the CLI.
+
 ```sh
 sparkles index text build --loc db --predicate http://www.w3.org/2000/01/rdf-schema#label --language en
 sparkles index text status --loc db
@@ -1295,6 +1301,8 @@ compiled dictionaries take 12 MiB for `zh-dict`, 18 MiB for `ja-dict` and 58 MiB
 dictionary has changed rebuilds its text index with the new one when it opens.
 
 ### Build a vector index
+
+Create, inspect and populate named HNSW vector indexes locally or against a running server.
 
 ```sh
 sparkles index vector create --loc db --name emb --predicate http://example.org/emb   # dimension of the loaded vectors
@@ -6930,6 +6938,8 @@ The async API covers a subset of administration and bulk operations. For example
 
 ### Datasets, loading and queries
 
+Open an in-memory or persistent dataset, load RDF or tabular files, and run SPARQL queries, updates and patches in Python.
+
 ```python
 from sparkles import Dataset, Literal, NamedNode, Quad, Triple, Variable
 
@@ -7084,6 +7094,8 @@ The package recognizes them without importing rdflib. `sparkles.rdflib.to_rdflib
 
 ### Quads and transactions
 
+Add, remove and scan individual quads directly, or group mutations and reads inside a transaction context.
+
 ```python
 alice = NamedNode("http://ex.org/alice")
 ds.add(Quad(alice, NamedNode("http://ex.org/p"), Literal(1)))   # a commit; True if new
@@ -7227,6 +7239,8 @@ is raised once the work stops. Ctrl-C cancels the work as it does a query.
 
 ### History, snapshots and clones
 
+Inspect commit history, pin named snapshots for point-in-time queries, set retention policies and clone a snapshot to a new directory.
+
 ```python
 ds.head_commit                                     # Commit(seq, kind, inserted, deleted, quads, timestamp)
 ds.history.commits(10)                                     # the latest ten, newest first
@@ -7243,6 +7257,8 @@ and window hold. `clone_to` writes a new database directory with its own dataset
 selects graphs with `graphs=["default", "http://ex.org/graph"]`.
 
 ### Search indexes and write-time validation
+
+Configure full-text and vector indexes, run local embedding catch-up and install a SHACL write-time guard from Python.
 
 ```python
 ds.indexes.text.enable({"predicates": ["http://www.w3.org/2000/01/rdf-schema#label"]})
@@ -7427,6 +7443,8 @@ methods keep their existing behavior.
 See the [ontology API](API.md#ontology) for read states, provenance and paging contracts.
 
 ### Opening a Jena dataset
+
+Open a persistent Sparkles store through `SparklesDatasets`, wrap it as an Apache Jena `Dataset` and run read and write transactions.
 
 ```java
 import io.github.kclejeune.sparkles.jena.*;
@@ -7741,6 +7759,8 @@ sparkles-client = { git = "https://github.com/kclejeune/sparkles" }
 
 ### Queries and updates
 
+Connect to a remote Sparkles server with saved credentials, commit an update, stream `SELECT` rows and query an earlier commit.
+
 ```rust
 use sparkles_client::{At, Client, QueryOptions};
 
@@ -7790,6 +7810,8 @@ The names follow Jena's `RDFConnection`:
 
 ### Graph Store, uploads and the admin API
 
+Send Graph Store requests with ETag preconditions, upload tabular files, run stored queries and poll asynchronous backup tasks.
+
 ```rust
 use sparkles_client::{RdfBody, UploadOptions, UploadPart, WriteOptions};
 use sparkles_client::oxrdf::NamedNode;
@@ -7815,6 +7837,8 @@ stored query calls, and `Client` has `server`, `whoami`, `datasets`, `create_dat
 query, body)` reaches any other JSON operation of the API.
 
 ### Other SPARQL servers
+
+Use `Endpoint` to query standard SPARQL 1.1 or Apache Fuseki endpoints that do not implement Sparkles extensions.
 
 ```rust
 use sparkles_client::Endpoint;
@@ -7848,6 +7872,8 @@ with jitter. `RetryPolicy` changes the counts and delays. Each options type take
 `deadline` for the whole call, a `CancellationToken`, extra headers and `no_retry()`.
 
 ### Blocking
+
+Use `sparkles_client::blocking::Client` in synchronous applications that do not run a Tokio runtime.
 
 ```rust
 let client = sparkles_client::blocking::Client::new("http://localhost:3030")?;
@@ -8074,6 +8100,8 @@ docker compose run --rm sparkles help    # a new container with the same image a
 
 ### Upgrading the container
 
+Pull new source changes and rebuild the container against the existing data volume.
+
 ```sh
 git pull
 docker compose up --build -d
@@ -8081,7 +8109,7 @@ docker compose up --build -d
 
 Compose rebuilds the image and replaces the container, and the volume keeps the data.
 Sparkles is experimental, and its on-disk format may change between commits without a
-migration path, so take a backup before you upgrade.
+migration path, so take a backup before upgrading.
 
 A release refuses a database whose `dataset.json` asks for a later reader
 (`minimumReader`), so an older release never misreads files it does not know. The framed

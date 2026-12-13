@@ -15,6 +15,8 @@ to compare reasoning and validation options.
 | [OWL 2 reasoning architecture and optimizations](optimizations.md) | How the rule engine, query rewriter and classifier reduce work, with measured effects on time, memory and coverage. |
 | [SHACL, ShEx, write guards, and schema discovery](validation.md) | SHACL Core/SPARQL/1.2, SHACLC, SHACL-AF and SPIN rules, ShEx 2.2, incremental write guards, gate suites, and drafted shapes. |
 
+The diagram below maps how query-time modes, incremental materialization, OWL 2 classification and validation operate over stored quads.
+
 ![Reasoning and validation overview spanning RDFS-on-read, demand derivation and OWL 2 QL, incremental materialization, OWL 2 classification, and SHACL 1.2 and ShEx 2.2 validation](../images/reasoning-overview.svg)
 
 ## Reasoning, validation and schema
@@ -30,7 +32,7 @@ Materialization stores derived facts for later queries. Demand derivation comput
 | Automatic materialization | [Automatic selection](../API.md#reasoning-status-and-diagnostics) with `profile: "auto"` chooses `rdfs-simple`, `rdfs` or `owl-rl` for the snapshot. Scheduled refreshes can set a `promotionCeiling`. |
 | Profiles | `sparkles-reasoner`, `/$/reason` and `sparkles infer run` materialize RDFS, OWL 2 RL and Jena rules from compressed indexes. See [materialization at scale](../specs/F16-materialization-at-scale.md#outcome) and [OWL2Bench results](../benchmarks/reasoning/RESULTS.md#owl2bench). |
 | OWL 2 RL coverage | In both closure and explicit-rule modes, `owl-rl` passes 97 of 102 verdicts across 70 approved W3C cases. One verdict differs and four are unchecked. |
-| OWL 2 RL comparison | Sparkles and Nemo derive the same triples on LUBM, OWL2Bench and the checked W3C cases. See the [reference comparison](../benchmarks/reasoning/README.md#the-owl-2-rl-reference). |
+| OWL 2 RL comparison | Sparkles matched the [aligned Nemo rule set](../benchmarks/reasoning/RESULTS.md#owl-2-rl-reference-agreement) triple for triple on LUBM(1), OWL2Bench(1) and 66 W3C cases. |
 | OWL 2 RL rules | [Rule evaluation](../specs/F23-reasoner-core/SPEC.md#outcome) uses canonical OWL 2 values for `dt-type2`, `dt-eq` and `dt-diff`. It handles property chains and keys of any length but omits `eq-ref`. |
 | Closures and storage | Transitive relations, subclass/subproperty hierarchies, and `owl:sameAs` use SCC-condensation and union-find closures stored in a columnar tier (~52 bytes/fact). Default-on Union-Find canonical `owl:sameAs` compression holds equivalence cliques in O(k) memory during fixpoint evaluation. |
 | Concurrency and updates | Runs in parallel (`--reason-threads`), enforces derived-triple and memory limits (50M default), updates incrementally while retaining only derived facts, and refreshes automatically via `--auto-reason` or `PUT /$/reason/{ds}/auto` with optional `promotionCeiling` caps. |
@@ -52,6 +54,8 @@ Rule bodies of three or more atoms use sampled planning when cheaper than static
 Select modes and profiles via HTTP `reasoning` and `reasoningProfile`, CLI `--reasoning` and `--profile`, MCP, Rust `ReasoningMode`, or the [reasoning selector in Query](../visualization/explore-and-query.md#check-what-reasoning-contributes). Reasoning reserves memory from the server query pool, and demand tables cache across unrelated commits within `--derived-table-cache-mb` (default 256 MiB, 64 MiB under `--memory-profile small`, `0` disables).
 
 Rule files support declared Datalog relations (`.decl`), stratified `not` negation, `head :- body.` clauses, and wildcards ([Datalog syntax](../specs/C24-json-query-languages.md#62-syntax)). Relations stay internal and work across materialization, demand derivation, and explanations; negation-free programs maintain incrementally. The limit of inferred triples does not count relation facts, which have a bound of four for each triple of the limit and are charged to the run's memory. Query-time reasoning's `maxDerived` counts relation facts with the triples.
+
+The following Datalog program uses an internal `chain` relation to evaluate `owl:propertyChainAxiom` lists recursively.
 
 ```text
 .decl chain(x, h, rest, y)

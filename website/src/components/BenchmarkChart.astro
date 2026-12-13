@@ -3,9 +3,11 @@
  * BenchmarkChart — crisp horizontal SVG bar chart card matching Sparkles'
  * Nimbus design tokens across light and dark modes.
  *
- * Uses percentage-width SVG bars with fixed pixel row geometry so rounded
- * corners, 1px dashed gridlines and aligned tabular-nums readouts stay sharp
- * on wide screens. Narrow cards switch to a wrapping list of exact values.
+ * Keeps proportional SVG bars visible at every container width: wide cards
+ * align labels, bars and tabular-nums values on one row via CSS subgrid, while
+ * narrow cards (mobile phones and 2-column docs decks) stack the label/value
+ * header above a full-width proportional bar track so labels never clip and
+ * caveats stay readable.
  */
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
 import { barWidthPercent, type BenchmarkChart as ChartData } from "@/lib/benchmark-charts";
@@ -21,14 +23,15 @@ const href = (p: string) => withBase(p, import.meta.env.BASE_URL);
 
 const values = chart.bars.map((b) => b.value);
 const scale = chart.scale ?? "linear";
-const rowHeight = 30;
+const svgRowHeight = 14;
 const barHeight = 9;
-const svgHeight = chart.bars.length * rowHeight;
-const gradId = `sp-bar-grad-${chart.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+const barY = (svgRowHeight - barHeight) / 2;
+const gradPrefix = `sp-bar-grad-${chart.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 const titleId = `sp-chart-title-${chart.id}`;
 const tied = chart.badge?.startsWith("Tie with ");
 const badgeTone = tied ? "neutral" : (chart.badgeTone ?? "brand");
 const isWide = wide || chart.bars.length >= 7;
+const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "logarithmic" : "linear"} scale)`;
 ---
 
 <figure
@@ -37,6 +40,8 @@ const isWide = wide || chart.bars.length >= 7;
     isWide && "sp-chart-wide",
   ]}
   data-chart-id={chart.id}
+  data-chart-scale={scale}
+  data-chart-direction={chart.direction}
   aria-labelledby={titleId}
 >
   <div class="flex flex-wrap items-start justify-between gap-3">
@@ -67,104 +72,94 @@ const isWide = wide || chart.bars.length >= 7;
     </div>
   </div>
 
-  {/* The list below pairs each label with its exact value at every width. */}
-  <div class="sp-chart-grid mt-4 grid items-center gap-x-3" aria-hidden="true">
-    <div class="flex flex-col">
-      {chart.bars.map((bar) => (
-        <div
-          class="flex items-center gap-1.5 min-w-0"
-          style={`height: ${rowHeight}px;`}
-          title={bar.note ? `${bar.label} (${bar.note})` : bar.label}
-        >
-          <span
-            class:list={[
-              "truncate text-xs leading-none",
-              !tied && bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
-            ]}
+  <ul class="sp-chart-bars" aria-label={listAriaLabel}>
+    {chart.bars.map((bar, idx) => {
+      const pct = barWidthPercent(bar.value, values, scale);
+      const featured = !tied && Boolean(bar.highlight);
+      const gradId = `${gradPrefix}-${idx}`;
+      return (
+        <li class="sp-bar-row" data-bar-featured={featured ? "true" : undefined}>
+          <div
+            class="sp-bar-label"
+            title={bar.note ? `${bar.label} (${bar.note})` : bar.label}
           >
-            {bar.label}
-          </span>
-          {bar.note && (
-            <span class="hidden sm:inline-block shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[0.625rem] leading-none text-muted-foreground border border-border/70">
-              {bar.note}
+            <span
+              class:list={[
+                "sp-bar-name text-xs leading-snug",
+                featured ? "font-semibold text-foreground" : "text-muted-foreground",
+              ]}
+            >
+              {bar.label}
             </span>
-          )}
-        </div>
-      ))}
-    </div>
+            {bar.note && (
+              <span class="sp-bar-note shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[0.625rem] leading-none text-muted-foreground border border-border/70">
+                {bar.note}
+              </span>
+            )}
+          </div>
 
-    <div class="min-w-0">
-      <svg
-        width="100%"
-        height={svgHeight}
-        class="sp-chart-svg block overflow-visible"
-        focusable="false"
-      >
-        <defs>
-          <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" class="sp-grad-start" />
-            <stop offset="100%" class="sp-grad-end" />
-          </linearGradient>
-        </defs>
-        {/* Subtle vertical reference gridlines */}
-        <line x1="25%" y1="2" x2="25%" y2={svgHeight - 2} class="sp-gridline" />
-        <line x1="50%" y1="2" x2="50%" y2={svgHeight - 2} class="sp-gridline" />
-        <line x1="75%" y1="2" x2="75%" y2={svgHeight - 2} class="sp-gridline" />
-        <line x1="100%" y1="2" x2="100%" y2={svgHeight - 2} class="sp-gridline" />
-        {chart.bars.map((bar, idx) => {
-          const pct = barWidthPercent(bar.value, values, scale);
-          const y = idx * rowHeight + (rowHeight - barHeight) / 2;
-          return (
-            <g>
+          <div class="sp-bar-plot" aria-hidden="true">
+            <svg
+              width="100%"
+              height={svgRowHeight}
+              class="sp-chart-svg block overflow-visible"
+              focusable="false"
+            >
+              {featured && (
+                <defs>
+                  <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" class="sp-grad-start" />
+                    <stop offset="100%" class="sp-grad-end" />
+                  </linearGradient>
+                </defs>
+              )}
+              {scale === "linear" && (
+                <>
+                  <line x1="25%" y1="0" x2="25%" y2={svgRowHeight} class="sp-gridline" />
+                  <line x1="50%" y1="0" x2="50%" y2={svgRowHeight} class="sp-gridline" />
+                  <line x1="75%" y1="0" x2="75%" y2={svgRowHeight} class="sp-gridline" />
+                  <line x1="100%" y1="0" x2="100%" y2={svgRowHeight} class="sp-gridline" />
+                </>
+              )}
               <rect
                 x="0"
-                y={y}
+                y={barY}
                 width="100%"
                 height={barHeight}
                 rx={barHeight / 2}
                 ry={barHeight / 2}
                 class="sp-bar-track"
               />
-              {bar.value === 0 && <circle cx="0" cy={y + barHeight / 2} r="3" fill="currentColor" />}
-              <rect
-                x="0"
-                y={y}
-                width={`${pct}%`}
-                height={barHeight}
-                rx={barHeight / 2}
-                ry={barHeight / 2}
-                fill={!tied && bar.highlight ? `url(#${gradId})` : undefined}
-                class:list={["sp-bar-fill", !tied && bar.highlight ? "sp-bar-featured" : "sp-bar-peer"]}
-              />
-            </g>
-          );
-        })}
-      </svg>
-    </div>
+              {bar.value === 0 ? (
+                <circle cx="4" cy={barY + barHeight / 2} r="3" class="sp-bar-zero" />
+              ) : (
+                <rect
+                  x="0"
+                  y={barY}
+                  width={`${pct}%`}
+                  height={barHeight}
+                  rx={barHeight / 2}
+                  ry={barHeight / 2}
+                  fill={featured ? `url(#${gradId})` : undefined}
+                  class:list={["sp-bar-fill", featured ? "sp-bar-featured" : "sp-bar-peer"]}
+                />
+              )}
+            </svg>
+          </div>
 
-    <div class="flex flex-col text-right">
-      {chart.bars.map((bar) => (
-        <div
-          class:list={[
-            "flex items-center justify-end font-mono text-xs tabular-nums whitespace-nowrap",
-            !tied && bar.highlight ? "font-semibold text-foreground" : "text-muted-foreground",
-          ]}
-          style={`height: ${rowHeight}px;`}
-        >
-          {bar.display}
-        </div>
-      ))}
-    </div>
-  </div>
+          <div
+            class:list={[
+              "sp-bar-value font-mono text-xs tabular-nums whitespace-nowrap",
+              featured ? "font-semibold text-foreground" : "text-muted-foreground",
+            ]}
+          >
+            {bar.display}
+          </div>
+        </li>
+      );
+    })}
+  </ul>
 
-  <dl class="sp-chart-values mt-3 text-sm">
-    {chart.bars.map((bar) => (
-      <div class="flex flex-wrap justify-between gap-x-2 border-t border-border py-2">
-        <dt>{bar.label}{bar.note && ` (${bar.note})`}</dt>
-        <dd class="font-mono tabular-nums">{bar.display}</dd>
-      </div>
-    ))}
-  </dl>
   {(chart.caption || chart.href) && (
     <figcaption class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[0.75rem] leading-5 text-muted-foreground">
       {chart.caption && <span>{chart.caption}</span>}
@@ -184,6 +179,7 @@ const isWide = wide || chart.bars.length >= 7;
 <style>
   .sp-chart-card {
     container-type: inline-size;
+    container-name: sp-chart;
     min-width: 0;
     overflow-wrap: anywhere;
     margin: 0;
@@ -192,21 +188,70 @@ const isWide = wide || chart.bars.length >= 7;
   .sp-chart-card:hover {
     border-color: var(--nb-border-strong);
   }
-  .sp-chart-grid {
-    grid-template-columns: minmax(6.25rem, 9.5rem) minmax(4rem, 1fr) auto;
+  .sp-chart-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 0.625rem;
+    list-style: none;
+    margin: 1rem 0 0;
+    padding: 0;
   }
-  @container (max-width: 27rem) {
-    .sp-chart-card { padding: 0.875rem; }
-    .sp-chart-grid { display: none; }
+  .sp-bar-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 0.3125rem;
+    column-gap: 0.5rem;
   }
-  @container (width > 27rem) {
-    .sp-chart-values {
-      position: absolute;
-      width: 1px;
-      height: 1px;
+  .sp-bar-label {
+    grid-column: 1;
+    grid-row: 1;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.375rem;
+    min-width: 0;
+  }
+  .sp-bar-value {
+    grid-column: 2;
+    grid-row: 1;
+    text-align: right;
+  }
+  .sp-bar-plot {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-width: 0;
+  }
+  @container sp-chart (width > 26rem) {
+    .sp-chart-bars {
+      display: grid;
+      grid-template-columns: minmax(6.5rem, 10rem) minmax(5rem, 1fr) auto;
+      row-gap: 0.25rem;
+      column-gap: 0.75rem;
+    }
+    .sp-bar-row {
+      grid-column: 1 / -1;
+      grid-template-columns: subgrid;
+      min-height: 1.75rem;
+      row-gap: 0;
+    }
+    .sp-bar-label {
+      grid-column: 1;
+      grid-row: 1;
+      flex-wrap: nowrap;
+    }
+    .sp-bar-name {
       overflow: hidden;
-      clip-path: inset(50%);
+      text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .sp-bar-plot {
+      grid-column: 2;
+      grid-row: 1;
+    }
+    .sp-bar-value {
+      grid-column: 3;
+      grid-row: 1;
     }
   }
   .sp-gridline {
@@ -216,13 +261,16 @@ const isWide = wide || chart.bars.length >= 7;
     opacity: 0.7;
   }
   .sp-bar-track {
-    fill: var(--nb-muted);
+    fill: var(--nb-accent);
   }
   :global([data-mode="dark"]) .sp-bar-track {
-    fill: color-mix(in oklch, var(--nb-accent) 65%, transparent);
+    fill: color-mix(in oklch, var(--nb-accent) 70%, transparent);
   }
   .sp-bar-peer {
-    fill: var(--nb-border-strong);
+    fill: color-mix(in oklch, var(--nb-muted-foreground) 45%, var(--nb-border-strong));
+  }
+  .sp-bar-zero {
+    fill: var(--nb-muted-foreground);
   }
   .sp-grad-start {
     stop-color: var(--nb-brand);

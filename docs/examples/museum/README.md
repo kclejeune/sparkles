@@ -63,6 +63,8 @@ sparkles update --loc "$db" --branch review --update identity.ru
 sparkles query --loc "$db" --branch review --query vale.rq --results csv
 ```
 
+The review branch returns three works, adding both credits under “M. Vale”.
+
 ```csv
 title,year,credit
 West Pier,1934,Mira Vale

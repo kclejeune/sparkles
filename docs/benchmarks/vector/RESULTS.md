@@ -4,15 +4,14 @@ description: Published exact and approximate vector search results for Sparkles.
 
 # Vector search results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Vector search
 
-This Sparkles-only run searches 100,000 clustered 384-dimensional vectors by cosine
-distance. Each configuration answered 1,000 top-10 queries after 20 warm-ups over a
-persistent HTTP connection with full TSV responses. Recall is measured against Sparkles'
-exact search on the same vectors, and no other vector engine was measured. The HNSW graph
-is built over a half-precision copy of the vectors.
+Sparkles-only cosine top-10 search on 100k clustered 384-d vectors (see
+[Run environment](#run-environment)). Means below ~0.7 ms are dominated by client and CPU
+idle-state noise (`ef=16` varied from 0.29 to 0.60 ms across passes), so sub-0.7 ms rows
+cannot rank `ef` settings.
 
 | Search | Recall@10 against exact | Mean (ms) | p50 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
@@ -22,14 +21,6 @@ is built over a half-precision copy of the vectors.
 | HNSW `ef=64` | 0.9994 | 0.46 | 0.35 | 0.94 |
 | HNSW `ef=128` | 0.9994 | 0.54 | 0.54 | 0.65 |
 | HNSW `ef=256` | 0.9994 | 0.92 | 0.91 | 1.37 |
-
-*Measured on Forge (see [Run environment](#run-environment)).*
-
-Means below about 0.7 ms are not comparable between runs on this host. The same binary
-answered the 1,000 `ef=16` queries in 0.29 ms at the median in one pass and 0.60 ms in the
-next, and cheap settings were often slower than `ef=64`. This comes from the client and the
-processor's idle states rather than from the search. These figures describe this synthetic
-distribution, not all vectors.
 
 ## Run environment
 

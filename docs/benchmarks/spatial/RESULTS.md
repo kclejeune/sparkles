@@ -4,15 +4,13 @@ description: Published spatial query and GeoSPARQL compliance results for Sparkl
 
 # Spatial queries results
 
-[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup](../reference/README.md)
 
 ## Spatial queries
 
-This Sparkles-only run uses the geo fixture with 100,000 points, its polygons and 180,640
-indexed geometry literals. The server returns the same coordinate-normalized results
-with the spatial index on and off. Each query had one warm-up and five curl and hyperfine
-samples, so the times include process startup. The index builds in 0.54 s and takes
-13.8 MiB. `scripts/bench-geo.sh` reproduces the run.
+Sparkles-only means ± σ in ms (`scripts/bench-geo.sh`, identical coordinate-normalized
+answers with index on and off, index builds in 0.54 s at 13.8 MiB). No peer engine is
+measured.
 
 | query | rows | with the index (ms) | without (ms) | speedup | rewrites off (ms) |
 |---|---:|---:|---:|---:|---:|
@@ -28,21 +26,12 @@ samples, so the times include process startup. The index builds in 0.54 s and ta
 
 ### GeoSPARQL Compliance Benchmark
 
-The GeoSPARQL Compliance Benchmark (Jovanovik, Homburg and Spasić, 2021) has 206 queries
-over the 30 requirements of GeoSPARQL 1.0 and a 338-triple dataset, and
-`scripts/geosparql-benchmark.sh` runs it. Each requirement runs against the configuration
-of its conformance class. R25 to R30 test RDFS entailment and query rewrite, so they run
-against a database with `infer --profile rdfs --vocab geosparql` and
-`"queryRewrite": true`. The other requirements run against the asserted data with the
-spatial index and neither extension, because entailment and rewrite add answers that
-those queries do not expect. With every query against the extended database, Sparkles
-scores 147.
-
-An answer counts as correct when it matches one of the expected result files. Solutions
-are compared as multisets, numbers within a relative 1e-6, and geometry literals by their
-coordinates rounded to 6 decimals. GML and KML literals are converted to GeoJSON by the
-server's `POST /$/geo/convert` first, and the comparison ignores ring starts and
-directions, line directions, vertices on straight runs and member order. R17 has no query.
+On the 206-query GeoSPARQL 1.0 benchmark (Jovanovik, Homburg and Spasić, 2021,
+`scripts/geosparql-benchmark.sh`), Sparkles scores 187/206 (88.5% mean per requirement,
+R17 has no query, vs 177/206 published for GeoSPARQL Fuseki 3.17). Running every query
+with RDFS entailment and query rewrite enabled scores 147/206 because non-rewrite
+requirements exclude inferred answers. Answers match within 1e-6 numeric tolerance and
+6-decimal normalized GeoJSON coordinates.
 
 | Requirement | Correct | Queries |
 |---|---:|---:|
@@ -77,16 +66,8 @@ directions, line directions, vertices on straight runs and member order. R17 has
 | R30 query rewrite: RCC8 | 4 | 8 |
 | **Total** | **187** | **206** |
 
-The mean of the per-requirement scores is 88.5% over the 29 requirements with queries.
-GeoSPARQL Fuseki 3.17 published 177 of 206. The 19 queries that fail disagree with
-choices Sparkles makes on purpose:
+The 19 failing queries reflect deliberate semantic differences:
 
-* R13 and R16 (4 queries) expect two empty geometries to be `sfEquals`. In Sparkles an
-  empty geometry is only disjoint, as in Jena.
-* Four R19 queries expect distances that are neither geodesic nor haversine, and two
-  expect a 10-metre buffer to be 10 degrees wide.
-* Nine R28 to R30 queries expect relations that DE-9IM and the standard's tables do not
-  give. They count a region as an RCC8 tangential proper part of itself, count a region
-  strictly inside another as `ehCoveredBy` it, leave a feature's own geometries and the
-  points inside it out of `sfIntersects`, and leave the EPSG:4326 point at latitude
-  31.95, longitude -88.38 out of the geometries disjoint from feature B.
+- R13 and R16 (4 queries) treat empty geometries as `sfEquals`, while Sparkles (like Jena) treats them as disjoint.
+- Six R19 queries expect non-geodesic/non-haversine distances or a 10-degree buffer for 10 meters.
+- Nine R28–R30 queries expect relations inconsistent with DE-9IM (such as a region being a tangential proper part of itself or a feature excluding its own geometries from `sfIntersects`).

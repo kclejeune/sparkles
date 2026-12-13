@@ -8,6 +8,8 @@ itself needs neither Node.js APIs nor a native addon at runtime.
 
 ## Share a query
 
+Write query helpers against `SparqlDataset` so the same function runs on either an embedded `Dataset` or a remote `SparklesClient`.
+
 ```ts
 import type { SparqlDataset } from '@sparkles-rdf/common';
 
@@ -21,6 +23,8 @@ The caller opens the dataset or chooses the server and branch. Pass a handle
 with the right scope before calling the function.
 
 ## Keep integer precision
+
+Construct large integer literals from `bigint` and build directional RDF 1.2 language literals without losing lexical form or precision.
 
 ```ts
 import { factory } from '@sparkles-rdf/common';

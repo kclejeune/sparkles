@@ -44,10 +44,10 @@ help check syntax before execution.
 
 ## Storage and history
 
-**Will yesterday’s answer still be available?** A commit number identifies a
-revision. Reading it requires retained data. Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots)
-before compaction if the revision must stay readable. Include the text index
-if the query uses full-text search.
+A commit number identifies a revision, and reading it requires retained data.
+Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots)
+before compaction when an earlier answer must stay readable across rewrites.
+Include the text index when the query uses full-text search.
 
 [Branches](storage/versioning.md#branches-and-merges) isolate proposed changes.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
@@ -57,10 +57,10 @@ The [storage guide](storage/README.md#storage-and-indexes) covers loading and co
 
 ## Search and graph analysis
 
-**Which search fits an incomplete name or a description?** Use
-[entity search](search/README.md#entity-search) for a mistyped name at the branch
-head. Use [full-text search](search/README.md#full-text-search) for words in
-indexed literals. The [hybrid example](search/README.md#vector-search-and-embeddings)
+Sparkles separates entity lookup from document and semantic retrieval. Use
+[entity search](search/README.md#entity-search) for incomplete or mistyped names
+at the branch head, and [full-text search](search/README.md#full-text-search)
+for words in indexed literals. The [hybrid example](search/README.md#vector-search-and-embeddings)
 combines text and vector ranks using supplied vectors, without a model call.
 
 [Path search](search/README.md#path-search) returns the edges connecting two
@@ -70,10 +70,10 @@ such as which galleries are nearest to a point.
 
 ## Reasoning, validation and schema
 
-**Why does a work appear under a broader category?** If `Portrait` is a subclass
-of `Painting`, [RDFS inference](reasoning/README.md#reasoning) can include
-portraits in a query for paintings. An explanation traces a derived fact to the assertions and rules
-that support it. OWL 2 RL rules derive facts. OWL 2 QL rewrites queries.
+When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
+includes portraits in a query for paintings without duplicating asserted triples.
+An explanation traces a derived fact to the assertions and rules that support it.
+OWL 2 RL rules derive facts, and OWL 2 QL rewrites queries at evaluation time.
 
 [Classify an ontology](reasoning/owl-classification.md#owl-2-ontologies) to find
 class relationships. The [report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
@@ -89,11 +89,11 @@ additional triples.
 
 ## Server and security
 
-**Which clients can reuse the endpoint?** Start with the
-[Fuseki migration checklist](COMPARISON.md#fuseki-migration-checklist) for SPARQL
-and Graph Store clients. The [server](server/README.md#server-and-protocols)
-also offers stored queries and read-only GraphQL. Configure
-[access grants](server/README.md#access-control-and-security) before sharing a dataset.
+Existing SPARQL and Graph Store clients can reuse the HTTP endpoint after checking
+the [Fuseki migration checklist](COMPARISON.md#fuseki-migration-checklist). The
+[server](server/README.md#server-and-protocols) also offers stored queries and
+read-only GraphQL. Configure [access grants](server/README.md#access-control-and-security)
+before exposing a dataset beyond loopback.
 
 Register sources in the [resource catalog](server/README.md#resource-catalog).
 [Linked-data publishing](server/README.md#linked-data-publishing) lets browsers
@@ -101,11 +101,11 @@ and RDF clients request different representations of a resource.
 
 ## AI and agents
 
-**Which source supports an answer?** The [memory example](ai/README.md#agent-memory)
-records a fact with a citation and recalls it without a model. Keep
-[evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile) with the
-claim. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile) describe
-when the claim held, which can differ from when the database recorded it.
+Answers can carry source citations tied to specific commits. The
+[memory example](ai/README.md#agent-memory) records a fact with a citation and
+recalls it without a model. Keep [evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
+with the claim. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
+record when the claim held, which can differ from when the database stored it.
 
 [MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
 opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a
@@ -120,10 +120,10 @@ covers work that must survive a restart.
 
 ## Visualization and editing
 
-**Which editor fits the change?** Inspect an entity in the
-[ontology browser](visualization/ontology-workbench.md#ontology-browser).
-Edit class axioms in the [ontology editor](visualization/ontology-workbench.md#ontology-editor)
-or labels and mappings in the [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor).
+The workbench provides dedicated views for reading, modeling and reviewing edits.
+Inspect an entity in the [ontology browser](visualization/ontology-workbench.md#ontology-browser),
+edit class axioms in the [ontology editor](visualization/ontology-workbench.md#ontology-editor),
+or curate labels and mappings in the [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor).
 Review a proposed merge through a [change request](API.md#change-requests).
 
 The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor)
@@ -135,9 +135,9 @@ in [Explore](visualization/explore-and-query.md#explore) and locations on
 
 ## Libraries and integrations
 
-**Which process owns the store?** A persistent dataset stays locked while its
-owner holds it open. Choose the [embedded library or HTTP client](integrations/README.md#libraries-and-bindings)
-accordingly.
+A persistent dataset stays locked while its owning process holds it open, so the
+choice between an [embedded library and an HTTP client](integrations/README.md#libraries-and-bindings)
+depends on how many processes share the store.
 
 | Application | Access |
 |---|---|
@@ -146,10 +146,10 @@ accordingly.
 
 ## Deployment and operations
 
-**What happens if the primary fails?** An [asynchronous replica](operations/README.md#replication)
-follows one dataset’s `main` branch and can lag. Promotion is manual.
-[Incremental backups](operations/README.md#backups) support optional encryption.
-Live data files need host storage encryption.
+An [asynchronous replica](operations/README.md#replication) follows one
+dataset’s `main` branch and can lag behind the primary. An operator must
+promote the replica during failover. [Incremental backups](operations/README.md#backups) support optional
+encryption, while live data files require host storage encryption.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
 and Helm. Local embeddings, OCR and backup encryption require runtime configuration.

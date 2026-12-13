@@ -9,6 +9,8 @@ A client needs a dataset, an endpoint and permission to use it. Start with a
 before giving an application write access. For a Fuseki deployment, check the
 [configuration and data migration steps](../USAGE.md#migrating-from-fuseki) separately.
 
+On a server with authentication enabled, a request for protected data passes through access checks before the engine reads or writes the graph.
+
 ```mermaid
 flowchart TD
     clients["HTTP, Fuseki, GraphQL, and MCP"] --> auth["Authentication (OIDC, Bearer, mTLS, Basic)"]
