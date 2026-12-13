@@ -926,6 +926,8 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         };
         (refs != PlanRefs::default()).then(|| Box::new(refs))
     }
+    #[cfg(test)]
+    super::plan_refs_tests::REF_BUILDS.set(super::plan_refs_tests::REF_BUILDS.get() + 1);
     if !ctx.plan_patterns {
         return None;
     }
@@ -1091,26 +1093,55 @@ pub(super) fn contains_algorithm(n: &Node) -> bool {
             _ => n.children.iter().any(contains_algorithm),
         }
 }
+
+/// A cursor already holds the count operator's description. Only a count over
+/// key runs needs the plans of scans that the kernel itself reads.
+pub(super) fn execute_cursor_count(
+    ctx: &Ctx,
+    n: &Node,
+) -> Result<(Materialized<'static>, Vec<PlanInfo>)> {
+    if !n.children.is_empty() {
+        let (output, mut info) = execute_owned(ctx, n)?;
+        if ctx.should_redact_plan() {
+            info.redact();
+        }
+        return Ok((output, info.children));
+    }
+    let (output, _) =
+        execute_owned_with_diagnostics(ctx, n, contains_algorithm(n), Header::Cursor)?;
+    Ok((output.into_lease_owned(ctx)?, Vec::new()))
+}
+
+/// Who supplies the successful node's plan header. Failures always record
+/// their own diagnostics, including when a cursor owns the successful plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Header {
+    Eager,
+    Checked,
+    Cursor,
+}
+
 fn execute_owned_inner<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
     algorithm: bool,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
-    execute_owned_with_diagnostics(ctx, n, algorithm, false)
+    execute_owned_with_diagnostics(ctx, n, algorithm, Header::Eager)
 }
 
 fn execute_owned_with_diagnostics<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
     algorithm: bool,
-    checked_diagnostics: bool,
+    header: Header,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
     if let Some(branch) = n.graph_singleton() {
-        return execute_owned_with_diagnostics(ctx, branch, algorithm, true).inspect_err(|_| {
-            if let Some(info) = ctx.take_failed(branch) {
-                ctx.set_failed(n, info);
-            }
-        });
+        return execute_owned_with_diagnostics(ctx, branch, algorithm, Header::Checked)
+            .inspect_err(|_| {
+                if let Some(info) = ctx.take_failed(branch) {
+                    ctx.set_failed(n, info);
+                }
+            });
     }
     ctx.check()
         .inspect_err(|_| fail(ctx, n, Instant::now(), Vec::new()))?;
@@ -1134,7 +1165,9 @@ fn execute_owned_with_diagnostics<'ctx>(
         };
         if let Some(t) = hit {
             ctx.produced(t.table.len())?;
-            let mut info = if checked_diagnostics {
+            let mut info = if header == Header::Cursor {
+                PlanInfo::default()
+            } else if header == Header::Checked {
                 let preparation = ctx.source_preparation.as_ref().expect("checked GRAPH");
                 graph_diagnostics::tree(ctx, n, preparation)?
             } else {
@@ -1151,7 +1184,7 @@ fn execute_owned_with_diagnostics<'ctx>(
             return Ok((t, info));
         }
     }
-    let (t, info) = execute_node(ctx, n, None, algorithm, None, checked_diagnostics)?;
+    let (t, info) = execute_node(ctx, n, None, algorithm, None, header)?;
     if let Some(k) = key {
         // only worth caching when recomputation is not trivially cheap
         if info.time_ms >= results.min_ms {
@@ -1205,7 +1238,14 @@ pub(super) fn execute_with_inputs<'ctx>(
     inputs: Inputs<'_, 'ctx>,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
     debug_assert!(reads_inputs(n));
-    execute_node(ctx, n, Some(inputs), contains_algorithm(n), None, false)
+    execute_node(
+        ctx,
+        n,
+        Some(inputs),
+        contains_algorithm(n),
+        None,
+        Header::Eager,
+    )
 }
 
 fn execute_node<'ctx>(
@@ -1214,10 +1254,10 @@ fn execute_node<'ctx>(
     inputs: Option<Inputs<'_, 'ctx>>,
     algorithm: bool,
     equality: Option<(VarId, VarId)>,
-    checked_diagnostics: bool,
+    header: Header,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
     let start = Instant::now();
-    let checked_diagnostics = checked_diagnostics || matches!(n.kind, Kind::GraphBranches(_));
+    let checked_diagnostics = header == Header::Checked || matches!(n.kind, Kind::GraphBranches(_));
     let mut failing = Failing {
         ctx,
         n,
@@ -1262,6 +1302,7 @@ fn execute_node<'ctx>(
         start,
         &mut failing.infos,
         &mut failing.prepared,
+        header == Header::Cursor,
         &mut failing.armed,
         algorithm,
         equality,
@@ -1421,6 +1462,7 @@ fn run_node<'ctx>(
     start: Instant,
     infos: &mut Vec<PlanInfo>,
     diagnostics: &mut Option<DiagnosticState>,
+    cursor_header: bool,
     failing: &mut bool,
     algorithm: bool,
     equality: Option<(VarId, VarId)>,
@@ -1431,6 +1473,11 @@ fn run_node<'ctx>(
     let last_input = std::cell::Cell::new(InputCredit::Plain);
     let filtered_cross = inputs.is_none().then(|| string_cross_hint(n)).flatten();
     let checked_diagnostics = diagnostics.is_some();
+    let child_header = if checked_diagnostics {
+        Header::Checked
+    } else {
+        Header::Eager
+    };
     let has_inputs = inputs.is_some();
     let mut child = |i: usize, infos: &mut Vec<PlanInfo>| -> Result<Table> {
         let (mut t, info) = match inputs.as_mut() {
@@ -1444,13 +1491,13 @@ fn run_node<'ctx>(
                 None,
                 algorithm,
                 filtered_cross,
-                checked_diagnostics,
+                child_header,
             )?,
             None => execute_owned_with_diagnostics(
                 ctx,
                 &n.children[i],
                 algorithm && contains_algorithm(&n.children[i]),
-                checked_diagnostics,
+                child_header,
             )?,
         };
         infos.push(info);
@@ -1496,7 +1543,7 @@ fn run_node<'ctx>(
                     ctx,
                     branch,
                     algorithm && contains_algorithm(branch),
-                    true,
+                    Header::Checked,
                 )?;
                 infos[index] = info;
                 let rows = rows.as_table();
@@ -1891,7 +1938,7 @@ fn run_node<'ctx>(
                 ctx,
                 input,
                 algorithm && contains_algorithm(input),
-                checked_diagnostics,
+                child_header,
             )?;
             match m.adopt_input(ctx, &held)? {
                 InputCredit::Lease => owned_input.set(true),
@@ -1972,7 +2019,7 @@ fn run_node<'ctx>(
                         ctx,
                         branch,
                         algorithm && contains_algorithm(branch),
-                        checked_diagnostics,
+                        child_header,
                     )?;
                     let credit = t.adopt_input(ctx, &held)?;
                     if credit == InputCredit::Plain {
@@ -2112,7 +2159,7 @@ fn run_node<'ctx>(
                 ctx,
                 input,
                 algorithm && contains_algorithm(input),
-                checked_diagnostics,
+                child_header,
             )?;
             match m.adopt_input(ctx, &held)? {
                 InputCredit::Lease => owned_input.set(true),
@@ -2484,6 +2531,9 @@ fn run_node<'ctx>(
     }
     let mut info = if let Some(diag) = diagnostics.take() {
         diag.finish(std::mem::take(infos))
+    } else if cursor_header {
+        debug_assert!(n.children.is_empty() && infos.is_empty());
+        PlanInfo::default()
     } else {
         PlanInfo {
             fidelity: node_fidelity(ctx, n),

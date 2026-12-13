@@ -282,6 +282,78 @@ fn count_joins_name_the_variable_they_join_on() {
     }
 }
 
+thread_local! {
+    pub(super) static REF_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn cursor_count_leaves_keep_their_plan_without_rebuilding_references() {
+    let s = store(
+        "@prefix ex: <http://ex.org/> .
+                   ex:a a ex:C ; ex:p ex:x . ex:b a ex:C ; ex:p ex:x .",
+    );
+    let options = QueryOptions {
+        no_cache: true,
+        ..opts()
+    };
+    let batches = CursorOptions {
+        batch_rows: 1,
+        ..Default::default()
+    };
+    for (q, op, rows, count) in [
+        (
+            "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }",
+            "CountFromIndex",
+            1_u64,
+            4_i64,
+        ),
+        (
+            "SELECT (COUNT(DISTINCT ?o) AS ?c) WHERE { ?s ex:p ?o }",
+            "CountDistinctFromMetadata",
+            1,
+            1,
+        ),
+        (
+            "SELECT ?p (COUNT(DISTINCT ?s) AS ?c) WHERE { ?s a ex:C . ?s ?p ?o } GROUP BY ?p",
+            "PatternCount",
+            2,
+            2,
+        ),
+    ] {
+        let mut cursor = select_cursor(s.snapshot(), q, &options, &batches).unwrap();
+        let leaf = |cursor: &QueryCursor| {
+            let mut p = cursor.plan();
+            while let [child] = p.children.as_slice() {
+                p = child;
+            }
+            assert!(p.children.is_empty(), "{q}: {p:?}");
+            assert_eq!(p.operator.operator, op, "{q}");
+            serde_json::to_value(&p.operator).unwrap()
+        };
+        let before = leaf(&cursor);
+        assert_eq!(patterns(&before).len(), 1, "{q}");
+        let builds = REF_BUILDS.get();
+        let mut seen = 0_u64;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            assert_eq!(batch.len(), 1);
+            let value = batch.term(0, batch.width() - 1).unwrap().unwrap();
+            assert_eq!(
+                value.as_term(),
+                &oxrdf::Term::Literal(oxrdf::Literal::from(count))
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, rows, "{q}");
+        assert_eq!(cursor.stats().rows_produced, 3 * rows, "{q}");
+        let after = leaf(&cursor);
+        assert_eq!(after["actualRows"], rows, "{q}");
+        for field in ["operator", "description", "columns", "sortedOn", "patterns"] {
+            assert_eq!(after[field], before[field], "{q}: {field}");
+        }
+        assert_eq!(REF_BUILDS.get(), builds, "rebuilt plan references for {q}");
+    }
+}
+
 #[test]
 fn predicate_pattern_operators_name_their_pattern() {
     let s = people();

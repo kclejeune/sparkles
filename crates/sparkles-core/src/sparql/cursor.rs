@@ -5644,12 +5644,8 @@ impl Operator {
             ctx.check()?;
             let batch = match &mut self.state {
                 State::Scalar(node) => {
-                    let (mut output, mut info) = exec::execute_owned(ctx, node)?;
-                    if ctx.should_redact_plan() {
-                        info.redact();
-                    }
-                    // the scans a count over key runs read itself
-                    self.info.children = info.children;
+                    let (mut output, children) = exec::execute_cursor_count(ctx, node)?;
+                    self.info.children = children;
                     let charge = if output.lease.is_some() {
                         OwnedCharge::adopt(ctx, &mut output.lease)?
                     } else {
@@ -5664,7 +5660,7 @@ impl Operator {
                 }
                 State::Counts { node, loaded, at } => {
                     if loaded.is_none() {
-                        let (mut output, _) = exec::execute_owned(ctx, node)?;
+                        let (mut output, _) = exec::execute_cursor_count(ctx, node)?;
                         let charge = if output.lease.is_some() {
                             OwnedCharge::adopt(ctx, &mut output.lease)?
                         } else {

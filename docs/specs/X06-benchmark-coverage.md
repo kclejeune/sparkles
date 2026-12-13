@@ -1674,6 +1674,41 @@ increases met the same thresholds in the four initial rounds.
 | `subquery-agg` | 1.065 | — |
 | `two-hop-count` | 5.909 | 16.5 |
 
+Two further Atlas comparisons used the same `516bb774` baseline. All 30
+answers matched in each comparison. At `89a4bfce`, no execution median rose
+by 10%. These increases met the same thresholds across four rounds.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `lang-filter` | 42.941 | — |
+| `optional-chain` | 60.268 | — |
+| `predicate-subjects` | — | 64.500 |
+| `range-topk` | — | 2.500 |
+| `star-lookup` | 1.945 | — |
+| `subquery-agg` | 1.705 | — |
+| `values-star` | — | 2.000 |
+
+At `fe929d19`, three queries crossed the execution threshold. The eight-round
+repeat confirmed increases of 11.3% for `class-predicates`, 12.2% for
+`count-all` and 12.3% for `distinct-obj`. The repeat replaces the first
+measurement for these three queries. Each increase was less than 0.7 µs.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `class-predicates` | 0.635 | — |
+| `count-all` | 0.636 | — |
+| `distinct-obj` | 0.547 | — |
+| `employee-docs` | 1.384 | — |
+| `expr-bind-group` | 1.922 | — |
+| `group-avg` | 35.006 | 29.000 |
+| `knows-reach` | — | 168.000 |
+| `lang-filter` | 42.641 | — |
+| `optional-chain` | 89.285 | — |
+| `predicate-subjects` | 0.686 | — |
+| `star-lookup` | 3.935 | — |
+| `types-grouped` | 0.628 | — |
+| `values-star` | 0.913 | — |
+
 Item 328 also covers the Atlas verification of the batch containing the
 reasoning format and declaration fixes against `516bb774`.
 
