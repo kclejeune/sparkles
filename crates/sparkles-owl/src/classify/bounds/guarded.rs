@@ -4968,6 +4968,133 @@ pub(super) fn refutations<'a>(
     Ok(Some((out, ind_out)))
 }
 
+/// Resolve a binary domain against a disjointness between two existential
+/// restrictions. If x has a P edge and a Q predecessor in D, then x cannot
+/// be in A. That predecessor would be in both D and ∃Q.A. The domain
+/// axiom then entails x ∈ B. D must itself be a Horn antecedent.
+fn resolve_domains<'m>(
+    axioms: &[&K],
+    triggers: &[&K],
+    mut out: MeteredAxioms<'m>,
+    pending: usize,
+    s: &Scratch<'m>,
+) -> Result<Option<MeteredAxioms<'m>>, Error> {
+    // The caller reads the entire refinement before removing duplicates.
+    // Protect every pending row and lemma. Leave at least half the remaining
+    // work for later passes, even if no orientation in a large product hits.
+    let spare = ROW_WORK
+        .saturating_sub(s.work.get())
+        .saturating_sub(pending)
+        .saturating_sub(out.len());
+    let reserve = pending.saturating_add(spare.div_ceil(2).max(1));
+    let spend = |n: usize, kept: usize| {
+        let needed = n.saturating_add(kept).saturating_add(reserve);
+        if needed > ROW_WORK.saturating_sub(s.work.get()) {
+            poll(s.limits)?;
+            return Ok(false);
+        }
+        s.spend(n)
+    };
+    if out.len() >= LEMMAS || !spend(triggers.len(), out.len())? {
+        return Ok(Some(out));
+    }
+    fn domain(ax: &K) -> Option<(&ObjectPropertyExpression, &Class, &Class)> {
+        let K::ObjectPropertyDomain(p, C::ObjectUnionOf(ds)) = ax else {
+            return None;
+        };
+        match (ds.len(), ds.first(), ds.last()) {
+            (2, Some(C::Class(a)), Some(C::Class(b))) => Some((p, a, b)),
+            _ => None,
+        }
+    }
+    let mut domains = 0usize;
+    for (i, &ax) in triggers.iter().enumerate() {
+        if i.is_multiple_of(RANGE_POLL_STEP) {
+            poll(s.limits)?;
+        }
+        domains += usize::from(domain(ax).is_some());
+    }
+    if domains == 0 || !spend(axioms.len(), out.len())? {
+        return Ok(Some(out));
+    }
+    let mut held = Held::new(s.meter);
+    let mut conflicts = Vec::new();
+    for (i, &ax) in axioms.iter().enumerate() {
+        if i.is_multiple_of(RANGE_POLL_STEP) {
+            poll(s.limits)?;
+        }
+        if let K::DisjointClasses(cs) = ax
+            && let [
+                left @ C::ObjectSomeValuesFrom(_, x),
+                right @ C::ObjectSomeValuesFrom(_, y),
+            ] = cs.as_slice()
+            && matches!((x.as_ref(), y.as_ref()), (C::Class(_), C::Class(_)))
+        {
+            held.push_vec(&mut conflicts, (left, right), s)?;
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(Some(out));
+    }
+    // Charge each orientation as it is visited. One match can fill the
+    // final slot even when many thousands of pairs remain.
+    for &ax in triggers {
+        if !spend(1, out.len())? {
+            return Ok(Some(out));
+        }
+        let Some((p, a, b)) = domain(ax) else {
+            continue;
+        };
+        for &(left, right) in &conflicts {
+            for (pattern, other) in [(left, right), (right, left)] {
+                if !spend(2, out.len())? {
+                    return Ok(Some(out));
+                }
+                let C::ObjectSomeValuesFrom(q, f) = pattern else {
+                    continue;
+                };
+                let C::Class(x) = f.as_ref() else { continue };
+                let consequent = if x == a {
+                    b
+                } else if x == b {
+                    a
+                } else {
+                    continue;
+                };
+                if !spend(8, out.len() + 1)? {
+                    return Ok(Some(out));
+                }
+                // Admit the fixed-shape construction before cloning any operands.
+                let mut tmp = Held::new(s.meter);
+                tmp.grow(
+                    dl_reduce::btree_set_bytes::<C>(2)
+                        .saturating_add(2 * size_of::<C>())
+                        .saturating_add(p.named().as_str().len())
+                        .saturating_add(crate::vocab::OWL_THING.len())
+                        .saturating_add(q.named().as_str().len())
+                        .saturating_add(dl_reduce::ce_retained_bytes(other))
+                        .saturating_add(consequent.as_str().len()),
+                    s,
+                )?;
+                let mut lhs = BTreeSet::new();
+                lhs.insert(C::ObjectSomeValuesFrom(p.clone(), Box::new(thing())));
+                lhs.insert(C::ObjectSomeValuesFrom(
+                    q.inverse(),
+                    Box::new(other.clone()),
+                ));
+                let k = K::SubClassOf(C::ObjectIntersectionOf(lhs), C::Class(consequent.clone()));
+                if horn(&k, s)? {
+                    out.push(k, s)?;
+                    if out.len() == LEMMAS {
+                        return Ok(Some(out));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
 /// The most disjuncts of a right side that lemmas are made for.
 const LEMMA_WIDTH: usize = 64;
 /// The most lemmas of one lower bound.
@@ -4988,6 +5115,7 @@ pub(super) fn lemmas<'a, 'm>(
     axioms: &[&'a K],
     triggers: &[&'a K],
     common: &Common<'_>,
+    pending: usize,
     s: &Scratch<'m>,
 ) -> Result<Option<MeteredAxioms<'m>>, Error> {
     struct VecDrop<'m, T> {
@@ -5109,7 +5237,7 @@ pub(super) fn lemmas<'a, 'm>(
         return Ok(None);
     }
     if pairs.vec.is_empty() && props.all_by_prop.is_empty() && diff.is_empty() && cards.is_empty() {
-        return Ok(Some(MeteredAxioms::new(s.meter)));
+        return resolve_domains(axioms, triggers, MeteredAxioms::new(s.meter), pending, s);
     }
     // for each right side, the classes that rule disjuncts out (or `rows.top` for global
     // refutations) and what the rest gives
@@ -5389,7 +5517,7 @@ pub(super) fn lemmas<'a, 'm>(
             }
         }
     }
-    Ok(Some(out))
+    resolve_domains(axioms, triggers, out, pending, s)
 }
 
 /// The picks of the profiles of one bound.
@@ -6881,4 +7009,159 @@ pub(super) fn asserted<'a>(
     sort(&mut out, s.limits)?;
     out.dedup();
     Ok(Some(out))
+}
+
+#[cfg(test)]
+#[test]
+fn inverse_domain_admission_stops_before_publishing() {
+    let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:test:p"));
+    let a = C::Class(Class::new("urn:test:A"));
+    let b = C::Class(Class::new("urn:test:B"));
+    let domain =
+        K::ObjectPropertyDomain(p.clone(), C::ObjectUnionOf([a.clone(), b.clone()].into()));
+    let conflict = K::DisjointClasses(members(vec![
+        C::ObjectSomeValuesFrom(p.clone(), Box::new(a)),
+        C::ObjectSomeValuesFrom(p, Box::new(b)),
+    ]));
+    let run = |start: usize, cancel: bool, allow: bool| {
+        let limits = Limits {
+            cancelled: Some(std::sync::Arc::new(move || cancel)),
+            ..Limits::default()
+        };
+        let gate = |_: usize| allow;
+        let meter = Meter::new(Some(&gate));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(start),
+        };
+        let result = resolve_domains(&[&conflict], &[&domain], MeteredAxioms::new(&meter), 0, &s)
+            .map(|out| out.map(|out| out.len()));
+        assert_eq!(meter.live(), 0);
+        result
+    };
+    assert_eq!(run(0, false, true).unwrap(), Some(2));
+    assert_eq!(run(ROW_WORK - 1, false, true).unwrap(), Some(0));
+    assert!(matches!(
+        run(RANGE_POLL_STEP - 1, true, true),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(run(0, false, false), Err(Error::Memory { .. })));
+}
+
+#[cfg(test)]
+#[test]
+fn leaf_optional_domains_keep_prior_lemmas_and_final_guard_work() {
+    let a = C::Class(Class::new("urn:test:A"));
+    let b = C::Class(Class::new("urn:test:B"));
+    let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:test:p"));
+    let domain =
+        K::ObjectPropertyDomain(p.clone(), C::ObjectUnionOf([a.clone(), b.clone()].into()));
+    let prior = K::SubClassOf(a.clone(), b.clone());
+    let conflict = K::DisjointClasses(members(vec![
+        C::ObjectSomeValuesFrom(p.clone(), Box::new(a)),
+        C::ObjectSomeValuesFrom(p, Box::new(b)),
+    ]));
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(ROW_WORK - 4096),
+    };
+    let mut out = MeteredAxioms::new(&meter);
+    out.push(prior.clone(), &s).unwrap();
+    let out = resolve_domains(&[&prior; 64], &[&domain; 64], out, 0, &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.as_slice(), std::slice::from_ref(&prior));
+    assert!(s.spend(RANGE_POLL_STEP).unwrap());
+    drop(out);
+    assert_eq!(meter.live(), 0);
+
+    // One output slot left, and two possible matches in the final axiom.
+    s.work.set(0);
+    let mut out = MeteredAxioms::new(&meter);
+    for _ in 1..LEMMAS {
+        out.push(prior.clone(), &s).unwrap();
+    }
+    let mut candidates = vec![&prior; 2 * RANGE_POLL_STEP];
+    candidates.push(&conflict);
+    let out = resolve_domains(&candidates, &[&domain], out, 0, &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.len(), LEMMAS);
+    assert_ne!(out.as_slice().last(), Some(&prior));
+    drop(out);
+    assert_eq!(meter.live(), 0);
+    for (remaining, candidate) in [(82_112, &conflict), (128, &prior)] {
+        s.work.set(ROW_WORK - remaining);
+        let mut out = MeteredAxioms::new(&meter);
+        for _ in 1..LEMMAS {
+            out.push(prior.clone(), &s).unwrap();
+        }
+        let out = resolve_domains(&[candidate; 64], &[&domain; 64], out, 0, &s)
+            .unwrap()
+            .unwrap();
+        let hit = candidate == &conflict;
+        assert_eq!(out.len(), LEMMAS - usize::from(!hit));
+        assert_eq!(out.as_slice().last() != Some(&prior), hit);
+        // The refinement that consumes the result spends one unit per entry.
+        // Only the first matching orientation was needed to fill the cap.
+        if hit {
+            for _ in out.as_slice() {
+                assert!(s.spend(1).unwrap());
+            }
+        } else {
+            assert!(s.spend(1).unwrap());
+        }
+        drop(out);
+        assert_eq!(meter.live(), 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn leaf_optional_domains_leave_the_entire_refinement_and_guard() {
+    use super::tests::{class, ontology};
+    let input = ontology(
+        "ObjectPropertyDomain(:p ObjectUnionOf(:A :B)) DisjointUnion(:U :L :R)
+         DisjointClasses(ObjectSomeValuesFrom(:q :C) ObjectSomeValuesFrom(:g :D))",
+    );
+    let find = |f: fn(&K) -> bool| input.iter().map(|a| &a.kind).find(|k| f(k)).unwrap();
+    let domain = find(|a| matches!(a, K::ObjectPropertyDomain(..)));
+    let union = find(|a| matches!(a, K::DisjointUnion(..)));
+    let miss = find(|a| matches!(a, K::DisjointClasses(..)));
+    let prior = K::SubClassOf(C::Class(class("A")), C::Class(class("B")));
+    let triggers = [domain, union];
+    for remaining in [11, 8192] {
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let (mut refined, _) = variant(&triggers, false, 0, None, None, &s)
+            .unwrap()
+            .unwrap();
+        assert!(refined.len() >= 3);
+        let mut out = MeteredAxioms::new(&meter);
+        out.push(prior.clone(), &s).unwrap();
+        s.work.set(ROW_WORK - remaining);
+        let out = if remaining == 11 {
+            resolve_domains(&[miss; 2], &triggers, out, refined.len(), &s)
+        } else {
+            resolve_domains(&[miss; 64], &[domain; 64], out, refined.len(), &s)
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(out.as_slice(), std::slice::from_ref(&prior));
+        out.transfer_into(&mut refined, &s).unwrap();
+        for _ in &refined {
+            assert!(s.spend(1).unwrap(), "{remaining}");
+        }
+        let guard = if remaining == 11 { 1 } else { RANGE_POLL_STEP };
+        assert!(s.spend(guard).unwrap(), "{remaining}");
+        meter.free(heap(&refined) + vec_bytes(&refined));
+        assert_eq!(meter.live(), 0);
+    }
 }

@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
-fn ontology(body: &str) -> Vec<Axiom> {
+pub(super) fn ontology(body: &str) -> Vec<Axiom> {
     let text = format!(
         "Prefix(:=<urn:bounds:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>) Ontology({body})"
     );
@@ -12,11 +12,11 @@ fn ontology(body: &str) -> Vec<Axiom> {
         .collect()
 }
 
-fn class(n: &str) -> Class {
+pub(super) fn class(n: &str) -> Class {
     Class::new(format!("urn:bounds:{n}"))
 }
 
-fn classify(rows: &[&K], limits: &Limits) -> (Classification, Saturation) {
+pub(super) fn classify(rows: &[&K], limits: &Limits) -> (Classification, Saturation) {
     let mut s = Saturation::new();
     let out = s.classify(rows, None, limits).unwrap();
     (out, s)
@@ -1591,6 +1591,17 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
     for seed in 0..seeds {
         let mut generator = Alchoiq::new(seed);
         let mut body = generator.body();
+        if seed % 16 == 0 {
+            let range = format!(
+                "{body} DisjointUnion(:SlotUnion :SlotL :SlotR)
+                 ObjectPropertyRange(:slotRole :SlotTag)
+                 InverseFunctionalObjectProperty(:otherRole)
+                 SubClassOf(:SlotX ObjectExactCardinality(2 :slotRole :SlotF))
+                 SubClassOf(:SlotTag :C{})",
+                seed % generator.classes as u64
+            );
+            differential(seed, &range, &tight(), &mut Met::default());
+        }
         let mut with = body.clone();
         split(&mut generator.rng, generator.classes, &mut with);
         let mut form = body.clone();
@@ -4434,4 +4445,439 @@ fn seen_uppers_and_unused_datatypes_poll_inside_single_large_axiom() {
         "expected cancellation inside range_well_formed for large DataOneOf, got {oneof_res:?}"
     );
     assert_eq!(dt_m.live(), 0);
+}
+
+#[test]
+fn split_range_labels_do_not_force_a_second_disjoint_alternative() {
+    // The incoming edge types each of the two different witnesses with an
+    // unrelated class and its ancestor. Neither may impose a union choice.
+    for union in [
+        "DisjointUnion(:U :A :B)",
+        "EquivalentClasses(:U ObjectUnionOf(:A :B)) DisjointClasses(:A :B)",
+    ] {
+        let body = format!(
+            "{union}
+             ObjectPropertyRange(:r :R) SubClassOf(:R :Super)
+             SubClassOf(:X ObjectSomeValuesFrom(:r :A))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :B))
+             SubClassOf(:X ObjectExactCardinality(2 :s :F))
+             SubClassOf(:Bad :A) SubClassOf(:Bad :B)
+             SubClassOf(:Y :U) SubClassOf(:Y :R)"
+        );
+        let out = settled_as_whole_dl(&body);
+        assert!(out.stats.bounds_split > 0);
+        assert_eq!(out.stats.bounds_guarded, 0);
+        assert_eq!(out.stats.bounds_settled, 0);
+        assert_eq!(out.stats.bounds_tableau, 0);
+        assert!(out.taxonomy.is_subclass(&class("Bad"), &Class::nothing()));
+        assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+        for d in ["A", "B"] {
+            assert!(!out.taxonomy.is_subclass(&class("Y"), &class(d)));
+        }
+    }
+}
+
+#[test]
+fn leaf_split_compares_top_for_every_individual() {
+    let input = ontology("Declaration(Class(:A))");
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let low = classify(&refs, &limits).0.taxonomy;
+    let rows = closure(&low, false, &s).unwrap().unwrap();
+    let tax = classify(&refs, &limits).0.taxonomy;
+    let high = closure(&tax, false, &s).unwrap().unwrap();
+    let top = (1u64 << 32) | u64::from(high.top);
+
+    let mut up = Upper {
+        tax,
+        rows: high,
+        types: vec![top],
+        probed: true,
+        own: true,
+        direct: Box::default(),
+        bytes: 0,
+    };
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    assert!(cap.fold(&up, &low, &rows, &[], &s).unwrap());
+    assert!(cap.apart());
+    assert_eq!(cap.extra_types.as_deref().unwrap(), &[top]);
+    let mut cap = Cap::new(low.nodes().len(), &s).unwrap();
+    assert!(cap.fold(&up, &low, &rows, &[top], &s).unwrap());
+    assert!(!cap.apart());
+    up.types.clear();
+    assert!(!cap.fold(&up, &low, &rows, &[top], &s).unwrap());
+    assert!(cap.broken);
+}
+
+#[test]
+fn domain_disjunction_uses_a_disjoint_existential_predecessor() {
+    let d = "ObjectPropertyDomain(:p ObjectUnionOf(:A :B))";
+    let conflict = "DisjointClasses(ObjectSomeValuesFrom(:q :A) ObjectSomeValuesFrom(:g :E))";
+    let base = "SubClassOf(:X ObjectSomeValuesFrom(:p :Y))
+                SubClassOf(:X ObjectSomeValuesFrom(ObjectInverseOf(:q) :Z))
+                SubClassOf(:Z ObjectSomeValuesFrom(:g :E))
+                SubClassOf(:W ObjectSomeValuesFrom(:p :Y))
+                SubClassOf(:V ObjectSomeValuesFrom(ObjectInverseOf(:q) :Z))
+                SubClassOf(:T ObjectSomeValuesFrom(:p :Y))
+                SubClassOf(:T ObjectSomeValuesFrom(:q :Z))
+                SubClassOf(:Pair ObjectExactCardinality(2 :r :F))";
+    let out = settled_as_whole_dl(&format!("{d} {conflict} {base}"));
+    assert!(out.taxonomy.is_subclass(&class("X"), &class("B")));
+    for k in ["V", "W", "T"] {
+        assert!(!out.taxonomy.is_subclass(&class(k), &class("B")));
+    }
+    assert_eq!(out.stats.bounds_tableau, 0);
+    assert_eq!(out.stats.bounds_settled, 0);
+    let no_conflict = settled_as_whole_dl(&format!("{d} {base}"));
+    assert!(!no_conflict.taxonomy.is_subclass(&class("X"), &class("B")));
+}
+
+#[test]
+fn domain_lemma_is_horn_and_preserves_the_predecessor_direction() {
+    let conflict = ontology(
+        "DisjointClasses(ObjectSomeValuesFrom(:q :A) ObjectSomeValuesFrom(:g :E))
+                             Declaration(Class(:B))",
+    );
+    let base: Vec<_> = conflict.iter().map(|a| &a.kind).collect();
+    let domains = kinds("ObjectPropertyDomain(:p ObjectUnionOf(:A :B))");
+    let triggers: Vec<_> = domains.iter().collect();
+    let expected = kinds(
+        "SubClassOf(ObjectIntersectionOf(ObjectSomeValuesFrom(:p owl:Thing)
+         ObjectSomeValuesFrom(ObjectInverseOf(:q) ObjectSomeValuesFrom(:g :E))) :B)",
+    );
+    let limits = Limits::default();
+    let tax = classify(&base, &limits).0.taxonomy;
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let rows = closure(&tax, false, &s).unwrap().unwrap();
+    let clauses = guarded::clauses(&triggers, guarded::Deep::Nested, &s)
+        .unwrap()
+        .unwrap();
+    let common = Common {
+        tax: &tax,
+        rows: &rows,
+        names: &[],
+        types: &[],
+        s: &s,
+        stopped: RefCell::new(None),
+    };
+    let got = guarded::lemmas(&clauses, &base, &triggers, &common, 0, &s)
+        .unwrap()
+        .unwrap();
+    assert!(expected.iter().all(|k| got.as_slice().contains(k)));
+}
+
+#[test]
+fn split_disjoint_cover_and_conflict_domain_close_without_settlement() {
+    let body = "DisjointUnion(:U :L :R)
+                ObjectPropertyRange(:s :Tag) SubClassOf(:Tag :TagParent)
+                ObjectPropertyDomain(:p ObjectUnionOf(:A :B))
+                DisjointClasses(ObjectSomeValuesFrom(:q :A) ObjectSomeValuesFrom(:g :E))
+                SubClassOf(:X ObjectSomeValuesFrom(:s :L))
+                SubClassOf(:X ObjectSomeValuesFrom(:s :R))
+                SubClassOf(:X ObjectSomeValuesFrom(:p :Y))
+                SubClassOf(:X ObjectSomeValuesFrom(ObjectInverseOf(:q) :Z))
+                SubClassOf(:Z ObjectSomeValuesFrom(:g :E))
+                SubClassOf(:X ObjectExactCardinality(2 :t :F))
+                SubClassOf(:W ObjectSomeValuesFrom(:p :Y))
+                SubClassOf(:Bad :L) SubClassOf(:Bad :R)";
+    let out = settled_as_whole_dl(body);
+    assert!(out.taxonomy.is_subclass(&class("X"), &class("B")));
+    assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+    assert!(!out.taxonomy.is_subclass(&class("W"), &class("B")));
+    assert!(out.taxonomy.is_subclass(&class("Bad"), &Class::nothing()));
+    assert!((1..=4).contains(&out.stats.bounds_split));
+    assert_eq!(out.stats.bounds_guarded, 0);
+    assert_eq!(out.stats.bounds_tableau, 0);
+    assert_eq!(out.stats.bounds_settled, 0);
+}
+
+const PAIRED_INDIVIDUAL: &str = "DisjointUnion(:U :L :R)
+                ObjectPropertyDomain(:p ObjectUnionOf(:A :B))
+                DisjointClasses(ObjectSomeValuesFrom(:q :A) ObjectSomeValuesFrom(:g :E))
+                ObjectPropertyAssertion(:p :i :j)
+                SubClassOf(:Pair ObjectExactCardinality(2 :s :F))
+                ClassAssertion(:Pair :holder)";
+
+// The fifth order is the bare global default used by later rotations. Keep
+// these observations per test thread so parallel comparisons stay independent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BareOrder {
+    pub(super) pick: usize,
+    pub(super) variant: usize,
+    pub(super) folded: bool,
+    pub(super) folds: usize,
+    pub(super) unsat: usize,
+    pub(super) baseline: usize,
+}
+
+thread_local! {
+    pub(super) static BARE_ORDER: Cell<Option<BareOrder>> = const { Cell::new(None) };
+}
+
+#[test]
+fn leaf_split_recovers_an_individual_choice_masked_in_both_orders() {
+    // Neither domain alternative follows for either individual. The fourth
+    // order can stall when both masks have a property to rotate at roots.
+    for extra in [
+        "",
+        "ObjectPropertyDomain(:p2 ObjectUnionOf(:C :D)) ObjectPropertyAssertion(:p2 :m :n)",
+    ] {
+        let body = format!("{PAIRED_INDIVIDUAL} {extra}");
+        let out = settled_as_whole_dl(&body);
+        assert!(out.stats.bounds_split > 0);
+        assert_eq!(out.stats.bounds_guarded, 0);
+        assert_eq!(out.stats.bounds_settled, 0);
+        assert_eq!(out.stats.bounds_tableau, 0);
+        let input = ontology(&body);
+        let rows: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let (_, sat) = classify(&rows, &tight());
+        let types = sat.realization().unwrap().types;
+        for (name, alternatives) in [("i", ["A", "B"]), ("m", ["C", "D"])] {
+            if name == "m" && extra.is_empty() {
+                continue;
+            }
+            let iri = format!("urn:bounds:{name}");
+            let (_, cs) = types.iter().find(|(n, _)| n.as_str() == iri).unwrap();
+            assert!(alternatives.iter().all(|d| !cs.contains(&class(d))));
+        }
+    }
+}
+
+#[test]
+fn leaf_split_uses_the_unmasked_fold_as_its_baseline() {
+    for (extra, first) in [
+        (
+            "SubClassOf(:B ObjectSomeValuesFrom(:t :K)) DisjointClasses(:K :NK)
+          ClassAssertion(ObjectAllValuesFrom(:t :NK) :i)",
+            true,
+        ),
+        (
+            "SubClassOf(:A ObjectSomeValuesFrom(:t :K)) DisjointClasses(:K :NK)
+          SubClassOf(:X ObjectAllValuesFrom(:t :NK))
+          SubClassOf(:X ObjectSomeValuesFrom(:p :Y))",
+            false,
+        ),
+    ] {
+        BARE_ORDER.set(None);
+        let out = settled_as_whole_dl(&format!("{PAIRED_INDIVIDUAL} {extra}"));
+        let bare = BARE_ORDER
+            .take()
+            .expect("the masked passes left an open row");
+        assert!(bare.folded, "{bare:?}");
+        assert_eq!(bare.pick, bare.variant);
+        assert_eq!(bare.folds == 1, first, "{bare:?}");
+        assert_eq!(bare.baseline, bare.unsat, "{bare:?}");
+        assert!(out.stats.bounds_split >= bare.folds);
+    }
+}
+
+#[test]
+fn leaf_split_protects_named_slot_ranges_before_union_reachability() {
+    for range in [
+        "ObjectPropertyRange(:r :Tag)",
+        "SubObjectPropertyOf(:r :sup) ObjectPropertyRange(:sup :Tag)",
+        "SubObjectPropertyOf(:r :sup) EquivalentObjectProperties(:sup :peer)
+         ObjectPropertyRange(:peer :Tag)",
+    ] {
+        for inverse in ["", "InverseFunctionalObjectProperty(:other)"] {
+            let out = settled_as_whole_dl(&format!(
+                "DisjointUnion(:U :A :B) {range} {inverse}
+                 SubClassOf(:Tag ObjectUnionOf(:P :Q))
+                 SubClassOf(:X ObjectExactCardinality(2 :r :F))"
+            ));
+            assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+            assert!(out.stats.bounds_split > 0);
+            assert_eq!(out.stats.bounds_settled, 0);
+            assert_eq!(out.stats.bounds_tableau, 0);
+        }
+    }
+}
+
+#[test]
+fn leaf_split_marks_created_witnesses_with_a_withheld_range() {
+    let out = settled_as_whole_dl(
+        "DisjointUnion(:U :A :B) InverseFunctionalObjectProperty(:other)
+         ObjectPropertyRange(:r :Tag) SubClassOf(:Tag :F)
+         SubClassOf(:X ObjectExactCardinality(2 :r :F))
+         SubClassOf(:Z ObjectMaxCardinality(2 :r :F))
+         SubClassOf(:Z ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Tag ObjectSomeValuesFrom(:u :G1))))
+         SubClassOf(:Z ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Tag ObjectSomeValuesFrom(:u :G2))))
+         SubClassOf(:Z ObjectSomeValuesFrom(:r ObjectIntersectionOf(:Tag ObjectSomeValuesFrom(:u :G3))))
+         DisjointClasses(ObjectSomeValuesFrom(:u :G1) ObjectSomeValuesFrom(:u :G2) ObjectSomeValuesFrom(:u :G3))"
+    );
+    assert!(out.taxonomy.is_subclass(&class("Z"), &Class::nothing()));
+    assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+}
+
+#[test]
+fn leaf_split_needs_the_unmasked_order_for_a_witness() {
+    let out = settled_as_whole_dl(
+        "DisjointUnion(:U :L :R)
+         ObjectPropertyDomain(:p ObjectUnionOf(:A :B))
+         ObjectPropertyDomain(:unused ObjectUnionOf(:C :D))
+         DisjointClasses(ObjectSomeValuesFrom(:q :A) ObjectSomeValuesFrom(:g :E))
+         SubClassOf(:T ObjectSomeValuesFrom(:p :H))
+         SubClassOf(:X ObjectSomeValuesFrom(:r :T))
+         SubClassOf(ObjectSomeValuesFrom(:r :B) :Z)
+         SubClassOf(:Pair ObjectExactCardinality(2 :s :F))",
+    );
+    assert!(!out.taxonomy.is_subclass(&class("X"), &class("Z")));
+    assert!(out.stats.bounds_split > 0);
+    assert_eq!(out.stats.bounds_guarded, 0);
+    assert_eq!(out.stats.bounds_settled, 0);
+    assert_eq!(out.stats.bounds_tableau, 0);
+}
+
+#[test]
+fn leaf_split_unrelated_cover_keeps_a_shared_functional_successor() {
+    for cover in ["", "DisjointUnion(:U :L :R)"] {
+        let out = settled_as_whole_dl(&format!(
+            "{cover} FunctionalObjectProperty(:r)
+             SubClassOf(:A :F) SubClassOf(:B :F)
+             SubClassOf(:X ObjectMaxCardinality(2 :r :F))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :A))
+             SubClassOf(:X ObjectSomeValuesFrom(:r :B))
+             SubClassOf(:Pair ObjectExactCardinality(2 :s :G))"
+        ));
+        assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+        assert!(out.stats.bounds_split > 0);
+        assert_eq!(out.stats.bounds_settled, 0, "{cover}");
+        assert_eq!(out.stats.bounds_tableau, 0, "{cover}");
+    }
+}
+
+#[test]
+fn leaf_split_keeps_distinct_fillers_of_the_counted_role() {
+    for cover in [
+        "DisjointUnion(:U :L :R)",
+        "EquivalentClasses(:U ObjectUnionOf(:L :R)) DisjointClasses(:L :R)",
+    ] {
+        for range in ["", "ObjectPropertyRange(:r :Tag)"] {
+            let out = settled_as_whole_dl(&format!(
+                "{cover} {range}
+                 SubClassOf(:X ObjectMaxCardinality(2 :r :U))
+                 SubClassOf(:X ObjectSomeValuesFrom(:r :L))
+                 SubClassOf(:X ObjectSomeValuesFrom(:r :R))"
+            ));
+            assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+            assert!(out.stats.bounds_split > 0);
+            assert_eq!(out.stats.bounds_settled, 0);
+            assert_eq!(out.stats.bounds_tableau, 0);
+        }
+    }
+}
+
+#[test]
+fn leaf_split_later_witness_does_not_inherit_made_from_a_range() {
+    let out = settled_as_whole_dl(
+        "DisjointUnion(:U :A :B) ObjectPropertyRange(:r :Tag)
+         SubClassOf(:Tag :Parent) SubClassOf(:X ObjectExactCardinality(2 :r :F))
+         InverseFunctionalObjectProperty(:other)",
+    );
+    assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+    assert!(out.stats.bounds_split > 0);
+    assert_eq!(out.stats.bounds_settled, 0);
+    assert_eq!(out.stats.bounds_tableau, 0);
+}
+
+#[test]
+fn leaf_inverse_slot_range_keeps_the_second_witness_satisfiable() {
+    for inclusion in [
+        "SubObjectPropertyOf(ObjectInverseOf(:r) ObjectInverseOf(:s))",
+        "SubObjectPropertyOf(:r :s)",
+    ] {
+        let out = settled_as_whole_dl(&format!(
+            "DisjointUnion(:U :L :R) {inclusion}
+             ObjectPropertyRange(ObjectInverseOf(:s) :Tag)
+             SubClassOf(:X ObjectExactCardinality(2 ObjectInverseOf(:r) :F))"
+        ));
+        assert!(!out.taxonomy.is_subclass(&class("X"), &Class::nothing()));
+        assert!(out.stats.bounds_split > 0);
+        assert_eq!(out.stats.bounds_settled, 0, "{inclusion}");
+        assert_eq!(out.stats.bounds_tableau, 0, "{inclusion}");
+    }
+}
+
+#[test]
+fn leaf_range_ancestors_poll_inside_a_wide_row() {
+    use std::fmt::Write;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut body =
+        String::from("Declaration(Class(:U)) Declaration(Class(:A)) Declaration(Class(:B)) ");
+    for i in 0..8 * RANGE_POLL_STEP {
+        write!(body, "SubClassOf(:Tag :P{i}) ").unwrap();
+    }
+    let input = ontology(&body);
+    let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let tax = classify(&refs, &Limits::default()).0.taxonomy;
+    let meter = Meter::new(None);
+    let setup = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let rows = closure(&tax, false, &setup).unwrap().unwrap();
+    let triggers =
+        kinds("SubClassOf(:U ObjectUnionOf(:A :B)) SubClassOf(:X ObjectExactCardinality(2 :q :F))");
+    let triggers: Vec<_> = triggers.iter().collect();
+    let heads = split::heads(&triggers, true, true, &setup)
+        .unwrap()
+        .unwrap();
+    let slots = split::slots(&triggers, &setup).unwrap().unwrap();
+    let range = kinds("ObjectPropertyRange(:p :Tag)");
+    let range: Vec<_> = range.iter().collect();
+    let run = |held: &[&K], stop: usize| {
+        let n = Arc::new(AtomicUsize::new(0));
+        let calls = n.clone();
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || {
+                calls.fetch_add(1, Ordering::Relaxed) >= stop
+            })),
+            ..Limits::default()
+        };
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let result = split::plain(
+            &slots,
+            &heads,
+            held,
+            held.len(),
+            &triggers,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        );
+        (
+            result.map(|x| x.is_some()),
+            s.work.get(),
+            n.load(Ordering::Relaxed),
+        )
+    };
+    // The control includes the children scan and its polls. Stop two polls
+    // later, before the range can finish, even when the next step sorts it.
+    let (control, before, polls) = run(&[], usize::MAX);
+    assert!(control.unwrap());
+    let (cancelled, work, _) = run(&range, polls + 1);
+    assert!(matches!(cancelled, Err(Error::Cancelled)));
+    assert!(work < before + 4 * RANGE_POLL_STEP, "{before} {work}");
 }

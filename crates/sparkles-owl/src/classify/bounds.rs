@@ -2998,7 +2998,8 @@ fn classify_inner(
             lemma_axioms_held.reserve_vec(&mut lemma_axioms, base.len() + lower.len(), &s)?;
             lemma_axioms.extend(base.iter().copied());
             lemma_axioms.extend(lower.iter());
-            let lemmas = guarded::lemmas(read, &lemma_axioms, &triggers, &common, &s)?;
+            let lemmas =
+                guarded::lemmas(read, &lemma_axioms, &triggers, &common, refined.len(), &s)?;
             drop(lemma_axioms);
             drop(lemma_axioms_held);
             if let Some(lemmas) = lemmas {
@@ -3122,8 +3123,20 @@ fn classify_inner(
             let Some(slots) = split::slots(&triggers, &s)? else {
                 return Ok(None);
             };
+            let mut expanded = MeteredAxioms::new(&meter);
+            let guarded;
+            let trigger_count = triggers.len();
+            let triggers = if slots.is_empty() {
+                triggers.as_slice()
+            } else {
+                let Some(mapped) = split::guarded_unions(&triggers, &mut expanded, &s)? else {
+                    return Ok(None);
+                };
+                guarded = mapped;
+                guarded.as_slice()
+            };
             let allow_dr_unions = !slots.is_empty() || rows.len() > FULL_TABLEAU_CAP;
-            let Some(heads) = split::heads(&triggers, !slots.is_empty(), allow_dr_unions, &s)?
+            let Some(heads) = split::heads(triggers, !slots.is_empty(), allow_dr_unions, &s)?
             else {
                 return Ok(None);
             };
@@ -3143,7 +3156,7 @@ fn classify_inner(
                 &heads,
                 &held,
                 base.len(),
-                &triggers,
+                triggers,
                 &low_tax,
                 &low_rows,
                 &individuals,
@@ -3158,6 +3171,17 @@ fn classify_inner(
                 split::COVERS
             } else {
                 1
+            };
+            let paired = if triggers.len() > trigger_count {
+                let Some(masks) = split::property_masks(&held, &heads, &s)? else {
+                    return Ok(None);
+                };
+                if !s.spend(heads.len())? {
+                    return Ok(None);
+                }
+                masks[0].iter().any(|&b| b).then_some(masks)
+            } else {
+                None
             };
             let mut seen_split = SeenUppers::new(&meter);
             enum SplitRun {
@@ -3181,10 +3205,17 @@ fn classify_inner(
                                  cap: &mut Cap,
                                  runs: &mut usize|
              -> Result<SplitRun, Error> {
+                let mut alt_held = Held::new(&meter);
                 let mut alt_zones = Vec::new();
+                if root_alt_mode.is_some() {
+                    alt_held.reserve_vec(&mut alt_zones, heads.len(), &s)?;
+                    if !s.spend(heads.len().saturating_mul(2))? {
+                        return Ok(SplitRun::Stop);
+                    }
+                }
                 let parted_root = root_alt_mode.map(|mode| (mode, &mut alt_zones));
                 let Some(parted) = split::parted(
-                    &triggers,
+                    triggers,
                     &slots,
                     &heads,
                     &plain,
@@ -3230,10 +3261,17 @@ fn classify_inner(
                     drop(owned);
                     return Ok(SplitRun::Duplicate { width });
                 }
-                let root_alt_cfg = root_alt_mode.map(|_| {
+                let root_alt_cfg = if root_alt_mode.is_some() {
                     let n = low_tax.nodes().len();
+                    alt_held.grow(n.saturating_mul(2), &s)?;
+                    if !s.spend(n.saturating_mul(2))? {
+                        return Ok(SplitRun::Stop);
+                    }
                     let mut open_nodes = vec![false; n];
                     for (x, slot) in cap.extras.iter().enumerate() {
+                        if !s.spend(1)? {
+                            return Ok(SplitRun::Stop);
+                        }
                         if x != low_rows.bottom as usize
                             && x != low_rows.top as usize
                             && slot.as_ref().is_none_or(|v| !v.is_empty())
@@ -3243,18 +3281,26 @@ fn classify_inner(
                     }
                     let mut open_ancestors = open_nodes.clone();
                     for (x, &is_open) in open_nodes.iter().enumerate() {
+                        if !s.spend(1)? {
+                            return Ok(SplitRun::Stop);
+                        }
                         if is_open {
                             for &m in low_rows.above[x].iter() {
+                                if !s.spend(1)? {
+                                    return Ok(SplitRun::Stop);
+                                }
                                 open_ancestors[m as usize] = true;
                             }
                         }
                     }
-                    split::RootAlt {
+                    Some(split::RootAlt {
                         alt_zones,
                         open_nodes,
                         open_ancestors,
-                    }
-                });
+                    })
+                } else {
+                    None
+                };
                 let Some(marked) = split::marked(
                     &held,
                     &owned,
@@ -3357,7 +3403,11 @@ fn classify_inner(
                 |cap: &Cap| cap.count > 0 && !cap.apart() && !cap.has_open(&low_tax, &low_rows);
             let mut picks = 1;
             let mut pick = 0;
-            let initial_picks = if split::covers(&heads) { 2 } else { UPPERS };
+            let initial_picks = if paired.is_some() || !split::covers(&heads) {
+                UPPERS
+            } else {
+                2
+            };
             let mut stalled_split = false;
             let mut best_pick = 0usize;
             let mut best_unsat = usize::MAX;
@@ -3372,12 +3422,54 @@ fn classify_inner(
                 let need_unsat_break = split::covers(&heads)
                     && cap.count > 0
                     && cap.open_work(&low_tax, &low_rows).0 > 0;
-                if pick >= initial_picks && (!need_unsat_break || unsat_no_shrink >= 1) {
+                // A root alternate cannot change a witness or an individual. If
+                // the best order used a property mask, try its bare global
+                // default before phase 2 compares rotations against it. This
+                // replaces one of the existing cover picks, even if none of
+                // the masked orders had a consistent upper bound.
+                let retry = if pick == UPPERS
+                    && !closed(cap)
+                    && let Some(masks) = &paired
+                {
+                    if !s.spend(heads.len())? {
+                        return Ok(None);
+                    }
+                    masks[best_pick].iter().any(|&b| b)
+                } else {
+                    false
+                };
+                if !retry && pick >= initial_picks && (!need_unsat_break || unsat_no_shrink >= 1) {
                     break;
                 }
                 let prev_unsat = cap.open_work(&low_tax, &low_rows).0;
-                let cur_pick = pick;
-                match run_split(cur_pick, cur_pick, None, None, None, None, cap, runs)? {
+                // Spend the first four existing cover picks on two class orders,
+                // then test the opposite property choices only at open roots.
+                // Nested variants advance each pass. On pass three the endpoint
+                // preference can also change class choices for witnesses.
+                let mut cur_pick = if retry { best_pick } else { pick };
+                let (global, root) = if let Some(masks) = &paired
+                    && pick < UPPERS
+                {
+                    if !s.spend(heads.len().saturating_mul(4))? {
+                        return Ok(None);
+                    }
+                    cur_pick = pick % 2;
+                    let spec = split::RotSpec {
+                        rot: 1 - cur_pick,
+                        tax: &low_tax,
+                        rows: &low_rows,
+                        active: Some(&masks[cur_pick]),
+                    };
+                    let root = (pick >= 2).then_some(split::RootAltPick::Rot(split::RotSpec {
+                        rot: cur_pick,
+                        ..spec
+                    }));
+                    (Some(spec), root)
+                } else {
+                    (None, None)
+                };
+                let variant = if retry { best_pick } else { pick };
+                match run_split(cur_pick, variant, None, None, global, root, cap, runs)? {
                     SplitRun::Stop => {
                         stalled_split = true;
                         break;
@@ -3396,21 +3488,39 @@ fn classify_inner(
                         picks = width.clamp(1, UPPERS).max(orders);
                         best_width = best_width.max(width);
                         pick += 1;
-                        if folded && this_unsat < best_unsat {
+                        // Rotation and shunning start from the bare order,
+                        // even when it collapses more classes than its mask.
+                        if folded && (retry || this_unsat < best_unsat) {
                             best_unsat = this_unsat;
                             best_pick = cur_pick;
+                        }
+                        #[cfg(test)]
+                        if pick == UPPERS + 1 && paired.is_some() && global.is_none() {
+                            tests::BARE_ORDER.set(Some(tests::BareOrder {
+                                pick: cur_pick,
+                                variant,
+                                folded,
+                                folds: cap.split,
+                                unsat: this_unsat,
+                                baseline: best_unsat,
+                            }));
                         }
                         if closed(cap) {
                             break;
                         }
                         let cur_unsat = cap.open_work(&low_tax, &low_rows).0;
-                        if pick > initial_picks {
+                        if pick > initial_picks && !retry {
                             if cur_unsat < prev_unsat {
                                 unsat_no_shrink = 0;
                             } else {
                                 unsat_no_shrink += 1;
                             }
-                        } else if cap.count > 0 && pick >= 2 && folded && !shrunk && cur_unsat == 0
+                        } else if cap.count > 0
+                            && pick >= 2
+                            && (paired.is_none() || retry)
+                            && folded
+                            && !shrunk
+                            && cur_unsat == 0
                         {
                             stalled_split = true;
                             break;

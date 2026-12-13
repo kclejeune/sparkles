@@ -185,21 +185,14 @@ fn span(lo: usize, hi: usize) -> C {
 }
 
 /// The spans that hold `c` when `0..count` is halved down to single inclusions.
-fn spans_of(c: usize, count: usize) -> Vec<(usize, usize)> {
-    let (mut lo, mut hi) = (0, count);
-    let mut out = Vec::new();
-    loop {
-        out.push((lo, hi));
+fn spans_of(c: usize, count: usize) -> impl Iterator<Item = (usize, usize)> {
+    std::iter::successors(Some((0, count)), move |&(lo, hi)| {
         if hi - lo <= 1 {
-            return out;
+            return None;
         }
         let mid = lo + (hi - lo) / 2;
-        if c < mid {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
+        Some(if c < mid { (lo, mid) } else { (mid, hi) })
+    })
 }
 
 /// The largest spans of the same halving that hold only inclusions of `wants`.
@@ -296,25 +289,22 @@ struct Count<'a> {
 
 impl Count<'_> {
     /// More successors than the definition counts, when it counts at most some.
-    fn more(&self) -> Option<C> {
-        let most = self.most.filter(|&most| most < PARTS)?;
-        Some(C::ObjectMinCardinality(
-            most + 1,
-            self.property.clone(),
-            self.filler.clone(),
-        ))
+    fn more(&self) -> Option<u32> {
+        self.most.filter(|&most| most < PARTS).map(|most| most + 1)
     }
 
     /// One successor at most, when the definition counts two or more.
-    fn few(&self) -> Option<C> {
-        (self.least == 2)
-            .then(|| C::ObjectMaxCardinality(1, self.property.clone(), self.filler.clone()))
+    fn few(&self) -> bool {
+        self.least == 2
     }
 }
 
 /// Reads `l ⊑ r` as a counted definition, or `None` for an inclusion of another form.
 fn counted<'a>(l: &'a C, r: &'a C) -> Option<Count<'a>> {
     let C::Class(head) = r else { return None };
+    if matches!(l, C::Class(_)) {
+        return None;
+    }
     if matches!(
         head.as_str(),
         crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
@@ -366,28 +356,32 @@ fn counted<'a>(l: &'a C, r: &'a C) -> Option<Count<'a>> {
         least,
         most,
     };
-    (count.more().is_some() || count.few().is_some()).then_some(count)
+    (count.more().is_some() || count.few()).then_some(count)
 }
 
 /// The disjuncts of a union of two or more named classes.
-fn cover(r: &C) -> Option<Vec<&Class>> {
+fn cover(r: &C) -> Option<&BTreeSet<C>> {
     let C::ObjectUnionOf(cs) = r else { return None };
-    if !(2..=CONJUNCTS).contains(&cs.len()) {
-        return None;
+    ((2..=CONJUNCTS).contains(&cs.len())
+        && cs.iter().all(|c| {
+            matches!(c, C::Class(k)
+            if !matches!(k.as_str(), crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING)
+                && !guarded::ours(k.as_str()))
+        }))
+    .then_some(cs)
+}
+
+/// Admission precedes both the backing buffer and the class IRI copies.
+fn cover_classes(cs: &BTreeSet<C>, s: &Scratch<'_>) -> Result<Vec<Class>, Error> {
+    let mut classes = Vec::new();
+    s.reserve(&mut classes, cs.len())?;
+    for c in cs {
+        if let C::Class(k) = c {
+            s.grow(k.as_str().len())?;
+            classes.push(k.clone());
+        }
     }
-    cs.iter()
-        .map(|c| match c {
-            C::Class(k)
-                if !matches!(
-                    k.as_str(),
-                    crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING
-                ) && !guarded::ours(k.as_str()) =>
-            {
-                Some(k)
-            }
-            _ => None,
-        })
-        .collect()
+    Ok(classes)
 }
 
 /// The disjuncts of a union of two or more Horn-positive named classes or simple
@@ -467,9 +461,11 @@ pub(super) struct Head {
 }
 
 /// The named class conjuncts at the top level of an inclusion's left side.
-fn named_conjuncts(l: &C) -> Vec<Class> {
+fn named_conjuncts(l: &C, s: &Scratch<'_>) -> Result<Vec<Class>, Error> {
     let mut out = Vec::new();
-    let mut stack = vec![l];
+    let mut held = Held::new(s.meter);
+    let mut stack = Vec::new();
+    held.push_vec(&mut stack, l, s)?;
     let mut steps = 0;
     while let Some(e) = stack.pop() {
         steps += 1;
@@ -477,14 +473,21 @@ fn named_conjuncts(l: &C) -> Vec<Class> {
             break;
         }
         match e {
-            C::ObjectIntersectionOf(cs) => stack.extend(cs.iter()),
+            C::ObjectIntersectionOf(cs) => {
+                // Only the next CONJUNCTS visits can contribute a name.
+                for c in cs.iter().rev().take(CONJUNCTS - steps).rev() {
+                    held.push_vec(&mut stack, c, s)?;
+                }
+            }
             C::Class(k) if k.as_str() != crate::vocab::OWL_THING && !guarded::ours(k.as_str()) => {
+                s.grow(k.as_str().len())?;
+                s.reserve(&mut out, 1)?;
                 out.push(k.clone());
             }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 impl Head {
@@ -612,24 +615,20 @@ impl Head {
 }
 
 /// The inclusions that an axiom between classes states, as an upper bound reads them.
-fn inclusions(ax: &K) -> Option<Vec<(&C, &C)>> {
-    match ax {
-        K::SubClassOf(l, r) => Some(vec![(l, r)]),
-        K::EquivalentClasses(cs) => {
-            let mut out = Vec::new();
-            let mut prev = cs.iter().next_back()?;
-            for c in cs {
-                out.push((prev, c));
-                if cs.len() == 2 {
-                    out.push((c, prev));
-                    break;
-                }
-                prev = c;
-            }
-            Some(out)
-        }
-        _ => None,
-    }
+fn inclusions(ax: &K) -> Option<impl Iterator<Item = (&C, &C)>> {
+    let (one, cycle, mut prev) = match ax {
+        K::SubClassOf(l, r) => (Some((l, r)), None, l),
+        K::EquivalentClasses(cs) => (None, Some(cs), cs.last()?),
+        _ => return None,
+    };
+    Some(
+        one.into_iter().chain(
+            cycle
+                .into_iter()
+                .flatten()
+                .map(move |c| (std::mem::replace(&mut prev, c), c)),
+        ),
+    )
 }
 
 /// What the bound reads from the lower bound's taxonomy for one guarded inclusion.
@@ -671,6 +670,10 @@ impl Zone {
     }
 }
 
+// A property is owned by the slot and shared by all its holder/filler pairs.
+type ExtraParts<'a> =
+    FxHashMap<&'a ObjectPropertyExpression, FxHashMap<(usize, usize), (usize, u32)>>;
+
 /// What the bound reads from the lower bound's taxonomy: the classes that take a mark
 /// from an axiom, and those that take it on a probe.
 pub(super) struct Plain<'a> {
@@ -699,7 +702,7 @@ pub(super) struct Plain<'a> {
     /// for a class below a slot holder with multiple positive existentials over that
     /// slot's property and fillers below the slot's filler, maps `(holder_node, property,
     /// filler_node)` to `(slot_idx, part_k)` for later parts `k >= 2`
-    extra_parts: BTreeMap<(usize, ObjectPropertyExpression, usize), (usize, u32)>,
+    extra_parts: ExtraParts<'a>,
     /// When every slot property and all of its sub-properties are forward-only (no
     /// inverses, symmetry, reflexivity, chains into the slot, nominals, keys, or shared
     /// non-slot counting), `Some(r_slot_in)` holds the sub-property closure of the slot
@@ -762,6 +765,9 @@ impl Plain<'_> {
 
 /// A walk of the class expressions of an axiom with their polarities.
 struct Walk<'a> {
+    /// Extra expressions in a counted split stay charged until the rewritten
+    /// axiom transfers to the output. A marking walk never expands parts.
+    admit_parts: Option<&'a mut dyn FnMut(usize) -> Option<()>>,
     slots: &'a Slots,
     plain: Option<&'a Plain<'a>>,
     root_alt: Option<&'a RootAlt>,
@@ -795,12 +801,32 @@ impl Walk<'_> {
     }
 
     /// `≤n R.F` of slot `a` as one at-most restriction of one for each part.
-    fn parts(&mut self, a: usize, n: u32, p: &ObjectPropertyExpression) -> C {
+    fn parts(&mut self, a: usize, n: u32, p: &ObjectPropertyExpression) -> Option<C> {
+        // The input hold covers one restriction. An exact restriction keeps
+        // that copy for the minimum. Each part adds a property, a filler and
+        // its part name in a boxed intersection. The outer intersections
+        // can overlap while the exact restriction is flattened.
+        let count = n as usize;
+        let filler = self.slots.list[a].filler.as_str().len();
+        let per_part = p
+            .named()
+            .as_str()
+            .len()
+            .saturating_add(filler)
+            .saturating_add(size_of::<C>())
+            .saturating_add(dl_reduce::btree_set_bytes::<C>(2))
+            .saturating_add(4 * (guarded::OURS.len() + 2 * usize::BITS as usize));
+        let bytes = count
+            .saturating_mul(per_part)
+            .saturating_add(filler)
+            .saturating_add(dl_reduce::btree_set_bytes::<C>(count))
+            .saturating_add(dl_reduce::btree_set_bytes::<C>(count + 1));
+        (self.admit_parts.as_mut()?)(bytes)?;
         self.changed = true;
         let f = self.slots.filler(a);
-        and((1..=n).map(|k| {
+        Some(and((1..=n).map(|k| {
             C::ObjectMaxCardinality(1, p.clone(), Some(Box::new(and([f.clone(), part(a, k)]))))
-        }))
+        })))
     }
 
     /// The expression with each at-most restriction of a slot in a positive position
@@ -823,13 +849,13 @@ impl Walk<'_> {
                 C::ObjectMinCardinality(*n, p.clone(), self.boxed(f, pos, Self::split)?)
             }
             C::ObjectMaxCardinality(n, p, f) => match self.slots.of(p, f) {
-                Some((a, parts)) if pos && *n >= 2 => self.parts(a, parts, p),
+                Some((a, parts)) if pos && *n >= 2 => self.parts(a, parts, p)?,
                 _ => C::ObjectMaxCardinality(*n, p.clone(), self.boxed(f, !pos, Self::split)?),
             },
             C::ObjectExactCardinality(n, p, f) => match self.slots.of(p, f) {
                 Some((a, parts)) if pos && *n >= 2 => and([
                     C::ObjectMinCardinality(*n, p.clone(), f.clone()),
-                    self.parts(a, parts, p),
+                    self.parts(a, parts, p)?,
                 ]),
                 _ => e.clone(),
             },
@@ -1013,7 +1039,10 @@ impl Walk<'_> {
                 if pos
                     && let (Some(h), C::Class(fc)) = (holder, f.as_ref())
                     && let Some(fn_id) = plain.node(fc)
-                    && plain.extra_parts.contains_key(&(h, p.clone(), fn_id))
+                    && plain
+                        .extra_parts
+                        .get(p)
+                        .is_some_and(|map| map.contains_key(&(h, fn_id)))
                 {
                     return Some(true);
                 }
@@ -1132,7 +1161,10 @@ impl Walk<'_> {
                     && let (Some(plain), Some(h), C::Class(fc)) =
                         (self.plain, saved_holder, f.as_ref())
                     && let Some(fn_id) = plain.node(fc)
-                    && let Some(&(a, k)) = plain.extra_parts.get(&(h, p.clone(), fn_id))
+                    && let Some(&(a, k)) = plain
+                        .extra_parts
+                        .get(p)
+                        .and_then(|map| map.get(&(h, fn_id)))
                 {
                     self.changed = true;
                     return Some(self.witness_filler(a, k, p, fc));
@@ -1924,9 +1956,168 @@ fn domain_range_union(
     }
 }
 
+/// Give a binary named disjoint union the same guards as a stated cover.
+/// Keep its two reverse inclusions and the disjointness in the upper bound.
+pub(super) fn guarded_unions<'a, 'm>(
+    triggers: &[&'a K],
+    owned: &'a mut MeteredAxioms<'m>,
+    s: &Scratch<'m>,
+) -> Result<Option<Vec<&'a K>>, Error> {
+    let mut out = Vec::new();
+    for &ax in triggers {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let K::DisjointUnion(k, members) = ax
+            && let [C::Class(a), C::Class(b)] = members.as_slice()
+            && a != b
+        {
+            if !s.spend(12)? {
+                return Ok(None);
+            }
+            let mut tmp = Held::new(s.meter);
+            tmp.grow(
+                dl_reduce::btree_set_bytes::<C>(2)
+                    .saturating_add(2 * size_of::<C>())
+                    .saturating_add(
+                        3usize.saturating_mul(
+                            k.as_str()
+                                .len()
+                                .saturating_add(a.as_str().len())
+                                .saturating_add(b.as_str().len()),
+                        ),
+                    ),
+                s,
+            )?;
+            let mut union = BTreeSet::new();
+            for member in members.iter() {
+                union.insert(member.clone());
+                owned.push(K::SubClassOf(member.clone(), C::Class(k.clone())), s)?;
+            }
+            owned.push(
+                K::SubClassOf(C::Class(k.clone()), C::ObjectUnionOf(union)),
+                s,
+            )?;
+            owned.push(K::DisjointClasses(members.clone()), s)?;
+        } else {
+            s.push(&mut out, ax)?;
+        }
+    }
+    for k in owned.as_slice() {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        s.push(&mut out, k)?;
+    }
+    Ok(Some(out))
+}
+
+/// In a binary property cover, prefer the second member when the first is a
+/// filler of a disjoint existential and the second is not. This only ranks
+/// alternatives. A clash is never inferred here. The two masks rotate the
+/// affected property heads forward and hold other property heads at the
+/// first choice while the class heads visit opposite orders.
+pub(super) fn property_masks(
+    held: &[&K],
+    heads: &[Head],
+    s: &Scratch<'_>,
+) -> Result<Option<[Vec<bool>; 2]>, Error> {
+    let mut risk = FxHashSet::default();
+    for &ax in held {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
+        if let K::DisjointClasses(cs) = ax
+            && let [
+                C::ObjectSomeValuesFrom(_, left),
+                C::ObjectSomeValuesFrom(_, right),
+            ] = cs.as_slice()
+            && let (C::Class(a), C::Class(b)) = (left.as_ref(), right.as_ref())
+        {
+            if !s.spend(2)? {
+                return Ok(None);
+            }
+            s.hash_set_insert(&mut risk, a)?;
+            s.hash_set_insert(&mut risk, b)?;
+        }
+    }
+    let mut forward = Vec::new();
+    let mut reverse = Vec::new();
+    s.reserve(&mut forward, heads.len())?;
+    s.reserve(&mut reverse, heads.len())?;
+    for head in heads {
+        if !s.spend(1 + head.places.len())? {
+            return Ok(None);
+        }
+        let role = head.group_id & 1 == 1 && head.counted.is_none();
+        // Each proposed pick can scan the role alternatives once for the
+        // default and once for a distinct root choice. Prepay both scans.
+        let arity = head.places.len().saturating_add(head.exprs.len());
+        if role && !s.spend(arity.saturating_mul(2 * UPPERS))? {
+            return Ok(None);
+        }
+        let flip = role
+            && head.exprs.is_empty()
+            && head.group_size() == 2
+            && matches!(head.classes.as_slice(), [a, b] if risk.contains(a) && !risk.contains(b));
+        forward.push(flip);
+        reverse.push(role && !flip);
+    }
+    Ok(Some([forward, reverse]))
+}
+
+#[cfg(test)]
+#[test]
+fn split_masks_distinguish_property_and_class_covers() {
+    let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:test:p"));
+    let a = C::Class(Class::new("urn:test:A"));
+    let b = C::Class(Class::new("urn:test:B"));
+    let e = C::Class(Class::new("urn:test:E"));
+    let h = C::Class(Class::new("urn:test:H"));
+    let u = C::ObjectUnionOf([a.clone(), b.clone()].into());
+    let other = C::ObjectUnionOf([e.clone(), h.clone()].into());
+    let domain = K::ObjectPropertyDomain(p.clone(), u.clone());
+    let range = K::ObjectPropertyRange(p.clone(), u.clone());
+    let inclusion = K::SubClassOf(h, u);
+    let unrelated = K::ObjectPropertyDomain(p.clone(), other);
+    let causes = Multiset::from_sorted_vec(vec![
+        C::ObjectSomeValuesFrom(p.clone(), Box::new(a)),
+        C::ObjectSomeValuesFrom(p, Box::new(C::Class(Class::new("urn:test:Z")))),
+    ]);
+    let conflict = K::DisjointClasses(causes);
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let heads = heads(&[&domain, &range, &inclusion, &unrelated], true, true, &s)
+        .unwrap()
+        .unwrap();
+    let [forward, reverse] = property_masks(&[&conflict], &heads, &s).unwrap().unwrap();
+    assert_eq!(forward, [true, true, false, false]);
+    assert_eq!(reverse, [false, false, false, true]);
+    s.work.set(ROW_WORK);
+    assert!(property_masks(&[&conflict], &heads, &s).unwrap().is_none());
+}
 /// The guarded inclusions among the axioms that are not Horn, in the order that
 /// [`parted`] meets them. `None` past the call's bound on rows.
 pub(super) fn heads(
+    triggers: &[&K],
+    guard_enums: bool,
+    allow_dr_unions: bool,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<Head>>, Error> {
+    let mark = s.meter.mark();
+    let result = collect_heads(triggers, guard_enums, allow_dr_unions, s);
+    if !matches!(result, Ok(Some(_))) {
+        s.meter.settle(mark, 0, 0);
+    }
+    result
+}
+
+fn collect_heads(
     triggers: &[&K],
     guard_enums: bool,
     allow_dr_unions: bool,
@@ -1944,7 +2135,7 @@ pub(super) fn heads(
             let r = dru.range();
             let head = if let Some(classes) = cover(r) {
                 Head {
-                    classes: classes.into_iter().cloned().collect(),
+                    classes: cover_classes(classes, s)?,
                     exprs: Vec::new(),
                     members: Vec::new(),
                     lhs: Vec::new(),
@@ -1976,12 +2167,14 @@ pub(super) fn heads(
             } else {
                 continue;
             };
-            s.grow(
-                head.classes
-                    .iter()
-                    .map(|k| k.as_str().len() + size_of::<Class>())
-                    .sum(),
-            )?;
+            if !head.exprs.is_empty() {
+                s.grow(
+                    head.classes
+                        .iter()
+                        .map(|k| k.as_str().len() + size_of::<Class>())
+                        .sum(),
+                )?;
+            }
             s.push(&mut out, head)?;
             continue;
         }
@@ -1991,23 +2184,34 @@ pub(super) fn heads(
                 break;
             }
             let head = if let Some(count) = counted(l, r) {
+                let filler_bytes = match count.filler.as_deref() {
+                    None => crate::vocab::OWL_THING.len(),
+                    Some(C::Class(k)) => k.as_str().len(),
+                    _ => 0,
+                };
+                s.grow(
+                    size_of::<Class>()
+                        .saturating_add(count.head.as_str().len())
+                        .saturating_add(count.property.named().as_str().len())
+                        .saturating_add(filler_bytes),
+                )?;
                 Head {
                     classes: vec![count.head.clone()],
                     exprs: Vec::new(),
                     members: Vec::new(),
-                    lhs: named_conjuncts(l),
+                    lhs: named_conjuncts(l, s)?,
                     counted: Some((count.property.clone(), named(count.filler))),
                     more: count.more().is_some(),
-                    few: count.few().is_some(),
+                    few: count.few(),
                     places: Vec::new(),
                     group_id: 0,
                 }
             } else if let Some(classes) = cover(r) {
                 Head {
-                    classes: classes.into_iter().cloned().collect(),
+                    classes: cover_classes(classes, s)?,
                     exprs: Vec::new(),
                     members: Vec::new(),
-                    lhs: named_conjuncts(l),
+                    lhs: named_conjuncts(l, s)?,
                     counted: None,
                     more: true,
                     few: false,
@@ -2026,7 +2230,7 @@ pub(super) fn heads(
                     classes,
                     exprs,
                     members: Vec::new(),
-                    lhs: named_conjuncts(l),
+                    lhs: named_conjuncts(l, s)?,
                     counted: None,
                     more: true,
                     few: false,
@@ -2038,7 +2242,7 @@ pub(super) fn heads(
                     classes: Vec::new(),
                     exprs: Vec::new(),
                     members: members.into_iter().cloned().collect(),
-                    lhs: named_conjuncts(l),
+                    lhs: named_conjuncts(l, s)?,
                     counted: None,
                     more: true,
                     few: false,
@@ -2048,36 +2252,40 @@ pub(super) fn heads(
             } else {
                 continue;
             };
-            s.grow(
-                head.classes
-                    .iter()
-                    .chain(&head.lhs)
-                    .map(|k| k.as_str().len() + size_of::<Class>())
-                    .sum::<usize>()
-                    + head
-                        .members
+            if !head.exprs.is_empty() {
+                s.grow(
+                    head.classes
                         .iter()
-                        .map(|n| n.as_str().len() + size_of::<NamedIndividual>())
-                        .sum::<usize>(),
+                        .map(|k| k.as_str().len() + size_of::<Class>())
+                        .sum(),
+                )?;
+            }
+            s.grow(
+                head.members
+                    .iter()
+                    .map(|n| n.as_str().len() + size_of::<NamedIndividual>())
+                    .sum(),
             )?;
             s.push(&mut out, head)?;
         }
     }
     // The classes that share a union, through any number of unions, in one order.
+    let mut tmp = Held::new(s.meter);
     let mut names: Vec<Class> = Vec::new();
     for head in out
         .iter()
         .filter(|head| head.counted.is_none() && head.exprs.is_empty() && !head.classes.is_empty())
     {
         for class in &head.classes {
-            s.grow(class.as_str().len())?;
-            s.push(&mut names, class.clone())?;
+            tmp.grow(class.as_str().len(), s)?;
+            tmp.reserve_vec(&mut names, 1, s)?;
+            names.push(class.clone());
         }
     }
     sort(&mut names, s.limits)?;
     names.dedup();
     let at = |k: &Class| names.binary_search(k).unwrap_or(0);
-    s.grow(names.len() * 3 * size_of::<usize>())?;
+    tmp.grow(names.len() * 4 * size_of::<usize>(), s)?;
     let mut group: Vec<usize> = (0..names.len()).collect();
     fn find(group: &mut [usize], mut x: usize) -> usize {
         while group[x] != x {
@@ -2109,19 +2317,20 @@ pub(super) fn heads(
     }
     // Assign dense group IDs to each connected union component while preserving bit 0
     // (domain/range union vs class-inclusion union) so phase-breaking picks separate them.
-    let mut dense_gid: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut dense_gid = vec![usize::MAX; names.len()];
     let mut next_gid = 0usize;
     for head in out
         .iter_mut()
         .filter(|head| head.counted.is_none() && head.exprs.is_empty() && !head.classes.is_empty())
     {
-        let mut mine = Vec::with_capacity(head.classes.len());
+        let mut mine = Vec::new();
+        s.reserve(&mut mine, head.classes.len())?;
         let first_root = find(&mut group, at(&head.classes[0]));
-        let comp = *dense_gid.entry(first_root).or_insert_with(|| {
-            let id = next_gid;
+        if dense_gid[first_root] == usize::MAX {
+            dense_gid[first_root] = next_gid;
             next_gid += 1;
-            id
-        });
+        }
+        let comp = dense_gid[first_root];
         head.group_id = (comp << 1) | (head.group_id & 1);
         for class in &head.classes {
             let x = at(class);
@@ -2161,8 +2370,7 @@ pub(super) fn parted(
     allow_dr_unions: bool,
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<K>>, Error> {
-    let mut out = Vec::new();
-    let mut done = Vec::new();
+    let mut out = MeteredAxioms::new(s.meter);
     let mut clause = 0usize;
     let guards = heads.len();
     let zone_count = plain.zones.len();
@@ -2170,7 +2378,7 @@ pub(super) fn parted(
         alt_zones.clear();
         alt_zones.resize(zone_count, false);
     }
-    let global_choices = match global_rot {
+    let mut global_choices = match global_rot {
         Some(spec) => Some(compute_rot_choices(heads, spec, s)?),
         None => None,
     };
@@ -2178,6 +2386,51 @@ pub(super) fn parted(
         Some((RootAltPick::Rot(spec), _)) => Some(compute_rot_choices(heads, *spec, s)?),
         _ => None,
     };
+    // With A|B, B|C and C|D, a uniform choice imposes B or C even where
+    // the endpoint A or D suffices. After trying both orders, prefer the
+    // endpoint of an overlapping binary cover. Leave tied choices alone.
+    if pick == 0
+        && shun.is_none()
+        && matches!(root_alt.as_ref(), Some((RootAltPick::Rot(_), _)))
+        && let Some((choices, _)) = global_choices.as_mut()
+    {
+        let n = heads.len();
+        let eligible = |h: &Head| {
+            h.group_id & 1 == 0
+                && h.classes.len() == 2
+                && h.places.len() == 2
+                && h.places[0].0 != h.places[1].0
+                && h.counted.is_none()
+                && h.exprs.is_empty()
+                && h.members.is_empty()
+        };
+        if n <= 1024 && s.spend_and_poll(4 * n + 8 * n * n)? {
+            for (i, h) in heads.iter().enumerate() {
+                if i % 32 == 0 {
+                    poll(s.limits)?;
+                }
+                if !eligible(h) || choices[i].is_some() {
+                    continue;
+                }
+                let (a, b) = (h.places[0].0, h.places[1].0);
+                let mut shared = [false; 2];
+                for (j, k) in heads.iter().enumerate() {
+                    if j % 32 == 0 {
+                        poll(s.limits)?;
+                    }
+                    if k.group_id != h.group_id || !eligible(k) {
+                        continue;
+                    }
+                    let (c, d) = (k.places[0].0, k.places[1].0);
+                    shared[0] |= (c == a && d != b) || (d == a && c != b);
+                    shared[1] |= (c == b && d != a) || (d == b && c != a);
+                }
+                if shared[0] != shared[1] {
+                    choices[i] = Some(RotChoice::Class(&h.classes[usize::from(shared[0])]));
+                }
+            }
+        }
+    }
     let pick_global_class = |c: usize| -> Option<C> {
         if let Some(Some(choice)) = global_choices.as_ref().and_then(|(v, _)| v.get(c)) {
             return Some(choice.to_expr());
@@ -2212,25 +2465,88 @@ pub(super) fn parted(
                 .and_then(|o| o.map(RotChoice::to_expr)),
         }
     };
-    // an inclusion under its guard, and under each span of its default guard
-    let under =
-        |clause: usize, few: bool, left: &[C], more: Option<C>, right: &C, done: &mut Vec<K>| {
-            let z = plain.zone_of_clause[clause].expect("non-isolated zone");
-            let mut all = vec![guard(z, few)];
-            if plain.zones[z].all_few == few {
-                all.extend(
-                    spans_of(z, zone_count)
-                        .into_iter()
-                        .map(|(lo, hi)| span(lo, hi)),
-                );
+    // The guard, proxy and span names have a fixed prefix and at most two
+    // zone indices. Include the allocation overlap while formatting them.
+    const MARK_BYTES: usize = 4 * (guarded::OURS.len() + 2 * usize::BITS as usize);
+    let allow_alt = root_alt.is_some();
+    let under = |clause: usize,
+                 few: bool,
+                 left: &[C],
+                 more: Option<C>,
+                 right: &C,
+                 done: &mut Vec<K>,
+                 tmp: &mut Held<'_>|
+     -> Result<(), Error> {
+        let z = plain.zone_of_clause[clause].expect("non-isolated zone");
+        let mut arity = 1usize;
+        let mut bytes = dl_reduce::ce_retained_bytes(right);
+        for e in left.iter().chain(&more) {
+            arity = arity.saturating_add(match e {
+                C::ObjectIntersectionOf(cs) => cs.len(),
+                _ => 1,
+            });
+            bytes = bytes.saturating_add(dl_reduce::ce_retained_bytes(e));
+        }
+        let tree = dl_reduce::btree_set_bytes::<C>(arity).saturating_add(MARK_BYTES);
+        let spans = (plain.zones[z].all_few == few).then(|| spans_of(z, zone_count));
+        for range in std::iter::once(None).chain(spans.into_iter().flatten().map(Some)) {
+            poll(s.limits)?;
+            tmp.reserve_vec(done, 1, s)?;
+            tmp.grow(tree.saturating_add(bytes), s)?;
+            let g = match range {
+                None => guard(z, few),
+                Some((lo, hi)) => span(lo, hi),
+            };
+            let with = left.iter().cloned().chain([g]).chain(more.clone());
+            done.push(K::SubClassOf(and(with), right.clone()));
+        }
+        // A root alternate consumes the left operand and a second head choice.
+        // The input hold below covers both operands, including a distinct choice.
+        if allow_alt {
+            tmp.reserve_vec(done, 1, s)?;
+            tmp.grow(tree.saturating_add(dl_reduce::ce_retained_bytes(right)), s)?;
+        }
+        Ok(())
+    };
+    for &ax in triggers {
+        let mut tmp = Held::new(s.meter);
+        let mut done = Vec::new();
+        // Hold the input copies and proxy before splitting the left side or
+        // selecting either disjunct. An equivalence reads each operand twice.
+        let mut visited = 0;
+        let mut tick = |n| {
+            visited += n;
+            if visited >= RANGE_POLL_STEP {
+                visited = 0;
+                poll(s.limits)?;
             }
-            for g in all {
-                let with = left.iter().cloned().chain([g]).chain(more.clone());
-                done.push(K::SubClassOf(and(with), right.clone()));
+            Ok::<(), Error>(())
+        };
+        let input = dl_reduce::axiom_retained_heap_bytes_poll(ax, &mut tick)?;
+        let (bytes, capacity) = match ax {
+            K::EquivalentClasses(_) => (input.saturating_mul(2), 1),
+            K::DisjointUnion(k, cs) => (
+                input
+                    .saturating_mul(4)
+                    .saturating_add(k.as_str().len().saturating_mul(cs.len()))
+                    .saturating_add(dl_reduce::btree_set_bytes::<C>(cs.len()).saturating_mul(2)),
+                cs.len().saturating_add(2),
+            ),
+            _ => (input, 1),
+        };
+        tmp.grow(bytes.saturating_add(2 * MARK_BYTES), s)?;
+        tmp.reserve_vec(&mut done, capacity, s)?;
+        let mut part_hold = Held::new(s.meter);
+        let mut stopped = None;
+        let mut admit_parts = |bytes| match part_hold.grow(bytes, s) {
+            Ok(()) => Some(()),
+            Err(e) => {
+                stopped = Some(e);
+                None
             }
         };
-    for &ax in triggers {
         let mut walk = Walk {
+            admit_parts: Some(&mut admit_parts),
             slots,
             plain: None,
             root_alt: None,
@@ -2238,7 +2554,6 @@ pub(super) fn parted(
             left: EXPR_NODES,
             changed: false,
         };
-        done.clear();
         let read = if clause < guards
             && let Some(dru) = domain_range_union(ax, allow_dr_unions, !slots.is_empty())
         {
@@ -2270,7 +2585,8 @@ pub(super) fn parted(
                         None,
                         &right,
                         &mut done,
-                    );
+                        &mut tmp,
+                    )?;
                     if let Some((mode, ref mut alt_zones)) = root_alt {
                         let alt = if cover(r).is_some() {
                             pick_alt_class(clause, mode)
@@ -2296,6 +2612,7 @@ pub(super) fn parted(
                 Some(read) => {
                     let mut all = Some(());
                     for (l, r) in read {
+                        tmp.reserve_vec(&mut done, 1, s)?;
                         let count = if clause < guards { counted(l, r) } else { None };
                         if let Some(count) = count {
                             walk.changed = true;
@@ -2308,15 +2625,49 @@ pub(super) fn parted(
                             }
                             // an element of a guard with a successor has more than the
                             // definition counts, and one of the other guard has one at most
-                            if let Some(more) = count.more() {
+                            if let Some(n) = count.more() {
+                                // The input holds one restriction. Its existential
+                                // guard needs a second property and boxed filler.
+                                let filler = match count.filler.as_deref() {
+                                    Some(f) => dl_reduce::ce_retained_bytes_poll(f, &mut tick)?,
+                                    None => crate::vocab::OWL_THING.len(),
+                                };
+                                tmp.grow(
+                                    count
+                                        .property
+                                        .named()
+                                        .as_str()
+                                        .len()
+                                        .saturating_add(size_of::<C>())
+                                        .saturating_add(filler),
+                                    s,
+                                )?;
+                                let more = C::ObjectMinCardinality(
+                                    n,
+                                    count.property.clone(),
+                                    count.filler.clone(),
+                                );
                                 let some = C::ObjectSomeValuesFrom(
                                     count.property.clone(),
                                     count.filler.clone().unwrap_or_else(|| Box::new(thing())),
                                 );
-                                under(clause, false, &left, Some(some), &more, &mut done);
+                                under(
+                                    clause,
+                                    false,
+                                    &left,
+                                    Some(some),
+                                    &more,
+                                    &mut done,
+                                    &mut tmp,
+                                )?;
                             }
-                            if let Some(few) = count.few() {
-                                under(clause, true, &left, None, &few, &mut done);
+                            if count.few() {
+                                let few = C::ObjectMaxCardinality(
+                                    1,
+                                    count.property.clone(),
+                                    count.filler.clone(),
+                                );
+                                under(clause, true, &left, None, &few, &mut done, &mut tmp)?;
                             }
                             clause += 1;
                             continue;
@@ -2344,6 +2695,12 @@ pub(super) fn parted(
                             match pick_global_class(clause) {
                                 Some(right) => {
                                     if let Some(iso) = &plain.isolated_lhs[clause] {
+                                        tmp.grow(
+                                            iso.as_str().len().saturating_add(
+                                                dl_reduce::ce_retained_bytes(&right),
+                                            ),
+                                            s,
+                                        )?;
                                         let iso_right = if let Some((mode, _)) = &root_alt {
                                             pick_alt_class(clause, *mode).unwrap_or(right)
                                         } else {
@@ -2359,7 +2716,8 @@ pub(super) fn parted(
                                             None,
                                             &right,
                                             &mut done,
-                                        );
+                                            &mut tmp,
+                                        )?;
                                         if let Some((mode, ref mut alt_zones)) = root_alt
                                             && let Some(alt_right) = pick_alt_class(clause, mode)
                                             && alt_right != right
@@ -2391,7 +2749,8 @@ pub(super) fn parted(
                                         None,
                                         &right,
                                         &mut done,
-                                    );
+                                        &mut tmp,
+                                    )?;
                                     if let Some((mode, ref mut alt_zones)) = root_alt
                                         && let Some(alt_right) = pick_alt_expr(clause, mode)
                                         && alt_right != right
@@ -2419,7 +2778,7 @@ pub(super) fn parted(
                                         [Individual::Named(ind.clone())].into_iter().collect(),
                                     );
                                     let l = lhs_guarded(l, clause, &mut done);
-                                    under(clause, false, &[l], None, &right, &mut done);
+                                    under(clause, false, &[l], None, &right, &mut done, &mut tmp)?;
                                 }
                                 None => all = None,
                             }
@@ -2436,18 +2795,25 @@ pub(super) fn parted(
                 None => rewritten(ax, &mut |e, pos| walk.split(e, pos), &mut done),
             }
         };
-        if !s.spend(1 + EXPR_NODES - walk.left)? || read.is_none() {
+        let (left, changed) = (walk.left, walk.changed);
+        if let Some(e) = stopped {
+            return Err(e);
+        }
+        if !s.spend(1 + EXPR_NODES - left)? || read.is_none() {
             return Ok(None);
         }
-        if !walk.changed {
-            keep(&mut out, ax.clone(), s)?;
+        if !changed {
+            drop(done);
+            out.push(ax.clone(), s)?;
             continue;
         }
-        for k in done.drain(..) {
-            keep(&mut out, k, s)?;
+        for k in done {
+            out.push(k, s)?;
         }
     }
-    Ok(Some(out))
+    // Transfer the admitted vector and its operand charges to the caller.
+    out.heap = 0;
+    Ok(Some(std::mem::take(&mut out.axioms)))
 }
 
 /// The nodes below the nodes of `from` in a taxonomy with the children `kids`, sorted,
@@ -2463,17 +2829,23 @@ fn descendants(
     let mut out = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for &x in from {
+        if !s.spend(1)? {
+            return Ok(None);
+        }
         if x != bottom && seen[x] != stamp {
             seen[x] = stamp;
-            stack.push(x as u32);
+            s.push(&mut stack, x as u32)?;
         }
     }
     while let Some(x) = stack.pop() {
-        if !s.spend(1 + kids[x as usize].len())? {
+        if !s.spend(1)? {
             return Ok(None);
         }
         s.push(&mut out, x)?;
         for &k in &kids[x as usize] {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             if k as usize != bottom && seen[k as usize] != stamp {
                 seen[k as usize] = stamp;
                 s.reserve(&mut stack, 1)?;
@@ -2485,12 +2857,95 @@ fn descendants(
     Ok(Some(out))
 }
 
+/// Visit only named ranges reached from slots by stated property inclusions
+/// and equivalences. Borrow the properties so a long IRI is never copied for
+/// each edge. The caller releases the whole graph before opening the zones.
+fn slot_ranges(
+    slots: &Slots,
+    base: &[&K],
+    s: &Scratch<'_>,
+    mut visit: impl FnMut(&Class) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    // An inclusion also relates the two inverse expressions. The direction
+    // changes exactly when one endpoint is inverted, in either traversal.
+    fn inverse(p: &ObjectPropertyExpression) -> bool {
+        matches!(p, ObjectPropertyExpression::InverseOf(_))
+    }
+    let mut edges: FxHashMap<&ObjectProperty, Vec<(&ObjectProperty, bool)>> = FxHashMap::default();
+    let mut ranges = Vec::new();
+    for &ax in base {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        match ax {
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b) => {
+                s.push(
+                    s.hash_map_entry(&mut edges, a.named())?,
+                    (b.named(), inverse(a) != inverse(b)),
+                )?;
+            }
+            K::EquivalentObjectProperties(ps) => {
+                let mut members = ps.iter();
+                let Some(first) = members.next() else {
+                    continue;
+                };
+                for other in members {
+                    if !s.spend(2)? {
+                        return Ok(false);
+                    }
+                    let flip = inverse(first) != inverse(other);
+                    s.push(
+                        s.hash_map_entry(&mut edges, first.named())?,
+                        (other.named(), flip),
+                    )?;
+                    s.push(
+                        s.hash_map_entry(&mut edges, other.named())?,
+                        (first.named(), flip),
+                    )?;
+                }
+            }
+            K::ObjectPropertyRange(p, C::Class(k)) => s.push(&mut ranges, (p, k))?,
+            _ => {}
+        }
+    }
+    let mut reached = FxHashSet::default();
+    let mut stack = Vec::new();
+    for slot in &slots.list {
+        if !s.spend(1)? {
+            return Ok(false);
+        }
+        let role = (slot.property.named(), inverse(&slot.property));
+        if s.hash_set_insert(&mut reached, role)? {
+            s.push(&mut stack, role)?;
+        }
+    }
+    while let Some((p, direction)) = stack.pop() {
+        if let Some(next) = edges.get(p) {
+            for &(name, flip) in next {
+                let q = (name, direction ^ flip);
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if s.hash_set_insert(&mut reached, q)? {
+                    s.push(&mut stack, q)?;
+                }
+            }
+        }
+    }
+    for (p, k) in ranges {
+        if !s.spend(1)? || (reached.contains(&(p.named(), inverse(p))) && !visit(k)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Reads from the lower bound's taxonomy and rows which classes take the marks of the
 /// slots and of the guarded inclusions `heads` from an axiom. `None` past the call's
 /// bound on rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plain<'a>(
-    slots: &Slots,
+    slots: &'a Slots,
     heads: &[Head],
     held: &[&K],
     base_len: usize,
@@ -2539,150 +2994,411 @@ pub(super) fn plain<'a>(
             }
         }
     }
-    // When the Horn base can derive clashes (disjointness, bottom, or positive
-    // complements) and a class below a slot holder asserts multiple positive existential
-    // restrictions over that slot's property whose named fillers below the slot's filler
-    // are mutually incomparable in the lower bound, place incomparable fillers in distinct
-    // later parts of the slot so they do not clash under part 1's at-most-1 restriction.
-    let mut extra_parts: BTreeMap<(usize, ObjectPropertyExpression, usize), (usize, u32)> =
-        BTreeMap::new();
-    let has_clashes = !slots.list.is_empty()
-        && held[..base_len].iter().any(|&ax| match ax {
-            K::DisjointClasses(_) | K::DisjointUnion(..) => true,
-            K::SubClassOf(_, r) => matches!(
-                r,
-                C::Class(k) if k.as_str() == crate::vocab::OWL_NOTHING
-            ),
-            K::EquivalentClasses(cs) => cs
-                .iter()
-                .any(|c| matches!(c, C::Class(k) if k.as_str() == crate::vocab::OWL_NOTHING)),
-            _ => false,
-        });
-    if has_clashes {
-        type SlotEntry = (usize, Option<usize>, Vec<u32>, bool);
-        let mut by_prop: BTreeMap<&ObjectPropertyExpression, Vec<SlotEntry>> = BTreeMap::new();
-        for (a, slot) in slots.list.iter().enumerate() {
-            let filler_node = node(&slot.filler);
-            let holders: Vec<usize> = slot.holders.iter().filter_map(node).collect();
-            let below_holders = if slot.open {
-                Vec::new()
-            } else {
-                stamp += 1;
-                let Some(desc) = descendants(&holders, &kids, bottom, &mut seen, stamp, s)? else {
-                    return Ok(None);
-                };
-                desc
-            };
-            by_prop.entry(&slot.property).or_default().push((
-                a,
-                filler_node,
-                below_holders,
-                slot.open,
-            ));
+    // Preserve the existing heuristic for a clash in the Horn base. A
+    // disjointness from an expanded cover can separate only fillers that
+    // the lower bound places on its two different sides.
+    let mut extra_parts = ExtraParts::default();
+    let mark = s.meter.mark();
+    let mut retained = 0usize;
+    let grouped = (|| -> Result<bool, Error> {
+        if slots.is_empty() {
+            return Ok(true);
         }
-        let mut holder_fillers: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-        let mut collect_rhs = |h: usize, r: &C| {
-            let mut stack = vec![r];
-            let mut steps = 0usize;
-            while let Some(e) = stack.pop() {
-                steps += 1;
-                if steps > CONJUNCTS {
-                    break;
-                }
-                match e {
-                    C::ObjectIntersectionOf(cs) => stack.extend(cs.iter()),
-                    C::ObjectSomeValuesFrom(p, f) => {
-                        let C::Class(fc) = f.as_ref() else { continue };
-                        let Some(slot_list) = by_prop.get(p) else {
-                            continue;
-                        };
-                        let Some(fn_id) = node(fc) else { continue };
-                        for (a, filler_node, below_holders, open) in slot_list {
-                            let is_holder =
-                                *open || below_holders.binary_search(&(h as u32)).is_ok();
-                            if !is_holder {
-                                continue;
-                            }
-                            let under_filler = match filler_node {
-                                Some(sf) => rows.has(fn_id as u32, *sf as u32),
-                                None => false,
-                            };
-                            if under_filler {
-                                holder_fillers.entry((h, *a)).or_default().push(fn_id);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+        let mut has_clashes = false;
+        for &ax in &held[..base_len] {
+            if !s.spend(1)? {
+                return Ok(false);
             }
-        };
-        for &ax in held.iter().chain(triggers.iter()) {
             match ax {
-                K::SubClassOf(C::Class(hc), r) => {
-                    if let Some(h) = node(hc) {
-                        collect_rhs(h, r);
-                    }
-                }
-                K::EquivalentClasses(_) => {
-                    if let Some(read) = inclusions(ax) {
-                        for (l, r) in read {
-                            if let C::Class(hc) = l
-                                && let Some(h) = node(hc)
-                            {
-                                collect_rhs(h, r);
-                            }
+                K::DisjointClasses(_) | K::DisjointUnion(..) => has_clashes = true,
+                K::SubClassOf(_, r) => has_clashes = is(r, crate::vocab::OWL_NOTHING),
+                K::EquivalentClasses(cs) => {
+                    for c in cs {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        if is(c, crate::vocab::OWL_NOTHING) {
+                            has_clashes = true;
+                            break;
                         }
                     }
                 }
                 _ => {}
             }
+            if has_clashes {
+                break;
+            }
         }
-        for ((h, a), mut fillers) in holder_fillers {
-            fillers.sort_unstable();
-            fillers.dedup();
-            if fillers.len() < 2 {
+        // Index each generated side by its lower node. Only members under
+        // the opposite side of a reached pair can disqualify a bucket.
+        #[derive(Default)]
+        struct Side {
+            opposite: Vec<u32>,
+            group: Option<(usize, usize)>,
+            occupied: u32,
+            // Only occupied buckets contain members of the current group.
+            members: Vec<Vec<u32>>,
+        }
+        let mut disjoint: FxHashMap<u32, Side> = FxHashMap::default();
+        // Keep the distinct keys packed so visiting one costs one step
+        // regardless of the hash table's spare capacity.
+        let mut side_ids = Vec::new();
+        if !has_clashes {
+            for &ax in triggers {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                if let K::DisjointClasses(cs) = ax
+                    && let [C::Class(a), C::Class(b)] = cs.as_slice()
+                    && let (Some(a), Some(b)) = (node(a), node(b))
+                {
+                    let (a, b) = (a as u32, b as u32);
+                    if !s.spend(2)? {
+                        return Ok(false);
+                    }
+                    for (x, y) in [(a, b), (b, a)] {
+                        let side = s.hash_map_entry(&mut disjoint, x)?;
+                        if side.opposite.is_empty() {
+                            s.push(&mut side_ids, x)?;
+                        }
+                        s.push(&mut side.opposite, y)?;
+                    }
+                }
+            }
+            if disjoint.is_empty() {
+                return Ok(true);
+            }
+        }
+        type SlotEntry = (usize, Option<usize>, Vec<u32>, bool);
+        let mut by_prop: FxHashMap<&ObjectPropertyExpression, Vec<SlotEntry>> =
+            FxHashMap::default();
+        let mut holders = Vec::new();
+        for (a, slot) in slots.list.iter().enumerate() {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let below_holders = if slot.open {
+                Vec::new()
+            } else {
+                holders.clear();
+                for k in &slot.holders {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    if let Some(x) = node(k) {
+                        s.push(&mut holders, x)?;
+                    }
+                }
+                stamp += 1;
+                let Some(desc) = descendants(&holders, &kids, bottom, &mut seen, stamp, s)? else {
+                    return Ok(false);
+                };
+                desc
+            };
+            let entries = s.hash_map_entry(&mut by_prop, &slot.property)?;
+            s.push(entries, (a, node(&slot.filler), below_holders, slot.open))?;
+        }
+        // The tuple order preserves the old holder, slot and filler order
+        // without allocating a separate container for every holder.
+        let mut triples = Vec::new();
+        let mut stack = Vec::new();
+        for &ax in held.iter().chain(triggers) {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            let Some(read) = inclusions(ax) else { continue };
+            for (l, r) in read {
+                if !s.spend(1)? {
+                    return Ok(false);
+                }
+                let C::Class(hc) = l else { continue };
+                let Some(h) = node(hc) else { continue };
+                stack.clear();
+                s.push(&mut stack, r)?;
+                for _ in 0..CONJUNCTS {
+                    let Some(e) = stack.pop() else { break };
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    match e {
+                        C::ObjectIntersectionOf(cs) => {
+                            for c in cs {
+                                if !s.spend(1)? {
+                                    return Ok(false);
+                                }
+                                s.push(&mut stack, c)?;
+                            }
+                        }
+                        C::ObjectSomeValuesFrom(p, f) => {
+                            let C::Class(fc) = f.as_ref() else { continue };
+                            let Some(entries) = by_prop.get(p) else {
+                                continue;
+                            };
+                            let Some(fn_id) = node(fc) else { continue };
+                            for &(a, filler, ref below, open) in entries {
+                                if !s.spend(1)? {
+                                    return Ok(false);
+                                }
+                                if (open || below.binary_search(&(h as u32)).is_ok())
+                                    && filler.is_some_and(|id| rows.has(fn_id as u32, id as u32))
+                                {
+                                    s.push(&mut triples, (h, a, fn_id))?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut charge_sort = |n| match s.spend(n) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(None),
+            Err(e) => Err(Some(e)),
+        };
+        if let Err(stop) = dl_rules::sort_polled(&mut triples, &mut charge_sort) {
+            return stop.map_or(Ok(false), Err);
+        }
+        let mut sides_sorted = false;
+        let mut buckets: [Vec<u32>; PARTS as usize] = std::array::from_fn(|_| Vec::new());
+        let mut reached = Vec::new();
+        let mut previous = None;
+        for (h, a, fn_id) in triples {
+            if !s.spend(1)? {
+                return Ok(false);
+            }
+            if previous == Some((h, a, fn_id)) {
                 continue;
             }
+            if !matches!(previous, Some((x,y,_)) if (x,y) == (h,a)) {
+                for bucket in &mut buckets {
+                    bucket.clear();
+                }
+            }
+            previous = Some((h, a, fn_id));
             let slot = &slots.list[a];
             if slot.parts < 2 {
                 continue;
             }
-            let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); slot.parts as usize];
-            for &fn_id in &fillers {
-                let mut chosen = 0usize;
-                for (bi, members) in buckets.iter().enumerate() {
-                    let compatible = members.iter().all(|&prev| {
-                        rows.has(fn_id as u32, prev as u32) || rows.has(prev as u32, fn_id as u32)
-                    });
-                    if compatible {
-                        chosen = bi;
-                        break;
+            let f = fn_id as u32;
+            let parts = slot.parts as usize;
+            let chosen = if has_clashes {
+                let mut chosen = 0;
+                'bucket: for (bi, members) in buckets[..parts].iter().enumerate() {
+                    for &prev in members {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        if !rows.has(f, prev) && !rows.has(prev, f) {
+                            continue 'bucket;
+                        }
+                    }
+                    chosen = bi;
+                    break;
+                }
+                s.push(&mut buckets[chosen], f)?;
+                chosen
+            } else {
+                let group = Some((h, a));
+                // One bit per part. Once a bucket is blocked, no other
+                // member of it can change the choice.
+                let mut blocked = 0u32;
+                reached.clear();
+                // The same wide filler can occur under many holders and
+                // slots. Intersect from the smaller side, counting self and
+                // including top even when it is absent from the stored row.
+                let (mut self_side, mut top_side) = (None, None);
+                if side_ids.len() <= rows.above[fn_id].len() + 1 {
+                    // Match the row walk's order. A side visited earlier can
+                    // block a bucket and spare a long scan of its members.
+                    if !sides_sorted {
+                        if let Err(stop) = dl_rules::sort_polled(&mut side_ids, &mut charge_sort) {
+                            return stop.map_or(Ok(false), Err);
+                        }
+                        sides_sorted = true;
+                    }
+                    for &x in &side_ids {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        if x == rows.top {
+                            top_side = Some(x);
+                        } else if x == f {
+                            self_side = Some(x);
+                        } else if rows.has(f, x) {
+                            s.push(&mut reached, x)?;
+                        }
+                    }
+                } else {
+                    for x in up(fn_id).filter(|&x| x != top).chain([top]) {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        if disjoint.contains_key(&(x as u32)) {
+                            s.push(&mut reached, x as u32)?;
+                        }
                     }
                 }
-                buckets[chosen].push(fn_id);
-                if chosen >= 1 {
-                    extra_parts.insert((h, slot.property.clone(), fn_id), (a, (chosen + 1) as u32));
-                    if made_roles.is_none() {
-                        // A part >= 2 witness in `fn_id` can merge with another slot's later
-                        // witness into a common subclass below `fn_id`; neither `fn_id` nor
-                        // any descendant of `fn_id` (or their ancestors) may state `made` by
-                        // axiom, or that merged witness would clash between part 1 and part k.
-                        stamp += 1;
-                        let Some(desc) = descendants(&[fn_id], &kids, bottom, &mut seen, stamp, s)?
-                        else {
-                            return Ok(None);
-                        };
-                        for d in desc {
-                            let du = d as usize;
-                            if !above[du] {
-                                if !s.spend(1 + rows.above[du].len())? {
-                                    return Ok(None);
+                let ordered = self_side
+                    .into_iter()
+                    .chain(reached.iter().copied())
+                    .chain(top_side);
+                for x in ordered.clone() {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    for y in &disjoint[&x].opposite {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        let other = &disjoint[y];
+                        if other.group != group {
+                            continue;
+                        }
+                        // A conflict rules out its bucket immediately. Never
+                        // walk the rest of that bucket to get to another one.
+                        let mut pending = other.occupied & !blocked;
+                        while pending != 0 {
+                            if !s.spend(1)? {
+                                return Ok(false);
+                            }
+                            let bucket = pending.trailing_zeros();
+                            pending &= pending - 1;
+                            for &prev in &other.members[bucket as usize] {
+                                if !s.spend(1)? {
+                                    return Ok(false);
                                 }
-                                for m in up(du) {
-                                    above[m] = true;
+                                if !rows.has(f, prev) && !rows.has(prev, f) {
+                                    blocked |= 1 << bucket;
+                                    break;
                                 }
                             }
                         }
+                    }
+                }
+                let chosen = (0..slot.parts)
+                    .find(|&i| blocked & (1 << i) == 0)
+                    .unwrap_or(0);
+                for x in ordered {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    let side = s.hash_map_entry(&mut disjoint, x)?;
+                    if side.group != group {
+                        side.group = group;
+                        side.occupied = 0;
+                    }
+                    // Allocate only as far as a used bucket. Reuse its storage
+                    // across holders and slots, clearing it on first use.
+                    let bucket = chosen as usize;
+                    while side.members.len() <= bucket {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        s.push(&mut side.members, Vec::new())?;
+                    }
+                    if side.occupied & (1 << chosen) == 0 {
+                        side.members[bucket].clear();
+                        side.occupied |= 1 << chosen;
+                    }
+                    s.push(&mut side.members[bucket], f)?;
+                }
+                chosen as usize
+            };
+            if chosen == 0 {
+                continue;
+            }
+            let before = s.meter.mark();
+            let parts = s.hash_map_entry(&mut extra_parts, &slot.property)?;
+            // Two slots over this role can choose the same holder and
+            // filler. Overwrite in place even when the table is full.
+            *s.hash_map_entry(parts, (h, fn_id))? = (a, (chosen + 1) as u32);
+            retained = retained.saturating_add(s.meter.mark().saturating_sub(before));
+            if made_roles.is_none() {
+                // A later witness can merge with another one below its
+                // filler. Withhold the part-one mark there and above it.
+                stamp += 1;
+                let start = s.meter.mark();
+                let Some(desc) = descendants(&[fn_id], &kids, bottom, &mut seen, stamp, s)? else {
+                    return Ok(false);
+                };
+                for d in desc {
+                    if !s.spend(1)? {
+                        return Ok(false);
+                    }
+                    if !above[d as usize] {
+                        for m in up(d as usize) {
+                            if !s.spend(1)? {
+                                return Ok(false);
+                            }
+                            above[m] = true;
+                        }
+                    }
+                }
+                s.meter.settle(start, 0, 0);
+            }
+        }
+        Ok(true)
+    })();
+    s.meter.settle(
+        mark,
+        0,
+        if matches!(grouped, Ok(true)) {
+            retained
+        } else {
+            0
+        },
+    );
+    if !grouped? {
+        return Ok(None);
+    }
+    // A positive existential can type a later witness through its role's
+    // range. Keep those guards on probes and creation sites.
+    let mut ranges = Vec::new();
+    if !slots.is_empty() && !s.spend(heads.len())? {
+        return Ok(None);
+    }
+    if !slots.is_empty() && covers(heads) {
+        // Only ranges of the counted role and its stated superproperties
+        // can send its later witness back to part one by this route. Withhold
+        // made there before propagating through guarded union heads. Other
+        // ranges still open their zones below.
+        if made_roles.is_none() {
+            let mark = s.meter.mark();
+            let result = slot_ranges(slots, &held[..base_len], s, |k| {
+                if let Some(x) = node(k)
+                    && !above[x]
+                {
+                    for m in up(x) {
+                        if !s.spend(1)? {
+                            return Ok(false);
+                        }
+                        above[m] = true;
+                    }
+                }
+                Ok(true)
+            });
+            s.meter.settle(mark, 0, 0);
+            if !result? {
+                return Ok(None);
+            }
+        }
+        stamp += 1;
+        for &ax in &held[..base_len] {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            if let K::ObjectPropertyRange(_, C::Class(k)) = ax
+                && let Some(x) = node(k)
+                && seen[x] != stamp
+            {
+                for m in up(x) {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    if seen[m] != stamp {
+                        seen[m] = stamp;
+                        s.push(&mut ranges, m as u32)?;
                     }
                 }
             }
@@ -2794,7 +3510,9 @@ pub(super) fn plain<'a>(
     // axioms (excluding declarations) so isolated union definitions `X ≡ D1 ⊔ … ⊔ Dk` whose
     // LHS appears in no other ontology axiom can be guarded directly on `probe(X)` without
     // allocating a global zone or span guard.
-    let mut iso_counts: BTreeMap<Class, usize> = BTreeMap::new();
+    let mut iso_counts: BTreeMap<&Class, usize> = BTreeMap::new();
+    let mut iso_held = Held::new(s.meter);
+    iso_held.grow(dl_reduce::btree_map_bytes::<&Class, usize>(heads.len()), s)?;
     for head in heads {
         if head.counted.is_none()
             && head.exprs.is_empty()
@@ -2806,12 +3524,12 @@ pub(super) fn plain<'a>(
                 && nx != top
                 && tax.nodes()[nx].classes.len() == 1
             {
-                iso_counts.entry(x.clone()).or_insert(0);
+                iso_counts.entry(x).or_insert(0);
             }
         }
     }
     if !iso_counts.is_empty() {
-        let count_expr = |root: &C, iso_counts: &mut BTreeMap<Class, usize>| {
+        let count_expr = |root: &C, iso_counts: &mut BTreeMap<&Class, usize>| {
             let mut st = vec![root];
             let mut steps = 0usize;
             while let Some(e) = st.pop() {
@@ -2881,8 +3599,10 @@ pub(super) fn plain<'a>(
     let mut quiet = vec![true; n];
     let mut probed = above.clone();
     let mut zones: Vec<Zone> = Vec::new();
-    let mut zone_of_clause: Vec<Option<usize>> = Vec::with_capacity(heads.len());
-    let mut isolated_lhs: Vec<Option<Class>> = Vec::with_capacity(heads.len());
+    let mut zone_of_clause = Vec::new();
+    let mut isolated_lhs = Vec::new();
+    s.reserve(&mut zone_of_clause, heads.len())?;
+    s.reserve(&mut isolated_lhs, heads.len())?;
     for (hi, head) in heads.iter().enumerate() {
         if head.counted.is_none()
             && head.exprs.is_empty()
@@ -2893,6 +3613,7 @@ pub(super) fn plain<'a>(
         {
             probed[nx] = true;
             zone_of_clause.push(None);
+            s.grow(head.lhs[0].as_str().len())?;
             isolated_lhs.push(Some(head.lhs[0].clone()));
             continue;
         }
@@ -3002,6 +3723,15 @@ pub(super) fn plain<'a>(
         // the guard through a class axiom.
         let mut below_inds: Vec<usize> = Vec::new();
         let mut open: Vec<u32> = Vec::new();
+        if head.counted.is_none() && head.members.is_empty() {
+            s.reserve(&mut open, ranges.len())?;
+            for chunk in ranges.chunks(RANGE_POLL_STEP) {
+                if !s.spend(chunk.len())? {
+                    return Ok(None);
+                }
+                open.extend_from_slice(chunk);
+            }
+        }
         for member in &head.members {
             if let Ok(idx) = individuals.binary_search_by(|n| n.as_str().cmp(member.as_str())) {
                 s.push(&mut below_inds, idx)?;
@@ -3047,13 +3777,30 @@ pub(super) fn plain<'a>(
             }
         }
         sort(&mut open, s.limits)?;
-        open.dedup();
-        for &x in below.iter().chain(&few).chain(&open) {
+        for &x in below.iter().chain(&few) {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
             quiet[x as usize] = false;
         }
-        for &x in &open {
-            probed[x as usize] |= below.binary_search(&x).is_err();
+        // Compact in place so the marking and lookup poll even on a wide row.
+        let mut kept = 0;
+        for i in 0..open.len() {
+            if !s.spend(1)? {
+                return Ok(None);
+            }
+            let x = open[i];
+            if kept == 0 || open[kept - 1] != x {
+                if !s.spend(2)? {
+                    return Ok(None);
+                }
+                quiet[x as usize] = false;
+                probed[x as usize] |= below.binary_search(&x).is_err();
+                open[kept] = x;
+                kept += 1;
+            }
         }
+        open.truncate(kept);
         s.push(
             &mut zones,
             Zone {
@@ -3477,6 +4224,7 @@ pub(super) fn marked<'a>(
             Some(true) => {}
         }
         let mut walk = Walk {
+            admit_parts: None,
             slots,
             plain: Some(plain),
             root_alt,
@@ -4007,4 +4755,945 @@ pub(super) fn counts(
         }
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_union_admission_stops_before_publishing() {
+    let a = C::Class(Class::new("urn:test:A"));
+    let b = C::Class(Class::new("urn:test:B"));
+    let union = K::DisjointUnion(
+        Class::new("urn:test:U"),
+        Multiset::from_sorted_vec(vec![a, b]),
+    );
+    let run = |start: usize, cancel: bool, allow: bool| {
+        let limits = Limits {
+            cancelled: Some(std::sync::Arc::new(move || cancel)),
+            ..Limits::default()
+        };
+        let gate = |_: usize| allow;
+        let meter = Meter::new(Some(&gate));
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(start),
+        };
+        let mut owned = MeteredAxioms::new(&meter);
+        let result = guarded_unions(&[&union], &mut owned, &s).map(|out| {
+            out.map(|rows| {
+                let n = rows.len();
+                let bytes = vec_bytes(&rows);
+                drop(rows);
+                meter.free(bytes);
+                n
+            })
+        });
+        drop(owned);
+        assert_eq!(meter.live(), 0);
+        result
+    };
+    assert_eq!(run(0, false, true).unwrap(), Some(4));
+    assert!(run(ROW_WORK - 1, false, true).unwrap().is_none());
+    assert!(matches!(
+        run(RANGE_POLL_STEP - 1, true, true),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(run(0, false, false), Err(Error::Memory { .. })));
+}
+
+#[cfg(test)]
+mod leaf_tests {
+    use super::super::tests::{class, classify, ontology};
+    use super::*;
+
+    #[test]
+    fn leaf_cover_admits_operands_before_cloning_heads_and_spans() {
+        const LONG: usize = 1 << 20;
+        let union = K::DisjointUnion(
+            class("U"),
+            [
+                C::Class(Class::new("a".repeat(LONG))),
+                C::Class(Class::new("b".repeat(LONG))),
+            ]
+            .into(),
+        );
+        let limits = Limits::default();
+        let setup = Meter::new(None);
+        let s = Scratch {
+            meter: &setup,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut owned = MeteredAxioms::new(&setup);
+        let mapped = guarded_unions(&[&union], &mut owned, &s).unwrap().unwrap();
+        let forward = [mapped[2]];
+        let input = ontology(
+            "SubClassOf(:T :U) SubClassOf(:T :V)
+             SubClassOf(:V ObjectUnionOf(:E :F))
+             SubClassOf(:T ObjectMaxCardinality(2 :r :U))",
+        );
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&refs, &s).unwrap().unwrap();
+        let mut clauses = forward.to_vec();
+        clauses.extend(
+            refs.iter()
+                .copied()
+                .filter(|ax| matches!(ax, K::SubClassOf(_, C::ObjectUnionOf(_)))),
+        );
+        let guards = heads(&clauses, true, true, &s).unwrap().unwrap();
+        let plain = plain(
+            &slots,
+            &guards,
+            &refs,
+            refs.len(),
+            &clauses,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plain.zones.len(), 2);
+        for step in 0..3 {
+            for allowed in [LONG / 2, 2 * LONG + LONG / 2] {
+                let gate = |n| n <= allowed;
+                let meter = Meter::new(Some(&gate));
+                let scratch = Scratch {
+                    meter: &meter,
+                    limits: &limits,
+                    work: Cell::new(0),
+                };
+                let mut zones = Vec::with_capacity(guards.len());
+                let spec = RotSpec {
+                    rot: 1,
+                    tax: &tax,
+                    rows: &rows,
+                    active: None,
+                };
+                let (result, sample) = measure_allocations(|| {
+                    if step == 0 {
+                        heads(&clauses, true, true, &scratch).map(|_| ())
+                    } else {
+                        let root = (step == 2).then_some((RootAltPick::Rot(spec), &mut zones));
+                        parted(
+                            &clauses, &slots, &guards, &plain, 0, None, None, root, true, &scratch,
+                        )
+                        .map(|_| ())
+                    }
+                });
+                assert!(
+                    matches!(result, Err(Error::Memory { .. })),
+                    "{step} {allowed}"
+                );
+                assert!(sample.peak <= allowed, "{step} {allowed} {sample:?}");
+                assert_eq!(meter.live(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_slot_grouping_admits_and_polls_generated_conflicts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let input = ontology(
+            "InverseFunctionalObjectProperty(:other) DisjointUnion(:U :L :R)
+             SubClassOf(:L :U) SubClassOf(:R :U) Declaration(Class(:X))",
+        );
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let setup = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let base = *refs
+            .iter()
+            .find(|a| matches!(a, K::InverseFunctionalObjectProperty(_)))
+            .unwrap();
+        let union = *refs
+            .iter()
+            .find(|a| matches!(a, K::DisjointUnion(..)))
+            .unwrap();
+        let mut owned = MeteredAxioms::new(&meter);
+        let mapped = guarded_unions(&[union], &mut owned, &setup)
+            .unwrap()
+            .unwrap();
+        let property = ObjectPropertyExpression::Property(ObjectProperty::new("p".repeat(1 << 17)));
+        let mut assertions = Vec::new();
+        let mut names = Vec::new();
+        for i in 0..32 {
+            let h = class(&format!("X{i}"));
+            names.push(K::SubClassOf(C::Class(h.clone()), C::Class(class("X"))));
+            for f in ["L", "R"] {
+                assertions.push(K::SubClassOf(
+                    C::Class(h.clone()),
+                    C::ObjectSomeValuesFrom(property.clone(), Box::new(C::Class(class(f)))),
+                ));
+            }
+        }
+        let mut lower = refs.clone();
+        lower.extend(names.iter());
+        let tax = classify(&lower, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &setup).unwrap().unwrap();
+        let max = K::SubClassOf(
+            C::Class(class("X")),
+            C::ObjectMaxCardinality(2, property, Some(Box::new(C::Class(class("U"))))),
+        );
+        let triggers = [mapped[3], &max];
+        let slots = slots(&triggers, &setup).unwrap().unwrap();
+        let mut held = vec![base];
+        held.extend(assertions.iter());
+        let grant = 1 << 19;
+        let gate = |n| n <= grant;
+        let bounded = Meter::new(Some(&gate));
+        let scratch = Scratch {
+            meter: &bounded,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (result, sample) = measure_allocations(|| {
+            plain(
+                &slots,
+                &[],
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &scratch,
+            )
+        });
+        let plan = result.unwrap().unwrap();
+        assert!(!plan.extra_parts.is_empty());
+        assert!(sample.peak <= grant, "{sample:?}");
+        drop(plan);
+
+        // Entries past the base prefix need visiting only while collecting
+        // fillers. A large repeated tail must be cancellable in that walk.
+        let run = |input: &[&K], stop: usize| {
+            let n = Arc::new(AtomicUsize::new(0));
+            let seen = n.clone();
+            let limits = Limits {
+                cancelled: Some(Arc::new(move || {
+                    seen.fetch_add(1, Ordering::Relaxed) >= stop
+                })),
+                ..Limits::default()
+            };
+            let meter = Meter::new(None);
+            let s = Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Cell::new(0),
+            };
+            let result = plain(&slots, &[], input, 1, &triggers, &tax, &rows, &[], &[], &s);
+            (result.map(|r| r.is_some()), n.load(Ordering::Relaxed))
+        };
+        let (control, polls) = run(&held, usize::MAX);
+        assert!(control.unwrap());
+        held.extend(std::iter::repeat_n(
+            &assertions[0],
+            (polls + 2) * RANGE_POLL_STEP,
+        ));
+        assert!(matches!(run(&held, polls).0, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn leaf_overlapping_slots_replace_without_growing_a_full_map() {
+        let input = ontology(
+            "InverseFunctionalObjectProperty(:other) DisjointUnion(:U :L :R)
+             SubClassOf(:U :F)
+             SubClassOf(:X ObjectMaxCardinality(2 :r :U))
+             SubClassOf(:X ObjectMaxCardinality(2 :r :F))
+             SubClassOf(:H1 :X) SubClassOf(:H2 :X) SubClassOf(:H3 :X)
+             SubClassOf(:H1 ObjectSomeValuesFrom(:r :L)) SubClassOf(:H1 ObjectSomeValuesFrom(:r :R))
+             SubClassOf(:H2 ObjectSomeValuesFrom(:r :L)) SubClassOf(:H2 ObjectSomeValuesFrom(:r :R))
+             SubClassOf(:H3 ObjectSomeValuesFrom(:r :L)) SubClassOf(:H3 ObjectSomeValuesFrom(:r :R))",
+        );
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (raw, mut held): (Vec<_>, Vec<_>) = input.iter().map(|a| &a.kind).partition(|a| {
+            matches!(
+                a,
+                K::DisjointUnion(..) | K::SubClassOf(_, C::ObjectMaxCardinality(..))
+            )
+        });
+        let mut owned = MeteredAxioms::new(&meter);
+        let mapped = guarded_unions(&raw, &mut owned, &s).unwrap().unwrap();
+        let mut triggers = Vec::new();
+        for ax in mapped {
+            match ax {
+                K::SubClassOf(_, C::Class(_)) => held.push(ax),
+                K::SubClassOf(_, C::ObjectUnionOf(_)) => {}
+                _ => triggers.push(ax),
+            }
+        }
+        let tax = classify(&held, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        assert_eq!(slots.list.len(), 2);
+        let plan = plain(
+            &slots,
+            &[],
+            &held,
+            held.len(),
+            &triggers,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        let parts = plan.extra_parts.get(&slots.list[0].property).unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.values().all(|&v| v == (1, 2)));
+        // The third distinct key fills the first allocation. The second
+        // slot must only replace the value, even when that table is full.
+        let mut once = FxHashMap::default();
+        for (&key, &value) in parts {
+            s.hash_map_insert(&mut once, key, value).unwrap();
+        }
+        assert_eq!(parts.capacity(), once.capacity());
+    }
+
+    #[test]
+    fn leaf_unrelated_covers_leave_work_for_slot_grouping() {
+        use std::fmt::Write;
+        // At this scale a full product of filler pairs and covers costs
+        // 1,048,512 units before collecting the triples or reading any rows.
+        let mut body = String::from("SubClassOf(:X ObjectMaxCardinality(2 :r :F)) ");
+        for i in 0..128 {
+            write!(
+                body,
+                "SubClassOf(:A{i} :F) SubClassOf(:X ObjectSomeValuesFrom(:r :A{i}))
+                           DisjointUnion(:U{i} :L{i} :R{i}) "
+            )
+            .unwrap();
+        }
+        let input = ontology(&body);
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (raw, mut held): (Vec<_>, Vec<_>) = input.iter().map(|a| &a.kind).partition(|a| {
+            matches!(
+                a,
+                K::DisjointUnion(..) | K::SubClassOf(_, C::ObjectMaxCardinality(..))
+            )
+        });
+        let mut owned = MeteredAxioms::new(&meter);
+        let mapped = guarded_unions(&raw, &mut owned, &s).unwrap().unwrap();
+        let mut triggers = Vec::new();
+        for ax in mapped {
+            match ax {
+                K::SubClassOf(_, C::Class(_)) => held.push(ax),
+                K::SubClassOf(_, C::ObjectUnionOf(_)) => {}
+                _ => triggers.push(ax),
+            }
+        }
+        assert_eq!(triggers.len(), 129);
+        let tax = classify(&held, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        let related = K::DisjointClasses([C::Class(class("A0")), C::Class(class("A1"))].into());
+        for expected in [0, 1] {
+            s.work.set(ROW_WORK - (1 << 20));
+            let plan = plain(
+                &slots,
+                &[],
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .expect("unrelated covers exhausted the row limit");
+            assert_eq!(
+                plan.extra_parts.values().map(|m| m.len()).sum::<usize>(),
+                expected
+            );
+            assert!(s.spend(RANGE_POLL_STEP).unwrap());
+            triggers.push(&related);
+        }
+    }
+
+    #[test]
+    fn leaf_shared_wide_fillers_keep_work_for_slot_grouping() {
+        use std::fmt::Write;
+        let mut body = String::from("DisjointUnion(:U :L :R) SubClassOf(:A :M) SubClassOf(:B :M) ");
+        for i in 0..16 {
+            write!(
+                body,
+                "SubClassOf(:X ObjectMaxCardinality(2 :r :F{i})) SubClassOf(:M :F{i}) "
+            )
+            .unwrap();
+        }
+        for i in 0..256 {
+            write!(body, "SubClassOf(:M :P{i}) ").unwrap();
+        }
+        for i in 0..128 {
+            write!(
+                body,
+                "SubClassOf(:H{i} :X) SubClassOf(:H{i} ObjectSomeValuesFrom(:r :A))
+                           SubClassOf(:H{i} ObjectSomeValuesFrom(:r :B)) "
+            )
+            .unwrap();
+        }
+        // Reading just the 256 common parents for each holder, slot and
+        // filler would cost the entire allowance. Also check that the same
+        // wide rows still separate when their ancestors are opposite sides.
+        for (extra, expected) in [("", 0), ("SubClassOf(:A :L) SubClassOf(:B :R)", 128)] {
+            let input = ontology(&format!("{body}{extra}"));
+            let limits = Limits::default();
+            let meter = Meter::new(None);
+            let s = Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Cell::new(0),
+            };
+            let (raw, mut held): (Vec<_>, Vec<_>) = input.iter().map(|a| &a.kind).partition(|a| {
+                matches!(
+                    a,
+                    K::DisjointUnion(..) | K::SubClassOf(_, C::ObjectMaxCardinality(..))
+                )
+            });
+            let mut owned = MeteredAxioms::new(&meter);
+            let mut triggers = Vec::new();
+            for ax in guarded_unions(&raw, &mut owned, &s).unwrap().unwrap() {
+                match ax {
+                    K::SubClassOf(_, C::Class(_)) => held.push(ax),
+                    K::SubClassOf(_, C::ObjectUnionOf(_)) => {}
+                    _ => triggers.push(ax),
+                }
+            }
+            assert_eq!(triggers.len(), 17);
+            let tax = classify(&held, &limits).0.taxonomy;
+            let rows = closure(&tax, false, &s).unwrap().unwrap();
+            for k in ["A", "B"] {
+                assert!(rows.above[tax.node_of(&class(k)).unwrap()].len() >= 256);
+            }
+            let slots = slots(&triggers, &s).unwrap().unwrap();
+            assert_eq!(slots.list.len(), 16);
+            s.work.set(ROW_WORK - (1 << 20));
+            let plan = plain(
+                &slots,
+                &[],
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .expect("shared wide fillers exhausted the row limit");
+            let parts = plan.extra_parts.get(&slots.list[0].property);
+            assert_eq!(parts.map_or(0, |m| m.len()), expected);
+            if let Some(parts) = parts {
+                assert!(parts.values().all(|&part| part == (15, 2)));
+            }
+            assert!(s.spend(RANGE_POLL_STEP).unwrap());
+        }
+    }
+
+    #[test]
+    fn leaf_slot_member_work_survives_either_cover_order() {
+        use std::fmt::Write;
+        let mut body = String::from(
+            "DisjointUnion(:U0 :X :Y) DisjointUnion(:U1 :B :C)
+             SubClassOf(:B :Y) SubClassOf(:H ObjectSomeValuesFrom(:r :B)) ",
+        );
+        for i in 0..16 {
+            write!(
+                body,
+                "SubClassOf(:U0 :P{i}) SubClassOf(:H ObjectMaxCardinality(3 :r :P{i})) "
+            )
+            .unwrap();
+        }
+        for i in 0..256 {
+            for (prefix, parent) in [("A", "Y"), ("F", "X")] {
+                write!(
+                    body,
+                    "SubClassOf(:{prefix}{i} :{parent}) SubClassOf(:{prefix}{i} :C)
+                    SubClassOf(:H ObjectSomeValuesFrom(:r :{prefix}{i})) "
+                )
+                .unwrap();
+            }
+        }
+        // C's opposite B blocks the second bucket. If X comes first, each
+        // F scans all 256 A members of Y before reaching B in that bucket.
+        check_slot_member_work(&body, 16, &["C", "X"], &[("H", "B", "F")]);
+    }
+
+    #[test]
+    fn leaf_slot_member_work_stops_per_bucket_for_both_holders() {
+        use std::fmt::Write;
+        // H1 and H2 need opposite cover orders to find the singleton
+        // first. Both must skip the rest of an already blocked bucket.
+        let mut body = String::from(
+            "DisjointUnion(:U0 :C :Y) DisjointUnion(:U1 :B :Z)
+             SubClassOf(:B :Y) SubClassOf(:C :Z)
+             SubClassOf(:H1 ObjectSomeValuesFrom(:r :B))
+             SubClassOf(:H2 ObjectSomeValuesFrom(:r :C)) ",
+        );
+        for i in 0..8 {
+            write!(
+                body,
+                "SubClassOf(:U0 :P{i})
+                SubClassOf(:H1 ObjectMaxCardinality(3 :r :P{i}))
+                SubClassOf(:H2 ObjectMaxCardinality(3 :r :P{i})) "
+            )
+            .unwrap();
+        }
+        for i in 0..256 {
+            write!(
+                body,
+                "SubClassOf(:A{i} :Y) SubClassOf(:A{i} :Z)
+                SubClassOf(:F{i} :C) SubClassOf(:G{i} :B)
+                SubClassOf(:H1 ObjectSomeValuesFrom(:r :A{i}))
+                SubClassOf(:H1 ObjectSomeValuesFrom(:r :F{i}))
+                SubClassOf(:H2 ObjectSomeValuesFrom(:r :A{i}))
+                SubClassOf(:H2 ObjectSomeValuesFrom(:r :G{i})) "
+            )
+            .unwrap();
+        }
+        check_slot_member_work(
+            &body,
+            8,
+            &["B", "C", "Y", "Z"],
+            &[("H1", "B", "F"), ("H2", "C", "G")],
+        );
+    }
+
+    fn check_slot_member_work(
+        body: &str,
+        slot_count: usize,
+        order: &[&str],
+        holders: &[(&str, &str, &str)],
+    ) {
+        let input = ontology(body);
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (raw, mut held): (Vec<_>, Vec<_>) = input.iter().map(|a| &a.kind).partition(|a| {
+            matches!(
+                a,
+                K::DisjointUnion(..) | K::SubClassOf(_, C::ObjectMaxCardinality(..))
+            )
+        });
+        let mut owned = MeteredAxioms::new(&meter);
+        let mut triggers = Vec::new();
+        let mut pairs = Vec::new();
+        for ax in guarded_unions(&raw, &mut owned, &s).unwrap().unwrap() {
+            match ax {
+                K::SubClassOf(_, C::Class(_)) => held.push(ax),
+                K::SubClassOf(_, C::ObjectUnionOf(_)) => {}
+                K::DisjointClasses(_) => pairs.push(ax),
+                _ => triggers.push(ax),
+            }
+        }
+        assert_eq!(pairs.len(), 2);
+        pairs.sort_unstable();
+        triggers.extend(pairs);
+        let restrictions = slot_count * holders.len();
+        assert_eq!(triggers.len(), restrictions + 2);
+        let tax = classify(&held, &limits).0.taxonomy;
+        let node = |k: &str| tax.node_of(&class(k)).unwrap();
+        assert!(order.windows(2).all(|w| node(w[0]) < node(w[1])));
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        assert_eq!(slots.list.len(), slot_count);
+        for _ in 0..2 {
+            s.work.set(ROW_WORK - (1 << 20));
+            let plan = plain(
+                &slots,
+                &[],
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .expect("cover order exhausted the row limit");
+            let parts = plan.extra_parts.get(&slots.list[0].property).unwrap();
+            assert_eq!(parts.len(), 257 * holders.len());
+            for &(holder, singleton, family) in holders {
+                let h = node(holder);
+                assert_eq!(parts[&(h, node(singleton))], (slot_count - 1, 2));
+                for i in 0..256 {
+                    let f = node(&format!("{family}{i}"));
+                    assert_eq!(parts[&(h, f)], (slot_count - 1, 3));
+                }
+            }
+            assert!(s.spend(RANGE_POLL_STEP).unwrap());
+            triggers[restrictions..].reverse();
+        }
+    }
+
+    #[test]
+    fn leaf_inverse_slot_follows_mirrored_superproperties() {
+        for edges in [
+            "SubObjectPropertyOf(ObjectInverseOf(:r) ObjectInverseOf(:s))",
+            "SubObjectPropertyOf(:r :s)",
+            "EquivalentObjectProperties(:r :peer) SubObjectPropertyOf(:peer :s)",
+            "SubObjectPropertyOf(:r ObjectInverseOf(:mid)) EquivalentObjectProperties(:mid ObjectInverseOf(:s))",
+        ] {
+            let input = ontology(&format!(
+                "{edges} ObjectPropertyRange(ObjectInverseOf(:s) :Tag)
+                 ObjectPropertyRange(:s :Other) SubObjectPropertyOf(:below :r)
+                 ObjectPropertyRange(ObjectInverseOf(:below) :Below)
+                 SubClassOf(:U ObjectUnionOf(:L :R))
+                 SubClassOf(:X ObjectExactCardinality(2 ObjectInverseOf(:r) :F))"
+            ));
+            let limits = Limits::default();
+            let meter = Meter::new(None);
+            let s = Scratch {
+                meter: &meter,
+                limits: &limits,
+                work: Cell::new(0),
+            };
+            let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+            let tax = classify(&refs, &limits).0.taxonomy;
+            let rows = closure(&tax, false, &s).unwrap().unwrap();
+            let (triggers, held): (Vec<_>, Vec<_>) = refs.iter().copied().partition(|ax| {
+                matches!(
+                    ax,
+                    K::SubClassOf(_, C::ObjectExactCardinality(..) | C::ObjectUnionOf(_))
+                )
+            });
+            let heads = heads(&triggers, true, true, &s).unwrap().unwrap();
+            let slots = slots(&triggers, &s).unwrap().unwrap();
+            let plan = plain(
+                &slots,
+                &heads,
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(plan.made_roles.is_none());
+            assert!(plan.above[tax.node_of(&class("Tag")).unwrap()], "{edges}");
+            for k in ["Other", "Below"] {
+                assert!(!plan.above[tax.node_of(&class(k)).unwrap()], "{edges} {k}");
+            }
+        }
+    }
+
+    const LONG_ROLE: usize = 1 << 20;
+
+    fn reverse_count() -> K {
+        K::SubClassOf(
+            C::ObjectExactCardinality(
+                2,
+                ObjectPropertyExpression::Property(ObjectProperty::new("p".repeat(LONG_ROLE))),
+                Some(Box::new(C::Class(class("F")))),
+            ),
+            C::Class(class("X")),
+        )
+    }
+
+    #[test]
+    fn leaf_counted_head_admits_the_property_before_reading_choices() {
+        let ax = reverse_count();
+        let gate = |n| n <= LONG_ROLE / 2;
+        let bounded = Meter::new(Some(&gate));
+        let s = Scratch {
+            meter: &bounded,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let (result, sample) = measure_allocations(|| heads(&[&ax], true, true, &s));
+        assert!(matches!(result, Err(Error::Memory { .. })), "{sample:?}");
+        assert!(sample.peak <= LONG_ROLE / 2, "{sample:?}");
+        assert_eq!(bounded.live(), 0);
+    }
+
+    #[test]
+    fn leaf_reverse_count_admits_both_property_copies() {
+        let ax = reverse_count();
+        let input = ontology("Declaration(Class(:F)) Declaration(Class(:X))");
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let setup = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &setup).unwrap().unwrap();
+        let slots = slots(&[&ax], &setup).unwrap().unwrap();
+        let heads = heads(&[&ax], true, true, &setup).unwrap().unwrap();
+        assert_eq!(heads.len(), 1);
+        let plan = plain(
+            &slots,
+            &heads,
+            &[],
+            0,
+            &[&ax],
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &setup,
+        )
+        .unwrap()
+        .unwrap();
+        let allowed = LONG_ROLE + LONG_ROLE / 2;
+        let gate = |n| n <= allowed;
+        let bounded = Meter::new(Some(&gate));
+        let s = Scratch {
+            meter: &bounded,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (result, sample) = measure_allocations(|| {
+            parted(&[&ax], &slots, &heads, &plan, 0, None, None, None, true, &s)
+        });
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        assert!(sample.peak <= allowed, "{sample:?}");
+        assert_eq!(bounded.live(), 0);
+    }
+
+    #[test]
+    fn leaf_counted_split_admits_all_property_copies() {
+        const LONG: usize = 1 << 20;
+        let ax = K::SubClassOf(
+            C::Class(class("X")),
+            C::ObjectExactCardinality(
+                2,
+                ObjectPropertyExpression::Property(ObjectProperty::new("p".repeat(LONG))),
+                Some(Box::new(C::Class(class("F")))),
+            ),
+        );
+        let input = ontology("Declaration(Class(:F)) Declaration(Class(:X))");
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let setup = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &setup).unwrap().unwrap();
+        let slots = slots(&[&ax], &setup).unwrap().unwrap();
+        let plan = plain(&slots, &[], &[], 0, &[&ax], &tax, &rows, &[], &[], &setup)
+            .unwrap()
+            .unwrap();
+        let allowed = LONG + LONG / 2;
+        let gate = |n| n <= allowed;
+        let bounded = Meter::new(Some(&gate));
+        let s = Scratch {
+            meter: &bounded,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let (result, sample) = measure_allocations(|| {
+            parted(&[&ax], &slots, &[], &plan, 0, None, None, None, true, &s)
+        });
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        assert!(sample.peak <= allowed, "{sample:?}");
+        assert_eq!(bounded.live(), 0);
+    }
+
+    #[test]
+    fn leaf_only_slot_ranges_and_stated_superproperties_withhold_made() {
+        let input = ontology(
+            "InverseFunctionalObjectProperty(:other)
+             SubObjectPropertyOf(:sub :r) SubObjectPropertyOf(:r :mid)
+             EquivalentObjectProperties(:mid :peer :peer2)
+             SubObjectPropertyOf(:peer2 :sup) SubObjectPropertyOf(:sup :mid)
+             ObjectPropertyRange(:other :Spare) ObjectPropertyRange(:sub :Below)
+             ObjectPropertyRange(:r :Tag) ObjectPropertyRange(:sup :Tag)
+             ObjectPropertyRange(:sup :Parent) ObjectPropertyRange(:peer :ViaPeer)
+             ObjectPropertyRange(:other :Tag)
+             SubClassOf(:Tag :Ancestor) SubClassOf(:Tag ObjectUnionOf(:P :Q))
+             SubClassOf(:X ObjectExactCardinality(2 :r :F))",
+        );
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let (triggers, mut held): (Vec<_>, Vec<_>) = refs.iter().copied().partition(|ax| {
+            matches!(
+                ax,
+                K::SubClassOf(_, C::ObjectExactCardinality(..) | C::ObjectUnionOf(_))
+            )
+        });
+        let heads = heads(&triggers, true, true, &s).unwrap().unwrap();
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        for _ in 0..2 {
+            let result = plain(
+                &slots,
+                &heads,
+                &held,
+                held.len(),
+                &triggers,
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(result.made_roles.is_none());
+            for name in ["Tag", "Ancestor", "P", "Q", "Parent", "ViaPeer"] {
+                let id = tax.node_of(&class(name)).unwrap();
+                assert!(result.above[id] && result.probed[id], "{name}");
+            }
+            for name in ["Spare", "Below"] {
+                let id = tax.node_of(&class(name)).unwrap();
+                assert!(!result.above[id], "{name}");
+            }
+            held.reverse();
+        }
+    }
+
+    #[test]
+    fn leaf_paired_guards_choose_endpoints_and_separate_root_alternates() {
+        let input = ontology(
+            "DisjointUnion(:Z :L :R)
+             SubClassOf(:U ObjectUnionOf(:A :B)) SubClassOf(:V ObjectUnionOf(:B :C))
+             SubClassOf(:W ObjectUnionOf(:C :D))
+             SubClassOf(:T :U) SubClassOf(:T :V) SubClassOf(:T :W)
+             ObjectPropertyDomain(:p ObjectUnionOf(:P :Q))
+             DisjointClasses(ObjectSomeValuesFrom(:q :P) ObjectSomeValuesFrom(:g :E))
+             SubClassOf(:Pair ObjectExactCardinality(2 :s :F))",
+        );
+        let refs: Vec<_> = input.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let (base, triggers): (Vec<_>, Vec<_>) = refs
+            .into_iter()
+            .partition(|ax| dl::is_horn_polled(ax, &mut || Ok::<(), Error>(())).unwrap());
+        let slots = slots(&triggers, &s).unwrap().unwrap();
+        let mut owned = MeteredAxioms::new(&meter);
+        let mapped = guarded_unions(&triggers, &mut owned, &s).unwrap().unwrap();
+        assert!(mapped.len() > triggers.len());
+        let heads = heads(&mapped, true, true, &s).unwrap().unwrap();
+        let plain = plain(
+            &slots,
+            &heads,
+            &base,
+            base.len(),
+            &mapped,
+            &tax,
+            &rows,
+            &[],
+            &[],
+            &s,
+        )
+        .unwrap()
+        .unwrap();
+        let masks = property_masks(&base, &heads, &s).unwrap().unwrap();
+        let property = heads.iter().position(|h| h.group_id & 1 == 1).unwrap();
+        let z = plain.zone_of_clause[property].unwrap();
+        assert!(masks[0][property]);
+        for (pass, choices) in [
+            ["A", "B", "C"],
+            ["B", "C", "D"],
+            ["A", "B", "D"],
+            ["B", "C", "D"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pick = pass % 2;
+            let spec = RotSpec {
+                rot: 1 - pick,
+                tax: &tax,
+                rows: &rows,
+                active: Some(&masks[pick]),
+            };
+            let mut zones = Vec::new();
+            let root = (pass >= 2)
+                .then_some((RootAltPick::Rot(RotSpec { rot: pick, ..spec }), &mut zones));
+            let axioms = parted(
+                &mapped,
+                &slots,
+                &heads,
+                &plain,
+                pick,
+                None,
+                Some(spec),
+                root,
+                true,
+                &s,
+            )
+            .unwrap()
+            .unwrap();
+            for (lhs, rhs) in ["U", "V", "W"].into_iter().zip(choices) {
+                let c = heads.iter().position(|h| h.lhs == [class(lhs)]).unwrap();
+                let zone = plain.zone_of_clause[c].unwrap();
+                assert!(axioms.contains(&K::SubClassOf(
+                    and([C::Class(class(lhs)), guard(zone, false)]),
+                    C::Class(class(rhs))
+                )));
+            }
+            assert!(axioms.contains(&K::SubClassOf(
+                and([dom_proxy(property), guard(z, false)]),
+                C::Class(class("Q"))
+            )));
+            assert_eq!(
+                axioms.contains(&K::SubClassOf(
+                    and([dom_proxy(property), root_guard(z)]),
+                    C::Class(class("P"))
+                )),
+                pass == 2
+            );
+        }
+    }
 }
