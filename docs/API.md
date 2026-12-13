@@ -10708,12 +10708,12 @@ Every member is optional. Without `default`, queries read the materialized infer
 before. HTTP queries and `sparkles query` follow `default`, and library callers apply it
 with `Dataset::inference_view(Dataset::default_reasoning_mode())`, since
 `Dataset::query` reads the materialized inferences. `profile` accepts `auto`, `rdfs`,
-`rdfs-simple`, `owl-rl`, `owl-ql` or `rules`, and `requestedProfile` can select the profile on
-its own. Both fields must agree when supplied together. If both are absent, the
-selector from the last materialization applies. The `auto` selector
+`rdfs-simple`, `owl-rl`, `owl-ql` or `rules`. For `auto` or a built-in profile,
+`requestedProfile` can stand alone. Both fields must agree when supplied together.
+If both are absent, the selector from the last materialization applies. The `auto` selector
 routes each query snapshot across `rdfs-simple`, `rdfs`, `owl-rl` and `owl-ql` from the
-caller's visible schema. `profile: "rules"` takes the Jena
-rule text in `rules`. `budget.maxDerived` applies when a query names no `maxDerived`,
+caller's visible schema. Jena rules require both `profile: "rules"` and the rule
+text in `rules`. `budget.maxDerived` applies when a query names no `maxDerived`,
 under the server's `--reason-max-derived`, and a derivation, an OWL 2 QL rewriting or an
 automatic materialization check that runs longer than `budget.maxMillis` fails with `422`
 and the code `reasoning-budget`. The rewriting, the derivation and the automatic
