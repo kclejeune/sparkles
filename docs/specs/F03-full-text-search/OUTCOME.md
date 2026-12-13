@@ -551,7 +551,7 @@ sized at about one to two weeks.
   installation leaves the replacement searchable. Copies and backups carry the durable
   active settings from `text.json`. The 10.5M-triple acceptance measurements for
   first enablement and reconfiguration remain open under
-  [roadmap item 1345](../../ROADMAP.md#performance-follow-ups). They compare median
+  [roadmap item 1345](../../ROADMAP-DETAILS.md#performance-follow-ups). They compare median
   single-triple write latency during each build with the same workload without a
   build, including a baseline with grouped commits disabled. The acceptance threshold
   is twice the baseline median.

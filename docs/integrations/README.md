@@ -73,16 +73,16 @@ Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
 
 ### Rust HTTP client
 
-Admin routes without typed methods still use `call_json`. Typed change feeds, clones, merges, search, reasoning, validation, settings, proactive rate-limit pacing, and isolated credential tests remain tracked under roadmap [item 47](../ROADMAP.md).
+Admin routes without typed methods still use `call_json`. Typed change feeds, clones, merges, search, reasoning, validation, settings, proactive rate-limit pacing, and isolated credential tests remain tracked under roadmap [item 47](../ROADMAP-DETAILS.md#tier-5-backlog).
 
 ### Bindings and packaging
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Publication and platforms | Packages are unpublished on public registries. Builds target Linux (`x86_64`, `arm64`) and Apple silicon macOS only, omitting Windows, Intel macOS, JVM musl, PyPy, free-threaded Python, and WebAssembly; CLI binaries require host `ca-certificates`. | [Items 44, 58, 59, 60](../ROADMAP.md) |
-| Python and JVM limits | Python mapping runs omit cancellation/timeouts and async admin/bulk ops remain open. Jena Java functions execute in ARQ rather than natively, and JVM algorithm write-backs can leave partial batches on failure. | [Items 8, 25, 58, 404](../ROADMAP.md) |
-| Cross-binding parity | Node.js/JVM omit view and live-query APIs; Python/Node.js/JVM omit durable job handles and query-time reasoning settings; Python/Node.js omit kept-classification selectors; Python/JVM omit stored updates (JVM also omits list params). | [Items 425, 901, 913, 1339, 1355](../ROADMAP.md) |
-| Ownership, plans, and controls | Worker-mediated branch ownership checks, reusable parameterized plans, per-call binding overhead, Node.js query/export controls, and unified control-phase test hooks remain open. | [Items 32, 33, 329, 405, 754](../ROADMAP.md) |
+| Publication and platforms | Packages are unpublished on public registries. Builds target Linux (`x86_64`, `arm64`) and Apple silicon macOS only, omitting Windows, Intel macOS, JVM musl, PyPy, free-threaded Python, and WebAssembly; CLI binaries require host `ca-certificates`. | [Items 44, 58, 59, 60](../ROADMAP-DETAILS.md#contents) |
+| Python and JVM limits | Python mapping runs omit cancellation/timeouts and async admin/bulk ops remain open. Jena Java functions execute in ARQ rather than natively, and JVM algorithm write-backs can leave partial batches on failure. | [Items 8, 25, 58, 404](../ROADMAP-DETAILS.md#contents) |
+| Cross-binding parity | Node.js/JVM omit view and live-query APIs; Python/Node.js/JVM omit durable job handles and query-time reasoning settings; Python/Node.js omit kept-classification selectors; Python/JVM omit stored updates (JVM also omits list params). | [Items 425, 901, 913, 1339, 1355](../ROADMAP-DETAILS.md#contents) |
+| Ownership, plans, and controls | Worker-mediated branch ownership checks, reusable parameterized plans, per-call binding overhead, Node.js query/export controls, and unified control-phase test hooks remain open. | [Items 32, 33, 329, 405, 754](../ROADMAP-DETAILS.md#contents) |
 
 ## Roadmap
 

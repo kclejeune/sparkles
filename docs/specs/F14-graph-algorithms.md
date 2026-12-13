@@ -981,7 +981,7 @@ future extension must define how zero-weight dependencies, parallel edges and cy
 contribute to shortest paths before supporting the nonnegative domain. It needs an
 independently reviewed algorithm and small-graph reference tests. A heap tie-breaker
 or zero-component contraction alone does not establish correct vertex scores.
-[Roadmap item 79](../ROADMAP.md) tracks this work.
+[Roadmap item 79](../ROADMAP-DETAILS.md#tier-5-backlog) tracks this work.
 
 ### Positive-weight numerical robustness
 
@@ -998,7 +998,7 @@ and returns scores `[0, 0.5, 0.5, 0]`. Exact real sums instead give `[0, 1, 0, 0
 The current guard does not establish exact path equality or prevent path-count
 overflow. Supporting refused mixed-scale inputs and defining stronger numerical
 guarantees needs a separately reviewed distance and path-count design.
-[Roadmap item 80](../ROADMAP.md) tracks this work separately from zero-weight semantics.
+[Roadmap item 80](../ROADMAP-DETAILS.md#tier-5-backlog) tracks this work separately from zero-weight semantics.
 
 ### Validation of the free strings of a request
 

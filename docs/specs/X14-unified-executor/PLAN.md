@@ -6,7 +6,7 @@ orders the remaining work into phases with their files, decisions, gates and
 measurements, and names the pieces that are routine enough for a worker with an exact
 specification. The [design](SPEC.md) stays the authority on what each stage delivers,
 and the [Outcome](SPEC.md#outcome) records what has shipped.
-[Roadmap item 453](../../ROADMAP.md) holds the work, and the items numbered here are the
+[Roadmap item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds the work, and the items numbered here are the
 phases that are ready to start. The [decisions](#decisions) at the end record the maintainer's
 answers, and the schedule below follows them.
 

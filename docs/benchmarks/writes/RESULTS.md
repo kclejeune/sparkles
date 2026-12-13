@@ -123,7 +123,7 @@ workloads. Deadline cancellations are separate from completed responses.
 All 80,000 before-and-after churn state checks and Sparkles offline checks pass. Initial
 mixed reader answer bags agree. This run supplies no separate mixed-write restart or
 power-loss proof. The bounded profile supports retaining the durable path, with remaining
-costs deferred under [item 290](../../ROADMAP.md).
+costs deferred under [item 290](../../ROADMAP-DETAILS.md#performance-follow-ups).
 
 ### Concurrent durable commits
 
@@ -585,7 +585,7 @@ writes per second against Oxigraph's 12 and 1,264) appear in
 Sparkles serves 4.2× QLever's reads at 1.05M and 2.6× at 10.5M. Oxigraph commits more
 writes at both sizes while it serves far fewer reads. At 10.5M no Oxigraph reader finished
 within 30 s. These Forge runs kept every request on the performance cores of the hybrid
-processor, which the placement below replaces, and [item 600](../../ROADMAP.md) measures
+processor, which the placement below replaces, and [item 600](../../ROADMAP-DETAILS.md#performance-follow-ups) measures
 them again with it. On `atlas`, that placement committed 195 to 253 writes/s against 279
 to 367 with `--request-cpus all`. A separate run with the durable-commit harness above,
 with 16 readers on the 10.5M store, completed 299 new-literal commits per second at a

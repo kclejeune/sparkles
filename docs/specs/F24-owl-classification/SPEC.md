@@ -2,7 +2,7 @@
 
 > **Status:** EL complete under item 580. Native Horn and bounded disjunctive classification, supported incremental edits, and persisted results are available.
 >
-> **Roadmap:** [item 457](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 457](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 >
@@ -498,7 +498,7 @@ it to Horn ontologies without individuals, as [the Horn rules](#the-horn-rules)
 describe, and to ALCHI ontologies without individuals that need case analysis, as
 [the disjunctive rules](#the-disjunctive-rules) describe. The export of inferred axioms and the removal of redundant ones are delivered
 as the ROBOT-compatible commands of items 634, 635 and 637, and the existential
-superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP.md).
+superclasses as `materialize`, item 636. The other phases remain under [item 457](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 
 Item 1405 adds [cases over the universal property](#item-1405-cases-over-the-universal-property)
 to small rooted runs. The cases simplify axioms before normalization and share the
@@ -12555,7 +12555,7 @@ sixteen deterministic mixed picks.
 The bounds still decline when simultaneous cross-enumeration picks must be coordinated
 across several properties, when a named individual has two or more successors under a
 positive at-most restriction of two or more, and when an individual holds two values of
-one enumerated data range. [Roadmap item 1745](../../ROADMAP.md) owns these cases.
+one enumerated data range. [Roadmap item 1745](../../ROADMAP-DETAILS.md#tier-3-big-bets) owns these cases.
 
 #### Open classes and the answer
 
@@ -12638,7 +12638,7 @@ automata for regular object property chains, self-loop tracking and merging for 
 properties and `ObjectHasSelf`, irreflexive, asymmetric and disjoint simple properties,
 and local datatype satisfiability checks through `dtcheck`. The tableau declines when a
 module leaves its fragment, exceeds its automaton, node, step or memory bounds, or hits
-cancellation or a deadline. [Roadmap item 1748](../../ROADMAP.md) retains the remaining
+cancellation or a deadline. [Roadmap item 1748](../../ROADMAP-DETAILS.md#tier-3-big-bets) retains the remaining
 four inputs whose Horn runs pass memory before the bounds run.
 
 When the module does not settle the open classes, the round of
@@ -12871,7 +12871,7 @@ same taxonomy, consistency and named types of every individual on `ore_ont_1270`
 `ore_ont_9600` and `ore_ont_12955`, and finds `ore_ont_2669` inconsistent once its
 rules, which it does not parse, are taken out. The
 [run record](../../benchmarks/el-classification/runs/2026-12-09-shape-bounds-forge/record.json)
-holds each comparison, and [roadmap item 1750](../../ROADMAP.md) owns the cases that
+holds each comparison, and [roadmap item 1750](../../ROADMAP-DETAILS.md#tier-3-big-bets) owns the cases that
 decline.
 
 #### DL-safe SWRL rule parsing and classification
@@ -12931,7 +12931,7 @@ rule) certifies inconsistent and complete in 1.32 to 1.38 s (176 unsatisfiable c
 from disjoint department and clinic classes that contradicts `ObjectExactCardinality(0)`.
 `ore_ont_2669.owl` (eight `DLSafeRule` axioms) certifies inconsistent and complete in
 0.23 to 0.24 s (89 unsatisfiable classes). Materialization and query-time execution of
-DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP.md).
+DL-safe SWRL rules remain under [roadmap item 971](../../ROADMAP-DETAILS.md#features).
 
 ### Roadmap follow-ups
 
@@ -13344,3 +13344,107 @@ zero-scratch conservative fallback when admission fails. Before admitting retain
 and building a partial EL or Horn taxonomy, the classifier frees conjunction contexts,
 pending to-do buffers and non-subsumer tables and sets `partial_over` on memory refusal
 so a Horn run preserves its tier rather than silently downgrading to EL.
+
+### Horn memory controls
+
+Keep three controls for item 1748. On Forge, `ore_ont_9835` completed with a
+certified answer in 10.8 s and 17,312 conjunctions. The Horn runs for
+`ore_ont_11196` and `ore_ont_11553` finished within the default 1 GiB in 16.3 s
+and 15.7 s respectively. Only non-Horn axioms left those answers partial.
+Record thread count and budget for matched reruns.
+
+### Incremental classification checks
+
+For item 1365, compare the patched index and taxonomy with a fresh classifier
+after each edit. Compare consistency, satisfiability, realization and coverage,
+including refusals, on fixed and seeded sequences with one and four threads.
+Include a retained list that omits interchangeable assertions.
+Isolate the following costs so an improvement in one path cannot hide a
+regression in another.
+
+- **Edit coverage.** Add and remove keys, data properties, datatypes and anonymous
+  individuals. Count the successor contributed by a range on an asserted role.
+  With a negative self restriction, test the first individual added and the
+  last one removed.
+- **Dependency tracking.** Invalidate only affected contexts. Check the resulting
+  set against a full scan. Skip flattening when the patch reads no flattened
+  inclusions. Reuse profile and rewrite decisions only while the edited axioms
+  preserve their premises, including runs without `el_only`.
+- **Memory limits.** Admit operands before collection on both incremental and
+  fresh paths. Reserve interner growth and overlapping rehash storage before
+  mutation. Base admission on distinct retained class references.
+  Test repeated mentions of a single class under a tight budget. When the
+  classifier fits without the retained axiom list, evict that list and check
+  both the next edit and the next fresh run.
+- **Server handles.** Compare repeated axioms through the server's
+  `Saturation` handle with the `Classifier` path. Measure duplicate detection
+  separately before retaining a distinct list in the handle.
+- **First edit.** Check class counts after discarding axioms. Use normalized
+  inclusions only when every input contributes one or more inclusions. Measure
+  the first edit, subsequent edits and a fresh classifier alongside retained
+  state under the same resource limits.
+
+On the 52,668-axiom synthetic ontology, the two scans took 1.6 and 0.9 ms
+of a 7.7 ms index stage. Recounting classes on the first edit increased
+latency from 33.1 to 42.6 ms. Keep the following exploratory ratios separate
+until a quiet Intel run confirms the effect.
+
+| Worker | Baseline and candidate | Threads | Fresh time relative to baseline |
+|---|---|---:|---:|
+| `bx_4xarzecx` | `9621fb27` and the working tree before `0a173fef` | 1 | 1.05–1.06 |
+| `bx_4xarzecx` | `9621fb27` and `f6afc3bb` | 4 | 1.004–1.29 |
+| `bx_z8s55a5v` | `e45808db` and `c351c8ed` with 8,000 extra assertions | 1 | 1.03–1.30 |
+
+On Atlas, time a fresh classification beside a retained classifier and
+compare it with the same fresh run alone at matching thread counts.
+
+### Counting overhead on unchanged classifications
+
+This item holds one line per file for the costs that the one-thread rounds of item
+896 found above 1 in both rounds on files that make no counting attempt and derive
+the same conclusions in both builds. The timings come from Boat worker `bx_4xarzecx`,
+where the item 896 build, whose classifier code is that of `da4062d4`, ran with the
+default against `e45808db` without counting on one thread, with medians of five
+classifications in two interleaved rounds and ratios of the unrounded medians.
+
+- `ore_ont_10006` takes 227.2 and 216.1 ms against 221.5 and 213.8 ms, 1.03 and 1.01 times.
+- `ore_ont_10123` takes 15.9 and 13.7 ms against 14.8 and 12.7 ms, 1.07 and 1.08 times.
+- `ore_ont_13224` takes 334.7 and 367.9 ms against 275.1 and 345.2 ms, 1.22 and 1.07 times.
+- `ore_ont_1823` takes 0.7 and 0.7 ms against 0.7 and 0.7 ms, 1.02 and 1.03 times.
+- `ore_ont_2378` takes 1.9 and 1.4 ms against 1.9 and 1.3 ms, 1.01 and 1.10 times.
+- `ore_ont_2454` takes 5.9 and 4.5 ms against 5.1 and 4.0 ms, 1.15 and 1.12 times.
+- `ore_ont_2569` takes 2.9 and 2.1 ms against 2.1 and 2.0 ms, 1.39 and 1.04 times.
+- `ore_ont_2627` takes 18.9 and 28.6 ms against 17.4 and 28.0 ms, 1.08 and 1.02 times.
+- `ore_ont_3260` takes 0.7 and 0.6 ms against 0.4 and 0.6 ms, 1.47 and 1.01 times.
+- `ore_ont_3914` takes 1191.6 and 1413.4 ms against 1024.9 and 1252.7 ms, 1.16 and 1.13 times.
+- `ore_ont_4223` takes 0.1 and 0.1 ms against 0.1 and 0.1 ms, 1.07 and 1.01 times.
+- `ore_ont_4527` takes 2.0 and 2.0 ms against 1.9 and 2.0 ms, 1.01 and 1.02 times.
+- `ore_ont_5184` takes 1.3 and 1.3 ms against 0.9 and 1.3 ms, 1.44 and 1.01 times.
+- `ore_ont_6132` takes 66.5 and 66.8 ms against 45.6 and 65.7 ms, 1.46 and 1.02 times.
+- `ore_ont_6765` takes 21.9 and 14.8 ms against 20.8 and 14.1 ms, 1.05 and 1.05 times.
+- `ore_ont_8666` takes 0.4 and 0.6 ms against 0.4 and 0.4 ms, 1.01 and 1.66 times.
+- `ore_ont_9761` takes 4.3 and 3.5 ms against 3.7 and 3.4 ms, 1.16 and 1.03 times.
+
+Boat timings decide no such difference. Time each file on `atlas` with item 1605,
+record the costs that the Intel rule confirms, and recover them through item 722's
+recovery of the code layout or a cheaper probe test against the recorded baseline.
+Keep this item open until every confirmed cost passes the Intel rule.
+
+### Rooted classification on Intel
+
+Quiet Intel EL qualification of item 823 on `atlas` (13th Gen Intel Core i5-13500,
+same-binary unrooted against default rooted from the `wally` release build on commit
+`fdf32b0b`, `crates` tree `177b8307`, binary SHA-256 `89c2f0f74ecdf4e0`, pinned to
+physical P-cores across six interleaved ABBA rounds) clears seven of ten EL benchmark
+cells within the Intel noise floor (`go.ofn` 1t/4t, `chebi_lite.ofn` 1t/4t,
+`ore_ont_15059.owl`, `ore_ont_3836.owl` and `ore_ont_868.owl`) with byte-for-byte
+identical taxonomies.
+
+- `ore_ont_1559.owl` at one thread on `atlas` (`fdf32b0b` unrooted against default) takes `926.80` to `931.26 ms`, `1.0070x`, `+4.46 ms`, paired 95% interval `1.0040` to `1.0142`, round 95% interval `1.0037` to `1.0209`, all six rounds `1.0016` to `1.0265`.
+- `ore_ont_3524.owl` at one thread on `atlas` (`fdf32b0b` unrooted against default) takes `535.41` to `538.95 ms`, `1.0067x`, `+3.54 ms`, paired 95% interval `1.0048` to `1.0120`, round 95% interval `1.0032` to `1.0104`, all six rounds `1.0027` to `1.0105`.
+- `ore_ont_13482.owl` at one thread on `atlas` (`fdf32b0b` unrooted against default) takes `909.40` to `916.77 ms`, `1.0072x`, `+7.37 ms`, paired 95% interval `1.0045` to `1.0099`, round 95% interval `0.9973` to `1.0192`, rounds `0.9908` to `1.0288`.
+
+Recover these three small costs by unifying the polled EL-and-top scan with
+`certainly_el` across both arms and checking code layout under item 722, and confirm
+the ORE 2015 DL development timings for unrooted against default on one and four
+threads on `atlas` or `forge`, against the pre-consolidation baseline.

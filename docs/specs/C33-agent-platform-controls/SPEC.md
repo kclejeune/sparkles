@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part. Tool profiles, the `ask` MCP tool, the `sparql_update` approval queue, branch handoff between principals, MCP data-change resources and Demo 2.1 live cross-surface integration are built.
 >
-> **Roadmap:** [item 462](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 462](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -128,7 +128,7 @@ Three platform-control phases and live cross-surface integration for Demo 2.1 (A
 * **Demo 2.1 live cross-surface integration.** End-to-end server tests in `crates/sparkles-mcp/src/router_tests/mcp/demo21.rs` exercise the checked-in `testsuite/memory/agent-memory/` pack across live HTTP, MCP, and Basic Auth. The fixture harness scripts (`walkthrough.sh`, `python_walkthrough.py`, and `ts_walkthrough.mjs`) support `--live` execution against a disposable dataset provisioned via `--create-dataset` or explicitly confirmed with `--allow-mutate` (refusing without either flag immediately with exit code 2), and `walkthrough.sh --live` verifies the target dataset is empty (`head == 0`) before writing evidence settings.
 * **Concurrent branch-creation fix.** `Store::create_branch_checked` holds `BranchSet::opening` across table registration, branch-directory creation, and `branches.json` publication, and holds `BranchSet::table` across `write_table` so concurrent metadata writes (such as handoffs or revocations) cannot be overwritten on disk by a stale creation snapshot.
 
-The other phases are not built, and [item 462](../../ROADMAP.md) tracks them. A
+The other phases are not built, and [item 462](../../ROADMAP-DETAILS.md#workstreams) tracks them. A
 pre-release deterministic fixture pack and offline contract harness for Agent Memory and
 Reviewed Ontology Evolution lives under
 [testsuite/memory/agent-memory](../../../testsuite/memory/agent-memory/README.md) to fix shared IDs, error

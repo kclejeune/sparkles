@@ -3,7 +3,7 @@
 This plan orders the remaining phases of the [reasoner core](SPEC.md) and fixes the
 decisions that the [candidate phases](SPEC.md#candidate-phases) left open. It names the
 files and types each phase changes, the maintenance algorithms with their correctness
-arguments, the memory bounds and the gates. Roadmap [item 456](../../ROADMAP.md) holds the
+arguments, the memory bounds and the gates. Roadmap [item 456](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds the
 workstream, and the numbered items below are its phases.
 
 ## What exists

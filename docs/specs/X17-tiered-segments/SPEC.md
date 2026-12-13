@@ -2,7 +2,7 @@
 
 > **Status:** specified.
 >
-> **Roadmap:** [item 455](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -35,7 +35,7 @@ measured, for many-dataset and serverless deployments.
 ## Dependencies
 
 * The consolidated layout of [X16](../X16-storage-consolidation/README.md) and
-  [item 455](../../ROADMAP.md).
+  [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
 * Item 4 for cold local reads and item 61 for the object-store backends that backups use.
 * Item 402 for startup states, which lazy opening extends.
 
@@ -64,4 +64,4 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-Nothing is built. [Item 455](../../ROADMAP.md) tracks the work.
+Nothing is built. [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the work.

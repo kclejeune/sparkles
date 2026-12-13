@@ -64,7 +64,7 @@ Sparkles pairs SPARQL with additional query and rule interfaces tailored to appl
 |---|---|
 | GraphQL | Schema-driven GraphQL queries and mutations over RDF datasets through `sparkles graphql` and HTTP ([Integrations guide](../integrations/README.md)). |
 | Datalog rules | Declared Datalog relations (`.decl`), stratified `not` negation, and `head :- body.` clauses run inside the reasoner across materialization, demand derivation, and explanations ([Reasoning guide](../reasoning/README.md#query-time-reasoning-and-datalog-rules)). |
-| JSON query languages and openCypher | Planned under [C24](../specs/C24-json-query-languages.md); JSON query frontends, standalone Datalog `?-` queries, and openCypher are unavailable (roadmap [items 20 and 72](../ROADMAP.md)). |
+| JSON query languages and openCypher | Planned under [C24](../specs/C24-json-query-languages.md); JSON query frontends, standalone Datalog `?-` queries, and openCypher are unavailable (roadmap [items 20 and 72](../ROADMAP-DETAILS.md#features)). |
 
 ## Known gaps
 
@@ -72,6 +72,6 @@ Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Linter bounds | `sparkles lint` reads files whole and refuses files above `--max-bytes`. It skips embedded SHACL queries in N-Triples, N-Quads, JSON-LD `@index` maps, JSON-LD documents over 8 MiB, ambiguous blank-node holders, or JSON-LD documents exceeding a 4× expansion budget. | [Item 444](../ROADMAP.md) |
-| Tabular imports and mappings | Mappings do not read PostgreSQL, DuckDB, or object-store Parquet files, and data is imported rather than queried in place as virtual graphs. Function maps cover 20 SPARQL functions, stored mapping runs are not background tasks and have no UI page, CLI/upload CSVW checks run strictly only, template lookups mint fresh blank nodes, and JSON numbers with fractions or exponents lose source lexical form. | [Items 43, 230, 233, 234, 236–239, 450](../ROADMAP.md) |
-| Additional query frontends | openCypher, JSON query languages, and standalone Datalog `?-` queries are unavailable. Server-mode stored-query CLI management also remains open. | [Items 20, 72, 1355](../ROADMAP.md) |
+| Linter bounds | `sparkles lint` reads files whole and refuses files above `--max-bytes`. It skips embedded SHACL queries in N-Triples, N-Quads, JSON-LD `@index` maps, JSON-LD documents over 8 MiB, ambiguous blank-node holders, or JSON-LD documents exceeding a 4× expansion budget. | [Item 444](../ROADMAP-DETAILS.md#tier-5-backlog) |
+| Tabular imports and mappings | Mappings do not read PostgreSQL, DuckDB, or object-store Parquet files, and data is imported rather than queried in place as virtual graphs. Function maps cover 20 SPARQL functions, stored mapping runs are not background tasks and have no UI page, CLI/upload CSVW checks run strictly only, template lookups mint fresh blank nodes, and JSON numbers with fractions or exponents lose source lexical form. | [Items 43, 230, 233, 234, 236–239, 450](../ROADMAP-DETAILS.md#contents) |
+| Additional query frontends | openCypher, JSON query languages, and standalone Datalog `?-` queries are unavailable. Server-mode stored-query CLI management also remains open. | [Items 20, 72, 1355](../ROADMAP-DETAILS.md#features) |

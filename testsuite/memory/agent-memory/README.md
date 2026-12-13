@@ -2,7 +2,7 @@
 
 This directory holds the deterministic pre-release fixture pack, versioned ontology and
 SHACL assets, frozen competency queries, and contract harness for Flagship Demo 2.1 under
-[roadmap item 462](../../../docs/ROADMAP.md) and
+[roadmap item 462](../../../docs/ROADMAP-DETAILS.md#workstreams) and
 [C33](../../../docs/specs/C33-agent-platform-controls/SPEC.md).
 
 The pack verifies without compiling Rust or calling external models. Its TriG records use

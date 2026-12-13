@@ -126,14 +126,14 @@ Index CLI tools live in [USAGE.md](../USAGE.md#command-line-tools), environment 
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Entity search | Lives in memory only (built lazily per branch), queries branch heads without `at` or `inferences`, and tokenizes on spaces, punctuation, camel case, and digits. | [Items 657–659](../ROADMAP.md) |
-| Full-text search | Omits `ThaiAnalyzer`, maps only earlier Fuseki language tags, uses jieba for `sparkles index dict` `zh-dict`, indexes single-field quads rather than multi-field BM25F, and uses solo commits during config builds. | [Items 35, 250, 251, 1345](../ROADMAP.md) |
-| Vector and path search | CLI `--quantization` flags, recall gates, and incremental HNSW scan bounds remain open. Unbounded multi-target and cycle-closing Yen spurs run unidirectional search; double-double weights stay exact within 2²⁸. | [Items 34, 82, 491–493](../ROADMAP.md) |
-| Graph algorithms | Graphalytics covers small BFS, WCC, and PageRank examples only. UI autocomplete, write-back deadlines, queue ordering, openCypher procedures, and non-positive weighted betweenness remain open. | [Items 8, 20, 79, 80, 276](../ROADMAP.md) |
+| Entity search | Lives in memory only (built lazily per branch), queries branch heads without `at` or `inferences`, and tokenizes on spaces, punctuation, camel case, and digits. | [Items 657–659](../ROADMAP-DETAILS.md#graph-interaction-ui) |
+| Full-text search | Omits `ThaiAnalyzer`, maps only earlier Fuseki language tags, uses jieba for `sparkles index dict` `zh-dict`, indexes single-field quads rather than multi-field BM25F, and uses solo commits during config builds. | [Items 35, 250, 251, 1345](../ROADMAP-DETAILS.md#contents) |
+| Vector and path search | CLI `--quantization` flags, recall gates, and incremental HNSW scan bounds remain open. Unbounded multi-target and cycle-closing Yen spurs run unidirectional search; double-double weights stay exact within 2²⁸. | [Items 34, 82, 491–493](../ROADMAP-DETAILS.md#contents) |
+| Graph algorithms | Graphalytics covers small BFS, WCC, and PageRank examples only. UI autocomplete, write-back deadlines, queue ordering, openCypher procedures, and non-positive weighted betweenness remain open. | [Items 8, 20, 79, 80, 276](../ROADMAP-DETAILS.md#contents) |
 
 ### GeoSPARQL
 
-EPSG lookup uses a proj4 table (`geo-epsg`) rather than the full EPSG database, and `--geo-grids DIR` awaits server CLI exposure (roadmap [item 24](../ROADMAP.md)). GML solids, 3D constructions, exact curve arithmetic, intersection-splitting line unions, and a Jena-compatible geometry mode are outside scope ([COMPARISON.md](../COMPARISON.md#geosparql)). Licence-aware catalog search and OLS4 discovery are tracked under roadmap [item 1470](../ROADMAP.md) ([linked-data publishing](../server/README.md#linked-data-publishing)).
+EPSG lookup uses a proj4 table (`geo-epsg`) rather than the full EPSG database, and `--geo-grids DIR` awaits server CLI exposure (roadmap [item 24](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)). GML solids, 3D constructions, exact curve arithmetic, intersection-splitting line unions, and a Jena-compatible geometry mode are outside scope ([COMPARISON.md](../COMPARISON.md#geosparql)). Licence-aware catalog search and OLS4 discovery are tracked under roadmap [item 1470](../ROADMAP-DETAILS.md#tier-3-big-bets) ([linked-data publishing](../server/README.md#linked-data-publishing)).
 
 ## Roadmap
 

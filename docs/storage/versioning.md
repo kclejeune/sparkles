@@ -85,10 +85,10 @@ CLI workflows for the time slider, branches, and Git sync live in [USAGE.md](../
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Point-in-time and historical text | Point-in-time reads require a retained generation. Historical full-text search requires a `text: true` snapshot; backups and clones omit derived snapshot text files, and pin rebasing stays planned. | [Item 52](../ROADMAP.md) |
-| Change log and guarded history | Bulk commits above 1,000,000 quads into non-empty datasets log counts only, and an immediate post-bulk crash can omit the entry. Guarded `Dataset` historical queries remain open. | [Items 52, 395](../ROADMAP.md) |
-| Branches, RDF Patch, and replication | Worker-mediated branch ownership checks remain open. Multi-transaction (`TX … TC`) patches commit as one transaction without cross-dataset blank-node targeting or rotating logs. [Read replicas](../operations/README.md#replication) cover `main` only. | [Items 66, 74, 754](../ROADMAP.md) |
-| Git sync and governance | Ref import holds both tracking branch and repo tree in memory (~3× larger side). Server-to-server RDF Patch remotes, route/storage-root/lease/webhook limits, and general merge proposals remain open. | [Items 460, 1139, 1600–1604, 1730](../ROADMAP.md) |
+| Point-in-time and historical text | Point-in-time reads require a retained generation. Historical full-text search requires a `text: true` snapshot; backups and clones omit derived snapshot text files, and pin rebasing stays planned. | [Item 52](../ROADMAP-DETAILS.md#tier-5-backlog) |
+| Change log and guarded history | Bulk commits above 1,000,000 quads into non-empty datasets log counts only, and an immediate post-bulk crash can omit the entry. Guarded `Dataset` historical queries remain open. | [Items 52, 395](../ROADMAP-DETAILS.md#contents) |
+| Branches, RDF Patch, and replication | Worker-mediated branch ownership checks remain open. Multi-transaction (`TX … TC`) patches commit as one transaction without cross-dataset blank-node targeting or rotating logs. [Read replicas](../operations/README.md#replication) cover `main` only. | [Items 66, 74, 754](../ROADMAP-DETAILS.md#contents) |
+| Git sync and governance | Ref import holds both tracking branch and repo tree in memory (~3× larger side). Server-to-server RDF Patch remotes, route/storage-root/lease/webhook limits, and general merge proposals remain open. | [Items 460, 1139, 1600–1604, 1730](../ROADMAP-DETAILS.md#contents) |
 
 ## Roadmap
 

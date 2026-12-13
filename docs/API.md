@@ -8812,7 +8812,7 @@ incoming edges are built, and the call returns no score rows. This also refuses 
 finite SERVICE weight that overflows to infinity or underflows to zero when converted
 to `f32`. Unweighted betweenness uses unit edges. Zero-weight SSSP and nonnegative
 PageRank weights remain supported. Nonnegative weighted betweenness is tracked as
-[roadmap item 79](ROADMAP.md).
+[roadmap item 79](ROADMAP-DETAILS.md#tier-5-backlog).
 
 During weighted search, a competitive distance addition that cannot increase its
 source distance at `f64` precision also refuses the whole invocation with `Invalid`.
@@ -8821,7 +8821,7 @@ incoming edges have been allocated. A refused invocation publishes no score rows
 success statistics or write-back commits. Noncompetitive absorbed edges remain
 accepted. Accepted distances and path counts still use approximate `f64` arithmetic,
 so rounded path ties need not match exact real sums. Sampling checks only the sources
-it searches. [Roadmap item 80](ROADMAP.md) tracks positive-weight numerical robustness.
+it searches. [Roadmap item 80](ROADMAP-DETAILS.md#tier-5-backlog) tracks positive-weight numerical robustness.
 
 A projection is the graph the algorithm runs on, built from the active graph when the
 call starts. It holds what the caller may read.
@@ -10863,7 +10863,7 @@ The dataset page's **Write-time validation** panel lets an administrator configu
 disable the guard on a writable server. It shows both sections of a combined guard.
 Its editor configures a standalone SHACL or ShEx guard, with sources taken from named
 graphs, supplied inline, or both. The combined editor is tracked in
-[roadmap item 1350](ROADMAP.md#tier-4-worth-doing-not-urgent). It sets the mode, baseline, data
+[roadmap item 1350](ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent). It sets the mode, baseline, data
 selection, inferences, timeout and report limit. For an in-memory dataset, `GET`
 returns the guard configuration with its inline source, so the settings can be edited
 without supplying the source again. A persistent dataset keeps its copy of the source

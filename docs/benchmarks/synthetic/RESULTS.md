@@ -488,7 +488,7 @@ The time to ready stays at 52 ms with and without the prewarm.
 The final build runs `group-avg` and `expr-agg-arg` at 10.5M within 0.5% of main warm and
 no slower cold, with the instructions and cycles of main. Warm point lookups run 1.6% to 2.5%
 more instructions for the check of cold segments, which
-[item 516](../../ROADMAP.md#performance-follow-ups) covers. Revisions, binary hashes,
+[item 516](../../ROADMAP-DETAILS.md#performance-follow-ups) covers. Revisions, binary hashes,
 scripts and compressed samples appear in [Run environment](#run-environment).
 
 ## Separate Wally optional-chain profile
@@ -1114,7 +1114,7 @@ and streamed `optional-chain`, and their ratios to the baseline are within 0.04 
 in the [batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). At batch 33, item
 1072 recorded `lang-filter` at about 2.5% slower after item 678. Costs on `regex-iri` and
 streamed `optional-chain` and `optional-count` had no rows. The drift of the four queries
-from the baseline exceeded the costs that [row 1074](../../ROADMAP.md) counted and
+from the baseline exceeded the costs that [row 1074](../../ROADMAP-DETAILS.md#performance-follow-ups) counted and
 prompted the [pinned interleaved run](#pinned-checks-and-drift-at-batch-37). In wall time,
 streamed `export-500k` is 7% to 9% slower than the baseline in all four cells, and
 `lang-filter` and `regex-iri` 9% slower at 10.5M triples with one thread.
@@ -1606,7 +1606,7 @@ the 28 confirmed one-thread slower observations across 13 queries (`class-predic
 `export-500k`, `expr-order-key`, `expr-agg-arg`, `optional-count`, `range-topk`,
 `star-join` and `order-by-full`), all of which had zero instruction-increase flags and are
 tracked per query alongside unresolved diagnostic and full-range observations in
-[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+[item 1680's ledger](../../ROADMAP-DETAILS.md#query-costs-and-observations-in-item-1680).
 
 ### Isolated cursor BIND reuse confirmation of ffac23471 against 944f62c4f
 
@@ -1723,7 +1723,7 @@ at `perf_event_paranoid 2`) returned zero flags (`verdict: clean`) on eager `pat
 `types-grouped` (`1.0002` user instructions, `0.999` CPU time, `3.50` vs `3.50` context
 switches) and `minus` (`1.0001` user instructions, `1.005` CPU time, `3.50` vs `3.50`
 context switches). All three eager entries are tracked under
-[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).
+[item 1680's ledger](../../ROADMAP-DETAILS.md#query-costs-and-observations-in-item-1680).
 
 Seven controlled same-binary (`sparkles-tip` against itself with `SHARE_STORE=1`)
 multi-thread streaming runs on quiet Atlas (6 P-cores with SMT on CPUs 0 to 11, client on

@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Key matching, OPTIONAL probes and remote calibration
+
+- Item 1527 added selective shared-value postings in `84cfd3bed`. The
+  [key matcher](crates/sparkles-owl/src/classify/world.rs) checks full keys,
+  records dependencies and falls back to dense matching. The spanning forest
+  in `8bb5f5e7d` preserves these checks. Memory-test calibration is separate.
+- Item 494 added per-batch OPTIONAL probes in `fbbf77ae8` with bounded
+  fallback for ineligible inputs. The [cursor cases](crates/sparkles-core/tests/cursor_optional_probe.rs)
+  cover the probe. Items 495 and 854 track separate costs.
+- Item 1133 compared two remote screens. Boat reported geometric means of
+  0.85–0.955 and 0.93 against 1.03–1.05 and 1.03 on Namespace. A Boat run
+  comparing identical builds showed 2% bias. The quiet Intel comparison
+  remains the [screen of record](docs/BENCHMARKING.md#explicit-remote-executors).
+
+### Replication design, classification and query execution
+
+- Item 280 settled the [replication design](docs/specs/F10-replication.md#13-replication-and-high-availability-design)
+  for a single writer, mutual TLS enrollment, family captures and continuous archiving.
+  It specifies synchronous quorum, epoch fencing on both sides, read routing,
+  auxiliary indexes, encrypted data, paused jobs and Kubernetes deployment.
+  Item 66 retains the implementation and seven verification gates.
+- Item 793 compared incremental OWL 2 EL classification with ELK 0.6.0 across
+  [300 pinned cases](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+  on Atlas. Item 1725 checked the [incremental classifier and same-tier rebuilds](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+  for item 753 on the same host.
+- Item 1105 made admission use the [cursor's merge key check](docs/specs/X14-unified-executor/SPEC.md#one-join-kernel-library)
+  for OPTIONAL. A concatenated UNION supplies no merge order.
+- Item 570 enabled eligible single-key merge OPTIONAL conditions with EXISTS
+  in automatic execution. On [Forge](docs/benchmarks/memory/RESULTS.md#automatic-exists),
+  the forced streaming to eager time ratio stayed below 1.10 in every round
+  for `knows-fail`, `knows-exists` and `knows-mixed`.
+
 ### SROIQ(D) tableau and coalesced inverse-aware guarded bounds
 
 The Horn bounds tableau (`classify::bounds::tableau`) now covers SROIQ(D) with nominals
@@ -338,7 +370,7 @@ run. The new `Stats::shape_certified` and `Stats::shape_runs` report it, and
 `Limits::bounds` turns the step off with the Horn bounds. The bounds run before the
 ontology's own run and take at most half of the time a deadline leaves. An ontology
 whose bounds decline pays for their runs before its own, which
-[roadmap item 1750](docs/ROADMAP.md) tracks with the cases that decline. The
+[roadmap item 1750](docs/ROADMAP-DETAILS.md#tier-3-big-bets) tracks with the cases that decline. The
 `el_classify` example reports an inconsistent ontology as complete beside SWRL rules it
 passed over, since a rule cannot make inconsistent axioms consistent.
 

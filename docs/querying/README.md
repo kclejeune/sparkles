@@ -39,7 +39,7 @@ Evaluation suites also pass under `execution=streaming` (`mise run test:w3c:stre
 | RDF 1.2 and SPARQL 1.2 | Triple terms `<<( s p o )>>`, reification `<< >>`, annotations, base-direction literals (`"x"@en--rtl`), and all SPARQL 1.2 functions. |
 | Property paths and built-ins | Breadth-first `p*`/`p+`/`p?` walks, W3C numeric promotion and total `ORDER BY`, XSD casts, ARQ `fn:`/`afn:`/`math:` libraries, and statistical aggregates (`MEDIAN`, `MODE`, `STDEV*`, `VAR*`, `AGG`; [API.md](../API.md#extension-functions-and-aggregates)). |
 
-Pure single-variable `BIND` expressions reuse evaluated values across cursor batches inside a budgeted per-query cache (roadmap [items 293, 1321, and 1322](../ROADMAP.md)). Graph and result serialization formats live in [Formats and tooling](formats-and-tooling.md#rdf-12-and-result-formats).
+Pure single-variable `BIND` expressions reuse evaluated values across cursor batches inside a budgeted per-query cache (roadmap [items 293, 1321, and 1322](../ROADMAP-DETAILS.md#performance-follow-ups)). Graph and result serialization formats live in [Formats and tooling](formats-and-tooling.md#rdf-12-and-result-formats).
 
 ![SPARQL query editor with a grouped SELECT query, timings, and tabular results](../images/query.png)
 
@@ -135,9 +135,9 @@ Plan nodes keep identical IDs and shapes across estimated, eager, and streamed p
 
 ### SPARQL and formats
 
-Sparkles omits ARQ JavaScript functions (`js:`), `afn:context`, Leviathan `lfn:` functions, the `JSON` query form, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` path syntax (roadmap [items 51 and 69](../ROADMAP.md)). `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order. The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight `SERVICE` calls finish only on response or timeout ([items 1340, 1341, 1349](../ROADMAP.md)).
+Sparkles omits ARQ JavaScript functions (`js:`), `afn:context`, Leviathan `lfn:` functions, the `JSON` query form, `EXISTS { … }` group elements, multi-argument `AGG`, and `shortest(…)` path syntax (roadmap [items 51 and 69](../ROADMAP-DETAILS.md#contents)). `afn:print` and `afn:execTime` are no-ops, and `afn:collation` uses Unicode code-point order. The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight `SERVICE` calls finish only on response or timeout ([items 1340, 1341, 1349](../ROADMAP-DETAILS.md#features)).
 
-Exact integer and decimal arithmetic caps at 4,096 digits (non-terminating division keeps 18 digits; `AVG` rounds repeating quotients to 24 fractional digits). Unprofiled joins fall back to distinct-value estimates ([items 454, 697–699](../ROADMAP.md)), and remaining streaming, `LIMIT` hash-build, and floor-cache costs are tracked under [items 947, 952, 1051, 1088, 1125, and 1237](../ROADMAP.md). View and tooling limits live in [Incremental views](incremental-views.md#known-gaps) and [Formats and tooling](formats-and-tooling.md#known-gaps).
+Exact integer and decimal arithmetic caps at 4,096 digits (non-terminating division keeps 18 digits; `AVG` rounds repeating quotients to 24 fractional digits). Unprofiled joins fall back to distinct-value estimates ([items 454, 697–699](../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)), and remaining streaming, `LIMIT` hash-build, and floor-cache costs are tracked under [items 947, 952, 1051, 1088, 1125, and 1237](../ROADMAP-DETAILS.md#contents). View and tooling limits live in [Incremental views](incremental-views.md#known-gaps) and [Formats and tooling](formats-and-tooling.md#known-gaps).
 
 ## Roadmap
 

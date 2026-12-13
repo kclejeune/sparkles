@@ -216,7 +216,7 @@ All seven inputs give byte-identical taxonomy and realization outputs across one
 four threads under both cautious and eager expansion. Konclude 0.7.0-1138 on `atlas`
 matches all seven strictly on consistency, reduced taxonomy across 189,316 classes with
 zero unentailed and zero missing direct edges, and individual realization.
-[Roadmap item 1748](../../ROADMAP.md) retains the remaining four inputs whose Horn runs
+[Roadmap item 1748](../../ROADMAP-DETAILS.md#tier-3-big-bets) retains the remaining four inputs whose Horn runs
 pass memory before the bounds run.
 
 ## Constructs outside the datatype checker and named data values on the ORE 2015 DL set
@@ -3458,7 +3458,7 @@ for a paired median increase of 2.747 ms. Level 2 is slower than level 0 in
 five of six GO rounds. The same-binary result leaves the contribution of the
 rule changes unresolved. The EL-only file adds a paired median 0.032 ms in
 the index and 0.021 ms in saturation and still derives 85,225 conclusions.
-[Roadmap item 1028](../../ROADMAP.md#classification-costs-in-item-1028) follows
+[Roadmap item 1028](../../ROADMAP-DETAILS.md#classification-costs-in-item-1028) follows
 both costs.
 
 The within-candidate comparisons below measure the cost of level 2 against

@@ -343,7 +343,7 @@ calendar oracle verifies all 80 slice groups and counts. The full guard checks u
 answers without independently classifying the historical minority result. Generated
 strings, IRIs and dates cover 63 scale and reuse distributions with matching checksums.
 Longer pinned checks clear the coarse flags, while small remaining costs and original
-all-thread flags stay recorded under [item 293](../../ROADMAP.md).
+all-thread flags stay recorded under [item 293](../../ROADMAP-DETAILS.md#performance-follow-ups).
 
 ### Decimal arithmetic and inline dates
 

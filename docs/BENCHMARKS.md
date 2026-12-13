@@ -53,14 +53,14 @@ Every recorded comparison where another engine leads by about 10% or more appear
 | Area | Case | Reference lead | Qualification |
 |---|---|---|---|
 | Writes | Serial durable commits (1.05M) | Unsynced Oxigraph 1.41× (1 of 4 runs) | Three other runs stayed within 10%; Sparkles leads or ties on 5,000-commit churn. Synchronized commits depend on drive write latency. |
-| Writes | Writes during mixed load | Oxigraph 5.0–5.2× (1.05M), 2.7× (10.5M) | Oxigraph completes 12–16 reads/s at 1.05M and none at 10.5M versus Sparkles' 2,101–2,198 and 197; durability differs ([roadmap item 600](ROADMAP.md)). |
+| Writes | Writes during mixed load | Oxigraph 5.0–5.2× (1.05M), 2.7× (10.5M) | Oxigraph completes 12–16 reads/s at 1.05M and none at 10.5M versus Sparkles' 2,101–2,198 and 197; durability differs ([roadmap item 600](ROADMAP-DETAILS.md#performance-follow-ups)). |
 | Cold queries | Cold `count-all` (1.05M, after 1 s pause) | Fluree 3.6× (2.8 vs 10.1 ms) | Sparkles wins every cold query run immediately after readiness; after a 1 s pause, one vocabulary read takes ~8 ms ([Cold against Fluree](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m)). |
 | Cold queries | DBpedia cold `outlink-classes-2` | QLever 1.25× | Sparkles wins 29 of 31 cold DBpedia queries. |
 | Memory | Server RSS after run (1.05M) | QLever 1.32× | Without its block cache, Sparkles holds 345 MiB, and Sparkles records the lowest RSS after the run at 10.5M. |
 | Memory | Peak RSS under 16 readers | QLever 1.67× (1.05M), 1.43× (10.5M) | Sparkles peaks at 567 and 1,339 MiB versus 339 and 939 MiB for QLever. |
 | Memory | Bulk load peak RSS | QLever 2.90× (LUBM-100), 1.23× (SP²Bench); Fluree 1.26× (SP²Bench) | Sparkles records the lowest peak at 1.05M and on DBpedia, and stays within 10% of QLever at 10.5M. |
 | Memory | DBpedia server RSS | QLever 3.14× | Sparkles memory-maps its index, so touched file pages count toward RSS. |
-| Reasoning | OWL 2 RL / RDFS materialization peak RSS | Nemo 0.10.1 1.3–9.8× (7 of 8 cases) | At 20 threads on LUBM-100 OWL 2 RL, Sparkles uses 3,713 MiB versus Nemo's 4,230 MiB and runs faster on every input ([roadmap item 845](ROADMAP.md)). |
+| Reasoning | OWL 2 RL / RDFS materialization peak RSS | Nemo 0.10.1 1.3–9.8× (7 of 8 cases) | At 20 threads on LUBM-100 OWL 2 RL, Sparkles uses 3,713 MiB versus Nemo's 4,230 MiB and runs faster on every input ([roadmap item 845](ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456)). |
 | Full-text | Text index size on disk | QLever ~1.18× (1.05M), 1.23× (10.5M) | The indexed predicates and features differ across engines. |
 | Bindings | JVM small lookups | TIM 1.3–2.1×, TDB2 1.1–1.4× (`star-lookup`, `values-star`, `employee-docs`) | Fixed per-query overhead through Jena dominates short lookups. |
 | Bindings | Python small lookups | pyoxigraph 1.49× (value lookups, `knows-reach`), 1.23× (subject scans) | Gaps are 0.67 µs/value, 20 µs/query, and 2.06 µs/subject; Sparkles leads employee and star lookups. |

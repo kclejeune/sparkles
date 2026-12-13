@@ -2,7 +2,7 @@
 
 > **Status:** in progress.
 >
-> **Roadmap:** [item 453](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase. The [plan](PLAN.md) orders the remaining phases.
 
@@ -160,7 +160,7 @@ The maintainer settled these questions for stage 4.
 * Item 512's test-only reference evaluator is the oracle of the differential tests, as it
   must be before the eager executor is deleted.
 * The join-algorithm work of [X15](../X15-join-algorithms-and-estimation/README.md),
-  [item 454](../../ROADMAP.md), follows the merge so that new algorithms land in one executor.
+  [item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), follows the merge so that new algorithms land in one executor.
 
 ## Acceptance gates
 
@@ -228,7 +228,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 Stages 1 and 3 have shipped, apart from item 484 of stage 3, which X16 holds with item
 479 of stage 2. Stage 4's query-memory accounting, mode-neutral kernels, decoding twins
 and hierarchical budget have shipped. Stage 5's join-kernel library has shipped, and its
-other phases follow the [plan](PLAN.md#order-of-work). [Item 453](../../ROADMAP.md) tracks
+other phases follow the [plan](PLAN.md#order-of-work). [Item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks
 the rest of the work.
 
 The first part of the executor merge removes the choice between executors from automatic
@@ -689,7 +689,7 @@ cursor does, where the removed eager limited join indexed a prefix of the limite
 and ran again with eight times the demand until it had its rows. A `LIMIT 1` over the join
 of two 65,537-row inputs peaks at about 7 MB where it fit in a 6 MiB pool before. A
 first-rows join that reads both inputs a few rows at a time for small demand is
-[item 947](../../ROADMAP.md).
+[item 947](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
 
 A lane A/B on `atlas`, the benchmark host's hardware, timed a release loop of 15 ASK and
 LIMIT queries and three filtered products over generated people datasets of 300 and
@@ -702,7 +702,7 @@ takes 1.16 to 1.18 times as long and a `LIMIT 500` 1.28 times, a false keyed ASK
 1.31 to 1.33 times over 300-row patterns and 1.12 to 1.13 times over 3,000-row patterns
 in eager execution, against 0.67 in automatic execution, and a three-pattern ASK and a
 `LIMIT` over `spk:hasPredicate` over 3,000 people take 1.05 to 1.07 times. These costs of
-building and charging cursor operators are [item 952](../../ROADMAP.md). A FILTER that
+building and charging cursor operators are [item 952](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456). A FILTER that
 reads ahead evaluates its condition on rows past its consumer's first solutions, so a
 memory budget that a row past them exceeds, such as one whose value decodes a long
 literal, refuses the query where reading at the consumer's demand would have answered.
@@ -1445,7 +1445,7 @@ which the eager loop calls once and the cursor calls per batch. The cursor holds
 of a partial bulk request until the request is full or its input ends, so it sends the
 requests and the bulk groups of an eager run, and it keeps the answers it holds charged
 and counts each key's solutions once. Both modes still parse a whole remote response before
-the budget sees it, which [item 1104](../../ROADMAP.md) changes.
+the budget sees it, which [item 1104](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) changes.
 
 The whole-input operator of `cursor/whole.rs` serves a vector or hybrid search whose
 candidates come from its input, a path search under a limit and an algorithm call that
@@ -1493,7 +1493,7 @@ mode and not in the other. The eager count also admits the memory of its pair in
 which the streamed count never holds, so it can refuse under a memory budget that the
 streamed count meets, and the merge removes that difference. A count can refuse at a work
 limit equal to the work that its own run reported, in both modes, and
-[item 1103](../../ROADMAP.md) makes the two counts agree.
+[item 1103](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) makes the two counts agree.
 
 A count over a merge join on two or more shared variables runs the eager kernel under a
 cursor instead, as a whole-input operator under either policy, because the streamed join
@@ -1501,7 +1501,7 @@ writes every pair into its batches and took 1.81 times the eager count on forge.
 operator reads both inputs under the memory budget and counts once, so it holds both
 inputs and the pair indices where the streamed join held one batch of pairs, and an eager
 run of such a count that exceeds the memory budget with spill on retries into the same
-kernel. [Item 1129](../../ROADMAP.md) counts that join in the cursor without writing its
+kernel. [Item 1129](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) counts that join in the cursor without writing its
 pairs and then streams it again.
 
 The ignored test `measure_whole_input_and_leaf_forms` in `query_cursor.rs` measured the
@@ -1566,7 +1566,7 @@ holds beside the answer. The outbound timeout counts from the start of the reque
 the query's deadline leaves out the time a consumer keeps the cursor waiting, so a slow
 consumer can expire a transfer that an eager run would finish. In part 2, the strict policy
 refused a SILENT SERVICE, which needed its whole answer before its first row, and a JSON
-response whose results come before its head, which [item 1125](../../ROADMAP.md) decodes in
+response whose results come before its head, which [item 1125](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) decodes in
 either order; part 3 below moves SILENT SERVICE onto a native budget-buffered cursor. Under
 the permissive policy, a late-head JSON response is buffered under a memory
 charge, and the runtime plan reports and retains `fullInputBeforeOutput` on that SERVICE
@@ -1580,7 +1580,7 @@ one call, which holds the duplicate set, the default graph's filter, the stale h
 the rank, lasts across pages, so ties and duplicates that span a batch keep their eager
 answers. A search over more hits than the index's `maxHits` fails with eager's row error.
 A search with a limit keeps the bounded leaf of the first part, and
-[item 1155](../../ROADMAP.md) routes a limit above `maxHits` through the reader. An
+[item 1155](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) routes a limit above `maxHits` through the reader. An
 earlier form counted the hits without scores before it collected them, which built the
 query's automaton and scorers twice and cost about 2.2 million instructions per request,
 and the [experiments page](../../PERFORMANCE-EXPERIMENTS.md#query-execution) records it.
@@ -1594,9 +1594,9 @@ range ends or the reader is released, so retention keeps the segments it has sti
 read, past `maxBytes` too, and turning the log off is refused meanwhile. It counts the
 changes it accepts and fails past the row budget at the change where an eager run fails.
 Deleting the branch or dataset still removes the segments under a read, which
-[item 1173](../../ROADMAP.md) holds, eager execution does not admit records before it
-decodes them, which [item 1124](../../ROADMAP.md) holds, and a read-only log's newest-first
-walk is [item 1175](../../ROADMAP.md).
+[item 1173](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) holds, eager execution does not admit records before it
+decodes them, which [item 1124](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) holds, and a read-only log's newest-first
+walk is [item 1175](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
 
 Every `SERVICE path:search` without `path:limit` now runs natively through
 `cursor/pathsearch.rs` and `pathsearch::Reader`, covering `path:shortest`,
@@ -1652,7 +1652,7 @@ operator already reports `fullInputBeforeOutput`. Every built-in form in
 suites record zero eager fallbacks. Strict cursors still refuse only unprefixed
 user-registered property functions, legacy eager-only `ViewSource` implementations,
 late-head JSON responses on non-`SILENT` `SERVICE` (tracked in
-[item 1125](../../ROADMAP.md)) and operators whose `EXISTS` embeds one of those shapes.
+[item 1125](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456)) and operators whose `EXISTS` embeds one of those shapes.
 
 Tests compare each reader with eager answers at batch sizes down to one row, refuse the
 budget and row limits where eager execution refuses, measure each reader's heap against
@@ -1673,7 +1673,7 @@ agreement. Checked first pulls on archived ancestor logs became 9.9% faster on
 `ancestor-one`, at 0.901 of the base and 16.95 ms against 18.80 ms, and 15.1% faster on
 `ancestor-two`, at 0.849 and 20.90 ms against 24.61 ms. No cell failed the 2% bound.
 The 16 primary cells on writable history logs that showed a real slowdown between 0.46%
-and 1.13% are recorded below for [item 1074](../../ROADMAP.md) on host `forge` comparing
+and 1.13% are recorded below for [item 1074](../../ROADMAP-DETAILS.md#performance-follow-ups) on host `forge` comparing
 `2233637a..01b46ba1`, to be recovered by profiling the checked cursor's per-entry control
 polls and timestamp-index lookup path within two batches or by 2026-12-08.
 
@@ -1710,7 +1710,7 @@ Consumer wait credit still extends ordinary query deadlines. A checked source re
 its original cancellation controls and absolute source and query deadlines. A zero
 internal page budget asks for at least one matching change. Read-only paging skips
 segments above the clamped upper commit bound and stops once a validated record covers
-that bound, while [item 1175](../../ROADMAP.md) retains the valid-prefix limitation for
+that bound, while [item 1175](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) retains the valid-prefix limitation for
 earlier records in an overlapping segment.
 
 ### Readings of errors in aggregates

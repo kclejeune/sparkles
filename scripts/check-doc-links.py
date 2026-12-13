@@ -19,6 +19,7 @@ PAGES = (
     'docs/CAPABILITIES.md',
     'docs/BENCHMARKS.md',
     'docs/ROADMAP.md',
+    'docs/ROADMAP-DETAILS.md',
     'docs/COMPARISON.md',
 )
 LINK = re.compile(r'\[[^\]]+\]\(([^\s)]+)(?:\s+"[^"]*")?\)')

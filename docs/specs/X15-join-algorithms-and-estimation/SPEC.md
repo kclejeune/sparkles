@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part (Phase 1 estimation).
 >
-> **Roadmap:** [item 454](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -49,7 +49,7 @@ limit that item 84 also raises. Each phase lands in the unified executor of
 
 ## Dependencies
 
-* The executor merge of [item 453](../../ROADMAP.md) lands first.
+* The executor merge of [item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) lands first.
 * Item 84 supplies the n-ary join node that the worst-case-optimal join, scalable
   enumeration and factorized results use.
 * Items 27 and 32 supply live operator counts and the plan cache that adaptive
@@ -92,7 +92,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 ## Outcome
 
 The first phase of *correlation-aware cardinality estimation* is built, and the other
-phases are not. [Item 454](../../ROADMAP.md) tracks the remaining work.
+phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work.
 
 * **Subject sets with a remainder.** A bulk load or compaction keeps 32,768 subject
   characteristic sets instead of 10,000 and counts the subjects outside them as one

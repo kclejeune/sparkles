@@ -3,7 +3,7 @@
 > **Status:** implemented in part. The ontology editor, DL Query, thesaurus editor and visual SHACL editor
 > phases are built, and the editable schema diagram is planned.
 >
-> **Roadmap:** [item 457](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 457](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 

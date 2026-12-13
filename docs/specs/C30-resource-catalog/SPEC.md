@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part (Phases 1 and 2).
 >
-> **Roadmap:** [item 458](../../ROADMAP.md) holds this work. Each candidate phase below gets
+> **Roadmap:** [item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
 > are named in their phase.
 
@@ -299,7 +299,7 @@ edits and deletions.
 
 ## Dependencies
 
-* The policy and plumbing stage of [item 453](../../ROADMAP.md), items 480 to 483, lands first, so that
+* The policy and plumbing stage of [item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), items 480 to 483, lands first, so that
   catalog surfaces call one request builder and one execution policy.
 * Item 339 supplies durable jobs for fetching and update monitoring, item 61 the storage
   backends and item 81 the managed graphs that mirrors use.
@@ -349,7 +349,7 @@ settings documentation. The curated records link their publisher sources.
 
 [Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
 and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
-are available. [Item 458](../../ROADMAP.md) keeps the source store, mirrors and
+are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the source store, mirrors and
 monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
 Phase 2 meets the reproducible load gate for the supported pinned URL sources. It uses

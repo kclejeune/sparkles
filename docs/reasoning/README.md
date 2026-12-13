@@ -80,10 +80,10 @@ OWL classification and validation limits live in [OWL 2 classification](owl-clas
 
 | Area | Current limitation | Roadmap |
 |---|---|---|
-| Datalog and OWL 2 RL | Existential heads await the restricted chase; standalone `?-` queries belong to item 72. Generalized-fact proofs are absent, and a Datalog program cannot add relations of its own beside an included OWL rule set. `owl-rl` omits `eq-ref` and runs 97/102 W3C OWL 2 RL verdicts. | [Items 72, 839, 1102, 1108, 1109](../ROADMAP.md) |
-| Incremental materialization | Derived facts write to `urn:x-sparkles:inferred` without a persistent canonical derived layer. Non-monotonic rules, blank nodes, derived or multi-graph lists, and history-free compactions recompute in full; small-update overhead and deletion-fallback accounting remain open. | [Items 9, 53, 815, 816, 837, 938, 941, 942, 944, 945](../ROADMAP.md) |
-| Query-time reasoning and OWL 2 QL | OWL 2 QL rechecks edits on the next query or status read. `auto` ignores cost, demand lacks `DESCRIBE` and incremental views, and universal rules invalidate demand caches on every commit. | [Items 9, 19, 190, 193, 910, 1222, 1740](../ROADMAP.md) |
-| Explanations and witnesses | Provenance-based inferred visibility is unbuilt, witness builds have high overhead and rebuild on reload, non-plain lists and certain rules truncate witnesses, query cells lack **Why?**, and `why_empty` omits unbound targets. | [Items 18, 285, 286, 555–557](../ROADMAP.md) |
+| Datalog and OWL 2 RL | Existential heads await the restricted chase; standalone `?-` queries belong to item 72. Generalized-fact proofs are absent, and a Datalog program cannot add relations of its own beside an included OWL rule set. `owl-rl` omits `eq-ref` and runs 97/102 W3C OWL 2 RL verdicts. | [Items 72, 839, 1102, 1108, 1109](../ROADMAP-DETAILS.md#contents) |
+| Incremental materialization | Derived facts write to `urn:x-sparkles:inferred` without a persistent canonical derived layer. Non-monotonic rules, blank nodes, derived or multi-graph lists, and history-free compactions recompute in full; small-update overhead and deletion-fallback accounting remain open. | [Items 9, 53, 815, 816, 837, 938, 941, 942, 944, 945](../ROADMAP-DETAILS.md#contents) |
+| Query-time reasoning and OWL 2 QL | OWL 2 QL rechecks edits on the next query or status read. `auto` ignores cost, demand lacks `DESCRIBE` and incremental views, and universal rules invalidate demand caches on every commit. | [Items 9, 19, 190, 193, 910, 1222, 1740](../ROADMAP-DETAILS.md#contents) |
+| Explanations and witnesses | Provenance-based inferred visibility is unbuilt, witness builds have high overhead and rebuild on reload, non-plain lists and certain rules truncate witnesses, query cells lack **Why?**, and `why_empty` omits unbound targets. | [Items 18, 285, 286, 555–557](../ROADMAP-DETAILS.md#contents) |
 
 ## Roadmap
 
