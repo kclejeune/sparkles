@@ -251,6 +251,10 @@ pub(super) struct Keys<'a> {
     admission: Option<DiffAdmission<'a>>,
     opts: Option<&'a DiffOptions>,
     seen: FxHashMap<Id, Arc<[u8]>>,
+    // One reconstruction buffer per generation. A growth may briefly hold
+    // both allocations, so admit the largest such overlap only once.
+    scratch: Vec<u8>,
+    scratch_peak: usize,
 }
 
 impl<'a> Keys<'a> {
@@ -267,6 +271,8 @@ impl<'a> Keys<'a> {
             admission,
             opts: None,
             seen: FxHashMap::default(),
+            scratch: Vec::new(),
+            scratch_peak: 0,
         }
     }
 
@@ -280,6 +286,8 @@ impl<'a> Keys<'a> {
             admission,
             opts: Some(opts),
             seen: FxHashMap::default(),
+            scratch: Vec::new(),
+            scratch_peak: 0,
         }
     }
 
@@ -292,17 +300,28 @@ impl<'a> Keys<'a> {
             admit(160)?;
         }
         let key: Vec<u8> = match (id.tag(), self.admission, self.opts) {
-            (Tag::Vocab, Some(admit), _) => g
-                .vocab
-                .get_with_checked(
-                    id.payload(),
-                    |scratch| admit(scratch as u64),
-                    |key| {
-                        admit(key.len() as u64 * 2)?;
-                        Ok::<_, Error>(key.to_vec())
-                    },
-                )?
-                .ok_or_else(|| dangling(id))??,
+            (Tag::Vocab, Some(admit), _) => {
+                let mut old = self.scratch.capacity();
+                g.vocab
+                    .get_with_checked_in(
+                        id.payload(),
+                        &mut self.scratch,
+                        |new| {
+                            let peak = old.checked_add(new).ok_or_else(memory_overflow)?;
+                            if peak > self.scratch_peak {
+                                admit((peak - self.scratch_peak) as u64)?;
+                                self.scratch_peak = peak;
+                            }
+                            old = new;
+                            Ok::<_, Error>(())
+                        },
+                        |key| {
+                            admit(key.len() as u64 * 2)?;
+                            Ok::<_, Error>(key.to_vec())
+                        },
+                    )?
+                    .ok_or_else(|| dangling(id))??
+            }
             (Tag::Delta, Some(admit), Some(opts)) => {
                 let control = DiffCursorControl::new(opts, None, &|_| {});
                 g.dvocab.with_control(&control, 0, |v| {

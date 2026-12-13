@@ -43,8 +43,8 @@
 //! against the new head and the merge runs again, outside the lock, a bounded number of
 //! times, and the last attempt runs under the lock so the load always finishes.
 //!
-//! The stage holds the encoded quads in memory, 32 bytes each plus their new terms,
-//! so it is used only for sources that can be read again (bytes and files) whose
+//! The stage bounds its row and merge buffers together against the build plan.
+//! It is used only for sources that can be read again (bytes and files) whose
 //! estimated size is at most [`STAGE_MAX_QUADS`] quads. A source that turns out larger
 //! stops the stage, and the load runs the unstaged path from the start. Streams, dry
 //! runs, graph-restricted writes, managed graph fences, private memory accounting, linked
@@ -318,6 +318,8 @@ const OFF_LOCK_ATTEMPTS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static STAGE_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
     /// A smaller [`STAGE_MAX_QUADS`] for this thread's loads.
     pub(super) static STAGE_MAX_FOR_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
@@ -348,6 +350,23 @@ fn stage_max() -> usize {
         return n;
     }
     STAGE_MAX_QUADS
+}
+
+/// At the merge peak, the staged and fresh rows coexist with one permutation
+/// of the fresh keys and the output of merging it with the head's inserts.
+/// This also covers growing the row vector and keeping two stages on rebase.
+fn stage_row_limit(head: &Snapshot) -> usize {
+    #[cfg(test)]
+    let allowance = STAGE_BYTES_FOR_TEST
+        .get()
+        .unwrap_or_else(crate::builder::staged_load_bytes);
+    #[cfg(not(test))]
+    let allowance = crate::builder::staged_load_bytes();
+    let old_keys = head.delta.ins[Perm::Spo.index()]
+        .len()
+        .saturating_mul(size_of::<Key>());
+    let per_row = 2 * size_of::<[Id; 4]>() + 2 * size_of::<Key>();
+    stage_max().min(allowance.saturating_sub(old_keys) / per_row)
 }
 
 /// Encodes parsed quads against a private fork of a generation's vocabulary, as
@@ -553,7 +572,7 @@ impl Stage {
         let mut fresh: Vec<[Id; 4]> = Vec::with_capacity(self.rows.len());
         let mut undeleted = 0u64;
         for (i, q) in self.rows.iter().enumerate() {
-            if i % 65_536 == 65_535 {
+            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
                 check()?;
             }
             let k = Perm::Spo.to_key(q);
@@ -579,7 +598,10 @@ impl Stage {
         fresh.dedup();
         let added = fresh.len() as u64;
         if fresh.len() < 4096 {
-            for q in &fresh {
+            for (i, q) in fresh.iter().enumerate() {
+                if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
+                    check()?;
+                }
                 apply(fork, &mut delta, q, true, false);
             }
             return Ok((delta, added + undeleted));
@@ -591,12 +613,19 @@ impl Stage {
             Vec::with_capacity(fresh.len() + delta.ins[spo].len());
         for perm in Perm::ALL {
             check()?;
-            let mut new: Vec<crate::index::Key> = fresh.iter().map(|q| perm.to_key(q)).collect();
+            let mut new = Vec::with_capacity(fresh.len());
+            for chunk in fresh.chunks(INTERRUPT_EVERY as usize) {
+                check()?;
+                new.extend(chunk.iter().map(|q| perm.to_key(q)));
+            }
             new.sort_unstable();
             keys.clear();
             let mut old = delta.ins[perm.index()].iter().peekable();
             let mut new = new.into_iter().peekable();
             loop {
+                if keys.len().is_multiple_of(INTERRUPT_EVERY as usize) {
+                    check()?;
+                }
                 match (old.peek(), new.peek()) {
                     (Some(a), Some(b)) if *a < b => keys.push(*old.next().expect("peeked")),
                     (Some(_), Some(_)) | (None, Some(_)) => keys.push(new.next().expect("peeked")),
@@ -608,7 +637,10 @@ impl Stage {
             delta.ins[perm.index()] = set;
         }
         drop(keys);
-        for q in &fresh {
+        for (i, q) in fresh.iter().enumerate() {
+            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
+                check()?;
+            }
             if let Some((hs, ho)) =
                 fork.is_rdf_reifies_triple_with(q[1], q[2], &crate::budgeted::Unlimited, 0)?
             {
@@ -632,7 +664,12 @@ impl Stage {
         commit: CommitInfo,
         next_bnode: u64,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<Stage> {
+    ) -> Result<Option<Stage>> {
+        // A concurrent commit can grow the existing side of the key merge.
+        // Fall back before forking the new head or copying the staged rows.
+        if self.rows.len() > stage_row_limit(&head) {
+            return Ok(None);
+        }
         let view = self.view(store, Delta::default());
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut labels = std::collections::HashMap::new();
@@ -643,7 +680,7 @@ impl Stage {
                 .ok_or_else(|| Error::Corrupt(format!("dangling staged id {id:?}")))
         };
         for (i, q) in self.rows.iter().enumerate() {
-            if i % 65_536 == 65_535 {
+            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
                 check()?;
             }
             let mut out = [Id::UNDEF; 4];
@@ -673,7 +710,7 @@ impl Stage {
             stage.rows.push(out);
         }
         stage.end_bnode = enc.next_bnode;
-        Ok(stage)
+        Ok(Some(stage))
     }
 }
 
@@ -781,7 +818,10 @@ impl Store {
         (head, commit, next_bnode): (Arc<Snapshot>, CommitInfo, u64),
         o: &crate::guard::WriteOptions,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
-        let max = stage_max();
+        let max = stage_row_limit(&head);
+        if max == 0 {
+            return Ok(None);
+        }
         let (mut stage, mut enc) = Stage::on(head, commit, next_bnode);
         let mut prefixes = BTreeMap::new();
         let mut quads = 0u64;
@@ -793,12 +833,18 @@ impl Store {
             let res = crate::io::parse_source_into(s, |q| {
                 let step = (|| -> Result<()> {
                     quads += 1;
-                    if quads % 65_536 == 1 {
+                    if quads % INTERRUPT_EVERY == 1 {
                         o.check()?;
                     }
                     if stage.rows.len() >= max {
                         over = true;
                         return Err(Error::Cancelled);
+                    }
+                    // Vec's default growth could round past a non-power-of-two limit.
+                    let len = stage.rows.len();
+                    if len == stage.rows.capacity() {
+                        let next = (len * 2).max(4).min(max);
+                        stage.rows.reserve_exact(next - len);
                     }
                     stage.rows.push(enc.encode_quad(&q, &mut labels)?);
                     Ok(())
@@ -865,9 +911,13 @@ impl Store {
                 }
                 let current = self.snapshot();
                 if !stage.holds(&w, &current) {
-                    stage = stage
+                    let Some(rebased) = stage
                         .rebase(self, current, w.head, w.next_bnode, &check)
-                        .map_err(SparqlLoadError::Store)?;
+                        .map_err(SparqlLoadError::Store)?
+                    else {
+                        return Ok(None);
+                    };
+                    stage = rebased;
                 }
                 Some(w)
             } else {
@@ -902,9 +952,13 @@ impl Store {
                 debug_assert!(!held, "the head cannot move while the lock is held");
                 let (commit, next_bnode) = (w.head, w.next_bnode);
                 drop(w);
-                stage = stage
+                let Some(rebased) = stage
                     .rebase(self, current, commit, next_bnode, &check)
-                    .map_err(SparqlLoadError::Store)?;
+                    .map_err(SparqlLoadError::Store)?
+                else {
+                    return Ok(None);
+                };
+                stage = rebased;
                 continue;
             }
             #[cfg(test)]

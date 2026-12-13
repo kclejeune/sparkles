@@ -220,6 +220,108 @@ fn bulk_history_record_budget_charges_shared_terms_once_and_keeps_live_credit() 
 }
 
 #[test]
+fn bulk_limits_reuse_history_scratch_for_long_prefix_lookups() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    // Looking up each short literal in this block also decodes the shared prefix.
+    let prefix = "a".repeat(512 << 10);
+    let mut body = format!("<urn:s> <urn:p> \"{prefix}1\" .\n<urn:s> <urn:p> \"{prefix}2\" .\n");
+    for i in 0..14 {
+        body.push_str(&format!("<urn:s> <urn:p> \"z{i}\" .\n"));
+    }
+    let before = store.snapshot();
+    let source = history_source(&body);
+    assert_eq!(
+        with_change_bytes(8 << 20, || store.load(&[source])).unwrap(),
+        16
+    );
+    // Exercise the state comparison directly as well, since a live load can
+    // also recover the same changes from its source tap.
+    assert_eq!(
+        state_change_keys(&before, &store.snapshot(), 16, 8 << 20)
+            .unwrap()
+            .len(),
+        16
+    );
+    store.flush_change_log().unwrap();
+    let history = store.history_changes(&HistoryQuery::default()).unwrap();
+    assert!(history.unrecorded.is_empty());
+    assert_eq!(history.changes.len(), 16);
+}
+
+#[test]
+fn bulk_limits_stage_admits_all_concurrent_row_buffers() {
+    let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    });
+    store
+        .load(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    let peak = 4096 * (2 * size_of::<[Id; 4]>() + 2 * size_of::<crate::index::Key>());
+    for (allowance, staged) in [(peak - 1, false), (peak, true)] {
+        let mut body = String::new();
+        for i in 0..4096 {
+            body.push_str(&format!("<urn:s{allowance}-{i}> <urn:p> <urn:o> .\n"));
+        }
+        staged_load::LAST_STAGED_FOR_TEST.with(|last| last.borrow_mut().take());
+        staged_load::STAGE_BYTES_FOR_TEST.with(|limit| limit.set(Some(allowance)));
+        let result = store.load_counted_with(
+            &[history_source(&body)],
+            CommitKind::Load,
+            &Default::default(),
+        );
+        staged_load::STAGE_BYTES_FOR_TEST.with(|limit| limit.set(None));
+        let (parsed, receipt) = result.unwrap();
+        assert_eq!((parsed, receipt.commit.inserted), (4096, 4096));
+        assert_eq!(
+            staged_load::LAST_STAGED_FOR_TEST.with(|last| last.borrow_mut().take().is_some()),
+            staged
+        );
+    }
+    assert_eq!(store.snapshot().len(), 8193);
+}
+
+#[test]
+fn bulk_limits_stage_rechecks_merge_space_after_a_concurrent_insert() {
+    let store = Arc::new(Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    }));
+    store
+        .load(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    let writer = store.clone();
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {
+        *f.borrow_mut() = Some(Box::new(move |attempt| {
+            assert_eq!(
+                attempt, 0,
+                "the larger merge should use the bounded builder"
+            );
+            crate::sparql::update::update(
+                &writer,
+                "INSERT DATA { <urn:writer> <urn:p> <urn:o> }",
+                &Default::default(),
+            )
+            .unwrap();
+        }));
+    });
+    let mut body = String::new();
+    for i in 0..4096 {
+        body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o> .\n"));
+    }
+    let peak = 4096 * (2 * size_of::<[Id; 4]>() + 2 * size_of::<crate::index::Key>());
+    staged_load::STAGE_BYTES_FOR_TEST.with(|limit| limit.set(Some(peak)));
+    let result = store.load(&[history_source(&body)]);
+    staged_load::STAGE_BYTES_FOR_TEST.with(|limit| limit.set(None));
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| f.borrow_mut().take());
+    assert_eq!(result.unwrap(), 4096);
+    assert_eq!(store.snapshot().len(), 4098);
+}
+
+#[test]
 fn bulk_history_byte_refusal_keeps_published_data_and_no_partial_detail() {
     for persistent in [false, true] {
         let dir = tempfile::tempdir().unwrap();

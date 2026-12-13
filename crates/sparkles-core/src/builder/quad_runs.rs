@@ -450,7 +450,7 @@ impl SortedQuadSpooler {
         let mut since_check = 0usize;
         for &q in quads {
             since_check += 1;
-            if since_check >= 16_384 {
+            if since_check >= super::INTERRUPT_EVERY as usize {
                 since_check = 0;
                 check()?;
             }
@@ -479,7 +479,7 @@ impl SortedQuadSpooler {
         let mut since_check = 0usize;
         for q in iter {
             since_check += 1;
-            if since_check >= 16_384 {
+            if since_check >= super::INTERRUPT_EVERY as usize {
                 since_check = 0;
                 check()?;
             }
@@ -712,7 +712,7 @@ impl SortedQuadSpooler {
             let mut since_check = 0usize;
             while let Some(k) = merge.next_key()? {
                 since_check += 1;
-                if since_check >= 16_384 {
+                if since_check >= super::INTERRUPT_EVERY as usize {
                     since_check = 0;
                     check()?;
                 }
@@ -1398,8 +1398,8 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let g = Id::from_i64(11).unwrap();
         let calls = AtomicUsize::new(0);
-        // Allow the first two pre-spill checks (batch 1 and batch 2) and cancel on the
-        // third check, which is polled inside `compact_full_levels` during compaction.
+        // Each batch is shorter than the polling interval. The merge of the two
+        // crosses it, so the third check follows the two pre-spill checks.
         let check = || {
             let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
             if n >= 3 {
@@ -1410,12 +1410,12 @@ mod tests {
         };
 
         let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
-            max_run_quads: 9_000,
+            max_run_quads: 17,
             max_merge_fan_in: 2,
             temp_dir: Some(parent.path().to_path_buf()),
             ..Default::default()
         });
-        let first_batch: Vec<[Id; 4]> = (0..9_000i64)
+        let first_batch: Vec<[Id; 4]> = (0..17i64)
             .map(|i| {
                 [
                     Id::from_i64(i).unwrap(),
@@ -1429,7 +1429,7 @@ mod tests {
         assert_eq!(spooler.spilled_runs(), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
-        let second_batch: Vec<[Id; 4]> = (9_000..18_000i64)
+        let second_batch: Vec<[Id; 4]> = (17..34i64)
             .map(|i| {
                 [
                     Id::from_i64(i).unwrap(),

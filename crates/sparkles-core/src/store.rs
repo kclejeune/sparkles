@@ -196,7 +196,7 @@ pub use partial::PartialMode;
 pub use patch_apply::{PatchOptions, PatchOutcome, parse_commit_iri};
 pub use quota::{QUOTA_FILE, QuotaSource, QuotaStatus};
 
-use crate::builder::{BuildOptions, Builder, IndexMeta, Slot, Stats};
+use crate::builder::{BuildOptions, Builder, INTERRUPT_EVERY, IndexMeta, Slot, Stats};
 use crate::codec::{Codec, Level};
 use crate::commit::{
     self, Catalog, CommitInfo, CommitKind, CommitPage, CommitRange, ForkedFrom, Receipt,
@@ -3312,7 +3312,7 @@ impl Snapshot {
         let mut visit_old = |key: Key, in_snapshot: bool| -> Result<()> {
             old_scanned += 1;
             since_check += 1;
-            if since_check >= 16_384 {
+            if since_check >= INTERRUPT_EVERY as usize {
                 since_check = 0;
                 check()?;
             }
@@ -3320,7 +3320,7 @@ impl Snapshot {
                 && nk <= key
             {
                 since_check += 1;
-                if since_check >= 16_384 {
+                if since_check >= INTERRUPT_EVERY as usize {
                     since_check = 0;
                     check()?;
                 }
@@ -3365,7 +3365,7 @@ impl Snapshot {
             while new_iter.next().transpose()?.is_some() {
                 new_seen += 1;
                 since_check += 1;
-                if since_check >= 16_384 {
+                if since_check >= INTERRUPT_EVERY as usize {
                     since_check = 0;
                     check()?;
                 }
@@ -3493,7 +3493,7 @@ fn count_runs_checked(runs: &SortedQuadRuns, check: &impl Fn() -> Result<()>) ->
         let _ = k?;
         n += 1;
         since_check += 1;
-        if since_check >= 16_384 {
+        if since_check >= INTERRUPT_EVERY as usize {
             since_check = 0;
             check()?;
         }
@@ -3554,7 +3554,7 @@ fn diff_staged_runs_checked(
     let mut since_check = 0usize;
     loop {
         since_check += 1;
-        if since_check >= 16_384 {
+        if since_check >= INTERRUPT_EVERY as usize {
             since_check = 0;
             check()?;
         }
@@ -10283,7 +10283,7 @@ impl Store {
                         |chunk| {
                             let mut push_dropped = |k: &Key| -> Result<bool> {
                                 since_check += 1;
-                                if since_check >= 16_384 {
+                                if since_check >= INTERRUPT_EVERY as usize {
                                     since_check = 0;
                                     o.check()?;
                                 }
@@ -11455,7 +11455,7 @@ fn write_snapshot_with_runs(
         #[cfg(test)]
         tests::SNAPSHOT_ROWS_READ.with(|n| n.set(n.get() + 1));
         since_check += 1;
-        if since_check >= 16_384 {
+        if since_check >= INTERRUPT_EVERY as usize {
             since_check = 0;
             poll()?;
         }
@@ -11484,7 +11484,7 @@ fn write_snapshot_with_runs(
     }
     for q in extra {
         since_check += 1;
-        if since_check >= 16_384 {
+        if since_check >= INTERRUPT_EVERY as usize {
             since_check = 0;
             poll()?;
         }
@@ -11495,7 +11495,7 @@ fn write_snapshot_with_runs(
         let mut run_count = 0u64;
         for q in runs.iter()? {
             since_check += 1;
-            if since_check >= 16_384 {
+            if since_check >= INTERRUPT_EVERY as usize {
                 since_check = 0;
                 poll()?;
             }
@@ -13050,16 +13050,21 @@ impl WriteTxn<'_> {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
         let already_dropped = self.bulk_drop_set.contains(&graph);
-        let prev_bulk_runs = if self.bulk.iter().any(|q| q[3] == graph) {
-            let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
-            spooler.extend_quads_checked(
-                self.bulk.iter().copied().filter(|q| q[3] == graph),
-                || self.opts.check(),
-            )?;
-            Some(spooler.finish_checked(|| self.opts.check())?)
-        } else {
-            None
-        };
+        // Poll even when the entire append buffer belongs to other graphs.
+        let mut spooler = None;
+        for (i, q) in self.bulk.iter().enumerate() {
+            if (i + 1).is_multiple_of(INTERRUPT_EVERY as usize) {
+                self.opts.check()?;
+            }
+            if q[3] == graph {
+                spooler
+                    .get_or_insert_with(|| SortedQuadSpooler::new(QuadRunOptions::default()))
+                    .push_checked(*q, || self.opts.check())?;
+            }
+        }
+        let prev_bulk_runs = spooler
+            .map(|s| s.finish_checked(|| self.opts.check()))
+            .transpose()?;
         let (diff, wal_edits) = if already_dropped {
             let prev_runs = self
                 .bulk_runs
@@ -13185,7 +13190,7 @@ impl WriteTxn<'_> {
             let mut since_check = 0usize;
             for q in runs.iter()? {
                 since_check += 1;
-                if since_check >= 16_384 {
+                if since_check >= INTERRUPT_EVERY as usize {
                     since_check = 0;
                     opts.check()?;
                 }
@@ -13209,7 +13214,7 @@ impl WriteTxn<'_> {
                         Chunk::Block(b, s, e) => {
                             for i in s..e {
                                 since_check += 1;
-                                if since_check >= 16_384 {
+                                if since_check >= INTERRUPT_EVERY as usize {
                                     since_check = 0;
                                     opts.check()?;
                                 }
@@ -13219,7 +13224,7 @@ impl WriteTxn<'_> {
                         }
                         Chunk::Row(k) => {
                             since_check += 1;
-                            if since_check >= 16_384 {
+                            if since_check >= INTERRUPT_EVERY as usize {
                                 since_check = 0;
                                 opts.check()?;
                             }
@@ -13241,7 +13246,7 @@ impl WriteTxn<'_> {
             |chunk| {
                 let mut apply_old = |old_k: Key| -> Result<()> {
                     since_check += 1;
-                    if since_check >= 16_384 {
+                    if since_check >= INTERRUPT_EVERY as usize {
                         since_check = 0;
                         opts.check()?;
                     }
@@ -13249,7 +13254,7 @@ impl WriteTxn<'_> {
                     while let Some(nk) = next_new {
                         if nk < old_k {
                             since_check += 1;
-                            if since_check >= 16_384 {
+                            if since_check >= INTERRUPT_EVERY as usize {
                                 since_check = 0;
                                 opts.check()?;
                             }
@@ -13283,7 +13288,7 @@ impl WriteTxn<'_> {
         )?;
         while let Some(nk) = next_new {
             since_check += 1;
-            if since_check >= 16_384 {
+            if since_check >= INTERRUPT_EVERY as usize {
                 since_check = 0;
                 opts.check()?;
             }
@@ -16473,6 +16478,26 @@ mod tests {
 
     /// Per-quad edits of a graph staged for bulk replacement cost a lookup each, and
     /// give the answers of a scan of the staged quads, repeats included.
+    #[test]
+    fn bulk_limits_replacement_polls_within_32_merge_steps() {
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
+        for i in 0..32 {
+            spooler
+                .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                .unwrap();
+        }
+        let runs = spooler.finish().unwrap();
+        let started = std::cell::Cell::new(false);
+        let result = diff_staged_runs_checked(None, Some(&runs), &runs, || {
+            if started.replace(true) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
     #[test]
     fn edits_of_a_graph_staged_for_bulk_replacement_use_an_index() {
         let store = Store::in_memory(StoreOptions {

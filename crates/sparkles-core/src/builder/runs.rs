@@ -878,6 +878,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bulk_limits_compaction_polls_inside_a_merge_group() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for i in 0..3 {
+            let path = dir.path().join(format!("run-{i}"));
+            let rows: Vec<Key> = (0..17).map(|j| [j * 3 + i; 4]).collect();
+            write_run(&path, &rows, 1).unwrap();
+            files.push(TempPath::try_from_path(path).unwrap());
+        }
+        let calls = AtomicUsize::new(0);
+        let interrupt: super::super::InterruptFn = Arc::new(move || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        });
+        assert!(matches!(
+            compact(&mut files, 2, Some(&interrupt)),
+            Err(Error::Cancelled)
+        ));
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
     fn compact_removes_replacements_on_cancellation_error_and_unwind() {
         use std::sync::{
             Arc,

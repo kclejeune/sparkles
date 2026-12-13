@@ -446,7 +446,7 @@ pub type MessageFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type InterruptFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// Quads an encoder takes between two [`InterruptFn`] calls.
-pub const INTERRUPT_EVERY: u64 = 65_536;
+pub const INTERRUPT_EVERY: u64 = 32;
 
 pub enum Slot<'a> {
     Id(Id),
@@ -457,6 +457,12 @@ pub enum Slot<'a> {
 /// where a reference builder need not exist. No headroom means no detail.
 pub(crate) fn change_log_bytes() -> usize {
     BuildPlan::new(&mut BuildOptions::default()).map_or(0, BuildPlan::change_tap_bytes)
+}
+
+/// Bound the simultaneous row and key buffers of an incremental merge by
+/// the same share as the reference build's in-memory sort.
+pub(crate) fn staged_load_bytes() -> usize {
+    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(768))
 }
 
 impl Builder {
@@ -1033,6 +1039,7 @@ impl Builder {
             .try_for_each(|(group, parts)| -> Result<()> {
                 let mut block = Vec::new();
                 let mut decoder = codec::BlockDecoder::new()?;
+                let mut since_check = 0;
                 for (b, out) in group.iter().zip(parts) {
                     let qp = self.tmp.path().join(format!("b{}.q", b.id));
                     let bad = || Error::Corrupt(format!("batch file {}", qp.display()));
@@ -1049,6 +1056,11 @@ impl Builder {
                     while r.next_block_into_with_decoder(&mut block, &mut decoder)? {
                         let dst = out.get_mut(at..at + block.len()).ok_or_else(bad)?;
                         for (q, k) in dst.iter_mut().zip(&block) {
+                            since_check += 1;
+                            if since_check == INTERRUPT_EVERY {
+                                self.interrupted()?;
+                                since_check = 0;
+                            }
                             for (v, &x) in q.iter_mut().zip(k) {
                                 *v = if Id(x).tag() == Tag::Local {
                                     let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
@@ -1316,7 +1328,14 @@ impl Builder {
                 }
                 Ok(())
             };
+            let mut since_check = 0;
             let fed = feed(&mut |k| {
+                // Count inputs, including duplicates that never fill a batch.
+                since_check += 1;
+                if since_check == INTERRUPT_EVERY {
+                    self.interrupted()?;
+                    since_check = 0;
+                }
                 if last == Some(k) {
                     return Ok(());
                 }
@@ -1656,12 +1675,23 @@ impl Encoder<'_> {
     // Prepare the entire object before assigning any local ids. Composite
     // term serializers use infallible callbacks, so surface a failed lookup
     // before interning the result.
-    fn object(&mut self, t: &Term) -> Result<Option<u64>> {
+    fn object(&mut self, t: &Term, other_bytes: usize) -> Result<Option<u64>> {
         self.keybuf.clear();
         let (scope, next) = (&self.scope, &self.b.next_bnode);
+        let limit = self.b.memory.key_bytes;
+        let checked_len = |term: &Term| {
+            let len = id::term_key_len(term.as_ref())
+                .ok_or_else(|| memory::exceeded(limit, usize::MAX))?;
+            let total = other_bytes.saturating_add(len);
+            if total > limit {
+                return Err(memory::exceeded(limit, total));
+            }
+            Ok(len)
+        };
         match t {
             Term::BlankNode(b) => return Ok(Some(Id::bnode(scope.get(b.as_str(), next)?).0)),
             Term::NamedNode(n) => {
+                self.keybuf.reserve_exact(checked_len(t)?);
                 self.keybuf.push(b'<');
                 self.keybuf.extend_from_slice(n.as_str().as_bytes());
             }
@@ -1669,9 +1699,13 @@ impl Encoder<'_> {
                 if let Some(id) = id::inline_literal(l.value(), l.datatype().as_str()) {
                     return Ok(Some(id.0));
                 }
+                self.keybuf.reserve_exact(checked_len(t)?);
                 id::write_literal_key(l, &mut self.keybuf);
             }
             Term::Literal(_) | Term::Triple(_) => {
+                // Reject oversized input before relabeling. A rewritten blank
+                // node label can also make the serialized term longer.
+                let len = checked_len(t)?;
                 let mut error = None;
                 let mut lookup = |label: &str| {
                     if error.is_some() {
@@ -1683,6 +1717,11 @@ impl Encoder<'_> {
                     })
                 };
                 let relabeled = cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
+                let len = match &relabeled {
+                    Some(term) => checked_len(term)?,
+                    None => len,
+                };
+                self.keybuf.reserve_exact(len);
                 id::write_term_key_with(
                     relabeled.as_ref().unwrap_or(t),
                     &mut self.keybuf,
@@ -1766,7 +1805,11 @@ impl Encoder<'_> {
                 ));
             }
         };
-        let object = self.object(&q.object)?;
+        // Count the graph now, preserving subject/object/graph blank node order.
+        if let GraphName::NamedNode(n) = &q.graph_name {
+            bytes += n.as_str().len() + 1;
+        }
+        let object = self.object(&q.object, bytes)?;
         let graph = match &q.graph_name {
             GraphName::DefaultGraph => Resource::Encoded(Id::DEFAULT_GRAPH.0),
             GraphName::NamedNode(n) => {
@@ -1775,7 +1818,6 @@ impl Encoder<'_> {
                 {
                     return Err(crate::managed::protected(n.as_str()));
                 }
-                bytes += n.as_str().len() + 1;
                 Resource::Iri(n.as_str())
             }
             GraphName::BlankNode(b) => {
@@ -2139,7 +2181,7 @@ impl StatsCollector {
             }
         }
         self.prev = Some(*k);
-        if self.run_count.is_multiple_of(INTERRUPT_EVERY) {
+        if self.run_count.is_multiple_of(65_536) {
             self.charge()?;
         }
         Ok(())
@@ -2426,6 +2468,93 @@ mod tests {
         let mut default_only = QuadBuf::default();
         default_only.push(quads[0]);
         assert!(!default_only.named_graphs());
+    }
+
+    #[test]
+    fn bulk_limits_reject_object_before_growing_encoder_scratch() {
+        for turtle in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = BuildOptions::default();
+            let mut plan = BuildPlan::for_capacity(&mut opts, None).unwrap();
+            plan.key_bytes = 256;
+            let b = Builder::with_plan(dir.path(), opts, plan).unwrap();
+            let value = "x".repeat(4096);
+            if turtle {
+                let src = Source::from_bytes(
+                    format!("<urn:s> <urn:p> \"{value}\" .").into_bytes(),
+                    RdfFormat::Turtle,
+                    None,
+                );
+                assert!(matches!(b.add_source(&src), Err(Error::BudgetExceeded(_))));
+            } else {
+                let q = Quad::new(
+                    oxrdf::NamedNode::new("urn:s").unwrap(),
+                    oxrdf::NamedNode::new("urn:p").unwrap(),
+                    oxrdf::Literal::new_simple_literal(value),
+                    GraphName::DefaultGraph,
+                );
+                let mut enc = b.encoder(b.new_scope());
+                let before = enc.keybuf.capacity();
+                assert!(matches!(enc.push_quad(&q), Err(Error::BudgetExceeded(_))));
+                assert_eq!(enc.keybuf.capacity(), before);
+                assert_eq!(enc.keys.len(), 0);
+            }
+            assert!(b.finish().is_err());
+            assert!(!dir.path().join("meta.json").exists());
+        }
+    }
+
+    #[test]
+    fn bulk_limits_encoder_polls_within_32_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Builder::new(dir.path(), BuildOptions::default())
+            .unwrap()
+            .with_interrupt(Arc::new(|| Err(Error::Cancelled)));
+        let mut enc = b.encoder(b.new_scope());
+        let result = (0..32).try_for_each(|_| {
+            enc.push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Key(b"<urn:o"),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+    }
+
+    #[test]
+    fn bulk_limits_remap_polls_before_unlinking_a_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+        let batch = b.tmp.path().join("b0.q");
+        let merged = Arc::new(AtomicBool::new(false));
+        let ready = merged.clone();
+        let b = b
+            .with_progress(Arc::new(move |phase| {
+                if phase.starts_with("vocabulary:") {
+                    ready.store(true, Ordering::Relaxed);
+                }
+            }))
+            .with_interrupt(Arc::new(move || {
+                if merged.load(Ordering::Relaxed) && batch.exists() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            }));
+        let mut enc = b.encoder(b.new_scope());
+        for i in 0..32 {
+            enc.push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::bnode(i)),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+        }
+        enc.flush().unwrap();
+        drop(enc);
+        assert!(matches!(b.finish(), Err(Error::Cancelled)));
+        assert!(!dir.path().join("meta.json").exists());
     }
 
     #[test]
