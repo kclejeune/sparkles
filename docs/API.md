@@ -10461,13 +10461,14 @@ The design is in [F17](specs/F17-query-time-reasoning.md), and its
 
 `reasoning=demand` derives, as the query runs, the facts its patterns need from the
 rules of a profile, and the query does not read the inferred graph. A materialization is
-not needed. The rules are those of `rdfs`, `rdfs-simple` or `owl-rl`, chosen with
-`reasoningProfile`, or the profile of the dataset's last materialization when the request
-names none. `owl-ql` rewrites the query instead ([OWL 2 QL rewriting](#owl-2-ql-rewriting)).
+not needed. The request's `reasoningProfile` overrides the dataset's query-time
+setting. If neither specifies a profile, Sparkles uses the selector recorded by the
+last materialization. An inherited `auto` selects again for the current snapshot.
+The `owl-ql` profile [rewrites the query](#owl-2-ql-rewriting).
 `reasoningProfile=auto` inspects the caller's visible schema over the input graphs and
 selects `rdfs-simple`, `rdfs`, `owl-rl` or `owl-ql`, preferring a fresh `owl-rl`
 materialization under `reasoning=auto` when the schema fits both OWL 2 QL and OWL 2 RL.
-For Jena rules, demand reasoning uses the last materialization’s rules. Backward
+Configured Jena rules and inputs take precedence over recorded defaults. Backward
 rules (`head <- body`), which materialization skips, answer this way.
 
 ```sh
@@ -10707,9 +10708,9 @@ Every member is optional. Without `default`, queries read the materialized infer
 before. HTTP queries and `sparkles query` follow `default`, and library callers apply it
 with `Dataset::inference_view(Dataset::default_reasoning_mode())`, since
 `Dataset::query` reads the materialized inferences. `profile` accepts `auto`, `rdfs`,
-`rdfs-simple`, `owl-rl`, `owl-ql` or `rules`, and an optional `requestedProfile` must
-match `profile` when both are sent. Without `profile`, derivation uses the profile, rules
-and inputs of the last materialization, so `auto` compares like with like. `profile: "auto"`
+`rdfs-simple`, `owl-rl`, `owl-ql` or `rules`, and `requestedProfile` can select the profile on
+its own. Both fields must agree when supplied together. If both are absent, the
+selector from the last materialization applies. The `auto` selector
 routes each query snapshot across `rdfs-simple`, `rdfs`, `owl-rl` and `owl-ql` from the
 caller's visible schema. `profile: "rules"` takes the Jena
 rule text in `rules`. `budget.maxDerived` applies when a query names no `maxDerived`,
