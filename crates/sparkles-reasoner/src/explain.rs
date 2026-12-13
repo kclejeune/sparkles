@@ -12,14 +12,13 @@
 //! The search walks backward from the triple a level at a time. Each level enumerates, for
 //! the facts it reached, the rule instances whose head is the fact and whose premises are
 //! among the facts read, with the same backward plans as the incremental search. After
-//! each level it works out, for every fact reached, the smallest depth at which it is
-//! supported: an asserted fact has depth 0, and a fact has depth `d + 1` when one of its
-//! instances has premises of depth `d` or less. A fact that only facts depending on it
-//! support never gets a depth, so every tree the search returns is well founded, whatever
-//! order incremental runs or a semi-naive evaluation left the rows in. The search stops at
-//! the first level where the triple has a depth, and the depths of the facts it reached
-//! then describe a tree of the smallest depth. Each instance keeps its bindings, so a node
-//! names the values its rule bound and the builtins it passed.
+//! each level it propagates support through newly reached instances. The root
+//! never supports its own premises. The first level that supports the root
+//! determines its minimum depth. One final breadth-first pass over the same
+//! incidence lists selects minimum-depth instances, including any shorter
+//! proofs discovered during the search for alternatives. Each instance keeps
+//! its bindings, so a node names the values its rule bound and the builtins
+//! it passed.
 //!
 //! The leaves are the facts of the input graphs the caller passes, which are the graphs
 //! the caller can read, in the snapshot of the caller's view, and for a why-not answer the
@@ -36,7 +35,7 @@ use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings};
 use crate::engine::{self, CRule, Eval, Mode, RuleInfo, Slot, Step};
 use crate::facts::Base;
 use crate::graph::{Graph, Triple};
-use crate::incremental::{Plans, bind_head};
+use crate::incremental::{Plans, bind_head, insert_set_charged, push_charged};
 use crate::query::QueryReasoner;
 use crate::terms::Terms;
 use crate::{Extras, Profile};
@@ -150,8 +149,39 @@ struct Inst {
 
 const NONE: u32 = u32::MAX;
 
-/// Per fact, its depth and the instance that gives it, and the root's top instances.
-type RootTops = (Vec<u32>, Vec<u32>, Vec<u32>);
+/// A fact gains support once. The agenda never propagates the root, so a
+/// cyclic alternative cannot use the answer as its own evidence. Fact zero
+/// is the root throughout both the prefix and the unrestricted search.
+struct Settlement {
+    users: Vec<Vec<u32>>,
+    open: Vec<u32>,
+    agenda: Vec<u32>,
+    held: Held,
+}
+
+impl Settlement {
+    fn new(budget: &Arc<Budget>) -> Self {
+        Self {
+            users: Vec::new(),
+            open: Vec::new(),
+            agenda: Vec::new(),
+            held: Held::new(budget),
+        }
+    }
+
+    fn enqueue(&mut self, f: u32) -> Result<(), Stop> {
+        if f != 0 {
+            push_charged(&mut self.agenda, f, &mut self.held)?;
+        }
+        Ok(())
+    }
+}
+
+impl From<BudgetFailure> for Stop {
+    fn from(error: BudgetFailure) -> Self {
+        Self::Error(error.into())
+    }
+}
 
 /// What a leaf of a tree is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,8 +234,7 @@ struct Search<'a> {
     /// the instance that gives it (`NONE` for a leaf)
     depth: Vec<u32>,
     via: Vec<u32>,
-    /// the bytes of `depth` and `via` charged to the budget
-    kept: usize,
+    settlement: Settlement,
     /// Discovery restarts after a prefix proof, without a fresh search allowance.
     full_schedule: Option<Vec<bool>>,
     _full_schedule_allocation: Option<Held>,
@@ -238,7 +267,7 @@ impl<'a> Search<'a> {
         if let Some(&i) = self.index.get(&t) {
             return Ok((i, false));
         }
-        self.charge(FACT_BYTES + 8 + if self.full_schedule.is_some() { 4 } else { 0 })?;
+        self.charge(FACT_BYTES + if self.full_schedule.is_some() { 4 } else { 0 })?;
         let i = self.facts.len() as u32;
         let leaf = self.asserted(&t);
         self.facts.push(t);
@@ -247,9 +276,10 @@ impl<'a> Search<'a> {
         self.by_head.push(Vec::new());
         // Expansion can be the last work completed before the deadline. Keep these
         // arrays aligned even before settle gives derived premises their proof depths.
-        self.depth.push(if leaf.is_some() { 0 } else { NONE });
-        self.via.push(NONE);
-        self.kept += 8;
+        let held = &mut self.settlement.held;
+        push_charged(&mut self.depth, if leaf.is_some() { 0 } else { NONE }, held)?;
+        push_charged(&mut self.via, NONE, held)?;
+        push_charged(&mut self.settlement.users, Vec::new(), held)?;
         if let Some(scheduled) = &mut self.full_schedule {
             scheduled.push(false);
         }
@@ -275,7 +305,7 @@ impl<'a> Search<'a> {
             .map(Leaf::Graph)
     }
 
-    fn check_time(&self) -> Result<(), Stop> {
+    fn check_cancel(&self) -> Result<(), Stop> {
         if self
             .opts
             .cancel
@@ -284,6 +314,11 @@ impl<'a> Search<'a> {
         {
             return Err(Stop::Error(sparkles_core::Error::Cancelled.into()));
         }
+        Ok(())
+    }
+
+    fn check_time(&self) -> Result<(), Stop> {
+        self.check_cancel()?;
         if self.opts.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(Stop::Budget(
                 "the explanation passed its timeout".to_string(),
@@ -495,121 +530,172 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
-    /// The depth of every fact reached, and the instance that gives it.
+    /// Register only new instances, draining the agenda before inspecting
+    /// the next one. Thus each premise either starts supported or sends
+    /// exactly one notification. No unresolved cycle can initiate a proof.
     fn settle(&mut self) -> Result<(), Stop> {
-        let (depth, via) = self.settle_with(None)?;
-        // the new arrays are charged and the ones they replace given back
-        let bytes = 8 * depth.len();
-        self.charge(bytes)?;
-        self.budget.release(self.kept);
-        self.kept = bytes;
-        self.depth = depth;
-        self.via = via;
+        for i in self.settlement.open.len()..self.insts.len() {
+            if i % 256 == 0 {
+                self.check_cancel()?;
+            }
+            let inst = &self.insts[i];
+            let ps = &self.premises[inst.from as usize..inst.to as usize];
+            let mut open = 0;
+            for (j, &p) in ps.iter().enumerate() {
+                if j % 256 == 255 {
+                    self.check_cancel()?;
+                }
+                push_charged(
+                    &mut self.settlement.users[p as usize],
+                    i as u32,
+                    &mut self.settlement.held,
+                )?;
+                if p == 0 || self.depth[p as usize] == NONE {
+                    open += 1;
+                }
+            }
+            push_charged(&mut self.settlement.open, open, &mut self.settlement.held)?;
+            if open == 0 {
+                self.support(i)?;
+                self.propagate()?;
+            }
+        }
         Ok(())
     }
 
-    /// The depth of every fact reached and the instance that gives it, with `exclude`
-    /// given no depth, so that no derivation of another fact goes through it.
-    fn settle_with(&self, exclude: Option<u32>) -> Result<(Vec<u32>, Vec<u32>), Stop> {
-        let n = self.facts.len();
-        // the depths, the instances, the users of each fact and the open counts
-        let work = n * (4 + 4 + 24) + self.premises.len() * 4 + self.insts.len() * 4;
-        self.charge(work)?;
-        let mut depth = vec![NONE; n];
-        let mut via = vec![NONE; n];
-        let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
-        let mut open: Vec<u32> = Vec::with_capacity(self.insts.len());
-        let mut bucket: Vec<u32> = Vec::new();
-        let mut later: Vec<u32> = Vec::new();
-        for (f, l) in self.leaf.iter().enumerate() {
-            if l.is_some() && exclude != Some(f as u32) {
-                depth[f] = 0;
-                bucket.push(f as u32);
-            }
+    fn support(&mut self, i: usize) -> Result<(), Stop> {
+        let inst = &self.insts[i];
+        let h = inst.head as usize;
+        if self.depth[h] == NONE {
+            self.depth[h] = 1 + self.premises[inst.from as usize..inst.to as usize]
+                .iter()
+                .map(|&p| self.depth[p as usize])
+                .max()
+                .unwrap_or(0);
+            self.via[h] = i as u32;
+            self.settlement.enqueue(inst.head)?;
         }
-        for (i, inst) in self.insts.iter().enumerate() {
-            let ps = &self.premises[inst.from as usize..inst.to as usize];
-            open.push(ps.len() as u32);
-            for &p in ps {
-                users[p as usize].push(i as u32);
-            }
-            let h = inst.head;
-            if ps.is_empty() && depth[h as usize] == NONE && exclude != Some(h) {
-                depth[h as usize] = 1;
-                via[h as usize] = i as u32;
-                later.push(h);
-            }
-        }
-        let mut d = 0u32;
-        while !bucket.is_empty() || !later.is_empty() {
-            for f in std::mem::take(&mut bucket) {
-                for &i in &users[f as usize] {
-                    open[i as usize] -= 1;
-                    if open[i as usize] == 0 {
-                        let h = self.insts[i as usize].head;
-                        if depth[h as usize] == NONE && exclude != Some(h) {
-                            depth[h as usize] = d + 1;
-                            via[h as usize] = i;
-                            later.push(h);
-                        }
-                    }
+        Ok(())
+    }
+
+    fn propagate(&mut self) -> Result<(), Stop> {
+        let mut cursor = 0;
+        while cursor < self.settlement.agenda.len() {
+            let f = self.settlement.agenda[cursor] as usize;
+            cursor += 1;
+            for j in 0..self.settlement.users[f].len() {
+                if j % 256 == 0 {
+                    self.check_cancel()?;
+                }
+                let i = self.settlement.users[f][j] as usize;
+                self.settlement.open[i] -= 1;
+                if self.settlement.open[i] == 0 {
+                    self.support(i)?;
                 }
             }
-            d += 1;
-            bucket = std::mem::take(&mut later)
-                .into_iter()
-                .filter(|&f| depth[f as usize] == d)
-                .collect();
         }
-        // the workspace is given back, and a caller that keeps the depths charges them
-        self.budget.release(work);
-        Ok((depth, via))
+        self.settlement.agenda.clear();
+        Ok(())
     }
 
-    /// The instances of fact `f` whose premises all have a depth in `depth`, each with a
-    /// set of premises of its own (spec F18 §3.1: two trees differ at least at the root's
-    /// rule instance), `first` first and the others by depth, those of a rule not given
-    /// yet before another instance of a rule already given.
-    fn tops(&self, f: u32, depth: &[u32], first: u32) -> Vec<u32> {
-        let mut v: Vec<(u32, u32)> = Vec::new();
-        let mut seen: FxHashSet<(u32, Vec<u32>)> = FxHashSet::default();
-        for &i in &self.by_head[f as usize] {
+    /// Reuse the admitted arrays for a single breadth-first traversal.
+    /// Leaves precede axioms, then ready instances in discovery order,
+    /// preserving the original tie breaking even after a schedule restart.
+    fn minimum_depths(&mut self) -> Result<(), Stop> {
+        self.settle()?;
+        for (f, leaf) in self.leaf.iter().enumerate() {
+            if f % 256 == 0 {
+                self.check_cancel()?;
+            }
+            self.via[f] = NONE;
+            self.depth[f] = if leaf.is_some() {
+                self.settlement.enqueue(f as u32)?;
+                0
+            } else {
+                NONE
+            };
+        }
+        for i in 0..self.insts.len() {
+            if i % 256 == 0 {
+                self.check_cancel()?;
+            }
+            let inst = &self.insts[i];
+            self.settlement.open[i] = inst.to - inst.from;
+            if inst.to == inst.from {
+                self.support(i)?;
+            }
+        }
+        self.propagate()
+    }
+
+    /// Distinct supported root instances (F18 §3.1). Discovery needs only
+    /// a count up to the cutoff. The final pass uses the least-depth proof
+    /// first and gives each rule a turn before repeating a rule.
+    fn tops(&self, cutoff: Option<usize>) -> Result<(Vec<u32>, Held), Stop> {
+        let mut held = Held::new(self.budget);
+        let mut ranked = Vec::new();
+        let mut seen = FxHashSet::default();
+        for (j, &i) in self.by_head[0].iter().enumerate() {
+            if j % 256 == 0 {
+                self.check_cancel()?;
+            }
             let inst = &self.insts[i as usize];
             let ps = &self.premises[inst.from as usize..inst.to as usize];
-            if ps.iter().any(|&p| depth[p as usize] == NONE) {
+            if ps.iter().any(|&p| self.depth[p as usize] == NONE) {
                 continue;
             }
-            let mut key: Vec<u32> = ps.to_vec();
-            key.sort_unstable();
-            if !seen.insert((inst.rule, key)) {
+            let bytes = std::mem::size_of_val(ps);
+            held.try_grow(bytes)?;
+            let mut key = ps.to_vec();
+            sparkles_budget::sort_checked(&mut key, || self.check_cancel())?;
+            if !insert_set_charged(&mut seen, (inst.rule, key), &mut held)? {
+                held.shrink(bytes);
                 continue;
             }
-            let d = 1 + ps.iter().map(|&p| depth[p as usize]).max().unwrap_or(0);
-            v.push((d, i));
+            let d = 1 + ps
+                .iter()
+                .map(|&p| self.depth[p as usize])
+                .max()
+                .unwrap_or(0);
+            push_charged(&mut ranked, (d, i), &mut held)?;
+            if cutoff.is_some_and(|n| ranked.len() > n) {
+                break;
+            }
         }
-        v.sort_by_key(|&(d, i)| (i != first, d, i));
-        // a rule's first instance before the second instances of rules already given
-        let mut given: FxHashSet<u32> = FxHashSet::default();
-        let (mut new, mut again): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-        for (_, i) in v {
-            if given.insert(self.insts[i as usize].rule) {
-                new.push(i);
+        self.check_cancel()?;
+        if cutoff.is_none() {
+            let rank = |(d, i)| (i != self.via[0], d, i);
+            sparkles_budget::sort_checked_by(
+                &mut ranked,
+                || self.check_cancel(),
+                |&a, &b| Ok(rank(a).cmp(&rank(b))),
+            )?;
+            self.check_cancel()?;
+        }
+        let mut given = FxHashSet::default();
+        let mut first = Vec::new();
+        let mut again = Vec::new();
+        for (j, (_, i)) in ranked.into_iter().enumerate() {
+            if j % 256 == 0 {
+                self.check_cancel()?;
+            }
+            if cutoff.is_some()
+                || insert_set_charged(&mut given, self.insts[i as usize].rule, &mut held)?
+            {
+                push_charged(&mut first, i, &mut held)?;
             } else {
-                again.push(i);
+                push_charged(&mut again, i, &mut held)?;
             }
         }
-        new.extend(again);
-        new
-    }
-
-    /// The derivations of the root `r` whose top rules differ: the depths with `r`
-    /// excluded, so that no tree derives the root from itself, and its instances by them.
-    /// The instance of the root's least depth needs no exclusion, since every premise
-    /// under it is shallower than the root, and it comes first.
-    fn root_tops(&self, r: u32) -> Result<RootTops, Stop> {
-        let (depth, via) = self.settle_with(Some(r))?;
-        let tops = self.tops(r, &depth, self.via[r as usize]);
-        Ok((depth, via, tops))
+        for (j, i) in again.into_iter().enumerate() {
+            if j % 256 == 0 {
+                self.check_cancel()?;
+            }
+            push_charged(&mut first, i, &mut held)?;
+        }
+        self.check_cancel()?;
+        let kept = held.split(first.capacity() * size_of::<u32>());
+        Ok((first, kept))
     }
 }
 
@@ -1406,7 +1492,7 @@ fn search(
         visited: 0,
         depth: Vec::new(),
         via: Vec::new(),
-        kept: 0,
+        settlement: Settlement::new(budget),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1417,6 +1503,7 @@ fn search(
         }
     };
     let (r, _) = s.fact(root).map_err(stop)?;
+    debug_assert_eq!(r, 0);
     let mut frontier = if s.leaf[r as usize].is_some() {
         Vec::new()
     } else {
@@ -1449,7 +1536,7 @@ fn search(
         if found_at.is_some()
             && !s.rounds.is_empty()
             && s.leaf[r as usize].is_none()
-            && s.root_tops(r).map_err(stop)?.2.len() <= max_trees
+            && s.tops(Some(max_trees)).map_err(stop)?.0.len() <= max_trees
         {
             let allocation =
                 Held::try_new(budget, s.facts.len().saturating_mul(4).saturating_add(64))
@@ -1466,7 +1553,8 @@ fn search(
         let enough = match found_at {
             None => false,
             Some(at) => {
-                level >= at + EXTRA_LEVELS || s.root_tops(r).map_err(stop)?.2.len() > max_trees
+                level >= at + EXTRA_LEVELS
+                    || s.tops(Some(max_trees)).map_err(stop)?.0.len() > max_trees
             }
         };
         if enough || frontier.is_empty() {
@@ -1513,6 +1601,8 @@ fn search(
         frontier = next;
         level += 1;
     }
+    s.minimum_depths().map_err(stop)?;
+    s.check_cancel().map_err(stop)?;
     if found_at.is_none() {
         if let Some(reason) = short {
             let mut b = Builder {
@@ -1523,6 +1613,7 @@ fn search(
                 next: 0,
             };
             let tree = b.partial(r, 0, &mut Vec::new())?;
+            s.check_cancel().map_err(stop)?;
             b.memory.into_bytes();
             return Ok(Explained::Partial {
                 tree: Box::new(tree),
@@ -1531,12 +1622,7 @@ fn search(
         }
         return Ok(Explained::NotFound);
     }
-    // every tree reads the depths with the root excluded, which equal the plain depths
-    // under the root's first instance. They replace arrays of the same length, so the
-    // charge for the kept arrays stands.
-    let (depth, via, tops) = s.root_tops(r).map_err(stop)?;
-    s.depth = depth;
-    s.via = via;
+    let (tops, _tops_held) = s.tops(None).map_err(stop)?;
     let mut b = Builder {
         s: &s,
         memory: Held::new(budget),
@@ -1554,6 +1640,7 @@ fn search(
         trees.push(b.node(r, 0, Some(i))?);
     }
     let more = tops.len() + usize::from(s.leaf[r as usize].is_some()) > trees.len();
+    s.check_cancel().map_err(stop)?;
     b.memory.into_bytes();
     Ok(Explained::Found { trees, more })
 }

@@ -527,6 +527,8 @@ pub(crate) fn diagnostic_error(control: &AnalysisControl, error: anyhow::Error) 
     control.error(share_error(crate::handles::from_anyhow(error)))
 }
 
+type QuadFilter<'a> = dyn Fn(&[crate::id::Id; 4]) -> bool + 'a;
+
 pub(crate) struct AnalyzeRequest<'a> {
     pub(crate) dataset: &'a Dataset,
     pub(crate) snapshot: &'a Arc<Snapshot>,
@@ -534,17 +536,38 @@ pub(crate) struct AnalyzeRequest<'a> {
     pub(crate) options: &'a AnalysisOptions,
     pub(crate) control: &'a AnalysisControl,
     pub(crate) retained: usize,
-    pub(crate) subset: Option<&'a std::collections::HashSet<[crate::id::Id; 4]>>,
+    pub(crate) subset: Option<&'a QuadFilter<'a>>,
     pub(crate) checks: &'a [String],
 }
 
 /// Full-closure fallback on a private writable copy. Data and blank identities come
 /// from the immutable caller view; only the resolved visible inputs reach the copy.
 pub(crate) fn analyze(req: AnalyzeRequest<'_>) -> Result<State> {
-    analyze_with_cache_limit(req, None)
+    analyze_with_cache_limit(req, None, Capture::Facts)
 }
 
-fn analyze_with_cache_limit(req: AnalyzeRequest<'_>, cache_limit: Option<usize>) -> Result<State> {
+/// Probes still run the full program and diagnostics, including generalized
+/// literal typings. Only a comparison needs the two decoded fact maps.
+pub(super) enum Capture<'a> {
+    Facts,
+    Diagnostics,
+    /// Add the candidate to the already isolated copy before reserving
+    /// witness ordinals. The fresh graph is absent in the base snapshot.
+    Hypothesis {
+        graph: &'a str,
+        append: &'a mut dyn FnMut(&crate::store::Store) -> Result<()>,
+    },
+}
+
+pub(super) fn probe(req: AnalyzeRequest<'_>, capture: Capture<'_>) -> Result<State> {
+    analyze_with_cache_limit(req, None, capture)
+}
+
+fn analyze_with_cache_limit(
+    req: AnalyzeRequest<'_>,
+    cache_limit: Option<usize>,
+    capture: Capture<'_>,
+) -> Result<State> {
     let AnalyzeRequest {
         dataset,
         snapshot,
@@ -597,11 +620,16 @@ fn analyze_with_cache_limit(req: AnalyzeRequest<'_>, cache_limit: Option<usize>)
             },
             &control.write_options(),
             parent.clone(),
-            |quad| {
-                Ok(graphs.contains(&quad[3]) && subset.is_none_or(|subset| subset.contains(quad)))
-            },
+            |quad| Ok(graphs.contains(&quad[3]) && subset.is_none_or(|keep| keep(quad))),
         )
         .map_err(|error| control.error(error))?;
+    let retain_facts = matches!(capture, Capture::Facts);
+    let extra = if let Capture::Hypothesis { graph, append } = capture {
+        append(&copied).map_err(|error| control.error(error))?;
+        Some(GraphRef::Named(graph.to_string()))
+    } else {
+        None
+    };
     let ordinal =
         copied.reserve_simulation_blank_range(control.witnesses.get().map(|map| map.ordinal()))?;
     let witnesses = control
@@ -634,31 +662,32 @@ fn analyze_with_cache_limit(req: AnalyzeRequest<'_>, cache_limit: Option<usize>)
             ..Default::default()
         },
     );
-    let before = copied.store().snapshot();
     let mut asserted = Facts::new();
     let mut bytes = 0;
     hold_state(share, &mut bytes, &mut memory, graphs_bytes)?;
-    before.for_each_quad(|quad| {
-        control.check()?;
-        let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
-        let triple = decode_fact(&before, quad, control, &mut scratch)?;
-        let key = fact_key(&triple);
-        if let std::collections::btree_map::Entry::Vacant(entry) = asserted.entry(key) {
-            hold_state(
-                share,
-                &mut bytes,
-                &mut memory,
-                fact_bytes(entry.key(), &triple),
-            )?;
-            entry.insert(triple);
-        }
-        Ok(())
-    })?;
-    drop(before);
+    if retain_facts {
+        let before = copied.store().snapshot();
+        before.for_each_quad(|quad| {
+            control.check()?;
+            let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
+            let triple = decode_fact(&before, quad, control, &mut scratch)?;
+            let key = fact_key(&triple);
+            if let std::collections::btree_map::Entry::Vacant(entry) = asserted.entry(key) {
+                hold_state(
+                    share,
+                    &mut bytes,
+                    &mut memory,
+                    fact_bytes(entry.key(), &triple),
+                )?;
+                entry.insert(triple);
+            }
+            Ok(())
+        })?;
+    }
     let (mut selected, selected_bytes) = graph_refs_controlled(
         &snapshot,
         &graphs,
-        &[],
+        extra.as_slice(),
         share.map(|limit| limit.saturating_sub(bytes)),
         pool.as_ref().map(|p| p.work_parent()),
         control,
@@ -713,22 +742,24 @@ fn analyze_with_cache_limit(req: AnalyzeRequest<'_>, cache_limit: Option<usize>)
     control.check()?;
     let snapshot = copied.store().snapshot();
     let mut closure = Facts::new();
-    snapshot.for_each_quad(|quad| {
-        control.check()?;
-        let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
-        let triple = decode_fact(&snapshot, quad, control, &mut scratch)?;
-        let key = fact_key(&triple);
-        if let std::collections::btree_map::Entry::Vacant(entry) = closure.entry(key) {
-            hold_state(
-                share,
-                &mut bytes,
-                &mut memory,
-                fact_bytes(entry.key(), &triple),
-            )?;
-            entry.insert(triple);
-        }
-        Ok(())
-    })?;
+    if retain_facts {
+        snapshot.for_each_quad(|quad| {
+            control.check()?;
+            let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
+            let triple = decode_fact(&snapshot, quad, control, &mut scratch)?;
+            let key = fact_key(&triple);
+            if let std::collections::btree_map::Entry::Vacant(entry) = closure.entry(key) {
+                hold_state(
+                    share,
+                    &mut bytes,
+                    &mut memory,
+                    fact_bytes(entry.key(), &triple),
+                )?;
+                entry.insert(triple);
+            }
+            Ok(())
+        })?;
+    }
     let typings = context
         .take_literal_typings_guarded(snapshot.commit)
         .ok_or_else(|| budget("the analysis did not retain its generalized diagnostics"))?;
@@ -910,6 +941,70 @@ pub(crate) fn positive(
 mod review_regressions {
     use super::*;
     #[test]
+    fn diagnostic_probes_borrow_subsets_and_isolate_hypothesis_graphs() {
+        let dataset = Dataset::memory();
+        dataset
+            .update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+            .unwrap();
+        let snapshot = dataset.store().snapshot();
+        let options = AnalysisOptions::default();
+        let control = AnalysisControl::new(&options).unwrap();
+        let program = AnalysisProgram {
+            profile: Profile::Rules(r#"[typing: (<urn:s> <urn:p> <urn:o>), (<urn:s> <urn:q> <urn:o>) -> ("abc" <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2001/XMLSchema#integer>)]"#.into()),
+            extras: Default::default(),
+            inputs: Default::default(),
+        };
+        let checks = ["literal-not-in-datatype".to_string()];
+        let request = || AnalyzeRequest {
+            dataset: &dataset,
+            snapshot: &snapshot,
+            program: &program,
+            options: &options,
+            control: &control,
+            retained: 0,
+            subset: None,
+            checks: &checks,
+        };
+        let graph = "urn:private";
+        let mut append = |copy: &crate::store::Store| {
+            assert!(copy.snapshot().lookup_iri(graph).is_none());
+            let mut tx = copy.write();
+            let mut ids = [crate::id::Id::UNDEF; 4];
+            for (slot, iri) in ids.iter_mut().zip(["urn:s", "urn:q", "urn:o", graph]) {
+                *slot = tx.intern(&oxrdf::NamedNode::new_unchecked(iri).into())?;
+            }
+            tx.insert(ids)?;
+            tx.commit()?;
+            Ok(())
+        };
+        for include in [true, false, true] {
+            let keep = |_: &[crate::id::Id; 4]| include;
+            let state = probe(
+                AnalyzeRequest {
+                    subset: Some(&keep),
+                    ..request()
+                },
+                Capture::Hypothesis {
+                    graph,
+                    append: &mut append,
+                },
+            )
+            .unwrap();
+            assert_eq!(!state.diagnostics.findings.is_empty(), include);
+            assert!(state.asserted.is_empty() && state.closure.is_empty());
+        }
+        let plain = probe(request(), Capture::Diagnostics).unwrap();
+        assert!(plain.diagnostics.findings.is_empty());
+        assert!(plain.asserted.is_empty() && plain.closure.is_empty());
+        let full = analyze(request()).unwrap();
+        assert_eq!(full.asserted.len(), 1);
+        assert_eq!(full.closure.len(), 1);
+        assert!(full.bytes > plain.bytes);
+        assert_eq!(snapshot.commit, dataset.store().snapshot().commit);
+        assert!(dataset.store().snapshot().lookup_iri(graph).is_none());
+    }
+
+    #[test]
     fn declined_optional_cache_does_not_erase_generalized_diagnostics() {
         let pool = crate::sparql::pool::QueryPool::new(16 << 20);
         let dataset = Dataset::from_store_with(
@@ -938,6 +1033,7 @@ mod review_regressions {
                 checks: &["literal-not-in-datatype".into()],
             },
             Some(0),
+            Capture::Facts,
         )
         .unwrap();
         assert!(

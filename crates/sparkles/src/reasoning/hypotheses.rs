@@ -223,22 +223,19 @@ pub fn check_consistency(
         private_options.max_inferred = private_options
             .max_inferred
             .or(Some(reasoner.max_derived()));
-        let candidate_copy_options = crate::store::StoreOptions {
-            max_memory_bytes: private_options.max_memory.map(|bytes| (bytes / 8) as u64),
-            result_cache_bytes: 0,
-            service_cache_bytes: 0,
-            ..Default::default()
-        };
-        let before = analysis::analyze(analysis::AnalyzeRequest {
-            dataset: &base,
-            snapshot: &base_snapshot,
-            program: &program,
-            options: &private_options,
-            control: &control,
-            retained: 0,
-            subset: None,
-            checks: &checks,
-        })?;
+        let before = analysis::probe(
+            analysis::AnalyzeRequest {
+                dataset: &base,
+                snapshot: &base_snapshot,
+                program: &program,
+                options: &private_options,
+                control: &control,
+                retained: 0,
+                subset: None,
+                checks: &checks,
+            },
+            analysis::Capture::Diagnostics,
+        )?;
         let known: HashSet<_> = before
             .diagnostics
             .findings
@@ -250,23 +247,8 @@ pub fn check_consistency(
             .all(|check| check_complete(&before.diagnostics, check));
         for hypothesis in hypotheses.iter_mut() {
             control.check()?;
-            let candidate = Dataset::from_store_with(
-                copy_visible(
-                    base.store(),
-                    &base_snapshot,
-                    candidate_copy_options.clone(),
-                    &control,
-                    pool.as_ref().map(|p| p.work_parent()),
-                    |_| Ok(true),
-                )?,
-                crate::DatasetOptions {
-                    pool: pool.clone(),
-                    ..Default::default()
-                },
-            );
-            (|| -> Result<()> {
+            let mut append = |candidate: &crate::store::Store| -> Result<()> {
                 let mut transaction = candidate
-                    .store()
                     .write_with(crate::commit::CommitKind::Update, control.write_options());
                 let placeholders: HashMap<_, _> = hypothesis
                     .placeholders
@@ -280,6 +262,7 @@ pub fn check_consistency(
                     .collect();
                 let graph = transaction.intern(&graph.clone().into())?;
                 for triple in &hypothesis.missing {
+                    control.check()?;
                     let triple = triple.each_ref().map(|term| replace(term, &placeholders));
                     let ids = [
                         transaction.intern(&triple[0])?,
@@ -291,19 +274,23 @@ pub fn check_consistency(
                 }
                 transaction.commit()?;
                 Ok(())
-            })()
-            .map_err(|error| control.error(error))?;
-            let candidate_snapshot = candidate.store().snapshot();
-            let after = analysis::analyze(analysis::AnalyzeRequest {
-                dataset: &candidate,
-                snapshot: &candidate_snapshot,
-                program: &program,
-                options: &private_options,
-                control: &control,
-                retained: before.bytes,
-                subset: None,
-                checks: &checks,
-            })?;
+            };
+            let after = analysis::probe(
+                analysis::AnalyzeRequest {
+                    dataset: &base,
+                    snapshot: &base_snapshot,
+                    program: &program,
+                    options: &private_options,
+                    control: &control,
+                    retained: before.bytes,
+                    subset: None,
+                    checks: &checks,
+                },
+                analysis::Capture::Hypothesis {
+                    graph: graph.as_str(),
+                    append: &mut append,
+                },
+            )?;
             let new = after.diagnostics.findings.iter().any(|finding| {
                 !known.contains(&finding_key(finding))
                     && check_complete(&before.diagnostics, finding.check)

@@ -121,23 +121,32 @@ impl Search<'_> {
             return Ok(Truth::Unknown);
         }
         *self.checks += 1;
-        let mut subset = self.fixed.clone();
-        subset.extend(support.iter().map(|&index| self.quads[index]));
+        // Contraction and exhaustive enumeration both preserve the order
+        // of the sorted quad IDs. Borrow the support throughout the copy.
+        let subset = |quad: &[Id; 4]| {
+            self.fixed.contains(quad)
+                || support
+                    .binary_search_by_key(quad, |&i| self.quads[i])
+                    .is_ok()
+        };
         let check_list = if self.probe.is_some() {
             Vec::new()
         } else {
             vec![self.target.check.to_string()]
         };
-        let state = match analysis::analyze(analysis::AnalyzeRequest {
-            dataset: self.dataset,
-            snapshot: &self.snapshot,
-            program: &self.program,
-            options: self.options,
-            control: self.control,
-            retained: self.bytes,
-            subset: Some(&subset),
-            checks: &check_list,
-        }) {
+        let state = match analysis::probe(
+            analysis::AnalyzeRequest {
+                dataset: self.dataset,
+                snapshot: &self.snapshot,
+                program: &self.program,
+                options: self.options,
+                control: self.control,
+                retained: self.bytes,
+                subset: Some(&subset),
+                checks: &check_list,
+            },
+            analysis::Capture::Diagnostics,
+        ) {
             Ok(state) => state,
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(error) => {
@@ -585,16 +594,19 @@ fn class_support(req: ClassSupportRequest<'_>, checks: &mut usize) -> Result<Jus
         });
     }
     *checks += 1;
-    let state = analysis::analyze(analysis::AnalyzeRequest {
-        dataset: &copied,
-        snapshot: &snapshot,
-        program: &program,
-        options: &options,
-        control,
-        retained: 0,
-        subset: None,
-        checks: &[],
-    })?;
+    let state = analysis::probe(
+        analysis::AnalyzeRequest {
+            dataset: &copied,
+            snapshot: &snapshot,
+            program: &program,
+            options: &options,
+            control,
+            retained: 0,
+            subset: None,
+            checks: &[],
+        },
+        analysis::Capture::Diagnostics,
+    )?;
     let finding = state
         .diagnostics
         .findings

@@ -128,7 +128,7 @@ fn proof_triple_admits_the_second_literal_while_the_first_is_live() {
         visited: 0,
         depth: Vec::new(),
         via: Vec::new(),
-        kept: 0,
+        settlement: Settlement::new(&budget),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -218,7 +218,7 @@ fn proof_leaf_classification_keeps_large_delta_object_within_budget() {
         visited: 0,
         depth: vec![0],
         via: vec![NONE],
-        kept: 0,
+        settlement: Settlement::new(&budget),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1783,7 +1783,7 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
         visited: 0,
         depth: Vec::new(),
         via: Vec::new(),
-        kept: 0,
+        settlement: Settlement::new(&budget),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1809,4 +1809,136 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
     assert_eq!(tree.premises.len(), 1);
     assert_eq!(tree.premises[0].kind, DerivationKind::Asserted);
     assert!(tree.premises[0].missing);
+}
+
+fn with_settlement_search(run: impl FnOnce(Search<'_>)) {
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let snap = store.snapshot();
+    let terms = Terms::new(snap.clone());
+    let mut graph = Graph::default();
+    let plans = Plans::new(&mut graph, &[]).unwrap();
+    let budget = Budget::new(Some(1 << 20));
+    let s = Search {
+        snap: &snap,
+        g: &graph,
+        terms: &terms,
+        rs: &RuleSet {
+            rules: &[],
+            infos: &[],
+            sources: &[],
+            geo: None,
+            relations: None,
+        },
+        plans: &plans,
+        inputs: &[],
+        extra: &FxHashSet::default(),
+        budget: &budget,
+        opts: &ExplainOptions::default(),
+        rounds: &[],
+        abort: AtomicBool::new(false),
+        facts: Vec::new(),
+        index: FxHashMap::default(),
+        leaf: Vec::new(),
+        by_head: Vec::new(),
+        insts: Vec::new(),
+        premises: Vec::new(),
+        binds: Vec::new(),
+        visited: 0,
+        depth: Vec::new(),
+        via: Vec::new(),
+        settlement: Settlement::new(&budget),
+        full_schedule: None,
+        _full_schedule_allocation: None,
+    };
+    run(s);
+}
+
+#[test]
+fn settlement_keeps_incidence_excludes_root_and_selects_late_shorter_proofs() {
+    with_settlement_search(|mut s| {
+        let fact = |n: u32| [10_000 + u64::from(n), 20_000, 30_000];
+        s.fact(fact(0)).ok().unwrap();
+        let mut next = Vec::new();
+        for i in 0..100 {
+            s.keep_one(i, i, vec![fact(i + 1)], vec![], &mut next)
+                .ok()
+                .unwrap();
+            s.settle().ok().unwrap();
+            assert_eq!(s.settlement.open.len(), i as usize + 1);
+            assert_eq!(s.depth[0], NONE);
+        }
+        s.keep_one(100, 100, vec![], vec![], &mut next)
+            .ok()
+            .unwrap();
+        s.settle().ok().unwrap();
+        assert_eq!(s.depth[0], 101);
+        let used = s.budget.used();
+        s.settle().ok().unwrap();
+        assert_eq!(s.budget.used(), used);
+        assert_eq!(s.settlement.users.iter().map(Vec::len).sum::<usize>(), 100);
+        s.keep_one(0, 101, vec![fact(101)], vec![], &mut next)
+            .ok()
+            .unwrap();
+        s.keep_one(101, 102, vec![fact(0)], vec![], &mut next)
+            .ok()
+            .unwrap();
+        s.keep_one(1, 103, vec![], vec![], &mut next).ok().unwrap();
+        s.keep_one(1, 104, vec![], vec![], &mut next).ok().unwrap();
+        s.minimum_depths().ok().unwrap();
+        assert_eq!(s.depth[0], 2);
+        assert_eq!(s.via[1], 103);
+        assert_eq!(s.depth[101], NONE);
+        assert_eq!(s.tops(None).ok().unwrap().0, vec![0]);
+        assert!(s.settlement.held.bytes() > 0);
+    });
+}
+
+#[test]
+fn final_proof_ranking_honors_cancellation_after_the_scan_poll() {
+    with_settlement_search(|mut s| {
+        s.fact([10_000, 20_000, 30_000]).ok().unwrap();
+        s.keep_one(0, 0, vec![], vec![], &mut Vec::new())
+            .ok()
+            .unwrap();
+        s.minimum_depths().ok().unwrap();
+        // The only root instance passes its scan poll before ranking needs
+        // its first reservation. A fresh parent makes that point deterministic.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let parent = sparkles_budget::MemoryDomain::new().parent(
+            move |_| {
+                flag.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+            |_| {},
+        );
+        let budget = Budget::with_parent(None, Some(parent));
+        let opts = ExplainOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let s = Search {
+            budget: &budget,
+            opts: &opts,
+            ..s
+        };
+        assert!(!cancel.load(Ordering::Relaxed));
+        let Err(Stop::Error(error)) = s.tops(None) else {
+            panic!("ranking should propagate cancellation");
+        };
+        assert!(matches!(
+            error.downcast_ref::<sparkles_core::Error>(),
+            Some(sparkles_core::Error::Cancelled)
+        ));
+        assert_eq!(budget.used(), 0);
+    });
+}
+
+#[test]
+fn settlement_refuses_agenda_growth_before_allocation() {
+    let budget = Budget::new(Some(1));
+    let mut state = Settlement::new(&budget);
+    assert!(state.enqueue(1).is_err());
+    assert_eq!(state.agenda.capacity(), 0);
+    assert_eq!(budget.used(), 0);
 }
