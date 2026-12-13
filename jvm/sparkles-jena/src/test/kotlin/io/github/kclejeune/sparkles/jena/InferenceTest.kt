@@ -4,6 +4,10 @@ import org.apache.jena.query.QueryExecException
 import org.apache.jena.riot.Lang
 import org.apache.jena.sparql.exec.QueryExec
 import org.apache.jena.sparql.util.Context
+import org.apache.jena.system.Txn
+import org.apache.jena.sparql.core.Quad
+import org.apache.jena.graph.NodeFactory
+import org.apache.jena.vocabulary.RDF
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
@@ -46,6 +50,24 @@ class InferenceTest {
             answers(ds, listOf("urn:a"))
             answers(ds, emptyList(), include = false)
             answers(ds, emptyList(), inference = InferenceOverrides(InferenceMode.OFF))
+        }
+    }
+
+    @Test
+    fun autoDerivesFromUncommittedChanges() {
+        SparklesDatasets.memory().use { ds ->
+            ds.load(data.byteInputStream(), Lang.TURTLE)
+            ds.reasoning().run(ReasonOptions(ReasonProfile.RDFS_SIMPLE))
+            ds.reasoning().setQuerySetting(InferencePolicy(InferenceMode.AUTO, InferenceProfile.RDFS_SIMPLE))
+            ds.prepare(people).use { plan ->
+                Txn.executeWrite(ds) {
+                    ds.add(Quad.defaultGraphIRI, NodeFactory.createURI("urn:b"), RDF.type.asNode(), NodeFactory.createURI("urn:Student"))
+                    val expected = listOf("urn:a", "urn:b")
+                    assertEquals(expected, rows(ds, Context()))
+                    assertEquals(expected, plan.executeSelect().map { it.get("x").uri }.sorted())
+                    assertEquals(emptyList<String>(), rows(ds, Context().set(Sparkles.INCLUDE_INFERRED, false)))
+                }
+            }
         }
     }
 

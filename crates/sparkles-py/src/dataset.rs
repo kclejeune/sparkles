@@ -1477,9 +1477,17 @@ impl PyDataset {
                 codec,
                 max_bytes.unwrap_or(crate::export::DEFAULT_LIMIT),
                 &check,
-                |w| match graph {
-                    Some(g) => ds.dump_graph(g.as_ref(), w, syntax),
-                    None => ds.dump(w, syntax),
+                |w| match (syntax, graph) {
+                    (
+                        sparkles::RdfSyntax::Jena(sparkles::jena_formats::JenaFormat::RdfJson),
+                        graph,
+                    ) => {
+                        let snap = ds.snapshot();
+                        let union = graph.is_some() && snap.union_default_graph;
+                        crate::export::rdf_json(&snap, graph.as_ref(), union, w, &check)
+                    }
+                    (_, Some(g)) => ds.dump_graph(g.as_ref(), w, syntax),
+                    (_, None) => ds.dump(w, syntax),
                 },
             )
         })?;

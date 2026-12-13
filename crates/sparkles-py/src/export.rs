@@ -215,6 +215,120 @@ impl<W: Write> Write for Checked<'_, W> {
     }
 }
 
+/// GSPO groups each graph by subject and predicate. For an explicit union
+/// default graph, SPO also makes duplicate triples in named graphs adjacent.
+/// Both scans retain only the preceding key and the current RDF terms.
+pub fn rdf_json(
+    snap: &sparkles::store::Snapshot,
+    graph: Option<&oxrdf::GraphName>,
+    union_default: bool,
+    out: &mut dyn Write,
+    check: &Check<'_>,
+) -> Result<u64> {
+    use oxrdf::{GraphName, NamedOrBlankNode, Term};
+    use sparkles::{id::Id, index::Perm, store::Chunk};
+    check()?;
+    let graph_id = match graph {
+        None | Some(GraphName::DefaultGraph) => Some(Id::DEFAULT_GRAPH),
+        Some(GraphName::NamedNode(name)) => sparkles::embed::term_id_in(snap, name.as_ref().into()),
+        Some(GraphName::BlankNode(name)) => sparkles::store::parse_bnode_label(name.as_str()),
+    };
+    let Some(graph_id) = graph_id else {
+        out.write_all(b"{}")?;
+        return Ok(0);
+    };
+    let union = union_default && graph_id == Id::DEFAULT_GRAPH;
+    let perm = if union { Perm::Spo } else { Perm::Gspo };
+    let prefix = [graph_id.0];
+    let mut last = None::<[Id; 3]>;
+    let mut count = 0;
+    out.write_all(b"{")?;
+    let mut emit = |key: sparkles::index::Key| -> Result<()> {
+        check()?;
+        let ids = perm.to_quad(&key);
+        let [s, p, o, g] = ids;
+        if union && (g == Id::DEFAULT_GRAPH || last == Some([s, p, o])) {
+            return Ok(());
+        }
+        let q = snap
+            .quad_to_terms(&ids)
+            .ok_or_else(|| Error::Corrupt("cannot decode RDF/JSON quad".into()))?;
+        let new_subject = last.is_none_or(|prev| prev[0] != s);
+        let new_predicate = new_subject || last.is_none_or(|prev| prev[1] != p);
+        if last.is_some() {
+            if new_subject {
+                out.write_all(b"]},")?;
+            } else if new_predicate {
+                out.write_all(b"],")?;
+            } else {
+                out.write_all(b",")?;
+            }
+        }
+        if new_subject {
+            match &q.subject {
+                NamedOrBlankNode::NamedNode(n) => json_value(out, n.as_str())?,
+                NamedOrBlankNode::BlankNode(b) => json_value(out, &format!("_:{}", b.as_str()))?,
+            }
+            out.write_all(b":{")?;
+        }
+        if new_predicate {
+            json_value(out, q.predicate.as_str())?;
+            out.write_all(b":[")?;
+        }
+        match &q.object {
+            Term::NamedNode(n) => {
+                json_value(out, &serde_json::json!({"type":"uri","value":n.as_str()}))?
+            }
+            Term::BlankNode(b) => json_value(
+                out,
+                &serde_json::json!({"type":"bnode","value":format!("_:{}",b.as_str())}),
+            )?,
+            Term::Literal(l) => {
+                let mut object = serde_json::json!({"type":"literal","value":l.value()});
+                if let Some(lang) = l.language() {
+                    object["lang"] = lang.into();
+                    if let Some(direction) = l.direction() {
+                        object["direction"] = match direction {
+                            oxrdf::BaseDirection::Ltr => "ltr",
+                            oxrdf::BaseDirection::Rtl => "rtl",
+                        }
+                        .into();
+                    }
+                } else {
+                    object["datatype"] = l.datatype().as_str().into();
+                }
+                json_value(out, &object)?;
+            }
+            Term::Triple(_) => {
+                return Err(io::Error::other("RDF/JSON cannot hold a triple term").into());
+            }
+        }
+        last = Some([s, p, o]);
+        count += 1;
+        Ok(())
+    };
+    snap.scan_checked(perm, if union { &[] } else { &prefix }, check, |chunk| {
+        match chunk {
+            Chunk::Block(block, start, end) => {
+                for i in start..end {
+                    emit(block.key(i))?;
+                }
+            }
+            Chunk::Row(key) => emit(key)?,
+        }
+        Ok(true)
+    })?;
+    if last.is_some() {
+        out.write_all(b"]}")?;
+    }
+    out.write_all(b"}")?;
+    Ok(count)
+}
+
+fn json_value(out: &mut dyn Write, value: &(impl serde::Serialize + ?Sized)) -> io::Result<()> {
+    serde_json::to_writer(out, value).map_err(io::Error::other)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +351,43 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         error
+    }
+
+    #[test]
+    fn rdf_json_checks_the_sink_and_cancellation_during_the_scan() {
+        use std::cell::Cell;
+        let ds = sparkles::Dataset::memory();
+        use std::fmt::Write as _;
+        let mut data = String::new();
+        for i in 0..256 {
+            writeln!(data, "<urn:s> <urn:p> {i} .").unwrap();
+        }
+        ds.load_str(&data, oxrdfio::RdfFormat::Turtle).unwrap();
+        let snapshot = ds.snapshot();
+        let polls = Cell::new(0);
+        let check = || {
+            polls.set(polls.get() + 1);
+            if polls.get() == 32 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        // Even with one subject and predicate the array must start streaming
+        // before the scan reaches the cancellation point.
+        let mut limited = Collected::new(2);
+        let err = rdf_json(&snapshot, None, false, &mut limited, &check).unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert!(polls.get() < 32);
+        polls.set(0);
+        let mut partial = Vec::new();
+        let err = rdf_json(&snapshot, None, false, &mut partial, &check).unwrap_err();
+        assert!(matches!(err, Error::Cancelled));
+        let emitted = String::from_utf8(partial)
+            .unwrap()
+            .matches("literal")
+            .count();
+        assert!((1..32).contains(&emitted));
     }
 
     #[test]

@@ -261,14 +261,16 @@ impl FfiQuery {
         dataset: &sparkles::Dataset,
         labels: Labels,
         term_cache: usize,
+        in_write: bool,
     ) -> FfiResult<FfiQuery> {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut applied = opts.to_options(&labels, cancel.clone())?;
-        overrides(opts.inference.as_deref())?.apply(
-            dataset,
-            opts.include_inferred,
-            &mut applied,
-        )?;
+        let inference = overrides(opts.inference.as_deref())?;
+        if in_write {
+            inference.apply_write(dataset, opts.include_inferred, &mut applied)?;
+        } else {
+            inference.apply(dataset, opts.include_inferred, &mut applied)?;
+        }
         let opts = applied;
         Ok(FfiQuery {
             snap,
@@ -279,7 +281,7 @@ impl FfiQuery {
             term_cache,
             state: Mutex::new(None),
             executed: AtomicBool::new(false),
-            cursor_allowed: true,
+            cursor_allowed: !in_write,
             executor: None,
             parsed_kind: None,
             native_nanos: AtomicU64::new(0),
@@ -312,11 +314,6 @@ impl FfiQuery {
             parsed_kind: Some(parsed_kind),
             native_nanos: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn forbid_cursor(&mut self) {
-        self.cursor_allowed = false;
-        self.opts.views = None;
     }
 
     /// Whether the rows still to come are read from a cursor.
@@ -827,10 +824,12 @@ impl FfiPlan {
         let cancel = Arc::new(AtomicBool::new(false));
         // A prepared plan retains the request, not a stale provider or dataset default.
         let mut opts = self.base_opts.clone();
-        self.inference
-            .apply(&ds.ds, self.include_inferred, &mut opts)?;
-        if !cursor_allowed {
-            opts.views = None;
+        if cursor_allowed {
+            self.inference
+                .apply(&ds.ds, self.include_inferred, &mut opts)?;
+        } else {
+            self.inference
+                .apply_write(&ds.ds, self.include_inferred, &mut opts)?;
         }
         opts.cancel = Some(cancel.clone());
         if let Some(ms) = timeout_ms {

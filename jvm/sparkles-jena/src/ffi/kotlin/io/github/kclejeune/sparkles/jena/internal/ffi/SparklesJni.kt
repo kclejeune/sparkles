@@ -34,7 +34,7 @@ import java.nio.ByteBuffer
  */
 public object SparklesJni {
     /** The entry points' version, which `jni_calls.rs` must return. */
-    private const val ABI_VERSION = 6
+    private const val ABI_VERSION = 7
 
     private val groups: Set<String> = System.getProperty("sparkles.jni")?.trim()?.lowercase().let { p ->
         when (p) {
@@ -97,13 +97,23 @@ public object SparklesJni {
         // the library UniFFI loaded, which NativeLoader names before the first call
         val path = System.getProperty("uniffi.component.sparkles_ffi.libraryOverride")?.takeIf { it.isNotBlank() }
             ?: return false
-        return try {
+        val actual = try {
             System.load(path)
-            abiVersion() == ABI_VERSION
+            abiVersion()
         } catch (_: UnsatisfiedLinkError) {
-            false
+            return false
         } catch (_: SecurityException) {
-            false
+            return false
+        }
+        checkAbi(actual)
+        return true
+    }
+
+    // QueryOpts also crosses the UniFFI fallback, so a mismatched library
+    // cannot safely handle queries over either transport.
+    public fun checkAbi(actual: Int) {
+        if (actual != ABI_VERSION) {
+            throw UnsatisfiedLinkError("Sparkles JNI ABI $actual is incompatible with ABI $ABI_VERSION")
         }
     }
 

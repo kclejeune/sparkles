@@ -1031,13 +1031,19 @@ pub fn output_from_py(ob: Option<&Bound<'_, PyAny>>) -> PyResult<Output> {
 }
 
 /// A Python file object as a `Write`: each call takes the GIL to call `write`.
-struct PyFileWriter(Py<PyAny>);
+struct PyFileWriter<'a> {
+    stream: Py<PyAny>,
+    check: &'a dyn Fn() -> sparkles::Result<()>,
+    written: bool,
+}
 
-impl Write for PyFileWriter {
+impl Write for PyFileWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // A short write retries within write_all, before the next encoder poll.
+        (self.check)().map_err(std::io::Error::other)?;
         Python::attach(|py| {
             let n = self
-                .0
+                .stream
                 .bind(py)
                 .call_method1("write", (PyBytes::new(py, buf),))
                 .and_then(|n| n.extract::<usize>())
@@ -1045,6 +1051,7 @@ impl Write for PyFileWriter {
             if n > buf.len() {
                 return Err(std::io::Error::other("invalid stream write count"));
             }
+            self.written |= n != 0;
             Ok(n)
         })
     }
@@ -1098,8 +1105,22 @@ pub fn write_checked(
             Ok(None)
         }
         Output::File(obj) => {
-            export::encode(PyFileWriter(obj), codec.unwrap_or_default(), check, f).map_err(
+            let mut sink = PyFileWriter {
+                stream: obj,
+                check,
+                written: false,
+            };
+            export::encode(&mut sink, codec.unwrap_or_default(), check, f).map_err(
                 |e| match e {
+                    sparkles::Error::Cancelled | sparkles::Error::Timeout if sink.written => {
+                        let error = sparkles::error::ComponentError::new(
+                            "export",
+                            e.code(),
+                            format!("stream may contain partial output: {e}"),
+                        )
+                        .with_source(e);
+                        sparkles::Error::Component(Box::new(error))
+                    }
                     sparkles::Error::Io(io) => sparkles::Error::Io(std::io::Error::new(
                         io.kind(),
                         format!("stream may contain partial output: {io}"),

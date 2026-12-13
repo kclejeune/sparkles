@@ -20,6 +20,7 @@ import io.github.kclejeune.sparkles.jena.internal.toReceipt
 import org.apache.jena.graph.Graph
 import org.apache.jena.graph.Node
 import org.apache.jena.graph.Triple
+import org.apache.jena.query.QueryCancelledException
 import org.apache.jena.query.ReadWrite
 import org.apache.jena.query.TxnType
 import org.apache.jena.riot.Lang
@@ -35,6 +36,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import io.github.kclejeune.sparkles.jena.internal.ffi.FfiReadTxn
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
+import java.nio.file.FileSystems
 import java.nio.file.Path
 
 /**
@@ -593,13 +595,21 @@ public class DatasetGraphSparkles internal constructor(
     public fun dump(output: OutputStream, lang: Lang, operation: SparklesOperation) {
         dumpRead().use { read ->
             ffi { read.dumpCursor(lang.contentType.contentTypeStr) }.use { cursor ->
+                var written = false
                 try {
                     do {
                         checkOpen()
                         val batch = ffi { cursor.nextChunk(65536u, operation.native) }
                         output.write(batch.batch)
+                        if (batch.batch.isNotEmpty()) written = true
                         ffi { operation.native.check() }
                     } while (!batch.done)
+                } catch (e: QueryCancelledException) {
+                    if (!written) throw e
+                    throw object : QueryCancelledException() {
+                        override val message: String = "Export cancelled or timed out. Stream may contain partial output"
+                        init { initCause(e) }
+                    }
                 } catch (e: java.io.IOException) {
                     throw java.io.IOException("Stream may contain partial output", e)
                 } finally { cursor.release() }
@@ -619,6 +629,9 @@ public class DatasetGraphSparkles internal constructor(
         SparklesOperation().use { dump(path, lang, fromGraph, compression, it) }
 
     public fun dump(path: Path, lang: Lang?, fromGraph: Node?, compression: String?, operation: SparklesOperation) {
+        require(path.fileSystem == FileSystems.getDefault()) {
+            "Native exports require the default filesystem"
+        }
         val graph = fromGraph?.let {
             require(Quad.isDefaultGraph(it) || it.isURI) { "Select the default graph or a named graph IRI" }
             if (Quad.isDefaultGraph(it)) "" else it.uri

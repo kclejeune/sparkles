@@ -480,6 +480,9 @@ fn dump_snapshot(
             })?;
             out.finish()?;
         }
+        RdfSyntax::Jena(sparkles::jena_formats::JenaFormat::RdfJson) => {
+            return export::rdf_json(snap, graph, false, w, &|| control.check());
+        }
         RdfSyntax::Jena(format) => {
             let mut out = sparkles::jena_formats::RdfWriter::new(format, w);
             visit(format.quads(), &mut |q, dataset| {

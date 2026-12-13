@@ -628,7 +628,7 @@ fn run(
                         o.as_ref(),
                     )
                     .map(Resp::Quads),
-                Req::Query(q, mut opts, include, inference) => inference.apply(&ds, include, &mut opts)
+                Req::Query(q, mut opts, include, inference) => inference.apply_write(&ds, include, &mut opts)
                     .and_then(|_| tx.query_with(&q, &opts)).map(|r| Resp::Query(Box::new(r))),
                 Req::Update(u, opts) => {
                     let r = tx.update_with(&u, &opts);

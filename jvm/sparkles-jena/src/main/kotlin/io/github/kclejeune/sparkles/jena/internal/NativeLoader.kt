@@ -2,6 +2,7 @@ package io.github.kclejeune.sparkles.jena.internal
 
 import io.github.kclejeune.sparkles.jena.internal.ffi.SparklesJni
 import io.github.kclejeune.sparkles.jena.internal.ffi.ffiVersion
+import io.github.kclejeune.sparkles.jena.internal.ffi.jniAbiVersion
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -62,6 +63,7 @@ internal object NativeLoader {
             )
         }
         // The hand-written JNI calls load the same library file, unless sparkles.jni=false.
+        SparklesJni.checkAbi(jniAbiVersion())
         jni = SparklesJni.ENABLED
         loaded = true
     }

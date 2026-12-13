@@ -65,6 +65,16 @@ class JniCallsTest {
     }
 
     @Test
+    fun queryOptionsRequireTheCurrentAbi() {
+        NativeLoader.load()
+        SparklesJni.checkAbi(7)
+        for (other in listOf(6, 8)) {
+            val error = assertThrows(UnsatisfiedLinkError::class.java) { SparklesJni.checkAbi(other) }
+            assertTrue(error.message.orEmpty().contains("ABI $other"))
+        }
+    }
+
+    @Test
     fun the_switch_picks_the_path() {
         filled(1)
         val expected = !System.getProperty("sparkles.jni").equals("false", ignoreCase = true)

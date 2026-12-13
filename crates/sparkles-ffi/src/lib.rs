@@ -99,6 +99,13 @@ pub fn ffi_version() -> VersionInfo {
     }
 }
 
+/// The query record layout is shared by JNI and UniFFI. Check it even
+/// when the JVM has disabled the hand-written JNI calls.
+#[uniffi::export]
+pub fn jni_abi_version() -> i32 {
+    jni_calls::ABI_VERSION
+}
+
 /// How blank node labels from Jena map to stored nodes (P04 §3.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum BlankNodeMode {
@@ -392,6 +399,7 @@ impl FfiDataset {
             &self.inner.ds,
             self.inner.labels(),
             self.inner.term_cache(),
+            false,
         )?))
     }
 
@@ -588,6 +596,7 @@ impl FfiReadTxn {
             &self.ds.ds,
             self.ds.labels(),
             self.ds.term_cache(),
+            false,
         )?))
     }
 }
@@ -928,15 +937,15 @@ impl FfiWriteTxn {
     /// A query that sees the transaction's changes.
     pub fn prepare_query(&self, text: String, options: QueryOpts) -> FfiResult<Arc<FfiQuery>> {
         let snap = self.view()?;
-        let mut query = FfiQuery::prepare(
+        let query = FfiQuery::prepare(
             snap,
             text,
             &options,
             &self.ds.ds,
             self.labels(),
             self.ds.term_cache(),
+            true,
         )?;
-        query.forbid_cursor();
         Ok(Arc::new(query))
     }
 

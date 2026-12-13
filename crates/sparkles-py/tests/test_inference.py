@@ -65,6 +65,23 @@ def test_materialized_and_on_read_overrides():
         assert isinstance(asserted, QuerySolutions) and len(list(asserted)) == 1
 
 
+def test_transaction_auto_derives_from_private_changes():
+    ds = Dataset()
+    ds.load(DATA, "ttl")
+    ds.reasoning.run("rdfs-simple")
+    ds.reasoning.set_query_setting({"default": "auto", "profile": "rdfs-simple"})
+    with ds.transaction() as tx:
+        tx.update("INSERT DATA { <urn:b> a <urn:Student> }")
+        for override in (None, InferenceOverrides(mode="auto")):
+            result = tx.query(PEOPLE, inference=override)
+            assert isinstance(result, QuerySolutions)
+            assert sorted(row["x"].value for row in result) == ["urn:a", "urn:b"]
+        tx.update("DELETE DATA { <urn:a> a <urn:Student> }")
+        result = tx.query(PEOPLE)
+        assert isinstance(result, QuerySolutions)
+        assert [row["x"].value for row in result] == ["urn:b"]
+
+
 def test_service_view_reads_the_query_commit():
     ds = Dataset()
     ds.settings.retention.set(keep_commits=10)

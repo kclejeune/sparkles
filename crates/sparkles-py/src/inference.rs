@@ -84,6 +84,27 @@ impl Overrides {
         include: Option<bool>,
         opts: &mut QueryOptions,
     ) -> Result<Effective> {
+        self.resolve(ds, include, opts, false)
+    }
+
+    pub fn apply_write(
+        &self,
+        ds: &Dataset,
+        include: Option<bool>,
+        opts: &mut QueryOptions,
+    ) -> Result<()> {
+        self.resolve(ds, include, opts, true)?;
+        opts.views = None;
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        ds: &Dataset,
+        include: Option<bool>,
+        opts: &mut QueryOptions,
+        write: bool,
+    ) -> Result<Effective> {
         if self.mode.is_some() && include.is_some() {
             return Err(Error::invalid(
                 "choose either include_inferred or inference.mode",
@@ -102,6 +123,13 @@ impl Overrides {
             Some(ReasoningMode::Auto(_)) => Mode::Auto,
             _ => Mode::Materialized,
         });
+        // A write view shares its base commit number. Auto's freshness test
+        // cannot see the private delta, so derive against the view itself.
+        let mode = if write && matches!(mode, Mode::Auto) {
+            Mode::Demand
+        } else {
+            mode
+        };
         let (profile, max_derived) = match mode {
             Mode::Off | Mode::Materialized => {
                 if self.profile.is_some() || self.max_derived.is_some() {
