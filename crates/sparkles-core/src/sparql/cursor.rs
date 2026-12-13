@@ -4343,7 +4343,7 @@ impl Operator {
             Kind::CountHalfJoin { anti: true, .. } => Some("CountAntiJoin"),
             _ => None,
         };
-        let mut node = countjoin::rewrite(ctx, node);
+        let (_rewrite_credit, mut node) = countjoin::rewrite(ctx, node)?;
         // Every merge-eligible join is also binary-eligible, so whether the node
         // materializes does not depend on the order its children turn out to have.
         // An operator that evaluates EXISTS streams when every EXISTS pattern does.
@@ -5425,7 +5425,12 @@ impl Operator {
         let began = Instant::now();
         let count = match &mut self.state {
             State::Merge(merge) if merge.supports_count() => {
-                merge.count(ctx, &mut self.children, options, !self.skip_row_accounting)?
+                let count =
+                    merge.count(ctx, &mut self.children, options, !self.skip_row_accounting)?;
+                if self.skip_row_accounting {
+                    merge.finish_count_inputs(ctx, &mut self.children, options)?;
+                }
+                count
             }
             State::Binary(binary) if binary.counts_rows(ctx) => {
                 // the batches of a spilled join are bounded as the join's own are
@@ -5660,6 +5665,11 @@ impl Operator {
                 }
                 State::Merge(merge) => {
                     let batch = merge.next(ctx, &mut self.children, options, &self.vars, cap)?;
+                    if batch.is_none() && self.skip_row_accounting {
+                        // A nullable shared suffix needs ordinary compatibility
+                        // checks, but a counted merge still owes both input reads.
+                        merge.finish_count_inputs(ctx, &mut self.children, options)?;
+                    }
                     if merge.spooled_runs > 0 {
                         let mut counters = self.info.counters.take().unwrap_or_default();
                         counters.insert("spilledBytes".into(), merge.spilled.into());

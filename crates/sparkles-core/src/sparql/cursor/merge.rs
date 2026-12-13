@@ -1107,21 +1107,31 @@ impl Merge {
                 )?;
             }
         }
-        // A CountJoin charges both inputs through EOF just like the eager
-        // count. An empty left input skips the entire right subtree.
-        if !limit_rows {
-            if children[0].rows == 0 {
-                children[1].mark_skipped(crate::sparql::exec::LEFT_EMPTY);
-            } else {
-                for (input, child) in self.inputs.iter_mut().zip(children) {
-                    input.buffer = None;
-                    while !child.done && child.next(ctx, options, cap)?.is_some() {
-                        ctx.check()?;
-                    }
+        Ok(total)
+    }
+
+    /// A CountJoin reads both inputs through EOF, even when no remaining
+    /// key can match. Do this before the operator releases its children.
+    pub(super) fn finish_count_inputs(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+    ) -> Result<()> {
+        if self.filter.is_some() {
+            return Ok(());
+        }
+        self.inputs = Default::default();
+        if children[0].rows == 0 {
+            children[1].mark_skipped(crate::sparql::exec::LEFT_EMPTY);
+        } else {
+            for child in children {
+                while !child.done && child.next(ctx, options, options.batch_rows)?.is_some() {
+                    ctx.check()?;
                 }
             }
         }
-        Ok(total)
+        Ok(())
     }
 
     /// Count compatible run multiplicities without constructing join output.
@@ -1888,6 +1898,62 @@ mod tests {
         }
         assert_eq!(n, 4);
         assert_eq!(op.rows, u32::MAX as usize + 3);
+    }
+
+    #[test]
+    fn nullable_composite_count_charges_both_inputs_at_single_row_batches() {
+        let mut node = Node::leaf(
+            Kind::CountJoin {
+                algo: JoinAlgo::Merge,
+                var: 2,
+                keys: vec![0, 1],
+            },
+            vec![2],
+            1.0,
+            String::new(),
+        );
+        node.children = vec![
+            values(vec![0, 1], &[vec![1, -1]]),
+            values(vec![0, 1], &[vec![2, 7], vec![3, 8]]),
+        ];
+        for child in &mut node.children {
+            child.sorted = child.vars.clone();
+            let Kind::Values(table) = &mut child.kind else {
+                unreachable!()
+            };
+            table.sorted = child.sorted.clone();
+        }
+        node.children[1].certain = vec![0, 1];
+        let options = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        for reverse in [false, true] {
+            if reverse {
+                node.children.swap(0, 1);
+            }
+            let eager = context(1 << 20);
+            let expected = exec::execute_materialized(&eager, &node).unwrap().0;
+            let work = eager.rows_produced();
+            assert_eq!(work, 4);
+            for limit in [work, work - 1] {
+                let ctx = context_set(1 << 20, None, true, |ctx| ctx.max_rows_produced = limit);
+                let mut op =
+                    Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
+                        .unwrap();
+                assert!(matches!(
+                    &op.children[0].state,
+                    super::super::State::Merge(merge) if !merge.supports_count()
+                ));
+                let answer = op.next(&ctx, &options, 1);
+                if limit == work {
+                    assert_eq!(answer.unwrap().unwrap().table.cols, expected.table.cols);
+                    assert_eq!(ctx.rows_produced(), work);
+                } else {
+                    assert!(matches!(answer, Err(Error::BudgetExceeded(_))));
+                }
+            }
+        }
     }
 
     #[test]

@@ -402,48 +402,39 @@ impl Spooler {
             });
         }
         loop {
-            // Merge like-sized generations, rather than rewriting a growing run for
-            // each new small run. The aggregate cap also bounds handles when many
-            // generations coexist. In that case combine the smallest files first.
-            let same_level = self.runs.iter().find_map(|run| {
-                let indices: Vec<_> = self
-                    .runs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, other)| other.level == run.level)
-                    .take(self.fan_in)
-                    .map(|(i, _)| i)
-                    .collect();
-                (indices.len() == self.fan_in).then_some(indices)
-            });
-            let indices = if let Some(indices) = same_level {
-                indices
+            // Only adjacent runs may be combined. For a heavy key, equal
+            // probe numbers from successive chunks must stay in build order.
+            let same_level = self
+                .runs
+                .windows(self.fan_in)
+                .position(|runs| runs.iter().all(|run| run.level == runs[0].level));
+            let start = if let Some(start) = same_level {
+                start
             } else if self.runs.len() >= MAX_OUTPUT_RUNS {
-                self.smallest(self.fan_in)
+                self.smallest_window()
             } else {
                 break;
             };
-            self.combine(ctx, indices)?;
+            self.combine(ctx, start)?;
         }
         Ok(())
     }
 
-    fn smallest(&self, count: usize) -> Vec<usize> {
-        let mut indices: Vec<_> = (0..self.runs.len()).collect();
-        indices.sort_unstable_by_key(|&i| self.runs[i].run.bytes());
-        indices.truncate(count);
-        indices
+    fn smallest_window(&self) -> usize {
+        self.runs
+            .windows(self.fan_in)
+            .enumerate()
+            .min_by_key(|(_, runs)| runs.iter().map(|r| r.run.bytes()).sum::<u64>())
+            .expect("at least one full merge window")
+            .0
     }
 
-    /// Merge a bounded set while retaining its inputs until the output is admitted
-    /// and finished. SpillWriter charges temporary disk overlap; SeqMerge charges
-    /// reader frames, and this method charges its additional output and writer.
-    fn combine(&mut self, ctx: &Arc<Ctx>, mut indices: Vec<usize>) -> Result<()> {
-        indices.sort_unstable();
-        let mut selected = Vec::with_capacity(indices.len());
+    /// Retain source order both within this merge and among later merges.
+    /// SeqMerge uses the input index as the tie breaker for equal probe numbers.
+    fn combine(&mut self, ctx: &Arc<Ctx>, start: usize) -> Result<()> {
+        let mut selected = Vec::with_capacity(self.fan_in);
         let mut level = 0;
-        for i in indices.into_iter().rev() {
-            let run = self.runs.remove(i);
+        for run in self.runs.drain(start..start + self.fan_in) {
             level = level.max(run.level + 1);
             selected.push(run.run);
         }
@@ -479,10 +470,13 @@ impl Spooler {
         let run = writer.finish()?;
         self.bytes += run.bytes();
         self.merge_passes += 1;
-        self.runs.push(SpoolRun {
-            run: Arc::new(run),
-            level,
-        });
+        self.runs.insert(
+            start,
+            SpoolRun {
+                run: Arc::new(run),
+                level,
+            },
+        );
         Ok(())
     }
 }
@@ -1417,11 +1411,11 @@ impl JoinSpill {
         }
         let mut spooler = self.spooler.take().expect("a spooler");
         spooler.boundary(ctx)?;
-        // Finish with bounded fan-in, taking the smallest files first rather than
+        // Finish with bounded fan-in, taking the smallest adjacent set first rather than
         // repeatedly merging a large prefix with each new file.
         while spooler.runs.len() > fan_in {
-            let indices = spooler.smallest(fan_in);
-            spooler.combine(ctx, indices)?;
+            let start = spooler.smallest_window();
+            spooler.combine(ctx, start)?;
         }
         self.stats.written += spooler.bytes;
         self.stats.merge_passes += spooler.merge_passes;
@@ -1910,6 +1904,48 @@ mod tests {
                 assert!(ctx.mem_peak() <= 352 << 10);
             }
         }
+        assert_eq!(spill.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn ordered_spill_keeps_build_order_across_consolidations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let ctx = context(1 << 20, Some(&spill));
+        // Each successive build chunk matches the same two probe rows.
+        // Uneven chunk sizes also exercise the final size-based selection.
+        let mut spooler = Spooler::new(&ctx, ctx.spill.as_ref().unwrap(), &[RIGHT], 16, 3).unwrap();
+        let mut expected = [Vec::new(), Vec::new()];
+        for chunk in 0..53 {
+            for (index, matches) in expected.iter_mut().enumerate() {
+                let probe = index as u64 + 1;
+                for offset in 0..=chunk % 4 {
+                    let value = Id(1000 * probe + 10 * chunk + offset);
+                    spooler.out.table.push_row(&[value]);
+                    spooler.seq.push(Id(probe));
+                    matches.push(value);
+                }
+            }
+            spooler.boundary(&ctx).unwrap();
+        }
+        assert!(spooler.merge_passes > 1);
+        assert!(spooler.runs.len() > spooler.fan_in);
+        while spooler.runs.len() > spooler.fan_in {
+            spooler.combine(&ctx, spooler.smallest_window()).unwrap();
+        }
+        let runs: Vec<_> = spooler.runs.iter().map(|run| run.run.clone()).collect();
+        let mut merge = SeqMerge::new(&ctx, &runs, 1, 16).unwrap();
+        let mut out = Table::new(vec![RIGHT]);
+        while merge.pull(&ctx, &mut out, None, 7).unwrap() {}
+        assert_eq!(out.cols[0], expected.concat());
+        drop((merge, runs, spooler));
         assert_eq!(spill.reserved_bytes(), 0);
     }
 

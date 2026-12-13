@@ -16230,6 +16230,9 @@ pub(super) fn vector_counter_is_property(key: &str) -> bool {
     )
 }
 
+/// Maximum number of ranked hits between cancellation checks.
+const REJOIN_POLL: usize = 32;
+
 /// Visit hits in input order and rank order within each input. A bound
 /// subject probes one chain. A wildcard still visits the full ranking.
 /// Build the chains backwards so duplicates never change rank order.
@@ -16245,7 +16248,7 @@ fn ranked_matches(
     let mut links = Charged::<Vec<usize>, _>::empty(ctx.charge(0)?)?;
     let hash = |&(s, _): &(u64, usize)| s.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for row in 0..rows {
-        if row.is_multiple_of(1024) {
+        if row.is_multiple_of(REJOIN_POLL) {
             ctx.check()?;
         }
         let key = subject(row).filter(|id| !id.is_undef());
@@ -16256,7 +16259,7 @@ fn ranked_matches(
             if heads.is_empty() {
                 links.reserve(hits.len())?;
                 for (i, h) in hits.iter().enumerate().rev() {
-                    if i.is_multiple_of(1024) {
+                    if (hits.len() - 1 - i).is_multiple_of(REJOIN_POLL) {
                         ctx.check()?;
                     }
                     let item = (h.s, i);
@@ -16276,7 +16279,7 @@ fn ranked_matches(
             };
             let mut steps = 0usize;
             while i < hits.len() {
-                if steps.is_multiple_of(1024) {
+                if steps.is_multiple_of(REJOIN_POLL) {
                     ctx.check()?;
                 }
                 visit(row, &hits[i])?;
@@ -16285,7 +16288,7 @@ fn ranked_matches(
             }
         } else {
             for (i, h) in hits.iter().enumerate() {
-                if i.is_multiple_of(1024) {
+                if i.is_multiple_of(REJOIN_POLL) {
                     ctx.check()?;
                 }
                 if key.is_none_or(|s| s.0 == h.s) {
@@ -16344,14 +16347,14 @@ fn vector_rejoin_cancels_inside_a_single_ranked_group() {
         };
         10000
     ];
-    for rows in [1, 2] {
+    for (rows, key) in [(1, Some(Id(7))), (2, Some(Id(7))), (2, Some(Id::UNDEF))] {
         ctx.cancel.store(false, AtomicOrdering::Relaxed);
         let mut calls = 0;
         let result = ranked_matches(
             &ctx,
             &hits,
             rows,
-            |_| Some(Id(7)),
+            |_| key,
             |_, _| {
                 calls += 1;
                 ctx.cancel.store(true, AtomicOrdering::Relaxed);
@@ -16359,7 +16362,7 @@ fn vector_rejoin_cancels_inside_a_single_ranked_group() {
             },
         );
         assert!(matches!(result, Err(Error::Cancelled)));
-        assert!(calls <= 1024);
+        assert!((1..=32).contains(&calls));
         assert_eq!(ctx.live_bytes(), 0);
     }
 }
@@ -16395,7 +16398,7 @@ pub(super) fn vector_search<'ctx>(
             .col_of(qv)
             .ok_or_else(|| Error::invalid("spk:vectorSearch: the query variable is unbound"))?;
         for r in 0..inp.len() {
-            if r.is_multiple_of(1024) {
+            if r.is_multiple_of(REJOIN_POLL) {
                 ctx.check()?;
             }
             let id = inp.get(r, col);
@@ -16514,7 +16517,7 @@ pub(super) fn vector_search<'ctx>(
             subject_charge = Some(ctx.charge(count as u64 * 8)?);
             let mut s = Vec::with_capacity(count);
             for i in 0..count {
-                if i.is_multiple_of(1024) {
+                if i.is_multiple_of(REJOIN_POLL) {
                     ctx.check()?;
                 }
                 if let Some(id) = subject(i)
