@@ -42,6 +42,72 @@ fn selection(ds: &Dataset) -> Value {
 }
 
 #[test]
+fn inferred_browse_accepts_legacy_v2_but_refuses_unverified_record_formats() {
+    let ds = fixture();
+    materialize(&ds);
+    let current = ds.reasoning_record().unwrap();
+    let mut legacy = sparkles::reasoning::ReasoningRecord {
+        reasoning_format: 2,
+        profile: current.profile,
+        inferred: current.inferred,
+        at: current.at,
+        commit: current.commit,
+        position_source: current.position_source,
+        dataset_id: current.dataset_id,
+        ..Default::default()
+    };
+    ds.state().set_reasoning(Some(legacy.clone())).unwrap();
+    let page = call(&ds, "hierarchy", selection(&ds)).unwrap();
+    assert_eq!(page["inferenceSource"]["profile"], "rdfs");
+    for format in [0, 1, 4] {
+        legacy.reasoning_format = format;
+        ds.state().set_reasoning(Some(legacy.clone())).unwrap();
+        assert!(matches!(
+            call(&ds, "hierarchy", selection(&ds)),
+            Err(sparkles::Error::Conflict(_))
+        ));
+    }
+}
+
+#[test]
+fn inferred_browse_pins_v3_routing_provenance_and_uses_the_resolved_profile() {
+    let ds = fixture();
+    let mut record = ds
+        .reasoning()
+        .run(&ReasonRequest {
+            profile_request: Some(sparkles_reasoner::ProfileRequest::Auto),
+            ..Default::default()
+        })
+        .unwrap()
+        .record;
+    assert_eq!(record.reasoning_format, 3);
+    assert_eq!(record.requested_profile.as_deref(), Some("auto"));
+    let page = call(&ds, "hierarchy", selection(&ds)).unwrap();
+    let source = &page["inferenceSource"];
+    assert_eq!(source["profile"], "owl-rl");
+    assert_eq!(source["producerCommit"], record.commit.unwrap());
+
+    // Changing only routing metadata invalidates the old pin at the same commit.
+    record.router_version = Some(record.router_version.unwrap() + 1);
+    ds.state().set_reasoning(Some(record.clone())).unwrap();
+    let mut pinned = selection(&ds);
+    pinned["sourceId"] = source["sourceId"].clone();
+    assert!(matches!(
+        call(&ds, "hierarchy", pinned),
+        Err(sparkles::Error::Conflict(_))
+    ));
+    let fresh = call(&ds, "hierarchy", selection(&ds)).unwrap();
+    assert_ne!(fresh["inferenceSource"]["sourceId"], source["sourceId"]);
+
+    record.resolved_profile = Some("rdfs".into());
+    ds.state().set_reasoning(Some(record)).unwrap();
+    assert!(matches!(
+        call(&ds, "hierarchy", selection(&ds)),
+        Err(sparkles::Error::Conflict(_))
+    ));
+}
+
+#[test]
 fn inferred_browse_kept_roots_and_children_read_only_pinned_pages() {
     let ds = fixture();
     call(&ds, "classify", json!({"threads":1, "assertions":false})).unwrap();

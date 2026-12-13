@@ -103,9 +103,14 @@ impl Backups<'_> {
         if let Some(mut record) = recorded.and_then(|r| r.value.clone())
             && record.commit.is_none_or(|c| c <= cap.commit.seq)
         {
-            record.reasoning_format = 2;
+            // Keep the legacy backup floor without downgrading routed records.
+            record.reasoning_format = record.reasoning_format.max(2);
+            crate::formats::check_settings(
+                crate::reasoning::RECORD_FILE,
+                &serde_json::json!({ "reasoningFormat": record.reasoning_format }),
+            )?;
             extra.push((
-                "reasoning.json".into(),
+                crate::reasoning::RECORD_FILE.into(),
                 serde_json::to_vec_pretty(&record)
                     .map_err(|e| crate::Error::invalid(e.to_string()))?,
             ));

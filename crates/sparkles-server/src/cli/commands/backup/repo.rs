@@ -1784,7 +1784,8 @@ fn reasoning_file(root: &Path, seq: u64) -> Option<(String, Vec<u8>)> {
     if info.commit.is_some_and(|c| c > seq) {
         return None;
     }
-    info.reasoning_format = 2;
+    // Keep the legacy backup floor without downgrading routed records.
+    info.reasoning_format = info.reasoning_format.max(2);
     Some((
         "reasoning.json".into(),
         serde_json::to_vec_pretty(&info).ok()?,
@@ -2494,6 +2495,28 @@ fn policy_json(
 mod tests {
     use super::*;
     use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn closed_backup_preserves_the_reasoning_format_at_the_capture_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        for format in [2, 3] {
+            let mut record = json!({
+                "reasoningFormat": format, "profile": "rdfs", "commit": 7,
+                "inferred": 1, "at": "2026-01-01T00:00:00Z"
+            });
+            if format == 3 {
+                record["requestedProfile"] = json!("auto");
+                record["resolvedProfile"] = json!("rdfs");
+            }
+            std::fs::write(dir.path().join("reasoning.json"), record.to_string()).unwrap();
+            assert!(reasoning_file(dir.path(), 6).is_none());
+            let (_, bytes) = reasoning_file(dir.path(), 7).unwrap();
+            let archived: J = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(archived["reasoningFormat"], format);
+            assert_eq!(archived["requestedProfile"], record["requestedProfile"]);
+            assert_eq!(archived["resolvedProfile"], record["resolvedProfile"]);
+        }
+    }
 
     #[test]
     fn backup_repo_parser_parity() {

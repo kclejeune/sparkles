@@ -381,24 +381,26 @@ fn a_unification_keeps_the_value_of_an_initial_binding() {
 fn the_rewriting_is_charged_to_the_memory_budget() {
     let pad = "p".repeat(16 * 1024);
     let mut onto = String::from("ex:A a owl:Class .\n");
-    for i in 0..30 {
+    for i in 0..4 {
         onto.push_str(&format!(
             "ex:p{i}_{pad} a owl:ObjectProperty ; rdfs:domain ex:A .\n"
         ));
     }
     let s = store(&onto);
+    // Four properties keep the terminology small. Each independent subject adds
+    // a VALUES table with 64 KiB of padding, so 32 tables fill the budget on padding alone.
+    let mut q = String::from("SELECT * { ");
+    for i in 0..32 {
+        q.push_str(&format!("?v{i} a ex:A . "));
+    }
+    q.push('}');
     let o = QueryOptions {
-        // past the terminology's charge, below the four factored VALUES tables' emitted charge
         max_memory_bytes: Some(2 << 20),
         ..ql(Some(1_000_000))
     };
-    let e = query(
-        s.snapshot(),
-        "SELECT * { ?a a ex:A . ?b a ex:A . ?c a ex:A . ?d a ex:A }",
-        &o,
-    )
-    .err()
-    .expect("the rewriting passes the memory budget");
+    let e = query(s.snapshot(), &q, &o)
+        .err()
+        .expect("the rewriting passes the memory budget");
     assert!(e.to_string().contains("the OWL 2 QL rewriting"), "{e}");
 }
 

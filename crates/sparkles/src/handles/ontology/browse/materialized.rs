@@ -113,13 +113,22 @@ impl Ontologies {
                 "materialized browsing requires a complete input view".into(),
             ));
         }
-        let record = self.ds.reasoning_record().ok_or_else(|| {
-            Error::NotFound("no recorded materialization for this browser view".into())
-        })?;
+        let record = self
+            .ds
+            .reasoning_record_with(&|| check(&scope.opts))?
+            .ok_or_else(|| {
+                Error::NotFound("no recorded materialization for this browser view".into())
+            })?;
         let Some(commit) = record.commit else {
             return Err(changed());
         };
-        if record.reasoning_format != 2
+        // Format 3 adds routing provenance. Both versions identify the executed
+        // profile in `profile` and the materialized output position in `commit`.
+        if !matches!(record.reasoning_format, 2 | 3)
+            || record
+                .resolved_profile
+                .as_deref()
+                .is_some_and(|profile| profile != record.profile)
             || record.position_source.as_deref() != Some("commit")
             || record.dataset_id.as_deref() != Some(scope.snap.dataset_id.to_string().as_str())
             || record.inherited_stale
@@ -244,7 +253,10 @@ impl Ontologies {
     pub(super) fn verify_browse_source(&self, scope: &Scope) -> Result<()> {
         check(&scope.opts)?;
         if let Some(source) = &scope.inference_source {
-            let record = self.ds.reasoning_record().ok_or_else(changed)?;
+            let record = self
+                .ds
+                .reasoning_record_with(&|| check(&scope.opts))?
+                .ok_or_else(changed)?;
             if fingerprint(&record, &scope.opts)? != source.record_fingerprint {
                 return Err(changed());
             }

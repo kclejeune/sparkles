@@ -46,6 +46,76 @@ fn repositories_persist_and_fixed_entries_are_immutable() {
     assert!(repos.remove("local").unwrap());
 }
 
+#[cfg(feature = "reasoning")]
+#[test]
+fn backup_refuses_a_newer_live_reasoning_format_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = backup::open(
+        &config("local", &dir.path().join("repo")),
+        &Default::default(),
+    )
+    .unwrap();
+    let ds = sparkles::Dataset::open(dir.path().join("db")).unwrap();
+    ds.update("INSERT DATA { <urn:s> a <urn:C> }").unwrap();
+    let mut record = ds.reasoning().run(&Default::default()).unwrap().record;
+    assert_eq!(record.commit, Some(ds.head_commit().seq));
+    record.reasoning_format = sparkles::formats::settings_file(sparkles::reasoning::RECORD_FILE)
+        .unwrap()
+        .writes
+        + 1;
+    ds.state().set_reasoning(Some(record)).unwrap();
+
+    let backups = ds.backups(&repo);
+    let result = backups.create_with(
+        &CreateOptions {
+            dataset_name: "wiki".into(),
+            ..create_options("newer")
+        },
+        &Default::default(),
+    );
+    assert!(matches!(result, Err(Error::Unsupported(_))));
+    assert!(backups.get("newer").unwrap().is_none());
+}
+
+#[cfg(feature = "reasoning")]
+#[test]
+fn backup_preserves_the_automatic_reasoning_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = backup::open(
+        &config("local", &dir.path().join("repo")),
+        &Default::default(),
+    )
+    .unwrap();
+    let ds = sparkles::Dataset::open(dir.path().join("db")).unwrap();
+    ds.update("INSERT DATA { <urn:s> a <urn:C> }").unwrap();
+    let record = ds
+        .reasoning()
+        .run(&sparkles::reasoning::ReasonRequest {
+            profile_request: Some(sparkles_reasoner::ProfileRequest::Auto),
+            ..Default::default()
+        })
+        .unwrap()
+        .record;
+    assert_eq!(record.reasoning_format, 3);
+    assert_eq!(record.requested_profile.as_deref(), Some("auto"));
+    ds.backups(&repo)
+        .create_with(
+            &CreateOptions {
+                dataset_name: "wiki".into(),
+                ..create_options("routed")
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let restored = dir.path().join("restored");
+    backup::blocking(&repo)
+        .restore_to_dir("routed", &restored, &Default::default())
+        .unwrap();
+    let bytes = std::fs::read(restored.join("reasoning.json")).unwrap();
+    let archived: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(archived, serde_json::to_value(record).unwrap());
+}
+
 #[test]
 fn backup_restore_identity_and_omitted_branches() {
     let dir = tempfile::tempdir().unwrap();
