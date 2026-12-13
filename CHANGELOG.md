@@ -24,7 +24,7 @@
   auxiliary indexes, encrypted data, paused jobs and Kubernetes deployment.
   Item 66 retains the implementation and seven verification gates.
 - Item 793 compared incremental OWL 2 EL classification with ELK 0.6.0 across
-  [300 pinned cases](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+  [300 pinned cases](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk)
   on Atlas. Item 1725 checked the [incremental classifier and same-tier rebuilds](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
   for item 753 on the same host.
 - Item 1105 made admission use the [cursor's merge key check](docs/specs/X14-unified-executor/SPEC.md#one-join-kernel-library)
@@ -6215,7 +6215,7 @@ bytes or requiring a dataset migration. Unknown envelope versions are refused.
 
 ## Earlier roadmap completion records
 
-The [prior roadmap ledger](https://github.com/kclejeune/sparkles/blob/de6141d347de586a7d62535957a071fab129fc7d/docs/ROADMAP-DETAILS.md#L1342-L1781)
+The [prior roadmap ledger](https://github.com/kclejeune/sparkles/blob/de6141d347de586a7d62535957a071fab129fc7d/docs/ROADMAP.md#L1342-L1781)
 preserves the full completion inventory and its links to spec Outcomes and
 benchmark records. The entries below retain records that did not point to a
 spec Outcome or workload report in that ledger. References to retired systems

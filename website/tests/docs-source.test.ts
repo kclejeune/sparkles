@@ -383,6 +383,10 @@ describe("link rewriting", () => {
       "/benchmarks/methodology/#choosing-a-host",
     );
     assert.equal(docsSite.resolveLink("ROADMAP.md", path.join(DOCS_DIR, "BENCHMARKS.md")), "https://github.com/kclejeune/sparkles/blob/main/docs/ROADMAP.md");
+    assert.equal(
+      docsSite.resolveLink("benchmarks/engine/RESULTS.md#results", path.join(DOCS_DIR, "BENCHMARKING.md")),
+      "https://github.com/kclejeune/sparkles/blob/main/docs/benchmarks/engine/RESULTS.md#results",
+    );
 
     const overview = docsSite.preparePage(DOC_PAGES.find((p) => p.id === "benchmarks/index") as DocPage);
     assert.match(overview.render, /\[Run the benchmarks\]\(\/benchmarks\/methodology\/\)/);

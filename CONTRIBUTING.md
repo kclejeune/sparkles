@@ -67,7 +67,7 @@ test matrix.
 
 Commit in logical chunks that compile and pass their tests, without attribution trailers.
 When a feature or roadmap item lands, update its specification's Outcome section,
-[docs/FEATURES.md](docs/FEATURES.md), affected feature guides and [docs/ROADMAP.md](docs/ROADMAP.md)
+[docs/FEATURES.md](docs/FEATURES.md), affected feature guides and the [numbered roadmap entry](docs/ROADMAP-DETAILS.md)
 in the same change, following the documentation style and review rules in
 [AGENTS.md](AGENTS.md).
 

@@ -87,6 +87,7 @@ const REPOSITORY_REFERENCES = new Set([
   "docs/REMOTE-EXECUTORS.md",
   "docs/ROADMAP.md",
   "docs/ROADMAP-DETAILS.md",
+  "docs/benchmarks/engine/RESULTS.md",
   "docs/benchmarks/synthetic/RECORDS.md",
   "docs/examples/resource-catalog/README.md",
   "crates/sparkles/resources/entity-representation/v1/README.md",

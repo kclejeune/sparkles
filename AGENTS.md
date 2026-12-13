@@ -95,7 +95,7 @@ adds to this file and does not override it.
   configuration and no competing heavy work. Never pool or compare timings across hosts,
   even hosts with the same hardware, and qualify a second host's results separately.
 - A measured slowdown that a gate accepts still gets a follow-up item in
-  [docs/ROADMAP.md](docs/ROADMAP.md), added in the same change that accepts it. This holds
+  [docs/ROADMAP-DETAILS.md](docs/ROADMAP-DETAILS.md), added in the same change that accepts it. This holds
   for a loosened gate and a tradeoff taken on purpose. A difference that the comparison's
   own rule calls noise needs no item. For the Intel rule that is a ratio whose 95%
   interval reaches 1.0 or a median added time of at most 0.5 µs, and for other A/Bs a
@@ -121,7 +121,7 @@ adds to this file and does not override it.
   current feature status.
 - Current capability details and limitations belong in the feature-category guides
   linked from [FEATURES.md](docs/FEATURES.md). Keep configuration, usage and roadmap
-  sections discoverable there. FEATURES owns the capability matrix, and ROADMAP owns
+  sections discoverable there. FEATURES owns the capability matrix, and the engineering index records
   item priorities and dependencies. Preserve existing links when moving content.
 - Benchmark methodology and results belong in `docs/benchmarks/<workload>/README.md`
   and `RESULTS.md`, linked from the benchmark index. Keep raw run records immutable
@@ -131,7 +131,7 @@ adds to this file and does not override it.
 - When a roadmap item or spec phase ships, update its spec's Outcome section,
   [docs/FEATURES.md](docs/FEATURES.md), the relevant
   [benchmark report](docs/benchmarks/README.md) when there are numbers, and the item's
-  row in [docs/ROADMAP.md](docs/ROADMAP.md), all in the same
+  row in [docs/ROADMAP-DETAILS.md](docs/ROADMAP-DETAILS.md), all in the same
   change. Update the affected feature guide too. A new known gap in feature documentation
   gets a roadmap item in the same commit.
 - Write documentation as plain technical prose in full sentences. Describe Sparkles and
