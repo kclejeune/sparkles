@@ -4101,7 +4101,16 @@ fn a_skipped_count_input_marks_its_described_children() {
             }
             assert_eq!(c.status(), CursorStatus::Complete);
             assert_eq!(answer, expected, "{fallback:?}; {rows}");
-            let count = find(c.plan(), "MergeJoin").expect("a merge below the count");
+            let group = find(c.plan(), "CountJoin").expect("a count join");
+            let [count] = group.children.as_slice() else {
+                panic!("expected one streamed join below the count: {group:?}");
+            };
+            // A sort on only the leading variable leaves an unordered
+            // suffix, so the physical join can also be a tuple hash.
+            assert!(matches!(
+                count.operator.operator.as_str(),
+                "MergeJoin" | "HashJoin"
+            ));
             assert_eq!(count.children.len(), 2, "{count:?}");
             let runs = find(&count.children[1], "CountJoinFromRuns")
                 .unwrap_or_else(|| panic!("{fallback:?}: {count:?}"));
