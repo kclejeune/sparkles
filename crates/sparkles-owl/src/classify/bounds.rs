@@ -7285,6 +7285,7 @@ fn classify_inner(
 }
 
 pub(super) mod complement;
+pub(super) mod finite;
 mod guarded;
 mod split;
 mod tableau;

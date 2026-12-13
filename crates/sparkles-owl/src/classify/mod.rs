@@ -10621,6 +10621,44 @@ impl Saturation {
                 }
             }
         }
+        // A flat ABox with an enumeration and complement definitions may
+        // admit simultaneous finite countermodels before rooted saturation.
+        if !shapes.has_swrl
+            && shapes.palette
+            && shapes.pure_complements > 0
+            && shapes.named_assertions > 0
+            && with_taxonomy
+            && !limits.el_only
+            && !limits.partial
+            && limits.counting()
+            && limits.rooted()
+            && bounds::enabled(limits)
+        {
+            let session = certified::Session {
+                limits,
+                admitted: &admitted,
+                held: held_bytes,
+                peak: std::cell::Cell::new(call_peak),
+                defer: std::cell::Cell::new(false),
+            };
+            let source = self.source_len;
+            let answer = bounds::finite::classify(self, axioms, &session);
+            call_peak = session.peak.get();
+            match answer {
+                Ok(Some((tax, mut stats))) => {
+                    self.source_len = source;
+                    stats.added = source.unwrap_or(axioms.len());
+                    stats.locality_work = locality_work;
+                    stats.locality_discarded_dl_work = module_dl_work;
+                    return Ok((true, Some(tax), stats));
+                }
+                Ok(None) | Err(Error::Memory { .. }) => (),
+                Err(e) => {
+                    self.invalidate_for_error();
+                    return Err(e);
+                }
+            }
+        }
         let mut abox_effort = individuals::Effort::default();
         if !shapes.has_swrl
             && shapes.named_assertions >= 8

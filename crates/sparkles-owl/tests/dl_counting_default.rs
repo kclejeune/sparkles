@@ -144,3 +144,42 @@ fn the_default_classifier_keeps_eligible_tier_d_contexts_across_an_edit() {
         Classifier::of(&held).classify(&limits).unwrap().taxonomy
     );
 }
+
+#[test]
+fn finite_bounds_rebuild_named_types_after_an_edit() {
+    let base = axioms("
+        EquivalentClasses(:Kind ObjectOneOf(:a :b :c :d))
+        EquivalentClasses(:Left ObjectComplementOf(:Right))
+        DisjointUnion(:All :Left :Right)
+        EquivalentClasses(:Counted ObjectIntersectionOf(:Person ObjectMinCardinality(2 :likes :Kind)))
+        DifferentIndividuals(:a :b :c :d)
+        ObjectPropertyAssertion(:likes :x :a)
+        ClassAssertion(:Person :x)
+    ");
+    let more = axioms("ObjectPropertyAssertion(:likes :x :b)");
+    let mut k = Classifier::of(&base);
+    let limits = Limits {
+        threads: 1,
+        dl_work: Some(1),
+        ..Limits::default()
+    };
+    for present in [false, true, false] {
+        if present {
+            k.add(&more);
+        }
+        let result = k.classify(&limits).unwrap();
+        assert!(result.complete && result.stats.bounds_certified);
+        assert!(k.excluded().is_empty());
+        assert!(result.taxonomy.top().classes.contains(&c("All")));
+        let types = k.realization().unwrap().types;
+        let (_, x) = types
+            .iter()
+            .find(|(n, _)| n.as_str() == "http://ex.org/x")
+            .unwrap();
+        assert_eq!(x.contains(&c("Counted")), present);
+        assert!(!x.contains(&c("Left")) && !x.contains(&c("Right")));
+        if present {
+            k.remove(&more);
+        }
+    }
+}
