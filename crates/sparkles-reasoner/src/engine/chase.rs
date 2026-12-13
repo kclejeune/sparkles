@@ -1550,7 +1550,8 @@ impl<'a> WitnessProbe<'a> {
                         }
                         cols.push(Self::opt(slot, b).unwrap());
                     }
-                    let h = match self.terms.try_find_tail(*key, &cols) {
+                    let terms = self.terms;
+                    let h = match terms.try_find_tail(*key, &cols, || self.poll_stop()) {
                         Ok(Some(h)) => h,
                         Ok(None) => return EnterOutcome::Failed,
                         Err(e) => {
@@ -2690,6 +2691,38 @@ mod tests {
             assert_eq!(budget.used(), 0);
             cancel.store(true, Ordering::Relaxed);
         }
+
+        // Let both slot passes finish, then cancel just after the 32nd
+        // serialized column. Count actual writes, independent of probe ticks.
+        cancel.store(false, Ordering::Relaxed);
+        let written = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let count = written.clone();
+        let stop = cancel.clone();
+        crate::terms::TAIL_COLUMN_WRITTEN.set(Some(Box::new(move || {
+            count.set(count.get() + 1);
+            if count.get() == 32 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })));
+        let mut b = vec![42; cr.body.nvars];
+        let baseline = terms.budget().used();
+        let mut probe = WitnessProbe::new(&g, &terms, cr, &abort, &limits);
+        let matched = probe.satisfies_component(&[0], &mut b);
+        crate::terms::TAIL_COLUMN_WRITTEN.set(None);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(!matched && probe.stopped && probe.err.is_none());
+        assert!(
+            (32..=64).contains(&written.get()),
+            "wrote {} columns",
+            written.get()
+        );
+        assert_eq!(terms.budget().used(), baseline);
+        assert_eq!(budget.used(), 0);
+        cancel.store(false, Ordering::Relaxed);
+        let mut retry = WitnessProbe::new(&g, &terms, cr, &abort, &limits);
+        assert!(retry.satisfies_component(&[0], &mut b));
+        assert_eq!(terms.budget().used(), baseline);
+        assert_eq!(budget.used(), 0);
     }
 
     /// P1-1 regression: wide n-ary witness unification must pre-admit `frame.newly` spill
@@ -2824,15 +2857,18 @@ mod tests {
         drop(cursor_held);
         assert_eq!(cursor_tight.used(), 0);
 
-        // 4. `Terms::try_find_tail`: short tails (<= 15 cols) allocate zero heap bytes;
-        //    wide tails (> 15 cols) pre-admit before allocating.
+        // 4. `Terms::try_find_tail`: short tails (key <= 128 bytes) allocate zero heap bytes;
+        //    wide tails (key > 128 bytes) pre-admit before allocating.
         let short_cols = [u1.0; 8];
         let zero_headroom = Budget::new(Some(terms.heap_bytes()));
         terms.set_budget(&zero_headroom).unwrap();
-        assert_eq!(terms.try_find_tail(rel_key, &short_cols).unwrap(), None);
+        assert_eq!(
+            terms.try_find_tail(rel_key, &short_cols, || false).unwrap(),
+            None
+        );
         let wide_cols = [u1.0; 20];
         let err = terms
-            .try_find_tail(rel_key, &wide_cols)
+            .try_find_tail(rel_key, &wide_cols, || false)
             .expect_err("wide tail lookup (>128B key) must fail pre-admission with zero headroom");
         let err_any: anyhow::Error = err.into();
         assert!(BudgetFailure::from_anyhow(&err_any).is_some());

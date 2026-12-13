@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static TAIL_COLUMN_WRITTEN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     // One-shot interleaving at the unlocked, fully prepared publication boundary.
     static REGEX_PREPARED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -138,16 +140,31 @@ fn tail_len(cols: usize) -> Option<usize> {
 }
 
 /// Write a tail's key (`TAIL`, `rel`, and `cols`) into `dst`, whose length must equal
-/// `tail_len(cols.len())`.
-fn write_tail_key(dst: &mut [u8], rel: u64, cols: &[u64]) {
+/// `tail_len(cols.len())`. A stopped lookup must discard the partial key.
+fn write_tail_key(
+    dst: &mut [u8],
+    rel: u64,
+    cols: &[u64],
+    mut poll_stop: impl FnMut() -> bool,
+) -> Option<()> {
     dst[..TAIL.len()].copy_from_slice(TAIL);
     let mut off = TAIL.len();
     dst[off..off + 8].copy_from_slice(&rel.to_le_bytes());
     off += 8;
     for c in cols {
+        if poll_stop() {
+            return None;
+        }
         dst[off..off + 8].copy_from_slice(&c.to_le_bytes());
         off += 8;
+        #[cfg(test)]
+        TAIL_COLUMN_WRITTEN.with_borrow_mut(|hook| {
+            if let Some(f) = hook {
+                f();
+            }
+        });
     }
+    Some(())
 }
 
 /// Write a chase-null key (`CHASE_NULL`, `rule_id`, `exist_idx`, and `frontier`) into `dst`.
@@ -165,12 +182,12 @@ fn write_chase_null_key(dst: &mut [u8], rule_id: usize, exist_idx: usize, fronti
 }
 
 /// The key of a tail: [`TAIL`], the relation's key and the columns.
-fn tail_key(rel: u64, cols: &[u64]) -> Option<Vec<u8>> {
+fn tail_key(rel: u64, cols: &[u64], poll_stop: impl FnMut() -> bool) -> Option<Vec<u8>> {
     let n = tail_len(cols.len())?;
     let mut key = Vec::new();
     key.try_reserve_exact(n).ok()?;
     key.resize(n, 0);
-    write_tail_key(&mut key, rel, cols);
+    write_tail_key(&mut key, rel, cols, poll_stop)?;
     Some(key)
 }
 
@@ -1019,7 +1036,7 @@ impl Terms {
         let overflow = || BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow);
         let n = tail_len(cols.len()).ok_or_else(overflow)?;
         let temporary = Held::try_new_exact(&self.budget(), n)?;
-        let key = tail_key(rel, cols).ok_or_else(overflow)?;
+        let key = tail_key(rel, cols, || false).ok_or_else(overflow)?;
         self.local_keyed(Some(temporary), key, LocalTerm::Tail(Vec::new()), true)
     }
 
@@ -1028,7 +1045,7 @@ impl Terms {
     pub(crate) fn tail_entry(&self, h: u64) -> Option<Vec<u8>> {
         let (rel, cols) = self.tail(h)?;
         let cols: Vec<u64> = cols.collect();
-        tail_key(rel, &cols)
+        tail_key(rel, &cols, || false)
     }
 
     /// Whether any local blank node (`LocalTerm::BNode` or `LocalTerm::RuleBNode`) has been
@@ -1043,26 +1060,35 @@ impl Terms {
         let n = tail_len(cols.len())?;
         let mut stack = [0u8; 128];
         if n <= stack.len() {
-            write_tail_key(&mut stack[..n], rel, cols);
+            write_tail_key(&mut stack[..n], rel, cols, || false)?;
             return self.locals.read().unwrap().map.get(&stack[..n]).copied();
         }
-        let key = tail_key(rel, cols)?;
+        let key = tail_key(rel, cols, || false)?;
         self.locals.read().unwrap().map.get(key.as_slice()).copied()
     }
 
-    /// Like [`find_tail`](Self::find_tail), pre-admitting any temporary heap key buffer
-    /// for wide tails (>15 tail columns) before allocating.
-    pub fn try_find_tail(&self, rel: u64, cols: &[u64]) -> Result<Option<u64>, BudgetFailure> {
+    /// Like [`find_tail`](Self::find_tail), but pre-admit any temporary heap key
+    /// and poll once per serialized column, including on the stack path.
+    /// The witness probe records a stop in its callback. Return no handle in
+    /// that case, without looking up a partially written key.
+    pub fn try_find_tail(
+        &self,
+        rel: u64,
+        cols: &[u64],
+        poll_stop: impl FnMut() -> bool,
+    ) -> Result<Option<u64>, BudgetFailure> {
         let Some(n) = tail_len(cols.len()) else {
             return Ok(None);
         };
         let mut stack = [0u8; 128];
         if n <= stack.len() {
-            write_tail_key(&mut stack[..n], rel, cols);
+            if write_tail_key(&mut stack[..n], rel, cols, poll_stop).is_none() {
+                return Ok(None);
+            }
             return Ok(self.locals.read().unwrap().map.get(&stack[..n]).copied());
         }
         let _temporary = Held::try_new_exact(&self.budget(), n)?;
-        let Some(key) = tail_key(rel, cols) else {
+        let Some(key) = tail_key(rel, cols, poll_stop) else {
             return Ok(None);
         };
         Ok(self.locals.read().unwrap().map.get(key.as_slice()).copied())
