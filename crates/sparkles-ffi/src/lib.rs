@@ -13,10 +13,13 @@ uniffi::setup_scaffolding!();
 #[global_allocator]
 static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
 
+// Shared with the Python binding, whose source distribution includes this file.
 mod admin;
 mod algorithms;
 pub mod encode;
 mod error;
+#[path = "../../sparkles-py/src/export.rs"]
+mod export;
 mod patch;
 pub use patch::PatchReport;
 mod advanced;

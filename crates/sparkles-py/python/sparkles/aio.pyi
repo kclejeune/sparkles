@@ -718,6 +718,7 @@ class Dataset:
         compression: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> bytes | None: ...
     async def replace(
         self,

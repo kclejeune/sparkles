@@ -1,7 +1,9 @@
 //! Dataset administration on the facade. Kotlin handles retain and check their owner.
+use crate::export;
 use crate::{ErrorKind, FfiDataset, FfiError, FfiReadTxn, FfiResult};
 use sparkles::history::{At, SnapshotOptions};
 use sparkles::task::{Cancel, Control, Progress};
+use sparkles::{RdfSyntax, codec::Codec};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -432,38 +434,69 @@ impl FfiDataset {
         Ok(self.inner.ds.backup(path)?.display().to_string())
     }
     pub fn dump_to_path(&self, path: String, format: String, at: Option<String>) -> FfiResult<u64> {
-        let format = rdf_format(&format)?;
-        let snap = match at {
-            Some(at) => self.begin_read_at(at)?.snap.clone(),
-            None => self.head(),
+        let read = match at {
+            Some(at) => self.begin_read_at(at)?,
+            None => self.begin_read(),
         };
-        let file = std::fs::File::create(path).map_err(sparkles::Error::from)?;
-        dump_snapshot(&snap, std::io::BufWriter::new(file), format)
+        read.export_path(path, Some(format), None, None, FfiOperation::new(None))
     }
 }
 
-pub(crate) fn dump_snapshot(
+/// Serialize the selected snapshot, including a pinned historical read. A graph
+/// selection produces triples even when the destination can hold quads.
+fn dump_snapshot(
     snap: &sparkles::store::Snapshot,
-    w: impl std::io::Write,
-    format: oxrdfio::RdfFormat,
-) -> FfiResult<u64> {
-    let mut out = oxrdfio::RdfSerializer::from_format(format).for_writer(w);
+    w: &mut dyn std::io::Write,
+    syntax: RdfSyntax,
+    graph: Option<&oxrdf::GraphName>,
+    control: &Control,
+) -> sparkles::Result<u64> {
     let mut count = 0;
-    snap.for_each_quad(|ids| {
-        if !format.supports_datasets() && ids[3] != sparkles::id::Id::DEFAULT_GRAPH {
-            return Ok(());
+    let mut visit =
+        |datasets: bool, emit: &mut dyn FnMut(oxrdf::Quad, bool) -> std::io::Result<()>| {
+            snap.for_each_quad(|ids| {
+                control.check()?;
+                if graph.is_none() && !datasets && ids[3] != sparkles::id::Id::DEFAULT_GRAPH {
+                    return Ok(());
+                }
+                if let Some(q) = snap.quad_to_terms(ids)
+                    && graph.is_none_or(|g| *g == q.graph_name)
+                {
+                    emit(q, graph.is_none() && datasets)?;
+                    count += 1;
+                }
+                Ok(())
+            })
+        };
+    match syntax {
+        RdfSyntax::Rdf(format) => {
+            let mut out = oxrdfio::RdfSerializer::from_format(format).for_writer(w);
+            visit(format.supports_datasets(), &mut |q, dataset| {
+                if dataset {
+                    out.serialize_quad(&q)
+                } else {
+                    out.serialize_triple(oxrdf::TripleRef::new(&q.subject, &q.predicate, &q.object))
+                }
+            })?;
+            out.finish()?;
         }
-        if let Some(q) = snap.quad_to_terms(ids) {
-            if format.supports_datasets() {
-                out.serialize_quad(&q)?;
-            } else {
-                out.serialize_triple(oxrdf::TripleRef::new(&q.subject, &q.predicate, &q.object))?;
-            }
-            count += 1;
+        RdfSyntax::Jena(format) => {
+            let mut out = sparkles::jena_formats::RdfWriter::new(format, w);
+            visit(format.quads(), &mut |q, dataset| {
+                if dataset {
+                    out.quad(&q)
+                } else {
+                    out.triple(&oxrdf::Triple::new(q.subject, q.predicate, q.object))
+                }
+            })?;
+            out.finish()?;
         }
-        Ok(())
-    })?;
-    out.finish().map_err(sparkles::Error::from)?;
+        RdfSyntax::OwlFunctional => {
+            return Err(sparkles::Error::unsupported(
+                "OWL functional syntax is read-only",
+            ));
+        }
+    }
     Ok(count)
 }
 
@@ -475,10 +508,53 @@ impl FfiReadTxn {
             snap: self.snap.clone(),
         })
     }
+    pub fn export_path(
+        &self,
+        path: String,
+        format: Option<String>,
+        graph: Option<String>,
+        compression: Option<String>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<u64> {
+        operation.control.check()?;
+        let path = std::path::Path::new(&path);
+        let syntax = match format {
+            Some(f) => RdfSyntax::from_name(&f).or_else(|| RdfSyntax::from_extension(&f)),
+            None => RdfSyntax::from_path(path),
+        }
+        .ok_or_else(|| bad("unknown RDF format"))?;
+        let graph = graph
+            .map(|name| {
+                if name.is_empty() {
+                    return Ok(oxrdf::GraphName::DefaultGraph);
+                }
+                oxrdf::NamedNode::new(name)
+                    .map(Into::into)
+                    .map_err(|e| bad(e.to_string()))
+            })
+            .transpose()?;
+        let codec = match compression {
+            Some(name) => Codec::parse(&name)?,
+            None => Codec::from_extension(path).unwrap_or_default(),
+        };
+        Ok(export::publish(
+            path,
+            codec,
+            &|| operation.control.check(),
+            |w| dump_snapshot(&self.snap, w, syntax, graph.as_ref(), &operation.control),
+        )?)
+    }
+
     pub fn dump(&self, format: String) -> FfiResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        dump_snapshot(&self.snap, &mut bytes, rdf_format(&format)?)?;
-        Ok(bytes)
+        let mut out = export::Collected::new(export::DEFAULT_LIMIT);
+        dump_snapshot(
+            &self.snap,
+            &mut out,
+            RdfSyntax::Rdf(rdf_format(&format)?),
+            None,
+            &Control::none(),
+        )?;
+        Ok(out.bytes)
     }
 }
 

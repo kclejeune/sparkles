@@ -846,6 +846,9 @@ class Dataset:
         *,
         from_graph: _GraphName | str | None = None,
         compression: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> bytes | None: ...
     def backup(self, directory: _Path) -> str: ...
     @property

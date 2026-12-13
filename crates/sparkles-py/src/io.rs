@@ -10,6 +10,7 @@
 //! copy. An output is written by the engine's writer.
 
 use crate::errors::{EngineResult, invalid};
+use crate::export;
 use crate::results::PyQuadIterator;
 use crate::terms::{PyQuad, PyTriple};
 use oxrdf::{GraphName, NamedNode, Quad, TripleRef};
@@ -1035,33 +1036,22 @@ struct PyFileWriter(Py<PyAny>);
 impl Write for PyFileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         Python::attach(|py| {
-            self.0
+            let n = self
+                .0
                 .bind(py)
                 .call_method1("write", (PyBytes::new(py, buf),))
+                .and_then(|n| n.extract::<usize>())
                 .map_err(std::io::Error::other)?;
-            Ok(buf.len())
+            if n > buf.len() {
+                return Err(std::io::Error::other("invalid stream write count"));
+            }
+            Ok(n)
         })
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Run `f` on a buffered, compressed writer to `sink`, then finish the compression.
-fn write_through<W: Write>(
-    sink: W,
-    codec: Codec,
-    f: impl FnOnce(&mut dyn Write) -> sparkles::Result<u64>,
-) -> sparkles::Result<u64> {
-    let enc = codec.writer(sink, None, 1)?;
-    let mut w = BufWriter::with_capacity(1 << 16, enc);
-    let n = f(&mut w)?;
-    let enc = w
-        .into_inner()
-        .map_err(|e| sparkles::Error::Io(e.into_error()))?;
-    enc.finish()?;
-    Ok(n)
 }
 
 /// Write to `out`, without the GIL unless `out` is a Python file object: `f` gets a
@@ -1083,22 +1073,40 @@ pub fn write_to(
     codec: Option<Codec>,
     f: impl FnOnce(&mut dyn Write) -> sparkles::Result<u64>,
 ) -> sparkles::Result<Option<Vec<u8>>> {
+    write_checked(out, codec, export::DEFAULT_LIMIT, &|| Ok(()), f)
+}
+
+pub fn write_checked(
+    out: Output,
+    codec: Option<Codec>,
+    limit: usize,
+    check: &dyn Fn() -> sparkles::Result<()>,
+    f: impl FnOnce(&mut dyn Write) -> sparkles::Result<u64>,
+) -> sparkles::Result<Option<Vec<u8>>> {
+    check()?;
     match out {
         Output::Bytes => {
-            let mut buf = Vec::new();
-            write_through(&mut buf, codec.unwrap_or(Codec::None), f)?;
-            Ok(Some(buf))
+            let mut buf = export::Collected::new(limit);
+            export::encode(&mut buf, codec.unwrap_or_default(), check, f)?;
+            Ok(Some(buf.bytes))
         }
         Output::Path(p) => {
             let codec = codec
                 .or_else(|| Codec::from_extension(&p))
-                .unwrap_or(Codec::None);
-            let file = std::fs::File::create(&p)?;
-            write_through(file, codec, f)?;
+                .unwrap_or_default();
+            export::publish(&p, codec, check, f)?;
             Ok(None)
         }
         Output::File(obj) => {
-            write_through(PyFileWriter(obj), codec.unwrap_or(Codec::None), f)?;
+            export::encode(PyFileWriter(obj), codec.unwrap_or_default(), check, f).map_err(
+                |e| match e {
+                    sparkles::Error::Io(io) => sparkles::Error::Io(std::io::Error::new(
+                        io.kind(),
+                        format!("stream may contain partial output: {io}"),
+                    )),
+                    other => other,
+                },
+            )?;
             Ok(None)
         }
     }

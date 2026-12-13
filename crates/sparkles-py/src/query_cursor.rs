@@ -2,7 +2,7 @@
 use crate::admin;
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;
-use crate::io::{Output, output_from_py, write_to};
+use crate::io::{Output, output_from_py, write_checked};
 use crate::results::{PyQuerySolution, Vars};
 use crate::terms::PyVariable;
 use pyo3::prelude::*;
@@ -266,13 +266,21 @@ impl<S: Slot> Serializing<S> {
     fn run(
         mut self,
         out: Output,
+        flag: Arc<AtomicBool>,
         write: impl FnOnce(&mut S::Cursor, &mut dyn std::io::Write) -> sparkles::Result<u64>,
     ) -> sparkles::Result<Option<Vec<u8>>> {
         let cursor = self
             .cursor
             .as_mut()
             .expect("cursor taken for serialization");
-        let result = write_to(out, None, |w| write(cursor, w));
+        let ctl = sparkles::task::Control::with_cancel(flag);
+        let result = write_checked(
+            out,
+            None,
+            crate::export::DEFAULT_LIMIT,
+            &|| ctl.check(),
+            |w| write(cursor, w),
+        );
         self.error = result.as_ref().err().map(ToString::to_string);
         result
     }
@@ -538,8 +546,9 @@ impl PyQueryCursor {
             })
             .ok_or_else(|| invalid(py, "serialize a fresh open cursor before iterating it"))?;
         let job = Serializing::new(self.state.clone(), cursor);
+        let flag = self.cancel.clone();
         let buf = interrupt::run(py, &self.cancel, move || {
-            job.run(out, |cursor, writer| {
+            job.run(out, flag, |cursor, writer| {
                 write_cursor_solutions(cursor, fmt, writer, None).map(|_| 0)
             })
         })?;
@@ -893,8 +902,9 @@ impl PyGraphCursor {
             })
             .ok_or_else(|| invalid(py, "serialize a fresh open cursor before iterating it"))?;
         let job = Serializing::new(self.state.clone(), cursor);
+        let flag = self.cancel.clone();
         let buf = interrupt::run(py, &self.cancel, move || {
-            job.run(out, |cursor, writer| {
+            job.run(out, flag, |cursor, writer| {
                 if native {
                     sparkles::sparql::results::write_cursor_graph_native_json(
                         cursor, writer, None, None,

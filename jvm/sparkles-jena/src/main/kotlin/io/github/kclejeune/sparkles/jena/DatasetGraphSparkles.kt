@@ -587,32 +587,45 @@ public class DatasetGraphSparkles internal constructor(
     /** Evidence settings, durable holds, reference resolution, proposals, reviews and withdrawals (spec C25). */
     public fun evidence(): SparklesEvidence = SparklesEvidence(this)
 
-    /** Serialize one committed snapshot with bounded native byte batches. */
-    public fun dump(output: OutputStream, lang: Lang) {
-        checkOpen()
-        if (txn() != null) throw JenaTransactionException("dump runs outside a transaction")
-        val read = pinned?.fork() ?: ffi { handle.ffi.beginRead() }
-        read.use { r ->
-            ffi { r.dumpCursor(lang.contentType.contentTypeStr) }.use { cursor ->
-                SparklesOperation().use { operation ->
-                    try {
-                        do {
-                            checkOpen()
-                            val batch = ffi { cursor.nextChunk(65536u, operation.native) }
-                            output.write(batch.batch)
-                        } while (!batch.done)
-                    } finally { cursor.release() }
-                }
+    /** The caller owns the stream. It can hold a partial document after an error. */
+    public fun dump(output: OutputStream, lang: Lang): Unit = SparklesOperation().use { dump(output, lang, it) }
+
+    public fun dump(output: OutputStream, lang: Lang, operation: SparklesOperation) {
+        dumpRead().use { read ->
+            ffi { read.dumpCursor(lang.contentType.contentTypeStr) }.use { cursor ->
+                try {
+                    do {
+                        checkOpen()
+                        val batch = ffi { cursor.nextChunk(65536u, operation.native) }
+                        output.write(batch.batch)
+                        ffi { operation.native.check() }
+                    } while (!batch.done)
+                } catch (e: java.io.IOException) {
+                    throw java.io.IOException("Stream may contain partial output", e)
+                } finally { cursor.release() }
             }
         }
     }
 
-    public fun dump(path: Path) {
+    private fun dumpRead(): FfiReadTxn {
         checkOpen()
         if (txn() != null) throw JenaTransactionException("dump runs outside a transaction")
-        val lang = org.apache.jena.riot.RDFLanguages.filenameToLang(path.toString())
-            ?: throw IllegalArgumentException("unknown RDF format: $path")
-        java.nio.file.Files.newOutputStream(path).use { dump(it, lang) }
+        return pinned?.fork() ?: ffi { handle.ffi.beginRead() }
+    }
+
+    /** Publish a complete file. Omitted syntax and compression follow the filename independently. */
+    @JvmOverloads
+    public fun dump(path: Path, lang: Lang? = null, fromGraph: Node? = null, compression: String? = null): Unit =
+        SparklesOperation().use { dump(path, lang, fromGraph, compression, it) }
+
+    public fun dump(path: Path, lang: Lang?, fromGraph: Node?, compression: String?, operation: SparklesOperation) {
+        val graph = fromGraph?.let {
+            require(Quad.isDefaultGraph(it) || it.isURI) { "Select the default graph or a named graph IRI" }
+            if (Quad.isDefaultGraph(it)) "" else it.uri
+        }
+        dumpRead().use { read ->
+            ffi { read.exportPath(path.toAbsolutePath().toString(), lang?.contentType?.contentTypeStr, graph, compression, operation.native) }
+        }
     }
 
     public fun compact(): Unit = SparklesOperation().use { compact(it) }

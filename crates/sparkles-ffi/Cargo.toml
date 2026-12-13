@@ -27,6 +27,7 @@ path = "src/bin/uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
 [dependencies]
+tempfile = "3"
 uniffi = "=0.32.2"
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }
@@ -46,10 +47,7 @@ sparkles-fmt = { path = "../sparkles-fmt", optional = true }
 sparkles-alloc = { path = "../sparkles-alloc", optional = true, features = ["local-dynamic-tls"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31.3", default-features = false, optional = true }
-
-[dev-dependencies]
-tempfile = "3"
+nix = { version = "0.31.3", default-features = false }
 
 [features]
 default = ["text", "geo", "reasoning", "ontology", "shacl", "shex", "backup", "graphql", "fmt", "mimalloc"]
@@ -69,7 +67,7 @@ mimalloc = ["dep:sparkles-alloc"]
 # the uniffi-bindgen binary
 bindgen = ["uniffi/cli"]
 # Private isolated-process test probe. It is absent from default builds.
-algorithm-test-probe = ["dep:nix"]
+algorithm-test-probe = []
 
 [workspace]
 

@@ -3276,6 +3276,7 @@ name = "sparkles-py"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nix",
  "oxrdf",
  "oxrdfio",
  "pyo3",
@@ -3287,6 +3288,7 @@ dependencies = [
  "sparkles-reasoner",
  "sparkles-shacl",
  "sparkles-shex",
+ "tempfile",
 ]
 
 [[package]]

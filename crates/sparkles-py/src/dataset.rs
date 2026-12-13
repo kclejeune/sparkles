@@ -3,8 +3,7 @@
 
 use crate::errors::{EngineResult, invalid, new_err};
 use crate::io::{
-    Output, codec_from_py, format_from_py, format_of_output, output_from_py, serialize_quads,
-    source_from_py, write_output,
+    codec_from_py, format_from_py, format_of_output, output_from_py, source_from_py, write_checked,
 };
 use crate::results::{
     PyPatchStats, PyQuadIterator, PyQuerySolutions, PyQueryTriples, PyUpdateStats,
@@ -1399,7 +1398,10 @@ impl PyDataset {
 
     /// Serialize the dataset (a quad format: every graph; a triple format: the default
     /// graph or `from_graph`). Returns bytes when `output` is `None`.
-    #[pyo3(signature = (output = None, format = None, *, from_graph = None, compression = None))]
+    /// Paths are replaced only after close. A stream may contain partial output on
+    /// failure. The encoded bytes returned in memory default to a 64 MiB limit.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (output = None, format = None, *, from_graph = None, compression = None, cancel = None, timeout = None, max_bytes = None))]
     fn dump<'py>(
         &self,
         py: Python<'py>,
@@ -1407,6 +1409,9 @@ impl PyDataset {
         format: Option<&Bound<'py, PyAny>>,
         from_graph: Option<&Bound<'py, PyAny>>,
         compression: Option<&str>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+        max_bytes: Option<usize>,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let out = output_from_py(output)?;
         let format = match format_from_py(format)?.or_else(|| format_of_output(&out)) {
@@ -1421,30 +1426,28 @@ impl PyDataset {
         let codec = codec_from_py(py, compression)?;
         let graph = opt(from_graph, graph_from_py)?;
         let ds = self.ds(py)?;
-        if let Output::Path(p) = &out
-            && let Some(dir) = p.parent()
-            && !dir.as_os_str().is_empty()
-            && !dir.exists()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("No such directory: {}", dir.display()),
+        let extra = interrupt::additional(cancel)?;
+        let buf = interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+            let check = || {
+                ctl.check()?;
+                if let Some(extra) = &extra {
+                    extra.check()?;
+                }
+                Ok(())
+            };
+            let syntax = sparkles::RdfSyntax::from(format);
+            write_checked(
+                out,
+                codec,
+                max_bytes.unwrap_or(crate::export::DEFAULT_LIMIT),
+                &check,
+                |w| match graph {
+                    Some(g) => ds.dump_graph(g.as_ref(), w, syntax),
+                    None => ds.dump(w, syntax),
+                },
             )
-            .into());
-        }
-        write_output(py, out, codec, move |w| match (graph, format) {
-            (None, crate::io::Fmt::Rdf(f)) => ds.dump(w, f),
-            (None, crate::io::Fmt::Jena(_)) => {
-                // a triple syntax holds the default graph, as `dump` writes it
-                let g = (!format.supports_datasets()).then_some(GraphName::DefaultGraph);
-                let quads = ds.quads(g.as_ref().map(|g| g.as_ref()), None, None, None);
-                serialize_quads(w, format, ds.prefixes(), quads, false)
-            }
-            (Some(g), _) => {
-                let quads = ds.quads(Some(g.as_ref()), None, None, None);
-                serialize_quads(w, format, ds.prefixes(), quads, false)
-            }
-        })
+        })?;
+        Ok(buf.map(|b| PyBytes::new(py, &b)))
     }
 
     /// Merge the pending changes into a new index generation.

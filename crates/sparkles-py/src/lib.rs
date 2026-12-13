@@ -16,6 +16,7 @@ mod catalog;
 mod dataset;
 mod errors;
 mod evidence;
+mod export;
 mod forms;
 mod graphql;
 mod handles;

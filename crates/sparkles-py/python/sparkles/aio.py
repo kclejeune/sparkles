@@ -465,13 +465,16 @@ class Dataset:
         compression: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> bytes | None:
-        return await self._call(
-            lambda ds: ds.dump(
-                output, format, from_graph=from_graph, compression=compression
+        return await self._controlled(
+            lambda ds, tok, _, rem: ds.dump(
+                output, format, from_graph=from_graph, compression=compression,
+                cancel=tok, timeout=rem, max_bytes=max_bytes,
             ),
             cancel=cancel,
             timeout=timeout,
+            write=output is not None,
         )
 
     async def replace(
