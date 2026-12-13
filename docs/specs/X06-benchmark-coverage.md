@@ -1614,8 +1614,34 @@ per query after three warmups. HTTP time includes execution.
 | `star-join` | 23.66 | 22.50 |
 | `star-lookup` | 3.38 | — |
 
-Item 328 also covers execution and HTTP increases on any of the 30 queries in the
-Atlas verification of the commit introducing this section against `516bb774`.
+The next Atlas comparison used `516bb774` and `29c996f0`. The later binary
+was byte-identical to the one built from `3a3a37a1`. All 30 answers matched.
+On the eight-round repeat with 40 requests per query, median execution time
+for `values-star` rose from 17 to 19 µs, a 12.4% increase using unrounded
+times. Median HTTP time was unchanged at 1.982 ms.
+
+The following increases use the same rule as the first table. The eight-round
+repeat replaces the first measurement for `values-star` only.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `employee-docs` | 1.95 | — |
+| `exists-join` | 13.55 | — |
+| `expr-bind-group` | — | 2.00 |
+| `group-avg` | 18.26 | 27.50 |
+| `lang-filter` | 11.29 | — |
+| `optional-chain` | 82.59 | 165.50 |
+| `order-by-full` | 440.85 | 1300.50 |
+| `star-join` | 25.97 | 31.50 |
+| `star-lookup` | 4.09 | — |
+| `values-star` | 2.10 | — |
+
+The index join now tracks total buffer capacity as each table grows. This
+avoids rescanning the other tables and preserves the memory checks before
+and after each allocation. Item 328 covers remaining execution and HTTP
+increases across all 30 queries in the Atlas verification of the commit
+introducing this repair against `516bb774`.
+
 Before the next batch that changes query execution, repeat the comparison in
 both orders on a quiet Intel host. Bisect persistent execution costs with the same data and query plans.
 For increases confined to HTTP, measure response encoding and transfer separately.

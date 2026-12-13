@@ -104,6 +104,8 @@ thread_local! {
     pub(crate) static FORCE_INDEX_JOIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// tests: read fused stars by subject walks (`Some(true)`) or per pattern
     pub(crate) static FORCE_WALK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whole-set capacity measurements during one probe read.
+    static PROBE_CAPACITY_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Physical compatibility checks, for regressions that must bound candidate work.
     static COMBINE_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1393,20 +1395,25 @@ fn poll_cancel(ctx: &Ctx) -> Result<()> {
 
 /// Exact retained capacity bytes of one probe table, matching `cursor::capacity_bytes`.
 pub(super) fn table_capacity_bytes(table: &Table) -> u64 {
-    let columns = table
-        .cols
-        .iter()
-        .map(|c| c.capacity() as u64 * size_of::<Id>() as u64)
-        .sum::<u64>();
-    columns
-        .max(table.len as u64 * 8 * u64::from(table.width() == 0))
+    column_bytes(table)
         .saturating_add(table.vars.capacity() as u64 * size_of::<VarId>() as u64)
         .saturating_add(table.sorted.capacity() as u64 * size_of::<VarId>() as u64)
         .saturating_add(table.cols.capacity() as u64 * size_of::<Vec<Id>>() as u64)
         .saturating_add(128)
 }
 
+fn column_bytes(table: &Table) -> u64 {
+    let ids = if table.cols.is_empty() {
+        table.len as u64
+    } else {
+        table.cols.iter().map(|c| c.capacity() as u64).sum()
+    };
+    ids.saturating_mul(size_of::<Id>() as u64)
+}
+
 fn tables_capacity_bytes(out: &[Table]) -> u64 {
+    #[cfg(test)]
+    PROBE_CAPACITY_SCANS.with(|n| n.set(n.get() + 1));
     out.iter()
         .fold(0u64, |acc, t| acc.saturating_add(table_capacity_bytes(t)))
 }
@@ -1421,31 +1428,70 @@ fn needs_growth(tab: &Table, add: usize) -> bool {
                 .any(|c| c.len().saturating_add(add) > c.capacity()))
 }
 
-/// Projected total capacity bytes of `out` if `out[t]` grows to hold `add` additional
-/// accepted rows.
-fn projected_growth_bytes(out: &[Table], t: usize, add: usize) -> u64 {
-    let mut total = 0u64;
-    for (idx, tab) in out.iter().enumerate() {
-        if idx != t {
-            total = total.saturating_add(table_capacity_bytes(tab));
-            continue;
-        }
-        let new_len = tab.len.saturating_add(add);
-        let mut columns = 0u64;
-        for c in &tab.cols {
-            let next =
-                sparkles_budget::sizes::vec_grown(c.capacity(), c.len(), add, size_of::<Id>());
-            columns = columns.saturating_add(next as u64 * size_of::<Id>() as u64);
-        }
-        let tab_bytes = columns
-            .max(new_len as u64 * 8 * u64::from(tab.width() == 0))
-            .saturating_add(tab.vars.capacity() as u64 * size_of::<VarId>() as u64)
-            .saturating_add(tab.sorted.capacity() as u64 * size_of::<VarId>() as u64)
-            .saturating_add(tab.cols.capacity() as u64 * size_of::<Vec<Id>>() as u64)
-            .saturating_add(128);
-        total = total.saturating_add(tab_bytes);
+/// The charge covers all probe tables, even when a reader sees only one.
+/// The row limit applies to the current reader, including its delta scans.
+struct ProbeBudget<'a> {
+    bytes: u64,
+    rows: usize,
+    admit: &'a mut dyn FnMut(u64) -> Result<()>,
+}
+
+impl<'a> ProbeBudget<'a> {
+    fn new(out: &[Table], admit: &'a mut dyn FnMut(u64) -> Result<()>) -> Result<Self> {
+        let bytes = tables_capacity_bytes(out);
+        admit(bytes)?;
+        Ok(Self {
+            bytes,
+            rows: out.iter().map(Table::len).sum(),
+            admit,
+        })
     }
-    total
+
+    #[inline]
+    fn append(
+        &mut self,
+        ctx: &Ctx,
+        tab: &mut Table,
+        add: usize,
+        write: impl FnOnce(&mut Table),
+    ) -> Result<()> {
+        let rows = self.rows.saturating_add(add);
+        ctx.check_output_rows(rows)?;
+        let growth = if needs_growth(tab, add) {
+            poll_cancel(ctx)?;
+            // Only this table's column storage changes. Zero-width tables
+            // account for one virtual Id per row.
+            let fixed = self.bytes - column_bytes(tab);
+            let next = if tab.cols.is_empty() {
+                tab.len.saturating_add(add) as u64
+            } else {
+                tab.cols
+                    .iter()
+                    .map(|c| {
+                        sparkles_budget::sizes::vec_grown(
+                            c.capacity(),
+                            c.len(),
+                            add,
+                            size_of::<Id>(),
+                        ) as u64
+                    })
+                    .sum()
+            };
+            let projected = fixed.saturating_add(next.saturating_mul(size_of::<Id>() as u64));
+            (self.admit)(projected)?;
+            Some(fixed)
+        } else {
+            None
+        };
+        write(tab);
+        tab.len += add;
+        self.rows = rows;
+        if let Some(fixed) = growth {
+            self.bytes = fixed.saturating_add(column_bytes(tab));
+            (self.admit)(self.bytes)?;
+        }
+        Ok(())
+    }
 }
 
 /// Append the rows of `ranges` in `perm`, read cluster by cluster, to `out[part(r)]`:
@@ -1460,7 +1506,7 @@ fn read_ranges(
     rule: &RowRule,
     out: &mut [Table],
     stats: &mut Stats,
-    admit: &mut dyn FnMut(u64) -> Result<()>,
+    budget: &mut ProbeBudget<'_>,
 ) -> Result<()> {
     let mut mask = ranges.bound_mask();
     for cs in cols {
@@ -1474,7 +1520,6 @@ fn read_ranges(
     for &(a, b) in rule.eqs {
         mask |= (1 << a) | (1 << b);
     }
-    let total = |out: &[Table]| out.iter().map(Table::len).sum::<usize>();
     for &(c0, c1) in clusters {
         poll_cancel(ctx)?;
         stats.seeks += 1;
@@ -1538,21 +1583,11 @@ fn read_ranges(
                                         .all(|&g| rule.graph.accepts(g)));
                             if plain {
                                 let t = ranges.part(r);
-                                let add = j - i;
-                                ctx.check_output_rows(total(out).saturating_add(add))?;
-                                let grow = needs_growth(&out[t], add);
-                                if grow {
-                                    poll_cancel(ctx)?;
-                                    admit(projected_growth_bytes(out, t, add))?;
-                                }
-                                let tab = &mut out[t];
-                                for (n, &c) in cols[t].iter().enumerate() {
-                                    tab.cols[n].extend(b.cols[c][i..j].iter().map(|&x| Id(x)));
-                                }
-                                tab.len += add;
-                                if grow {
-                                    admit(tables_capacity_bytes(out))?;
-                                }
+                                budget.append(ctx, &mut out[t], j - i, |tab| {
+                                    for (n, &c) in cols[t].iter().enumerate() {
+                                        tab.cols[n].extend(b.cols[c][i..j].iter().map(|&x| Id(x)));
+                                    }
+                                })?;
                             } else {
                                 for (step, x) in (i..j).enumerate() {
                                     if step & (POLL_WORK - 1) == (POLL_WORK - 1) {
@@ -1567,7 +1602,7 @@ fn read_ranges(
                                         r,
                                         &mut last,
                                         out,
-                                        admit,
+                                        budget,
                                     )?;
                                 }
                             }
@@ -1585,7 +1620,7 @@ fn read_ranges(
                         }
                         if r < c1 && k >= ranges.get(r).0 {
                             stats.rows += 1;
-                            push_row(ctx, rule, ranges, cols, &k, r, &mut last, out, admit)?;
+                            push_row(ctx, rule, ranges, cols, &k, r, &mut last, out, budget)?;
                         }
                     }
                 }
@@ -1596,8 +1631,8 @@ fn read_ranges(
                 Ok(r < c1)
             },
         )?;
-        ctx.check_output_rows(total(out))?;
-        admit(tables_capacity_bytes(out))?;
+        ctx.check_output_rows(budget.rows)?;
+        (budget.admit)(budget.bytes)?;
     }
     Ok(())
 }
@@ -1629,7 +1664,7 @@ fn read_ranges_gallop(
     rule: &RowRule,
     out: &mut [Table],
     stats: &mut Stats,
-    admit: &mut dyn FnMut(u64) -> Result<()>,
+    budget: &mut ProbeBudget<'_>,
 ) -> Result<()> {
     let mut mask = ranges.bound_mask();
     for cs in cols {
@@ -1648,7 +1683,6 @@ fn read_ranges_gallop(
     let pi = perm.index();
     let (ins, del) = (&ctx.snap.delta.ins[pi], &ctx.snap.delta.del[pi]);
     let delta = !ins.is_empty() || !del.is_empty();
-    let total = |out: &[Table]| out.iter().map(Table::len).sum::<usize>();
     let plain_rule = !rule.dedup && rule.eqs.is_empty();
     // the first block that can hold the next range, the block the cursor holds (with 0,
     // or one of its segments, with the segment plus one), and the row of what it holds
@@ -1691,7 +1725,7 @@ fn read_ranges_gallop(
                     if step & (POLL_WORK - 1) == (POLL_WORK - 1) {
                         poll_cancel(ctx)?;
                     }
-                    push_row(ctx, rule, ranges, cols, k, r, &mut last, out, admit)?;
+                    push_row(ctx, rule, ranges, cols, k, r, &mut last, out, budget)?;
                 }
             }
             continue;
@@ -1709,7 +1743,7 @@ fn read_ranges_gallop(
                 rule,
                 out,
                 stats,
-                admit,
+                budget,
             )?;
             continue;
         }
@@ -1794,21 +1828,11 @@ fn read_ranges_gallop(
                         .iter()
                         .all(|&g| rule.graph.accepts(g)));
             if plain {
-                let add = j - i;
-                ctx.check_output_rows(total(out).saturating_add(add))?;
-                let grow = needs_growth(&out[t], add);
-                if grow {
-                    poll_cancel(ctx)?;
-                    admit(projected_growth_bytes(out, t, add))?;
-                }
-                let tab = &mut out[t];
-                for (k, &c) in cols[t].iter().enumerate() {
-                    tab.cols[k].extend(blk.cols[c][i..j].iter().map(|&v| Id(v)));
-                }
-                tab.len += add;
-                if grow {
-                    admit(tables_capacity_bytes(out))?;
-                }
+                budget.append(ctx, &mut out[t], j - i, |tab| {
+                    for (k, &c) in cols[t].iter().enumerate() {
+                        tab.cols[k].extend(blk.cols[c][i..j].iter().map(|&v| Id(v)));
+                    }
+                })?;
             } else {
                 for (step, y) in (i..j).enumerate() {
                     if step & (POLL_WORK - 1) == (POLL_WORK - 1) {
@@ -1823,7 +1847,7 @@ fn read_ranges_gallop(
                         r,
                         &mut last,
                         out,
-                        admit,
+                        budget,
                     )?;
                 }
             }
@@ -1843,8 +1867,8 @@ fn read_ranges_gallop(
             x += 1;
         }
     }
-    ctx.check_output_rows(total(out))?;
-    admit(tables_capacity_bytes(out))?;
+    ctx.check_output_rows(budget.rows)?;
+    (budget.admit)(budget.bytes)?;
     Ok(())
 }
 
@@ -1949,7 +1973,7 @@ fn push_row(
     r: usize,
     last: &mut Option<(usize, Key)>,
     out: &mut [Table],
-    admit: &mut dyn FnMut(u64) -> Result<()>,
+    budget: &mut ProbeBudget<'_>,
 ) -> Result<()> {
     if !rule.graph.accepts(k[rule.graph_col]) || rule.eqs.iter().any(|&(a, b)| k[a] != k[b]) {
         return Ok(());
@@ -1966,22 +1990,11 @@ fn push_row(
         }
         *last = Some((r, proj));
     }
-    let accepted = out.iter().map(Table::len).sum::<usize>().saturating_add(1);
-    ctx.check_output_rows(accepted)?;
-    let grow = needs_growth(&out[t], 1);
-    if grow {
-        poll_cancel(ctx)?;
-        admit(projected_growth_bytes(out, t, 1))?;
-    }
-    let tab = &mut out[t];
-    for (i, &c) in cs.iter().enumerate() {
-        tab.cols[i].push(Id(k[c]));
-    }
-    tab.len += 1;
-    if grow {
-        admit(tables_capacity_bytes(out))?;
-    }
-    Ok(())
+    budget.append(ctx, &mut out[t], 1, |tab| {
+        for (i, &c) in cs.iter().enumerate() {
+            tab.cols[i].push(Id(k[c]));
+        }
+    })
 }
 
 /// The ranges of one pattern with their clusters and the base blocks those read.
@@ -2003,7 +2016,7 @@ fn read_probes(
         .iter()
         .map(|p| Table::new(p.scan.cols.iter().map(|c| c.1).collect()))
         .collect();
-    admit(tables_capacity_bytes(&out))?;
+    let mut budget = ProbeBudget::new(&out, admit)?;
     let gallop = ctx.opt.gallop_index_join;
     let star = spec.probes.len() > 1 && !all;
     let per_pattern: Vec<Plan> = spec
@@ -2067,7 +2080,8 @@ fn read_probes(
                 dedup: stars[0].dedup,
             };
             // tables in the walk's pattern order, then back in the probes' order
-            let mut parts: Vec<Table> = order.iter().map(|&i| out[i].clone()).collect();
+            let mut parts: Vec<Table> =
+                order.iter().map(|&i| std::mem::take(&mut out[i])).collect();
             let mask = cols.iter().flatten().fold(0, |m, &c| m | (1 << c));
             prefetch(ctx, Perm::Spo, &walk, mask, &rule)?;
             if gallop {
@@ -2079,7 +2093,7 @@ fn read_probes(
                     &rule,
                     &mut parts,
                     stats,
-                    admit,
+                    &mut budget,
                 )?;
             } else {
                 stats.blocks += wblocks;
@@ -2092,30 +2106,22 @@ fn read_probes(
                     &rule,
                     &mut parts,
                     stats,
-                    admit,
+                    &mut budget,
                 )?;
             }
             for (t, &i) in parts.into_iter().zip(&order) {
                 out[i] = t;
             }
-            admit(tables_capacity_bytes(&out))?;
-            filter_probes(ctx, spec, &mut out)?;
-            admit(tables_capacity_bytes(&out))?;
+            filter_probes(ctx, spec, &mut out, &mut budget)?;
             return Ok(out);
         }
         stats.mode = "per pattern";
     }
-    let mut prior_bytes = 0u64;
-    let remaining_base: Vec<u64> = out.iter().map(table_capacity_bytes).collect();
-    let total_initial: u64 = remaining_base.iter().copied().sum();
-    let mut suffix_bytes = total_initial;
-    for (idx, ((ranges, cl, blocks), (p, t))) in per_pattern
+    for ((ranges, cl, blocks), (p, t)) in per_pattern
         .iter()
         .zip(spec.probes.iter().zip(out.iter_mut()))
-        .enumerate()
     {
-        suffix_bytes = suffix_bytes.saturating_sub(remaining_base[idx]);
-        let other_bytes = prior_bytes.saturating_add(suffix_bytes);
+        budget.rows = 0;
         let rule = RowRule {
             graph: &p.scan.graph,
             graph_col: p.scan.graph_col,
@@ -2126,7 +2132,6 @@ fn read_probes(
         let mask = cols[0].iter().fold(0, |m, &c| m | (1 << c));
         prefetch(ctx, p.scan.perm, ranges, mask, &rule)?;
         let out_slice = std::slice::from_mut(t);
-        let mut admit_slice = |b: u64| admit(other_bytes.saturating_add(b));
         if gallop {
             read_ranges_gallop(
                 ctx,
@@ -2136,7 +2141,7 @@ fn read_probes(
                 &rule,
                 out_slice,
                 stats,
-                &mut admit_slice,
+                &mut budget,
             )?;
         } else {
             stats.blocks += blocks;
@@ -2149,24 +2154,34 @@ fn read_probes(
                 &rule,
                 out_slice,
                 stats,
-                &mut admit_slice,
+                &mut budget,
             )?;
         }
-        prior_bytes = prior_bytes.saturating_add(table_capacity_bytes(t));
     }
-    admit(tables_capacity_bytes(&out))?;
-    filter_probes(ctx, spec, &mut out)?;
-    admit(tables_capacity_bytes(&out))?;
+    filter_probes(ctx, spec, &mut out, &mut budget)?;
     Ok(out)
 }
 
-fn filter_probes(ctx: &Ctx, spec: &IndexJoinSpec, out: &mut [Table]) -> Result<()> {
+fn filter_probes(
+    ctx: &Ctx,
+    spec: &IndexJoinSpec,
+    out: &mut [Table],
+    budget: &mut ProbeBudget<'_>,
+) -> Result<()> {
+    debug_assert_eq!(budget.bytes, tables_capacity_bytes(out));
+    // Even an unchanged owned charge can return unused cursor grant space.
+    (budget.admit)(budget.bytes)?;
+    let mut filtered = false;
     for (p, t) in spec.probes.iter().zip(out.iter_mut()) {
         if !p.filter.is_empty() && !t.is_empty() {
             super::exec::apply_filter(ctx, t, &p.filter)?;
+            filtered = true;
         }
     }
-    Ok(())
+    if filtered {
+        budget.bytes = tables_capacity_bytes(out);
+    }
+    (budget.admit)(budget.bytes)
 }
 
 /// Row spans of each key of `keys` (sorted, distinct) in a column sorted on the key,
@@ -2923,6 +2938,93 @@ mod dense_ahead_tests {
     use crate::io::{RdfFormat, Source};
     use crate::store::{Store, StoreOptions};
 
+    #[test]
+    fn probe_growth_keeps_one_live_charge_without_rescanning_siblings() {
+        use crate::error::BudgetKind;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                b"@prefix e: <http://e/> . e:s e:p 1,2,3,4 ; e:q 7,8 .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        // One range also visits the delta, crossing a column growth boundary.
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <http://e/s> <http://e/p> 5,6 }",
+            &crate::sparql::QueryOptions::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let keys = [snap.lookup_iri("http://e/s").unwrap().0];
+        let probe = |iri: &str, var| {
+            let scan = ScanSpec {
+                perm: Perm::Pso,
+                prefix: vec![snap.lookup_iri(iri).unwrap().0],
+                cols: vec![(Perm::Pso.col_of(S), 0), (Perm::Pso.col_of(O), var)],
+                eqs: Vec::new(),
+                graph: GraphFilter::All,
+                graph_col: Perm::Pso.col_of(G),
+                dedup: false,
+                src: None,
+            };
+            Probe {
+                star: star_pattern(&scan, 0),
+                scan,
+                filter: Vec::new(),
+            }
+        };
+        let spec = IndexJoinSpec {
+            key: 0,
+            probes: vec![probe("http://e/q", 1), probe("http://e/p", 2)],
+        };
+        for gallop in [false, true] {
+            for walk in [false, true] {
+                let read = |ctx: &Ctx, admit: &mut dyn FnMut(u64) -> Result<()>| {
+                    let previous = FORCE_WALK.with(|f| f.replace(Some(walk)));
+                    let result =
+                        read_probes(ctx, &spec, &keys, false, &mut Stats::default(), admit);
+                    FORCE_WALK.with(|f| f.set(previous));
+                    result
+                };
+                let mut ctx = Ctx::new(snap.clone());
+                ctx.opt.gallop_index_join = gallop;
+                // A subject walk has one reader. Separate patterns each get their own.
+                ctx.max_rows = if walk { 8 } else { 6 };
+                let charge = ctx.charge(0).unwrap();
+                PROBE_CAPACITY_SCANS.with(|n| n.set(0));
+                let out = read(&ctx, &mut |bytes| charge.resize(bytes)).unwrap();
+                let scans = PROBE_CAPACITY_SCANS.with(std::cell::Cell::get);
+                assert_eq!([out[0].len(), out[1].len()], [2, 6]);
+                assert_eq!(out[0].vars, [0, 1]);
+                assert_eq!(out[1].vars, [0, 2]);
+                let retained = tables_capacity_bytes(&out);
+                assert_eq!(charge.bytes(), retained);
+                // Allow the initial measurement and one debug reconciliation.
+                assert!(scans <= 2, "walk={walk}, gallop={gallop}, scans={scans}");
+                drop(out);
+                drop(charge);
+
+                ctx.max_rows -= 1;
+                assert!(matches!(
+                    read(&ctx, &mut |_| Ok(())),
+                    Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Rows
+                ));
+                let mut limited = Ctx::new(snap.clone());
+                limited.opt.gallop_index_join = gallop;
+                limited.mem_limit = retained - 1;
+                let held = limited.charge(0).unwrap();
+                assert!(matches!(
+                    read(&limited, &mut |bytes| held.resize(bytes)),
+                    Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+                ));
+                assert!(held.bytes() < retained);
+            }
+        }
+    }
+
     /// A segmented generation with one predicate over 80,000 subjects, and a block of its
     /// PSO rows that holds many segments.
     fn store() -> (tempfile::TempDir, Store) {
@@ -3052,6 +3154,8 @@ mod dense_ahead_tests {
                 dedup: false,
             };
             let mut out = vec![Table::new(vec![0])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
             let mut stats = Stats::default();
             read_ranges_gallop(
                 &ctx,
@@ -3061,7 +3165,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .unwrap();
             assert_eq!(out[0].len(), keys.len());
@@ -3111,6 +3215,8 @@ mod dense_ahead_tests {
             dedup: false,
         };
         let mut out = vec![Table::new(vec![0])];
+        let mut admit = |_| Ok(());
+        let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
         let mut stats = Stats::default();
         read_ranges_gallop(
             &ctx,
@@ -3120,7 +3226,7 @@ mod dense_ahead_tests {
             &rule,
             &mut out,
             &mut stats,
-            &mut |_| Ok(()),
+            &mut budget,
         )
         .unwrap();
         assert_eq!(out[0].len(), keys.len() * 3);
@@ -3164,6 +3270,8 @@ mod dense_ahead_tests {
             dedup: false,
         };
         let mut out = vec![Table::new(vec![0])];
+        let mut admit = |_| Ok(());
+        let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
         let mut stats = Stats::default();
         read_ranges_gallop(
             &ctx,
@@ -3173,7 +3281,7 @@ mod dense_ahead_tests {
             &rule,
             &mut out,
             &mut stats,
-            &mut |_| Ok(()),
+            &mut budget,
         )
         .unwrap();
         assert_eq!(out[0].len(), keys.len() - 1 + 5000);
@@ -3242,6 +3350,8 @@ mod dense_ahead_tests {
             ctx.max_rows = 10;
             ctx.max_rows_produced = 10;
             let mut out = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
             let mut stats = Stats::default();
             read_ranges_gallop(
                 &ctx,
@@ -3251,13 +3361,15 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .expect("accepted rows (3) fit within max_rows=10 despite 203 raw rows");
             assert_eq!(out[0].len(), 3);
 
             // Clustered reader with max_rows = 10 also succeeds.
             let mut out_c = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out_c, &mut admit).unwrap();
             let (cl, _) = clusters(&ctx, Perm::Pso, &ranges);
             read_ranges(
                 &ctx,
@@ -3268,7 +3380,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out_c,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .expect("clustered reader succeeds when accepted rows fit");
             assert_eq!(out_c[0].len(), 3);
@@ -3276,6 +3388,8 @@ mod dense_ahead_tests {
             // Setting max_rows = 2 (< 3 accepted) MUST refuse on the 3rd accepted row.
             ctx.max_rows = 2;
             let mut out_fail = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out_fail, &mut admit).unwrap();
             let err = read_ranges_gallop(
                 &ctx,
                 Perm::Pso,
@@ -3284,7 +3398,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out_fail,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .unwrap_err();
             assert!(
@@ -3332,6 +3446,8 @@ mod dense_ahead_tests {
         ctx2.max_rows = 10;
         ctx2.max_rows_produced = 10;
         let mut out2 = vec![Table::new(vec![0, 1])];
+        let mut admit = |_| Ok(());
+        let mut budget = ProbeBudget::new(&out2, &mut admit).unwrap();
         let mut stats2 = Stats::default();
         read_ranges_gallop(
             &ctx2,
@@ -3341,7 +3457,7 @@ mod dense_ahead_tests {
             &rule2,
             &mut out2,
             &mut stats2,
-            &mut |_| Ok(()),
+            &mut budget,
         )
         .expect("deduped accepted rows (3) fit within max_rows=10 despite 240 raw rows");
         assert_eq!(out2[0].len(), 3);
@@ -3406,6 +3522,8 @@ mod dense_ahead_tests {
                 keys: &keys,
             };
             let mut out = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
             let mut stats = Stats::default();
             CANCEL_ON_POLL.with(|n| n.set(2));
             let err = read_ranges_gallop(
@@ -3416,7 +3534,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .expect_err(label);
             assert!(
@@ -3461,6 +3579,8 @@ mod dense_ahead_tests {
         };
         let ctx3 = Ctx::new(snap3);
         let mut out3 = vec![Table::new(vec![0, 1])];
+        let mut admit = |_| Ok(());
+        let mut budget = ProbeBudget::new(&out3, &mut admit).unwrap();
         let mut stats3 = Stats::default();
         // Force both endpoints into a single cluster so all intermediate blocks are skipped.
         CANCEL_ON_POLL.with(|n| n.set(2));
@@ -3473,7 +3593,7 @@ mod dense_ahead_tests {
             &rule3,
             &mut out3,
             &mut stats3,
-            &mut |_| Ok(()),
+            &mut budget,
         )
         .expect_err("clustered skipped chunks must poll cancellation mid-scan");
         assert!(
@@ -3535,6 +3655,8 @@ mod dense_ahead_tests {
         {
             let ctx = Ctx::new(snap.clone());
             let mut out = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
             let mut stats = Stats::default();
             CANCEL_ON_POLL.with(|n| n.set(2));
             let err = read_ranges(
@@ -3546,7 +3668,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .expect_err("clustered reader must cancel inside deletion-heavy delta merge");
             assert!(
@@ -3562,6 +3684,8 @@ mod dense_ahead_tests {
         {
             let ctx = Ctx::new(snap);
             let mut out = vec![Table::new(vec![0, 1])];
+            let mut admit = |_| Ok(());
+            let mut budget = ProbeBudget::new(&out, &mut admit).unwrap();
             let mut stats = Stats::default();
             CANCEL_ON_POLL.with(|n| n.set(2));
             let err = read_ranges_gallop(
@@ -3572,7 +3696,7 @@ mod dense_ahead_tests {
                 &rule,
                 &mut out,
                 &mut stats,
-                &mut |_| Ok(()),
+                &mut budget,
             )
             .expect_err("galloping reader must cancel inside deletion-heavy delta merge");
             assert!(
