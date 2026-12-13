@@ -146,6 +146,50 @@ impl FfiDataset {
             .rdfs()
             .set(sparkles::reasoning::rdfs::NewSchema::Graph(graph))?)
     }
+    pub fn query_setting(&self) -> FfiResult<Option<Vec<u8>>> {
+        self.inner
+            .ds
+            .query_reasoning()
+            .as_ref()
+            .map(crate::documents::encode)
+            .transpose()
+    }
+
+    pub fn set_query_setting(&self, setting: Option<Vec<u8>>) -> FfiResult<()> {
+        self.inner.check_writable()?;
+        let setting = setting
+            .map(|bytes| -> FfiResult<_> {
+                Ok(crate::inference::setting(crate::documents::decode(
+                    &bytes,
+                )?)?)
+            })
+            .transpose()?;
+        Ok(self.inner.ds.set_query_reasoning(setting)?)
+    }
+
+    pub fn effective_inference(
+        &self,
+        include_inferred: Option<bool>,
+        inference: Option<Vec<u8>>,
+    ) -> FfiResult<Vec<u8>> {
+        let ds = &self.inner.ds;
+        let options = crate::query::overrides(inference.as_deref())?;
+        crate::documents::encode(&options.apply(ds, include_inferred, &mut ds.query_options())?)
+    }
+
+    /// Whether ARQ's direct graph reads could bypass a query default.
+    pub fn has_query_inference(&self) -> bool {
+        match self
+            .inner
+            .ds
+            .query_reasoning()
+            .and_then(|s| s.default_mode())
+        {
+            Some(mode) => mode.reads_inferences(),
+            None => self.rdfs_enabled(),
+        }
+    }
+
     pub fn rdfs_enabled(&self) -> bool {
         self.inner.ds.reasoning().rdfs().get().is_some()
     }

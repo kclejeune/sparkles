@@ -14,7 +14,8 @@ fn qopts() -> QueryOpts {
     QueryOpts {
         base_iri: None,
         union_default_graph: None,
-        include_inferred: false,
+        include_inferred: Some(false),
+        inference: None,
         timeout_ms: None,
         max_rows: None,
         max_memory_bytes: None,

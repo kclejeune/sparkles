@@ -64,6 +64,25 @@ public enum class ReasonProfile { RDFS, RDFS_SIMPLE, OWL_RL, RULES }
 public data class ReasonOptions @JvmOverloads public constructor(public val profile: ReasonProfile = ReasonProfile.RDFS, public val rules: String? = null, public val incremental: Boolean = false, public val maxInferred: Long? = null)
 public data class ReasonReport(public val profile: String, public val inferred: Long, public val iterations: Long, public val millis: Long, public val warnings: List<String>)
 public class SparklesReasoning internal constructor(private val owner: DatasetGraphSparkles) {
+    /** The dataset's query-time setting, or null when none has been saved. */
+    public fun querySetting(): InferencePolicy? {
+        owner.checkOpen()
+        return ffi { owner.handle.ffi.querySetting() }?.let { InferencePolicy.from(document(it).asObject) }
+    }
+
+    /** Replace the policy or pass null to restore the binding defaults. */
+    public fun setQuerySetting(setting: InferencePolicy?) {
+        owner.checkNoTxn("reasoning.setQuerySetting")
+        ffi { owner.handle.ffi.setQuerySetting(setting?.bytes()) }
+    }
+
+    @JvmOverloads
+    public fun effective(inference: InferenceOverrides? = null, includeInferred: Boolean? = null): EffectiveInference {
+        owner.checkOpen()
+        val bytes = ffi { owner.handle.ffi.effectiveInference(includeInferred, inference?.bytes()) }
+        return EffectiveInference.from(document(bytes).asObject)
+    }
+
     public fun status(): org.apache.jena.atlas.json.JsonObject? { owner.checkOpen(); return ffi { owner.handle.ffi.reasonStatus() }?.let { document(it).asObject } }
     @JvmOverloads public fun diagnostics(options: DiagnosticsOptions = DiagnosticsOptions()): org.apache.jena.atlas.json.JsonObject = SparklesOperation().use { diagnostics(options, it) }
     public fun diagnostics(options: DiagnosticsOptions, operation: SparklesOperation): org.apache.jena.atlas.json.JsonObject {

@@ -1,5 +1,6 @@
 """Type stubs of the compiled module `sparkles._sparkles` (re-exported by `sparkles`)."""
 
+from ._inference import EffectiveInference, InferenceOverrides, InferencePolicy
 import builtins
 import os
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -443,7 +444,8 @@ class Transaction:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -509,7 +511,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -525,7 +528,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -541,7 +545,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -557,7 +562,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -573,7 +579,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -592,7 +599,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -611,7 +619,8 @@ class PreparedQuery:
         *,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -678,7 +687,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -697,7 +707,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -716,7 +727,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -738,7 +750,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -760,7 +773,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -779,7 +793,8 @@ class Dataset:
         bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
-        include_inferred: bool = False,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         timeout: float | None = None,
         max_rows: int | None = None,
         max_memory_bytes: int | None = None,
@@ -862,7 +877,7 @@ class Dataset:
     def remove_prefix(self, /, prefix: str) -> bool: ...
     def clear_cache(self, /) -> None: ...
     def stats(self, /, *, at: int | str | None = None, cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> dict[str, Any]: ...
-    def explain(self, /, query: str, *, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None) -> dict[str, Any]: ...
+    def explain(self, /, query: str, *, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None, at: int | str | None = None, include_inferred: bool | None = None, inference: InferenceOverrides | None = None) -> dict[str, Any]: ...
     def replace(self, /, input: _Input | None = None, *, format: _Format | None = None, path: _Path | None = None, target: _GraphName | str | None = None, base_iri: str | None = None, compression: str | None = None, lenient: bool = False, cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> dict[str, Any]: ...
     def backups(self, /, repository: BackupRepository) -> Backups: ...
     def branch(self, /, name: str) -> Dataset: ...
@@ -1483,6 +1498,9 @@ class GeoIndex:
 
 @final
 class Reasoning:
+    def query_setting(self, /) -> InferencePolicy | None: ...
+    def set_query_setting(self, /, setting: InferencePolicy | None) -> None: ...
+    def effective(self, /, *, include_inferred: bool | None = None, inference: InferenceOverrides | None = None) -> EffectiveInference: ...
     def status(self, /) -> dict[str, Any] | None: ...
     def run(self, /, profile: Any = "rdfs", *, rules: str | None = None, inputs: Mapping[str, Any] | None = None, incremental: bool = True, cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None, max_inferred: int | None = None) -> ReasonReport: ...
     def clear(self, /) -> int: ...
@@ -1591,8 +1609,8 @@ class Algorithms:
 
 @final
 class GraphOverview:
-    def groups(self, /, within: Mapping[str, str] | None = None, *, by: str | Mapping[str, Any] | None = None, limit: int | None = None, at: int | str | None = None, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None, default_graph: Iterable[NamedNode | str] | None = None, named_graphs: Iterable[NamedNode | str] | None = None, include_inferred: bool = False, timeout: float | None = None, max_rows: int | None = None, max_memory_bytes: int | None = None, max_rows_produced: int | None = None, cancel: CancelToken | None = None) -> dict[str, Any]: ...
-    def facets(self, /, within: Mapping[str, Any], *, facets: Iterable[Mapping[str, Any]] | None = None, filters: Iterable[Mapping[str, Any]] | None = None, candidates: bool = False, at: int | str | None = None, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None, default_graph: Iterable[NamedNode | str] | None = None, named_graphs: Iterable[NamedNode | str] | None = None, include_inferred: bool = False, timeout: float | None = None, max_rows: int | None = None, max_memory_bytes: int | None = None, max_rows_produced: int | None = None, cancel: CancelToken | None = None) -> dict[str, Any]: ...
+    def groups(self, /, within: Mapping[str, str] | None = None, *, by: str | Mapping[str, Any] | None = None, limit: int | None = None, at: int | str | None = None, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None, default_graph: Iterable[NamedNode | str] | None = None, named_graphs: Iterable[NamedNode | str] | None = None, include_inferred: bool | None = None, inference: InferenceOverrides | None = None, timeout: float | None = None, max_rows: int | None = None, max_memory_bytes: int | None = None, max_rows_produced: int | None = None, cancel: CancelToken | None = None) -> dict[str, Any]: ...
+    def facets(self, /, within: Mapping[str, Any], *, facets: Iterable[Mapping[str, Any]] | None = None, filters: Iterable[Mapping[str, Any]] | None = None, candidates: bool = False, at: int | str | None = None, base_iri: str | None = None, prefixes: Mapping[str, str] | None = None, default_graph: Iterable[NamedNode | str] | None = None, named_graphs: Iterable[NamedNode | str] | None = None, include_inferred: bool | None = None, inference: InferenceOverrides | None = None, timeout: float | None = None, max_rows: int | None = None, max_memory_bytes: int | None = None, max_rows_produced: int | None = None, cancel: CancelToken | None = None) -> dict[str, Any]: ...
 
 @final
 class Forms:

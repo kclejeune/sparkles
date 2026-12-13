@@ -19,9 +19,13 @@ public object Sparkles {
     @JvmField
     public val UNION_DEFAULT_GRAPH: Symbol = Symbol.create(NS + "unionDefaultGraph")
 
-    /** Merge the reasoner's `urn:x-sparkles:inferred` graph into the default graph (a Boolean). */
+    /** True adds materialized inferences, false reads asserted data alone and omission inherits the dataset setting. */
     @JvmField
     public val INCLUDE_INFERRED: Symbol = Symbol.create(NS + "includeInferred")
+
+    /** Sparse [InferenceOverrides] for a query. */
+    @JvmField
+    public val INFERENCE: Symbol = Symbol.create(NS + "inference")
 
     /** The most rows of an intermediate result (a number). */
     @JvmField

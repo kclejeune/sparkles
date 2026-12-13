@@ -1,5 +1,6 @@
 package io.github.kclejeune.sparkles.jena.engine
 
+import io.github.kclejeune.sparkles.jena.InferenceMode
 import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles
 import io.github.kclejeune.sparkles.jena.SparklesFallback
 import io.github.kclejeune.sparkles.jena.Sparkles
@@ -107,6 +108,15 @@ public object QueryEngineSparkles {
                 throw e
             }
         }
+        if (query.isDescribeType && requiresInference(dsg, context)) {
+            val effective = dsg.reasoning().effective(
+                context.get(Sparkles.INFERENCE),
+                if (context.isDefined(Sparkles.INCLUDE_INFERRED)) context.isTrue(Sparkles.INCLUDE_INFERRED) else null,
+            )
+            if (effective.mode == InferenceMode.DEMAND || effective.mode == InferenceMode.AUTO) {
+                throw QueryExecException("DESCRIBE is not supported with query-time reasoning")
+            }
+        }
         val mode = fallbackMode(dsg, context)
         val reason = if (mode == SparklesFallback.ALWAYS) {
             "the fallback mode is ALWAYS"
@@ -117,6 +127,9 @@ public object QueryEngineSparkles {
             if (mode == SparklesFallback.NEVER) {
                 dsg.handle.queryFailures.incrementAndGet()
                 throw QueryExecException("the query needs ARQ, and the fallback mode is NEVER: $reason")
+            }
+            if (mode == SparklesFallback.ALWAYS && requiresInference(dsg, context)) {
+                throw QueryExecException("ARQ cannot apply Sparkles query inference")
             }
             if (mode == SparklesFallback.AUTO) {
                 arqCannotRead(query, dsg, context)?.let {

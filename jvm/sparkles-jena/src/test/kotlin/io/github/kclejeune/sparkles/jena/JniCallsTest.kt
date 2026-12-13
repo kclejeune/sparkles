@@ -278,7 +278,8 @@ class JniCallsTest {
     private fun defaultQueryOpts(): QueryOpts = QueryOpts(
         baseIri = null,
         unionDefaultGraph = false,
-        includeInferred = false,
+        includeInferred = null,
+        inference = null,
         timeoutMs = null,
         maxRows = null,
         maxMemoryBytes = null,

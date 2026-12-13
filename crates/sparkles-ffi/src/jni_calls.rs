@@ -519,10 +519,10 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
     })
 }
 
-/// Whether the dataset applies RDFS on read, which the small-query routing checks per query.
+/// Whether direct graph reads would miss the query inference defaults.
 // SAFETY: unique JNI-mangled symbol name exported for JVM native method resolution.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_rdfsEnabledNative(
+pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_hasQueryInferenceNative(
     env: Env,
     _class: jclass,
     dataset: jlong,
@@ -532,7 +532,7 @@ pub extern "system" fn Java_io_github_kclejeune_sparkles_jena_internal_ffi_Spark
         // via `uniffiBorrowHandle`, holding both its UniFFI call counter and
         // `Reference.reachabilityFence(this)` for the duration of this JNI call.
         let ds = unsafe { borrow::<FfiDataset>(dataset) }?;
-        Ok(ds.rdfs_enabled())
+        Ok(ds.has_query_inference())
     })
 }
 
@@ -1150,7 +1150,8 @@ mod tests {
         QueryOpts {
             base_iri: None,
             union_default_graph: None,
-            include_inferred: false,
+            include_inferred: Some(false),
+            inference: None,
             timeout_ms: None,
             max_rows: None,
             max_memory_bytes: None,
@@ -1169,7 +1170,8 @@ mod tests {
         let opts = QueryOpts {
             base_iri: Some("http://example.org/".into()),
             union_default_graph: Some(true),
-            include_inferred: false,
+            include_inferred: Some(false),
+            inference: None,
             timeout_ms: Some(5),
             max_rows: None,
             max_memory_bytes: Some(1 << 20),
@@ -1515,13 +1517,13 @@ mod tests {
         assert_null_handle_error(&h, "beginRead");
 
         assert!(
-            !Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_rdfsEnabledNative(
+            !Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_hasQueryInferenceNative(
                 h.env(),
                 null_mut(),
                 0
             )
         );
-        assert_null_handle_error(&h, "rdfsEnabledNative");
+        assert_null_handle_error(&h, "hasQueryInferenceNative");
 
         assert!(
             !Java_io_github_kclejeune_sparkles_jena_internal_ffi_SparklesJni_containsHead(

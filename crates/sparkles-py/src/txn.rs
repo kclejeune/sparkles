@@ -43,7 +43,12 @@ enum Req {
         Option<NamedNode>,
         Option<Term>,
     ),
-    Query(String, Box<QueryOptions>),
+    Query(
+        String,
+        Box<QueryOptions>,
+        Option<bool>,
+        crate::inference::Overrides,
+    ),
     Update(String, Box<QueryOptions>),
     Commit,
     Rollback,
@@ -262,7 +267,7 @@ impl PyTransaction {
         want: Option<&[QueryKind]>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let (mut opts, at) = query_options(&args)?;
-        crate::dataset::apply_defaults(&mut opts, &self.defaults, &args)?;
+        crate::dataset::apply_base(&mut opts, &self.defaults, &args)?;
         if at.is_some() {
             return Err(crate::errors::invalid(
                 py,
@@ -272,7 +277,12 @@ impl PyTransaction {
         let flag = opts.cancel.clone().unwrap_or_default();
         match self.call(
             py,
-            Req::Query(query.to_string(), Box::new(opts)),
+            Req::Query(
+                query.to_string(),
+                Box::new(opts),
+                args.include_inferred,
+                args.overrides()?,
+            ),
             Some(&flag),
         )? {
             Resp::Query(r) => result_to_py(py, *r, want),
@@ -387,7 +397,7 @@ impl PyTransaction {
 
     /// Run a SPARQL query that sees this transaction's changes: `QuerySolutions` for
     /// SELECT, `bool` for ASK, `QueryTriples` for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -398,7 +408,8 @@ impl PyTransaction {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -414,6 +425,7 @@ impl PyTransaction {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -616,7 +628,8 @@ fn run(
                         o.as_ref(),
                     )
                     .map(Resp::Quads),
-                Req::Query(q, opts) => tx.query_with(&q, &opts).map(|r| Resp::Query(Box::new(r))),
+                Req::Query(q, mut opts, include, inference) => inference.apply(&ds, include, &mut opts)
+                    .and_then(|_| tx.query_with(&q, &opts)).map(|r| Resp::Query(Box::new(r))),
                 Req::Update(u, opts) => {
                     let r = tx.update_with(&u, &opts);
                     // a syntax error changes nothing; any other failure may have

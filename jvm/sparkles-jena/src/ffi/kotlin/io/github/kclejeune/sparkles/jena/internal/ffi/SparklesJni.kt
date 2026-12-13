@@ -120,11 +120,11 @@ public object SparklesJni {
         return FfiReadTxn(UniffiWithHandle, h)
     }
 
-    /** Whether the dataset applies RDFS on read, through JNI when the `find` group is on. */
-    public fun rdfsEnabled(ds: FfiDataset): Boolean {
-        if (!FIND) return ds.rdfsEnabled()
+    /** Whether graph-only reads would bypass dataset inference, through JNI when the `find` group is on. */
+    public fun hasQueryInference(ds: FfiDataset): Boolean {
+        if (!FIND) return ds.hasQueryInference()
         // counted native call
-        return ds.uniffiBorrowHandle { jni { rdfsEnabledNative(it) } }
+        return ds.uniffiBorrowHandle { jni { hasQueryInferenceNative(it) } }
     }
 
     public fun contains(ds: FfiDataset, pattern: ByteArray): Boolean = contains(ds, pattern, pattern.size)
@@ -358,7 +358,7 @@ public object SparklesJni {
     @JvmStatic private external fun selfTestNative(kind: Int): Int
     @JvmStatic private external fun abiVersion(): Int
     @JvmStatic private external fun beginRead(dataset: Long): Long
-    @JvmStatic private external fun rdfsEnabledNative(dataset: Long): Boolean
+    @JvmStatic private external fun hasQueryInferenceNative(dataset: Long): Boolean
     @JvmStatic private external fun containsHead(dataset: Long, pattern: ByteArray, len: Int): Boolean
     @JvmStatic private external fun containsRead(txn: Long, pattern: ByteArray, len: Int): Boolean
     @JvmStatic private external fun countHead(dataset: Long, pattern: ByteArray, len: Int): Long

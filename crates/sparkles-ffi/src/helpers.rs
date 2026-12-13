@@ -1,6 +1,6 @@
 //! Additional facade helpers; complex documents cross the boundary once as JSON.
 use crate::documents::encode;
-use crate::{ErrorKind, FfiDataset, FfiError, FfiOperation, FfiResult};
+use crate::{ErrorKind, FfiDataset, FfiError, FfiOperation, FfiReadTxn, FfiResult};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -268,18 +268,7 @@ impl FfiDataset {
         Ok(FfiDataset::new(ds, self.inner.opts.clone()))
     }
     pub fn explain(&self, query: String, operation: Arc<FfiOperation>) -> FfiResult<Vec<u8>> {
-        operation.control.check()?;
-        let opts = sparkles::sparql::QueryOptions {
-            cancel: Some(operation.control.cancel.flag()),
-            timeout: operation
-                .control
-                .deadline
-                .map(|d| d.saturating_duration_since(Instant::now())),
-            ..Default::default()
-        };
-        let (text, plan) = self.inner.ds.explain(&query, &opts)?;
-        operation.control.check()?;
-        encode(&json!({"text":text,"plan":plan}))
+        self.begin_read().explain_with(query, None, None, operation)
     }
     pub fn commit_graph(
         &self,
@@ -574,6 +563,32 @@ impl FfiDataset {
             let _ = req;
             Err(unsupported("reasoning"))
         }
+    }
+}
+
+#[uniffi::export]
+impl FfiReadTxn {
+    pub fn explain_with(
+        &self,
+        query: String,
+        include_inferred: Option<bool>,
+        inference: Option<Vec<u8>>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Vec<u8>> {
+        operation.control.check()?;
+        let mut opts = sparkles::sparql::QueryOptions {
+            cancel: Some(operation.control.cancel.flag()),
+            deadline: operation.control.deadline,
+            ..Default::default()
+        };
+        let effective = crate::query::overrides(inference.as_deref())?.apply(
+            &self.ds.ds,
+            include_inferred,
+            &mut opts,
+        )?;
+        let (text, plan) = sparkles::sparql::explain(self.snap.clone(), &query, &opts)?;
+        operation.control.check()?;
+        encode(&json!({"text":text,"plan":plan,"inference":effective}))
     }
 }
 

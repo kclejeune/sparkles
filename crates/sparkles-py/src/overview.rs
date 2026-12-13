@@ -21,7 +21,7 @@ impl PyGraphOverview {
     /// communities and is the one form that leaves `within` out. `at` is a commit
     /// number or a `time:` or `snapshot:` point. The other keyword arguments are those
     /// of `Dataset.query`. Returns the answer as a dict.
-    #[pyo3(signature = (within = None, *, by = None, limit = None, at = None, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None))]
+    #[pyo3(signature = (within = None, *, by = None, limit = None, at = None, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None))]
     #[allow(clippy::too_many_arguments)]
     fn groups<'py>(
         &self,
@@ -34,7 +34,8 @@ impl PyGraphOverview {
         prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -59,6 +60,7 @@ impl PyGraphOverview {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -73,7 +75,7 @@ impl PyGraphOverview {
             .timeout
             .take()
             .and_then(|t| Instant::now().checked_add(t));
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         req.at = at.filter(|a| *a != At::Head);
         let token = args
             .cancel
@@ -95,7 +97,7 @@ impl PyGraphOverview {
     /// members of the HTTP route's body. `at` is a commit number or a `time:` or
     /// `snapshot:` point. The other keyword arguments are those of `Dataset.query`.
     /// Returns the answer as a dict.
-    #[pyo3(signature = (within, *, facets = None, filters = None, candidates = false, at = None, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None))]
+    #[pyo3(signature = (within, *, facets = None, filters = None, candidates = false, at = None, base_iri = None, prefixes = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None))]
     #[allow(clippy::too_many_arguments)]
     fn facets<'py>(
         &self,
@@ -109,7 +111,8 @@ impl PyGraphOverview {
         prefixes: Option<BTreeMap<String, String>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -146,6 +149,7 @@ impl PyGraphOverview {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -160,7 +164,7 @@ impl PyGraphOverview {
             .timeout
             .take()
             .and_then(|t| Instant::now().checked_add(t));
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         req.at = at.filter(|a| *a != At::Head);
         let token = args
             .cancel

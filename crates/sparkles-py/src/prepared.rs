@@ -120,7 +120,7 @@ impl PyPreparedQuery {
         let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         let token = args
             .cancel
             .as_ref()
@@ -187,7 +187,7 @@ impl PyPreparedQuery {
             .collect()
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -195,7 +195,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -212,6 +213,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -224,7 +226,7 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, None)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
@@ -232,7 +234,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -249,6 +252,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -261,7 +265,7 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, Some(&[QueryKind::Select]))
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn ask<'py>(
         &self,
@@ -269,7 +273,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -286,6 +291,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -299,7 +305,7 @@ impl PyPreparedQuery {
             .extract()
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn construct<'py>(
         &self,
@@ -307,7 +313,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -324,6 +331,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -336,7 +344,7 @@ impl PyPreparedQuery {
         self.run_prepared(py, args, Some(&[QueryKind::Construct, QueryKind::Describe]))
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn select_cursor<'py>(
         &self,
@@ -344,7 +352,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -364,6 +373,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -376,7 +386,7 @@ impl PyPreparedQuery {
         let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = self.text.clone();
@@ -405,7 +415,7 @@ impl PyPreparedQuery {
         crate::query_cursor::PyQueryCursor::new(cursor, cancel).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn graph_cursor<'py>(
         &self,
@@ -413,7 +423,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -433,6 +444,7 @@ impl PyPreparedQuery {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -445,7 +457,7 @@ impl PyPreparedQuery {
         let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
         self.validate_bindings(py, &opts)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         if !opts.initial_bindings.is_empty() {
             promote_graph_bindings(&mut opts);
         }
@@ -477,7 +489,7 @@ impl PyPreparedQuery {
         crate::query_cursor::PyGraphCursor::new(cursor, cancel).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn cursor<'py>(
         &self,
@@ -485,7 +497,8 @@ impl PyPreparedQuery {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -506,6 +519,7 @@ impl PyPreparedQuery {
                     default_graph,
                     named_graphs,
                     include_inferred,
+                    inference,
                     timeout,
                     max_rows,
                     max_memory_bytes,
@@ -527,6 +541,7 @@ impl PyPreparedQuery {
                     default_graph,
                     named_graphs,
                     include_inferred,
+                    inference,
                     timeout,
                     max_rows,
                     max_memory_bytes,

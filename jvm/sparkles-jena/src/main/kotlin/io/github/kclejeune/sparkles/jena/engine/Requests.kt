@@ -2,6 +2,8 @@ package io.github.kclejeune.sparkles.jena.engine
 
 import io.github.kclejeune.sparkles.jena.AggregateErrors
 import io.github.kclejeune.sparkles.jena.DatasetGraphSparkles
+import io.github.kclejeune.sparkles.jena.InferenceOverrides
+import io.github.kclejeune.sparkles.jena.InferenceMode
 import io.github.kclejeune.sparkles.jena.Sparkles
 import io.github.kclejeune.sparkles.jena.SparklesFallback
 import io.github.kclejeune.sparkles.jena.SparklesOutbound
@@ -83,7 +85,8 @@ internal fun requestOptions(dsg: DatasetGraphSparkles, context: Context, input: 
     return QueryOpts(
         baseIri = null,
         unionDefaultGraph = unionDefaultGraph(dsg, context),
-        includeInferred = context.isTrue(Sparkles.INCLUDE_INFERRED),
+        includeInferred = if (context.isDefined(Sparkles.INCLUDE_INFERRED)) context.isTrue(Sparkles.INCLUDE_INFERRED) else null,
+        inference = context.get<InferenceOverrides>(Sparkles.INFERENCE)?.bytes(),
         timeoutMs = timeoutMs(context)?.toULong(),
         maxRows = context.long(Sparkles.MAX_ROWS)?.toULong(),
         maxMemoryBytes = context.long(Sparkles.MAX_MEMORY_BYTES)?.toULong(),
@@ -163,9 +166,20 @@ internal fun readsErrorsIn(op: Op): Boolean = ReadingAggregates().also { it.op(o
  * another reading cannot fall back to it.
  */
 internal fun arqCannotRead(query: Query, dsg: DatasetGraphSparkles, context: Context): String? {
+    if (requiresInference(dsg, context)) return "ARQ cannot apply Sparkles query inference"
     if (!readsErrorsIn(Algebra.compile(query))) return null
     val reading = aggregateErrors(context) ?: dsg.settings().aggregateErrors().get()
     return if (reading == AggregateErrors.JENA) null else
         "ARQ reads errors in aggregates as Jena does, and the query asks for ${reading.name.lowercase()}"
 }
 
+internal fun requiresInference(dsg: DatasetGraphSparkles, context: Context): Boolean {
+    val overrides = context.get<InferenceOverrides>(Sparkles.INFERENCE)
+    val hasInclude = context.isDefined(Sparkles.INCLUDE_INFERRED)
+    // Conflicting or incomplete requests must reach the native validator.
+    if (overrides != null) {
+        if (overrides.profile != null || overrides.maxDerived != null) return true
+        overrides.mode?.let { return hasInclude || it != InferenceMode.OFF }
+    }
+    return if (hasInclude) context.isTrue(Sparkles.INCLUDE_INFERRED) else dsg.hasQueryInference()
+}

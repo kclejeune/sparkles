@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Generic, TypeVar, final
 
+from ._inference import InferenceOverrides
 from ._aio_admin import (
     Branches,
     GeoIndex,
@@ -756,11 +757,14 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
+        at: int | str | None = None,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
         return await self._call(
-            lambda ds: ds.explain(query, base_iri=base_iri, prefixes=prefixes),
+            lambda ds: ds.explain(query, base_iri=base_iri, prefixes=prefixes, at=at, include_inferred=include_inferred, inference=inference),
             cancel=cancel,
             timeout=timeout,
         )

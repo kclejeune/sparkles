@@ -103,7 +103,7 @@ internal object SmallQueries {
         val limit = limit(context)
         if (limit <= 0 || !SparklesJni.FIND) return false
         if (dsg.txn()?.write != null) return false
-        if (context.isTrue(Sparkles.INCLUDE_INFERRED) || context.isDefined(Sparkles.MAX_ROWS) ||
+        if (context.isDefined(Sparkles.INFERENCE) || context.isTrue(Sparkles.INCLUDE_INFERRED) || context.isDefined(Sparkles.MAX_ROWS) ||
             context.isDefined(Sparkles.MAX_MEMORY_BYTES) || context.isDefined(Sparkles.MAX_ROWS_PRODUCED)
         ) {
             return false
@@ -112,8 +112,8 @@ internal object SmallQueries {
         val count = { p: Node, o: Node -> dsg.countQuads(graph, null, p, o) }
         val finds = estimate(query, input, knownOf(dsg).propertyFunctions, context, count) ?: return false
         if (finds > limit) return false
-        // RDFS on read is a setting of the dataset that only Sparkles' engine applies
-        return !dsg.rdfsOnRead()
+        // Only the native engine applies dataset inference defaults.
+        return !requiresInference(dsg, context)
     }
 
     private fun limit(context: Context): Int = when (val v = context.get<Any>(Sparkles.SMALL_QUERY_FINDS)) {

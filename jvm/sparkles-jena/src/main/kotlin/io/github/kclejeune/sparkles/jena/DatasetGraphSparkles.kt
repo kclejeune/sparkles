@@ -635,8 +635,15 @@ public class DatasetGraphSparkles internal constructor(
     }
     /** Drop cached query results without changing the dataset. */
     public fun clearCache() { checkOpen(); ffi { handle.ffi.clearCache() } }
-    public fun explain(query: String): org.apache.jena.atlas.json.JsonObject = SparklesOperation().use { explain(query, it) }
-    public fun explain(query: String, operation: SparklesOperation): org.apache.jena.atlas.json.JsonObject { checkCapture("explain"); return document(ffi { handle.ffi.explain(query, operation.native) }).asObject }
+    @JvmOverloads
+    public fun explain(query: String, inference: InferenceOverrides? = null, includeInferred: Boolean? = null): org.apache.jena.atlas.json.JsonObject =
+        SparklesOperation().use { explain(query, it, inference, includeInferred) }
+
+    @JvmOverloads
+    public fun explain(query: String, operation: SparklesOperation, inference: InferenceOverrides? = null, includeInferred: Boolean? = null): org.apache.jena.atlas.json.JsonObject {
+        val read = committedRead("explain")?.fork() ?: ffi { handle.ffi.beginRead() }
+        return read.use { document(ffi { it.explainWith(query, includeInferred, inference?.bytes(), operation.native) }).asObject }
+    }
     public fun cloneToMemory(): DatasetGraphSparkles = SparklesOperation().use { cloneToMemory(it) }
     public fun cloneToMemory(operation: SparklesOperation): DatasetGraphSparkles {
         checkCapture("cloneToMemory")
@@ -673,13 +680,15 @@ public class DatasetGraphSparkles internal constructor(
     public fun prepare(
         query: String,
         baseIri: String? = null,
-        includeInferred: Boolean = false,
+        includeInferred: Boolean? = null,
+        inference: InferenceOverrides? = null,
     ): SparklesPreparedQuery {
         checkOpen()
         val opts = io.github.kclejeune.sparkles.jena.internal.ffi.QueryOpts(
             baseIri = baseIri,
             unionDefaultGraph = options.unionDefaultGraph,
             includeInferred = includeInferred,
+            inference = inference?.bytes(),
             timeoutMs = null,
             maxRows = null,
             maxMemoryBytes = null,
@@ -699,8 +708,18 @@ public class DatasetGraphSparkles internal constructor(
     @JvmOverloads
     public fun prepare(
         query: org.apache.jena.query.Query,
-        includeInferred: Boolean = false,
-    ): SparklesPreparedQuery = prepare(query.serialize(), query.baseURI, includeInferred)
+        includeInferred: Boolean? = null,
+        inference: InferenceOverrides? = null,
+    ): SparklesPreparedQuery = prepare(query.serialize(), query.baseURI, includeInferred, inference)
+
+    // Preserve the primitive Boolean entry points and Kotlin default-argument bridges.
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    public fun prepare(query: String, baseIri: String? = null, includeInferred: Boolean = false): SparklesPreparedQuery =
+        prepare(query, baseIri, includeInferred, null)
+
+    @Deprecated("Binary compatibility", level = DeprecationLevel.HIDDEN)
+    public fun prepare(query: org.apache.jena.query.Query, includeInferred: Boolean = false): SparklesPreparedQuery =
+        prepare(query, includeInferred, null)
 
     /**
      * Lightweight point-in-time store, cache, and JVM execution metrics (P04 item 76).
@@ -722,8 +741,8 @@ public class DatasetGraphSparkles internal constructor(
 
     internal fun pinnedRead(): FfiReadTxn? = pinned
 
-    /** Whether queries on this dataset apply RDFS on read, a setting only Sparkles' engine applies. */
-    internal fun rdfsOnRead(): Boolean = ffi { SparklesJni.rdfsEnabled(handle.ffi) }
+    /** Whether a query must consult Sparkles for this dataset's inference defaults. */
+    internal fun hasQueryInference(): Boolean = ffi { SparklesJni.hasQueryInference(handle.ffi) }
 
     /**
      * Release this handle. The native dataset closes, and its directory lock is released,

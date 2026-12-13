@@ -51,7 +51,8 @@ pub struct QueryArgs<'py> {
     pub bindings: Option<Bound<'py, PyAny>>,
     pub default_graph: Option<Bound<'py, PyAny>>,
     pub named_graphs: Option<Bound<'py, PyAny>>,
-    pub include_inferred: bool,
+    pub include_inferred: Option<bool>,
+    pub inference: Option<Bound<'py, PyAny>>,
     pub timeout: Option<f64>,
     pub max_rows: Option<usize>,
     pub max_memory_bytes: Option<u64>,
@@ -174,9 +175,6 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
     };
     opts.default_graph_uris = iris(&args.default_graph)?;
     opts.named_graph_uris = iris(&args.named_graphs)?;
-    if args.include_inferred {
-        opts.default_graph_extra = vec![INFERRED_GRAPH.to_string()];
-    }
     opts.aggregate_errors = match &args.aggregate_errors {
         Some(m) => Some(m.parse().map_err(|e: sparkles::Error| {
             pyo3::exceptions::PyValueError::new_err(e.to_string())
@@ -187,14 +185,38 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
     Ok((opts, at))
 }
 
-/// The dataset's query defaults in `opts`: RDFS on read, and the DESCRIBE setting with
-/// the query's `describe` options over it. The inferred overlay stays what
-/// `include_inferred` asked for, so the options are marked as holding the defaults.
+impl QueryArgs<'_> {
+    pub fn overrides(&self) -> PyResult<crate::inference::Overrides> {
+        self.inference
+            .as_ref()
+            .map(|o| admin::from_py(o, "inference options"))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+}
+
 pub fn apply_defaults(
+    py: Python<'_>,
+    ds: &sparkles::Dataset,
+    opts: &mut QueryOptions,
+    args: &QueryArgs<'_>,
+) -> PyResult<crate::inference::Effective> {
+    let defaults = ds.query_options();
+    apply_base(opts, &defaults, args)?;
+    opts.views = defaults.views;
+    args.overrides()?
+        .apply(ds, args.include_inferred, opts)
+        .py(py)
+}
+
+/// A transaction inherits the sampled defaults but has no committed view source.
+pub fn apply_base(
     opts: &mut QueryOptions,
     defaults: &QueryOptions,
     args: &QueryArgs<'_>,
 ) -> PyResult<()> {
+    opts.default_graph_extra
+        .clone_from(&defaults.default_graph_extra);
     opts.rdfs = defaults.rdfs.clone();
     if opts.pool.is_none() && opts.grant.is_none() {
         opts.pool = defaults.pool.clone();
@@ -363,7 +385,7 @@ impl PyDataset {
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
         let (mut opts, at) = query_options(&args)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         // a query may run again (interrupt::run_again), with the cancellation flag of
         // each attempt unless the caller passed a token
         let token = args
@@ -409,7 +431,8 @@ pub fn query_args<'py>(
     bindings: Option<Bound<'py, PyAny>>,
     default_graph: Option<Bound<'py, PyAny>>,
     named_graphs: Option<Bound<'py, PyAny>>,
-    include_inferred: bool,
+    include_inferred: Option<bool>,
+    inference: Option<Bound<'py, PyAny>>,
     timeout: Option<f64>,
     max_rows: Option<usize>,
     max_memory_bytes: Option<u64>,
@@ -426,6 +449,7 @@ pub fn query_args<'py>(
         default_graph,
         named_graphs,
         include_inferred,
+        inference,
         timeout,
         max_rows,
         max_memory_bytes,
@@ -699,7 +723,7 @@ impl PyDataset {
 
     /// Run a SPARQL query: `QuerySolutions` for SELECT, `bool` for ASK, `QueryTriples`
     /// for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -710,7 +734,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -727,6 +752,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -740,7 +766,7 @@ impl PyDataset {
     }
 
     /// Run a SELECT query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
@@ -751,7 +777,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -768,6 +795,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -781,7 +809,7 @@ impl PyDataset {
     }
 
     /// Open a fallible SELECT iterator over bounded engine batches.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn select_cursor<'py>(
         &self,
@@ -792,7 +820,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -812,6 +841,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -823,7 +853,7 @@ impl PyDataset {
         );
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
@@ -853,7 +883,7 @@ impl PyDataset {
     }
 
     /// Open a fallible CONSTRUCT / DESCRIBE iterator over bounded engine batches.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn graph_cursor<'py>(
         &self,
@@ -864,7 +894,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -884,6 +915,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -895,7 +927,7 @@ impl PyDataset {
         );
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
-        apply_defaults(&mut opts, &ds.query_options(), &args)?;
+        apply_defaults(py, &ds, &mut opts, &args)?;
         let cancel = opts.cancel.clone().unwrap_or_default();
         opts.cancel = Some(cancel.clone());
         let query = query.to_string();
@@ -925,7 +957,7 @@ impl PyDataset {
     }
 
     /// Run an ASK query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn ask<'py>(
         &self,
@@ -936,7 +968,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -953,6 +986,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -966,7 +1000,7 @@ impl PyDataset {
     }
 
     /// Run a CONSTRUCT or DESCRIBE query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = false, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
     #[allow(clippy::too_many_arguments)]
     fn construct<'py>(
         &self,
@@ -977,7 +1011,8 @@ impl PyDataset {
         bindings: Option<Bound<'py, PyAny>>,
         default_graph: Option<Bound<'py, PyAny>>,
         named_graphs: Option<Bound<'py, PyAny>>,
-        include_inferred: bool,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
         timeout: Option<f64>,
         max_rows: Option<usize>,
         max_memory_bytes: Option<u64>,
@@ -994,6 +1029,7 @@ impl PyDataset {
             default_graph,
             named_graphs,
             include_inferred,
+            inference,
             timeout,
             max_rows,
             max_memory_bytes,
@@ -1613,24 +1649,42 @@ impl PyDataset {
         })?;
         admin::to_py(py, &r)
     }
-    #[pyo3(signature=(query,*,base_iri=None,prefixes=None))]
+    #[pyo3(signature=(query,*,base_iri=None,prefixes=None,at=None,include_inferred=None,inference=None))]
+    #[allow(clippy::too_many_arguments)]
     fn explain<'py>(
         &self,
         py: Python<'py>,
         query: &str,
         base_iri: Option<String>,
         prefixes: Option<BTreeMap<String, String>>,
+        at: Option<Bound<'py, PyAny>>,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        let opts = QueryOptions {
+        let args = QueryArgs {
             base_iri,
-            prefixes: prefixes.unwrap_or_default().into_iter().collect(),
+            prefixes,
+            at,
+            include_inferred,
+            inference,
             ..Default::default()
         };
-        let (plan, info) = py.detach(|| ds.explain(query, &opts)).py(py)?;
+        let (mut opts, at) = query_options(&args)?;
+        let effective = apply_defaults(py, &ds, &mut opts, &args)?;
+        let (plan, info) = py
+            .detach(|| {
+                let snap = match at {
+                    None => ds.snapshot(),
+                    Some(at) => ds.store().snapshot_at(&at, &HistoryOptions::default())?.0,
+                };
+                sparkles::sparql::explain(snap, query, &opts)
+            })
+            .py(py)?;
         let out = PyDict::new(py);
         out.set_item("plan", plan)?;
         out.set_item("summary", admin::to_py(py, &info)?)?;
+        out.set_item("inference", admin::to_py(py, &effective)?)?;
         Ok(out.into_any())
     }
     #[pyo3(signature=(input=None,*,format=None,path=None,target=None,base_iri=None,compression=None,lenient=false,cancel=None,progress=None,timeout=None))]

@@ -53,7 +53,8 @@ pub struct QueryOpts {
     /// overrides the store's union default graph for this request
     pub union_default_graph: Option<bool>,
     /// merge the reasoner's `urn:x-sparkles:inferred` graph into the default graph
-    pub include_inferred: bool,
+    pub include_inferred: Option<bool>,
+    pub inference: Option<Vec<u8>>,
     pub timeout_ms: Option<u64>,
     pub max_rows: Option<u64>,
     pub max_memory_bytes: Option<u64>,
@@ -72,6 +73,13 @@ pub struct QueryOpts {
     /// how aggregates treat errors: `jena`, `sparkles` or `spec` (`None`: the
     /// dataset's setting)
     pub aggregate_errors: Option<String>,
+}
+
+pub(crate) fn overrides(bytes: Option<&[u8]>) -> FfiResult<crate::inference::Overrides> {
+    Ok(bytes
+        .map(crate::documents::decode)
+        .transpose()?
+        .unwrap_or_default())
 }
 
 impl QueryOpts {
@@ -99,7 +107,7 @@ impl QueryOpts {
             .as_deref()
             .map(str::parse)
             .transpose()?;
-        if self.include_inferred {
+        if self.include_inferred == Some(true) {
             o.default_graph_extra = vec![INFERRED_GRAPH.to_string()];
         }
         if !self.binding_names.is_empty() {
@@ -255,12 +263,12 @@ impl FfiQuery {
         term_cache: usize,
     ) -> FfiResult<FfiQuery> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let include_inferred = opts.include_inferred;
-        let opts = opts.to_options(&labels, cancel.clone())?;
-        let mut applied = dataset.with_query_defaults(&opts).into_owned();
-        if !include_inferred {
-            applied.default_graph_extra.clear();
-        }
+        let mut applied = opts.to_options(&labels, cancel.clone())?;
+        overrides(opts.inference.as_deref())?.apply(
+            dataset,
+            opts.include_inferred,
+            &mut applied,
+        )?;
         let opts = applied;
         Ok(FfiQuery {
             snap,
@@ -308,6 +316,7 @@ impl FfiQuery {
 
     pub(crate) fn forbid_cursor(&mut self) {
         self.cursor_allowed = false;
+        self.opts.views = None;
     }
 
     /// Whether the rows still to come are read from a cursor.
@@ -754,6 +763,8 @@ pub struct FfiPlan {
     ds: Weak<crate::Inner>,
     text: String,
     base_opts: QueryOptions,
+    include_inferred: Option<bool>,
+    inference: crate::inference::Overrides,
     kind: FfiQueryKind,
     variables: Vec<String>,
     parameters: Vec<String>,
@@ -766,11 +777,8 @@ impl FfiPlan {
         let cancel = Arc::new(AtomicBool::new(false));
         let labels = ds.labels();
         let include_inferred = options.include_inferred;
-        let opts = options.to_options(&labels, cancel)?;
-        let mut base_opts = ds.ds.with_query_defaults(&opts).into_owned();
-        if !include_inferred {
-            base_opts.default_graph_extra.clear();
-        }
+        let inference = overrides(options.inference.as_deref())?;
+        let mut base_opts = options.to_options(&labels, cancel)?;
         base_opts.initial_bindings.clear();
         base_opts.list_bindings.clear();
 
@@ -788,6 +796,8 @@ impl FfiPlan {
             ds: Arc::downgrade(&ds),
             text,
             base_opts,
+            include_inferred,
+            inference,
             kind: meta.kind.into(),
             variables: meta.variables,
             parameters: meta.parameters,
@@ -815,7 +825,13 @@ impl FfiPlan {
         max_rows: Option<u64>,
     ) -> FfiResult<Arc<FfiQuery>> {
         let cancel = Arc::new(AtomicBool::new(false));
+        // A prepared plan retains the request, not a stale provider or dataset default.
         let mut opts = self.base_opts.clone();
+        self.inference
+            .apply(&ds.ds, self.include_inferred, &mut opts)?;
+        if !cursor_allowed {
+            opts.views = None;
+        }
         opts.cancel = Some(cancel.clone());
         if let Some(ms) = timeout_ms {
             opts.timeout = Some(Duration::from_millis(ms));

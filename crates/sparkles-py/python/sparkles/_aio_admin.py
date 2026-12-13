@@ -10,6 +10,7 @@ import builtins
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol, final
 
+from ._inference import EffectiveInference, InferenceOverrides, InferencePolicy
 from ._aio_common import _ProgressBridge, _deadline, _remaining, _token
 from ._aio_worker import _Worker
 from ._sparkles import CancelToken
@@ -219,6 +220,15 @@ class History(_HandleBase):
 
 @final
 class Reasoning(_HandleBase):
+    async def query_setting(self) -> InferencePolicy | None:
+        return await self._call(lambda ds: ds.reasoning.query_setting())
+
+    async def set_query_setting(self, setting: InferencePolicy | None) -> None:
+        await self._call(lambda ds: ds.reasoning.set_query_setting(setting), write=True)
+
+    async def effective(self, *, include_inferred: bool | None = None, inference: InferenceOverrides | None = None) -> EffectiveInference:
+        return await self._call(lambda ds: ds.reasoning.effective(include_inferred=include_inferred, inference=inference))
+
     async def run(
         self,
         profile: Any = "rdfs",

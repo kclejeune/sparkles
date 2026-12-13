@@ -21,6 +21,7 @@ mod forms;
 mod graphql;
 mod handles;
 mod indexes;
+mod inference;
 mod interrupt;
 mod io;
 mod mappings;

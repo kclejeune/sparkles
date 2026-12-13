@@ -12,6 +12,7 @@ See docs/USAGE.md#python in the Sparkles repository for the full guide."""
 
 from __future__ import annotations
 
+from sparkles._inference import EffectiveInference, InferenceBudget, InferenceOverrides, InferencePolicy
 from sparkles._errors import (
     BackupError,
     BudgetExceededError,
@@ -113,6 +114,10 @@ from sparkles._sparkles import (
 )
 
 __all__ = [
+    "EffectiveInference",
+    "InferenceBudget",
+    "InferenceOverrides",
+    "InferencePolicy",
     "FEATURES",
     "INFERRED_GRAPH",
     "AggregateErrorsSetting",

@@ -10,6 +10,44 @@ handle!(PyReasoning, "Reasoning");
 handle!(PyRdfsSetting, "RdfsSetting");
 #[pymethods]
 impl PyReasoning {
+    /// The query-time policy, or None when no setting has been saved.
+    fn query_setting<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        admin::to_py(py, &self.ds(py)?.query_reasoning())
+    }
+
+    /// Replace the dataset policy. None restores the binding defaults.
+    fn set_query_setting(
+        &self,
+        py: Python<'_>,
+        setting: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let ds = self.write(py)?;
+        let setting = setting
+            .map(|s| crate::inference::setting(admin::from_py(s, "query setting")?).py(py))
+            .transpose()?;
+        py.detach(|| ds.set_query_reasoning(setting)).py(py)
+    }
+
+    #[pyo3(signature=(*,include_inferred=None,inference=None))]
+    fn effective<'py>(
+        &self,
+        py: Python<'py>,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ds = self.ds(py)?;
+        let args = crate::dataset::QueryArgs {
+            include_inferred,
+            inference,
+            ..Default::default()
+        };
+        let value = args
+            .overrides()?
+            .apply(&ds, include_inferred, &mut ds.query_options())
+            .py(py)?;
+        admin::to_py(py, &value)
+    }
+
     #[getter]
     fn rdfs(&self, py: Python<'_>) -> PyRdfsSetting {
         PyRdfsSetting {
