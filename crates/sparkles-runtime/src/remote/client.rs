@@ -427,21 +427,40 @@ pub fn load(
     files: &[PathBuf],
     message: Option<&str>,
 ) -> Result<()> {
-    if files.is_empty() {
+    let graph = graph.map(oxrdf::NamedNode::new).transpose()?;
+    let sources = files
+        .iter()
+        .map(|f| sparkles::io::Source::from_path(f, graph.clone()))
+        .collect::<Result<Vec<_>, _>>()?;
+    load_sources(server, insecure, dataset, &sources, message)
+}
+
+/// Send prepared file sources with their selected codec and target graph.
+pub fn load_sources(
+    server: Option<&str>,
+    insecure: bool,
+    dataset: &str,
+    sources: &[sparkles::io::Source],
+    message: Option<&str>,
+) -> Result<()> {
+    if sources.is_empty() {
         bail!("no files given");
     }
     let r = Remote::open(server, insecure)?;
-    for f in files {
-        let (format, _) = sparkles::io::format_for_path(f)
-            .with_context(|| format!("{}: unknown RDF format", f.display()))?;
-        let mut src = sparkles::io::Source::from_path(f, None)?;
-        src.compression = None;
+    for src in sources {
+        let sparkles::io::SourceData::File(f) = &src.data else {
+            bail!("{}: remote load requires a file", src.name);
+        };
+        let format = src
+            .format
+            .rdf()
+            .with_context(|| format!("{}: unknown RDF format", src.name))?;
         let codec = src.codec()?;
         let quads = matches!(
             format,
             oxrdfio::RdfFormat::NQuads | oxrdfio::RdfFormat::TriG
         );
-        let target = match graph {
+        let target = match src.graph.as_ref().map(|g| g.as_str()) {
             Some(g) => format!(
                 "graph={}",
                 percent_encoding::utf8_percent_encode(g, percent_encoding::NON_ALPHANUMERIC)
@@ -481,11 +500,18 @@ pub fn load(
             Some(dataset),
         )?;
         let j = resp.json_value().unwrap_or(J::Null);
-        println!(
-            "loaded {} quads from {}",
-            j["count"].as_u64().unwrap_or(0),
-            f.display()
-        );
+        let Some(added) = j["count"].as_u64() else {
+            println!("loaded {}", src.name);
+            continue;
+        };
+        if let Some(input) = j["inputCount"].as_u64() {
+            println!(
+                "loaded {added} quads from {input} input quads in {}",
+                src.name
+            );
+        } else {
+            println!("loaded {added} quads from {}", src.name);
+        }
     }
     Ok(())
 }

@@ -696,7 +696,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: &mut Option<crate::guard::CommitHook<'_>>,
-    ) -> std::result::Result<Option<Receipt>, SparqlLoadError> {
+    ) -> std::result::Result<Option<(u64, Receipt)>, SparqlLoadError> {
         if !self
             .stage_applies(sources, o)
             .map_err(SparqlLoadError::Store)?
@@ -730,7 +730,9 @@ impl Store {
             return Ok(None);
         };
         self.failpoint("staged-load-parsed");
+        let input = parsed.quads;
         self.publish_staged(parsed, kind, o, hook, skip_if_unchanged, sources)
+            .map(|published| published.map(|receipt| (input, receipt)))
     }
 
     /// Whether a bulk load of `sources` under `o` is staged (see the module's notes).

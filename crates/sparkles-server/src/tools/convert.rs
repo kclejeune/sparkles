@@ -1198,6 +1198,23 @@ impl QuadSink for CountSink<'_> {
     }
 }
 
+/// Parse the same source descriptor used for ingestion, including its parser profile.
+fn count_source(src: &Source, check: bool) -> sparkles::error::Result<Outcome> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let shared = Mutex::new((0u64, check.then(|| TermChecker::new(WARNINGS_SHOWN))));
+    sparkles::io::parse_source(src, threads, || CountSink {
+        n: 0,
+        checker: check.then(|| TermChecker::new(WARNINGS_SHOWN)),
+        shared: &shared,
+    })?;
+    let (statements, checker) = shared.into_inner();
+    Ok(Outcome {
+        statements,
+        errors: Vec::new(),
+        checker,
+    })
+}
+
 /// Parse one input without output: files in parallel, as `load` parses them, standard
 /// input as a stream. When a parse fails, the input is parsed again in order for exact
 /// error positions, up to [`ERRORS_SHOWN`] errors.
@@ -1207,22 +1224,8 @@ fn parse_one(input: &Input, r: &Run, tables: &mut Tables) -> Result<Outcome> {
     }
     let (compression, lenient, check) = (r.compression, r.lenient, r.check);
     if let Some(src) = input.source(compression, lenient) {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let shared = Mutex::new((0u64, check.then(|| TermChecker::new(WARNINGS_SHOWN))));
-        let res = sparkles::io::parse_source(&src, threads, || CountSink {
-            n: 0,
-            checker: check.then(|| TermChecker::new(WARNINGS_SHOWN)),
-            shared: &shared,
-        });
-        match res {
-            Ok(_) => {
-                let (n, checker) = shared.into_inner();
-                return Ok(Outcome {
-                    statements: n,
-                    errors: Vec::new(),
-                    checker,
-                });
-            }
+        match count_source(&src, check) {
+            Ok(outcome) => return Ok(outcome),
             Err(e) => {
                 let mut o = parse_in_order(input, compression, lenient, check)?;
                 if o.errors.is_empty() {
@@ -1281,36 +1284,54 @@ fn parse_in_order(
     })
 }
 
+/// A parallel parser may report a later chunk first, with a position relative
+/// to that chunk. Replay the prepared file in order for the first source location.
+/// Keep the original failure if replay cannot produce a located syntax error.
+fn first_source_error(src: &Source) -> Option<String> {
+    let SourceData::File(path) = &src.data else {
+        return None;
+    };
+    let format = src.format.rdf()?;
+    let mut parser = RdfParser::from_format(format);
+    if let Some(base) = &src.base {
+        parser = parser.with_base_iri(base.clone()).ok()?;
+    }
+    if let Some(graph) = &src.graph {
+        parser = parser.with_default_graph(GraphName::NamedNode(graph.clone()));
+    }
+    if src.lenient {
+        parser = parser.lenient();
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let reader = src.codec().ok()?.reader(file, src.max_decompressed).ok()?;
+    let guarded = sparkles::nesting::Guarded::rdf(reader, format, &src.name);
+    let error = parser.for_reader(guarded).find_map(Result::err)?;
+    match &error {
+        oxrdfio::RdfParseError::Syntax(s) if s.location().is_some() => {
+            Some(parse_error(&src.name, &error))
+        }
+        _ => None,
+    }
+}
+
 /// `load --check`: the term checks over the files before they are loaded. With
 /// `strict`, an error when any value has warnings.
-pub fn precheck(
-    files: &[PathBuf],
-    compression: Option<Codec>,
-    lenient: bool,
-    strict: bool,
-) -> Result<()> {
+pub fn precheck(sources: &[Source], strict: bool) -> Result<()> {
     let mut flagged = 0;
-    let r = Run {
-        compression,
-        lenient,
-        check: true,
-        csv: CsvArgs::default(),
-    };
-    let mut tables = Tables::new(CsvArgs::default());
-    for f in files {
-        let input = Input::all(std::slice::from_ref(f), None, None)?
-            .pop()
-            .expect("one input");
-        // tables are checked when they are converted
-        if input.table.is_some() {
-            continue;
-        }
-        let o = parse_one(&input, &r, &mut tables)?;
-        if let Some(e) = o.errors.first() {
-            bail!("{e}");
-        }
-        if let Some(c) = o.checker {
-            c.report(&input.name);
+    for src in sources {
+        let outcome = match count_source(src, true) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if matches!(e, sparkles::Error::RdfParse(_))
+                    && let Some(message) = first_source_error(src)
+                {
+                    bail!("{message}");
+                }
+                return Err(e.into());
+            }
+        };
+        if let Some(c) = outcome.checker {
+            c.report(&src.name);
             flagged += c.total;
         }
     }

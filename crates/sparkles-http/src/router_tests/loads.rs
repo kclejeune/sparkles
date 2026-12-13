@@ -297,3 +297,32 @@ async fn sparql_load_uses_bulk_plan_over_http_update() {
     assert_eq!(r.json()["inserted"], 0);
     assert_eq!(s.state.get("ds").unwrap().store.snapshot().len(), 0);
 }
+
+#[tokio::test]
+async fn post_and_upload_distinguish_input_from_net_insertions() {
+    for route in ["/ds/data?default", "/ds/upload"] {
+        for bulk_threshold in [1, u64::MAX] {
+            let s = server_with(
+                StoreOptions {
+                    bulk_threshold,
+                    ..Default::default()
+                },
+                |_| {},
+                Some(("ds", DbType::Mem)),
+            );
+            for added in [1, 0] {
+                let req = Request::post(route)
+                    .header(header::CONTENT_TYPE, "application/n-triples")
+                    .body(Body::from("<urn:s> <urn:p> <urn:o> .\n".repeat(2)))
+                    .unwrap();
+                let r = send(&s.app, req).await;
+                assert!(r.status.is_success(), "{route}: {}", r.text());
+                let body = r.json();
+                assert_eq!(body["inputCount"], 2, "{route}: {body}");
+                for field in ["count", "tripleCount", "quadCount"] {
+                    assert_eq!(body[field], added, "{route}: {body}");
+                }
+            }
+        }
+    }
+}

@@ -1467,26 +1467,29 @@ impl PermIndex {
     /// The segments `[s0, s1)` of block `b` to decode one by one for the rows of the
     /// block with keys in `[lo, hi]`, or `None` when the reader decodes whole columns:
     /// the permutation is not segmented, the range covers the whole block, it spans more
-    /// than a quarter of the block's segments, or readers have already decoded a quarter
-    /// of them one by one (spec X07 §6.5). A prefetch and the reader after it agree, since
-    /// only a prefetch or a decode changes the answer.
+    /// than a quarter of the block's segments, or the range is dense (spec X07 §6.5).
+    /// An exact key can occur in only one segment, independent of prior range reads.
     pub fn segment_span(&self, b: usize, lo: &Key, hi: &Key) -> Option<(usize, usize)> {
         let d = self.segs.as_ref()?;
         let m = &self.blocks[b];
-        if (m.first >= *lo && m.last <= *hi) || d.dense(b) {
+        if (m.first >= *lo && m.last <= *hi) || (lo != hi && d.dense(b)) {
             return None;
         }
         let n = d.count(b);
         // the last segment that starts at or before `lo` holds its first row, and the
         // segments that start after `hi` hold none of the range
         let s0 = partition(n, |s| d.first_key(b, s) <= *lo).saturating_sub(1);
+        if lo == hi {
+            return (n > 1).then_some((s0, s0 + 1));
+        }
         let s1 = partition(n, |s| d.first_key(b, s) <= *hi).max(s0 + 1);
         (s1 - s0 <= (n / SPARSE_SEGMENTS_DIV).max(1) && s1 - s0 < n).then_some((s0, s1))
     }
 
     /// [`segment_span`](Self::segment_span), unless the cache holds block `b`'s columns
-    /// whole (judged by the first column of `mask`): a reader then uses them, as cheap as
-    /// a segment, instead of cutting segments from them on every request.
+    /// whole. Ranges use the first column as a proxy. For exact keys this
+    /// is a prefetch hint only. Readers must hold the columns before relying
+    /// on a whole hit, since the cache can evict them between calls.
     pub fn read_span(
         &self,
         cache: &BlockCache,
@@ -1496,7 +1499,12 @@ impl PermIndex {
         mask: ColMask,
     ) -> Option<(usize, usize)> {
         let span = self.segment_span(b, lo, hi)?;
-        (!cache.holds_whole(self, b, mask)).then_some(span)
+        let whole = if lo == hi {
+            cache.has_cols(self, b, mask)
+        } else {
+            cache.holds_whole(self, b, mask)
+        };
+        (!whole).then_some(span)
     }
 
     /// Have readers of block `b` decode it whole from now on: a prefetch found that a
@@ -1835,20 +1843,13 @@ pub(crate) fn next_uid() -> u64 {
     UID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Cache of decoded block columns, keyed by (permutation instance, block and segment,
-/// column and namespace): readers decode and keep only the columns they use.
-///
-/// The second key field holds the block above its low 7 bits and, in them, the segment
-/// plus one, or [`WHOLE`] for the whole column. The third holds the column in its low 8
-/// bits and the namespace of the store that decoded it above them. A permutation instance (`uid`) is unique in the
-/// process, so the namespace only attributes an entry to a dataset. It never separates
-/// entries that would otherwise collide.
-type ColumnCache = quick_cache::sync::Cache<(u64, u32, u32), Col, BlockWeighter>;
+/// Keep the full block ordinal independent of the segment number. The last
+/// field packs the namespace above the column's low eight bits.
+type ColumnKey = (u64, usize, u32, u32);
+type ColumnCache = quick_cache::sync::Cache<ColumnKey, Col, BlockWeighter>;
 
-/// The segment field of the key of a whole column (see [`ColumnCache`]).
+/// Zero denotes the whole column. Individual segments are numbered from one.
 const WHOLE: u32 = 0;
-/// Bits of the segment field in the second key field.
-const SEG_KEY_BITS: u32 = 7;
 
 /// The decoded-column storage that stores can share. A server holds one for all its
 /// datasets, and each store reads through its own [`BlockCache`] view of it.
@@ -1887,7 +1888,7 @@ impl SharedBlocks {
     /// Bytes and entries by namespace, in one pass over the cache.
     pub fn usage(&self) -> std::collections::HashMap<u32, NamespaceUsage> {
         let mut out: std::collections::HashMap<u32, NamespaceUsage> = Default::default();
-        for ((_, _, c), v) in self.cache.iter() {
+        for ((_, _, _, c), v) in self.cache.iter() {
             let u = out.entry(c >> 8).or_default();
             u.bytes += (v.len() * 8).max(1) as u64;
             u.entries += 1;
@@ -1931,6 +1932,8 @@ pub struct BlockCache {
 #[cfg(test)]
 thread_local! {
     static DECODE_POOL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Simulate eviction after span selection but before acquiring a whole column.
+    static EVICT_ON_GET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// [`BlockCache::has_cols`] calls on this thread
     static HAS_COLS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1973,8 +1976,8 @@ fn warm_budget(capacity: u64) -> u64 {
 
 #[derive(Clone)]
 struct BlockWeighter;
-impl quick_cache::Weighter<(u64, u32, u32), Col> for BlockWeighter {
-    fn weight(&self, _k: &(u64, u32, u32), v: &Col) -> u64 {
+impl quick_cache::Weighter<ColumnKey, Col> for BlockWeighter {
+    fn weight(&self, _k: &ColumnKey, v: &Col) -> u64 {
         (v.len() * 8).max(1) as u64
     }
 }
@@ -1988,13 +1991,8 @@ impl BlockCache {
     /// The key of column `c` of block `b`, whole (`seg` [`WHOLE`]) or of segment
     /// `seg - 1`.
     #[inline]
-    fn key(&self, idx: &PermIndex, b: usize, c: usize, seg: u32) -> (u64, u32, u32) {
-        debug_assert!(seg < 1 << SEG_KEY_BITS);
-        (
-            idx.uid,
-            (b as u32) << SEG_KEY_BITS | seg,
-            self.ns << 8 | c as u32,
-        )
+    fn key(&self, idx: &PermIndex, b: usize, c: usize, seg: u32) -> ColumnKey {
+        (idx.uid, b, seg, self.ns << 8 | c as u32)
     }
 
     /// Whether the cache holds the first column of `mask` of block `b` whole, one lookup
@@ -2030,6 +2028,12 @@ impl BlockCache {
         hint: bool,
     ) -> Result<Block> {
         self.segment_counted(idx, b, s, mask, hint, true)
+    }
+
+    /// Read the candidate segment of an exact key without advancing range density.
+    /// A caller that memoizes segments can reuse the result for later keys.
+    pub fn get_point_segment(&self, idx: &PermIndex, b: usize, s: usize) -> Result<Block> {
+        self.segment_counted(idx, b, s, ALL_COLS, true, false)
     }
 
     /// [`get_segment`](Self::get_segment), counting a decode toward the block's limit of
@@ -2187,6 +2191,8 @@ impl BlockCache {
                 continue;
             }
             let key = self.key(idx, b, c, WHOLE);
+            #[cfg(test)]
+            self.evict_on_get(idx, b, c);
             *col = match self.cache.get(&key) {
                 Some(v) => {
                     hits += 1;
@@ -2231,6 +2237,8 @@ impl BlockCache {
             if mask & (1 << c) == 0 {
                 continue;
             }
+            #[cfg(test)]
+            self.evict_on_get(idx, b, c);
             *col = self.cache.get(&self.key(idx, b, c, WHOLE))?;
             found += 1;
         }
@@ -2278,6 +2286,16 @@ impl BlockCache {
             budget: warm_budget(self.cache.capacity()),
             eligible: self.fill,
         }
+    }
+
+    #[cfg(test)]
+    fn evict_on_get(&self, idx: &PermIndex, b: usize, c: usize) {
+        EVICT_ON_GET.with(|column| {
+            if column.get() == Some(c) {
+                column.set(None);
+                self.evict_column(idx, b, c as u8);
+            }
+        });
     }
 
     #[cfg(test)]
@@ -2333,13 +2351,16 @@ impl BlockCache {
     pub(crate) fn held_parts(&self, perms: &[&PermIndex]) -> Vec<Vec<(u32, u32, ColMask)>> {
         let mut held: Vec<std::collections::BTreeMap<(u32, u32), ColMask>> =
             vec![Default::default(); perms.len()];
-        for ((uid, bs, c), _) in self.cache.iter() {
+        for ((uid, b, part, c), _) in self.cache.iter() {
             if c >> 8 != self.ns {
                 continue;
             }
             if let Some(i) = perms.iter().position(|p| p.uid == uid) {
-                let part = bs & ((1 << SEG_KEY_BITS) - 1);
-                *held[i].entry((bs >> SEG_KEY_BITS, part)).or_default() |= 1 << (c & 3);
+                // Prewarm files use u32 block ordinals. Skip an unrepresentable
+                // hint instead of wrapping it onto a different block.
+                if let Ok(block) = u32::try_from(b) {
+                    *held[i].entry((block, part)).or_default() |= 1 << (c & 3);
+                }
             }
         }
         held.into_iter()
@@ -2361,7 +2382,7 @@ impl BlockCache {
     }
     fn usage(&self) -> NamespaceUsage {
         let mut u = NamespaceUsage::default();
-        for ((_, _, c), v) in self.cache.iter() {
+        for ((_, _, _, c), v) in self.cache.iter() {
             if c >> 8 == self.ns {
                 u.bytes += (v.len() * 8).max(1) as u64;
                 u.entries += 1;
@@ -2515,6 +2536,20 @@ impl PermIndex {
         HintTrace { spans, previous }
     }
 
+    /// Acquire every whole column before discarding the segment choice. If
+    /// even one column was evicted, only its candidate frame needs decoding.
+    fn point_block(&self, cache: &BlockCache, b: usize, key: &Key) -> Result<Block> {
+        if self.segmented() {
+            if let Some(block) = cache.get_cols_cached(self, b, ALL_COLS) {
+                return Ok(block);
+            }
+            if let Some((s, _)) = self.segment_span(b, key, key) {
+                return cache.get_point_segment(self, b, s);
+            }
+        }
+        cache.get(self, b)
+    }
+
     /// Exact number of base rows with the given key prefix.
     pub fn count(&self, cache: &BlockCache, prefix: &[u64]) -> Result<u64> {
         if prefix.is_empty() {
@@ -2537,6 +2572,11 @@ impl PermIndex {
             let m = &self.blocks[e];
             !(m.first >= lo_key && m.last <= hi_key)
         };
+        if lo_key == hi_key && hi == lo + 1 && partial(lo) {
+            let block = self.point_block(cache, lo, &lo_key)?;
+            let (start, end) = block.prefix_range(&lo_key);
+            return Ok((end - start) as u64);
+        }
         // each end block that bounds the range: a cached one is taken from the cache here,
         // once, and a cold one is asked for before either is decoded
         let ends = if hi - 1 == lo { 1 } else { 2 };
@@ -2742,7 +2782,10 @@ impl PermIndex {
                 }
                 continue;
             }
-            if !whole && let Some(span) = self.read_span(cache, b, lo_key, hi_key, mask) {
+            let blk = if !whole && lo_key == hi_key {
+                // Partial exact bounds require all four columns, regardless of projection.
+                self.point_block(cache, b, lo_key)?
+            } else if !whole && let Some(span) = self.read_span(cache, b, lo_key, hi_key, mask) {
                 // a few rows of the block: the segments that can hold them, one by one
                 if !self
                     .for_each_segment_rows(cache, b, span, lo_key, hi_key, mask, control, &mut f)?
@@ -2750,13 +2793,11 @@ impl PermIndex {
                     break;
                 }
                 continue;
-            }
-            let blk = match cache.get_cols_cached(self, b, mask) {
-                Some(blk) => blk,
-                None => {
-                    let hint = ahead.before(self, cache, b, hi, &columns);
-                    cache.get_cols_hinted(self, b, mask, hint)?
-                }
+            } else if let Some(blk) = cache.get_cols_cached(self, b, mask) {
+                blk
+            } else {
+                let hint = ahead.before(self, cache, b, hi, &columns);
+                cache.get_cols_hinted(self, b, mask, hint)?
             };
             control.check(0)?;
             let go_on = if whole {
@@ -2790,7 +2831,8 @@ impl PermIndex {
     ) -> Result<bool> {
         for s in s0..s1 {
             control.check(0)?;
-            let blk = cache.get_segment(self, b, s, mask, true)?;
+            // Repeated point misses after eviction say nothing about scan density.
+            let blk = cache.segment_counted(self, b, s, mask, true, lo_key != hi_key)?;
             control.check(0)?;
             let (a, z) = blk.key_range(lo_key, hi_key);
             if a < z && !f(&blk, a, z)? {
@@ -3158,30 +3200,12 @@ impl PermIndex {
             return Ok(false);
         }
         if !C::ACCOUNTS {
-            if let Some(span) = self.read_span(cache, b, key, key, ALL_COLS) {
-                let mut found = false;
-                self.for_each_segment_rows(
-                    cache,
-                    b,
-                    span,
-                    key,
-                    key,
-                    ALL_COLS,
-                    limit,
-                    |_, _, _| {
-                        found = true;
-                        Ok(false)
-                    },
-                )?;
-                return Ok(found);
-            }
-            let blk = cache.get(self, b)?;
+            let blk = self.point_block(cache, b, key)?;
             limit.check(0)?;
             let (s, e) = blk.prefix_range(key);
             return Ok(s < e);
         }
-        // A full key occurs in at most one segment. Budgeted probes keep that
-        // choice even when a previous unlimited reader marked the block dense.
+        // Budgeted probes admit only the segment that can contain the key.
         let segment = self.segs.as_ref().map(|directory| {
             partition(directory.count(b), |s| directory.first_key(b, s) <= *key).saturating_sub(1)
         });
@@ -3471,6 +3495,81 @@ mod tests {
             assert!(matches!(refused, Err(Error::BudgetExceeded(_))));
             assert_eq!(read(42).unwrap(), 3 * BLOCK_ROWS + 13);
         }
+    }
+
+    #[test]
+    fn cache_keys_preserve_high_block_bits() {
+        let (_d3, idx, _d2, _) = both_layouts(&[[1, 2, 3, 4]]);
+        let cache = BlockCache::new(1 << 20);
+        for part in [WHOLE, 1] {
+            for b in [1 << 25, u32::MAX as usize, usize::MAX] {
+                assert_ne!(cache.key(&idx, 0, 0, part), cache.key(&idx, b, 0, part));
+                assert_eq!(cache.key(&idx, b, 0, part).1, b);
+            }
+        }
+    }
+
+    #[test]
+    fn exact_reads_fall_back_to_one_segment_during_whole_column_eviction() {
+        let keys = run_keys();
+        let (_d3, idx, _d2, _) = both_layouts(&keys);
+        let b = 1;
+        let key = keys[BLOCK_ROWS + SEG_ROWS];
+        idx.mark_dense(b);
+        for path in ["contains", "count", "scan"] {
+            let cache = BlockCache::new(1 << 24);
+            cache.get(&idx, b).unwrap();
+            let misses = cache.misses();
+            EVICT_ON_GET.with(|column| column.set(Some(3)));
+            match path {
+                "contains" => assert!(idx.contains(&cache, &key).unwrap()),
+                "count" => assert_eq!(idx.count_between(&cache, &key, &key).unwrap(), 1),
+                _ => {
+                    let mut found = Vec::new();
+                    idx.for_each_key_range_cols(&cache, &key, &key, 1, |blk, s, e| {
+                        found.extend((s..e).map(|i| blk.key(i)));
+                        Ok(true)
+                    })
+                    .unwrap();
+                    assert_eq!(found, [key]);
+                }
+            }
+            assert_eq!(EVICT_ON_GET.with(|column| column.take()), None, "{path}");
+            assert_eq!(cache.misses(), misses + 1, "{path}");
+            assert!(!cache.has_cols(&idx, b, 1 << 3), "{path}");
+            assert!(cache.has_segment(&idx, b, 1, ALL_COLS), "{path}");
+        }
+    }
+
+    #[test]
+    fn repeated_point_misses_stay_segmented_even_after_a_dense_scan() {
+        let keys = run_keys();
+        let (_d3, idx, _d2, _) = both_layouts(&keys);
+        let b = 1;
+        let k = keys[BLOCK_ROWS + SEG_ROWS];
+        for _ in 0..=idx.dense_limit(b) {
+            let cache = BlockCache::new(1 << 24);
+            assert!(idx.contains(&cache, &k).unwrap());
+            assert_eq!(cache.bytes(), (4 * SEG_ROWS * 8) as u64);
+        }
+        assert!(!idx.is_dense(b));
+        idx.mark_dense(b);
+        let cache = BlockCache::new(1 << 24);
+        assert_eq!(idx.count(&cache, &k).unwrap(), 1);
+        assert_eq!(cache.bytes(), (4 * SEG_ROWS * 8) as u64);
+        let cache = BlockCache::new(1 << 24);
+        cache.get_cols(&idx, b, 1).unwrap();
+        let before = cache.bytes();
+        assert!(idx.contains(&cache, &k).unwrap());
+        assert!(cache.bytes() <= before + (4 * SEG_ROWS * 8) as u64);
+        assert!(!cache.has_cols(&idx, b, ALL_COLS));
+        cache.get(&idx, b).unwrap();
+        let misses = cache.misses();
+        assert!(
+            idx.contains(&cache, &keys[BLOCK_ROWS + 3 * SEG_ROWS])
+                .unwrap()
+        );
+        assert_eq!(cache.misses(), misses);
     }
 
     #[test]

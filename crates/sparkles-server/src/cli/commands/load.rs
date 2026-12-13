@@ -88,6 +88,10 @@ pub fn run(
         dataset,
         insecure_http,
     } = args;
+    let explicit = match compression.as_str() {
+        "auto" => None,
+        c => Some(sparkles::codec::Codec::parse(c)?),
+    };
     let message = message
         .as_deref()
         .map(sparkles::annotations::validate_user_message)
@@ -113,13 +117,37 @@ pub fn run(
     csv.graph = graph.clone();
     let prepared = csv_cmd::prepare(&files, &csv, lookup)?;
     let files = &prepared.files;
-    // the term checks read the files once before anything is written
+    let g = graph.map(oxrdf::NamedNode::new).transpose()?;
+    let sources = files
+        .iter()
+        .zip(&prepared.names)
+        .zip(&prepared.converted)
+        .map(|((f, name), &converted)| -> Result<Source> {
+            let mut s = Source::from_path(f, g.clone())?;
+            s.name = name.clone();
+            // Table conversion writes plain RDF, even when the original inputs
+            // require an explicit codec.
+            s.compression = if converted {
+                Some(sparkles::codec::Codec::None)
+            } else {
+                explicit
+            };
+            s.lenient = lenient;
+            s.parse_mode = parse_mode;
+            s.auto_buffer_bytes = auto_buffer_bytes;
+            if jsonld_streaming
+                && let sparkles::io::RdfSyntax::Rdf(oxrdfio::RdfFormat::JsonLd { profile }) =
+                    &mut s.format
+            {
+                *profile |= oxrdfio::JsonLdProfile::Streaming;
+            }
+            // fail before loading anything
+            s.codec()?;
+            Ok(s)
+        })
+        .collect::<Result<Vec<_>>>()?;
     if check {
-        let explicit = match compression.as_str() {
-            "auto" => None,
-            c => Some(sparkles::codec::Codec::parse(c)?),
-        };
-        tools::convert::precheck(files, explicit, lenient, strict)?;
+        tools::convert::precheck(&sources, strict)?;
     }
     let Some(loc) = loc else {
         if parse_mode != sparkles::io::ParseMode::Auto
@@ -135,12 +163,11 @@ pub fn run(
         }
         let ds = remote_dataset(server.as_deref(), dataset.as_deref())?;
         #[cfg(feature = "auth")]
-        return remote::client::load(
+        return remote::client::load_sources(
             server.as_deref(),
             insecure_http,
             &ds,
-            graph.as_deref(),
-            files,
+            &sources,
             message.as_deref(),
         );
         #[cfg(not(feature = "auth"))]
@@ -154,48 +181,20 @@ pub fn run(
         None => open_for_write(&loc, opts, no_validate)?,
     };
     report_index_overrides(&store, vocab_codec, no_patterns);
-    let g = graph.map(oxrdf::NamedNode::new).transpose()?;
-    let explicit = match compression.as_str() {
-        "auto" => None,
-        c => Some(sparkles::codec::Codec::parse(c)?),
-    };
-    let sources = files
-        .iter()
-        .zip(&prepared.names)
-        .zip(&prepared.converted)
-        .map(|((f, name), &converted)| -> Result<Source> {
-            let mut s = Source::from_path(f, g.clone())?;
-            s.name = name.clone();
-            // a converted table is plain N-Triples
-            s.compression = if converted { None } else { explicit };
-            s.lenient = lenient;
-            s.parse_mode = parse_mode;
-            s.auto_buffer_bytes = auto_buffer_bytes;
-            if jsonld_streaming
-                && let sparkles::io::RdfSyntax::Rdf(oxrdfio::RdfFormat::JsonLd { profile }) =
-                    &mut s.format
-            {
-                *profile |= oxrdfio::JsonLdProfile::Streaming;
-            }
-            // fail before loading anything
-            s.codec()?;
-            Ok(s)
-        })
-        .collect::<Result<Vec<_>>>()?;
     let t = Instant::now();
-    let before = store.snapshot().len();
     let wopts = sparkles::guard::WriteOptions {
         message,
         ..Default::default()
     };
-    let r = store.load_with(&sources, sparkles::commit::CommitKind::Load, &wopts)?;
+    let (input, r) =
+        store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts)?;
+    let added = if r.committed { r.commit.inserted } else { 0 };
     let after = store.snapshot().len();
     let secs = t.elapsed().as_secs_f64();
     eprintln!(
-        "loaded {} quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
-        after - before,
+        "loaded {added} quads from {input} input quads in {:.2}s ({:.0} quads/s); database now has {after} quads; commit {}{}",
         secs,
-        (after - before) as f64 / secs.max(1e-9),
+        input as f64 / secs.max(1e-9),
         r.commit.seq,
         validation_note(r.validation.as_deref())
     );

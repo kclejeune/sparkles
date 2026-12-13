@@ -139,6 +139,104 @@ fn make_dataset_quads(
 }
 
 #[test]
+fn replace_graph_runs_counts_staged_appends_and_only_clears_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_base_store(&dir.path().join("db"), 3);
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let other = w.intern(&iri(OTHER_GRAPH)).unwrap();
+    let mut rows = make_dataset_quads(&mut w, g, 1..4, false);
+    let keep = [rows[0][0], rows[0][1], rows[0][2], other];
+    rows.push(rows[0]);
+    rows.push(keep);
+    w.insert_bulk(rows.clone()).unwrap();
+    assert_eq!(w.staged_bulk_quads(), &rows);
+    let same = build_runs(&rows[..6], 2, 2, dir.path());
+    let out = w.replace_graph_runs(g, same).unwrap();
+    assert_eq!(out.path, GraphReplacePath::NoOp);
+    assert_eq!(
+        (out.old_count, out.new_count, out.added, out.removed),
+        (6, 6, 0, 0)
+    );
+    assert_eq!(w.staged_bulk_quads(), &rows);
+
+    let empty = build_runs(&[], 2, 2, dir.path());
+    let out = w.replace_graph_runs(g, empty).unwrap();
+    assert_eq!(
+        (out.old_count, out.new_count, out.added, out.removed),
+        (6, 0, 0, 6)
+    );
+    assert_ne!(out.path, GraphReplacePath::NoOp);
+    assert_eq!(w.staged_bulk_quads(), &[keep]);
+    w.commit().unwrap();
+    let snap = store.snapshot();
+    assert_eq!(assert_all_perms_consistent(&snap).len(), 21);
+    let other = snap.lookup_iri(OTHER_GRAPH).unwrap();
+    assert_eq!(snap.count(Perm::Gspo, &[other.0]).unwrap(), 11);
+}
+
+#[test]
+fn replace_graph_runs_deduplicates_staged_appends_against_the_wal_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_base_store(&dir.path().join("db"), 4);
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, g, 1..6, false);
+    w.insert(rows[3]).unwrap();
+    w.insert(rows[5]).unwrap();
+    w.insert_bulk(vec![rows[7], rows[3], rows[2], rows[1], rows[7], rows[6]])
+        .unwrap();
+    let out = w
+        .replace_graph_runs(
+            g,
+            build_runs(&[rows[2], rows[3], rows[8]], 2, 2, dir.path()),
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        GraphReplaceOutcome {
+            old_count: 6,
+            new_count: 3,
+            added: 1,
+            removed: 4,
+            path: GraphReplacePath::WalDelta,
+        }
+    );
+    assert!(w.staged_bulk_quads().is_empty());
+    w.commit().unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.count(Perm::Gspo, &[g.0]).unwrap(), 3);
+    for i in [2, 3, 8] {
+        assert!(snap.contains(&rows[i]).unwrap());
+    }
+}
+
+#[test]
+fn replace_graph_runs_keeps_a_large_staged_replacement_out_of_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_base_store(&dir.path().join("db"), 3);
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, g, 1..5, false);
+    w.insert_bulk(rows.clone()).unwrap();
+    let replace = || build_runs(&rows[1..], 2, 2, dir.path());
+    let out = w.replace_graph_runs(g, replace()).unwrap();
+    assert_eq!(out.path, GraphReplacePath::BulkRebuild);
+    assert_eq!(
+        (out.old_count, out.new_count, out.added, out.removed),
+        (8, 7, 0, 1)
+    );
+    assert_eq!(
+        w.replace_graph_runs(g, replace()).unwrap().path,
+        GraphReplacePath::NoOp
+    );
+    assert!(w.commit().unwrap().commit.bulk);
+    let snap = store.snapshot();
+    let g = snap.lookup_iri(TARGET_GRAPH).unwrap();
+    assert_eq!(snap.count(Perm::Gspo, &[g.0]).unwrap(), 7);
+}
+
+#[test]
 fn replace_graph_runs_matches_replace_graph_bulk_across_all_paths_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let spill_parent = dir.path().join("spills");

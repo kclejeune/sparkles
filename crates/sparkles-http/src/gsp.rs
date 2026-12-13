@@ -521,7 +521,7 @@ pub(super) async fn gsp_on(
                 // a body for one graph, which Jena's syntaxes refuse to find graphs in
                 src.triples_only = !matches!(target, Target::Dataset);
                 use sparkles::commit::CommitKind;
-                let (count, receipt) = if replace {
+                let (input, receipt) = if replace {
                     // parse first, then clear and insert atomically
                     let t = match graph {
                         Some(g) => ReplaceTarget::Named(g),
@@ -536,18 +536,31 @@ pub(super) async fn gsp_on(
                         (r, _) => r.map_err(|e| write_error(e, restricted))?,
                     }
                 } else {
-                    let r = match (ds.store.load_with(&[src], CommitKind::GspPost, &wopts), dry) {
+                    match (
+                        ds.store
+                            .load_counted_with(&[src], CommitKind::GspPost, &wopts),
+                        dry,
+                    ) {
                         (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
                         (r, _) => r.map_err(|e| write_error(e, restricted))?,
-                    };
-                    (if r.committed { r.commit.inserted } else { 0 }, r)
+                    }
+                };
+                let count = if replace {
+                    input
+                } else if receipt.committed {
+                    receipt.commit.inserted
+                } else {
+                    0
                 };
                 let status = if replace {
                     StatusCode::OK
                 } else {
                     StatusCode::CREATED
                 };
-                let body = json!({ "count": count, "tripleCount": count, "quadCount": count });
+                let mut body = json!({ "count": count, "tripleCount": count, "quadCount": count });
+                if !replace {
+                    body["inputCount"] = input.into();
+                }
                 Ok(write_report(Op::Gsp, count).attach(write_response(
                     &ds,
                     status,
@@ -861,9 +874,9 @@ pub(super) async fn upload(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let receipt = match (
+        let (input, receipt) = match (
             ds.store
-                .load_with(&sources, sparkles::commit::CommitKind::Upload, &wopts),
+                .load_counted_with(&sources, sparkles::commit::CommitKind::Upload, &wopts),
             dry,
         ) {
             (Err(Error::DryRun(p)), Some(d)) => return Ok(d.respond(&ds, &p)),
@@ -875,7 +888,7 @@ pub(super) async fn upload(
             0
         };
         drop(tmp);
-        let mut body = json!({ "count": count, "tripleCount": count, "quadCount": count });
+        let mut body = json!({ "inputCount": input, "count": count, "tripleCount": count, "quadCount": count });
         if !tables.is_empty() {
             body["tables"] = tables.into();
         }

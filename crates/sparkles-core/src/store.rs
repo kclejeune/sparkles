@@ -3221,7 +3221,8 @@ pub struct GraphReplaceDiff {
 pub enum GraphReplacePath {
     /// Existing graph already matched the replacement (`added == 0 && removed == 0`).
     NoOp,
-    /// Small delta applied via exact per-quad WAL deletes and inserts.
+    /// The WAL path discards superseded appends and applies any remaining
+    /// differences via exact per-quad deletes and inserts.
     WalDelta,
     /// Large change staged for atomic single-generation rebuild without materializing
     /// `Vec<[Id; 4]>` in RAM.
@@ -3258,6 +3259,19 @@ impl Snapshot {
         runs: &SortedQuadRuns,
         check: impl Fn() -> Result<()>,
     ) -> Result<GraphReplaceDiff> {
+        self.diff_graph_with_appends(graph, None, runs, check)
+            .map(|(diff, _)| diff)
+    }
+
+    /// Compare the union of the snapshot and staged appends with the replacement.
+    /// WAL replay starts from the snapshot alone, so count its edits separately.
+    fn diff_graph_with_appends(
+        &self,
+        graph: Id,
+        appends: Option<&SortedQuadRuns>,
+        runs: &SortedQuadRuns,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(GraphReplaceDiff, u64)> {
         if !runs.all_in_graph(graph) {
             return Err(Error::invalid(
                 "diff_graph_runs quads must all belong to the target graph",
@@ -3265,102 +3279,84 @@ impl Snapshot {
         }
         check()?;
         let old_count = self.count(Perm::Gspo, &[graph.0])?;
-        if runs.is_empty() {
-            return Ok(GraphReplaceDiff {
-                old_count,
-                new_count: 0,
-                added: 0,
-                removed: old_count,
-            });
-        }
         if old_count == 0 {
-            let new_count = match runs.exact_len() {
-                Some(n) => n,
-                None => {
-                    let mut n = 0u64;
-                    let mut since_check = 0usize;
-                    for k in runs.iter_keys()? {
-                        let _ = k?;
-                        n += 1;
-                        since_check += 1;
-                        if since_check >= 16_384 {
-                            since_check = 0;
-                            check()?;
-                        }
-                    }
-                    runs.set_exact_len(n);
-                    n
-                }
-            };
-            return Ok(GraphReplaceDiff {
-                old_count: 0,
-                new_count,
-                added: new_count,
-                removed: 0,
-            });
+            let diff = diff_staged_runs_checked(appends, None, runs, check)?;
+            return Ok((diff, diff.new_count));
         }
+        if runs.is_empty() && appends.is_none() {
+            return Ok((
+                GraphReplaceDiff {
+                    old_count,
+                    new_count: 0,
+                    added: 0,
+                    removed: old_count,
+                },
+                old_count,
+            ));
+        }
+        let mut appended = appends
+            .map(SortedQuadRuns::iter_keys)
+            .transpose()?
+            .into_iter()
+            .flatten();
+        let mut next_append = appended.next().transpose()?;
         let mut new_iter = runs.iter_keys()?;
-        let mut new_seen = 0u64;
-        let mut next_new = match new_iter.next().transpose()? {
-            Some(k) => {
-                new_seen += 1;
-                Some(k)
-            }
-            None => None,
-        };
+        let mut next_new = new_iter.next().transpose()?;
+        let mut new_seen = u64::from(next_new.is_some());
         let mut old_scanned = 0u64;
         let mut overlap = 0u64;
         let mut since_check = 0usize;
-        self.scan_checked(Perm::Gspo, &[graph.0], &check, |chunk| {
-            let mut visit_old = |old_k: Key| -> Result<()> {
-                old_scanned += 1;
+        let mut snapshot_overlap = 0u64;
+        let mut visit_old = |key: Key, in_snapshot: bool| -> Result<()> {
+            old_scanned += 1;
+            since_check += 1;
+            if since_check >= 16_384 {
+                since_check = 0;
+                check()?;
+            }
+            while let Some(nk) = next_new
+                && nk <= key
+            {
                 since_check += 1;
                 if since_check >= 16_384 {
                     since_check = 0;
                     check()?;
                 }
-                while let Some(nk) = next_new {
-                    if nk < old_k {
-                        since_check += 1;
-                        if since_check >= 16_384 {
-                            since_check = 0;
-                            check()?;
-                        }
-                        next_new = match new_iter.next().transpose()? {
-                            Some(k) => {
-                                new_seen += 1;
-                                Some(k)
-                            }
-                            None => None,
-                        };
-                    } else if nk == old_k {
-                        overlap += 1;
-                        next_new = match new_iter.next().transpose()? {
-                            Some(k) => {
-                                new_seen += 1;
-                                Some(k)
-                            }
-                            None => None,
-                        };
-                        break;
-                    } else {
-                        break;
-                    }
+                if nk == key {
+                    overlap += 1;
+                    snapshot_overlap += u64::from(in_snapshot);
                 }
-                Ok(())
+                next_new = new_iter.next().transpose()?;
+                new_seen += u64::from(next_new.is_some());
+            }
+            Ok(())
+        };
+        self.scan_checked(Perm::Gspo, &[graph.0], &check, |chunk| {
+            let mut visit_snapshot = |key: Key| -> Result<()> {
+                while let Some(k) = next_append
+                    && k <= key
+                {
+                    if k < key {
+                        visit_old(k, false)?;
+                    }
+                    next_append = appended.next().transpose()?;
+                }
+                visit_old(key, true)
             };
             match chunk {
                 Chunk::Block(b, s, e) => {
                     for i in s..e {
-                        visit_old([b.cols[0][i], b.cols[1][i], b.cols[2][i], b.cols[3][i]])?;
+                        visit_snapshot(b.key(i))?;
                     }
                 }
-                Chunk::Row(k) => {
-                    visit_old(k)?;
-                }
+                Chunk::Row(k) => visit_snapshot(k)?,
             }
             Ok(true)
         })?;
+        while let Some(k) = next_append {
+            visit_old(k, false)?;
+            next_append = appended.next().transpose()?;
+        }
         let new_count = if let Some(exact) = runs.exact_len() {
             exact
         } else {
@@ -3375,12 +3371,16 @@ impl Snapshot {
             runs.set_exact_len(new_seen);
             new_seen
         };
-        Ok(GraphReplaceDiff {
-            old_count: old_scanned,
-            new_count,
-            added: new_count - overlap,
-            removed: old_scanned - overlap,
-        })
+        let wal_edits = (old_count - snapshot_overlap).saturating_add(new_count - snapshot_overlap);
+        Ok((
+            GraphReplaceDiff {
+                old_count: old_scanned,
+                new_count,
+                added: new_count - overlap,
+                removed: old_scanned - overlap,
+            },
+            wal_edits,
+        ))
     }
 }
 
@@ -9438,6 +9438,18 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
     ) -> Result<Receipt> {
+        self.load_counted_with(sources, kind, o)
+            .map(|(_, receipt)| receipt)
+    }
+
+    /// Load the sources and return their parsed quad count, including duplicates,
+    /// alongside the receipt. Only a committed receipt counts new insertions.
+    pub fn load_counted_with(
+        &self,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+    ) -> Result<(u64, Receipt)> {
         self.check_writable_role()?;
         self.load_with_entry_classified(load_plan::Entry::Load, sources, kind, o, None)
             .map_err(SparqlLoadError::into_inner)
@@ -9491,6 +9503,7 @@ impl Store {
             o,
             hook,
         )
+        .map(|(_, receipt)| receipt)
     }
 
     fn load_with_entry_classified(
@@ -9500,7 +9513,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> std::result::Result<Receipt, SparqlLoadError> {
+    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         let allow_source_io = sources
             .iter()
             .all(|s| matches!(s.data, crate::io::SourceData::File(_)));
@@ -9530,18 +9543,17 @@ impl Store {
                 drop_all: false,
             };
             let check = (None, o);
-            Ok(self
-                .rebuild_locked_classified(
-                    &mut w,
-                    &snap,
-                    sources,
-                    Vec::new(),
-                    Vec::new(),
-                    &[],
-                    bulk,
-                    check,
-                )?
-                .1)
+            let (input, receipt, _) = self.rebuild_locked_classified(
+                &mut w,
+                &snap,
+                sources,
+                Vec::new(),
+                Vec::new(),
+                &[],
+                bulk,
+                check,
+            )?;
+            Ok((input, receipt))
         } else {
             self.load_transactional(sources, kind, o, hook)
         }
@@ -9563,13 +9575,13 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
-    ) -> std::result::Result<Receipt, SparqlLoadError> {
+    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         let mut txn: Option<WriteTxn<'s>> = None;
         let mut staged = staged::StagedQuads::new(self);
         let mut labels: Vec<std::collections::HashMap<String, Id>> = Vec::new();
         let mut prefixes = BTreeMap::new();
-        let mut parsed = 0;
-        let mut parsed_reifier_keys = 0;
+        let mut parsed = 0usize;
+        let mut parsed_reifier_keys = 0usize;
         let mut early = None;
         // a refusal to take the writer lock returns as it is, as it did before staging
         let lock_failed = std::cell::Cell::new(false);
@@ -9610,8 +9622,12 @@ impl Store {
                 let mut sink_err: Option<Error> = None;
                 let res = crate::io::parse_source_into(s, |q| {
                     let step = (|| -> Result<()> {
-                        parsed += 1;
-                        parsed_reifier_keys += parsed_quad_reifier_keys(&q);
+                        parsed = parsed
+                            .checked_add(1)
+                            .ok_or_else(|| Error::invalid("load input count overflow"))?;
+                        parsed_reifier_keys = parsed_reifier_keys
+                            .checked_add(parsed_quad_reifier_keys(&q))
+                            .ok_or_else(|| Error::invalid("load reifier count overflow"))?;
                         if parsed % 65_536 == 1 {
                             o.check()?;
                         }
@@ -9710,13 +9726,14 @@ impl Store {
             txn.stage_prefixes(prefixes);
             txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
             return with_early_refusal(txn.commit_with_hook(hook), early)
+                .map(|r| (parsed as u64, r))
                 .map_err(SparqlLoadError::Store);
         }
         let r = with_early_refusal(txn.commit_with_hook(hook), early)
             .map_err(SparqlLoadError::Store)?;
         self.add_prefixes(prefixes)
             .map_err(SparqlLoadError::Store)?;
-        Ok(r)
+        Ok((parsed as u64, r))
     }
 
     /// Drain group commit after a failed transactional load and classify the resulting
@@ -12950,11 +12967,13 @@ impl WriteTxn<'_> {
     /// `runs` (all of which must belong to `graph`) in bounded memory.
     ///
     /// Performs a streaming `Gspo` merge-scan against the current graph state to compute
-    /// exact `(old_count, new_count, added, removed)` counts and chooses one of three paths:
+    /// exact `(old_count, new_count, added, removed)` counts, including distinct staged
+    /// appends even though they are absent from [`view`](Self::view). The path depends
+    /// on the work to replay against that view after discarding superseded appends:
     /// - [`GraphReplacePath::NoOp`]: `added == 0 && removed == 0`, leaving the transaction
     ///   unchanged and dropping `runs` immediately.
-    /// - [`GraphReplacePath::WalDelta`]: small delta (`added + removed` below the bulk
-    ///   threshold, or transaction ineligible for bulk rebuild), streaming only the
+    /// - [`GraphReplacePath::WalDelta`]: small delta against the view or a transaction
+    ///   ineligible for bulk rebuild, streaming only the
     ///   differing deletes and inserts through the exact WAL path and dropping `runs`.
     /// - [`GraphReplacePath::BulkRebuild`]: large change on a bulk-eligible transaction,
     ///   staging `graph` for wholesale drop and streaming `runs` directly into generation
@@ -12979,38 +12998,36 @@ impl WriteTxn<'_> {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
         let already_dropped = self.bulk_drop_set.contains(&graph);
-        let diff = if already_dropped {
-            let prev_bulk_runs = if self.bulk.iter().any(|q| q[3] == graph) {
-                let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
-                spooler.extend_quads_checked(
-                    self.bulk.iter().copied().filter(|q| q[3] == graph),
-                    || self.opts.check(),
-                )?;
-                Some(spooler.finish_checked(|| self.opts.check())?)
-            } else {
-                None
-            };
+        let prev_bulk_runs = if self.bulk.iter().any(|q| q[3] == graph) {
+            let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
+            spooler.extend_quads_checked(
+                self.bulk.iter().copied().filter(|q| q[3] == graph),
+                || self.opts.check(),
+            )?;
+            Some(spooler.finish_checked(|| self.opts.check())?)
+        } else {
+            None
+        };
+        let (diff, wal_edits) = if already_dropped {
             let prev_runs = self
                 .bulk_runs
                 .iter()
                 .find(|(g, _)| *g == graph)
                 .map(|(_, r)| r);
-            diff_staged_runs_checked(prev_bulk_runs.as_ref(), prev_runs, &runs, || {
+            let diff = diff_staged_runs_checked(prev_bulk_runs.as_ref(), prev_runs, &runs, || {
                 self.opts.check()
-            })?
-        } else if self.log.is_empty() {
-            self.base
-                .diff_graph_runs_checked(graph, &runs, || self.opts.check())?
+            })?;
+            (diff, 0)
         } else {
-            let view = self.view();
-            view.diff_graph_runs_checked(graph, &runs, || self.opts.check())?
+            let view = (!self.log.is_empty()).then(|| self.view());
+            view.as_ref()
+                .unwrap_or(&self.base)
+                .diff_graph_with_appends(graph, prev_bulk_runs.as_ref(), &runs, || {
+                    self.opts.check()
+                })?
         };
-        let diff_count =
-            usize::try_from(diff.added.saturating_add(diff.removed)).unwrap_or(usize::MAX);
-        if diff_count == 0 {
-            if !already_dropped {
-                self.clear_staged_for_graph(graph);
-            }
+        drop(prev_bulk_runs);
+        if diff.added == 0 && diff.removed == 0 {
             drop(runs);
             return Ok(GraphReplaceOutcome {
                 old_count: diff.old_count,
@@ -13020,7 +13037,9 @@ impl WriteTxn<'_> {
                 path: GraphReplacePath::NoOp,
             });
         }
-        if !already_dropped && !self.will_bulk_replace(diff_count, 0) {
+        if !already_dropped
+            && !self.will_bulk_replace(usize::try_from(wal_edits).unwrap_or(usize::MAX), 0)
+        {
             // Checkpoint transaction WAL state before streaming deletes and inserts so any
             // mid-replay error restores cleanly and never leaves a committable partial edit.
             let saved_delta = self.delta.clone();
@@ -13028,7 +13047,9 @@ impl WriteTxn<'_> {
             let saved_net_ins = self.net_ins;
             let saved_net_del = self.net_del;
             let saved_requested_len = self.requested.as_ref().map(Vec::len);
-            if let Err(e) = self.apply_graph_runs_wal(graph, &runs, diff.old_count) {
+            if wal_edits != 0
+                && let Err(e) = self.apply_graph_runs_wal(graph, &runs, diff.old_count)
+            {
                 self.delta = saved_delta;
                 self.log.truncate(saved_log_len);
                 self.net_ins = saved_net_ins;

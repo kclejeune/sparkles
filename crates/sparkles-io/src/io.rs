@@ -1920,16 +1920,34 @@ impl<E> Drop for ChunkLease<'_, E> {
     }
 }
 
-/// Find the rightmost safe line-ending split offset in `buf` (before EOF).
-/// Splits after `\n` or after a bare `\r` whose following byte is already present in
-/// `buf`, so `\r\n` pairs are never split across chunks while CR-only streams still
-/// split at chunk boundaries instead of buffering to EOF.
-fn find_line_split(buf: &[u8]) -> Option<usize> {
-    let i = memchr::memrchr2(b'\n', b'\r', buf)?;
-    if buf[i] == b'\n' || i + 1 < buf.len() {
-        return Some(i + 1);
+/// The prefix already searched without finding a split in this chunk.
+#[derive(Default)]
+struct LineSplit {
+    searched: usize,
+}
+
+impl LineSplit {
+    /// Search only newly filled bytes. A trailing CR must wait for the next byte
+    /// so a CRLF pair stays together. A successful split starts a new buffer.
+    fn find(&mut self, buf: &[u8]) -> Option<usize> {
+        let end = buf.len() - usize::from(buf.last() == Some(&b'\r'));
+        let window = &buf[self.searched..end];
+        #[cfg(test)]
+        SPLIT_SEARCH_BYTES.with(|n| n.set(n.get() + window.len()));
+        if let Some(i) = memchr::memrchr2(b'\n', b'\r', window) {
+            let cut = self.searched + i + 1;
+            self.searched = 0;
+            Some(cut)
+        } else {
+            self.searched = end;
+            None
+        }
     }
-    memchr::memrchr2(b'\n', b'\r', &buf[..i]).map(|j| j + 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLIT_SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_line_chunk<E: FromIoError, S: QuadSink<E>>(
@@ -2012,6 +2030,7 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
         }
         filled = carried;
         let mut target = carried.max(chunk_bytes);
+        let mut split = LineSplit::default();
         cut = loop {
             while filled < target && !eof {
                 if filled == buf.len() {
@@ -2034,7 +2053,7 @@ fn parse_stream_inline<E: FromIoError, S: QuadSink<E>>(
                     Err(e) => return Err(E::from_io_error(e)),
                 }
             }
-            match find_line_split(&buf[..filled]) {
+            match split.find(&buf[..filled]) {
                 _ if eof => break filled,
                 Some(pos) => break pos,
                 None => target = filled.saturating_add(chunk_bytes),
@@ -2081,6 +2100,7 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let mut filled = 0usize;
     let mut target = chunk_bytes;
     let mut eof = false;
+    let mut split = LineSplit::default();
     let cut = loop {
         while filled < target && !eof {
             if filled == buf.len() {
@@ -2103,7 +2123,7 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
                 Err(e) => return Err(E::from_io_error(e)),
             }
         }
-        match find_line_split(&buf[..filled]) {
+        match split.find(&buf[..filled]) {
             _ if eof => break filled,
             Some(pos) => break pos,
             None => {
@@ -2267,6 +2287,7 @@ fn read_and_dispatch_chunks<E: FromIoError>(
 ) -> std::result::Result<(), E> {
     let chunk_bytes = coord.chunk_bytes;
     let mut target = reserved.max(chunk_bytes);
+    let mut split = LineSplit::default();
     let mut eof = false;
     loop {
         let active = match buf.as_mut() {
@@ -2319,7 +2340,7 @@ fn read_and_dispatch_chunks<E: FromIoError>(
         if coord.is_cancelled() {
             return Ok(());
         }
-        let cut = match find_line_split(&active[..filled]) {
+        let cut = match split.find(&active[..filled]) {
             _ if eof => filled,
             Some(pos) => pos,
             // a line longer than a chunk: reserve extra budget and read on
@@ -3203,7 +3224,48 @@ mod tests {
     }
 
     #[test]
+    fn long_lines_search_only_new_bytes_in_each_stream_loop() {
+        let run = || {
+            let chunk = 128;
+            let prefix = "<http://e/s> <http://e/p> \"";
+            let literal = "x".repeat(128 * chunk - prefix.len() - 4);
+            // End the first refill on CR. The next one starts with LF and
+            // carries part of another long line into the next chunk.
+            let line = format!("{prefix}{literal}\" .");
+            let doc = format!("{line}\r\n{line}\r{line}");
+            let mut reader = trickle(doc.as_bytes().to_vec());
+            reader.piece = 7;
+            let src = Source::from_reader(reader, RdfFormat::NTriples, None);
+            let src = src.as_source_ref();
+            let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
+            SPLIT_SEARCH_BYTES.with(|n| n.set(0));
+            parse_stream(
+                &src,
+                source_parser(&src).unwrap(),
+                2,
+                chunk,
+                4 * chunk,
+                || Collect(&out, Vec::new(), &finished),
+            )
+            .unwrap();
+            assert_eq!(out.into_inner().len(), 3);
+            let searched = SPLIT_SEARCH_BYTES.with(|n| n.get());
+            assert!(
+                searched <= doc.len() + 2 * chunk,
+                "{searched} bytes searched"
+            );
+        };
+        run();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(run);
+    }
+
+    #[test]
     fn find_line_split_handles_lf_crlf_and_bare_cr() {
+        let find_line_split = |buf: &[u8]| LineSplit::default().find(buf);
         assert_eq!(find_line_split(b""), None);
         assert_eq!(find_line_split(b"no-eol"), None);
         assert_eq!(find_line_split(b"a\nb\n"), Some(4));

@@ -542,6 +542,194 @@ fn query_writes_construct_quads_in_jena_syntaxes() {
 }
 
 #[test]
+fn load_check_uses_the_selected_parser_and_reports_duplicate_input() {
+    let d = setup();
+    let dir = d.path();
+    let late = r#"{"@id":"urn:s","p":"value","@context":{"p":"urn:p"}}"#;
+    std::fs::write(dir.join("late.jsonld"), late).unwrap();
+    let o = run(
+        dir,
+        &[
+            "load",
+            "--loc",
+            "db",
+            "--check",
+            "--jsonld-streaming",
+            "late.jsonld",
+        ],
+    );
+    assert!(!o.status.success());
+    assert!(!dir.join("db").exists(), "precheck must fail before open");
+    std::fs::write(
+        dir.join("duplicate.nt"),
+        "<urn:s> <urn:p> <urn:o> .\n".repeat(2),
+    )
+    .unwrap();
+    for (mode, added) in [("buffered", 1), ("streaming", 0)] {
+        let o = run(
+            dir,
+            &[
+                "load",
+                "--loc",
+                "db",
+                "--check",
+                "--parse-mode",
+                mode,
+                "duplicate.nt",
+            ],
+        );
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(
+            err(&o).contains(&format!("loaded {added} quads from 2 input quads")),
+            "{}",
+            err(&o)
+        );
+    }
+}
+
+#[test]
+fn load_checks_mixed_compressed_rdf_and_converted_tables() {
+    let d = setup();
+    let dir = d.path();
+    std::fs::write(dir.join("people.csv"), "id,name\n7,Ann\n").unwrap();
+    std::fs::rename(dir.join("a.ttl.gz"), dir.join("compressed.ttl")).unwrap();
+    for (db, check) in [("checked", true), ("unchecked", false)] {
+        let mut args = vec![
+            "load",
+            "--loc",
+            db,
+            "--compression",
+            "gzip",
+            "--base",
+            "http://e/",
+            "--key",
+            "id",
+        ];
+        if check {
+            args.push("--check");
+        }
+        args.extend(["compressed.ttl", "people.csv"]);
+        let o = run(dir, &args);
+        assert!(o.status.success(), "{}", err(&o));
+        let q = run(
+            dir,
+            &[
+                "query",
+                "--loc",
+                db,
+                "ASK { <http://e/7> <http://e/name> \"Ann\" . <http://example.org/alice> ?p ?o }",
+            ],
+        );
+        assert_eq!(out(&q).trim(), "yes", "{}", err(&q));
+    }
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn load_validates_remote_compression_before_dispatch_without_check() {
+    let d = setup();
+    for (codec, expected) in [("bogus", "unknown compression"), ("none", "is gzip data")] {
+        let o = run(
+            d.path(),
+            &[
+                "load",
+                "--server",
+                "http://127.0.0.1:1",
+                "--dataset",
+                "ds",
+                "--compression",
+                codec,
+                "a.ttl.gz",
+            ],
+        );
+        assert!(!o.status.success());
+        assert!(err(&o).contains(expected), "{}", err(&o));
+    }
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn load_sends_explicit_brotli_without_a_compression_extension() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    let file = std::fs::File::create(dir.join("data.ttl")).unwrap();
+    let mut writer = sparkles::codec::Codec::Brotli
+        .writer(file, None, 1)
+        .unwrap();
+    writer.write_all(TTL.as_bytes()).unwrap();
+    writer.finish().unwrap();
+    let (_child, port) = common::ServerProcess::start(
+        common::serve()
+            .args(["--mem", "ds", "--idle-release-ms", "0"])
+            .arg("--data")
+            .arg(dir.join("data")),
+        &dir.join("server.log"),
+    );
+    common::wait_ready(port);
+    let base = format!("http://127.0.0.1:{port}");
+    let o = run(
+        dir,
+        &[
+            "load",
+            "--server",
+            &base,
+            "--dataset",
+            "ds",
+            "--compression",
+            "brotli",
+            "data.ttl",
+        ],
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("loaded 3 quads from 3 input quads"),
+        "{}",
+        out(&o)
+    );
+}
+
+#[test]
+fn load_check_reports_first_absolute_position_after_a_compressed_chunk() {
+    let d = setup();
+    let dir = d.path();
+    let o = run(dir, &["load", "--loc", "db", "--check", "bad.nt"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("bad.nt:2:27: "), "{}", err(&o));
+
+    // Force a codec without relying on the extension. Both errors follow
+    // the first 2 MiB of decoded bytes, in separate parser chunks.
+    let file = std::fs::File::create(dir.join("long.nt")).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    let lines = 70_000;
+    let valid = "<http://e/s> <http://e/p> \"a\" .\n".repeat(lines);
+    assert!(valid.len() > 2 << 20);
+    for _ in 0..2 {
+        gz.write_all(valid.as_bytes()).unwrap();
+        gz.write_all(b"<http://e/s> <http://e/p> .\n").unwrap();
+    }
+    gz.finish().unwrap();
+    let o = run(
+        dir,
+        &[
+            "load",
+            "--loc",
+            "db",
+            "--check",
+            "--compression",
+            "gzip",
+            "long.nt",
+        ],
+    );
+    assert!(!o.status.success());
+    assert!(
+        err(&o).contains(&format!("long.nt:{}:27: ", lines + 1)),
+        "{}",
+        err(&o)
+    );
+    assert!(!dir.join("db").exists());
+}
+
+#[test]
 fn load_checks_terms_first() {
     let d = setup();
     let dir = d.path();

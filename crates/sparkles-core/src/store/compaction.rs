@@ -2097,7 +2097,11 @@ impl Store {
                     } else {
                         Duration::from_millis(100)
                     };
-                    std::thread::sleep((due - start.elapsed()).min(slice));
+                    let remaining = due.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(slice));
                 }
             }
             Ok(())
@@ -5782,6 +5786,33 @@ mod tests {
             matches!(err, Error::BudgetExceeded(_)),
             "empty-base binding budget must return BudgetExceeded, got {err}"
         );
+    }
+
+    #[test]
+    fn pacing_deadline_can_pass_inside_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        let output = dir.path().join("gen");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::write(output.join("data"), [0; 100]).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let marker = entered.clone();
+        let interrupt = store.compaction_interrupt_with_hooks(
+            &CompactOptions {
+                io_bytes_per_sec: Some(1000),
+                ..Default::default()
+            },
+            &output,
+            None,
+            Some(Arc::new(move |deadline| {
+                marker.store(true, Ordering::Relaxed);
+                std::thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+                );
+            })),
+        );
+        interrupt().unwrap();
+        assert!(entered.load(Ordering::Relaxed));
     }
 
     #[test]
