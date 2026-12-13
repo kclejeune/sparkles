@@ -64,9 +64,9 @@ pub(super) fn bound(node: &Node) -> Option<String> {
         false => format!("at most {k} rows"),
     };
     match &node.kind {
-        Kind::VectorSearch(spec) => Some(per_query(
-            matches!(spec.query, crate::sparql::plan::VectorQuery::Var(_)),
-            spec.k,
+        Kind::VectorSearch(spec) => Some(format!(
+            "at most {} ranked hits per query before rejoining input rows",
+            spec.k
         )),
         Kind::HybridSearch(spec) => Some(format!(
             "at most {} rows per pair of query values",
@@ -161,7 +161,8 @@ impl Whole {
         let (table, counters, lease) = match &self.node.kind {
             Kind::VectorSearch(spec) => {
                 let (t, c) = crate::sparql::exec::vector_search(ctx, spec, Some(take(0)), vars)?;
-                (t, c, None)
+                let t = t.into_lease_owned(ctx)?;
+                (t.table, c, t.lease)
             }
             Kind::HybridSearch(spec) => {
                 let input = take(0);

@@ -323,6 +323,83 @@ fn searches_count_toward_the_memory_budget() {
 }
 
 #[test]
+fn vector_rejoin_admits_sparse_hits_in_both_directions() {
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+    let s = store(StoreOptions::default());
+    let values = format!(
+        "VALUES ?s {{ {} ex:b ex:a ex:b UNDEF }}",
+        "ex:missing ".repeat(4096)
+    );
+    let search = r#"(?s ?score) spk:vectorSearch (ex:emb ex:a 2 "candidates:join")"#;
+    let opts = QueryOptions {
+        max_rows: Some(4100),
+        no_cache: true,
+        ..Default::default()
+    };
+    for body in [format!("{values} {search}"), format!("{search} {values}")] {
+        let q = format!("SELECT ?s {{ {body} }}");
+        assert_eq!(rows(&s, &q), ["b", "a", "b", "a", "b"]);
+        let q = format!("{P}{q}");
+        assert_eq!(
+            query(s.snapshot(), &q, &opts)
+                .unwrap()
+                .application_rows()
+                .len(),
+            5
+        );
+        let mut cursor = select_cursor(
+            s.snapshot(),
+            &q,
+            &opts,
+            &CursorOptions {
+                batch_rows: 37,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut n = 0;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            n += batch.len();
+        }
+        assert_eq!(n, 5);
+    }
+}
+
+#[test]
+fn vector_rejoin_charges_every_vector_of_one_subject() {
+    let s = store(StoreOptions::default());
+    let data = (1..=128).map(|n| format!(
+        r#"<http://example.org/a> <http://example.org/emb> "[1,{n},0]"^^<urn:x-sparkles:vector> . "#))
+        .collect::<String>();
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    let q = format!(
+        r#"{P}SELECT ?s ?score {{ VALUES ?s {{ ex:a }} (?s ?score) spk:vectorSearch (ex:emb "[1,0,0]"^^spk:vector 200 "candidates:join") }}"#
+    );
+    let opts = |rows| QueryOptions {
+        no_cache: true,
+        max_rows: Some(rows),
+        ..Default::default()
+    };
+    assert_eq!(
+        query(s.snapshot(), &q, &opts(129))
+            .unwrap()
+            .application_rows()
+            .len(),
+        129
+    );
+    assert!(
+        matches!(query(s.snapshot(),&q,&opts(128)), Err(sparkles_core::Error::BudgetExceeded(b))
+        if b.kind == sparkles_core::BudgetKind::Rows && b.requested == 129)
+    );
+}
+
+#[test]
 fn bound_queries_and_options() {
     let s = store(StoreOptions::default());
     // 4: the join after top-k, and candidates:join before it

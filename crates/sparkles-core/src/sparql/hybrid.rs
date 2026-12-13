@@ -473,13 +473,13 @@ fn vector_ranks(
     counters: &mut Counters,
 ) -> Result<FxHashMap<Key, usize>> {
     let (table, c) = super::exec::vector_search(ctx, v, input, &spec.vector_vars)?;
-    add_count(counters, "vectorHits", table.len());
+    add_count(counters, "vectorHits", table.table.len());
     if let Some(m) = c.get("method") {
         counters.insert("vectorMethod".into(), m.clone());
     }
     ranks(
         ctx,
-        &table,
+        &table.table,
         spec.vector_s,
         spec.vector_score,
         spec.graph_var,

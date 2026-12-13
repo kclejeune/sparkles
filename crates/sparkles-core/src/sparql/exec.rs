@@ -2306,7 +2306,7 @@ fn run_node<'ctx>(
             // the k best rows of an ORDER BY: the generic plan when fewer than k rows
             // have a score, or when the search cannot run
             let searched = match vector_search(ctx, spec, None, &n.vars) {
-                Ok((t, c)) if t.len() >= spec.k => Some((t, c)),
+                Ok((t, c)) if t.table.len() >= spec.k => Some((t, c)),
                 Ok(_) => None,
                 Err(Error::BudgetExceeded(_) | Error::Invalid(_)) => None,
                 Err(e) => return Err(e),
@@ -2314,6 +2314,8 @@ fn run_node<'ctx>(
             match searched {
                 Some((t, c)) => {
                     infos.push(describe(ctx, &n.children[0]).skip(VECTOR_INDEX_SKIP_REASON));
+                    let (t, credit) = t.into_fast_parts()?;
+                    output_fast = Some(credit);
                     counters = Some(c);
                     t
                 }
@@ -2328,9 +2330,17 @@ fn run_node<'ctx>(
                 0 => None,
                 _ => Some(child(0, infos)?),
             };
-            let (t, c) = vector_search(ctx, spec, input, &n.vars)?;
+            let (output, c) = vector_search(ctx, spec, input, &n.vars)?;
             counters = Some(c);
-            t
+            if owned_input.get() {
+                let output = output.into_lease_owned(ctx)?;
+                output_lease = output.lease;
+                output.table
+            } else {
+                let (table, credit) = output.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
+            }
         }
         Kind::PathSearch(spec) => {
             // the input when the search reads its group, then the nested pattern of edges
@@ -16220,109 +16230,195 @@ pub(super) fn vector_counter_is_property(key: &str) -> bool {
     )
 }
 
-pub(super) fn vector_search(
+/// Visit hits in input order and rank order within each input. A bound
+/// subject probes one chain. A wildcard still visits the full ranking.
+/// Build the chains backwards so duplicates never change rank order.
+fn ranked_matches(
     ctx: &Ctx,
+    hits: &[crate::vector::Hit],
+    rows: usize,
+    subject: impl Fn(usize) -> Option<Id>,
+    mut visit: impl FnMut(usize, &crate::vector::Hit) -> Result<()>,
+) -> Result<()> {
+    use super::charged::Charged;
+    let mut heads = Charged::<hashbrown::HashTable<(u64, usize)>, _>::empty(ctx.charge(0)?)?;
+    let mut links = Charged::<Vec<usize>, _>::empty(ctx.charge(0)?)?;
+    let hash = |&(s, _): &(u64, usize)| s.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for row in 0..rows {
+        if row.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        let key = subject(row).filter(|id| !id.is_undef());
+        if let Some(key) = key
+            && rows > 1
+            && !hits.is_empty()
+        {
+            if heads.is_empty() {
+                links.reserve(hits.len())?;
+                for (i, h) in hits.iter().enumerate().rev() {
+                    if i.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    let item = (h.s, i);
+                    let bucket = hash(&item);
+                    let next = if let Some((_, head)) = heads.find_mut(bucket, |&(s, _)| s == h.s) {
+                        std::mem::replace(head, i)
+                    } else {
+                        heads.reserve(1, hash)?;
+                        heads.insert_reserved(bucket, item, hash);
+                        hits.len()
+                    };
+                    links.push(next)?;
+                }
+            }
+            let Some(&(_, mut i)) = heads.find(hash(&(key.0, 0)), |&(s, _)| s == key.0) else {
+                continue;
+            };
+            let mut steps = 0usize;
+            while i < hits.len() {
+                if steps.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                visit(row, &hits[i])?;
+                steps += 1;
+                i = links[hits.len() - 1 - i];
+            }
+        } else {
+            for (i, h) in hits.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if key.is_none_or(|s| s.0 == h.s) {
+                    visit(row, h)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_vector_row(ctx: &Ctx, t: &mut Materialized<'_>, row: &[Id]) -> Result<()> {
+    let next = t
+        .table
+        .len
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid("vector result row overflow"))?;
+    ctx.check_output_rows(next)?;
+    if t.table.cols.first().is_none_or(|c| c.capacity() < next) {
+        t.reserve_rows(ctx, next)?;
+    }
+    t.table.push_row(row);
+    Ok(())
+}
+
+#[test]
+fn vector_rejoin_refuses_column_growth_before_publishing_a_row() {
+    let mut ctx = Ctx::new(crate::store::Store::in_memory(Default::default()).snapshot());
+    ctx.mem_limit = 4096;
+    let mut result = Materialized::empty_fast(&ctx, &[0, 1], &[]).unwrap();
+    let row = [Id(1), Id(2)];
+    for n in 0..1024 {
+        if let Err(err) = push_vector_row(&ctx, &mut result, &row) {
+            assert!(matches!(err, Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory));
+            assert!(n > 0);
+            assert_eq!(result.table.len, n);
+            assert!(result.table.cols.iter().all(|c| c.len() == n));
+            assert!(ctx.mem_peak() <= ctx.mem_limit);
+            drop(result);
+            assert_eq!(ctx.live_bytes(), 0);
+            return;
+        }
+    }
+    panic!("vector result exceeded its memory limit");
+}
+
+#[test]
+fn vector_rejoin_cancels_inside_a_single_ranked_group() {
+    let ctx = Ctx::new(crate::store::Store::in_memory(Default::default()).snapshot());
+    let hits = vec![
+        crate::vector::Hit {
+            s: 7,
+            o: 1,
+            g: 0,
+            score: 0.5
+        };
+        10000
+    ];
+    for rows in [1, 2] {
+        ctx.cancel.store(false, AtomicOrdering::Relaxed);
+        let mut calls = 0;
+        let result = ranked_matches(
+            &ctx,
+            &hits,
+            rows,
+            |_| Some(Id(7)),
+            |_, _| {
+                calls += 1;
+                ctx.cancel.store(true, AtomicOrdering::Relaxed);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(calls <= 1024);
+        assert_eq!(ctx.live_bytes(), 0);
+    }
+}
+
+pub(super) fn vector_search<'ctx>(
+    ctx: &'ctx Ctx,
     spec: &super::plan::VectorSpec,
     input: Option<Table>,
     vars: &[VarId],
-) -> Result<(Table, Counters)> {
+) -> Result<(Materialized<'ctx>, Counters)> {
     use super::plan::VectorQuery;
     use crate::vector;
-    let mut t = Table::new(vars.to_vec());
+    let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     let mut counters = Counters::new();
     let Some(pred) = spec.pred else {
         return Ok((t, counters));
     };
     let graph = |g: u64| spec.graph.accepts(g);
-    // (query, the input rows it serves) per search
-    let input_rows = |rows: &mut dyn Iterator<Item = usize>| rows.collect::<Vec<usize>>();
-    let mut runs: Vec<(Option<Vec<f32>>, Vec<usize>)> = Vec::new();
-    match (&spec.query, &input) {
-        (VectorQuery::Vector(v), None) => runs.push((Some(v.to_vec()), Vec::new())),
-        (VectorQuery::Text(t), inp) => {
-            let v = text_vector(ctx, pred, t)?;
-            let rows = match inp {
-                Some(inp) => input_rows(&mut (0..inp.len())),
-                None => Vec::new(),
-            };
-            runs.push((Some(v.to_vec()), rows));
-        }
-        (VectorQuery::Entity(e), None) => {
-            runs.push((entity_vector(ctx, spec, pred, *e)?, Vec::new()))
-        }
-        (VectorQuery::Vector(v), Some(inp)) => {
-            runs.push((Some(v.to_vec()), input_rows(&mut (0..inp.len()))))
-        }
-        (VectorQuery::Entity(e), Some(inp)) => runs.push((
-            entity_vector(ctx, spec, pred, *e)?,
-            input_rows(&mut (0..inp.len())),
-        )),
-        (VectorQuery::Var(qv), Some(inp)) => {
-            let col = inp
-                .col_of(*qv)
-                .ok_or_else(|| Error::invalid("spk:vectorSearch: the query variable is unbound"))?;
-            let mut by_value: rustc_hash::FxHashMap<Id, Vec<usize>> = Default::default();
-            let mut order: Vec<Id> = Vec::new();
-            for r in 0..inp.len() {
-                let id = inp.get(r, col);
-                if id == Id::UNDEF {
-                    continue;
-                }
-                by_value
-                    .entry(id)
-                    .or_insert_with(|| {
-                        order.push(id);
-                        Vec::new()
-                    })
-                    .push(r);
-            }
-            if order.len() > MAX_QUERY_VECTORS {
-                return Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::Rows,
-                    limit: MAX_QUERY_VECTORS as u64,
-                    requested: order.len() as u64,
-                }));
-            }
-            for id in order {
-                ctx.check()?;
-                let decode = ctx.charge(0)?;
-                let v = match ctx.term_checked_into(id, &decode)? {
-                    Some(oxrdf::Term::Literal(l))
-                        if (l.datatype() == oxrdf::vocab::xsd::STRING
-                            || l.datatype() == oxrdf::vocab::rdf::LANG_STRING)
-                            && text_queries(ctx, pred)? =>
-                    {
-                        let vec = text_vector(ctx, pred, l.value())?.to_vec();
-                        drop(l);
-                        drop(decode);
-                        Some(vec)
-                    }
-                    Some(oxrdf::Term::Literal(l)) => {
-                        match vector::parse_typed(l.value(), l.datatype().as_str())
-                            .and_then(|v| v.ok())
-                        {
-                            Some(v) => {
-                                drop(l);
-                                drop(decode);
-                                Some(v)
-                            }
-                            // a literal that is not a vector matches nothing
-                            None => continue,
-                        }
-                    }
-                    other => {
-                        drop(other);
-                        drop(decode);
-                        entity_vector(ctx, spec, pred, id)?
-                    }
-                };
-                runs.push((v, by_value.remove(&id).unwrap_or_default()));
-            }
-        }
-        (VectorQuery::Var(_), None) => {
-            return Err(Error::invalid(
+    // Group only variable queries. The table owns the positions for each
+    // distinct value and the order list preserves first occurrence.
+    use super::charged::Charged;
+    type Group<'a> = (Id, Charged<Vec<usize>, Charge<'a>>);
+    let mut groups = Charged::<hashbrown::HashTable<Group<'_>>, _>::empty(ctx.charge(0)?)?;
+    let mut order = Charged::<Vec<Id>, _>::empty(ctx.charge(0)?)?;
+    let hash = |group: &Group<'_>| group.0.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    if let VectorQuery::Var(qv) = spec.query {
+        let inp = input.as_ref().ok_or_else(|| {
+            Error::invalid(
                 "spk:vectorSearch: the query variable is not bound by the rest of the group",
-            ));
+            )
+        })?;
+        let col = inp
+            .col_of(qv)
+            .ok_or_else(|| Error::invalid("spk:vectorSearch: the query variable is unbound"))?;
+        for r in 0..inp.len() {
+            if r.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let id = inp.get(r, col);
+            if id.is_undef() {
+                continue;
+            }
+            let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            if let Some((_, rows)) = groups.find_mut(h, |g| g.0 == id) {
+                rows.push(r)?;
+            } else {
+                if order.len() == MAX_QUERY_VECTORS {
+                    return Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Rows,
+                        limit: MAX_QUERY_VECTORS as u64,
+                        requested: MAX_QUERY_VECTORS as u64 + 1,
+                    }));
+                }
+                order.push(id)?;
+                let mut rows = Charged::<Vec<usize>, _>::empty(ctx.charge(0)?)?;
+                rows.push(r)?;
+                groups.reserve(1, hash)?;
+                groups.insert_reserved(h, (id, rows), hash);
+            }
         }
     }
     let col = |v: Option<VarId>| v.and_then(|v| vars.iter().position(|x| *x == v));
@@ -16331,40 +16427,107 @@ pub(super) fn vector_search(
         _ => None,
     };
     let (cscore, cvec, cg) = (col(spec.score), col(spec.vector), col(spec.graph_var));
-    // where each input column goes
-    let in_map: Vec<(usize, usize)> = input
-        .as_ref()
-        .map(|inp| {
-            inp.vars
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| vars.iter().position(|x| x == v).map(|o| (i, o)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut in_map = Charged::<Vec<(usize, usize)>, _>::empty(ctx.charge(0)?)?;
+    if let Some(inp) = &input {
+        for (i, v) in inp.vars.iter().enumerate() {
+            if let Some(o) = vars.iter().position(|x| x == v) {
+                in_map.push((i, o))?;
+            }
+        }
+    }
+    let _scratch = ctx.charge((vars.len() as u64).saturating_mul(8))?;
     let mut row = vec![Id::UNDEF; vars.len()];
+    let subject_col = match spec.subject {
+        PathEnd::Var(s) => input.as_ref().and_then(|inp| inp.col_of(s)),
+        PathEnd::Const(_) => None,
+    };
     let mut info_all: Option<vector::SearchInfo> = None;
     let mut searches = 0u64;
-    for (query, rows) in runs {
-        let Some(query) = query else { continue };
-        if input.is_some() && rows.is_empty() {
+    // Decode one query at a time. Fixed queries cover a contiguous range
+    // and never allocate a list of input positions.
+    let searches_len = if matches!(spec.query, VectorQuery::Var(_)) {
+        order.len()
+    } else {
+        1
+    };
+    for run in 0..searches_len {
+        ctx.check()?;
+        let mut rows = None;
+        let query = match &spec.query {
+            VectorQuery::Vector(v) => v.clone(),
+            VectorQuery::Text(text) => text_vector(ctx, pred, text)?,
+            VectorQuery::Entity(e) => {
+                let Some(v) = entity_vector(ctx, spec, pred, *e)? else {
+                    continue;
+                };
+                v.into()
+            }
+            VectorQuery::Var(_) => {
+                let id = order[run];
+                let h = id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let group = groups
+                    .find(h, |g| g.0 == id)
+                    .expect("group of each query value");
+                rows = Some(group.1.as_slice());
+                let decode = ctx.charge(0)?;
+                match ctx.term_checked_into(id, &decode)? {
+                    Some(oxrdf::Term::Literal(l))
+                        if (l.datatype() == oxrdf::vocab::xsd::STRING
+                            || l.datatype() == oxrdf::vocab::rdf::LANG_STRING)
+                            && text_queries(ctx, pred)? =>
+                    {
+                        text_vector(ctx, pred, l.value())?
+                    }
+                    Some(oxrdf::Term::Literal(l)) => {
+                        let Some(v) = vector::parse_typed(l.value(), l.datatype().as_str())
+                            .and_then(|v| v.ok())
+                        else {
+                            continue;
+                        };
+                        v.into()
+                    }
+                    _ => {
+                        let Some(v) = entity_vector(ctx, spec, pred, id)? else {
+                            continue;
+                        };
+                        v.into()
+                    }
+                }
+            }
+        };
+        let count = rows.map_or_else(|| input.as_ref().map_or(1, Table::len), <[usize]>::len);
+        if count == 0 {
             continue;
         }
-        // candidates:join: the subjects of the input rows
-        let subjects: Option<Vec<u64>> = match (&input, spec.candidates, &spec.subject) {
-            (Some(inp), true, PathEnd::Var(sv)) => {
-                let sv = *sv;
-                let c = inp.col_of(sv).expect("planned with the subject bound");
-                let mut s: Vec<u64> = rows
-                    .iter()
-                    .map(|&r| inp.get(r, c).0)
-                    .filter(|&x| x != Id::UNDEF.0)
-                    .collect();
-                s.sort_unstable();
-                s.dedup();
-                Some(s)
+        let position = |i: usize| rows.map_or(i, |rows| rows[i]);
+        let subject = |i: usize| match spec.subject {
+            PathEnd::Const(s) => Some(s),
+            PathEnd::Var(_) => input
+                .as_ref()
+                .zip(subject_col)
+                .map(|(inp, c)| inp.get(position(i), c)),
+        };
+        // Candidate selection still precedes ranking. Wildcards can join any
+        // of the returned hits, but do not introduce candidate subjects.
+        let mut subject_charge = None;
+        let subjects = if spec.candidates && subject_col.is_some() {
+            subject_charge = Some(ctx.charge(count as u64 * 8)?);
+            let mut s = Vec::with_capacity(count);
+            for i in 0..count {
+                if i.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if let Some(id) = subject(i)
+                    && !id.is_undef()
+                {
+                    s.push(id.0);
+                }
             }
-            _ => None,
+            s.sort_unstable();
+            s.dedup();
+            Some(s)
+        } else {
+            None
         };
         let q = vector::Search {
             pred: pred.0,
@@ -16377,13 +16540,12 @@ pub(super) fn vector_search(
             subjects: subjects.as_deref(),
             mode: spec.mode,
         };
-        let mut search_charge = ctx.retained_charge(0)?;
+        let search_charge = ctx.charge(0)?;
         let (hits, info) = vector::search_with_admit(&ctx.snap, &q, &|| ctx.check(), &mut |b| {
-            if let Some(h) = &mut search_charge {
-                h.resize(b)?;
-            }
-            Ok(())
+            search_charge.resize(b)
         })?;
+        drop(subjects);
+        drop(subject_charge);
         searches += 1;
         match &mut info_all {
             None => info_all = Some(info),
@@ -16394,60 +16556,35 @@ pub(super) fn vector_search(
                 }
             }
         }
-        let fill = |row: &mut Vec<Id>, h: &vector::Hit| -> bool {
+        ranked_matches(ctx, &hits, count, subject, |i, h| {
+            row.fill(Id::UNDEF);
+            if let Some(inp) = &input {
+                for &(from, to) in in_map.iter() {
+                    row[to] = inp.get(position(i), from);
+                }
+            }
             let mut set = |c: Option<usize>, id: Id| -> bool {
-                match c {
-                    Some(c) if row[c] != Id::UNDEF && row[c] != id => false,
-                    Some(c) => {
-                        row[c] = id;
-                        true
-                    }
-                    None => true,
+                let Some(c) = c else { return true };
+                if !row[c].is_undef() && row[c] != id {
+                    return false;
                 }
+                row[c] = id;
+                true
             };
-            let score = Id::from_f64(h.score as f64)
-                .unwrap_or_else(|| ctx.intern_value(&Value::Double((h.score as f64).into())));
-            set(cs, Id(h.s)) && set(cscore, score) && set(cvec, Id(h.o)) && set(cg, Id(h.g))
-        };
-        match &input {
-            None => {
-                ctx.check_output(t.len() + hits.len(), vars.len())?;
-                for h in &hits {
-                    if let PathEnd::Const(s) = spec.subject
-                        && s.0 != h.s
-                    {
-                        continue;
-                    }
-                    row.fill(Id::UNDEF);
-                    if fill(&mut row, h) {
-                        t.push_row(&row);
-                    }
+            if !set(cs, Id(h.s)) || !set(cvec, Id(h.o)) || !set(cg, Id(h.g)) {
+                return Ok(());
+            }
+            if cscore.is_some() {
+                let score = match Id::from_f64(h.score as f64) {
+                    Some(id) => id,
+                    None => ctx.try_intern_value(&Value::Double((h.score as f64).into()))?,
+                };
+                if !set(cscore, score) {
+                    return Ok(());
                 }
             }
-            Some(inp) => {
-                ctx.check_output(
-                    t.len() + rows.len() * hits.len().min(rows.len().max(1)),
-                    vars.len(),
-                )?;
-                for &r in &rows {
-                    for h in &hits {
-                        if let PathEnd::Const(s) = spec.subject
-                            && s.0 != h.s
-                        {
-                            continue;
-                        }
-                        row.fill(Id::UNDEF);
-                        for &(i, o) in &in_map {
-                            row[o] = inp.get(r, i);
-                        }
-                        if fill(&mut row, h) {
-                            t.push_row(&row);
-                        }
-                    }
-                    ctx.check_rows(t.len())?;
-                }
-            }
-        }
+            push_vector_row(ctx, &mut t, &row)
+        })?;
     }
     if let Some(i) = info_all {
         counters.insert("method".into(), i.method.into());
