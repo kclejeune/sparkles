@@ -815,6 +815,46 @@ impl<'a> BaseMemo<'a> {
             memo: Memo::default(),
         }
     }
+
+    /// The raw scan and its visitor run in turn. Borrow the same counter
+    /// for both, including nested scans and rows filtered out by the store.
+    fn scan(
+        &mut self,
+        s: Option<u64>,
+        p: u64,
+        o: Option<u64>,
+        poll: &mut Poll<'_>,
+        mut visit: impl FnMut(Triple, &mut Poll<'_>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let Some(base) = self.g.base() else {
+            return Ok(true);
+        };
+        let poll = std::cell::RefCell::new(poll);
+        let mut error = None;
+        let complete = base.for_each_with_poll(
+            &mut self.memo,
+            s,
+            Some(p),
+            o,
+            || poll.borrow_mut().tick(),
+            |t| {
+                if !self.g.base_triple_visible(&t) {
+                    return true;
+                }
+                match visit(t, &mut poll.borrow_mut()) {
+                    Ok(keep_going) => keep_going,
+                    Err(e) => {
+                        error = Some(e);
+                        false
+                    }
+                }
+            },
+        )?;
+        match error {
+            Some(e) => Err(e),
+            None => Ok(complete),
+        }
+    }
 }
 
 impl Drop for BaseMemo<'_> {
@@ -994,39 +1034,10 @@ where
     if g.is_hidden(p) || g.equiv().is_some_and(|e| e.same_as_id() == p) {
         return Ok(());
     }
-    let mut err: Option<anyhow::Error> = None;
-    let mut stopped = false;
-    if g.reads_base(lo, hi)
-        && let Some(base) = g.base()
-    {
-        let res = base.for_each_with(&mut memo.memo, s, Some(p), o, |t| {
-            if !g.base_triple_visible(&t) {
-                return true;
-            }
-            if let Err(e) = poll.tick() {
-                err = Some(e);
-                return false;
-            }
-            match f(t, held, poll) {
-                Ok(true) => true,
-                Ok(false) => {
-                    stopped = true;
-                    false
-                }
-                Err(e) => {
-                    err = Some(e);
-                    false
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        res?;
-        if stopped {
-            return Ok(());
-        }
+    if g.reads_base(lo, hi) && !memo.scan(s, p, o, poll, |t, poll| f(t, held, poll))? {
+        return Ok(());
     }
+    let mut err = None;
     let (cands, spilled) = g.try_cands_charged(s, Some(p), o, lo, hi, held)?;
     let has_dead = g.dead_rows() > 0;
     cands.try_each(|row| {
@@ -1039,11 +1050,7 @@ where
         }
         let t = g.triple(row);
         match f(t, held, poll) {
-            Ok(true) => true,
-            Ok(false) => {
-                stopped = true;
-                false
-            }
+            Ok(keep_going) => keep_going,
             Err(e) => {
                 err = Some(e);
                 false
@@ -1081,39 +1088,10 @@ where
     if g.is_hidden(p) || g.equiv().is_some_and(|e| e.same_as_id() == p) {
         return Ok(());
     }
-    let mut err: Option<anyhow::Error> = None;
-    let mut stopped = false;
-    if g.reads_base(lo, hi)
-        && let Some(base) = g.base()
-    {
-        let res = base.for_each_with(&mut memo.memo, s, Some(p), o, |t| {
-            if !g.base_triple_visible(&t) {
-                return true;
-            }
-            if let Err(e) = poll.tick() {
-                err = Some(e);
-                return false;
-            }
-            match f(t, emitter, poll) {
-                Ok(true) => true,
-                Ok(false) => {
-                    stopped = true;
-                    false
-                }
-                Err(e) => {
-                    err = Some(e);
-                    false
-                }
-            }
-        });
-        if let Some(e) = err {
-            return Err(e);
-        }
-        res?;
-        if stopped {
-            return Ok(());
-        }
+    if g.reads_base(lo, hi) && !memo.scan(s, p, o, poll, |t, poll| f(t, emitter, poll))? {
+        return Ok(());
     }
+    let mut err = None;
     let (cands, spilled) = g.try_cands_charged(s, Some(p), o, lo, hi, emitter.work_held)?;
     let has_dead = g.dead_rows() > 0;
     cands.try_each(|row| {
@@ -1126,11 +1104,7 @@ where
         }
         let t = g.triple(row);
         match f(t, emitter, poll) {
-            Ok(true) => true,
-            Ok(false) => {
-                stopped = true;
-                false
-            }
+            Ok(keep_going) => keep_going,
             Err(e) => {
                 err = Some(e);
                 false
@@ -2943,10 +2917,10 @@ impl<'g> KeyTuples<'g> {
                     pending,
                 } => {
                     if std::ops::Range::is_empty(pending) {
-                        let n = g.base().unwrap().next_batch_metered(
+                        let n = g.base().unwrap().next_batch_polled(
                             &mut self.memo.memo,
                             cursor,
-                            &mut |_| poll.check(),
+                            || poll.tick(),
                             batch,
                             |t| g.base_triple_visible(t),
                         )?;
@@ -4635,6 +4609,111 @@ mod tests {
             (10, smallvec::smallvec![101, 103], 5),
         ];
         assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn key_scans_poll_rejected_base_rows_before_any_visible_match() {
+        use crate::facts::Base;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut tx = store.write();
+        let mut iri = |name: &str| {
+            tx.intern(&NamedNode::new_unchecked(format!("urn:{name}")).into())
+                .unwrap()
+        };
+        let included = iri("included");
+        let second = iri("second");
+        let excluded = iri("excluded");
+        let subject = iri("subject");
+        let predicate = iri("key");
+        let other = iri("other");
+        tx.insert([subject, other, other, included]).unwrap();
+        for i in 0..128 {
+            let object = tx
+                .intern(&NamedNode::new_unchecked(format!("urn:o{i}")).into())
+                .unwrap();
+            tx.insert([subject, predicate, object, excluded]).unwrap();
+        }
+        tx.commit().unwrap();
+        let snap = store.snapshot();
+        let terms = Terms::new(snap.clone());
+        let budget = Budget::unlimited();
+        // Two inputs force the subject scan through PSO, where the graph
+        // check rejects rows inside the scan instead of pruning the range.
+        let base = Arc::new(Base::new(snap, &[included, second]).unwrap());
+        let g = Graph::with_base_in(base.clone(), &budget).unwrap();
+        let (x, p) = (subject.0, predicate.0);
+        let mut memo = BaseMemo::new(&g);
+        let cancel = AtomicBool::new(true);
+        let mut held = Held::new(&budget);
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        let err = scan_triples(
+            &g,
+            &mut memo,
+            Some(x),
+            p,
+            None,
+            0,
+            g.len(),
+            &mut held,
+            &mut poll,
+            |_, _, _| panic!("excluded triple"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(poll.ticks, 32);
+
+        let mut emitter = Emitter {
+            g: &g,
+            terms: &terms,
+            same_as: other.0,
+            max_out: 100,
+            out: &mut Vec::new(),
+            out_held: &mut Held::new(&budget),
+            seen: &mut FxHashSet::default(),
+            work_held: &mut held,
+        };
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        let err = scan_triples_emit(
+            &g,
+            &mut memo,
+            Some(x),
+            p,
+            None,
+            0,
+            g.len(),
+            &mut emitter,
+            &mut poll,
+            |_, _, _| panic!("excluded triple"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(poll.ticks, 32);
+
+        let props = [p, other.0];
+        let mut tuples = KeyTuples::new(&g, &props, g.len(), &budget).unwrap();
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        let err = tuples
+            .visit(x, None, &mut poll, |_, _| panic!("excluded tuple"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(poll.ticks, 32);
+
+        // Check the batched API independently of the per-step key scans.
+        let mut counted = 0;
+        base.for_each_with_metered(
+            &mut memo.memo,
+            Some(x),
+            Some(p),
+            None,
+            &mut |n| {
+                assert!((1..=32).contains(&n));
+                counted += n;
+                Ok(())
+            },
+            |_| panic!("excluded triple"),
+        )
+        .unwrap();
+        assert!(counted >= 128);
     }
 
     #[test]

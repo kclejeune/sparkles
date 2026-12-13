@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const FEW_OBJECTS: u64 = 4096;
 
 /// Raw store rows inspected between metered scan callbacks.
-const METER_BATCH: u64 = 1024;
+const METER_BATCH: u64 = 32;
 
 trait RawMeter {
     const ENABLED: bool;
@@ -57,6 +57,23 @@ impl RawMeter for NoMeter {
         Ok(())
     }
     #[inline(always)]
+    fn flush(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Scans that interleave raw rows with other work must share the caller's
+/// counter instead of starting a fresh batch at each nested scan.
+struct StepMeter<F>(F);
+
+impl<F: FnMut() -> anyhow::Result<()>> RawMeter for StepMeter<F> {
+    const ENABLED: bool = true;
+
+    #[inline]
+    fn tick(&mut self) -> anyhow::Result<()> {
+        (self.0)()
+    }
+
     fn flush(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -518,6 +535,19 @@ impl Base {
         self.for_each_with_impl(memo, s, p, o, &mut batch, f)
     }
 
+    /// Count each raw row against the same polling interval as work in the visitor.
+    pub(crate) fn for_each_with_poll(
+        &self,
+        memo: &mut Memo,
+        s: Option<u64>,
+        p: Option<u64>,
+        o: Option<u64>,
+        tick: impl FnMut() -> anyhow::Result<()>,
+        f: impl FnMut(Triple) -> bool,
+    ) -> anyhow::Result<bool> {
+        self.for_each_with_impl(memo, s, p, o, &mut StepMeter(tick), f)
+    }
+
     /// Create a resumable cursor over the base-tier facts matching `(s, p, o)`.
     pub(crate) fn cursor(&self, s: Option<u64>, p: Option<u64>, o: Option<u64>) -> BaseCursor {
         let (perm, lo, hi) = self.access(s, p, o);
@@ -540,16 +570,39 @@ impl Base {
         cursor: &mut BaseCursor,
         meter: &mut dyn FnMut(u64) -> anyhow::Result<()>,
         out: &mut [Triple],
+        accept: impl FnMut(&Triple) -> bool,
+    ) -> anyhow::Result<usize> {
+        let mut batch = BatchMeter {
+            pending: 0,
+            cb: meter,
+        };
+        self.next_batch_impl(memo, cursor, &mut batch, out, accept)
+    }
+
+    /// Resume a scan with a polling counter shared across cursor frames.
+    pub(crate) fn next_batch_polled(
+        &self,
+        memo: &mut Memo,
+        cursor: &mut BaseCursor,
+        tick: impl FnMut() -> anyhow::Result<()>,
+        out: &mut [Triple],
+        accept: impl FnMut(&Triple) -> bool,
+    ) -> anyhow::Result<usize> {
+        self.next_batch_impl(memo, cursor, &mut StepMeter(tick), out, accept)
+    }
+
+    fn next_batch_impl<M: RawMeter>(
+        &self,
+        memo: &mut Memo,
+        cursor: &mut BaseCursor,
+        batch: &mut M,
+        out: &mut [Triple],
         mut accept: impl FnMut(&Triple) -> bool,
     ) -> anyhow::Result<usize> {
         let mut count = 0usize;
         if cursor.done || out.is_empty() {
             return Ok(0);
         }
-        let mut batch = BatchMeter {
-            pending: 0,
-            cb: meter,
-        };
         let passes = self.passes();
         while !cursor.done && count < out.len() {
             let mut last_seen: Option<Triple> = None;
@@ -561,7 +614,7 @@ impl Base {
                 cursor.bound,
                 Some(cursor.pass),
                 None,
-                &mut batch,
+                batch,
                 |t| {
                     last_seen = Some(t);
                     if accept(&t) {

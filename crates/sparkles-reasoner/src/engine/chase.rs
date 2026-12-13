@@ -1519,7 +1519,16 @@ impl<'a> WitnessProbe<'a> {
                 }
             }
             ChaseHead::RelN { key, a0, tail } => {
-                let tail_bound = tail.iter().all(|&s| Self::opt(s, b).is_some());
+                let mut tail_bound = true;
+                for &slot in tail {
+                    if self.poll_stop() {
+                        return EnterOutcome::Failed;
+                    }
+                    if Self::opt(slot, b).is_none() {
+                        tail_bound = false;
+                        break;
+                    }
+                }
                 if tail_bound {
                     let cols_bytes = if tail.len() > 8 {
                         tail.len().saturating_mul(size_of::<u64>())
@@ -1534,8 +1543,13 @@ impl<'a> WitnessProbe<'a> {
                             return EnterOutcome::Failed;
                         }
                     };
-                    let cols: SmallVec<[u64; 8]> =
-                        tail.iter().map(|&s| Self::opt(s, b).unwrap()).collect();
+                    let mut cols = SmallVec::<[u64; 8]>::with_capacity(tail.len());
+                    for &slot in tail {
+                        if self.poll_stop() {
+                            return EnterOutcome::Failed;
+                        }
+                        cols.push(Self::opt(slot, b).unwrap());
+                    }
                     let h = match self.terms.try_find_tail(*key, &cols) {
                         Ok(Some(h)) => h,
                         Ok(None) => return EnterOutcome::Failed,
@@ -1840,6 +1854,9 @@ impl<'a> WitnessProbe<'a> {
                     if ok {
                         let mut count = 0usize;
                         for (slot, val) in tail.iter().zip(cols) {
+                            if self.poll_stop() {
+                                return AdvanceOutcome::Stopped;
+                            }
                             count += 1;
                             match unify(*slot, val, b, newly, newly_extra_bytes, stack_held) {
                                 Ok(true) => {}
@@ -2623,6 +2640,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wide_witness_tail_polls_during_bound_check_and_candidate_comparison() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let mut warnings = WorkingWarnings::new(&terms.budget());
+        let parsed = parse_rules(
+            "@prefix ex: <http://ex.org/> .
+             .decl wide(x, a, b)
+             wide(?x, ?a, ?a) :- (?x rdf:type ex:Seed).",
+        )
+        .unwrap();
+        let info = frontend::compile(&parsed, &terms, &mut warnings, false).unwrap();
+        let mut lowered = info.program.lower(&terms.budget()).unwrap();
+        let cr = &mut lowered.chase[0][0];
+        let ChaseHead::RelN { key, tail, .. } = &mut cr.heads[0] else {
+            panic!("expected a relation tail");
+        };
+        let key = *key;
+        tail.resize(128, tail[0]);
+        let mut g = Graph::default();
+        let h = terms.try_tail(key, &[42; 128]).unwrap();
+        g.add_batch([[42, key, h]]);
+        let budget = Budget::unlimited();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let limits = crate::witness_limits(
+            &budget,
+            &crate::ReasonOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+        );
+        let abort = AtomicBool::new(false);
+        // All slots bound forces the lookup path. An unbound first tail
+        // slot forces the cursor path with one long matching candidate.
+        for bound in [true, false] {
+            let mut b = vec![42; cr.body.nvars];
+            if !bound {
+                b[cr.exists[0]] = 0;
+            }
+            let mut probe = WitnessProbe::new(&g, &terms, cr, &abort, &limits);
+            assert!(!probe.satisfies_component(&[0], &mut b));
+            assert!(probe.stopped);
+            assert_eq!(probe.ticks, 32);
+            assert_eq!(budget.used(), 0);
+            cancel.store(false, Ordering::Relaxed);
+            let mut retry = WitnessProbe::new(&g, &terms, cr, &abort, &limits);
+            assert!(retry.satisfies_component(&[0], &mut b));
+            assert_eq!(budget.used(), 0);
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// P1-1 regression: wide n-ary witness unification must pre-admit `frame.newly` spill
     /// bytes BEFORE pushing the 5th bound variable (even when unification subsequently
     /// mismatches on a later column), pre-admit candidate cursor spills before allocation,
@@ -3084,7 +3153,7 @@ mod tests {
             seeds.push(s.0);
         }
         // Populate 1,200 base `ex:link` rows for `seeds[0]` so a base-tier scan crosses
-        // `METER_BATCH` (1,024) raw rows too.
+        // `METER_BATCH` (32) raw rows too.
         for i in 0..1_200 {
             let o = intern(&mut txn, &format!("http://ex.org/bo{i}"));
             txn.insert([Id(seeds[0]), link, o, def]).unwrap();
