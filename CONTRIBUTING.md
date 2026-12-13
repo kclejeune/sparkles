@@ -5,6 +5,9 @@ and release reference in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Read both b
 a pull request. Design specifications live under [docs/specs/README.md](docs/specs/README.md)
 and prioritized work lives in [docs/ROADMAP.md](docs/ROADMAP.md).
 
+For a first local query, start with the [quickstart](docs/GETTING-STARTED.md#quickstart).
+The instructions below cover changes to Sparkles itself.
+
 ## Toolchain and builds
 
 The repository pins Rust and its components (`rustfmt`, `clippy`, `rust-src` and the
@@ -45,10 +48,12 @@ mbx nextest run -p <crate> <test_filter>
 mbx clippy -p <crate> --all-targets -- -D warnings
 ```
 
-Before proposing a change, run the fast gate narrowed to the branch diff or the full fast gate:
+To check packages affected by the branch, run the first command below. The second checks the entire workspace.
 
 ```sh
 scripts/ci.sh --fast --changed origin/main
+
+# Alternatively, check the entire workspace.
 mise run ci:fast
 ```
 
@@ -65,3 +70,32 @@ When a feature or roadmap item lands, update its specification's Outcome section
 [docs/FEATURES.md](docs/FEATURES.md), affected feature guides and [docs/ROADMAP.md](docs/ROADMAP.md)
 in the same change, following the documentation style and review rules in
 [AGENTS.md](AGENTS.md).
+
+## Keeping product documentation useful
+
+Start with the task that changed. The [documentation index](docs/README.md)
+separates tutorials, procedures, explanations and reference material. Give each
+fact one home and link to it from the other guides. When moving a page, update
+its callers and preserve useful deep links.
+
+Run affected examples against the build under review from an empty store.
+Check the output that matters to the reader. For example, the
+[museum tutorial](docs/examples/museum/README.md) checks which works appear in
+a catalog, which edit the guard rejects and which source supports each answer.
+Update screenshots and diagrams when the workflow changes.
+
+Keep measurements in the relevant [workload report](docs/benchmarks/README.md).
+When citing a result, identify the workload, scale and limits that affect its
+interpretation. Check generated reports with `python3 scripts/bench-docs.py --check`.
+
+The website reads the guides from this repository. Register new public pages
+in the [site manifest](website/src/lib/docs-manifest.ts) and follow the
+[publication guide](website/AGENT.md). Check links and source paths locally,
+then verify the rendered site, including its search and Markdown exports.
+Run `mise run test:quickstart` when the README example changes.
+
+```sh
+python3 scripts/check-doc-links.py
+python3 scripts/check-doc-paths.py
+mise run website:check
+```

@@ -9,6 +9,7 @@ import {
   BENCHMARK_CHART_PAGE_IDS,
   barWidthPercent,
   getBenchmarkCharts,
+  invalidateBenchmarkCharts,
   parseLeadingNumber,
   parseRangeMidpoint,
   parseSizeMiB,
@@ -20,13 +21,24 @@ import {
 import { DOC_PAGES, routeOf } from "../src/lib/docs-manifest.ts";
 
 describe("benchmark-charts extraction", () => {
-  test("covers /benchmarks/ and all 19 benchmark workload pages in docs-manifest", () => {
+  test("reloads the overview and workload charts together", () => {
+    const pages = ["benchmarks/index", "benchmarks/watdiv"];
+    const original = pages.map((page) => getBenchmarkCharts(page));
+    invalidateBenchmarkCharts();
+    pages.forEach((page, i) => {
+      const refreshed = getBenchmarkCharts(page);
+      assert.notEqual(refreshed, original[i]);
+      assert.deepEqual(refreshed, original[i]);
+    });
+  });
+
+  test("covers /benchmarks/ and all published benchmark workload pages in docs-manifest", () => {
     const workloadPages = DOC_PAGES.filter(
       (p) => p.id === "benchmarks/index" || (p.id.startsWith("benchmarks/") && p.sources.length === 2),
     ).map((p) => p.id);
 
     assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...workloadPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 20);
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 18);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -59,7 +71,7 @@ describe("benchmark-charts extraction", () => {
         }
 
         if (chart.href) {
-          assert.ok(manifestRoutes.has(chart.href), `chart ${chart.id} links to unknown route ${chart.href}`);
+          assert.ok(manifestRoutes.has(chart.href.split("#")[0]!), `chart ${chart.id} links to unknown route ${chart.href}`);
         }
       }
     }
@@ -107,10 +119,9 @@ describe("benchmark-charts extraction", () => {
     assert.equal(knn.bars.find((b) => b.highlight)!.value, 7.2);
     assert.equal(knn.bars.find((b) => !b.highlight)!.value, 492.5);
 
-    const webui = getBenchmarkCharts("benchmarks/web-ui-scale")!;
-    const chebiOpen = webui.charts!.find((c) => c.id === "ui-open-chebi")!;
-    assert.equal(chebiOpen.bars.find((b) => b.highlight)!.value, 902);
-    assert.equal(chebiOpen.bars.find((b) => !b.highlight)!.value, 9892);
+    for (const retired of ["web-ui-scale", "engine"]) {
+      assert.equal(getBenchmarkCharts("benchmarks/" + retired), undefined);
+    }
   });
 
   test("extracts verified OWL 2 DL benchmark charts and keeps el-classification route intact", () => {
@@ -124,6 +135,7 @@ describe("benchmark-charts extraction", () => {
     const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
     assert.equal(geomean.direction, "lower");
     assert.equal(geomean.headline, "9.48 ms");
+    assert.match(geomean.caption!, /11\.5× at 1T and 12\.0× at 4T/);
     assert.equal(geomean.bars.find((b) => b.label === "Sparkles (1T)")!.display, "9.61 ms");
     assert.equal(geomean.bars.find((b) => b.label === "Konclude (4T)")!.display, "116.6 ms");
     assert.equal(geomean.bars.find((b) => b.label === "HermiT 1.4.5 (1T)")!.display, "390.6 ms");
@@ -254,7 +266,8 @@ describe("benchmark-charts parsing and scaling helpers", () => {
 
     assert.equal(barWidthPercent(100, [10, 100], "linear"), 100);
     assert.equal(barWidthPercent(10, [10, 100], "linear"), 10);
-    assert.equal(barWidthPercent(0, [0, 100], "linear"), 2);
+    assert.equal(barWidthPercent(0, [0, 100], "linear"), 0);
+    assert.equal(barWidthPercent(1.7, [1.7, 239]), (1.7 / 239) * 100);
 
     const logMin = barWidthPercent(3.5, [3.5, 31619], "log");
     const logMax = barWidthPercent(31619, [3.5, 31619], "log");
@@ -306,13 +319,15 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     ];
     assert.equal(peerBadge(tradeoffHigher, "higher"), "5.1× below Oxigraph");
 
-    // Small winning margin stays informative instead of rounding down to 1.0×.
+    // The tie band is symmetric for latency and throughput.
     const smallMargin = [
       { label: "Sparkles", value: 780, display: "780 MiB", highlight: true },
       { label: "QLever", value: 795, display: "795 MiB" },
       { label: "Oxigraph", value: 2074, display: "2,074 MiB" },
     ];
-    assert.equal(peerBadge(smallMargin, "lower"), "1.02× vs QLever");
-    assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "1.02× QLever · 2.7× Oxigraph");
+    assert.equal(peerBadge(smallMargin.slice(0, 2), "higher"), "Tie with QLever");
+    assert.equal(peerBadge(smallMargin, "lower", { featuredValue: 900 }), "1.1× above QLever");
+    assert.equal(peerBadge(smallMargin, "lower"), "Tie with QLever");
+    assert.equal(peerBadge(smallMargin, "lower", { includeSecond: true }), "Tie with QLever");
   });
 });

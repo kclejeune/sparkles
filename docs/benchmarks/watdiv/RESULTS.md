@@ -4,15 +4,15 @@ description: Published Sparkles results on WatDiv query templates and instances 
 
 # WatDiv results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Comparison summary
 
-At 10.97M triples, Sparkles is fastest on 19 of the 20 templates and ties Fluree on S7,
+At 10.97M triples, Sparkles has the lowest displayed mean on 19 templates and shares the lowest on S7,
 with a geometric mean of 4.63 ms against 6.97 ms for Fluree, 13.6 ms for Fuseki, 16.2 ms
 for Oxigraph and 17.9 ms for QLever. A [rerun](#l1-l3-and-s7-rerun) of L1, L3 and S7 found
-Sparkles ahead of Fluree on all three.
+a lower geometric mean for Sparkles on all three. The [10% tie rule](../../BENCHMARKS.md#reading-the-comparisons)
+applies to comparisons. Bold values mark the lowest unrounded means.
 
 ## WatDiv
 

@@ -1,4 +1,6 @@
 ---
+import { DOC_PAGES } from "../lib/docs-manifest";
+import { workloadLinks } from "../lib/docs-source";
 import DocsLayout from "../layouts/DocsLayout.astro";
 import {
   getDocsStaticPaths,
@@ -11,6 +13,7 @@ import {
   getLastUpdated,
   getTOC,
   stripBase,
+  withBase,
 } from "@cloudflare/nimbus-docs/runtime";
 import { components } from "../components";
 import BenchmarkSection from "../components/BenchmarkSection.astro";
@@ -41,9 +44,16 @@ const breadcrumbs = await getBreadcrumbs(currentSlug, { collection: entry.collec
 // edit pattern to the file's path in the repository.
 const rawEditUrl = await getEditUrl(entry);
 const editUrl = rawEditUrl && new URL(rawEditUrl).href;
-// Frontmatter wins; git is the fallback.
-const lastUpdated = entry.data.lastUpdated ??
-  await getLastUpdated(entry);
+// The entry points at the methodology. Its timestamp cannot date both sources.
+const sources = DOC_PAGES.find((doc) => doc.id === entry.id)?.sources;
+const results = sources?.[1];
+// Read the two section ids from the rendered headings, including any suffix.
+const [report, method] = results ? headings.filter((h) => h.depth === 2) : [];
+const links = report && method ? workloadLinks(entry.id, report.slug, method.slug) : [];
+const resultsEdit = results && editUrl
+  ? await getEditUrl({ ...entry, filePath: `../docs/${results}` })
+  : undefined;
+const lastUpdated = results ? undefined : (entry.data.lastUpdated ?? await getLastUpdated(entry));
 // `tocOn` already implies `tableOfContents !== false`, but TS can't carry
 // that boolean narrowing to the value here — re-check it so `getTOC` only
 // ever sees its options object (or undefined), never `false`.
@@ -67,6 +77,7 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
   noindex={entry.data.noindex}
   markdownUrl={markdownUrl}
   socialImage={socialImage}
+  socialImageAlt={entry.data.socialImage ? undefined : `Sparkles · ${entry.data.title}`}
   lastUpdated={lastUpdated}
   editUrl={editUrl}
   draft={entry.data.draft}
@@ -74,8 +85,29 @@ const benchmarkCharts = getBenchmarkCharts(entry.id);
   collection={entry.collection}
   entryId={entry.id}
 >
-  {benchmarkCharts && (
-    <BenchmarkSection slot="above-content" section={benchmarkCharts} pageId={entry.id} />
-  )}
+  <Fragment slot="above-content">
+    {links.length > 0 && (
+      <nav
+        aria-label="Benchmark report"
+        class="mb-5 flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium"
+        data-pagefind-ignore
+      >
+        {links.map(({ label, href }) => (
+          <a class="py-1 underline underline-offset-4 hover:text-brand" href={withBase(href, import.meta.env.BASE_URL)}>
+            {label}
+          </a>
+        ))}
+      </nav>
+    )}
+    {benchmarkCharts && <BenchmarkSection section={benchmarkCharts} pageId={entry.id} />}
+  </Fragment>
   <Content components={components} />
+  <Fragment slot="content-footer">
+    {editUrl && (
+      <div class="mt-8 flex flex-wrap gap-5 text-sm underline underline-offset-4" data-pagefind-ignore>
+        <a href={editUrl}>{resultsEdit ? "Edit methodology" : "Edit this page"}</a>
+        {resultsEdit && <a href={new URL(resultsEdit).href}>Edit results</a>}
+      </div>
+    )}
+  </Fragment>
 </DocsLayout>

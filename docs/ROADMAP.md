@@ -39,8 +39,9 @@ accident.
 
 The [first set of checks](ROADMAP-DETAILS.md#finish-the-current-changes)
 also covers large imports, inference and how much memory a query can use.
-The museum example will connect the website, Workbench and client guides.
-Each path should end with a result the reader can check.
+The [museum tutorial](examples/museum/README.md) walks through the attribution
+from the command line. The next step is to carry that same example into
+Workbench and the client guides, with a result readers can check at each step.
 
 ### Protect reads and writes
 

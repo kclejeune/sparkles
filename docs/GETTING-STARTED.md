@@ -19,7 +19,7 @@ flowchart TD
 |---|---|
 | [Install and try Sparkles](#install-and-try-sparkles) | Build the server and CLI from source, launch with Docker, Nix or Kubernetes, or locate the Rust, Python, JVM and Node.js bindings. |
 | [Quickstart](#quickstart) | Load a Turtle dataset, run an in-process SPARQL query, start the HTTP server and commit an update. |
-| [Browse and curate an ontology](#browse-and-curate-an-ontology) | Load an OWL 2 ontology or SKOS vocabulary, open a session branch, run DL Query and merge changes in `/ui/`. |
+| [Browse and curate an ontology](#browse-and-curate-an-ontology) | Classify a small ontology, try a SHACL guard and merge a label from a session branch in `/ui/`. |
 | [Evaluate compatibility](#evaluate-compatibility) | Check capability maturity, engine differences and measured benchmark tradeoffs before migrating a workload. |
 | [Secure a server](#secure-a-server) and [Protect and recover data](#protect-and-recover-data) | Configure authentication, TLS, query budgets, encrypted backups, integrity checks and format upgrades. |
 
@@ -50,7 +50,7 @@ export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-The build writes `target/release/sparkles`. `sparkles help COMMAND` prints subcommand options, `sparkles completions` generates shell completions, and `sparkles man` writes manual pages. Repository contributors build through Mr. Boxington instead, as documented in the [development guide](DEVELOPMENT.md#building-from-source).
+The build writes `target/release/sparkles`. `sparkles help COMMAND` prints subcommand options, `sparkles completions` generates shell completions, and `sparkles man` writes manual pages.
 
 ### Docker, Nix and Kubernetes
 
@@ -78,7 +78,7 @@ nix run github:kclejeune/sparkles -- serve --data ./data
 
 This walkthrough loads a one-triple dataset, queries it in process, serves it over Fuseki protocols and commits an update. It assumes `sparkles` is on `PATH`.
 
-1. Write a Turtle file and load it into a new store directory. `sparkles load` reads Turtle, N-Triples, N-Quads, TriG, RDF/XML and JSON-LD, compressed or uncompressed, switching to the parallel bulk path for large inputs.
+1. Start in a fresh directory. Write a Turtle file and load it into a new store directory. `sparkles load` reads Turtle, N-Triples, N-Quads, TriG, RDF/XML and JSON-LD, compressed or uncompressed, switching to the parallel bulk path for large inputs.
 
    ```sh
    cat > books.ttl <<'EOF'
@@ -99,7 +99,15 @@ This walkthrough loads a one-triple dataset, queries it in process, serves it ov
    sparkles serve --data ./data --loc books=./books
    ```
 
-4. Query the SPARQL endpoint from a second terminal. Standard SPARQL 1.1 clients, including Jena's `RDFConnection`, receive the same CSV result.
+4. Check readiness in a second terminal. Wait until `books` is open before querying.
+   A dataset still opening returns `503` with `Retry-After`. While the server holds
+   its exclusive lock, use HTTP for this dataset.
+
+   ```sh
+   curl --retry 5 -fsS 'http://localhost:3030/$/ready'
+   ```
+
+   Query the SPARQL endpoint. Standard SPARQL 1.1 clients, including Jena's `RDFConnection`, receive the same CSV result.
 
    ```sh
    curl -fsS localhost:3030/books/sparql -H 'Accept: text/csv' \
@@ -113,45 +121,76 @@ This walkthrough loads a one-triple dataset, queries it in process, serves it ov
      --data-urlencode 'update=INSERT DATA { <https://example.org/b2> <https://example.org/title> "Another" }'
    ```
 
-Datasets open asynchronously after the server binds its socket. Requests to an opening dataset return `503` with `Retry-After`, and `/$/ready` reports each dataset as opening, open or failed. Because the server holds an exclusive lock on open datasets, send queries over HTTP while it runs or stop the server before invoking local `--loc` commands.
+6. Repeat the query in step 4. The count is now `2`. Stop the server with Ctrl+C
+   before reopening the directory locally or starting another server on port 3030.
 
 Offline loading, dumping, compaction and inspection are covered in [command-line tools](USAGE.md#command-line-tools), and [Core concepts](CONCEPTS.md) introduces the datasets, commits and branches behind these commands. When compiled with UI assets, the embedded web workbench serves at `http://localhost:3030/ui/` for interactive SPARQL querying, graph exploration, history and administration ([Web UI tour](visualization/README.md#web-ui-tour)).
 
-![The SPARQL query editor showing a grouped SELECT query, execution phase timings and tabular results](images/query.png)
-
-![The Explore resource view rendering Atlas Open Data Foundation as an interactive graph beside its properties and incoming references](images/explore.png)
-
 ## Browse and curate an ontology
 
-Sparkles pairs live OWL 2 classification, SHACL 1.2 and ShEx 2.2 write guards and Git-style branching with an embedded browser workbench at `/ui/` for ontologists, taxonomists and vocabulary curators. This walkthrough loads an OWL 2 ontology or SKOS vocabulary, opens a branch, queries inferred superclasses with DL Query, previews an edit and merges back to `main`. It assumes `sparkles` is built with web UI assets (`pnpm -C ui install && pnpm -C ui build` before compiling `sparkles-server`, or launched through Docker or Nix).
+This example uses a build with the [web UI](#build-from-source). Stop the books
+server first and work in a fresh directory. A professor is a member of staff,
+and every member of staff is a person.
 
-1. Load an OWL 2 ontology or SKOS vocabulary into a local store directory. `sparkles load` reads `.owl`, `.rdf`, `.ttl`, `.ofn`, `.nt`, `.nq`, `.trig` and `.jsonld` files across RDF/XML, Turtle, OWL 2 Functional-Style Syntax and JSON-LD, including OBO ontologies distributed in OWL or Functional-Style Syntax and SKOS concept schemes in Turtle.
+```sh
+cat > university.ttl <<'EOF'
+@prefix ex: <https://example.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:Person a owl:Class .
+ex:Staff a owl:Class ; rdfs:subClassOf ex:Person .
+ex:Professor a owl:Class ; rdfs:subClassOf ex:Staff .
+EOF
+sparkles load --loc ./uni university.ttl
+sparkles ontology classify --loc ./uni --el-only --about https://example.org/Professor --format json
+```
 
-   ```sh
-   sparkles load --loc ./uni university.owl
-   ```
+The EL classifier lists `Staff` as the direct parent of `Professor` and includes
+`Person` among its superclasses. In the workbench, the **DL Query** expression
+`<https://example.org/Professor>` asks about that same class.
 
-   To enforce schema constraints on every commit, attach a SHACL or ShEx write guard before serving or enable the built-in SKOS Reference shapes from the Thesaurus editor later.
+### Optional write guard
 
-   ```sh
-   sparkles settings validation set --loc ./uni --mode reject --shapes shapes.ttl
-   ```
+The following SHACL shape requires an explicit label for each instance of
+`Professor`. Install it before starting the server. The first update below
+should fail validation and leave the graph unchanged.
 
-2. Start the server and open the embedded workbench in a browser. The Ontology editor lives at `http://localhost:3030/ui/workbench/ontology?ds=uni`, the read-focused OLS-style term browser lives at `http://localhost:3030/ui/browse?ds=uni` and the SKOS Thesaurus editor lives at `http://localhost:3030/ui/workbench/thesaurus?ds=uni`.
+```sh
+cat > shapes.ttl <<'EOF'
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<urn:FacultyShape> a sh:NodeShape ;
+    sh:targetClass <https://example.org/Professor> ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ] .
+EOF
+sparkles settings validation set --loc ./uni --mode reject --shapes shapes.ttl
+sparkles update --loc ./uni 'INSERT DATA { <urn:ada> a <https://example.org/Professor> }'
+```
 
-   ```sh
-   sparkles serve --data ./data --loc uni=./uni
-   ```
+Add the type and label in one transaction to satisfy the guard.
 
-3. Open an isolated working branch so edits stay off `main` until reviewed. Select **Start session** in the top bar of the Ontology, Browse or Thesaurus editor to create a session branch, or create a named branch offline before serving with `sparkles branch create --loc ./uni review-faculty`.
+```sh
+sparkles update --loc ./uni 'INSERT DATA {
+  <urn:ada> a <https://example.org/Professor> ;
+    <http://www.w3.org/2000/01/rdf-schema#label> "Ada" .
+}'
+```
 
-4. Inspect inferred superclasses and run a live DL Query. In the Ontology editor, toggle **Inferred** beside the class tree to compare asserted and classifier-inferred hierarchies computed by the native OWL 2 EL, Horn-SHIQ and bounded DL classifier. Open the **DL Query** tab and evaluate a Manchester class expression such as `Person and (teaches some Course)` to list equivalent classes, superclasses, subclasses and instances alongside the reasoning tier and completeness badge. The CLI exposes the same workflows through `sparkles ontology classify` and `sparkles ontology dl-query`.
+### Review and merge a label
 
-5. Edit a class axiom or SKOS concept on the branch. In **Ontology**, select a class to edit multilingual annotations, labels and Manchester-syntax `SubClassOf`, `EquivalentTo` or `DisjointWith` axioms on its frame, or switch to **Browse** and choose **Edit** for in-place term curation. For SKOS vocabularies, open **Thesaurus** to edit multilingual and SKOS-XL labels, drag concepts to move them across a polyhierarchical tree and run the **Validation** tab's built-in SKOS Reference checks.
+```sh
+sparkles serve --data ./data --loc uni=./uni
+```
 
-6. Preview the commit, entailment diff and validation checks. Every workbench edit opens a dry-run preview showing the exact OWL axioms and subject-grouped triples added or removed before writing a commit. Open the dataset **Merge** view and enable **Include reasoning changes** to review the branch's entailment diff, inspect inferred edges in **Explore** with the **Why?** derivation panel and run SHACL, ShEx or OWL 2 RL checks in the **Validate** panel.
+1. Open `http://localhost:3030/ui/workbench/ontology?ds=uni` and select **Start session**.
+   Keep the session branch selected throughout the edit.
+2. Select `Professor` and add the English label “Professor”. Preview the added
+   `rdfs:label` triple and commit it on the session branch.
+3. In **Merge**, select that session branch as the source and `main` as the target.
+   Review the label addition and merge. Reopen `Professor` on `main` to see the label.
 
-7. Merge the reviewed branch into `main`. Resolve any per-triple conflicts in the Merge preview and commit the merge atomically in the browser, or merge locally with `sparkles merge --loc ./uni review-faculty`.
+For a SKOS dataset, open **Thesaurus**, select a concept and add an alternative
+label. Preview the `skos:altLabel` addition and run the **Validation** checks before merging.
 
 The [Web UI tour](visualization/README.md#web-ui-tour) documents the Ontology, Browse, Thesaurus, SHACL shape and form editors in detail, the [OWL 2 ontologies guide](reasoning/owl-classification.md#owl-2-ontologies) covers classification tiers, DL Query and ROBOT-compatible pipelines, [Write-time validation](reasoning/validation.md#write-time-validation) documents SHACL and ShEx commit guards and [Branches and merges](USAGE.md#branches-and-merges) covers branch commands and conflict rules.
 
@@ -161,7 +200,7 @@ Check feature scope, engine differences and measured tradeoffs before migrating 
 
 | Reference | Scope covered |
 |---|---|
-| [Capability status](CAPABILITIES.md#capability-status) | Separates shipped capabilities from partial and planned work, linking each category's known gaps. |
+| [Capability status](CAPABILITIES.md#capability-status) | Check which features support the intended workflow and where each has limits. |
 | [Sparkles compared](COMPARISON.md) | Details feature differences and intentional divergences against Apache Jena/Fuseki, QLever, Fluree and Oxigraph. |
 | [Benchmark summary](BENCHMARKS.md) | Reports measured query, load, write and memory performance alongside [measured losses](BENCHMARKS.md#known-tradeoffs) and scale limits. |
 
@@ -177,10 +216,14 @@ Complete these three controls before exposing a server beyond loopback:
 
 ## Protect and recover data
 
+Keep the originals, regeneration steps and a compatible build. Backup and spill
+encryption are optional. Use host storage encryption for live indexes, vocabulary
+and write-ahead logs.
+
 | Practice | Tooling and verification | Guide |
 |---|---|---|
 | Backups and restore drills | Configure incremental, deduplicated filesystem or S3 repositories and verify restores in the target environment. | [Backup repositories](USAGE.md#backup-repositories) |
 | Integrity checks | Run `sparkles check` to verify WAL checksums and commit sequence continuity. | [Checking a database](USAGE.md#checking-a-database) |
 | Format upgrades | Inspect on-disk format versions and run documented migration commands between compatible builds. | [Upgrading databases](USAGE.md#upgrading-databases) |
 
-Whole-server disaster recovery and a release compatibility contract remain planned. See the [operations guide](operations/README.md#operations) and [production readiness](ROADMAP.md#production-readiness) for remaining operational scope.
+Backups cover one dataset at a time. Sparkles does not guarantee compatibility across builds. Review the [operational limits](operations/README.md#known-gaps) before deployment.

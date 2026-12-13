@@ -4,12 +4,17 @@ description: Methodology for LUBM query benchmarks over materialized closures an
 
 # LUBM and reasoning
 
-The LUBM measurements cover query timing over a materialized closure and the cost of producing it. The report also covers larger materializations and incremental reasoning under their separate contracts.
+The LUBM(100) query comparison loads the same precomputed OWL 2 RL closure
+of 24,312,703 triples into five engines. The timer covers the HTTP query and
+response after loading. All five engines agree on all 14 query answers. Most means use
+ten requests after two warm-ups. The paired Sparkles and QLever `q2` means
+use 60 samples across both engine orders and the same closure checksum.
 
-The [results](RESULTS.md) are a
-[manual report](../README.md#evidence-and-generated-reports). Read them with the
-[run catalog](RUNS.json) and the [shared reference setup](../reference/README.md).
-Commands and output formats are in the [harness guide](../../BENCHMARKING.md).
+[Materialization](RESULTS.md#lubm100) measures the work of deriving triples.
+Its time is outside the query measurements. A count of newly derived triples
+excludes the asserted data in the query input.
+
+[Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#lubm)
 
 The reasoning gate of the [rewrite gates](../../BENCHMARKING.md#rewrite-gates) records its baseline in [the results](RESULTS.md#query-time-reasoning-latency). A change to the reasoner's query path, derivation on demand or RDFS on read runs `mise run bench:reasoning-latency` on forge and compares the record with that baseline through `scripts/bench-gate.py compare`.
 
@@ -71,7 +76,7 @@ The program follows these conventions, which Sparkles' rule set shares.
   Sparkles states the canonical form of each literal value of a key, an inverse
   functional property or a literal `owl:hasValue`, which is dt-eq followed by eq-rep-o,
   and an input with such a value in another form gives those facts on Sparkles' side
-  only, which roadmap [item 1741](../../ROADMAP-DETAILS.md#features) covers.
+  only.
 - A list is read only when it ends at `rdf:nil`, as the LIST expansion of the
   recommendation requires. The rules whose conclusion is false check consistency and derive no
   triple, so they are left out too.

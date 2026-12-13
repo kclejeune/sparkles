@@ -5,18 +5,15 @@ description: Operator fast paths, their eligibility rules and cost-model paramet
 # Query optimization reference
 
 [ARCHITECTURE.md](../ARCHITECTURE.md#query-execution-and-where-optimizations-live)
-explains the query pipeline and where each optimization sits. This reference documents
-operator applicability, cost-model parameters and the local measurements that motivated
-each choice. Local timings describe implementation experiments and are not performance
-guarantees; [BENCHMARKS.md](../BENCHMARKS.md) owns published engine comparisons and
-methodology.
+explains the query pipeline. This reference describes when the planner selects
+each optimization, how it estimates costs and what local measurements show.
+For engine comparisons and methodology, see the [benchmark reports](../BENCHMARKS.md).
 
 Toggleable switches are defined in
 [`Optimizations`](../../crates/sparkles-core/src/sparql/ctx.rs) and can be disabled per
 query (`QueryOptions::optimizations`) or per process
 (`SPARKLES_DISABLE_OPTIMIZATIONS=range_pushdown,…`). Every fast path has an applicability
-check and a generic fallback, and `EXPLAIN` reports which paths ran. The source is
-authoritative whenever an operator or its cost model changes.
+check and a generic fallback, and `EXPLAIN` reports which paths ran.
 
 | Category | Toggleable switches (`SPARKLES_DISABLE_OPTIMIZATIONS`) |
 |---|---|
@@ -47,7 +44,7 @@ authoritative whenever an operator or its cost model changes.
   bound prefixes and exact counts with at most two block decodes.
 * **Segmented blocks.** A column is a run of LZ4 frames of 2,048
   rows each, whose deltas restart at every frame, and `<perm>.seg` holds each frame's
-  first key and length (X07 §6.5). A reader of a few rows of a block, such as an index
+  first key and length. See [Cold reads](#cold-reads). A reader of a few rows of a block, such as an index
   join's probe, a short range scan or the count of an edge block, decodes only the frames
   that can hold them, 16 KiB per column instead of 256 KiB. A reader of most of a block
   decodes all its frames into one column as before. A lookup uses a block's columns
@@ -109,9 +106,7 @@ authoritative whenever an operator or its cost model changes.
 
 ## Further scan and filter optimizations
 
-Each entry that names a switch can be disabled per query (`QueryOptions::optimizations`)
-or per process (`SPARKLES_DISABLE_OPTIMIZATIONS=…`). Entries without a switch replaced an
-earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
+Only entries with a named switch can be disabled.
 
 ### Filter and range pushdown
 
@@ -259,12 +254,11 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   8×. The tradeoff is statistics memory: on that DBpedia slice, `stats.json` grows from
   5.0 MB to 44.3 MB, open time from 0.07 s to 0.30 s, and ready server RSS from 133 MB to
   214 MB ([cardinality results](../benchmarks/engine/RESULTS.md#cardinality-estimates)).
-* **Joins on several keys** (`key_backoff`). Multi-key joins previously divided only by the
-  largest single-key distinct count, overestimating closing edges such as triangle joins or
-  LUBM `q9`'s `?Y teacherOf ?Z`. The estimate now divides by the larger side's estimated
+* **Joins on several keys** (`key_backoff`). For a join on multiple keys, the
+  planner divides by the larger side's estimated
   distinct key tuples using exponential back-off (exponents 1, 1/2, 1/4, 1/8 on sorted key
   counts), capped at the side's row count when one input binds all keys. LUBM `q9`'s closing
-  join estimate improves from 32,256 to 792 (actual 2,540), and `q2`'s to 115 (actual 28).
+  join estimate is 792 rows for 2,540 actual rows. For `q2`, it is 115 for 28 actual rows.
 * **Join estimates against a constant restriction** (`domain_estimates`). When a pattern
   fixes both predicate (other than `rdf:type`) and the opposite column to constants (such as
   `?v0 age AgeGroup5`), its bound variable is a subset of that predicate's domain. When
@@ -273,8 +267,7 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   pattern and joins, filters, sorts, projections and extends above it. On WatDiv `S4-2`,
   this merges `artist` and `nationality` (estimated 122 for 21 rows) and probes `age` and
   `familyName` with 21 keys instead of 704. Because domains do not record the constant's
-  identity, two sides sharing the same constant restriction are still treated as independent
-  ([ROADMAP.md](../ROADMAP.md), item 875).
+  identity, two sides sharing the same constant restriction are still treated as independent.
 * **Join estimates from probed values** (`probed_keys`). When one input in a group is small
   (VALUES or a pattern of at most 1,024 rows) and characteristic sets do not apply, the
   planner samples up to 32 evenly spaced keys and counts their matches in every other
@@ -441,8 +434,7 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
   volatile functions or non-XSD-cast IRI functions). Deciding merges can hold up to one
   extra output batch plus condition scratch within tight budgets and may end batches at
   different left rows than the fallback path; observable calls remain identical in arguments
-  and order, though batch boundaries are not part of that contract
-  ([ROADMAP.md](../ROADMAP.md), item 1199).
+  and order, though batch boundaries are not part of that contract.
 * **Probed OPTIONAL** (`probed_optional`). In eager execution, an `OPTIONAL` whose right
   side is a triple pattern (with optional FILTERs) sorted on a variable always bound by the
   left side probes only the left side's distinct keys when cheaper than a full scan
@@ -506,7 +498,7 @@ earlier implementation and always apply. `EXPLAIN` shows which fast paths ran.
 
 Read hints and read-ahead overlap reads on a server whose index and vocabulary files
 are outside the page cache, such as on the first queries after a restart.
-[X07](../specs/X07-cold-sparse-reads.md) has the design and the measurements.
+See the [design and measurements for cold sparse reads](../specs/X07-cold-sparse-reads.md).
 
 ```mermaid
 flowchart TB
@@ -675,7 +667,6 @@ flowchart TB
   the heap's worst row, which only improves as rows enter, so it stays rejected. Dates,
   times and durations can form cycles, where a value rejected once ranks ahead of a
   later worst row, so their rows are screened one by one.
-
 
 ## Execution, filter and serialization fast paths
 

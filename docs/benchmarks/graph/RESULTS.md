@@ -4,8 +4,7 @@ description: Published Sparkles results for path search, weighted pair searches 
 
 # Paths and graph algorithms results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Paths and graph algorithms
 
@@ -39,57 +38,38 @@ because the bidirectional search stops where its frontiers meet. Searching from 
 person to everyone costs 1.4–1.8× the `+` count, since it also keeps path parents and
 levels, and weighted search costs 5.6–6.3× the unweighted search.
 
-`path:excludePredicate` and `path:maxDegree` add no measurable cost to searches that use
-neither parameter. In a screen of the path searches above at 10.5M on a Namespace instance
-with four A, B, B, A rounds, the geometric mean of server time with the parameters' code
-against without it was 0.97, and medians of one build varied by up to 77% between server
-processes, so no change was above the noise. Searches backward and both ways do not pass
-through literals.
+Backward and bidirectional searches do not pass through literals.
 
 ### Weighted pair searches
 
-A weighted search for the cheapest path of one pair runs Dijkstra's algorithm from both
-ends, and so do the spur searches of Yen's algorithm with weights
-([F07](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24)). The table
-compares the build before this change with the current one on the 10.5M-triple data, once
-with every edge weighing 1 and once with an `ex:km` weight from 1 to 100 on the reifier of
-every `foaf:knows` triple. The pair is person 0 and the last person, and every query binds
-`path:weight` and `path:cost`.
+[Bidirectional Dijkstra](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24)
+finds the cheapest path and handles spur searches for weighted Yen queries.
+On 10.5M triples, each query bound `path:weight` and `path:cost` between person 0
+and the last person. Each `foaf:knows` edge weighed 1 or carried a reified
+`ex:km` weight from 1 to 100.
 
-| query | weights | one end (ms) | both ends (ms) |
-|---|---|---:|---:|
-| `ps-pair` | all 1 | 820.2 | 3.5 |
-| `ps-pair` with `path:direction path:both` | all 1 | 730.6 | 1.4 |
-| `ps-pair-k5`, five cheapest paths | all 1 | fails at 10M visits | 68.9 |
-| `ps-pair` | 1 to 100 | 4,937.9 | 29.0 |
-| `ps-pair` with `path:direction path:both` | 1 to 100 | 11,904.4 | 51.6 |
-| `ps-pair-k5`, five cheapest paths | 1 to 100 | fails at 10M visits | 656.0 |
-| `ps-pair-all`, every cheapest path | all 1 | 876.2 | 896.8 |
+| query | weights | both ends (ms) |
+|---|---|---:|
+| `ps-pair` | all 1 | 3.5 |
+| `ps-pair` with `path:direction path:both` | all 1 | 1.4 |
+| `ps-pair-k5`, five cheapest paths | all 1 | 68.9 |
+| `ps-pair` | 1 to 100 | 29.0 |
+| `ps-pair` with `path:direction path:both` | 1 to 100 | 51.6 |
+| `ps-pair-k5`, five cheapest paths | 1 to 100 | 656.0 |
 
-Times are medians of the server's execution time. With every edge weighing 1 the weighted
-pair search costs about 1.5 times the unweighted `ps-pair`, which took 2.3 ms in the same
-runs. In these runs weighted `path:allShortest` without `path:maxLength` still searched
-from the source alone in both builds, and it measured 2.3% slower although its search did
-not change, which item 276 covers. It now searches from both ends as well
-([F07](../../specs/F07-path-search.md#every-cheapest-path-from-both-ends-2026-10-31)). Between
-equally cheap paths the two builds returned different ones in one case, which the spec
-allows, and every other answer matched.
+Times are median server execution times. With unit weights the pair search
+costs about 1.5 times the unweighted `ps-pair` at 2.3 ms. The search with
+`path:maxLength 6` used by the UI hit the million-visit limit. The shortest
+path has 17 edges. The
+[all-shortest search](../../specs/F07-path-search.md#every-cheapest-path-from-both-ends-2026-10-31)
+ran from the source alone in this run, taking 896.8 ms with unit weights.
 
-A weighted shortest search with `path:maxLength 6`, as the UI's path finder sends, failed
-in both builds at its limit of a million visits, because no path of this pair has fewer
-than 17 edges and the search lists paths by cost until one is short enough. Item 275
-addresses it. The unweighted `ps-pair`, `ps-pair-all`, `ps-pair-k5` and `ps-values10`
-measured 3 to 4% slower in every round although the change does not touch their search,
-and item 276 looks for the cause.
+On Forge, the client and server ran on separate pinned cores in interleaved
+rounds. Unit weights used four rounds of 20 requests, and variable weights used
+two rounds of five. Both five-path cases used one round of three requests.
+See [Run environment](#run-environment).
 
-*Measured on Forge with the server and client pinned to separate cores in interleaved
-A, B, B, A rounds: four rounds of 20 requests per query with all weights 1 (one round of
-three for the five cheapest paths), and two rounds of five with weights 1 to 100 (one
-round of three for the five cheapest paths). See [Run environment](#run-environment).*
-
-<a id="graph-algorithm-polling"></a>
-
-### Graph algorithms
+### Graph algorithm polling
 
 The ignored `polling_cost` test of `tests/graph_algorithms_scale.rs` runs each algorithm
 on a random graph with 1,000,000 nodes and 5,000,000 edges, pinned to four cores, under a
@@ -118,16 +98,13 @@ three calls, and the table gives the median of eight runs with the slowest and f
 *Measured on forge.*
 
 Every long loop checks for cancellation and its deadline within bounded work, at most once
-per 64K units, and charges its workspace to the call. Against a build without these checks,
-label propagation, triangle counting, K-core and FastRP moved by −0.4% to +1.4%, within the
-noise of the measurement. Breadth-first search charges at most 9.1 MB at its peak on this
-graph, and a unit test keeps it under 16 bytes a node on a graph of 100,000 nodes of degree
-50. The graph is uniform random, so it has no node of very high degree.
+per 64K units, and charges its workspace to the call. Breadth-first search
+charges at most 9.1 MB at its peak on this graph. A unit test keeps it under
+16 bytes a node on a graph of 100,000 nodes of degree 50. The graph is uniform random, so it has no node of very high degree.
 
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Path search parameter screen (`excludePredicate`, `maxDegree`) | 8-vCPU Namespace instance | 2026-10-23 | Inline screen output |
-| Weighted pair searches (bidirectional Dijkstra and Yen) | `forge` (Intel Core i5-13500, pinned server and client cores) | 2026-10-24 | [F07 Outcome](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24) |
+| Weighted pair searches (bidirectional Dijkstra and Yen) | `forge` (Intel Core i5-13500, pinned server and client cores) | 2026-10-24 | [Path search study](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24) |
 | Graph algorithms polling cost (1M nodes, 5M edges) | `forge` (4 cores pinned) | Release `polling_cost` test | `tests/graph_algorithms_scale.rs` |

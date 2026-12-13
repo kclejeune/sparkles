@@ -2,7 +2,7 @@
 
 This resource profile describes sources, unasserted claim occurrences and qualified
 evidence in ordinary RDF. It includes a vocabulary, SHACL shapes, eight competency
-queries and two compatibility views. The [feature guide](../../../../../docs/ai/README.md#evidence-profile)
+queries and two compatibility views. The [feature guide](../../../../../docs/ai/graphrag-and-ingestion.md#evidence-profile)
 explains its current scope. [C25](../../../../../docs/specs/C25-evidence-and-assessments.md)
 defines the managed operations that follow this resource phase.
 
@@ -41,7 +41,7 @@ by their ordinary access policy. They may apply these shapes with the existing S
 validation API or guard. Loading these resources enables no evidence setting,
 authenticated source registry, claims endpoint, review operation or managed projection.
 Those are the runtime operations of the
-[evidence profile guide](../../../../../docs/ai/README.md#evidence-profile).
+[evidence profile guide](../../../../../docs/ai/graphrag-and-ingestion.md#evidence-profile).
 The supplied fixture's availability receipt and commit references are demonstrations.
 They do not establish authenticated local availability or resolve a retained snapshot.
 

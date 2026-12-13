@@ -1,4 +1,5 @@
 ---
+import { MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf } from "../lib/docs-manifest";
 import Logo from "./Logo.astro";
 import type { SidebarSection } from "@cloudflare/nimbus-docs/types";
 import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
@@ -16,9 +17,8 @@ interface Props {
   /** Astro entry id for the current page, forwarded from DocsLayout. */
   entryId?: string;
   /**
-   * Whether the page has a sidebar to open. When `false`, the mobile
-   * menu button is hidden — pages that opted out via `sidebar: false`
-   * shouldn't show a button that opens an empty dialog. Default `true`.
+   * Pages with a sidebar use the Nimbus drawer on phones. Standalone pages
+   * use a native disclosure with primary destinations and tutorial links.
    */
   showSidebar?: boolean;
   sections?: SidebarSection[];
@@ -59,26 +59,7 @@ const showSections = sections.length >= 2;
 const homeHref = withBase("/", import.meta.env.BASE_URL);
 const resolveSectionHref = (href: string): string =>
   withBase(href, import.meta.env.BASE_URL);
-// The primary links are the sidebar's top-level groups (astro.config.ts). Each
-// points at its group's first page and marks itself active when the current
-// page is in the group.
-type ConfigItem = NonNullable<NonNullable<typeof config.sidebar>["items"]>[number];
-const routeOf = (id: string) => `/${id.replace(/(^|\/)index$/, "")}`;
-const groupPrefixes = (item: ConfigItem): string[] => {
-  if (typeof item === "string" || "link" in item) return [];
-  if ("items" in item) return item.items.filter((child): child is string => typeof child === "string").map(routeOf);
-  return "directory" in item.autogenerate ? [`/${item.autogenerate.directory}`] : [];
-};
-const primaryLinks = (config.sidebar?.items ?? []).flatMap((item) => {
-  const prefixes = groupPrefixes(item);
-  const first = prefixes[0];
-  if (typeof item === "string" || !item.label || first === undefined) return [];
-  return [{
-    label: item.label,
-    href: `${first}/`,
-    isActive: prefixes.some((prefix) => currentSlug === prefix || currentSlug.startsWith(`${prefix}/`)),
-  }];
-});
+const primaryLinks = primaryNavigation(currentSlug);
 ---
 
 <header class="sticky top-0 z-30 border-b border-border bg-card/80 backdrop-blur-lg">
@@ -93,14 +74,14 @@ const primaryLinks = (config.sidebar?.items ?? []).flatMap((item) => {
       </slot>
 
       {/* Product-level links, beside the brand on wide screens. */}
-      <nav aria-label="Primary" class="hidden md:flex items-center gap-1 ms-2 ps-3 border-s border-border h-6">
+      <nav aria-label="Primary" class="hidden xl:flex items-center gap-1 ms-2 ps-3 border-s border-border h-6">
         {primaryLinks.map((link) => (
           <a
             href={resolveSectionHref(link.href)}
-            aria-current={link.isActive ? "page" : undefined}
+            aria-current={link.current ? "page" : link.active ? "location" : undefined}
             class:list={[
               "px-2 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors whitespace-nowrap",
-              link.isActive ? "text-foreground bg-accent" : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
+              link.active ? "text-foreground bg-accent" : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
             ]}
           >
             {link.label}
@@ -142,12 +123,32 @@ const primaryLinks = (config.sidebar?.items ?? []).flatMap((item) => {
           aria-label="GitHub"
           target="_blank"
           rel="noopener"
-          class="text-muted-foreground"
+          class="hidden sm:inline-flex text-muted-foreground"
         >
           <Icon name="ph:github-logo" class="w-4 h-4" />
         </LinkButton>
       )}
       <ThemeToggle />
+      {/* The native menu works without JavaScript on standalone pages.
+          Docs normally use the full Nimbus drawer below the rail breakpoint. */}
+      <details class:list={["site-menu xl:hidden", showSidebar && "with-sidebar"]}>
+        <summary class="flex size-10 cursor-pointer items-center justify-center rounded-md hover:bg-accent">
+          <Icon name="ph:list" class="size-5" />
+          <span class="sr-only">Browse documentation</span>
+        </summary>
+        <nav aria-label="Browse documentation" class="absolute inset-x-0 top-full max-h-[calc(100dvh-4rem)] overflow-y-auto overscroll-contain border-b border-border bg-card px-5 py-3 shadow-lg">
+          {primaryLinks.map((link) => (
+            <a href={resolveSectionHref(link.href)} aria-current={link.current ? "page" : link.active ? "location" : undefined}
+              class="block py-2.5 font-medium text-foreground hover:underline aria-[current]:underline">
+              {link.label}
+            </a>
+          ))}
+          <p class="mt-2 border-t border-border pt-3 text-sm text-muted-foreground">Museum tutorial</p>
+          {MUSEUM_TASKS.map(({ label, anchor }) => (
+            <a class="block py-2.5 text-foreground hover:underline" href={resolveSectionHref(`${routeOf(MUSEUM_ID)}#${anchor}`)}>{label}</a>
+          ))}
+        </nav>
+      </details>
       {showSidebar && (
         <Button
           variant="ghost"
@@ -181,3 +182,38 @@ const primaryLinks = (config.sidebar?.items ?? []).flatMap((item) => {
     </nav>
   )}
 </header>
+
+<style>
+  .site-menu summary::-webkit-details-marker { display: none; }
+  .site-menu.with-sidebar { display: none; }
+  @media (scripting: none) and (width < 48rem) {
+    .site-menu.with-sidebar { display: block; }
+    header :global([data-menu-btn]) { display: none; }
+  }
+  @media (scripting: none) {
+    header:has(.site-menu[open]) { position: relative; }
+    header :global([data-search-trigger]), header :global([data-nb-theme-toggle]) { display: none; }
+  }
+</style>
+
+<script>
+  import { mount } from "@cloudflare/nimbus-docs/client";
+  mount(".site-menu", (menu) => {
+    if (!(menu instanceof HTMLDetailsElement)) return () => {};
+    const controller = new AbortController();
+    const { signal } = controller;
+    const dismiss = (event: Event) => {
+      if (!(event.target instanceof Node) || !menu.contains(event.target)) menu.open = false;
+    };
+    document.addEventListener("click", dismiss, { signal });
+    document.addEventListener("focusin", dismiss, { signal });
+    menu.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && menu.open) {
+        menu.open = false;
+        menu.querySelector("summary")?.focus();
+      }
+    }, { signal });
+    menu.querySelector("nav")?.addEventListener("click", () => { menu.open = false; }, { signal });
+    return () => controller.abort();
+  });
+</script>

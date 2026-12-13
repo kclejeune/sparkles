@@ -4,13 +4,14 @@ description: Methodology for natural-language question answering benchmarks, inc
 
 # Natural-language questions
 
-These evaluations measure question answering with the datasets, models, prompts, budgets and scoring rules stated in the report. Offline validation and paid model measurements have different scopes.
+The [provider comparison](RESULTS.md#ask-across-providers) scores 150 held-out
+QALD-9-plus training questions on DBpedia 2022.12.01. The strict score compares
+sets of RDF terms on the gold query’s projected columns. The harness answers
+clarification questions using the gold query. The QALD and db25 sets used
+during tuning serve as regression checks.
 
-The [results](RESULTS.md) are a
-[manual report](../README.md#evidence-and-generated-reports). Read them with the
-[run catalog](RUNS.json) and the [shared reference setup](../reference/README.md).
-Commands and output formats are in the [harness guide](../../BENCHMARKING.md).
+Only charges for scored cases
+count toward unit costs. Divide those charges by the number of scored questions
+or strictly correct answers. Preflight charges stay on the bill.
 
-The comparison gives one table per set with the Claude and OpenAI baseline and final
-builds and the later Gemini 4 results. It also states the rule for choosing each
-provider preset's default model. [Ask across providers](RESULTS.md#ask-across-providers)
+[Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../../scripts/eval-ask)

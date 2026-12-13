@@ -26,7 +26,7 @@ function captureDiagramSource(diagram: HTMLPreElement): void {
 
 function showRenderError(diagram: HTMLPreElement): void {
 	captureDiagramSource(diagram);
-	diagram.textContent = "Diagram failed to render.";
+	diagram.textContent = `Diagram unavailable. Mermaid source follows.\n\n${diagram.dataset.diagram}`;
 	diagram.setAttribute("data-error", "true");
 	diagram.setAttribute("data-processed", "true");
 }
@@ -36,6 +36,7 @@ function getDialog(): HTMLDialogElement {
 
 	dialog = document.createElement("dialog");
 	dialog.className = "mermaid-dialog";
+	dialog.setAttribute("aria-label", "Expanded diagram");
 	dialog.innerHTML = `
 		<div class="mermaid-dialog-body"></div>
 		<button class="mermaid-dialog-close" aria-label="Close">
@@ -296,6 +297,7 @@ async function render() {
 		// Initialize once before the loop — config is identical for all diagrams
 		mermaid.initialize({
 			startOnLoad: false,
+			suppressErrorRendering: true,
 			theme: "base",
 			themeVariables,
 			flowchart: {
@@ -325,6 +327,7 @@ async function render() {
 			if (svgElement) fitSvgToContents(svgElement);
 			diagram.setAttribute("data-processed", "true");
 		} catch (e) {
+			if (current !== generation) return;
 			showRenderError(diagram);
 			console.error("Mermaid render failed:", e);
 		}

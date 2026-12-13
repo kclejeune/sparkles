@@ -6,8 +6,8 @@
 This spec covers a first-release format cutoff, budgeted readers through one Control
 trait, a shared commit publish tail, one load plan, partitioned vocabularies with
 per-range generations, and the remaining replica, clone and format-policy work.
-[Roadmap item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work. The
-[writes benchmark](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+[Roadmap item 455](../../ROADMAP.md) tracks the remaining work. The
+[writes benchmark](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
 records Phase 6's Intel measurements.
 
 Read the [design](SPEC.md), its ordered [plan](SPEC.md#plan), its later

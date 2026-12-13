@@ -1,98 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 580" width="640" height="580" role="img" aria-label="RDF term encoding into 64-bit IDs and seven sorted permutations: each RDF term is checked for whether it is a canonical literal within 60 bits; if yes it becomes an inline 64-bit ID with a 4-bit tag and 60-bit value, otherwise it receives a sorted vocabulary ID; four IDs form a quad indexed across SPO, SOP, PSO, POS, OSP, OPS, and GSPO.">
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="204" viewBox="0 0 384 204" role="img" aria-labelledby="title" aria-describedby="desc">
+  <title id="title">Two RDF terms for the number one</title>
+  <desc id="desc">Each ID has a 4-bit tag and a 60-bit payload. The canonical spelling fits inline. The vocabulary preserves the other spelling so that sameTerm distinguishes them.</desc>
   <style>
-    :root {
-      --sp-card: #ffffff;
-      --sp-muted: #f7f7f7;
-      --sp-accent: #f0f0f0;
-      --sp-fg: #181818;
-      --sp-muted-fg: #666666;
-      --sp-border: #e5e5e5;
-      --sp-border-strong: #cfcfcf;
-      --sp-brand: #985c00;
-      --sp-brand-wash: #fdf6ea;
-      --sp-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      --sp-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "Source Code Pro", Menlo, Consolas, monospace;
-    }
+    text { font: 17px system-ui, sans-serif; text-anchor: middle; fill: #263443; }
+    .heading { font-weight: 700; }
+    .code { font: 16px monospace; }
+    .panel { fill: #f1f5f9; stroke: #64748b; }
+    .focus { fill: #fff4dc; stroke: #996000; }
+    .arrow { fill: none; stroke: #704500; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
     @media (prefers-color-scheme: dark) {
-      :root {
-        --sp-card: #0f0f0f;
-        --sp-muted: #060606;
-        --sp-accent: #1c1c1c;
-        --sp-fg: #f5f5f5;
-        --sp-muted-fg: #a1a1a1;
-        --sp-border: #262626;
-        --sp-border-strong: #404040;
-        --sp-brand: #f5c761;
-        --sp-brand-wash: #241e12;
-      }
+      text { fill: #f3f6fc; }
+      .panel { fill: #192737; stroke: #a4b6c7; }
+      .focus { fill: #372a15; stroke: #f5bf69; }
+      .arrow { stroke: #f5bf69; }
     }
-    text { font-family: var(--sp-sans); }
-    .mono { font-family: var(--sp-mono); }
   </style>
-
-  <!-- Outer frame -->
-  <rect x="8" y="8" width="624" height="564" rx="16" fill="var(--sp-card)" stroke="var(--sp-border)" stroke-width="1" />
-
-  <!-- Stage 1: RDF Term -->
-  <rect x="24" y="24" width="592" height="66" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.4" />
-  <text x="40" y="52" fill="var(--sp-fg)" font-size="16" font-weight="600">RDF Term</text>
-  <text x="600" y="52" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12.5" class="mono">IRI · blank node · literal · triple term</text>
-  <text x="40" y="75" fill="var(--sp-muted-fg)" font-size="13">Every incoming RDF node maps to a single 64-bit ID</text>
-
-  <!-- Arrow 1 -> 2 -->
-  <line x1="320" y1="90" x2="320" y2="110" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <polygon points="314,108 320,118 326,108" fill="var(--sp-brand)" />
-
-  <!-- Stage 2: Decision -->
-  <rect x="24" y="120" width="592" height="72" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1.5" />
-  <text x="320" y="149" text-anchor="middle" fill="var(--sp-brand)" font-size="15.5" font-weight="600">Canonical literal within 60 bits?</text>
-  <text x="320" y="174" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12.5" class="mono">int · dec · double · bool · date</text>
-
-  <!-- Split arrows: yes (left) / no (right) -->
-  <line x1="168" y1="192" x2="168" y2="218" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <polygon points="162,216 168,226 174,216" fill="var(--sp-brand)" />
-  <rect x="148" y="198" width="40" height="18" rx="4" fill="var(--sp-card)" />
-  <text x="168" y="211" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">yes</text>
-
-  <line x1="472" y1="192" x2="472" y2="218" stroke="var(--sp-border-strong)" stroke-width="2" />
-  <polygon points="466,216 472,226 478,216" fill="var(--sp-border-strong)" />
-  <rect x="456" y="198" width="32" height="18" rx="4" fill="var(--sp-card)" />
-  <text x="472" y="211" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="12" font-weight="600" class="mono">no</text>
-
-  <!-- Stage 3A: Inline ID -->
-  <rect x="24" y="228" width="288" height="96" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <text x="40" y="256" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Inline ID</text>
-  <text x="40" y="280" fill="var(--sp-brand)" font-size="12.5" font-weight="600" class="mono">4-bit tag · 60-bit payload</text>
-  <text x="40" y="305" fill="var(--sp-muted-fg)" font-size="13">e.g. &quot;1&quot;^^xsd:integer</text>
-
-  <!-- Stage 3B: Vocabulary ID -->
-  <rect x="328" y="228" width="288" height="96" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" stroke-width="1.5" />
-  <text x="344" y="256" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Vocabulary ID</text>
-  <text x="344" y="280" fill="var(--sp-muted-fg)" font-size="12.5" class="mono">sorted front-coded dict</text>
-  <text x="344" y="305" fill="var(--sp-muted-fg)" font-size="13">IRIs, strings, &quot;01&quot;^^xsd:int</text>
-
-  <!-- Converge -> Quad -->
-  <line x1="168" y1="324" x2="168" y2="344" stroke="var(--sp-brand)" stroke-width="2" />
-  <polygon points="162,342 168,352 174,342" fill="var(--sp-brand)" />
-  <line x1="472" y1="324" x2="472" y2="344" stroke="var(--sp-border-strong)" stroke-width="2" />
-  <polygon points="466,342 472,352 478,342" fill="var(--sp-border-strong)" />
-
-  <!-- Stage 4: Quad (4 IDs) -->
-  <rect x="24" y="354" width="592" height="68" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <text x="40" y="384" fill="var(--sp-fg)" font-size="16" font-weight="600">Quad</text>
-  <text x="108" y="384" fill="var(--sp-brand)" font-size="13.5" font-weight="600" class="mono">4 × 64-bit ID</text>
-  <text x="600" y="384" text-anchor="end" fill="var(--sp-muted-fg)" font-size="13" font-weight="600" class="mono">S · P · O · G</text>
-  <text x="40" y="407" fill="var(--sp-muted-fg)" font-size="13">Compact fixed-width integer tuples for scans and joins</text>
-
-  <!-- Arrow 4 -> 5 -->
-  <line x1="320" y1="422" x2="320" y2="442" stroke="var(--sp-brand)" stroke-width="2.2" />
-  <polygon points="314,440 320,450 326,440" fill="var(--sp-brand)" />
-
-  <!-- Stage 5: Seven Permutations -->
-  <rect x="24" y="452" width="592" height="104" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
-  <rect x="40" y="466" width="146" height="24" rx="12" fill="var(--sp-brand-wash)" stroke="var(--sp-brand)" stroke-width="1" />
-  <text x="113" y="482" text-anchor="middle" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">7 PERMUTATIONS</text>
-  <text x="600" y="482" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">32K blocks · 2K frames · LZ4</text>
-  <text x="320" y="516" text-anchor="middle" fill="var(--sp-fg)" font-size="14.5" font-weight="600" class="mono">SPO · SOP · PSO · POS · OSP · OPS</text>
-  <text x="320" y="540" text-anchor="middle" fill="var(--sp-brand)" font-size="14" font-weight="600" class="mono">+ GSPO (named graphs)</text>
+  <rect class="panel" x="4" y="4" width="376" height="74" rx="12"/>
+  <text class="code" x="192" y="32">&quot;1&quot;^^xsd:integer</text>
+  <text x="192" y="60">Inline ID stores the integer value</text>
+  <rect class="focus" x="4" y="90" width="376" height="74" rx="12"/>
+  <text class="code" x="192" y="118">&quot;01&quot;^^xsd:integer</text>
+  <text x="192" y="146">Vocabulary ID preserves the spelling</text>
+  <text class="heading" x="192" y="193">Equal numbers, distinct RDF terms</text>
 </svg>

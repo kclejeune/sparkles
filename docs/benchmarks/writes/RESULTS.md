@@ -4,8 +4,7 @@ description: Published write and update results covering serial latency, group c
 
 # Writes and updates results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Comparison summary
 
@@ -14,7 +13,7 @@ against 809 and 744 for unsynced Oxigraph at 1.05M, and at 681 and 684 against 7
 10.5M. Sparkles synchronizes before acknowledgement. With sixteen unpaced readers,
 Oxigraph completes about five times as many writes at 1.05M but 12 to 16 reads/s, against
 Sparkles' 2,101 to 2,198. The [focused write assessment](#serial-writes-with-reader-work)
-predates the write-through fences of items 501 and 502.
+predates write-through fences.
 
 ## Writes and updates
 
@@ -43,9 +42,8 @@ vocabulary, IRI inserts reuse known terms, and deletes remove triples.
 Oxigraph issued no device writes during these runs, while a run of 5,000 Sparkles commits
 issued 14 device cache flushes.
 
-These rounds ran before items 501 and 502 wrote the commit records and annotation records
-through the device cache, and this serial workload has not been measured since, so the
-table records the earlier build. The churn table below was measured after those items.
+The serial workload predates write-through commit and annotation records
+and has no rerun with them. The churn measurements include both changes.
 
 The comparative suite's `updates` mode applies the same 5,000 single-triple INSERT and
 DELETE requests, one at a time, to every engine's store. No engine failed a commit.
@@ -65,49 +63,9 @@ The WAL preallocates space in steps from 64 KiB up to 4 MiB (`--wal-prealloc-kb`
 disables it). Replay, readers, backups and quotas use the logical end of the last commit,
 and recovery recognizes a torn tail.
 
-### Serial latency of the unified WAL path
-
-The native serial runs on `forge` compare the build immediately before the unified WAL
-merge with the post-merge build, which also includes later engine changes. Every process
-started from a fresh copy of a 1.05M-triple dataset and sent one update at a time, with
-200 warmups and 2,000 timed requests. The client checked commit receipts and the harness
-reopened the store to verify durable data and history (see
-[Run environment](#run-environment) for revisions and process records).
-
-All eleven cases met the 10% limit for p50 and p90. The latencies in each arm are
-medians across ten processes. The ratios are medians of the ten adjacent tip-to-base
-pairs, so division of the two arm medians can give a different value.
-
-| Index | Batching | Write | Base p50 / p90 (ms) | Tip p50 / p90 (ms) | Paired p50 / p90 ratio |
-|---|---|---|---:|---:|---:|
-| None | On | Literal insert | 0.4314 / 0.4632 | 0.4388 / 0.4711 | 1.025 / 1.039 |
-| None | On | IRI insert | 0.4190 / 0.4434 | 0.4323 / 0.4798 | 1.038 / 1.067 |
-| None | On | Delete | 0.4241 / 0.4534 | 0.4356 / 0.4690 | 1.036 / 1.045 |
-| Full-text | On | Literal insert | 0.4458 / 0.4973 | 0.4634 / 0.5060 | 1.034 / 1.025 |
-| Full-text | On | IRI insert | 0.4285 / 0.4558 | 0.4379 / 0.4681 | 1.024 / 1.018 |
-| Full-text | On | Delete | 0.4283 / 0.4664 | 0.4432 / 0.4845 | 1.028 / 1.022 |
-| None | Off | Literal insert | 0.4285 / 0.4642 | 0.4401 / 0.4743 | 1.014 / 1.004 |
-| None | Off | IRI insert | 0.4200 / 0.4444 | 0.4290 / 0.4558 | 1.021 / 1.024 |
-| None | Off | Delete | 0.4264 / 0.4625 | 0.4324 / 0.4589 | 1.016 / 0.999 |
-| None | On | Literal insert with message | 0.6711 / 0.7153 | 0.5117 / 0.5679 | 0.757 / 0.791 |
-| None | Off | Literal insert with message | 0.6710 / 0.7131 | 0.5004 / 0.5614 | 0.746 / 0.787 |
-
-With batching enabled, the paired p50 increased by 2.4% to 3.8% for writes without
-messages. The largest p90 increase was 6.7% for unindexed IRI inserts, a 30.3 µs
-paired increase with a 95% ratio interval of 1.059 to 1.073. With batching disabled,
-the paired p50 increases for writes without messages were 1.4% to 2.1%. Annotated
-literal inserts took 24.3% and 25.4% less at p50 with batching enabled and disabled,
-respectively. The run record also includes p99 and the paired intervals (see
-[Run environment](#run-environment)). Roadmap item 1490 tracks isolating and recovering
-the measured slowdowns.
-
-Across 220 processes, 440,000 timed writes completed and all 616,000 receipts,
-including warmup and delete setup writes, matched the reopened histories. With batching
-enabled, the tip recorded 198,000 fences and every fence held one commit.
-
 ### Serial writes with reader work
 
-A bounded write assessment keeps the durability distinction explicit. At 10.5M triples,
+The [bounded assessment](../2026-10-25-durable-write-assessment-forge.json) used `4f2e1633` before write-through fences. At 10.5M triples,
 two process medians for literal inserts are 1.254 and 1.167 ms for Sparkles, against 0.625
 and 0.594 ms for unsynced Oxigraph. Direct synchronization averages about 0.25 ms in these
 Sparkles processes. The remaining serial difference does not justify changing
@@ -122,8 +80,7 @@ workloads. Deadline cancellations are separate from completed responses.
 
 All 80,000 before-and-after churn state checks and Sparkles offline checks pass. Initial
 mixed reader answer bags agree. This run supplies no separate mixed-write restart or
-power-loss proof. The bounded profile supports retaining the durable path, with remaining
-costs deferred under [item 290](../../ROADMAP-DETAILS.md#performance-follow-ups).
+power-loss proof.
 
 ### Concurrent durable commits
 
@@ -160,12 +117,10 @@ ordinary writer does. These serial runs send 5,000 single-triple commits.
 The churn and mixed modes of `scripts/bench.sh` measured within 3% between the two writers
 in the same session.
 
-<a id="group-commit-on-indexed-datasets-on-forge"></a>
-
 ### Group commit on indexed datasets
 
 Datasets with a full-text, spatial or embedding index also group their commits. These runs
-apply the gates of [X09 section 17.9](../../specs/X09-group-commit-by-default.md#179-performance-gates)
+apply the gates of [the group commit specification](../../specs/X09-group-commit-by-default.md#179-performance-gates)
 with `scripts/bench-indexed-commit.py`, on native storage with no added delay. The server
 ran on the six performance cores and their sibling threads, and the client on two
 efficiency cores. Every cell is one index on one dataset of 1.05M or 10.5M triples, with
@@ -173,6 +128,8 @@ five blocks of four processes in the order ordinary, grouped, grouped, ordinary,
 scenario has ten processes per setting. Every process started from a fresh copy of the
 seed store, checked every acknowledgement and the index answers, and reopened cold to
 check them again.
+
+#### Group commit on indexed datasets on forge
 
 Every gate is met on `forge`. The initial campaigns met 35 of 36 serial checks, all six
 throughput gates, all ten memory gates and three of the four reader gates. The p90 of
@@ -278,7 +235,7 @@ they sustained about 570 transactions/s against the offered 583. The unpaced cal
 averaged the drive's fast and slow states, and the reruns on forge and atlas calibrated the
 rate for the slow state instead.
 The text readers' paired ratios of 1.001 and 1.008 are within the gate and the spread of
-the runs, and [roadmap](../../ROADMAP.md) item 170 measures them with more rounds.
+the runs.
 
 #### Memory
 
@@ -309,9 +266,7 @@ differences were 3.5 and 1.3 MiB for the writers and −3.7 MiB for the readers.
 cell's calibration measured the unpaced ordinary writers at 1,535 and 1,538
 transactions/s with a mean synchronization of 0.58 ms. At 1.6 ms per synchronization they
 would sustain 597.4, and the cell offered 80% of that. Every process kept its schedule
-within 3.3 to 8.5 ms. The reader p50 ratio of 1.028 is within the gate, and
-[roadmap](../../ROADMAP.md) item 448 follows it up with the other small costs that the
-gates accept.
+within 3.3 to 8.5 ms. The reader p50 ratio was 1.028.
 
 #### Rerun on atlas
 
@@ -357,42 +312,10 @@ insert, the admission checks of the group.
 
 #### Write-through fences
 
-A fence's leader now writes its prefix's records and terms through the `O_DIRECT` and
-`O_DSYNC` handles when they fit in preallocated space. These campaigns ran on `forge`,
-comparing release builds whose fences write and flush against builds whose fences write
-through. Each campaign had five blocks of four processes at 1.05M, in the order A, B, B,
-A, under the host's heavy-job lock with nothing else running (see
-[Run environment](#run-environment) for revisions and diskstat records).
-
-| Cell | Measurement | Flushing fences | Write-through fences | Paired ratio |
-|---|---|---:|---:|---:|
-| Spatial, four grouped writers | tx/s | 1,233 (1,157–3,754) | 2,614 (2,458–2,681) | 2.053 |
-| Spatial, four grouped writers | Fence time (ms) | 1.48–1.67 in six processes, 0.44–0.67 in four | 0.58–0.64 | 0.406 |
-| Full-text, four grouped writers | tx/s | 1,436 (1,162–3,098) | 1,471 (1,280–2,459) | 1.020 |
-| Full-text, four grouped writers | Fence time (ms) | 1.13–1.64 in nine processes, 0.54 in one | 1.10–1.48 in eight processes, 0.63 and 0.64 in two | 0.968 |
-| Spatial, serial literal inserts | p50 and p90 (ms) | 0.442, 1.125 | 0.437, 0.476 | 1.005, 0.996 |
-
-A flushing fence issued 1.00 to 1.14 device cache flushes per commit and a write-through
-fence 0.001 to 0.005, so the fence no longer flushes the device. The spatial cell shows
-the gain in the drive's slow state, where six flushing processes took 1.48 to 1.67 ms a
-fence and committed 1,157 to 1,287 transactions/s, and every write-through process took
-0.58 to 0.64 ms and committed 2,458 to 2,681. In the fast state four flushing processes
-took 0.44 to 0.67 ms a fence and committed 2,566 to 3,754 transactions/s. Three of them
-outran every write-through process, and their pairs have ratios of 0.69 to 0.73. These
-campaigns kept only each process's means, so they cannot show how long the drive stayed in
-each state. The reading that the data fit is that those flushing processes ran wholly in
-the drive's fast state, while the device time of 0.47 ms per write-through write is the
-mean of processes in which the drive spent part of the time in each state. The
-[fence probes](#fences-in-each-drive-state) measured both shapes with the drive in each
-state and found write-through fences faster in both. The fence histograms and device
-samples of the [annotation record runs](#written-through-annotation-records) show
-write-through processes that spend part of their time in each state. In the full-text cell
-the write-through fences of eight processes took 1.10 to 1.48 ms, with device writes of
-0.76 to 1.20 ms each, and the paired gain is 1.020. Serial commits take the ordinary path
-with both builds and kept their latency. Their p90 medians differ because one flushing
-process ran in the slow state, and the paired ratios compare neighbours. The peak resident memory medians were 192.8 and
-228.7 MiB with write-through fences and 199.1 and 238.5 MiB with flushing ones, so the
-records queued on the heap did not raise the peak.
+A fence's leader writes its prefix's records and terms through the `O_DIRECT` and
+`O_DSYNC` handles when they fit in preallocated space. Forge ran the
+campaign under its heavy-job lock with nothing else running. See
+[Run environment](#run-environment) for the revision and disk statistics.
 
 The gate campaign compared grouped and ordinary commits of the write-through fence build
 with the drive in its slow state, where an ordinary write-through commit synchronized in
@@ -423,49 +346,6 @@ spells lasted 5 to 14 seconds, often after an idle period but not always. Its th
 management counters stayed at zero. Write-through fences are faster in both states, so
 fences keep writing through.
 
-#### Written-through annotation records
-
-A fence's leader now writes its commits' messages and digests to `annotations.bin` through
-the `O_DIRECT` and `O_DSYNC` handle as well, instead of synchronizing the file with
-`fdatasync`. These campaigns ran on `forge`, comparing release builds whose fences
-synchronize the file against builds whose fences write the records through. The later
-commits of the item add one mutex acquisition and one atomic addition to each fence for
-the quota's count of preallocated zeros. Every commit carried a commit message. Each
-campaign had blocks of four processes at 1.05M, in the order A, B, B, A, under the host's
-heavy-job lock with nothing else running (see [Run environment](#run-environment) for
-revisions and diskstat records).
-
-| Cell | Measurement | Synchronized records | Written-through records | Paired ratio |
-|---|---|---:|---:|---:|
-| Spatial, four grouped writers | tx/s | 833 (613–857) | 1,735 (1,499–1,861) | 2.102 |
-| Spatial, four grouped writers | Fence time (ms) | 2.31–3.24 | 0.95–1.23 | 0.427 |
-| Full-text, four grouped writers | tx/s | 787 (622–860) | 1,772 (1,237–1,833) | 2.214 |
-| Full-text, four grouped writers | Fence time (ms) | 2.28–3.16 | 0.95–1.53 | 0.407 |
-| Spatial, serial literal inserts | p50 and p90 (ms) | 1.855, 4.691 | 0.692, 0.737 | 0.618, 0.627 |
-
-A fence that synchronized the records issued 0.50 to 0.53 device cache flushes per commit,
-one for each fence, and a fence that writes them through 0.001 to 0.005. The paired p50 and
-p90 latency ratios of the grouped writers are 0.480 and 0.478 on the spatial dataset and
-0.483 and 0.482 on the full-text dataset. The peak resident memory medians were 186.3 and
-219.4 MiB with written-through records and 193.9 and 230.4 MiB with synchronized ones.
-Serial commits take the ordinary path, which now writes its record through before the
-commit's log records instead of synchronizing the file. They issued 0.005 to 0.007 cache
-flushes per commit instead of 1.105 to 1.109, and their paired transactions/s ratio is
-1.669. Their peak resident memory medians were 127.7 MiB with written-through records and
-131.5 MiB with synchronized ones.
-
-The fence times of a process fall in two groups. Every process with written-through
-records had 17 to 57 percent of its fences under 0.5 ms and 42 to 80 percent between 1 and
-2.5 ms, with at most 9.1 percent between the two. These are the fence times of the
-[fence probes](#fences-in-each-drive-state) in the drive's fast and slow states. Samples of
-`/proc/diskstats` every 100 ms through the third and fourth blocks of the full-text cell
-show when the drive changed state. In three of the four sampled processes with
-written-through records, a write took 0.20 ms on the device for one spell of 5.6 to 5.8
-seconds that began within 6 seconds of the process's first commit, and about 1.5 ms for the
-rest of the process. The fourth had a spell of 1.8 seconds and spent a third of its samples
-between the two states. A process's mean fence time and device time per write therefore
-lie between the two states and match neither.
-
 #### Limits of these runs
 
 A block carries over its state. The drive's flush time lasts for minutes and
@@ -474,9 +354,7 @@ ordinary, grouped, grouped and ordinary cancels a linear drift but not what the 
 process wrote. The embedding cell has no reader gate, and its worker called a
 deterministic local provider.
 
-<a id="bounded-full-text-checkpoint-on-forge"></a>
-
-### Full-text checkpoint
+### Bounded full-text checkpoint on forge
 
 The full-text index checkpoints in the background. A checkpoint synchronizes only the
 files written since its last pass, from eight threads so that ext4 commits them together,
@@ -496,17 +374,14 @@ slower than 25 ms that starts within 1 s of the last.
 *Measured on Forge; each cell with two values gives the two processes of that setting
 (see [Run environment](#run-environment)).*
 
-A checkpoint that took the writer lock through a synchronization of every index file
-stalled writes for up to about 170 ms every 5.3 s. The reader p99 of the current
-checkpoint is 7.47 ms on average against 7.20 ms with the locked design, 3.8% higher over
-four processes each, within the spread of these runs. The eight synchronizing threads may
-compete with readers for the drive, and [roadmap](../../ROADMAP.md) item 170 follows it up.
+Reader p99 averaged 7.47 ms over four processes. The eight synchronizing
+threads may compete with readers for the drive.
 
 ### Reader tail of group commit
 
 Four writers and two readers ran against the 10.5M dataset, six rounds per setting. In the
 paced run both settings were held to 3,452 transactions/s, the most the ordinary writer
-reaches. The paced run is the X09 acceptance gate, and the unpaced run shows the read cost
+reaches. The paced run is the group commit acceptance test, and the unpaced run shows the read cost
 of the higher write rate that group commit allows.
 
 | Measure | Unpaced, ordinary | Unpaced, group commit | Ratio | Paced, ordinary | Paced, group commit | Ratio |
@@ -540,9 +415,7 @@ Readers keep their scheduled rate and see advancing snapshots throughout, so the
 show reads proceeding under write load rather than saturated query throughput. The
 100-quad runs at 1.05M last 41–67 ms and are short-burst observations.
 
-<a id="http-write-snapshot"></a>
-
-### Write throughput with one client
+### HTTP write snapshot
 
 One client sends requests to a server on one logical CPU, starting from a compacted
 1.05M store. Throughput counts effective changes, so it is not interchangeable with
@@ -585,8 +458,7 @@ writes per second against Oxigraph's 12 and 1,264) appear in
 Sparkles serves 4.2× QLever's reads at 1.05M and 2.6× at 10.5M. Oxigraph commits more
 writes at both sizes while it serves far fewer reads. At 10.5M no Oxigraph reader finished
 within 30 s. These Forge runs kept every request on the performance cores of the hybrid
-processor, which the placement below replaces, and [item 600](../../ROADMAP-DETAILS.md#performance-follow-ups) measures
-them again with it. On `atlas`, that placement committed 195 to 253 writes/s against 279
+processor. On `atlas`, that placement committed 195 to 253 writes/s against 279
 to 367 with `--request-cpus all`. A separate run with the durable-commit harness above,
 with 16 readers on the 10.5M store, completed 299 new-literal commits per second at a
 median of 3.2 ms.
@@ -605,12 +477,10 @@ them into the base index. The reads that visit index blocks in parallel merge th
 into the blocks it changes. At 10.5M the changed store takes 21.6 ms on `two-hop-count`,
 8.1 ms on `contains` and 9.2 ms on `regex-iri`, against 17.5, 7.0 and 8.3 ms on the loaded
 store in the full suite run. At 1.05M it takes 6.2 ms on `two-hop-count`, against
-Fluree's 7.8 ms on its changed store and Sparkles' 5.1 ms on the loaded store. Before these
-reads merged the delta, the changed stores took 8.2 and 35.8 ms on `two-hop-count` in the
-same session.
+Fluree's 7.8 ms on its changed store and Sparkles' 5.1 ms on the loaded store.
 
-In the full suite run on the changed stores, Sparkles was fastest on 27 of 28 queries at
-both sizes, with Fluree ahead on `two-hop-count` before the change above. QLever's
+In the separate full suite run on changed stores, Sparkles was fastest on 27 of
+28 queries at both sizes. Fluree led on `two-hop-count` in that run. QLever's
 changed-store `types-grouped` answer differs in value and is not ranked. Fluree's 10.5M run
 on its changed store failed the same way as its run on the loaded store, with
 `optional-chain` killed at the memory limit and `count-all` recorded as an error. That run
@@ -619,9 +489,7 @@ changed throughput from 239 to 217 q/s, against QLever's 85 q/s on its changed s
 *Measured on Forge; commit revisions, dates and the 1.05M and 10.5M changed-store suite
 records appear in [Run environment](#run-environment).*
 
-<a id="automatic-compaction-105m-triples"></a>
-
-### Automatic compaction
+### Automatic compaction, 1.05M triples
 
 This test sends 50,000 single-triple commits, 35,000 inserts and 15,000 deletes, to the
 1.05M store, each as its own HTTP request.
@@ -642,9 +510,7 @@ compaction does not slow the writes around it.
 *Measured on the development laptop with other builds running, at a load average of about
 38 on 16 cores, so the tails are noisy.*
 
-<a id="other-measurements"></a>
-
-### Validation on writes
+### Other measurements
 
 Write-time validation checks only the focus nodes a write can affect. On 1.05M quads,
 single-triple HTTP inserts take about the same time with validation off, in `warn` mode
@@ -658,8 +524,6 @@ incremental validation rather than a latency difference between modes.
 | SHACL, write of a person, 10,000-change delta | 9.28 ± 2.06 | 8.90 ± 2.55 | 11.02 ± 2.49 | 488 to 489 |
 | ShEx, plain write, no delta | 10.02 ± 2.25 | 10.63 ± 2.28 | 10.13 ± 2.26 | 1,091 to 1,432 |
 | ShEx, write of a person, 10,000-change delta | 8.33 ± 2.84 | 11.37 ± 1.77 | 10.23 ± 2.69 | 1,046 to 1,398 |
-
-<a id="spatial-index-commit-cost"></a>
 
 ### Spatial index commit cost
 
@@ -694,15 +558,12 @@ before the removal and tail-append repair; a run of the repaired code read the u
 | Clone and set one control key, 1,000,000 | 2.51 µs | 2.41 µs |
 | Clone and remove one control key, 1,000,000 | 1.90 µs | 2.36 µs |
 
-The [outcome of item 1152](../../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)
+The [storage study](../../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)
 gives the ratios of every case at three sizes, including the spatial tails, which take
 about half of `imbl`'s time. Worker, toolchain and run-record details appear in
-[Run environment](#run-environment), and item 1246 of the [roadmap](../../ROADMAP.md)
-times the slower cases on an Intel host.
+[Run environment](#run-environment).
 
-<a id="branches-and-merges-105m-triples"></a>
-
-### Branches and merges
+### Branches and merges, 10.5M triples
 
 A release build served the 10.5M data. Each figure is one request's `time_total`, except
 the queries, which are medians of 15 interleaved requests.
@@ -723,9 +584,7 @@ A new branch writes about 1.4 KB of files and takes about 70 KB on disk once its
 log opens, because it shares its upstream's index files until it compacts. A query on the
 branch reads the same cached blocks as `main` and takes as long.
 
-<a id="point-in-time-reads-105m-triples"></a>
-
-### Point-in-time reads
+### Point-in-time reads, 1.05M triples
 
 A 1,000,000-triple base takes 50,000 single-quad commits in one generation, with history
 retention covering every commit. Request times exclude process startup, and repeated rows
@@ -766,9 +625,7 @@ approximate.*
 Grouping costs about 1.2 µs per change on top of the diff, and it grows with the changes
 rather than with the dataset.
 
-<a id="backup-repositories-105m-triples"></a>
-
-### Backup repositories
+### Backup repositories, 10.5M triples
 
 `mise run bench:backup` ran against the 10.5M database (299.8 MB) with a warm page cache
 and an `fs` repository on the same ext4 file system. Each figure is the median and range
@@ -787,11 +644,10 @@ databases larger than memory were not measured.
 
 ### Incremental views
 
-`crates/sparkles-incremental/tests/incr_bench.rs` measures Phase 1 of
-[F13](../../specs/F13-incremental-views-and-provenance.md) on synthetic data in which each
+The [incremental view tests](../../specs/F13-incremental-views-and-provenance.md) use synthetic data in which each
 person belongs to a team, has an age and knows two other people, and half the teams have a
 label. The runs used a quiet release build on Atlas. The SNB, BSBM and fan-out benchmarks
-of the spec's §11 are not built, and item 225 tracks them.
+in the specification fall outside this study.
 
 Each row below defines one view over an in-memory store, then makes 200 commits of one or
 two quads each and times the round that brings the view up to date. A round includes
@@ -828,10 +684,10 @@ commits from one writer, using the default store options. Each figure is the med
 | Nothing subscribed | 0.321–0.335 | 0.472–0.504 |
 | One live query subscribed | 0.345–0.346 | 0.511–0.548 |
 
-With nothing subscribed, a commit only checks an atomic counter, and its time matches a
-build without views, which measured 0.329–0.336 ms. While a view or live query is
+With no subscription, a commit checks only an atomic counter. While a view
+or live query is
 subscribed, each commit also copies its changes into the ring that passes read, which
-adds about 4%. Item 226 tracks measuring it on forge and reducing it.
+adds about 4%.
 
 With 0, 10 and 100 views defined and a worker thread keeping them current, 2,000 commits
 gave the following times. Each view had its own circuit.
@@ -845,10 +701,10 @@ gave the following times. Each view had its own circuit.
 The writer does not wait for passes, so the commit time does not grow with the number of
 views. The run with no views came first and paid for a cold page cache. With 100 views, the
 single worker thread falls behind the writer and needs 5.4 seconds after the last commit to
-catch up. Item 223 tracks passes on several threads.
+catch up.
 
 On a dataset with RDFS on read or materialized inferences, a view evaluates its whole query
-again with them, and item 221 tracks maintaining it incrementally. The test
+again with them. The test
 `inferred_pass_against_query` in the same file adds a small schema to the data and, for the
 materialized case, an inferred `rdf:type` per person. It then makes 100 commits that touch
 each view and 100 that do not, and compares the round after a touching commit with a
@@ -875,27 +731,10 @@ the inferred graph and skipped the other 166. Its 95th percentile round took 3.8
 200,000 people and 12.6 ms at 1,000,000 people, against one-off queries of 3.8 ms and
 12.5 ms.
 
-The persistent commit-path comparison remains inconclusive. It used the same forge host,
-after SSD trimming, with matched release compilers and three A,B,B,A groups. Each process
-made three rounds of 3,000 two-quad commits without a subscription, then three with a live
-query subscribed. The medians of the unsubscribed rounds ranged from 0.272 to 1.611 ms
-on the reference build and from 0.274 to 1.604 ms on the build with inferred views. The
-ratio of group medians changed from 3.40 to 0.30 and 0.18 across the three groups, so the
-run does not isolate a cost of the inference change. Item 265 tracks profiling this
-latency variation and obtaining a stable comparison.
-
-Syscall tracing of four more processes in A,B,B,A order, after SSD trimming on forge,
-located the large variation inside writes to the WAL and delta vocabulary. Blocks of
-3,000 aligned writes had median syscall times between about 0.24 and 1.55 ms. Both
-builds switched between faster and slower writes within a process. Tracing changes the
-timings, so these figures diagnose where the variation occurs rather than measure the
-inference change's cost. Item 265 requires a comparison with matched durable-write
-latency before attributing a difference to the engine.
-
 #### Provenance annotations
 
 The provenance annotations of
-[F13 §5](../../specs/F13-incremental-views-and-provenance.md#provenance-annotations) were
+[the incremental view specification](../../specs/F13-incremental-views-and-provenance.md#provenance-annotations) were
 measured with the same views and commit mix at 200,000 people, on an ephemeral Namespace
 instance with nothing else running. Each figure is the median of three runs (see
 [Run environment](#run-environment) for the checksums and run record).
@@ -939,27 +778,15 @@ again.
 An annotated build matches its patterns with index probes, since the query engine does
 not report the quads behind a row. It takes 1.3 to 10 times as long as a plain build, and
 240 times as long for the three-pattern join of `colleagues-known`, where the plain build
-uses the engine's joins. Item 531 tracks faster annotated builds. The annotated passes
+uses the engine's joins. The annotated passes
 of `colleagues-known` are 9 times faster than its plain passes, because the annotated
 path reads the pattern with the fewest estimated quads next while the plain path reads the
-one with most bound positions. Item 530 tracks the same order for plain passes.
-
-Views without annotations kept their cost within the noise of this host, except
-possibly for one view. In three alternating runs of `pass_against_recompute`, the pass
-medians of `team-ages`, `labelled` and `teams` were within 0.001 ms. Those of
-`colleagues-known` ranged from 0.109 to 0.124 ms on the baseline and from 0.119 to
-0.124 ms on the candidate. `team-sizes` measured 0.008 ms in two of the baseline's runs
-and 0.010 ms in two of the candidate's. That is a difference of 2 µs in a path whose
-plain operators did not change, and item 529 tracks checking it on forge. A query screen
-on Namespace with 8 rounds compared the server of the baseline with the pre-fix build
-(the commits after it change only incremental circuits). It gave a geometric mean of
-0.987, with no query slower by 10% or more. `types-grouped` measured 6.4% slower at
-0.017 ms and `order-by-full` 2.0% slower, and item 529 covers both.
+one with most bound positions.
 
 #### Property path views
 
 `path_pass_against_recompute` in `crates/sparkles-incremental/tests/incr_bench.rs` measures the
-property paths of [F13 §4.3](../../specs/F13-incremental-views-and-provenance.md#fixed-point-operator).
+property paths of [the incremental view specification](../../specs/F13-incremental-views-and-provenance.md#fixed-point-operator).
 It adds a tree of units with a fan-out of 4 over a tenth of the people, with each person
 in one unit, to the data of the other tests. `reach-one` is `:p0 :knows+ ?q`, which
 reaches nearly every person, `unit-ancestors` is `?u :partOf+ ?a` over the whole tree,
@@ -967,40 +794,25 @@ reaches nearly every person, `unit-ancestors` is `?u :partOf+ ?a` over the whole
 through a join with `:partOf+`. Each view then takes 200 commits that cycle through five
 kinds: a `knows` edge to a new person, the removal of a `knows` edge, a unit moved under
 another unit, a new unit with a member, and an unrelated quad. Two commits in five
-therefore change a view's path, and the median pass of a recomputed view mostly measures
-the commits it skips.
+therefore change a view's path.
 
-The runs used one Namespace instance at 200,000 people, with each process pinned to 6
-CPUs. The baseline treats paths with `+` and `*` as `recompute` nodes, and the candidate
-maintains them with the fixed-point operator. Each figure is the median over five
-processes of each build, which ran in alternating order, and every view's rows matched its
-query evaluated again.
+One Namespace instance ran the fixed-point operator on 200,000 people with
+6 CPUs pinned per process. Each figure is the median over five processes.
+Each view's rows matched its query evaluated again.
 
-| View | Query ms | Recompute pass p95 ms | Maintained pass median ms | Maintained pass p95 ms | Build ms, recompute then maintained | State MiB, recompute then maintained |
-|---|--:|--:|--:|--:|--:|--:|
-| `reach-one` | 16.0 | 59.6 | 0.002 | 0.027 | 53 then 176 | 18.3 then 17.9 |
-| `unit-ancestors` | 43.4 | 73.2 | 0.002 | 0.067 | 68 then 16 | 14.4 then 16.0 |
-| `under-root` | 0.70 | 2.30 | 0.006 | 0.023 | 2.9 then 7.7 | 1.8 then 2.0 |
-| `people-under` | 61.4 | 82.2 | 0.026 | 0.235 | 664 then 523 | 16.3 then 17.8 |
+| View | Query ms | Maintained pass median ms | Maintained pass p95 ms | Build ms | State MiB |
+|---|--:|--:|--:|--:|--:|
+| `reach-one` | 16.0 | 0.002 | 0.027 | 176 | 17.9 |
+| `unit-ancestors` | 43.4 | 0.002 | 0.067 | 16 | 16.0 |
+| `under-root` | 0.70 | 0.006 | 0.023 | 7.7 | 2.0 |
+| `people-under` | 61.4 | 0.026 | 0.235 | 523 | 17.8 |
 
-A pass that changes a path costs 0.02 to 0.24 ms where evaluating the query again costs
-2.3 to 82 ms, between 100 and 2,200 times less. A deleted `knows` edge inside the large
-component of `reach-one` keeps every person that another path still reaches, so its pass
-checks only the walks recorded through the edge. The maintained state is up to 11% larger,
-since the operator keeps each reachable pair with its record, about 40 bytes, beside the
-rows that a recomputed view also keeps. This memory buys passes that follow only the
-walks a change reaches.
+The operator keeps each reachable pair and its record, about 40 bytes,
+alongside the output rows. Deleting a `knows` edge inside the large component
+of `reach-one` checks only walks through that edge. People still reachable by
+another path remain in the view. The build records a derivation per reachable node.
 
-The maintained build of `reach-one` takes 3.3 times as long as the recomputed one, and that
-of `under-root` 2.6 times, because the operator records a derivation for each reachable
-node where the query engine only walks. Builds of the other two views are faster, since
-the recomputed build of `unit-ancestors` evaluates the path from every node. Item
-548 tracks faster builds of the operator. The five plain views of
-`pass_against_recompute` kept their pass medians and p95 within the range of the five
-processes, and no metric of the other tests moved by more than the spread of the runs.
-
-The run record holds the raw output of every process, the comparison of the two builds
-and the commands (see [Run environment](#run-environment)), along with three runs of the
+[Run environment](#run-environment) links the commands and raw output, including three runs of the
 overdeletion experiment that
 [PERFORMANCE-EXPERIMENTS.md](../../PERFORMANCE-EXPERIMENTS.md#incremental-views) records.
 
@@ -1008,7 +820,7 @@ overdeletion experiment that
 
 The ignored test `aggregate_pass_against_recompute` of
 `crates/sparkles-incremental/tests/incr_bench.rs` measures the operators of
-[F13 §4.2](../../specs/F13-incremental-views-and-provenance.md#aggregates-and-correlated-exists)
+[the incremental view specification](../../specs/F13-incremental-views-and-provenance.md#aggregates-and-correlated-exists)
 on the people data of the other view tests, with the same 200 commits of one or two quads
 each and the same columns. Every team has at most one label, so the `GROUP_CONCAT` and
 `SAMPLE` of `team-labels` have one answer per snapshot and the maintained rows are
@@ -1038,27 +850,16 @@ the 200,000 rows, and the view's build pays the same once. A commit that touches
 `knows` pattern evaluates the condition for the rows of one person again, which is the
 2.5 ms median. A commit that inserts an age touches the condition's `?q :age ?b` pattern,
 which names no outer variable, so the view evaluates the condition for every row again,
-which is the 19.4 s p95 and about what the query costs. Before item 418 this condition
-was a `recompute` node that evaluated the whole query at every touching commit, so the
-view now pays that cost at a quarter of the commits of this mix instead of all of them,
-and item 906 scopes such a change through the condition's joins.
-
-The writes screen of `scripts/nsc-writes.sh` with `--views async:4`, four table views over
-the writers' predicate, ran three rounds of `serial-literal`, `writers` and `mixed` on a
-Namespace instance for the build before item 418 and the build with it. The medians were
-0.85, 1.23 and 0.94 of the base's transactions per second, with every range overlapping,
-and item 907 pins them on the batch screen and forge.
+which accounts for the 19.4 s p95. Running the query directly costs about the same.
 
 ### Ordered windows in views
 
 The ignored test `window_against_recompute` of `crates/sparkles-incremental/tests/incr_bench.rs`
 measures the ordered windows of
-[F13 §4.4](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) on the
+[the incremental view specification](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) on the
 people data of the other view tests. Its 400 commits are small. Half of them remove the
 age of the oldest person, so the window loses its first row and the reserve runs out, a
-quarter change one person's age and a quarter add a member with an age. Before item 419
-each such view was a `recompute` node that evaluated the query at every commit that
-touched it, so the query time is what each commit cost then. `oldest` and
+quarter change one person’s age and a quarter add a member with an age. `oldest` and
 `oldest-page-5` order the ages with the person as a tie-breaker, the second at offset 40,
 and `largest-teams` orders the team sizes of a grouped count.
 
@@ -1081,8 +882,7 @@ refills it. By the benchmark's schedule of commits that is the 201st commit, and
 deletions after it fit the new reserve, so one of the 400 commits should refill. The run
 recorded the slowest pass and not a count of refills. The engine answers
 the query itself from a bounded top-k in about 2 ms, and a refill that read the engine's
-answer instead would cost that, which roadmap item 1294 takes up for inputs whose
-evaluation gives the same ids as the circuit.
+answer instead would cost about as much when both evaluations produce the same IDs.
 
 ### Incremental view gate baseline
 
@@ -1109,7 +909,7 @@ about one evaluation of each query, and a commit outside a view's footprint cost
 
 The commit timings are not a useful gate on forge. A commit's median latency was either
 about 0.25 ms or about 1.6 ms, and which one a test got changed between processes and
-between tests of one process, as item 265 found for the commit path. Four of the five
+between tests of one process. Four of the five
 processes ran most commit tests at the slower latency, so the median of the 0-view commit
 test is 1.60 ms with a range of 0.28 to 1.70 ms. Because a flagged metric needs the
 candidate's whole range on the losing side, these wide ranges flag only a slowdown that
@@ -1123,18 +923,20 @@ retained in [Run environment](#run-environment).
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
 | 5,000-commit churn, mixed load and changed-store queries | `forge` | Sparkles `98f1728d` and `b62d3722` (2026-11-02); peer cells 2026-10-18 to 2026-10-19; full changed-store suite `6699f27d` (2026-10-23) | [2026-11-02-competitive-writes-forge](runs/2026-11-02-competitive-writes-forge/README.md), [1.05M updates](../2026-10-23-synthetic-updates-1.05m-forge.json), [10.5M updates](../2026-10-23-synthetic-updates-10.5m-forge.json) |
-| Unified WAL serial latency (1.05M) | `forge` | Pre-merge `3ba8f6d6` vs. post-merge `a599af6a`, 2026-11-28 | [README.md](runs/2026-11-28-unified-wal-forge/README.md), [record.json](runs/2026-11-28-unified-wal-forge/record.json) |
 | Focused durable write assessment | `forge` | Pre-item-501/502 build, 2026-10-25 | [2026-10-25-durable-write-assessment-forge.json](../2026-10-25-durable-write-assessment-forge.json) |
 | Concurrent durable commits (group commit) | `forge` (6 server CPUs, 4 client CPUs) | Sparkles `758a6a25`, 2026-10-17 | Inline A/B output |
 | Indexed group-commit gates and reruns | `forge` and `atlas` (Intel Core i5-13500, SK hynix drive, LUKS/LVM/ext4) | Initial `5b40d0ec` (2026-10-23), mixed checkpoint (2026-10-24), reruns `a202e8f2` (2026-10-31) | [forge rerun](runs/2026-10-31-indexed-group-commit-forge/README.md), [atlas rerun](runs/2026-10-31-indexed-group-commit-atlas/README.md) |
-| Write-through fences and drive-state probes | `forge` (heavy-job lock) | Flushing `8127961f` vs. write-through `3da475a9` (2026-10-31); fence probes (2026-11-01) | [write-through fences](runs/2026-10-31-write-through-fences-forge/README.md), [fence probes](runs/2026-11-01-fence-probe-forge/README.md) |
-| Written-through annotation records | `forge` (heavy-job lock) | Synced `4bd70845` vs. write-through `4082759b`, 2026-11-01 | [2026-11-01-annotated-fences-forge](runs/2026-11-01-annotated-fences-forge/README.md) |
+| Write-through fences and drive-state probes | `forge` (heavy-job lock) | Write-through `3da475a9` (2026-10-31); fence probes (2026-11-01) | [write-through fences](runs/2026-10-31-write-through-fences-forge/README.md), [fence probes](runs/2026-11-01-fence-probe-forge/README.md) |
 | Reader tail of group commit (10.5M) | `forge` | 2026-10-16 | Inline A/B output |
 | Hybrid CPU placement under mixed load | `atlas` (Intel Core i5-13500) | 2026-11-02 | [changed-reads-and-placement](runs/2026-11-02-changed-reads-and-placement-atlas/README.md), [hybrid-mixed](runs/2026-11-02-hybrid-mixed-atlas/README.md) |
 | Persistent collections microbenchmarks (`PMap` / `AppendVec` vs. `imbl` 7.0.2) | Boat worker `bx_4xarzecx` (1 pinned core) | Unhashed working tree and repaired `6e6405bf`; Rust 1.99.1, `mbx 1.29.1`, release + thin LTO, 2026-11-27 | [2026-11-27-persistent-collections-boat](runs/2026-11-27-persistent-collections-boat/README.md) |
-| Incremental views Phase 1 and inferred views | `atlas` (Intel Core i5-13500, 20 threads) and `forge` (Intel Core i5-13500, Nix dev shell, CPUs 0–11) | Release builds | `crates/sparkles-incremental/tests/incr_bench.rs` |
-| Provenance annotations (200k people) | Ephemeral Namespace instance (8 AMD EPYC vCPUs) | Candidate and query-screen build `5368bd97`, 2026-11-01 | [2026-11-01-provenance-annotations-nsc](runs/2026-11-01-provenance-annotations-nsc/README.md) |
-| Property path views (200k people) | Namespace instance (8 vCPU, 6 CPUs pinned) | Baseline `0dc27215` vs. fixed-point candidate, 2026-11-01 | [2026-11-01-property-paths-nsc](runs/2026-11-01-property-paths-nsc/README.md) |
+| Incremental and inferred views | `atlas` (Intel Core i5-13500, 20 threads) and `forge` (Intel Core i5-13500, Nix dev shell, CPUs 0–11) | Release builds | `crates/sparkles-incremental/tests/incr_bench.rs` |
+| Provenance annotations (200k people) | Ephemeral Namespace instance (8 AMD EPYC vCPUs) | Sparkles `5368bd97`, 2026-11-01 | [2026-11-01-provenance-annotations-nsc](runs/2026-11-01-provenance-annotations-nsc/README.md) |
+| Property path views (200k people) | Namespace instance (8 vCPU, 6 CPUs pinned) | Fixed-point operator, 2026-11-01 | [2026-11-01-property-paths-nsc](runs/2026-11-01-property-paths-nsc/README.md) |
 | Aggregates and correlated `EXISTS` in views | `stanley` (Intel Core Ultra X7 358H, 16 threads, `RAYON_NUM_THREADS=12`) | Sparkles `1f051759` | `aggregate_pass_against_recompute-stanley-1f051759.log` |
 | Ordered windows in views (200k people) | `wally` (Intel Core i7-12800H, 20 threads) | Sparkles `1396fa6c`, 2026-11-21 | [2026-11-21-ordered-windows-wally](runs/2026-11-21-ordered-windows-wally/README.md) |
 | Incremental view gate baseline | `forge` (12 Rayon threads) | Sparkles `64391e7f` (engine `04d49b57`), 2026-11-01 | [record.json](runs/2026-11-01-incr-gate-forge-64391e7f/record.json), [run.sh.txt](runs/2026-11-01-incr-gate-forge-64391e7f/run.sh.txt) |
+
+<!-- Immutable run records link to these historical fragments. -->
+
+Archived analysis · <a id="serial-latency-of-the-unified-wal-path"></a>[Serial write latency](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)

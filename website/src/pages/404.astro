@@ -12,7 +12,7 @@ const homeHref = withBase("/", import.meta.env.BASE_URL);
 
 <BaseLayout title="Page not found" description="The page you're looking for doesn't exist." noindex>
   <div class="flex flex-col min-h-screen">
-    <Header />
+    <Header showSidebar={false} />
     <main id="main-content" tabindex="-1" class="flex-1 mx-auto max-w-2xl w-full px-6 py-24 text-center">
       <p class="text-sm font-medium text-muted-foreground">404</p>
       <h1
@@ -23,6 +23,10 @@ const homeHref = withBase("/", import.meta.env.BASE_URL);
       </h1>
       <p class="mt-2 text-[1.0625rem] text-muted-foreground leading-relaxed">
         The page you're looking for doesn't exist or has moved.
+      </p>
+      <p class="mt-4">
+        <a class="underline" href={withBase("/getting-started/", import.meta.env.BASE_URL)}>Get started</a>
+        or try the <a class="underline" href={withBase("/examples/museum/", import.meta.env.BASE_URL)}>museum tutorial</a>.
       </p>
       <a
         href={homeHref}

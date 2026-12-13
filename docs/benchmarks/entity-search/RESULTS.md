@@ -4,10 +4,7 @@ description: Published ontology entity search results for typeahead latency, ind
 
 # Ontology entity search results
 
-This report is a manual import of the retained run record. Read the
-[methodology](README.md) with each result.
-
-<a id="typeahead-latency"></a>
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Run environment](#run-environment)
 
 ## Typeahead latency
 
@@ -34,13 +31,6 @@ many words within their edits. ChEBI lite's maximum is one of five rounds of
 characters take no typo and answered within 1 ms at the 99th percentile on both
 ontologies.
 
-An earlier run taken before the review fixes that bound the ranker's candidates and check
-SKOS-XL forms' graphs gave 8.42 ms and 4.94 ms at the 99th percentile, so the fixes left
-the latency unchanged within the run-to-run spread (see
-[Run environment](#run-environment) for revisions and records).
-
-<a id="index-build-and-memory"></a>
-
 ## Index build and memory
 
 | Ontology | Quads | Entities | Indexed values | Words | Build | Estimate | Resident growth |
@@ -54,9 +44,7 @@ also holds the allocator's slack. Each branch that is searched holds its own ind
 dataset with several searched branches of the same ontology holds that much memory per
 branch.
 
-<a id="maintenance"></a>
-
-## Maintenance across commits
+## Maintenance
 
 Fifty commits on each ontology were applied to the index by the search after each one,
 with no full build after the first. The search after a commit took 1.10 ms at the
@@ -69,4 +57,3 @@ search.
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
 | Typeahead latency, index build and commit maintenance | `atlas` (Intel Core i5-13500, 20 logical CPUs, 15 GiB RAM, quiet) | Sparkles `e3056dda`, 2026-11-03 | [2026-11-03-chebi-go-atlas-e3056dda](runs/2026-11-03-chebi-go-atlas-e3056dda/record.json) |
-| Pre-review baseline (before candidate bound and SKOS-XL graph checks) | `atlas` (Intel Core i5-13500, 20 logical CPUs, 15 GiB RAM, quiet) | Sparkles `d48c4d74`, 2026-11-03 | [2026-11-03-chebi-go-atlas-d48c4d74](runs/2026-11-03-chebi-go-atlas-d48c4d74/record.json) |

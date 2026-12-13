@@ -21,7 +21,7 @@ fallback status for each edit before timing. Use matched compiler and release
 profiles and record thread count, rule expansion, resource limits, assertion scope
 and default or EL-only mode. Record whether each arm starts a fresh process or
 uses an already-open store. See the [incremental DL results](RESULTS.md#incremental-native-dl-classification)
-and the [EL index and assertion edit results](RESULTS.md#incremental-el-index-and-assertion-edits-item-1365).
+and the [EL comparison with ELK](RESULTS.md#incremental-classification-against-elk).
 
 The [kept assertion comparison](RESULTS.md#kept-classification-with-assertions)
 measures reuse when assertions change. The [restart comparison](RESULTS.md#kept-classification-reload-after-a-restart)
@@ -62,23 +62,6 @@ The EL benchmark inputs are functional-style files that `el_classify --ofn-out` 
 release's RDF/XML file, with the annotation assertions left out. The classifier ignores
 annotations, so both reasoners read the same logical axioms from a smaller file. The
 records give each file's SHA-256.
-
-The [universal holder census](RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
-counts processed holder keys on ordinary successor edges in the disjunctive
-classifier. It uses only ORE 2015 DL development files. A separate series runs
-fresh release processes in interleaved orders and compares their classification
-time, taxonomy hashes, completion status and work counters.
-
-The [counting data-attempt comparison](RESULTS.md#data-attempts-in-counting-classification)
-runs release `el_classify` binaries on a Boat worker across the ORE 2015 DL
-development files and the Kepler16b probes. Named comparisons interleave base and
-candidate arms per input and mode (`nocount`, `count`, `nocount-rooted` and
-`count-rooted`) on one thread with three classifications per process. Whole-corpus
-parity sweeps interleave the same builds on four threads with one classification per
-process across all 206 parsable development files. HermiT 1.4.5.519 checks
-consistency, unsatisfiable classes and named-class subsumptions on every newly
-complete answer. Boat timings are approximate development measurements rather than
-benchmark-host numbers.
 
 An end-to-end time is the wall time of one `sparkles ontology classify FILE --format ofn`
 process from its start to its exit, with the taxonomy written to a file, and its peak

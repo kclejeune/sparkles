@@ -4,8 +4,7 @@ description: Published spatial query and GeoSPARQL compliance results for Sparkl
 
 # Spatial queries results
 
-This is a [manual report](../README.md#evidence-and-generated-reports). Read the
-[reference setup and answer rules](../reference/README.md) with each result.
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
 ## Spatial queries
 

@@ -11,11 +11,11 @@ import { markdownToHtml } from "satteri";
 import { benchmarkTables, isBenchmarkResultFile } from "../src/lib/docs-markdown.ts";
 import { DOCS_DIR, docsSite } from "../src/lib/docs-source.ts";
 
-function renderWithFile(markdown: string, relDocPath: string, minRows = 4): string {
+function renderWithFile(markdown: string, relDocPath: string, minRows?: number): string {
   const fileURL = pathToFileURL(path.join(DOCS_DIR, relDocPath));
   const result: unknown = markdownToHtml(markdown, {
     fileURL,
-    hastPlugins: [tableScroll(), benchmarkTables({ minRows })],
+    hastPlugins: [tableScroll(), benchmarkTables(minRows ? { minRows } : {})],
   } as never);
   return typeof result === "string" ? result : (result as { html: string }).html;
 }
@@ -54,17 +54,33 @@ describe("benchmarkTables HAST plugin", () => {
     assert.equal(isBenchmarkResultFile(path.join(DOCS_DIR, "COMPARISON.md")), false);
   });
 
-  test("collapses tables with >= 4 data rows on benchmark pages while keeping nb-table-scroll", () => {
-    const html = renderWithFile(fiveRowTable, "benchmarks/synthetic/README.md");
+  test("keeps microseconds distinct from seconds in collapsed tables", () => {
+    for (const unit of ["µs", "μs", "us"]) {
+      const table = fiveRowTable.replaceAll("(ms)", "(95% CI, " + unit + ")");
+      const html = renderWithFile("## Timing\n\n" + table, "benchmarks/watdiv/README.md", 5);
+      assert.ok(html.includes("Timing (%, " + unit + ") — 5 rows"));
+    }
+  });
+
+  test("names disclosures by heading and units while keeping nb-table-scroll", () => {
+    const html = renderWithFile("## Latency by query\n\n" + fiveRowTable, "benchmarks/synthetic/README.md", 5);
     assert.match(html, /<details class="sp-table-disclosure" data-sp-table-rows="5">/);
     assert.match(html, /<summary class="sp-table-disclosure-summary">/);
-    assert.match(html, /detailed results table — 5 rows/);
+    assert.match(html, /Latency by query \(ms\) — 5 rows/);
     assert.match(html, /3 columns/);
     assert.match(html, /<div class="nb-table-scroll" tabindex="0" role="region"/);
     assert.match(html, /<table>/);
   });
 
-  test("keeps compact tables (< 4 data rows) expanded on benchmark pages", () => {
+  test("distinguishes adjacent tables and resets numbering at a new heading", () => {
+    const source = ["## Latency", fiveRowTable, fiveRowTable, "### Memory", fiveRowTable].join("\n\n");
+    const html = renderWithFile(source, "benchmarks/watdiv/README.md", 5);
+    assert.match(html, /Latency \(ms\) · table 2/);
+    assert.match(html, /Memory \(ms\) — 5 rows/);
+  });
+
+  test("keeps compact decision tables expanded on benchmark pages", () => {
+    assert.doesNotMatch(renderWithFile(fiveRowTable, "benchmarks/watdiv/README.md"), /sp-table-disclosure/);
     const html = renderWithFile(threeRowTable, "benchmarks/synthetic/README.md");
     assert.doesNotMatch(html, /sp-table-disclosure/);
     assert.match(html, /<div class="nb-table-scroll"/);
@@ -72,7 +88,7 @@ describe("benchmarkTables HAST plugin", () => {
 
   test("leaves large tables untouched on non-benchmark pages and benchmark index/reference pages", () => {
     for (const doc of ["FEATURES.md", "CAPABILITIES.md", "COMPARISON.md", "BENCHMARKING.md", "benchmarks/README.md", "benchmarks/reference/README.md"]) {
-      const html = renderWithFile(fiveRowTable, doc);
+      const html = renderWithFile(fiveRowTable, doc, 4);
       assert.doesNotMatch(html, /sp-table-disclosure/, `${doc} should not collapse tables`);
       assert.match(html, /<div class="nb-table-scroll"/);
     }

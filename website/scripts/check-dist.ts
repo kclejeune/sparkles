@@ -27,8 +27,8 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
 import { visit } from "unist-util-visit";
-import { DOC_PAGES, PUBLIC_ASSET_DIRS, routeOf } from "../src/lib/docs-manifest.ts";
-import { DOC_ASSETS_PREFIX, SITE } from "../src/lib/docs-source.ts";
+import { DOC_PAGES, MUSEUM_ID, MUSEUM_TASKS, PUBLIC_ASSET_DIRS, routeOf } from "../src/lib/docs-manifest.ts";
+import { DOC_ASSETS_PREFIX, GITHUB_BRANCH, GITHUB_REPO, SITE } from "../src/lib/docs-source.ts";
 
 const websiteDir = fileURLToPath(new URL("../", import.meta.url));
 const dist = path.resolve(process.argv[2] ?? path.join(websiteDir, "dist"));
@@ -207,6 +207,31 @@ for (const p of DOC_PAGES) {
   const title = /^title:\s*"?(.*?)"?\s*$/m.exec(markdown)?.[1];
   if (!title) fail(`${route}index.md`, "has no title");
   else if (!llmsFull.includes(`# ${title}\n`)) fail("/llms-full.txt", `lacks the page ${route} (${title})`);
+  const htmlFile = path.join(dist, route, "index.html");
+  if (!fs.existsSync(htmlFile)) continue;
+  const html = fs.readFileSync(htmlFile, "utf8");
+  if (!html.includes(`type="text/markdown" href="${SITE}${route}index.md"`)) {
+    fail(route, "missing alternate Markdown link");
+  }
+  if (p.sources.length === 2) {
+    for (const source of p.sources) {
+      const edit = `${GITHUB_REPO}/edit/${GITHUB_BRANCH}/docs/${source}`;
+      if (!html.includes(`href="${edit}"`)) fail(route, `missing edit link for ${source}`);
+    }
+  }
+  if (p.id === MUSEUM_ID) {
+    if (!html.includes(`property="og:image:alt" content="Sparkles · ${title}"`)) {
+      fail(route, "missing museum-specific social card description");
+    }
+    for (const { anchor } of MUSEUM_TASKS) {
+      const url = `${SITE}${route}#${anchor}`;
+      if (!markdown.includes(url) || !llmsFull.includes(url)) fail(route, `missing exported task ${url}`);
+    }
+    for (const file of ["collection.ttl", "register.json", "vale.rq", "identity.ru", "shapes.ttl", "correction.json"]) {
+      const link = `${GITHUB_REPO}/blob/${GITHUB_BRANCH}/docs/examples/museum/${file}`;
+      if (![html, markdown, llmsFull].every((body) => body.includes(link))) fail(route, `missing fixture ${link}`);
+    }
+  }
   checkDiagrams(route, markdown);
 }
 
@@ -223,13 +248,15 @@ function checkDiagrams(route: string, markdown: string): void {
   if (/language-mermaid|data-language="mermaid"/.test(html)) {
     fail(route, "renders a ```mermaid fence as a code block instead of a diagram");
   }
+  const captions = html.match(/<figcaption class="mermaid-caption"/g)?.length ?? 0;
+  if (captions !== diagrams) fail(route, `expected an accessible caption for each of ${diagrams} diagrams`);
   if (diagrams !== fences) {
     fail(route, `has ${diagrams} Mermaid diagram(s) in HTML but ${fences} \`\`\`mermaid fence(s) in index.md`);
   }
 }
 
 for (const file of files) {
-  if (!/\.(html|md|txt|json|xml|js|css)$/.test(file)) continue;
+  if (!/\.(html|md|mdx|txt|json|xml|js|css)$/.test(file)) continue;
   if (fs.readFileSync(file, "utf8").includes("docs/plans/")) {
     fail(urlPathOf(file), "mentions docs/plans/, which holds private working notes");
   }

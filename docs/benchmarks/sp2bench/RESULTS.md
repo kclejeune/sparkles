@@ -4,14 +4,11 @@ description: Published Sparkles results on SP²Bench queries over generated bibl
 
 # SP²Bench results
 
-This report gives complete-response query measurements over the SP²Bench publication
-corpus. Read the [reference setup and answer rules](../reference/README.md) with each
-result. Each record retains its actual host, binary, query and timing settings.
+## SP2Bench
 
-<a id="sp2bench"></a>
-<a id="sp2bench-at-10m-triples"></a>
+[Manual report](../README.md#evidence-and-generated-reports) · [Methodology](README.md) · [Reference setup and answer checks](../reference/README.md)
 
-## Comparison summary
+### SP2Bench at 10M triples
 
 The Forge benchmark answers `q4` in 30.626 s and `q6` in 978.4 ms in the error-recovery
 build. Both complete answers match independent reconstruction from the source data.

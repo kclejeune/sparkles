@@ -82,7 +82,7 @@ quadratic space.
 
 On [OWL2Bench query 7](../benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench),
 both plans returned 1,685 rows. Peak resident memory fell from 2,323 to
-1,226 MiB. For [full materialization](../benchmarks/reasoning/RESULTS.md#owl2bench-and-closure-operators)
+1,226 MiB. For [full materialization](../benchmarks/reasoning/RESULTS.md#owl2bench)
 with five universities, joins exhausted the 14 GiB allowance. The operators
 derived 52,966,139 triples in under 45 seconds. LUBM has shorter transitive
 paths and showed little change.
@@ -191,7 +191,7 @@ An edit to the definition of `Vehicle` can affect deductions about
 definition can keep its deductions. The classifier tracks these dependencies
 between contexts and clears affected contexts for supported edits.
 
-In the [EL edit suite](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793),
+In the [EL edit suite](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk),
 all 600 edits and restores reused previous work. The median edit cleared one
 context. Edits affecting a large part of the hierarchy can cost much more.
 
@@ -230,6 +230,6 @@ revisions, thread counts and answer checks.
 | Workload | Measured result | Scope |
 |---|---|---|
 | [Horn classification with individuals](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) | One-thread geometric means were 9.61 ms for Sparkles, 119.5 ms for Konclude and 390.6 ms for HermiT. | All three completed these 44 files. Konclude's time includes writing the hierarchy. Three further files lacked a completed HermiT result. |
-| [EL classification](../benchmarks/el-classification/RESULTS.md#against-elk) | On eight threads, Gene Ontology took 77 ms with Sparkles and 579 ms with ELK. ChEBI lite took 393 and 2,591 ms. | Both timers exclude parsing. The taxonomies agreed. [Incremental edits](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793) favor ELK on some large removals. |
+| [EL classification](../benchmarks/el-classification/RESULTS.md#against-elk) | On eight threads, Gene Ontology took 77 ms with Sparkles and 579 ms with ELK. ChEBI lite took 393 and 2,591 ms. | Both timers exclude parsing. The taxonomies agreed. [Incremental edits](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk) favor ELK on some large removals. |
 | [RL materialization](../benchmarks/reasoning/RESULTS.md#against-nemo) | LUBM with 100 universities took 32.8 s with Sparkles on one thread. Nemo took 304.3 s overall and 202.4 s for reasoning. | The derived graphs matched. Sparkles started from a loaded store and wrote the graph. Nemo read encoded triples and wrote its output. |
 | [Ontology release workflows](../benchmarks/el-classification/RESULTS.md#robot-workflows) | On Gene Ontology, Sparkles completed `reason` in 3.45 s and ROBOT took 14.04 s. | Both commands wrote equivalent ontologies. The comparison includes reading and writing the files. |

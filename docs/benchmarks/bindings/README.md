@@ -4,9 +4,17 @@ description: Methodology for benchmarking the Sparkles JVM, Python and Node.js l
 
 # Language bindings
 
-The JVM, Python and Node.js comparisons use each language library API. Per-call controls and focused validation checks remain separate from the full query suite and use their stated dependency versions.
+The main Atlas runs for JVM, Python and Node.js each load 105,302 synthetic triples for
+10,000 people. The timer covers each library call through consumption of every
+row and term. After one warm-up, the harness takes five samples per case in each
+of two processes and reports the median of the process medians.
 
-The [results](RESULTS.md) are a
-[manual report](../README.md#evidence-and-generated-reports). Read them with the
-[run catalog](RUNS.json) and the [shared reference setup](../reference/README.md).
-Commands and output formats are in the [harness guide](../../BENCHMARKING.md).
+The published run covered 28 queries and five graph operations. The harness
+checked only the row count for `export-500k` and compared other answers by value.
+The [native Python study](RESULTS.md#python) used six processes with ten
+warm-ups and thirty samples each for the export and four small lookups.
+ A count of faster queries gives a tiny lookup the same vote as a
+large join. The geometric mean summarizes the size of the ratios. Individual
+API calls and HTTP requests have separate measurements.
+
+[Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../../scripts/bench-bindings/bench.py)

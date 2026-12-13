@@ -1,0 +1,24 @@
+{
+  "graph": "https://museum.example/plates",
+  "source": {"iri": "https://museum.example/register-1"},
+  "facts": [
+    {
+      "s": "<https://museum.example/p1>",
+      "p": "<https://museum.example/engraver>",
+      "o": "<https://museum.example/vale>",
+      "quote": "P1. West Pier. Engraved by Mira Vale."
+    },
+    {
+      "s": "<https://museum.example/p2>",
+      "p": "<https://museum.example/engraver>",
+      "o": "<https://museum.example/mv>",
+      "quote": "P2. Breakwater. Engraved by M. Vale."
+    },
+    {
+      "s": "<https://museum.example/p3>",
+      "p": "<https://museum.example/engraver>",
+      "o": "<https://museum.example/mv>",
+      "quote": "P3. Salt Marsh. Engraved by M. Vale."
+    }
+  ]
+}

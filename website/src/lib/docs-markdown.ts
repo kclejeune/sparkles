@@ -18,6 +18,8 @@ import type { AstroIntegration } from "astro";
 import type { HastPluginDefinition } from "@cloudflare/nimbus-docs/markdown";
 import { DOC_ASSETS_PREFIX, docsSite } from "./docs-source.ts";
 
+const TABLE_NUMBER = "sparkles:table-number";
+const TABLE_HEADING = "sparkles:table-heading";
 const TITLE_REMOVED = "sparkles:docs-title-removed";
 const NON_RESULT_BENCHMARK_PAGES = new Set([
   "benchmarks/methodology",
@@ -44,6 +46,23 @@ function findDirectChild(node: HastNode, tagName: string): HastNode | undefined 
   return (node.children ?? []).find((c) => c.type === "element" && c.tagName === tagName);
 }
 
+function textContent(node: HastNode): string {
+  if (node.type === "text") return node.value ?? "";
+  return (node.children ?? []).map(textContent).join("");
+}
+
+function tableSubject(table: HastNode, heading: string): string {
+  const head = findDirectChild(table, "thead") ?? table;
+  const labels = (findDirectChild(head, "tr")?.children ?? [])
+    .filter((cell) => cell.tagName === "th" || cell.tagName === "td")
+    .map((cell) => textContent(cell).trim());
+  const units = new Set(labels.flatMap((label) =>
+    label.match(/(?<![\p{L}\p{N}_])(?:ns|[µμu]s|ms|s|min|[KMGT]i?B|[a-z]+\/s)(?![\p{L}\p{N}_])|%/gu) ?? []
+  ));
+  const subject = heading || labels.slice(0, 2).join(" and ") || "Results";
+  return units.size ? `${subject} (${[...units].join(", ")})` : subject;
+}
+
 function countTableDimensions(table: HastNode): { rows: number; cols: number } {
   const tbody = findDirectChild(table, "tbody");
   const thead = findDirectChild(table, "thead");
@@ -68,7 +87,7 @@ export function isBenchmarkResultFile(filePath: string): boolean {
 }
 
 export interface BenchmarkTablesOptions {
-  /** Minimum data rows required to collapse a table. Default 4. */
+  /** Minimum data rows required to collapse a table. Default 10. */
   minRows?: number;
   /** Override file matcher (defaults to benchmark result pages in docs-manifest). */
   matchFile?: (filePath: string) => boolean;
@@ -81,19 +100,24 @@ export interface BenchmarkTablesOptions {
  * expanded. Markdown exports (`index.md`, `llms-full.txt`) are untouched.
  */
 export function benchmarkTables(options: BenchmarkTablesOptions = {}): HastPluginDefinition {
-  const minRows = options.minRows ?? 4;
+  const minRows = options.minRows ?? 10;
   const matchFile = options.matchFile ?? isBenchmarkResultFile;
 
   return {
     name: "sparkles:benchmark-tables",
     element: {
-      filter: ["div"],
+      filter: ["h2", "h3", "h4", "h5", "h6", "div"],
       visit(node, ctx) {
         if (!ctx.fileURL) return;
         const filePath = fileURLToPath(ctx.fileURL);
         if (!matchFile(filePath)) return;
 
         const el = node as HastNode;
+        if (el.tagName !== "div") {
+          ctx.data[TABLE_HEADING] = textContent(el).trim();
+          ctx.data[TABLE_NUMBER] = 0;
+          return;
+        }
         if (!classNames(el).includes("nb-table-scroll")) return;
         const table = findDirectChild(el, "table");
         if (!table) return;
@@ -101,6 +125,10 @@ export function benchmarkTables(options: BenchmarkTablesOptions = {}): HastPlugi
         const { rows, cols } = countTableDimensions(table);
         if (rows < minRows) return;
 
+        const number = Number(ctx.data[TABLE_NUMBER] ?? 0) + 1;
+        ctx.data[TABLE_NUMBER] = number;
+        const label = tableSubject(table, String(ctx.data[TABLE_HEADING] ?? ""));
+        const subject = number === 1 ? label : `${label} · table ${number}`;
         const rowLabel = rows === 1 ? "1 row" : `${rows} rows`;
         const colLabel = cols === 1 ? "1 column" : `${cols} columns`;
 
@@ -134,7 +162,7 @@ export function benchmarkTables(options: BenchmarkTablesOptions = {}): HastPlugi
                       properties: { className: ["sp-table-disclosure-action-open"] },
                       children: [{ type: "text", value: "Hide" }],
                     },
-                    { type: "text", value: ` detailed results table — ${rowLabel}` },
+                    { type: "text", value: ` ${subject} — ${rowLabel}` },
                   ],
                 },
                 ...(cols > 0

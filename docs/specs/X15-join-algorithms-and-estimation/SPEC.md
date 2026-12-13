@@ -281,7 +281,7 @@ life, so the Namespace screen of the batch read the query at 1.465 of main. The 
 now gives the slower mode a second run before a quick text settles, as the
 [X06 outcome](../X06-benchmark-coverage.md#query-threads-on-hybrid-cores) describes, which
 removes that effect. The cold cost of the first query stays, and item 708 looks for it.
-The [synthetic results](../../benchmarks/synthetic/RESULTS.md#execution-mode-of-quick-texts-in-fresh-servers)
+The [synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#execution-mode-of-quick-texts-in-fresh-servers)
 give the measurements.
 
 Sampling of sources above 1,024 rows and of subplans, degree caps and full

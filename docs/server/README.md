@@ -4,7 +4,10 @@ description: Fuseki's HTTP protocols and admin API, GraphQL, stored queries, the
 
 # Server and security
 
-Sparkles serves Apache Jena Fuseki's HTTP protocols and administration API alongside read-only GraphQL, versioned stored queries, a DCAT 3 resource catalog, linked-data publishing, and layered access control over datasets, graphs, and triples. The [capability matrix](../CAPABILITIES.md#capability-status) records delivery status.
+A client needs a dataset, an endpoint and permission to use it. Start with a
+[query](#server-and-protocols), then check [what the caller can see](#access-control-and-security)
+before giving an application write access. For a Fuseki deployment, check the
+[configuration and data migration steps](../USAGE.md#migrating-from-fuseki) separately.
 
 ```mermaid
 flowchart TD
@@ -17,83 +20,192 @@ flowchart TD
 
 ## Server and protocols
 
-The server implements Fuseki's SPARQL, Graph Store, and `/$/` administration protocols while adding GraphQL, stored queries, a resource catalog, linked-data publishing, and OpenAPI 3.1. The [MCP server for agents](../ai/README.md#mcp-server) lives in the AI guide.
+Start the [quickstart server](../GETTING-STARTED.md#quickstart) with the `books`
+dataset and check for a title from a second terminal.
+This request uses the default loopback address with authentication off.
+
+```sh
+curl --fail --get http://127.0.0.1:3030/books/sparql \
+  -H 'Accept: application/sparql-results+json' \
+  --data-urlencode 'query=ASK { ?book <https://example.org/title> ?title }'
+```
+
+With the quickstart data the JSON response contains `"boolean": true`.
+A successful `false` can also mean the titles are in another
+graph or outside the caller's grants. Check [graph access](#graph-and-triple-protections)
+before treating an empty result as missing data.
 
 ### SPARQL protocol and Fuseki compatibility
 
-Sparkles targets wire compatibility with Apache Jena and Fuseki clients (`mise run test:jena-clients` exercises `RDFConnectionRemote`, `RDFConnectionFuseki`, `GSP`, `DSP`, `QueryExecHTTP`, `UpdateExecHTTP`, and RDF Patch).
-
-| Surface | Behaviour | Reference |
+| Operation | Route for `books` | Client behaviour |
 |---|---|---|
-| Standard and admin protocols | Serves SPARQL 1.1/1.2 Protocol, Graph Store Protocol (including `urn:x-arq:DefaultGraph`, `UnionGraph`, and `--gsp-direct-naming`), uploads, Jena binary formats, and Fuseki's `/$/` admin routes. | [API.md](../API.md#datasets-admin) |
-| Reviewed writes | The Apply representation and conditional uploads check the selected branch and head under the writer lock and retain the branch name through publication. | [API.md](../API.md#reviewed-updates-and-uploads) |
-| Service Description and OpenAPI | `GET /{ds}/sparql` without a query returns a grant-filtered SPARQL 1.1 Service Description; `/$/openapi.json`, `/$/openapi.yaml`, and `sparkles openapi` publish OpenAPI 3.1. | [API.md](../API.md#service-description), [OpenAPI](../API.md#openapi-description) |
-| Fuseki config migration | `sparkles config import fuseki` and `serve --fuseki-config` translate supported `config.ttl`, assembler, and `shiro.ini` configurations, classifying each item as converted, approximated, manual, or unsupported. | [G08](../specs/G08-fuseki-configuration.md) |
-| Caching, timeouts, and CPUs | Supports query result caching (`--result-cache-mb`), stream idle and transfer timeouts, and Linux Intel P-core thread pinning. | [USAGE.md](../USAGE.md#threads-on-hybrid-processors), [ENVIRONMENT.md](../ENVIRONMENT.md#server-cli-and-http-runtime) |
+| Query or update RDF | `/books/sparql`, `/books/update` | Jena's [HTTP clients](../USAGE.md#fuseki-and-jena-clients) use these endpoints. Updates need write permission. |
+| Read or replace one graph | `/books/data?default` or `/books/data?graph=IRI` | Use Graph Store GET or PUT. Direct naming by request URL requires `--gsp-direct-naming`. |
+| Add a file or apply a change | `/books/upload`, `/books/patch` | Upload RDF or send an [RDF Patch](../API.md#applying-rdf-patch) in text or binary form. |
+| [Apply a reviewed change](../API.md#reviewed-updates-and-uploads) | `/books/update`, `/books/upload` | The server checks the branch and head under the writer lock before publishing. |
+| Discover supported operations | `GET /books/sparql` without a query | The [Service Description](../API.md#service-description) reflects the caller's grants. |
+| Manage datasets | `/$/datasets` | Check [accepted assemblers](../API.md#datasets-admin) before reusing a Fuseki creation request. |
+
+For the full [OpenAPI description](../API.md#openapi-description), request
+`/$/openapi.json` or `/$/openapi.yaml`, or run `sparkles openapi` offline.
+Use `sparkles config check fuseki PATH` to inspect which configuration entries convert,
+need manual changes or have no equivalent. Review approximations before using
+`serve --fuseki-config`.
 
 ### GraphQL
 
-Each dataset can expose a read-only GraphQL endpoint at `/{ds}/graphql`, managed via `/$/graphql/{ds}` and `sparkles graphql` ([API.md](../API.md#graphql)). Administrators install SDL schemas with `@rdf`, `@prefix`, `@lang`, and `@single` directives (or draft them from SHACL/data shapes). Queries execute as batched queries pinned to one snapshot commit with cursor connections, boolean filters, pre-execution depth/node budgets, GraphQL introspection, and caller graph/triple grants.
+Install a schema at `/$/graphql/{ds}` or with [`sparkles graphql`](../USAGE.md#graphql).
+Start from SHACL or data shapes, then map the SDL with `@rdf`, `@prefix`,
+`@lang` and `@single`. The [read-only endpoint](../API.md#graphql) at
+`/{ds}/graphql` runs each request at one commit under the caller's graph and
+triple grants. It checks depth and node budgets before execution and supports
+introspection, boolean filters and cursor pagination.
 
 ### Stored queries
 
-Named, parameterized SPARQL queries live per dataset in `queries.json`, survive backups and clones, and are managed via `/$/queries/{ds}`, `/{ds}/queries/{name}`, `sparkles queries`, and `sparkles::stored` ([API.md](../API.md#stored-queries)). Parameters bind as typed RDF terms through initial bindings, share endpoint grants and budgets, keep `If-Match` version history, and register automatically as MCP tools.
+Manage versioned definitions at `/$/queries/{ds}` and run them at
+`/{ds}/queries/{name}`. Use `If-Match` when editing a definition. Parameters
+bind RDF terms directly, and the caller's endpoint grants and budgets still
+apply. Definitions in `queries.json` survive backups and clones and can appear
+as MCP tools. See [CLI examples](../USAGE.md#stored-queries) and
+[HTTP parameters and errors](../API.md#stored-queries).
 
 ### Resource catalog
 
-Server administrators manage provenance and metadata for external sources, vocabularies, and datasets in `resources.json` at `/$/resources` ([API.md](../API.md#resource-catalog), [C30](../specs/C30-resource-catalog/README.md)).
+Server administrators register sources, vocabularies and datasets at
+[`/$/resources`](../API.md#resource-catalog). Registered vocabularies have unique
+namespaces and prefixes. Registered versions are immutable. Export them as JSON
+or DCAT 3, PROV-O and SPDX RDF. With `--license-policy enforce`, restricted or
+unknown licences block export. Check the resulting `NOTICE` obligations.
 
-| Capability | Behaviour |
-|---|---|
-| Immutable versions and licences | Registered versions are immutable and export as JSON or DCAT 3/PROV-O/SPDX RDF. SPDX expressions propagate `NOTICE` obligations and refuse restricted or unknown exports under `--license-policy enforce`. |
-| Namespaces and source manager | Vocabularies own unique server-wide namespaces and prefixes. **Datasets → Sources**, `/$/resources`, `sparkles source`, and `catalog_*` MCP tools stage checksummed URLs under the outbound policy, verify digests before replacing graphs, and record reloadable manifests ([API.md](../API.md#source-manager)). |
+Use **Datasets → Sources**, `sparkles source` or the `catalog_*` MCP tools to
+[stage and verify a source](../API.md#source-manager) under the outbound policy.
+Loading replaces the selected graphs. The [catalog example](../examples/resource-catalog/README.md)
+uses a disposable dataset and checks all three vocabulary graphs after loading.
 
 ### Linked-data publishing
 
-A server publishes its own catalog resources and datasets under caller grants across hosted namespaces and pinned version IRIs ([API.md](../API.md#linked-data-publishing), [C32](../specs/C32-linked-data-publishing/README.md); public-hub mode remains deferred). `/$/ld` routes negotiate HTML, Turtle, JSON-LD, RDF/XML, and N-Triples (`303` for slash IRIs, `200` for hash IRIs), resolve `versionIri` snapshots with Memento headers, export `.htaccess`/w3id/PURL recipes, generate offline-exportable HTML ontology docs under a script-free CSP, and serve faceted catalog search plus an OLS4 REST subset at `/ols4/api`.
+[Publish a hosted namespace](../USAGE.md#publishing-linked-data) to serve the
+server's own catalog resources and datasets under caller grants. The `/$/ld`
+routes negotiate HTML, Turtle, JSON-LD, RDF/XML and N-Triples. Slash IRIs use
+`303` redirects and hash IRIs use `200`. Pinned `versionIri` snapshots carry
+Memento headers.
+
+The [publishing reference](../API.md#linked-data-publishing) covers redirects
+for Apache, w3id and PURL, offline HTML ontology documentation, faceted search
+and the OLS4 subset at `/ols4/api`. Public-hub mode remains outside this scope.
 
 ## Access control and security
 
-Authentication is disabled by default. When enabled via `serve --auth-config`, access is denied unless explicitly granted ([API.md](../API.md#authentication-and-access-control), [C09](../specs/C09-dataset-access-control.md)). Every authenticated request resolves its caller, checks dataset and endpoint grants, and runs through one filtered view across queries, search, and writes.
+By default Sparkles listens on loopback and gives local requests full permissions.
+Enable `serve --auth-config FILE` before [exposing the server](../USAGE.md#network-exposure).
+With authentication enabled, anonymous callers have only the grants in
+`[anonymous]`, which default to none. Invalid credentials return `401`.
 
 ### Authentication, sessions, and transport
 
-Grants assign `read`, `write`, or `admin` per dataset pattern plus server-wide `metrics`, `federate`, and `server-admin` permissions; hidden datasets return `404`.
+Choose an [identity source](../API.md#principals-and-credentials) such as Basic,
+a scoped token, OIDC, Cloudflare Access or a trusted proxy. Use
+[TLS](../USAGE.md#tls) for credentials in transit. The server reloads the
+certificate and key when they change. A policy change during authentication
+can return `503 authority-changed`. Revoking a credential ends its streams.
 
-| Mechanism | Details |
-|---|---|
-| Identity providers | HTTP Basic (argon2id), scoped revocable API tokens, OIDC (Authorization Code + PKCE, back-channel logout), JWKS JWTs with key rotation, Cloudflare Access, trusted forward-auth proxies, and `sparkles auth login`. |
-| Reloads, revocation, and OAuth | Requests overlapping policy reloads return `503` (`authority-changed`); logout or revocation ends only that credential's streams. With OIDC and `--mcp`, `/$/mcp` publishes RFC 9728 metadata and `insufficient_scope` challenges ([API.md](../API.md#oauth-for-the-mcp-endpoint)). |
-| TLS, limits, and audit | `--tls-cert`/`--tls-key` enables rustls HTTPS/HTTP2 with live cert reload. GCRA rate limits, `preauth` throttling, CSRF/CORS cookies, one [outbound network policy](../USAGE.md#outbound-requests-service-and-load), and `sparkles::audit` logging protect the server ([observability](../operations/README.md#observability)). |
+For an existing dataset with authentication enabled, check the caller's
+[effective permissions](../API.md#permissions) before changing its grants.
+
+| Caller | Request | Outcome |
+|---|---|---|
+| Anonymous, no grant | Query `/books/sparql` | `401` challenges the caller to authenticate. |
+| Signed in, no access to `books` | Query the same URL | `404` hides the dataset, just as if the name were unknown. |
+| Signed in, read only | Query, then submit an update | A permitted query returns visible matches. The update returns `403`. |
+| Writer with access to the target graph and update endpoint | Insert a permitted triple | The update can commit if validation and server policy allow it. Changing validation settings requires dataset administration. |
+| Dataset administrator only | Create a new dataset | `403` denies creation. The operation requires `server-admin`. |
+
+Grants from users and roles combine. Token scope further limits the owner's
+rights. Check `metrics` separately for monitoring and `federate` for remote
+`SERVICE` and HTTP `LOAD`. The [outbound policy](../USAGE.md#outbound-requests-service-and-load)
+still applies. A read-only server refuses writes even for administrators.
+
+For [MCP over HTTP](../USAGE.md#over-http), `--mcp` enables the transport.
+The tool profile controls which tools appear. A SPARQL write also requires
+`--mcp-allow-update` and permission to update the target dataset and graphs.
+[OAuth discovery](../API.md#oauth-for-the-mcp-endpoint) and
+[agent memory grants](../USAGE.md#agent-memory-grants) cover separate decisions.
 
 ### Graph and triple protections
 
-Access control applies uniformly across queries, search, schema reports, diffs, change feeds, Graph Store, stored queries, MCP tools, and RDFS on read, while unrestricted callers keep standard plans and caches.
+For a catalog reader, add this grant to the relevant `[[users]]` entry.
+Assume the user has no broader grants through roles or other entries.
 
-* **Graph and endpoint grants:** Restrict callers to named graphs or endpoints ([API.md](../API.md#graph-level-access-control)); hidden graphs appear absent and unpermitted writes fail before commit.
-* **View grants:** Naming `view:{name}` in `endpoints` declassifies that incremental view without exposing underlying graphs; other callers need grant containment, and reads/refusals are audited ([API.md](../API.md#incremental-views)).
-* **Triple protections:** Hide triples by predicate, subject class, graph, or caller-bound SPARQL pattern, lifted selectively by grant ([API.md](../API.md#protections-of-triples)); writes of protected triples are refused.
+```toml
+[[users.grants]]
+dataset = "books"
+level = "read"
+graphs = ["urn:catalog:public"]
+endpoints = ["query", "gsp-r"]
+```
+
+The title query above now sees an empty default graph under the default server
+settings. To search the granted graph, name it in the query.
+
+```sparql
+ASK { GRAPH <urn:catalog:public> { ?book <https://example.org/title> ?title } }
+```
+
+| Caller | Request | Outcome |
+|---|---|---|
+| Catalog reader | Query `GRAPH <urn:catalog:private>` or retrieve that graph with Graph Store GET | The query finds no matches. GET returns `404`. |
+| Reader with access to the dataset through other endpoints | Use an endpoint outside the grants | `403` leaves the dataset visible. |
+| Graph- or triple-restricted reader, even with the validation endpoint | Validate with `/{ds}/shacl` or `/{ds}/shex` | `403` prevents a report from revealing data outside the visible graphs and triples. |
+| Restricted writer | Insert into a graph outside the write grant | `403` rejects the entire write. A validation rejection instead returns `422` without the detailed report. |
+| Catalog reader with `view:title-count` added to `endpoints` | Read the published `title-count` view through `query` | The reader gets the view result even if the inputs include private graphs. Those graphs stay hidden. |
+
+[Graph grants](../API.md#graph-level-access-control) can also name the default
+graph explicitly. A wildcard alone does not include it. [Triple protections](../API.md#protections-of-triples)
+can hide facts by predicate, subject class, graph or caller-bound pattern.
+A visible triple can still mention an IRI from a hidden fact.
+
+A named [view grant](../API.md#incremental-views) opens no endpoint by itself.
+Without it the server must establish full access or coverage of the view
+principal's grants. A failed check returns `403 view-access`. The audit log
+records refused and explicitly granted reads.
 
 ### Read-view preparation limits
 
-Rust callers prepare permission masks under explicit memory, deadline, and cancellation budgets via `GraphAccess::masked_controlled` and `Preparation` ([C29](../specs/C29-bounded-view-preparation/README.md), [ARCHITECTURE.md](../ARCHITECTURE.md#engine-enforced-access-control)). `PreparedView` and `BoundEvidenceView` own their retained reservations and expose non-escaping read sources rather than raw snapshots, while guard providers implement `GuardDecision::exempt_controlled` over scoped handles. Evidence resolution and exact C25 references use controlled preparation; guarded `Dataset` queries and U02 readers remain under roadmap [item 395](../ROADMAP-DETAILS.md#tier-1-now).
+Embedded Rust callers can bound the memory and time spent preparing a filtered
+read and cancel it through `GraphAccess::masked_controlled` and `Preparation`.
+The prepared view retains its memory reservation while in use. See
+[engine-enforced access control](../ARCHITECTURE.md#engine-enforced-access-control)
+for the lifetime rules and [bounded preparation](../specs/C29-bounded-view-preparation/README.md)
+for coverage. Guarded `Dataset` queries and reads for [SHACL editing forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
+do not share this preparation budget.
 
 ## Configuration and usage
 
-Server flags, hybrid CPU placement, and outbound policies live in [USAGE.md](../USAGE.md#outbound-requests-service-and-load) and [ENVIRONMENT.md](../ENVIRONMENT.md#server-cli-and-http-runtime). HTTP schemas for protocols, GraphQL, stored queries, catalog, authentication, OAuth, and protections live in [API.md](../API.md#authentication-and-access-control).
+- [Server flags](../USAGE.md#serve-options) cover network access, timeouts, CPU placement and caches.
+- [Runtime variables](../ENVIRONMENT.md#server-cli-and-http-runtime) configure the process.
+- [Route permissions](../API.md#route-permissions) list the level each request needs.
+- [Operations](../operations/README.md#observability) covers request IDs, audit logs and metrics.
 
 ## Known gaps
 
 ### Server, access control and operations
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Fuseki and ARQ parity | Omits JVM metrics, restricts assemblers to single datasets, sets direct GSP naming at startup only, and omits `js:`, `afn:context`, `lfn:`, `JSON` query form, `EXISTS` group elements, and multi-arg `AGG`. | [Items 69, 76](../ROADMAP-DETAILS.md#contents) |
-| Access control | Change feeds refuse callers with data-dependent triple protections; protections hide triples rather than IRIs referenced inside visible triples. | [Item 75](../ROADMAP-DETAILS.md#tier-5-backlog) |
-| GraphQL and stored queries | GraphQL omits mutations, subscriptions, persisted queries, and a UI page; `sparkles queries` is local-only, and Python/JVM omit stored updates (JVM also omits list parameters). | [Items 37, 1355](../ROADMAP-DETAILS.md#features) |
-| Catalog, licences, and Git sync | Content-addressed mirrors, Croissant export, non-admin catalog access, licence-gated search/OLS4, download resume, and Git sync route/storage-root/memory/webhook limits remain open. | [Items 458, 526, 1138, 1139, 1390, 1391, 1470, 1471, 1600–1604](../ROADMAP-DETAILS.md#tier-3-big-bets) |
-| Scheduling, replication, and backups | P-core pinning targets Linux Intel kernels only. Replication covers single-dataset async `main` replicas ([operations](../operations/README.md#replication)); live RDF disk files stay unencrypted, and backups are per-dataset without KMS/Vault or age-recipient repos. | [Items 61, 65, 66, 576](../ROADMAP-DETAILS.md#contents) |
+| Area | Current limitation |
+|---|---|
+| Fuseki and ARQ parity | Assemblers cover single datasets. Direct Graph Store naming is a startup option. JVM metrics and [some ARQ constructs](../COMPARISON.md) are unavailable. |
+| Access control | Change feeds refuse callers with data-dependent triple protections. Visible triples can still reference the same IRIs as hidden triples. |
+| GraphQL and stored queries | GraphQL lacks mutations, subscriptions, persisted queries and a UI page. The CLI manages local definitions. Python and JVM lack stored updates and JVM lacks list parameters. |
+| Catalog and Git sync | The catalog requires administrator access and lacks mirrors, Croissant export and resumable downloads. Search and OLS4 discovery do not enforce redistribution licences. See [Git sync limits](../storage/versioning.md#known-gaps). |
+| Scheduling and replication | P-core placement targets Linux on hybrid Intel CPUs. [Read replicas](../operations/README.md#replication) follow a single dataset's `main` branch asynchronously. |
+| Backup encryption | Backups cover individual datasets. Live RDF files remain unencrypted. Repository keys lack KMS, Vault and age recipient support. |
+
+Check queries using `js:`, `afn:context`, `lfn:`, the `JSON` query form,
+`EXISTS` group elements or multi-argument `AGG` before migrating. The server
+does not implement those ARQ extensions.
 
 ## Roadmap
 
-Core design specs are [C09](../specs/C09-dataset-access-control.md), [C12](../specs/C12-graph-access-control.md), [C12b](../specs/C12b-triple-access-control.md), [C29](../specs/C29-bounded-view-preparation/README.md), [C30](../specs/C30-resource-catalog/README.md), [C32](../specs/C32-linked-data-publishing/README.md), [G08](../specs/G08-fuseki-configuration.md), and [X03](../specs/X03-openapi-and-completions.md), prioritized in the [central roadmap](../ROADMAP.md#completion-paths-for-partially-complete-specs).
+The [roadmap](../ROADMAP-DETAILS.md#completion-paths-for-partially-complete-specs) tracks
+remaining protocol and access-control work. The [capability matrix](../CAPABILITIES.md#capability-status)
+summarizes what each interface supports.

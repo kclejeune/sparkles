@@ -348,7 +348,12 @@
   background: var(--nb-accent);
 }
 
+@media (max-width: 36rem) {
+  .docs-content .sp-table-disclosure-summary .sp-table-disclosure-meta { display: none; }
+}
+
 .docs-content .sp-table-disclosure-label {
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;

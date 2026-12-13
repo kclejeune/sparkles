@@ -270,6 +270,9 @@ export function peerBadge(
   if (!first) return undefined;
 
   const firstRatio = speedupRatio(featured, first.value, direction);
+  if (Math.max(featured, first.value) / Math.min(featured, first.value) <= 1.1) {
+    return `Tie with ${first.name}`;
+  }
   if (firstRatio < 1) {
     const behindRatio = speedupRatio(first.value, featured, direction);
     const qualifier = direction === "lower" ? "above" : "below";
@@ -404,8 +407,6 @@ interface RestartReloadRow {
 }
 
 interface NativeDlData {
-  readonly hornRatio1: number;
-  readonly hornRatio4: number;
   readonly hornSpeedup1: number;
   readonly hornSpeedup4: number;
   readonly hornGeomeanSp1Ms: number;
@@ -447,16 +448,6 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const raw = fs.readFileSync(fullPath, "utf8");
   const tables = preParsedTables ?? parseMarkdownTables(raw);
 
-  const geomeanMatch =
-    /The\s+geometric\s+mean\s+of\s+the\s+ratios\s+is\s+(\d+(?:\.\d+)?)\s+on\s+one\s+thread\s+and\s+(\d+(?:\.\d+)?)\s+on\s+four/i.exec(
-      raw,
-    );
-  if (!geomeanMatch) {
-    throw new Error("benchmark-charts: missing Horn-with-individuals geomean ratios in el-classification/RESULTS.md");
-  }
-  const hornRatio1 = Number(geomeanMatch[1]);
-  const hornRatio4 = Number(geomeanMatch[2]);
-
   const hornRecordPath = path.join(
     docsDir,
     "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
@@ -471,6 +462,7 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
     >;
   };
   const hornEntries = Object.values(hornRecord.results);
+  if (hornEntries.length !== 47) throw new Error("Expected the 47-file Horn comparison");
   const gmean = (vals: readonly number[]): number =>
     Math.exp(vals.reduce((acc, v) => acc + Math.log(v), 0) / vals.length);
   const hornGeomeanSp1Ms = gmean(hornEntries.map((e) => e.t1.sparkles_ms));
@@ -560,10 +552,8 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   const combinedRow = requireRow(phase8Table, (row) => row[0] === "Combined", "Phase 8 Combined");
 
   return {
-    hornRatio1,
-    hornRatio4,
-    hornSpeedup1: 1 / hornRatio1,
-    hornSpeedup4: 1 / hornRatio4,
+    hornSpeedup1: hornGeomeanKon1Ms / hornGeomeanSp1Ms,
+    hornSpeedup4: hornGeomeanKon4Ms / hornGeomeanSp4Ms,
     hornGeomeanSp1Ms,
     hornGeomeanKon1Ms,
     hornGeomeanSp4Ms,
@@ -757,7 +747,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             headline: fmtMs(spWatdiv),
             badge: peerBadge(watdivBars, "lower", { includeSecond: true }),
             bars: watdivBars,
-            href: "/benchmarks/watdiv/",
+            href: featured.report,
             hrefLabel: "WatDiv report",
           },
           {
@@ -794,7 +784,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 10.9M derived triples",
             direction: "lower",
             headline: fmtSec(sp20Val),
-            badge: peerBadge(nemoBars, "lower"),
+            badge: peerBadge(nemoBars, "lower", { featuredValue: sp20Val }),
             bars: nemoBars,
             href: "/benchmarks/reasoning/",
             hrefLabel: "Reasoning report",
@@ -840,9 +830,9 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true }),
+            badge: peerBadge(overviewDlHornBars, "lower", { includeSecond: true, featuredValue: dlData.hornGeomean44Sp4Ms }),
             bars: overviewDlHornBars,
-            caption: `All 47 files vs Konclude: ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} · HermiT timed out/OOMed on 3 OBO files`,
+            caption: `All 47 files vs Konclude: ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T · HermiT timed out/OOMed on 3 OBO files`,
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -898,7 +888,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
       },
     ],
     footnote:
-      "Reference comparisons run alone on an Intel Core i5-13500 (16 GiB RAM, NVMe SSD) with result caches disabled and verified answers. Full raw tables sit in expandable panels below.",
+      "Reference comparisons run alone on an Intel Core i5-13500 (16 GiB RAM, NVMe SSD) with result caches disabled and verified answers. The linked workload reports give the full tables and answer checks. Sparkles starts with loaded data in the reasoning comparison. Nemo includes parsing.",
   };
 }
 
@@ -980,7 +970,8 @@ function buildSyntheticCharts(docsDir: string): BenchmarkChartSection {
 
 function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/watdiv/RESULTS.md");
-  const catTable = requireTable(tables, (t) => t.headers[0] === "category", "watdiv category");
+  const catTable = requireTable(tables, (t) => t.headers[0] === "category" && t.headers[2] === "sparkles (ms)", "WatDiv category in ms");
+  requireRow(catTable, (r) => r[0] === "all templates" && r[1] === "20 of 20", "WatDiv 20-template cohort");
 
   const makeCat = (
     id: string,
@@ -1008,7 +999,7 @@ function buildWatdivCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "WatDiv scale 100",
     heading: "Template category geometric means",
-    summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles leads 19 templates and ties Fluree on S7.",
+    summary: "Across 20 templates (88 instances, 10.97M triples), Sparkles has the lowest displayed mean on 19 templates and shares it on S7. L1, L3 and S7 are among the ties within 10%.",
     charts: [
       makeCat("watdiv-all", /all templates/i, "All 20 templates (geomean)", "Lower is better · 88 instances", true),
       makeCat("watdiv-complex", /complex/i, "Complex templates (C1–C3)", "Lower is better · multi-join + C3 420k rows"),
@@ -1044,7 +1035,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "SP²Bench · 10M triples",
     heading: "Complete-response query latencies on Forge",
-    summary: "Sparkles completes all 17 queries under the 12 GiB server cap, including q4 (30.6 s), q5a (3.95 s) and q6 (978 ms) where peers time out or fail.",
+    summary: "With a 12 GiB server cap and a 4 GiB response limit (default 1 GiB), q4 took 30.6 s. Only Sparkles completed q5a. Fuseki also finished q6.",
     charts: [
       makeQ("sp2b-q2", "q2", "q2 · large OPTIONAL join", "full TSV response"),
       makeQ("sp2b-q5b", "q5b", "q5b · co-author join", "full TSV response"),
@@ -1121,7 +1112,7 @@ function buildDbpediaCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "English DBpedia",
     heading: "Billion-triple scale and 50M slice comparisons",
-    summary: "Sparkles loads 1.24B DBpedia lines in 480 s under a 14 GiB cap and leads QLever on all 29 ranked warm queries and 29 of 31 cold queries.",
+    summary: "Sparkles loads 1.24B DBpedia lines in 480 s under a 14 GiB cap and records lower times than QLever on all 29 ranked warm queries. Of 31 cold timings, 29 were lower, including two queries with differing counts.",
     tabs: [
       {
         label: "1.24B English DBpedia",
@@ -1281,8 +1272,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/reasoning/RESULTS.md");
   const nemoTable = requireTable(tables, (t) => /against nemo/i.test(t.heading), "Against Nemo");
   const lubmTable = requireTable(tables, (t) => /LUBM\(100\)/i.test(t.heading), "LUBM(100)");
-  const demandTable = requireTable(tables, (t) => /Query-time closure operators/i.test(t.heading), "Query-time closure operators");
-
   const makeNemo = (id: string, input: string, profile: string, title: string, derivedLabel: string): BenchmarkChart => {
     const row = requireRow(
       nemoTable,
@@ -1306,7 +1295,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
       subtitle: `Lower is better · ${derivedLabel}`,
       direction: "lower",
       headline: fmtSec(sp20),
-      badge: peerBadge(bars, "lower"),
+      badge: peerBadge(bars, "lower", { featuredValue: sp20 }),
       bars,
     };
   };
@@ -1328,24 +1317,10 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     };
   };
 
-  const dQ2 = requireRow(demandTable, (r) => r[0] === "q2", "demand q2");
-  const dQ7 = requireRow(demandTable, (r) => r[0] === "q7", "demand q7");
-  const joinsCol = colIndex(demandTable, /^Joins$/);
-  const opsCol = colIndex(demandTable, /^Operators$/);
-  const jRssCol = colIndex(demandTable, /Joins, peak RSS/i);
-  const oRssCol = colIndex(demandTable, /Operators, peak RSS/i);
-
-  const q2Joins = parseLeadingNumber(cell(dQ2, joinsCol));
-  const q2Ops = parseLeadingNumber(cell(dQ2, opsCol));
-  const q7Joins = parseLeadingNumber(cell(dQ7, joinsCol));
-  const q7Ops = parseLeadingNumber(cell(dQ7, opsCol));
-  const q2JRss = parseLeadingNumber(cell(dQ2, jRssCol));
-  const q2ORss = parseLeadingNumber(cell(dQ2, oRssCol));
-
   return {
     eyebrow: "LUBM & Reasoning",
     heading: "Materialization speed and materialized query latency",
-    summary: "Sparkles derives identical OWL 2 RL and RDFS closures 3.3–14.4× faster than Nemo 0.10.1 and leads all 14 materialized LUBM(100) queries.",
+    summary: "Sparkles starts from loaded data. Nemo uses one thread and includes parsing. In a separate study Sparkles recorded the lowest displayed means for 14 LUBM queries, including ties within 10% on q1 and q7.",
     tabs: [
       {
         label: "OWL 2 RL Materialization",
@@ -1365,49 +1340,8 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
           makeLubmQ("reas-lubm-q14", "q14", "LUBM q14 · undergraduate students"),
         ],
       },
-      {
-        label: "Demand Closure Operators",
-        charts: [
-          {
-            id: "reas-demand-q2",
-            title: "OWL2Bench(1) demand q2 · runtime",
-            subtitle: "Lower is better · unmaterialized store",
-            direction: "lower",
-            headline: fmtSec(q2Ops),
-            badge: `${fmtRatio(speedupRatio(q2Ops, q2Joins, "lower"))} faster`,
-            bars: [
-              { label: "Closure operators", value: q2Ops, display: fmtSec(q2Ops), highlight: true },
-              { label: "Join evaluation", value: q2Joins, display: fmtSec(q2Joins) },
-            ],
-          },
-          {
-            id: "reas-demand-q7",
-            title: "OWL2Bench(1) demand q7 · runtime",
-            subtitle: "Lower is better · unmaterialized store",
-            direction: "lower",
-            headline: fmtSec(q7Ops),
-            badge: `${fmtRatio(speedupRatio(q7Ops, q7Joins, "lower"))} faster`,
-            bars: [
-              { label: "Closure operators", value: q7Ops, display: fmtSec(q7Ops), highlight: true },
-              { label: "Join evaluation", value: q7Joins, display: fmtSec(q7Joins) },
-            ],
-          },
-          {
-            id: "reas-demand-rss",
-            title: "OWL2Bench(1) demand q2 · peak RSS",
-            subtitle: "Lower is better · MiB",
-            direction: "lower",
-            headline: fmtMiB(q2ORss),
-            badge: `${fmtRatio(speedupRatio(q2ORss, q2JRss, "lower"))} less RSS`,
-            bars: [
-              { label: "Closure operators", value: q2ORss, display: fmtMiB(q2ORss), highlight: true },
-              { label: "Join evaluation", value: q2JRss, display: fmtMiB(q2JRss) },
-            ],
-          },
-        ],
-      },
     ],
-    footnote: "LUBM(100) queries and demand operators ran on forge; Nemo comparisons ran on atlas (same Core i5-13500 hardware). Nemo uses less peak memory on 7 of 8 cases.",
+    footnote: "LUBM(100) queries ran on forge. Nemo comparisons ran on atlas. Nemo uses less peak memory on 7 of 8 cases.",
   };
 }
 
@@ -1532,7 +1466,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: fmtMs(row.sp4),
-      badge: peerBadge(bars, "lower", { includeSecond: true }),
+      badge: peerBadge(bars, "lower", { includeSecond: true, featuredValue: row.sp4 }),
       bars,
       ...(caption ? { caption } : {}),
     };
@@ -1567,7 +1501,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "OWL 2 EL & Native DL Classification",
     heading: "Classification latency and memory against ELK, Konclude, Whelk, HermiT and ROBOT",
-    summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)} geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
+    summary: `Sparkles leads ELK 0.6.0 by 6.6–20.5× on OWL 2 EL (8T), beats Konclude by ${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T geomean across 47 ORE Horn-with-individuals ontologies on Intel atlas, reuses incremental DL state up to ${fmtRatio(tboxSpd1)} faster, and reloads kept classifications ${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} faster.`,
     tabs: [
       {
         label: "OWL 2 EL (8T)",
@@ -1588,9 +1522,9 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.hornGeomean44Sp4Ms),
-            badge: peerBadge(dlHornGeomeanBars, "lower", { includeSecond: true }),
+            badge: peerBadge(dlHornGeomeanBars, "lower", { includeSecond: true, featuredValue: dlData.hornGeomean44Sp4Ms }),
             bars: dlHornGeomeanBars,
-            caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${fmtRatio(dlData.hornSpeedup1)}–${fmtRatio(dlData.hornSpeedup4)}) · HermiT timed out/OOMed on 3 OBO files`,
+            caption: `All 47 files vs Konclude: ${fmtMs(dlData.hornGeomeanSp4Ms)} vs ${fmtMs(dlData.hornGeomeanKon4Ms)} (${dlData.hornSpeedup1.toFixed(1)}× at 1T and ${dlData.hornSpeedup4.toFixed(1)}× at 4T) · HermiT timed out/OOMed on 3 OBO files`,
           },
           makeHornKoncludeChart(
             "dl-horn-ore16744",
@@ -1779,7 +1713,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: `ELK, reference-reasoner and ROBOT comparisons ran on forge; Horn-with-individuals, incremental DL and kept-restart runs ran on Intel atlas under host locks. All EL taxonomies match ELK 0.6.0 identically across GO, ChEBI lite and 298 ORE EL ontologies; the Phase 8 ORE 2015 DL sweep (Boat worker) completed ${dlData.phase8.complete}/${dlData.phase8.inputs} inputs with ${dlData.phase8.koncludeExact} Konclude exact and ${dlData.phase8.hermitExact} HermiT exact (0 soundness mismatches; ${dlData.phase8.partial} partial inputs and quiet-Intel full DL speed gating remain under item 603).`,
+    footnote: `ELK and ROBOT comparisons ran on forge. Horn, incremental DL and restart runs used atlas. In the separate held-out and final reference sweep at d8c62b212, ${dlData.phase8.complete} of ${dlData.phase8.inputs} inputs completed. Taxonomy agreement was ${dlData.phase8.koncludeExact} with Konclude and ${dlData.phase8.hermitExact} with HermiT. That sweep recorded ${dlData.phase8.partial} partial results, one timeout and two parse refusals.`,
   };
 }
 
@@ -2011,7 +1945,7 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "GeoSPARQL Spatial Index",
     heading: "Indexed versus unindexed spatial query latency",
-    summary: "The 13.8 MiB spatial index builds in 0.54 s and accelerates k-NN, containment and distance queries by 11–68×.",
+    summary: "The 13.8 MiB spatial index builds in 0.54 s and accelerates k-NN, containment and distance queries by 26.2–68× on the four queries shown. The nine-query range is 1.3–68×.",
     charts: [
       makeGeo("geo-knn", "geo-q7-knn", "geo-q7-knn · nearest neighbors"),
       makeGeo("geo-within", "geo-q1-within", "geo-q1-within · polygon containment"),
@@ -2025,31 +1959,13 @@ function buildSpatialCharts(docsDir: string): BenchmarkChartSection {
 function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/graph/RESULTS.md");
   const pathTable = requireTable(tables, (t) => /Path search/i.test(t.heading), "path search");
-  const weightedTable = requireTable(tables, (t) => /Weighted pair searches/i.test(t.heading), "weighted pair");
-  const algoTable = requireTable(tables, (t) => /Graph algorithms/i.test(t.heading), "graph algorithms");
+  const algoTable = requireTable(tables, (t) => /Graph algorithm polling/i.test(t.heading), "graph algorithms");
 
   const med10mCol = colIndex(pathTable, /10\.5M median/i);
   const askPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ask-pair", "ask-pair"), med10mCol));
   const psPair = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair", "ps-pair"), med10mCol));
   const psAll = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-all", "ps-pair-all"), med10mCol));
   const psBoth = parseLeadingNumber(cell(requireRow(pathTable, (r) => r[0] === "ps-pair-both", "ps-pair-both"), med10mCol));
-
-  const oneEndCol = colIndex(weightedTable, /one end/i);
-  const bothEndsCol = colIndex(weightedTable, /both ends/i);
-  const w1 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "all 1", "weighted all 1");
-  const w100 = requireRow(weightedTable, (r) => r[0] === "ps-pair" && r[1] === "1 to 100", "weighted 1..100");
-  const wBoth100 = requireRow(
-    weightedTable,
-    (r) => /path:both/.test(r[0] ?? "") && r[1] === "1 to 100",
-    "weighted both 1..100",
-  );
-
-  const w1One = parseLeadingNumber(cell(w1, oneEndCol));
-  const w1Both = parseLeadingNumber(cell(w1, bothEndsCol));
-  const w100One = parseLeadingNumber(cell(w100, oneEndCol));
-  const w100Both = parseLeadingNumber(cell(w100, bothEndsCol));
-  const wbOne = parseLeadingNumber(cell(wBoth100, oneEndCol));
-  const wbBoth = parseLeadingNumber(cell(wBoth100, bothEndsCol));
 
   const timeCol = colIndex(algoTable, /^Time \(ms\)$/i);
   const threadsCol = colIndex(algoTable, /^Threads$/i);
@@ -2077,7 +1993,7 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Paths & Graph Algorithms",
     heading: "Bidirectional path search and 1M-node graph algorithms",
-    summary: "Bidirectional search accelerates unweighted pair queries 40× over property-path ASK and weighted Dijkstra searches by 170–234×.",
+    summary: "The path queries return edges. ASK checks reachability alone.",
     tabs: [
       {
         label: "Path Search (10.5M)",
@@ -2089,51 +2005,12 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: fmtMs(psPair),
-            badge: `${fmtRatio(speedupRatio(psPair, askPair, "lower"))} vs ASK`,
+            badge: "HTTP latency",
             bars: [
               { label: "ps-pair-both", value: psBoth, display: fmtMs(psBoth), highlight: true },
               { label: "ps-pair-all", value: psAll, display: fmtMs(psAll), highlight: true },
               { label: "ps-pair", value: psPair, display: fmtMs(psPair), highlight: true },
               { label: "ask-pair (knows+)", value: askPair, display: fmtMs(askPair) },
-            ],
-          },
-          {
-            id: "graph-weighted-100",
-            title: "Weighted Dijkstra pair search (weights 1–100)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(w100Both),
-            badge: `${fmtRatio(speedupRatio(w100Both, w100One, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: w100Both, display: fmtMs(w100Both), highlight: true },
-              { label: "Single-ended", value: w100One, display: fmtMs(w100One) },
-            ],
-          },
-          {
-            id: "graph-weighted-both-100",
-            title: "Weighted path:both search (weights 1–100)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(wbBoth),
-            badge: `${fmtRatio(speedupRatio(wbBoth, wbOne, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: wbBoth, display: fmtMs(wbBoth), highlight: true },
-              { label: "Single-ended", value: wbOne, display: fmtMs(wbOne) },
-            ],
-          },
-          {
-            id: "graph-weighted-unit",
-            title: "Weighted pair search (unit weights)",
-            subtitle: "Lower is better · log scale · server execution ms",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(w1Both),
-            badge: `${fmtRatio(speedupRatio(w1Both, w1One, "lower"))} faster`,
-            bars: [
-              { label: "Bidirectional", value: w1Both, display: fmtMs(w1Both), highlight: true },
-              { label: "Single-ended", value: w1One, display: fmtMs(w1One) },
             ],
           },
         ],
@@ -2170,95 +2047,6 @@ function buildGraphCharts(docsDir: string): BenchmarkChartSection {
       },
     ],
     footnote: "Sparkles-only measurements on forge with deadline/cancellation polling enabled.",
-  };
-}
-
-function buildEngineCharts(docsDir: string): BenchmarkChartSection {
-  const tables = readDocTables(docsDir, "benchmarks/engine/RESULTS.md");
-  const writerTable = requireTable(tables, (t) => /Unified result writers/i.test(t.heading), "unified result writers");
-  const streamTable = requireTable(
-    tables,
-    (t) => /cost of result serialization/i.test(t.heading) && t.headers.some((h) => /Streamed, writing to the buffer/i.test(h)),
-    "streamed serialization wall time",
-  );
-  const predTable = requireTable(tables, (t) => /Predicate patterns/i.test(t.heading), "predicate patterns");
-  const estTable = requireTable(tables, (t) => /Cardinality estimates/i.test(t.heading) && t.headers.includes("Joins"), "cardinality estimates");
-
-  const wExp = requireRow(writerTable, (r) => /export-500k/.test(r[0] ?? ""), "writer export-500k");
-  const wBase = parseTimeMs(cell(wExp, 1));
-  const wTip = parseTimeMs(cell(wExp, 2));
-
-  const sExp = requireRow(streamTable, (r) => /export-500k/.test(r[0] ?? ""), "stream export-500k");
-  const sDirect = parseTimeMs(cell(sExp, 1));
-  const sBuf = parseTimeMs(cell(sExp, 2));
-  const sEager = parseTimeMs(cell(sExp, 3));
-
-  const pDbp = requireRow(predTable, (r) => /COUNT\(DISTINCT \?s\) per predicate over every subject/i.test(r[0] ?? ""), "pred patterns DBpedia");
-  const pWithout = parseTimeMs(cell(pDbp, 1));
-  const pWith = parseTimeMs(cell(pDbp, 2));
-
-  const eWatdiv = requireRow(estTable, (r) => /WatDiv/i.test(r[0] ?? ""), "q-error WatDiv");
-  const gmParts = cell(eWatdiv, 2).split(/\s+to\s+/i);
-  const gmBefore = parseLeadingNumber(gmParts[0] ?? "");
-  const gmAfter = parseLeadingNumber(gmParts[1] ?? gmParts[0] ?? "");
-
-  return {
-    eyebrow: "Engine Features & Overheads",
-    heading: "Impact of key execution, serialization and planning optimizations",
-    summary: "Measured ablations for unified columnar writers, buffered streaming, predicate patterns and correlation-aware cardinality estimates.",
-    charts: [
-      {
-        id: "eng-unified-writers",
-        title: "Unified columnar result writers · export-500k",
-        subtitle: "Lower is better · 10.5M triples, 12 threads (atlas)",
-        direction: "lower",
-        headline: fmtMs(wTip),
-        badge: `${fmtRatio(speedupRatio(wTip, wBase, "lower"))} faster`,
-        bars: [
-          { label: "Unified writer", value: wTip, display: fmtMs(wTip), highlight: true },
-          { label: "Previous writer", value: wBase, display: fmtMs(wBase) },
-        ],
-      },
-      {
-        id: "eng-stream-buf",
-        title: "Buffered streaming serialization · export-500k",
-        subtitle: "Lower is better · 1.05M triples, 12 threads (atlas)",
-        direction: "lower",
-        headline: fmtMs(sBuf),
-        badge: `${fmtRatio(speedupRatio(sBuf, sDirect, "lower"))} vs direct`,
-        bars: [
-          { label: "Streamed (buffered)", value: sBuf, display: fmtMs(sBuf), highlight: true },
-          { label: "Eager", value: sEager, display: fmtMs(sEager) },
-          { label: "Streamed (direct)", value: sDirect, display: fmtMs(sDirect) },
-        ],
-      },
-      {
-        id: "eng-pred-patterns",
-        title: "Predicate patterns · DBpedia 50M distinct subjects",
-        subtitle: "Lower is better · log scale · server execution ms",
-        direction: "lower",
-        scale: "log",
-        headline: fmtMs(pWith),
-        badge: `${fmtRatio(speedupRatio(pWith, pWithout, "lower"))} faster`,
-        bars: [
-          { label: "With patterns", value: pWith, display: fmtMs(pWith), highlight: true },
-          { label: "Without patterns", value: pWithout, display: fmtMs(pWithout) },
-        ],
-      },
-      {
-        id: "eng-qerror",
-        title: "WatDiv join cardinality q-error (geomean)",
-        subtitle: "Lower is better · closer to 1.0 is exact",
-        direction: "lower",
-        headline: fmtNum(gmAfter, 2),
-        badge: `${fmtRatio(speedupRatio(gmAfter, gmBefore, "lower"))} lower error`,
-        bars: [
-          { label: "Correlation-aware", value: gmAfter, display: fmtNum(gmAfter, 2), highlight: true },
-          { label: "Base estimator", value: gmBefore, display: fmtNum(gmBefore, 2) },
-        ],
-      },
-    ],
-    footnote: "Each card retains its own host and measurement contract from the detailed sections below.",
   };
 }
 
@@ -2307,7 +2095,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Loading & Index Builds",
     heading: "Parallel single-pass bulk loading and partial compaction",
-    summary: "Sparkles loads 2.5–3.5× faster than QLever and 8–12× faster than Jena TDB2 across every measured corpus up to 1.24B triples.",
+    summary: "Sparkles loaded the five smaller inputs about 8–12× faster than TDB2. Only QLever and Fluree ran against Sparkles on DBpedia. Each load ran once, with Oxigraph reading standard input where measured.",
     tabs: [
       {
         label: "Cross-Engine Bulk Load",
@@ -2395,7 +2183,7 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Writes & Updates",
     heading: "Durable commits, mixed read/write load and group commit scaling",
-    summary: "Sparkles synchronizes every acknowledged commit, sustains 2,198 concurrent reads/s under write load at 1.05M, and scales to 18,304 durable tx/s with group commit.",
+    summary: "The 1.05M mixed workload reached 2,198 reads/s across runs at 98f1728d and b62d3722. Separately, 16 writers on 10.5M triples achieved 18,304 durable transactions/s with group commit and 1.445 ms p99 latency on 758a6a25.",
     tabs: [
       {
         label: "Churn & Mixed Load",
@@ -2586,7 +2374,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     return {
       label: model,
       value: pct,
-      display: `${Math.round(pct)}%`,
+      display: `${parseLeadingNumber(strictCell)}/150 (${Math.round(pct)}%)`,
       highlight: /Sol|Opus|Luna/i.test(model),
     };
   });
@@ -2618,11 +2406,6 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     };
   });
 
-  const valuesTable = requireTable(tables, (t) => /VALUES tables in the memory reader/i.test(t.heading) && t.headers.includes("Before (ms)"), "VALUES rewrite");
-  const graphUnionRow = requireRow(valuesTable, (r) => /GRAPH \?g/i.test(r[0] ?? ""), "GRAPH ?g UNION");
-  const vBefore = parseLeadingNumber(cell(graphUnionRow, 1));
-  const vAfter = parseLeadingNumber(cell(graphUnionRow, 2));
-
   const globalTable = requireTable(tables, (t) => /Global answering/i.test(t.heading) && t.headers.includes("Comprehensiveness"), "Global answering");
   const gLocal = parseLeadingNumber(cell(requireRow(globalTable, (r) => /Local Ask/i.test(r[0] ?? ""), "vs Local Ask"), 1)) * 100;
   const gBm25 = parseLeadingNumber(cell(requireRow(globalTable, (r) => /BM25/i.test(r[0] ?? ""), "vs BM25"), 1)) * 100;
@@ -2635,7 +2418,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
   return {
     eyebrow: "Natural-Language Questions",
     heading: "DBpedia question answering accuracy and cost efficiency",
-    summary: "Predicate-use grounding lifts held-out accuracy across every provider to 63–75% on 150 unseen 1.01B-quad DBpedia questions, at as low as $0.0029 per correct answer.",
+    summary: "On 150 held-out QALD-9-plus questions, final scores ranged from 95 to 113 correct. GPT-6 Luna cost $0.0029 per correct answer.",
     tabs: [
       {
         label: "Unseen (150 Qs)",
@@ -2688,26 +2471,8 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
           },
         ],
       },
-      {
-        label: "Grounding Query Rewrite",
-        charts: [
-          {
-            id: "nl-values-rewrite",
-            title: "VALUES pushdown into GRAPH ?g UNION",
-            subtitle: "Lower is better · log scale · 10.1M quads (atlas)",
-            direction: "lower",
-            scale: "log",
-            headline: fmtMs(vAfter),
-            badge: `${fmtRatio(speedupRatio(vAfter, vBefore, "lower"))} faster`,
-            bars: [
-              { label: "With pushdown", value: vAfter, display: fmtMs(vAfter), highlight: true },
-              { label: "Before pushdown", value: vBefore, display: fmtMs(vBefore) },
-            ],
-          },
-        ],
-      },
     ],
-    footnote: "Model scores depend on providers and prompts. Paid runs executed under explicit spending caps against the 1.01B-quad English DBpedia database.",
+    footnote: "The provider comparison used dfc799dc for Anthropic, 3a138901 for OpenAI and d51f1c0d for Gemini. The later ace00e4b study separately checks seven possible overlaps.",
   };
 }
 
@@ -2856,108 +2621,6 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   };
 }
 
-function buildWebUiCharts(docsDir: string): BenchmarkChartSection {
-  const tables = readDocTables(docsDir, "benchmarks/web-ui-scale/RESULTS.md");
-  const openTable = requireTable(tables, (t) => /Opening the editor/i.test(t.heading) && t.headers.includes("First row"), "UI opening editor");
-  const scrollTable = requireTable(tables, (t) => /Scrolling through 10,000 rows/i.test(t.heading), "UI scrolling");
-  const headTable = requireTable(tables, (t) => /head of the summary/i.test(t.heading), "UI summary head");
-
-  const chebiOld = requireRow(openTable, (r) => /ChEBI lite, older/i.test(r[0] ?? ""), "ChEBI older");
-  const chebiNew = requireRow(openTable, (r) => /ChEBI lite, newer/i.test(r[0] ?? ""), "ChEBI newer");
-  const taxOld = requireRow(openTable, (r) => /300,000 classes, older/i.test(r[0] ?? ""), "300k older");
-  const taxNew = requireRow(openTable, (r) => /300,000 classes, newer/i.test(r[0] ?? ""), "300k newer");
-
-  const firstRowCol = colIndex(openTable, /^First row$/i);
-  const heapCol = colIndex(openTable, /^JS heap$/i);
-
-  const cOldMs = parseTimeMs(cell(chebiOld, firstRowCol));
-  const cNewMs = parseTimeMs(cell(chebiNew, firstRowCol));
-  const tOldMs = parseTimeMs(cell(taxOld, firstRowCol));
-  const tNewMs = parseTimeMs(cell(taxNew, firstRowCol));
-  const cOldHeap = parseLeadingNumber(cell(chebiOld, heapCol));
-  const cNewHeap = parseLeadingNumber(cell(chebiNew, heapCol));
-
-  const domRow = requireRow(scrollTable, (r) => /^DOM nodes$/i.test(r[0] ?? ""), "scroll DOM nodes");
-  const domOld = parseLeadingNumber(cell(domRow, 1));
-  const domNew = parseLeadingNumber(cell(domRow, 2));
-
-  const head1m = requireRow(headTable, (r) => /1 million classes/i.test(r[0] ?? ""), "1M summary head");
-  const fullColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Full summary, cold/i)));
-  const headColdMs = parseTimeMs(cell(head1m, colIndex(headTable, /Head, cold/i)));
-
-  return {
-    eyebrow: "Web UI at Scale",
-    heading: "Virtualized Workbench trees and lightweight ontology headers",
-    summary: "Paging hierarchy rows and loading ?view=head cut ChEBI lite startup latency by 11×, JS heap by 28× and 10,000-row DOM nodes by 161×.",
-    charts: [
-      {
-        id: "ui-open-chebi",
-        title: "Editor first row · ChEBI lite",
-        subtitle: "Lower is better · time to first rendered row",
-        direction: "lower",
-        headline: fmtMs(cNewMs),
-        badge: `${fmtRatio(speedupRatio(cNewMs, cOldMs, "lower"))} faster`,
-        bars: [
-          { label: "Newer UI", value: cNewMs, display: fmtMs(cNewMs), highlight: true },
-          { label: "Older UI", value: cOldMs, display: fmtMs(cOldMs) },
-        ],
-      },
-      {
-        id: "ui-open-300k",
-        title: "Editor first row · 300k-class taxonomy",
-        subtitle: "Lower is better · time to first rendered row",
-        direction: "lower",
-        headline: fmtMs(tNewMs),
-        badge: `${fmtRatio(speedupRatio(tNewMs, tOldMs, "lower"))} faster`,
-        bars: [
-          { label: "Newer UI", value: tNewMs, display: fmtMs(tNewMs), highlight: true },
-          { label: "Older UI", value: tOldMs, display: fmtMs(tOldMs) },
-        ],
-      },
-      {
-        id: "ui-chebi-heap",
-        title: "JS heap on open · ChEBI lite",
-        subtitle: "Lower is better · log scale · MB",
-        direction: "lower",
-        scale: "log",
-        headline: `${fmtNum(cNewHeap, 1)} MB`,
-        badge: `${fmtRatio(speedupRatio(cNewHeap, cOldHeap, "lower"))} smaller`,
-        bars: [
-          { label: "Newer UI", value: cNewHeap, display: `${fmtNum(cNewHeap, 1)} MB`, highlight: true },
-          { label: "Older UI", value: cOldHeap, display: `${fmtNum(cOldHeap, 0)} MB` },
-        ],
-      },
-      {
-        id: "ui-scroll-dom",
-        title: "DOM nodes scrolling 10,000 rows",
-        subtitle: "Lower is better · log scale · 300k taxonomy",
-        direction: "lower",
-        scale: "log",
-        headline: `${fmtNum(domNew, 0)} nodes`,
-        badge: `${fmtRatio(speedupRatio(domNew, domOld, "lower"))} fewer`,
-        bars: [
-          { label: "Newer UI (virtualized)", value: domNew, display: fmtNum(domNew, 0), highlight: true },
-          { label: "Older UI", value: domOld, display: fmtNum(domOld, 0) },
-        ],
-      },
-      {
-        id: "ui-summary-head",
-        title: "Ontology summary cold latency · 1M classes",
-        subtitle: "Lower is better · log scale · ?view=head vs full (wally)",
-        direction: "lower",
-        scale: "log",
-        headline: fmtMs(headColdMs),
-        badge: `${fmtRatio(speedupRatio(headColdMs, fullColdMs, "lower"))} faster`,
-        bars: [
-          { label: "Head (?view=head)", value: headColdMs, display: fmtMs(headColdMs), highlight: true },
-          { label: "Full summary", value: fullColdMs, display: fmtMs(fullColdMs) },
-        ],
-      },
-    ],
-    footnote: "Browser measurements compare UI build 4ab93ecb against a199a8ae in headless Chromium; summary head measurements ran on wally.",
-  };
-}
-
 type ChartBuilder = (docsDir: string) => BenchmarkChartSection;
 
 const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
@@ -2974,19 +2637,21 @@ const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
   "benchmarks/vector": buildVectorCharts,
   "benchmarks/spatial": buildSpatialCharts,
   "benchmarks/graph": buildGraphCharts,
-  "benchmarks/engine": buildEngineCharts,
   "benchmarks/loading": buildLoadingCharts,
   "benchmarks/writes": buildWritesCharts,
   "benchmarks/bindings": buildBindingsCharts,
   "benchmarks/natural-language": buildNaturalLanguageCharts,
   "benchmarks/memory": buildMemoryCharts,
-  "benchmarks/web-ui-scale": buildWebUiCharts,
 };
 
 /** Every entry id that has a visual benchmark chart section. */
 export const BENCHMARK_CHART_PAGE_IDS: readonly string[] = Object.keys(BUILDERS);
 
 const cache = new Map<string, BenchmarkChartSection>();
+
+export function invalidateBenchmarkCharts() {
+  cache.clear();
+}
 
 /**
  * Locate the repository's `docs/` directory whether called from unbundled
@@ -3018,11 +2683,10 @@ export function getBenchmarkCharts(entryId: string, docsDir?: string): Benchmark
 }
 
 /**
- * Compute bar width percentage in [4, 100] for linear or logarithmic scaling.
- * Zero values render a minimal 2% stub so zero-throughput cells stay visible.
+ * Linear bars start at zero. Log bars start below the smallest positive value.
  */
 export function barWidthPercent(value: number, values: readonly number[], scale: ChartScale = "linear"): number {
-  if (value <= 0) return 2;
+  if (value <= 0) return 0;
   const positives = values.filter((v) => v > 0);
   if (positives.length === 0) return 0;
   const max = Math.max(...positives);
@@ -3039,5 +2703,41 @@ export function barWidthPercent(value: number, values: readonly number[], scale:
     return Math.max(8, Math.min(100, Math.round(pct * 10) / 10));
   }
 
-  return Math.max(4, Math.min(100, Math.round((value / max) * 1000) / 10));
+  return Math.min(100, (value / max) * 100);
+}
+
+/** Editorial selection v1. Both surfaces use the published milliseconds column. */
+const featured = {
+  page: "benchmarks/watdiv",
+  chart: "watdiv-all",
+  report: "/benchmarks/watdiv/#watdiv",
+};
+
+export function featuredMeasurement(docsDir?: string) {
+  const chart = getBenchmarkCharts(featured.page, docsDir)?.charts?.find((c) => c.id === featured.chart);
+  const sparkles = chart?.bars.find((b) => b.label === "Sparkles");
+  if (!sparkles || !chart?.title.includes("20 templates") || !sparkles.display.endsWith(" ms")) {
+    throw new Error("Review the homepage WatDiv cohort and units");
+  }
+  return { value: sparkles.display, href: featured.report };
+}
+
+/** Keep the chart's scope, displayed values and caveats in both Nimbus exports. */
+export function chartMarkdown(section: BenchmarkChartSection): string {
+  const text = (s: string) => s.replace(/([\\`*_[\]<>])/g, "\\$1");
+  const parts = [`**${text(section.heading)}**`, text(section.summary)];
+  for (const tab of section.tabs ?? [{ label: "", charts: section.charts ?? [] }]) {
+    if (tab.label) parts.push(`**${text(tab.label)}**`);
+    for (const chart of tab.charts) {
+      const values = chart.bars.map((bar) =>
+        `- ${text(bar.label)}${bar.note ? ` (${text(bar.note)})` : ""} · ${text(bar.display)}`
+      );
+      const readout = [chart.headline, chart.badge].filter(Boolean).join(" · ");
+      parts.push(`**${text(chart.title)}** · ${text(chart.subtitle)}`, text(readout), values.join("\n"));
+      if (chart.caption) parts.push(text(chart.caption));
+      if (chart.href) parts.push(`[${text(chart.hrefLabel ?? "Full report")}](${chart.href})`);
+    }
+  }
+  if (section.footnote) parts.push(text(section.footnote));
+  return parts.join("\n\n") + "\n\n";
 }

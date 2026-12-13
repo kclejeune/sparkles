@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 568" width="680" height="568" role="img" aria-label="Search and graph analysis overview: the RDF Store MVCC Snapshot feeds four specialized indexes and projections (BM25 Full-Text, HNSW Vector Index, GeoSPARQL Spatial R-Tree, CSR Graph Projection). Callers can query any index directly via SPARQL or HTTP (text:query, spk:vectorSearch, geof:*, path:search) OR optionally combine multiple indexes via RRF Hybrid Fusion (spk:hybridSearch), before engine-enforced Caller-Filtered Results.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 640" width="680" height="640" role="img" aria-label="Text and vector ranks combine in hybrid search. Spatial and graph queries run separately. Entity typeahead reads the branch head.">
   <style>
     :root {
       --sp-card: #ffffff;
@@ -41,10 +41,8 @@
   <text x="640" y="54" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">shared commit view</text>
   <text x="40" y="86" fill="var(--sp-muted-fg)" font-size="13.5">Consistent base generation + active delta overlay</text>
 
-  <!-- Fan-out connectors -->
-  <line x1="178" y1="104" x2="178" y2="124" stroke="var(--sp-brand)" stroke-width="2" />
+  <path d="M178 104 V124 M502 104 V124 M340 104 V212 H178 V218 M340 212 H502 V218" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
   <polygon points="172,122 178,132 184,122" fill="var(--sp-brand)" />
-  <line x1="502" y1="104" x2="502" y2="124" stroke="var(--sp-brand)" stroke-width="2" />
   <polygon points="496,122 502,132 508,122" fill="var(--sp-brand)" />
 
   <!-- Stage 2: 2x2 Grid of Specialized Indexes / Projections -->
@@ -64,22 +62,15 @@
   <text x="364" y="246" fill="var(--sp-fg)" font-size="15" font-weight="600">CSR Graph Projection</text>
   <text x="364" y="271" fill="var(--sp-muted-fg)" font-size="12" class="mono">path:search · PageRank · Leiden</text>
 
-  <!-- Shared index bus splitting to Direct (left) OR RRF Fusion (right) -->
-  <line x1="178" y1="290" x2="178" y2="308" stroke="var(--sp-brand)" stroke-width="2" />
-  <line x1="502" y1="290" x2="502" y2="308" stroke="var(--sp-brand)" stroke-width="2" />
-  <line x1="178" y1="308" x2="502" y2="308" stroke="var(--sp-brand)" stroke-width="2" />
-
-  <!-- Drop -> Direct Path (left) -->
-  <line x1="178" y1="308" x2="178" y2="334" stroke="var(--sp-brand)" stroke-width="2.2" />
+  <!-- Spatial and graph operators return bindings directly. -->
+  <path d="M178 290 V334 M502 290 V303 H178" fill="none" stroke="var(--sp-brand)" stroke-width="2" />
   <polygon points="172,332 178,342 184,332" fill="var(--sp-brand)" />
-  <rect x="104" y="311" width="148" height="18" rx="4" fill="var(--sp-card)" />
-  <text x="178" y="324" text-anchor="middle" fill="var(--sp-brand)" font-size="11.5" font-weight="600" class="mono">direct single-index</text>
 
-  <!-- Drop -> Optional RRF Fusion (right) -->
-  <line x1="502" y1="308" x2="502" y2="334" stroke="var(--sp-brand)" stroke-width="2" stroke-dasharray="4 3" />
-  <polygon points="496,332 502,342 508,332" fill="var(--sp-brand)" />
-  <rect x="442" y="311" width="120" height="18" rx="4" fill="var(--sp-card)" />
-  <text x="502" y="324" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="11.5" font-weight="600" class="mono">multi-index fuse</text>
+  <!-- Only text and vector ranks enter reciprocal rank fusion. -->
+  <path d="M24 170 H12 V318 H502 V334 M656 170 H668 V318 H502" fill="none" stroke="var(--sp-muted-fg)" stroke-width="2" stroke-dasharray="4 3" />
+  <polygon points="496,332 502,342 508,332" fill="var(--sp-muted-fg)" />
+  <rect x="260" y="308" width="160" height="20" rx="4" fill="var(--sp-card)" />
+  <text x="340" y="322" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="11.5" class="mono">text + vector ranks</text>
 
   <!-- Stage 3A (Left): Direct SPARQL & HTTP Index Queries -->
   <rect x="24" y="344" width="308" height="100" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.6" />
@@ -93,7 +84,7 @@
   <rect x="362" y="358" width="126" height="22" rx="11" fill="var(--sp-card)" stroke="var(--sp-border-strong)" stroke-width="1" />
   <text x="425" y="373" text-anchor="middle" fill="var(--sp-muted-fg)" font-size="11.5" font-weight="600" class="mono">OPTIONAL FUSION</text>
   <text x="362" y="403" fill="var(--sp-fg)" font-size="14.5" font-weight="600">RRF Hybrid Fusion</text>
-  <text x="362" y="427" fill="var(--sp-brand)" font-size="11.5" font-weight="600" class="mono">spk:hybridSearch · typeahead</text>
+  <text x="362" y="427" fill="var(--sp-brand)" font-size="11.5" font-weight="600" class="mono">spk:hybridSearch</text>
 
   <!-- Both paths converge -> Caller-Filtered Results -->
   <line x1="178" y1="444" x2="178" y2="466" stroke="var(--sp-brand)" stroke-width="2.2" />
@@ -105,5 +96,11 @@
   <rect x="24" y="476" width="632" height="68" rx="12" fill="var(--sp-muted)" stroke="var(--sp-brand)" stroke-width="1.5" />
   <text x="40" y="503" fill="var(--sp-fg)" font-size="15.5" font-weight="600">Caller-Filtered Results</text>
   <text x="640" y="503" text-anchor="end" fill="var(--sp-brand)" font-size="12" font-weight="600" class="mono">graph &amp; triple grants</text>
-  <text x="40" y="528" fill="var(--sp-muted-fg)" font-size="13">SPARQL bindings · HTTP search endpoints · join pushdown enforced at engine</text>
+  <text x="40" y="528" fill="var(--sp-muted-fg)" font-size="13">SPARQL bindings and HTTP results</text>
+  <rect x="24" y="560" width="632" height="56" rx="12" fill="var(--sp-muted)" stroke="var(--sp-border-strong)" />
+  <text x="40" y="593" fill="var(--sp-fg)" font-size="14" font-weight="600">Branch head</text>
+  <path d="M148 588 H197 M190 583 L197 588 L190 593" stroke="var(--sp-brand)" stroke-width="2" fill="none" />
+  <text x="213" y="593" fill="var(--sp-fg)" font-size="14">Entity index</text>
+  <path d="M320 588 H369 M362 583 L369 588 L362 593" stroke="var(--sp-brand)" stroke-width="2" fill="none" />
+  <text x="385" y="593" fill="var(--sp-fg)" font-size="14">Typeahead under caller grants</text>
 </svg>

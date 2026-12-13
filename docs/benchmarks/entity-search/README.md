@@ -9,7 +9,7 @@ biomedical ontologies, ChEBI lite and the Gene Ontology. They give the latency o
 typeahead queries with and without typos, the time and memory of building the index, and
 the cost of keeping it current across commits. The search and its limits are described
 in the [search guide](../../search/README.md#entity-search) and in
-[U12](../../specs/U12-ontology-workbench/SPEC.md#ontology-browser-search).
+[the ontology browser specification](../../specs/U12-ontology-workbench/SPEC.md#ontology-browser-search).
 
 Read the [results](RESULTS.md), a
 [manual report](../README.md#evidence-and-generated-reports) of the retained run record,

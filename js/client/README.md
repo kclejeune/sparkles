@@ -1,49 +1,127 @@
 # @sparkles-rdf/client
 
-A streaming TypeScript client for Sparkles and plain SPARQL endpoints, with RDF/JS terms and generated types for the complete Sparkles administrative API. The client uses standard Fetch and Web Streams APIs in Node.js 22.12+ and browsers.
+Use this TypeScript client when a server owns the dataset. It uses Fetch and
+Web Streams in Node.js 22.12 or later and in browsers. For a database directory
+owned by the application, use the [embedded engine](../engine/README.md).
 
-```ts
-import { SparklesClient, factory } from '@sparkles-rdf/client';
+## Query a server
 
-const client = new SparklesClient('http://localhost:3030', { token: 'your-token' });
-const dataset = client.dataset('wiki', 'work');
-const result = await dataset.select('SELECT ?s WHERE { ?s ?p ?o }');
+The packages are unpublished. Run `mise run node:build` from the repository
+root to build the workspace. The HTTP client itself needs no native addon.
+For this exercise, start a loopback server in an empty directory with
+`sparkles serve --data ./data --mem books`. Wait for
+[`/$/ready/books`](../../docs/operations/README.md#startup-and-shutdown) to return
+`200`. The dataset is temporary and disappears when the server stops.
+
+Save the following as `js/client/example.mjs` and run `node js/client/example.mjs`
+from the repository root. The first query prints `false` on an empty dataset.
+The insert makes the second query print `A book`.
+
+```js
+import { SparklesClient } from '@sparkles-rdf/client';
+
+const client = new SparklesClient('http://127.0.0.1:3030');
+const books = client.dataset('books');
+const pattern = '<https://example.org/book> <https://example.org/title>';
+console.log(await books.ask(`ASK { ${pattern} ?title }`));
+await books.update(`INSERT DATA { ${pattern} "A book" }`, { message: 'Add a title' });
+const rows = await books.select(`SELECT ?title WHERE { ${pattern} ?title }`);
 try {
-  for await (const row of result) console.log(row.get('s')?.value);
+  for await (const row of rows) console.log(row.get('title')?.value);
 } finally {
-  await result.close();
+  await rows.close();
 }
-
-const update = await dataset.update('INSERT DATA { <urn:s> <urn:p> 1 }', {
-  message: 'Add an example',
-});
-console.log(update.inserted, update.receipt?.commit.seq); // bigint
-
-const response = await dataset.graphs.get(factory.namedNode('urn:graph'));
-console.log(await response.text());
-
-const { data, error } = await client.api.GET('/$/datasets/{name}', {
-  params: { path: { name: 'wiki' } },
-});
 ```
 
-`query()` returns a bindings stream, a quads stream, or `{ type: 'boolean', value }`. `select()`, `ask()`, and `construct()` check that result kind. SELECT JSON and N-Quads are decoded incrementally, including RDF 1.2 triple terms and directional language literals. Supply `factory` in query options to construct terms with another RDF/JS factory. Break from iteration or call `close()` to cancel the body and release reader ownership; `toArray()` consumes and closes the stream.
+The example uses a constant RDF pattern. For a named branch that already
+exists, use `client.dataset('books', 'work')`. The branch applies to writes
+as well as reads.
 
-A SELECT result exposes a frozen `variables` array in the order declared by the server, including variables that never bind. When the JSON response lists the bindings before the head, the client stages at most 10,000 rows and 8 Mi UTF-16 token units before the declaration. A larger staged result rejects with `BudgetExceededError`.
+## Read and close results
 
-Queries accept `baseIri`, `prefixes`, `defaultGraph`, `namedGraphs`, `timeout` in milliseconds, `signal`, `at`, `includeInferred`, `maxRows`, `maxRowsProduced`, `noCache`, and `describe`. The union default graph setting cannot be overridden per remote request. Remote `maxMemoryBytes` must be a whole positive number of MiB, matching the HTTP budget parameter. Unsupported native options, such as pre-bound variables and transfer batch sizes, throw `UnsupportedError` before dispatch. Commit receipts, update counts and the `commits()` history helper use bigint; unsafe JSON numbers are rejected rather than silently rounded. The generated `api` surface retains the wire JSON types and returns `{ data, error, response }`.
+`query()` returns a bindings stream, a quad stream or `{ type: 'boolean', value }`.
+Use `select()`, `construct()` or `ask()` to check the expected kind.
+The client decodes SELECT JSON and N-Quads incrementally, including directional
+literals and RDF 1.2 triple terms. Pass `factory` to build terms with another
+RDF/JS factory.
 
-Graph Store operations are `graphs.get`, `put`, `post`, and `delete`. A graph is a NamedNode or DefaultGraph. Omitting it targets the default graph. Writes take an RDF body and `contentType`. `put` also accepts `ifMatch` from a prior read's ETag. Sparkles writes forward `message`. Remote write methods reject `dryRun`, `noWait` and `ifHead` before dispatch. The `commits({ limit, before, after, signal })` helper preserves the selected branch in pagination links.
+Consume the stream to completion before treating an answer as complete. Breaking
+out of a loop or calling `close()` cancels the body and releases the reader.
+`toArray()` collects the entire stream and closes it. A query's `signal` and
+local `timeout` in milliseconds cover the request and body consumption.
+
+## Query options
+
+- Set `baseIri`, `prefixes`, `defaultGraph` and `namedGraphs` to control name resolution and graph selection.
+- On Sparkles, use `at` for a historical read, `includeInferred` for inference and `noCache` to bypass the cache. The server also accepts `execution`, `describe` and `aggregateErrors`.
+- Limit work with `maxRows`, `maxRowsProduced` and `maxMemoryBytes`. The remote memory limit must be a positive whole number of MiB expressed in bytes, such as `16 * 1024 * 1024`.
+- Remote queries reject `bindings`, `batchSize`, `batchBytes` and `unionDefaultGraph` with `UnsupportedError` before dispatch.
+
+## Preview a change
 
 On a named Sparkles dataset, `previewUpdate(text, { changes: 10 })` returns a typed report with the head, candidate commit, outcome and per-graph changes. The client sends one request using the Sparkles preview media type and requires a marked preview response. This representation requires server support. Older Sparkles servers reject the request before evaluating the update. Marked validation and storage refusals return the preview report, with the refusal in `outcome`. Generic SPARQL endpoints reject `previewUpdate()`. The storage byte fields and the refusal's `limit` and `requested` fields are JavaScript numbers. Values outside the safe integer range can be rounded by JSON decoding.
 
-`update(text)` submits a single SPARQL Update request. `batch([first, second])` checks the boundaries of individual operations and assembles one request. Each entry can end in a semicolon. Sparkles accepts declarations in the first entry or as shared `baseIri` and `prefixes` options. It executes the request in one transaction, rolling back if any operation fails. Plain endpoints govern their own atomicity. A server body-size refusal reports the batch's statement count and UTF-8 size. The `batch(callback)` overload collects statements synchronously. Interactive transactions with reads and writes between steps are available through the embedded engine's `transaction()` API.
+Batch and preview POSTs refuse redirects.
 
-Batch and preview POSTs refuse redirects. Write requests are never retried. Queries and safe reads retry 429/502/503/504 responses up to `maxRetries` (default 3), honoring a bounded Retry-After and cancellation. `signal` and local timeout cover request and streamed body consumption, including injected Fetch implementations. A lost response to a write can leave its final outcome unknown. Consult history before retrying it.
+## Writes and batches
 
-For browser cookie sessions, set `credentials: 'include'`. Unsafe calls obtain the current session's CSRF token through `/$/whoami`, or use a supplied `csrfToken` string/function. Basic credentials, bearer tokens and injected `fetch` are also supported. The typed administrative client shares the same authentication, credentials and cancellation handling.
+`batch([first, second])` submits one request. Each update may end in a semicolon.
+Sparkles accepts declarations in the first entry or shared `baseIri` and `prefixes`
+options. Sparkles rolls back the whole batch if any operation fails. Other servers
+control their own atomicity. A body-size refusal reports the statement count and UTF-8 size.
 
-```ts
+`batch(callback)` joins synchronous `batch.update(text)` calls into one SPARQL
+Update request. It rejects empty batches and asynchronous callbacks. For
+queries against pending changes, use an [embedded transaction](../engine/README.md#transactions).
+
+The following example continues with the disposable `books` dataset. It changes
+the title and then checks the result in a separate request.
+
+```js
+await books.batch((batch) => {
+  batch.update(`DELETE DATA { ${pattern} "A book" }`);
+  batch.update(`INSERT DATA { ${pattern} "Second edition" }`);
+});
+console.log(await books.ask(`ASK { ${pattern} "Second edition" }`)); // true
+```
+
+Sparkles accepts a commit `message`. Remote writes reject `dryRun: true`,
+`noWait: true` and `ifHead`. Typed update counts and commit numbers use
+`bigint`. Unsafe JSON integers in those fields cause an error.
+
+The client never retries updates. A lost response can leave the outcome
+unknown. Check the selected branch with `books.commits({ limit: 10 })`
+before resubmitting. History accepts `before`, `after` and `signal` and
+keeps the branch in pagination links. Queries and safe reads retry
+`429`, `502`, `503` and `504` up to `maxRetries` times, three by default,
+with a bounded wait for `Retry-After`.
+
+## Graph Store and administration
+
+Use `books.graphs.get`, `put`, `post` or `delete` with a named or default graph.
+Omitting the graph selects the default graph. Supply the RDF body and
+`contentType` for PUT or POST. To guard a replacement, pass the ETag from a
+prior GET as `ifMatch` on PUT.
+
+```js
+const { data, error, response } = await client.api.GET('/$/datasets/{ds}', {
+  params: { path: { ds: 'books' } },
+});
+if (error) throw new Error(`Dataset lookup failed: ${response.status}`);
+console.log(data);
+```
+
+The generated `api` keeps the wire JSON types. It shares the client's authentication,
+credentials and cancellation handling. Configure Basic credentials or a bearer
+`token` on the client. For browser cookie sessions set `credentials: 'include'`.
+Unsafe requests can obtain a CSRF token from `/$/whoami` or use a supplied
+`csrfToken` string or function. An injected `fetch` is also supported.
+
+## Other SPARQL servers
+
+Replace the example URLs with the service's protocol endpoints.
+
+```js
 const endpoint = SparklesClient.endpoint('https://example.org/sparql?tenant=a', {
   updateUrl: 'https://example.org/update?tenant=a',
   graphStoreUrl: 'https://example.org/data?tenant=a',
@@ -51,4 +129,8 @@ const endpoint = SparklesClient.endpoint('https://example.org/sparql?tenant=a', 
 console.log(await endpoint.ask('ASK { ?s ?p ?o }'));
 ```
 
-Plain endpoints preserve existing URL parameters and support protocol graph selection, BASE/PREFIX declarations and local cancellation. Sparkles-specific snapshots, inferred overlays, budgets, DESCRIBE overrides, history and commit messages throw `UnsupportedError`. A successful 204 Update carries no counts: the result sets both counts to zero with `countsReported: false`.
+Plain endpoints preserve URL parameters and support graph selection, BASE,
+PREFIX and local cancellation. Sparkles snapshots, inferred overlays, budgets,
+DESCRIBE overrides, history and commit messages are unavailable.
+A successful `204` update reports `countsReported: false`. Its two zero counts
+mean the server supplied no counts.

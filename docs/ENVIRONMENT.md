@@ -142,15 +142,9 @@ environment variables where applicable.
 
 ## Diagnostics, fault injection, and conformance harnesses
 
-These variables turn off internal fast paths for diagnosis (in-place request runs, I/O
-hints, demand-driven closures and group commit), enable internal classifier diagnostics,
-feature-gated fault or test probes, core gate host and revision selection, and external
-W3C conformance suites. The defaults of the fast paths suit every deployment, and the
-switches exist to compare against them.
-Further resource-threshold gate settings live in `scripts/gate/config.sh` and
-[DEVELOPMENT.md](DEVELOPMENT.md). Process-local child-process IPC variables used by crash
-and isolation unit tests, standalone benchmark and probe knobs under `examples/` and
-`scripts/`, and Playwright UI runner variables are omitted from this table.
+Use these switches to diagnose request scheduling, read-ahead, reasoning and group
+commit. Fault injection and binding probes require test features. The
+[development guide](DEVELOPMENT.md) covers conformance suites and build settings.
 
 | Variable | Default | Valid values | Subsystem | Purpose |
 |---|---|---|---|---|
@@ -164,12 +158,6 @@ and isolation unit tests, standalone benchmark and probe knobs under `examples/`
 | `SPARKLES_FMT_FAULT` | Unset, off | `drop-token` | `crates/sparkles-fmt/src/check/mod.rs` | Injects a dropped-token fault in `sparkles-fmt` when compiled with the `fault-injection` feature. |
 | `SPARKLES_TEST_ALGO_STATS_DIR` | Unset | Directory path containing `armed` | `crates/sparkles-node/src/admin/algo_stats_probe.rs` | Arms the feature-gated filesystem acknowledgement probe for isolated Node.js algorithm tests. |
 | `SPARKLES_TEST_JVM_ALGORITHM_DIR` | Unset | Directory path containing `armed.json` | `crates/sparkles-ffi/src/algorithms/probe.rs` | Arms the feature-gated filesystem acknowledgement probe for isolated JVM algorithm tests. |
-| `SPARKLES_BENCH_HOST` | `forge` | SSH host alias | `scripts/gate/config.sh` | Identifies the designated benchmark host excluded from CI, builds, and gate runs. |
-| `SPARKLES_GATE_CONFIG` | `~/.config/sparkles/gate.env` | Filesystem path | `scripts/gate/config.sh` | Locates the shell environment file configuring gate hosts and thresholds. |
-| `GATE_HOSTS` | `wally` | Space-separated SSH host aliases | `scripts/gate/config.sh` | Lists the hosts eligible to run gate jobs, automatically excluding `SPARKLES_BENCH_HOST`. |
-| `GATE_PRIMARY` | First entry of `GATE_HOSTS`, else `wally` | SSH host alias | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Selects the primary host for `scripts/gate/gate.sh`, overriding `WALLY_HOST` and `GATE_HOSTS`. |
-| `GATE_HELPER` | First non-primary host in `GATE_HOSTS`, else `none` | SSH host alias or `none` | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Selects the optional helper host used by `scripts/gate/gate.sh` to offload parallel checks. |
-| `GATE_BASE` | `origin/main` | Git revision | `scripts/gate/gate.sh`, `scripts/gate/config.sh` | Sets the base revision used by `scripts/gate/gate.sh` to select checks from the diff. |
 | `SPARKLES_W3C_DIR` | Unset, falling back to sibling Jena checkout or skipping | Path to `rdf-tests-cg/sparql` | `crates/sparkles-core/tests/w3c.rs`, `crates/sparkles/tests/nesting.rs` | Points the W3C SPARQL conformance suite and formatter corpus tests at fetched test files. |
 | `SPARKLES_W3C_FILTER` | Unset, running all tests | Test IRI substring | `crates/sparkles-core/tests/w3c.rs` | Runs only W3C SPARQL conformance tests whose identifier contains the given substring. |
 | `SPARKLES_W3C_VERBOSE` | Unset, off | Any value enables verbose output | `crates/sparkles-core/tests/w3c.rs` | Prints detailed failure output during W3C SPARQL conformance runs. |

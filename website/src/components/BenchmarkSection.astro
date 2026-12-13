@@ -38,7 +38,7 @@ const tabSyncKey = `sparkles-bench-${pageId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
     <div class="sp-bench-tabs">
       <Tabs syncKey={tabSyncKey}>
         {section.tabs.map((tab) => (
-          <TabItem label={tab.label}>
+          <TabItem label={tab.label} tabindex="0">
             <div class="sp-bench-grid grid gap-4">
               {tab.charts.map((chart) => (
                 <BenchmarkChart chart={chart} wide={tab.charts.length === 1} />

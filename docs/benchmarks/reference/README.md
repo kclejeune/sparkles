@@ -4,64 +4,78 @@ description: Shared reference hardware, engine versions, timing rules and answer
 
 # Reference setup and methodology
 
-This page defines the shared hardware, engine versions, timing contract and answer-checking
-rules used across the published benchmark reports. Individual reports note any exception to
-this reference setup. [BENCHMARKING.md](../../BENCHMARKING.md) documents how to run the
-harnesses.
+These defaults apply to the reference engine comparisons. Workload reports
+specify exceptions, including placement and memory limits for full DBpedia,
+bindings, remote hosts and model evaluations. [BENCHMARKING.md](../../BENCHMARKING.md)
+covers the harnesses.
 
 | Context | Reference setting |
 |---|---|
-| Hardware | `forge` has an Intel Core i5-13500 with 6 performance and 8 efficiency cores (20 threads), 16 GiB of RAM and an NVMe SSD. `atlas` has the same CPU and runs the language-binding comparisons. Other hosts appear only where a report says so. |
-| OS and kernel | NixOS for the reference runs. Each measurement record identifies its kernel. |
+| Host | `forge` has an Intel Core i5-13500 with 6 performance and 8 efficiency cores, 20 threads, 16 GiB RAM and an NVMe SSD. |
+| Bindings | `atlas` uses the same CPU. |
+| OS | Reference runs use NixOS. Each record identifies the kernel. |
 | Sparkles | 0.1.0, release builds with default features, rustc 1.98 and 1.99. |
-| Other engines | QLever 0.5.48, Fluree 4.2.2 (release binary), Oxigraph 0.5.11 (server, pyoxigraph and JavaScript package), Apache Jena TDB2 6.2.0 with Fuseki 5.1.0, Jena 5.6.0 (TDB2 and TIM in the JVM comparison), rdflib 7.6.0, N3.js 2.13.11 with Comunica 5.4.1. |
-| Dates | Each table names its host, date and build revision. Sections without a date come from the runs of 2026-10-03 to 2026-10-09 on `forge`. |
-
-Reference engine comparisons run alone under a 12 GiB memory limit, with the timing client
-pinned to CPU 11 and result caches disabled. Full-data DBpedia, bindings, remote-host
-measurements and model evaluations specify their own limits and placement.
+| Servers | QLever 0.5.48, Fluree 4.2.2, Oxigraph 0.5.11 and Apache Jena TDB2 6.2.0 with Fuseki 5.1.0. |
+| Libraries | Jena 5.6.0 for TDB2 and TIM, pyoxigraph and Oxigraph JavaScript 0.5.11, rdflib 7.6.0 and N3.js 2.13.11 with Comunica 5.4.1. |
+| Provenance | Reports identify hosts, dates and builds. Undated sections use `forge` runs from 2026-10-03 to 2026-10-09. |
 
 ## Methodology and reproduction
 
-<a id="setup"></a>
-
 ### Setup
 
-| Aspect | Contract |
+`scripts/gen-data.py N` generates about 10.5 triples per person, including
+organisations, documents, typed literals, language-tagged titles, `foaf:knows`
+and citation graphs, and a small OWL class hierarchy. At 100,000 people the
+dataset has 1.05M triples. At 1,000,000 it has 10.5M triples in 1.12 GB of
+N-Triples. The published synthetic comparison used 28 queries. Check each
+record for the query set. `scripts/bench.sh` also covers expressions in
+BIND, ORDER BY and aggregate arguments alongside scans, counts, joins,
+OPTIONAL, paths, subqueries, grouping, sorting and point lookups.
+
+| Measurement | Procedure |
 |---|---|
-| Data | `scripts/gen-data.py N` generates about 10.5 triples per person (people, organisations, documents, typed literals, `foaf:knows` and citation graphs, language-tagged titles and a small OWL class hierarchy). N = 100,000 produces 1.05M triples; N = 1,000,000 produces 10.5M triples (1.12 GB of N-Triples). |
-| Queries | `scripts/bench.sh` runs 28 queries covering scans, counts, joins, OPTIONAL, property paths, subqueries, grouping, sorting, point lookups and expressions in BIND, ORDER BY and aggregate arguments. |
-| Isolation | Each engine runs alone on the machine, one after another, inside a systemd scope with a 12 GiB memory limit and no swap, so an engine that exceeds the limit is killed on its own. The OS page cache is warm except in cold runs. |
-| SSD state | The operator trims the SSD with `fstrim` before each batch of timed runs so free blocks do not stall loads or commits. Cold runs evict each engine's own files with `posix_fadvise` rather than dropping the whole page cache. Runs dated before 2026-10-23 relied on the host's weekly trim. |
-| Carried-over engines | A refresh may time Sparkles alone and reuse another engine's results when that engine's version, binary and host are unchanged. `bench-record.py build --reuse` rejects any change, records the carried-over dates, host and harness under `manifest.reused`, and still checks Sparkles' new answers against the other engines. |
-| Timing | hyperfine 1.20 times SPARQL protocol POSTs with TSV results, using 2 warm-ups and 10 timed runs. Times are mean ± σ in ms and include starting `curl` and the round trip (about 3.5 ms). The client runs on CPU 11 (the last performance core); servers are unpinned. |
-| Writes | Update latency measures a single-triple `INSERT DATA` into a named graph preceded by an untimed `DELETE DATA`, with an ASK before and after. Throughput measures 160 `star-join` requests from 16 unpinned `curl` clients. Memory records server RSS 2 s after the throughput run and peak RSS during it. |
-| Comparisons | A difference within 10% counts as a tie. No table cell is a significance test or confidence interval. |
+| Isolation | Each engine runs alone in a 12 GiB systemd scope without swap. The client uses CPU 11, the last performance core. Servers are unpinned. |
+| Storage | Run `fstrim` before each timed batch. Runs before 2026-10-23 relied on weekly trim. |
+| Page cache | The OS page cache stays warm except in cold runs, which evict only the engine's files with `posix_fadvise`. |
+| Query latency | Hyperfine 1.20 timed SPARQL POSTs returning TSV. The mean ± σ in ms covers 10 runs after 2 warm-ups, including `curl` startup and the round trip of about 3.5 ms. |
+| Update latency | An untimed `DELETE DATA` precedes a single-triple `INSERT DATA` into a named graph. ASK checks the state before and after. |
+| Throughput and memory | Sixteen unpinned `curl` clients send 160 `star-join` requests. The harness records peak server RSS during the run and RSS 2 s later. |
+| Ranking | Differences within 10% count as ties. The reference tables report neither significance tests nor confidence intervals. |
 
-No engine may answer from a result cache. Each engine runs with the following settings.
+A refresh can reuse peer results only with the same version, binary and host.
+`bench-record.py build --reuse` enforces this, records dates, host and harness
+under `manifest.reused` and checks the fresh Sparkles answers against peers.
 
-- Sparkles runs `sparkles serve --result-cache-mb 0` with every other setting at its default.
+Result caching is disabled throughout.
+
+- Sparkles runs `sparkles serve --result-cache-mb 0` with other settings at their defaults.
 - Jena loads with `tdb2.tdbloader` and serves with Fuseki and `-Xmx8G`. Fuseki has no result cache.
-- QLever runs with `-m 8G -j 16 --cache-max-size-single-entry 0B`, disabling result caching, and clears its cache before every timed run.
-- Fluree 4.2.2 is the checksum-verified release binary downloaded from the release archive. The flake's package of the same archive (`nix/fluree.nix`) patches the Linux executable for nixpkgs glibc, so its SHA-256 differs from the downloaded binary's; the published figures used the downloaded release binary. Fluree loads with `fluree create bench --from data.nt --chunk-size-mb 16` and serves with `fluree server run`, `FLUREE_CACHE_MAX_MB=4096` and `FLUREE_PATH_MAX_VISITED=20000000` (the default 1M traversal cap rejects `knows-reach` at 10.5M). Fluree has no result cache.
-- Oxigraph loads with `oxigraph load` followed by `oxigraph optimize`, and serves with `oxigraph serve --timeout-s 600`. The harness pipes N-Triples on standard input because `--file` in Oxigraph 0.5.11 parses in parallel chunks and splits blank node labels that appear across chunks.
+- QLever uses `-m 8G -j 16 --cache-max-size-single-entry 0B` and clears its cache before each timed run.
+- Fluree loads with `fluree create bench --from data.nt --chunk-size-mb 16` and serves
+  with `fluree server run`, `FLUREE_CACHE_MAX_MB=4096` and `FLUREE_PATH_MAX_VISITED=20000000`.
+  Its default 1M traversal cap rejects `knows-reach` at 10.5M. Fluree has no result cache.
+  The reference runs used the checksum-verified release binary. The flake's
+  `nix/fluree.nix` patches the same Linux archive for nixpkgs glibc, changing the SHA-256.
+- Oxigraph runs `oxigraph load`, `oxigraph optimize` and `oxigraph serve --timeout-s 600`.
+  Piping N-Triples on standard input preserves blank node labels that `--file`
+  splits across parallel chunks in 0.5.11.
 
 ### Answer checks
 
-`scripts/bench-answers.py` fetches every engine's answer to every query as SPARQL JSON
-before timing and fingerprints it by row count, by solution multiset under RDF term
-identity, and by solution multiset with numbers compared by value to 12 significant
-digits. An engine whose answer differs in value from the majority is marked † and left
-unranked unless an independent data oracle accepts the difference. Majority agreement is a
-screening rule rather than proof of correctness. Unresolved disagreements remain excluded,
-including the full DBpedia `births-by-decade` counts of 165 and 171, which have no
-retained independent data check. A ‡ marks equal values returned as different RDF terms.
-`export-500k` uses LIMIT without ORDER BY, so only its row count is checked.
+Before timing, `scripts/bench-answers.py` fetches each answer as SPARQL JSON.
+It checks row counts and fingerprints solution multisets both by RDF term identity
+and by numeric value to 12 significant digits. `export-500k` uses `LIMIT` without
+`ORDER BY`, so only its row count is checked.
+
+A † excludes a value disagreement with the majority unless an independent
+oracle accepts the answer. A ‡ normally marks equal values with different RDF
+terms. Local table notes take precedence. Agreement alone cannot prove correctness.
+Full DBpedia's `births-by-decade` counts of 165 and 171 remain unresolved because
+no independent check was retained.
 
 ### Engine failures
 
-The following peer failures occurred during measurements and are recorded as results
-rather than harness errors.
+The reports count these failures as engine results.
 
 - Fuseki 5.1 answers `knows-reach` with HTTP 500 after a `StackOverflowError` in its
   property-path engine at 1.05M and 10.5M. In one 10.5M run, that failure left TDB2's node
@@ -84,19 +98,22 @@ rather than harness errors.
 
 | Gap | Details |
 |---|---|
-| Larger scale | The largest measured dataset is English DBpedia at 1.24 billion triples. QLever targets 10⁹–10¹¹ triples (Wikidata, UniProt), where lazy evaluation, FSST vocabulary compression and IRI encoding matter more. Sparkles' FSST option is measured up to the DBpedia 50M slice. Sparkles spills cursor sorts, groupings, DISTINCT and joins when spill is enabled, while queries whose eager state outgrows its budget still fail. |
-| Data larger than RAM | Every measured store fits in RAM except the 28.7 GiB DBpedia index under a 14 GiB limit. |
-| Other standard benchmarks | SP²Bench at 10M, LUBM(100) and BSBM Explore and BI at 10M have reference-host comparisons, though BI's driver cells have not been rerun on the current engine. The 100M BSBM and SP²Bench scales, LUBM(1000) and OWL2Bench query comparisons remain open. LDBC, WatDiv stress testing and the Wikidata query log have no harness, and the 28 synthetic queries are hand-picked over a regular graph shape. |
-| Long write runs | Hours of sustained writes and compaction under load have not been compared across engines; `scripts/bench-longwrite.sh` has run only at smoke scale. |
+| Scale | English DBpedia at 1.24 billion triples is the largest dataset. Only its 28.7 GiB index under a 14 GiB limit exceeds RAM. |
+| Compression | QLever targets 10⁹–10¹¹ triples on Wikidata and UniProt, where lazy evaluation, FSST and IRI encoding matter more. Sparkles' FSST measurements stop at DBpedia 50M. |
+| Data larger than RAM | With spill enabled, cursor sorts, groupings, DISTINCT and joins can spill. Eager state beyond its budget still fails. |
+| Standard suites | Reference runs cover SP²Bench 10M, LUBM(100) and BSBM Explore and BI 10M. BI driver cells await a rerun on the current engine. |
+| Untested scales | BSBM and SP²Bench at 100M, LUBM(1000) and OWL2Bench lack peer query comparisons. |
+| Workload coverage | The 28 synthetic queries use a regular graph. LDBC, WatDiv stress testing and the Wikidata query log have no harness. |
+| Long write runs | Hours of sustained writes and compaction under load have not been compared across engines. `scripts/bench-longwrite.sh` has run only at smoke scale. |
 | Spatial and query-time reasoning | GeoSPARQL workloads and query-time reasoning have no peer comparisons. |
 | Result caches | Every published comparison runs with result caches disabled. |
-| Other hardware | Most comparisons use the reference Intel host. Cloud and development-laptop measurements are identified separately; broader hardware coverage remains open. |
+| Other hardware | Most comparisons use the reference Intel host. Cloud and development-laptop measurements are identified separately. Broader hardware coverage remains open. |
 
 ### Reproducing
 
-[BENCHMARKING.md](../../BENCHMARKING.md) documents the harnesses, modes and outputs,
-including local and remote regression comparisons. The commands below reproduce the
-published comparisons.
+[BENCHMARKING.md](../../BENCHMARKING.md) covers modes, outputs and local
+and remote regression runs. Use the recorded revisions and settings for
+the published comparisons.
 
 - `mise run bench [people] [workdir]` or `scripts/bench.sh` runs the synthetic suite.
   `--engines NAME` re-measures one engine and merges it into an existing run, and

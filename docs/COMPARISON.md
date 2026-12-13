@@ -1,194 +1,202 @@
 ---
-description: Feature comparison, additions and deliberate design divergences between Sparkles and Apache Jena/Fuseki, QLever, Fluree and Oxigraph.
+description: Decide which clients, data and operational guarantees carry over from Jena and Fuseki, QLever, Fluree or Oxigraph to Sparkles.
 ---
 
 # Sparkles compared
 
-This page compares Sparkles with Apache Jena/Fuseki, QLever, Fluree and Oxigraph across feature coverage, remaining differences and deliberate design divergences. [ARCHITECTURE.md](ARCHITECTURE.md) explains the engine design, the [query optimization reference](internals/OPTIMIZATIONS.md) records operator fast paths, [BENCHMARKS.md](BENCHMARKS.md#known-tradeoffs) lists measured results including losses, and [CAPABILITIES.md](CAPABILITIES.md) owns the capability matrix.
-
-Sparkles is an unreleased development build. Comparisons reflect documented scope rather than parity with every version or configuration; the [benchmark reference setup](benchmarks/reference/README.md) records the compared versions.
-
 ## Positioning overview
 
-![Sparkles positioning overview combining Apache Jena and Fuseki compatibility, QLever-style columnar indexes, Fluree-inspired commits and branches, and shared Oxigraph parser crates](images/sparkles-positioning.svg)
+Start with the part of the application that would be hardest to replace.
+Sparkles combines SPARQL, versioned RDF and ontology tools in one Rust engine.
+It has a single writer per dataset and is available as an experimental source build.
 
-| Engine | Core strength | Storage and runtime | Best fit |
-|---|---|---|---|
-| Sparkles | Fuseki compatibility on columnar indexes with MVCC commits, branches, OWL/SHACL and search. | Rust binary and bindings; 7 compressed permutations plus WAL delta. | Single-writer RDF workloads (with optional async read replicas) needing fast analytics, Jena protocols and versioning. |
-| Apache Jena / Fuseki | Broadest RDF ecosystem, ARQ extensions, Java APIs and pluggable assemblers. | JVM runtime; TDB2 copy-on-write B+trees and Lucene indexes. | Java applications requiring `OntModel`, Shiro or Java plugin hooks. |
-| QLever | Multi-billion-triple analytical SPARQL throughput with lazy block streaming. | C++ server; compressed permutation indexes with FSST vocabularies. | Read-heavy public endpoints at tens of billions of triples. |
-| Fluree | Signed, permissioned multi-ledger version history with Raft clustering and Cypher. | Rust server; columnar novelty indexes on file, S3 or DynamoDB. | Cryptographically verified ledgers and distributed multi-ledger deployments. |
-| Oxigraph | Lightweight embedded RDF store and WASM toolkit on RocksDB. | Rust, Python and JS/WASM; RocksDB LSM tree with 9 orders. | Minimal embedded or browser RDF stores without server administration. |
+| If the application depends on… | What changes with Sparkles? |
+|---|---|
+| [Jena or Fuseki](#vs-apache-jena--fuseki) for Java extensions and SPARQL clients | Standard HTTP requests carry over. Java extensions need the JVM binding or a replacement. TDB2 files require conversion. |
+| [QLever](#vs-qlever) for large analytical endpoints | Compare the actual queries, peak memory and update requirements. Test result identity before comparing times. |
+| [Fluree](#vs-fluree) for signed ledger history | Sparkles supports branches and retained revisions. It does not sign commits or provide a quorum of writers. |
+| [Oxigraph](#vs-oxigraph) for embedded applications | Sparkles offers native bindings and a server. Applications that run the store inside a browser still need a WebAssembly engine. |
 
-* [Feature comparison by engine](#feature-comparison-by-engine)
-  * [vs. Apache Jena / Fuseki](#vs-apache-jena--fuseki)
-  * [vs. QLever](#vs-qlever)
-  * [vs. Fluree](#vs-fluree)
-  * [vs. Oxigraph](#vs-oxigraph)
-* [Divergences from Jena / QLever (decisions)](#divergences-from-jena--qlever-decisions)
-  * [General](#general)
-  * [Server defaults](#server-defaults)
-  * [GeoSPARQL](#geosparql)
+The comparisons below use documented interfaces. The [reference setup](benchmarks/reference/README.md)
+identifies the versions used for measurements. Individual reports describe exceptions.
+Check the [capability matrix](CAPABILITIES.md#capability-status) for current scope
+and the [measured tradeoffs](BENCHMARKS.md#known-tradeoffs) for cases where
+other engines have an advantage. The [design decisions](#divergences-from-jena--qlever-decisions)
+explain differences in results and server defaults.
 
 ## Feature comparison by engine
 
 ### vs. Apache Jena / Fuseki
 
-| Area | Jena / Fuseki | Sparkles |
+#### Fuseki migration checklist
+
+Test an existing client against a fresh dataset before changing its production URL.
+The [Fuseki guide](USAGE.md#fuseki-and-jena-clients)
+lists the Jena clients covered by integration tests.
+
+| What carries over | What to configure or test | What needs a replacement |
 |---|---|---|
-| Full-text search | `jena-text` (Lucene) and `text:query`. | Tantivy BM25 `text:query` with highlighting, 29 Lucene analyzers and CJK segmenters. Multi-field BM25F awaits query wiring ([search](search/README.md#full-text-search)). |
-| Spatial | GeoSPARQL functions, property functions, spatial index and Apache SIS CRS conversion. | GeoSPARQL 1.1, packed R-tree index, spatial joins and Jena spatial functions with narrower CRS and geometry scope ([GeoSPARQL](search/README.md#geosparql)). |
-| Shape languages | ShEx (`jena-shex`) and SHACL Compact Syntax (SHACLC) as an RDF syntax. | SHACL Core, SPARQL and 1.2 plus ShEx 2.2 (`EXTENDS`, `ABSTRACT`, SPARQL selectors). SHACLC covers shapes only ([validation](reasoning/validation.md)). |
-| Inference | On-the-fly inference, forward and backward rules, OWL profiles and RDFS on read. | Incremental RDFS, OWL 2 RL, Jena, Datalog, SHACL-AF and SPIN, plus query-time RDFS, OWL 2 QL and demand ([reasoning](reasoning/README.md#reasoning)). |
-| Ontology API | `jena-ontapi` `OntModel`. | OWL 2 axiom API, functional/Manchester syntax, native EL/Horn-SHIQ/bounded DL classifier and JVM `jena-ontapi` bridge ([OWL 2](reasoning/owl-classification.md#owl-2-ontologies)). |
-| Web workbench | Fuseki web UI for SPARQL queries, uploads and dataset management. | Embedded SvelteKit UI for SPARQL, WebGL graphs, maps, time travel, OWL 2, SKOS and visual SHACL ([web UI](visualization/README.md)). |
-| Parameterized queries | `ParameterizedSparqlString` and Java substitution; Fuseki stores no queries. | Versioned stored queries and updates with typed/list parameters, private visibility and MCP tools, plus `querybuilder::set_var` ([stored queries](server/README.md#stored-queries)). |
-| Linting | None (`qparse` and `riot` check syntax errors only). | `sparkles lint` runs 19 SPARQL, RDF, JSON-LD and SHACLC rules with safe fixes and SHACL query checks ([tooling](querying/formats-and-tooling.md#formatter-and-editor-support)). |
-| Shape drafting | None. | Drafts SHACL and ShEx shapes from observed profiles at `/$/schema/{ds}/shapes` ([schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes)). |
-| SPARQL extensions | ARQ property functions, syntax extensions, aggregates and function libraries. | Selected ARQ syntax, functions, property functions, `LATERAL` and CDTs. JS functions and some extensions stay unsupported ([ARQ](querying/README.md#jena-arq-extensions)). |
-| Service description | Fuseki returns `404` for a GET on the query endpoint without a query. | Grant-filtered SPARQL 1.1 Service Description listing endpoints, extensions, aggregates, entailment and default dataset ([API.md](API.md#service-description)). |
-| Extension points | Registries for functions, aggregates, SERVICE, DESCRIBE, algebra transforms and engines. | Per-query Rust scalar, aggregate and property callbacks ([P03](specs/P03-query-extensions.md)) plus three `DESCRIBE` modes. No server plugin API. |
-| SPARQL parser | JavaCC grammar. | Vendored `spargebra` 0.4.8 patched for W3C 1.0–1.2 and ARQ syntax ([PATCHED.md](../vendor/spargebra/PATCHED.md)). |
-| RDF formats | W3C syntaxes plus RDF Thrift, RDF Protobuf, TriX and RDF/JSON. | Same W3C and Jena formats plus OWL functional syntax and SPARQL Results Thrift across all surfaces ([formats](querying/formats-and-tooling.md#rdf-12-and-result-formats)). |
-| Tabular data | No built-in CSV reader; relies on external Tarql or CSVW tools. | Built-in CSV/TSV, CSVW and Tarql imports, plus R2RML/RML/YARRRML over CSV, JSON, Parquet and SQLite ([loading](storage/README.md#loading-data)). |
-| Change logs | RDF Patch (`jena-rdfpatch`) rotating log files; Fuseki `patch` applies text patches. | Text and Thrift RDF Patch for diffs, SSE feeds and `/{ds}/patch` (`prev` checks). No rotating log files ([RDF Patch](storage/versioning.md#rdf-patch)). |
-| Fuseki operations | Shiro auth, `fuseki-access` graph ACLs, `/$/metrics`, `config.ttl`, `/$/validate/*` and prefixes. | Basic, token, OIDC, Cloudflare and proxy auth, rustls HTTPS, graph/triple/branch grants, `/$/metrics` (no JVM) and prefixes ([security](server/README.md#access-control-and-security)). |
-| SERVICE | Correlated, bulk and cached `SERVICE` (`loop:`, `bulk:`, `cache:`, `urn:x-arq:self`) with limit learning. | Bound-join `VALUES` pushdown plus `loop:`, `bulk:`, `cache:`, `parallel:`, `urn:x-arq:self` and `se:cacheLs`/`Rm`, without limit learning ([federation](querying/README.md#federated-queries)). |
-| Transactions over HTTP | One request per transaction. | One request per transaction, matching Fuseki. |
-| Backups | `/$/backup/{ds}` writes a local gzipped N-Quads dump for reload. | Same dumps (zstd default; gzip optional) plus encrypted incremental local/S3 repositories with restore and schedules ([backups](operations/README.md#backups)). |
-| Admin API | `/$/datasets`, `/$/server`, `/$/backup`, `/$/compact`, `/$/tasks`, `/$/stats`, `/$/ping`, `/$/metrics`, `/$/validate/*`. | Same routes plus commits, branches, schema, reasoning, validation, indexes and quotas. Unsupported assemblers are refused ([API.md](API.md#datasets-admin)). |
-| Graph Store naming | Indirect (`?graph=`, `default`, `union`) and per-service direct URL naming. | Both modes. `?graph=union` stays read-only and direct naming enables at startup via `--gsp-direct-naming`. |
-| Fuseki modules | Fuseki Main loads modules via `ServiceLoader` or `--modules`. | Equivalent features compile in via Cargo features and CLI flags, without dynamic plugin loading. |
-| Command-line tools | `riot`, `arq`, `qparse`, `uparse`, `update`, `rsparql`, `rupdate`, `rset`, `rdfdiff`, `infer`, `shacl`, `shex`, `rdfpatch`, `iri`, `langtag`, `schemagen`, `tdb2.*`. | Single binary covers every listed tool except `schemagen`, plus mapping, ontology and Git commands ([CLI](querying/formats-and-tooling.md#command-line)). |
-| Configuration | Assembler TTL files (`config.ttl`, `run/configuration/*.ttl`) and `shiro.ini` or password files. | CLI flags, layered settings and TOML auth. `config import fuseki` and `--fuseki-config` translate supported assemblers ([G08](specs/G08-fuseki-configuration.md)). |
-| Storage | TDB2 on copy-on-write B+trees (TDB1 is deprecated). | Seven compressed sorted-block permutations plus WAL delta. Migrate TDB2 via N-Quads or RDF dumps ([storage](storage/README.md#storage-and-indexes)). |
-| RDFConnection / RDFLink | Unified local and remote query, update, GSP and transaction API. | Embedded Rust, Python, JVM (`sparkles-jena`) and Node.js APIs plus Rust/TypeScript HTTP clients. No Python client ([libraries](integrations/README.md#libraries-and-bindings)). |
-| Query builder | `jena-querybuilder` (`SelectBuilder` through `UpdateBuilder`, `WhereBuilder`, `ExprFactory`). | `sparkles::querybuilder` supplies the same builders, typed terms, escaped literals and `set_var`. |
-| Commons RDF | `jena-commonsrdf` adapts Jena terms to Apache Commons RDF. | Rust uses `oxrdf` terms; Python converts directly to and from `rdflib` terms. |
-| IRIs and language tags | `jena-iri3986` checks RFC 3986/3987 with configurable severities; `jena-langtag` canonicalizes BCP 47. | `oxiri`/`oxilangtag` check syntax on parse. Opt-in scheme, normalization and BCP 47 checks use fixed severities. |
+| Standard SPARQL Query, Update and Graph Store requests | Set dataset URLs, authentication, CORS origins, timeouts and [response limits](#server-defaults). | Replace site-specific Java handlers. The native server cannot load Fuseki modules. |
+| RDF data and graph names | Export TDB2 as N-Quads, load a fresh [store](storage/README.md#storage-and-indexes) and check default and named graph counts. | Keep the TDB2 files for rollback. Sparkles cannot open them as its own store. |
+| Supported assembler and Shiro settings | Run `sparkles config import fuseki` and review the [conversion report](specs/G08-fuseki-configuration.md). | Translate manual settings and replace unsupported assemblers. `--fuseki-config` converts supported entries at startup. |
+| Java applications using `DatasetGraph` | Build the [JVM binding](integrations/README.md#libraries-and-bindings) and inspect `dsg.stats()` for ARQ fallback. | The native HTTP server has no ARQ fallback. Port Java-only functions or keep them on the JVM. |
+
+For example, a query that calls a `java:` function can run in ARQ over the
+embedded dataset’s `find()` under the default `AUTO` policy. With `NEVER`,
+a query that needs Java fails. `AUTO` can also route small queries to ARQ.
+Check [Jena queries and updates](USAGE.md#jena-queries-and-updates) before
+relying on native execution or transaction boundaries.
+
+#### Jena and Fuseki feature coverage
+
+The reference server comparisons use Fuseki 5.1.0 and TDB2 6.2.0.
+The [embedded comparison](benchmarks/bindings/RESULTS.md#jvm) uses Jena 5.6.0.
+For [durable writes](benchmarks/writes/RESULTS.md#writes-and-updates), TDB2
+and Sparkles both synchronize before acknowledging a commit.
+
+| Jena feature | Migration check |
+|---|---|
+| ARQ extensions | Test [syntax and functions](querying/README.md#jena-arq-extensions) separately. Sparkles supports selected property functions and aggregates. [Rust callbacks](specs/P03-query-extensions.md) apply per query. |
+| Prepared query text | Replace Java substitution with typed parameters in [stored queries and updates](server/README.md#stored-queries) or the Rust query builder. Check private visibility and list parameters. |
+| `SERVICE` | [Federation](querying/README.md#federated-queries) supports bound joins, bulk requests and caching. Sparkles does not learn endpoint limits. |
+| Graph Store | Enable direct URL naming with `--gsp-direct-naming` if needed. The union graph stays read-only. Each HTTP request has its own transaction. |
+| Administration | Verify the [dataset routes](API.md#datasets-admin) used by monitoring. A query-free GET on `/{ds}/sparql` returns a [service description](API.md#service-description) filtered by grants. |
+| Shiro and graph permissions | Review [authentication and grants](server/README.md#access-control-and-security) for each caller, including branch and triple restrictions. Check actual query and write access. |
+| RDF Patch | [Text and Thrift patches](storage/versioning.md#rdf-patch) support change feeds and `prev` checks. A multi-transaction patch applies as one transaction. Rotating logs require another tool. |
+| Backups | Choose gzip for a consumer expecting Fuseki-style N-Quads dumps. [Incremental repositories](operations/README.md#backups) support optional encryption and separate restore procedures. |
+| `jena-text` | Test [analyzers](search/README.md#full-text-search), language tags and stop words. BM25 indexes individual quads. A multi-field entity document needs a different mapping. |
+| Apache SIS and GeoSPARQL | Check [coordinate order, distance and rewrite defaults](#geosparql). The supported coordinate systems and geometries differ. |
+| Jena inference and `OntModel` | Choose [rule materialization or query rewriting](reasoning/README.md#reasoning) separately from [OWL classification](reasoning/owl-classification.md#owl-2-ontologies). The JVM binding includes an ontology model bridge. |
+| SHACL and ShEx | Check [validation](reasoning/validation.md) against the [unsupported constraints](CAPABILITIES.md#compatibility-boundaries). SHACLC describes shapes only. Review [draft shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes) before use. |
+| RDF and result formats | Check the [format list](querying/formats-and-tooling.md#rdf-12-and-result-formats) for each operation. SPARQL Results Thrift and RDF graph serialization serve different purposes. |
+| Command-line scripts | Compare [CLI commands](querying/formats-and-tooling.md#command-line), output and exit codes. The [formatter and linter](querying/formats-and-tooling.md#formatter-and-editor-support) also check embedded queries. |
+| Fuseki UI | The [workbench](visualization/README.md) includes queries and uploads alongside graph exploration, version comparison and OWL, SKOS and shape editing. |
 
 ### vs. QLever
 
-| Area | QLever | Sparkles |
-|---|---|---|
-| Scale | Tested to tens of billions of triples (Wikidata, UniProt). | Measured up to 1.24B input triples on English DBpedia ([DBpedia results](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)). |
-| Streaming execution | Lazy block-wise scans, joins, filters and `GROUP BY` streamed to clients. | Auto-streaming cursors with default disk spill, DP planning, Leapfrog Triejoin WCOJ, range joins and factorized aggregation ([querying](querying/README.md#planning-and-execution)). |
-| Block prefiltering | `FILTER` ranges and `STRSTARTS` check block min/max bounds to skip blocks. | Inline numeric ranges, vocabulary prefix ranges (`STRSTARTS`, anchored `REGEX`), selective decoding and numeric side column ([optimizations](internals/OPTIMIZATIONS.md)). |
-| Pattern trick | `ql:has-predicate` and per-subject predicate patterns. | Delta-adjusted per-subject predicate patterns for default/union graphs serving `spk:hasPredicate`, `ql:has-predicate` and `SELECT DISTINCT ?p` ([X11](specs/X11-index-compression-and-predicate-patterns.md#outcome)). |
-| Text and spatial | `ql:contains-word`, BM25 scoring, spatial joins and a geo index. | Tantivy BM25 (`text:query`, no co-occurrence index), indexed GeoSPARQL 1.1, spatial joins, k-NN and `SERVICE spatialSearch:` ([search](search/README.md)). |
-| Path search | `pathSearch` returns all paths with nested subquery edges, edge properties and depth caps. | `SERVICE path:search` returns one, all or k shortest and length-bounded Dijkstra paths over predicates or nested patterns ([path search](search/README.md#path-search)). |
-| Vocabulary compression | FSST string compression and numeric IRIs encoded as IDs. | Front coding by default; optional FSST saves ~30% vocabulary size. Numeric IRIs are not ID-encoded ([storage](storage/README.md#indexes-and-vocabulary)). |
-| Pinned results and views | `pin-result-with-name` and materialized views. | Subtree result cache, incremental table views (`SERVICE view:read`) and SSE live queries. No named pins or graph views ([views](querying/incremental-views.md)). |
-| Live query monitoring | Runtime progress updates over a WebSocket. | Executed physical plan returned on completion, or partial plan on timeout or budget stop ([explain](querying/README.md#explaining-queries)). |
+The [full DBpedia run](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)
+used 1,237,418,025 N-Triples lines. Sparkles stored 1,014,683,275 distinct
+triples and QLever counted 1,014,683,273. Numeric term handling accounts for
+the difference. Compare the terms an application needs as well as the row counts.
 
-In the other direction, Sparkles adds capabilities outside QLever's scope: exact RDF term identity without lossy inlining, Graph Store and Fuseki admin protocols, versioning and branches, RDFS/OWL/SHACL/ShEx reasoning and validation, vector search, MCP/Ask, an embedded workbench and in-process language bindings.
+| Decision | What to test against QLever 0.5.48 |
+|---|---|
+| Serve a large read workload | Check cold reads and [memory](benchmarks/memory/RESULTS.md#server-memory-and-index-size). QLever used less peak resident memory under 16 readers on both synthetic datasets. |
+| Accept updates | The reference QLever run kept updates in memory. Sparkles synchronizes persistent writes and compacts the [delta](specs/C13-automatic-compaction.md) online. |
+| Run a large join | [Automatic execution](querying/README.md#planning-and-execution) usually streams. Initial bindings select eager execution in automatic mode. Write transactions refuse explicit streaming and automatic requests. |
+| Count predicates | [Predicate patterns](specs/X11-index-compression-and-predicate-patterns.md#outcome) support `ql:has-predicate` and distinct subjects. Triple counts need ordinary scans. |
+| Port text and spatial queries | Translate `ql:contains-word` to [text search](search/README.md). Check predicate selection and highlighting. Spatial queries support `SERVICE spatialSearch:`. |
+| Return the edges of a path | [Path search](search/README.md#path-search) accepts predicates or nested patterns and supports shortest, weighted and length-bounded paths. Check the path and direction requested. |
+| Pin a result or watch progress | Sparkles [views](querying/incremental-views.md) maintain tables. Snapshot pins retain data. [Explain](querying/README.md#explaining-queries) reports completed or partial plans. Named result pins and live profiling remain unavailable. |
+| Size the vocabulary | Sparkles defaults to front coding. [Optional FSST](storage/README.md#indexes-and-vocabulary) can shrink the vocabulary at a decoding cost. Numeric IRIs remain vocabulary entries. |
 
 ### vs. Fluree
 
-[Fluree DB](https://github.com/fluree/db) 4.x is the closest peer: a Rust RDF database with a SPARQL 1.1 endpoint, compressed columnar indexes and in-memory novelty over immutable index files. It is built as a versioned, permissioned ledger with JSON-LD, SPARQL and openCypher interfaces under BUSL-1.1 (each release becomes Apache-2.0 after four years). Sparkles does not depend on Fluree; Fluree is downloaded only at benchmark time, and this comparison uses its public documentation.
+[Fluree DB](https://github.com/fluree/db) 4.x exposes a versioned, permissioned
+ledger. This comparison uses public documentation. The benchmark runs use the
+4.2.2 release binary. Sparkles has no runtime dependency on Fluree.
 
-| Area | Fluree | Sparkles |
-|---|---|---|
-| History | Content-addressed commit chain queried by transaction, time or event time, with rebase, merge and revert. | Commits, `AS OF` time travel, snapshots, diffs, change feeds, branches, 3-way merges, reverts, cherry-picks and Git sync without rebase ([versioning](storage/versioning.md)). |
-| Security | In-ledger access policies, JWS/`did:key` signed requests and commits, OIDC and encryption at rest. | Dataset, graph, triple, branch and endpoint grants with Basic/token/OIDC/proxy auth. Spill, secrets and backups encrypt; live data stays unencrypted ([security](server/README.md#access-control-and-security)). |
-| Verifiability | JWS/`did:key` signed requests, transactions and commits verified by `fluree verify`. | Optional chained SHA-256 commit digests (`--commit-digests`) and WAL audits via `sparkles check`. Commits are unsigned. |
-| Interfaces | SPARQL, JSON-LD query/transaction language, openCypher (Bolt) and GraphQL with NDJSON streaming. | SPARQL 1.2, Graph Store, read-only GraphQL, MCP, web workbench and Rust/Python/JVM/Node.js APIs. No JSON query language or Cypher. |
-| Writes | SPARQL Update plus JSON-LD, Turtle and TriG insert, upsert, sync and staged previews. | SPARQL Update (upserts), Graph Store (`If-Match`, net-change `PUT`), uploads, bulk loads and dry-run previews ([versioning](storage/versioning.md#commits)). |
-| RDF 1.2 | Annotations and reifiers bridged to Cypher; triple terms limited to `rdf:reifies` objects. | Full RDF/SPARQL 1.2 (269/269 W3C tests) across all syntaxes, triple terms anywhere, direction and triple functions. No property-graph view. |
-| Ledgers and datasets | Branched ledgers (`name:branch`) in file, S3 or DynamoDB with reserved config/commit graphs. | Fuseki datasets with UUIDs, branches (`ds@branch`) and `SERVICE hist:changes` queries. No commit catalog view ([API.md](API.md#history-queries)). |
-| Multi-source queries | Multi-ledger `FROM`/local `SERVICE`, Iceberg/Delta Lake and virtual R2RML SQL graphs. | Single-dataset queries federating via HTTP `SERVICE`. R2RML/RML/YARRRML/CSVW import CSV, JSON, Parquet and SQLite at load ([loading](storage/README.md#loading-data)). |
-| Search | Indexed or inline BM25, optional HNSW vectors, point/S2 spatial indexes and `geof:distance`. | Tantivy BM25, quantized filtered HNSW (`sq8`/`f16`/`bq`/`pq`), commit-time embeddings, RRF hybrid search, entity search and GeoSPARQL 1.1 ([search](search/README.md#search)). |
-| Reasoning | Query- or ledger-scoped RDFS/OWL 2 QL rewriting plus query-time OWL 2 RL and Datalog overlays. | Incremental RDFS/OWL 2 RL/Jena/Datalog/SHACL-AF/SPIN, query-time RDFS/OWL 2 QL/demand and native OWL 2 EL/Horn-SHIQ/bounded DL classification ([reasoning](reasoning/README.md#reasoning)). |
-| Validation | Transaction-time and endpoint SHACL validation plus property uniqueness constraints. | W3C-passing SHACL Core/SPARQL/1.2 and ShEx 2.2 on demand, as incremental write guards or as branch gate suites ([validation](reasoning/validation.md)). |
-| Configuration | Policy, SHACL, reasoning, rule and uniqueness settings stored as versioned triples. | CLI flags and layered per-dataset JSON settings outside commit history. Stored queries keep separate version history ([settings](operations/README.md#settings-and-notifications)). |
-| Deployment | Memory, file, S3/DynamoDB or IPFS storage with Raft clusters, peers and push/pull. | Single-writer primary (binary, Docker, Helm, NixOS), local/S3 backups and async `main` read replicas. Clustering and quorum stay open ([operations](operations/README.md)). |
-| AI agents | MCP schema and byte-budgeted SPARQL tools, assistant memory and PDF, Office and Markdown chunking. | Scoped MCP, Ask, cited memory, GraphRAG reports, evidence records and Markdown/HTML/PDF (OCR)/Office ingestion. No image/audio ingestion ([AI](ai/README.md)). |
-| Observability | OpenTelemetry traces, structured logs, health/stats endpoints and time/fuel limits; Prometheus planned. | Access/audit logs, Prometheus metrics, readiness checks, OpenTelemetry traces/metrics/logs and memory, row and work budgets ([operations](operations/README.md#observability)). |
-| Embedding | Async Tokio Rust API over memory, file or S3 storage across feature-flagged crates. | Sync Rust library, Python (`sparkles`, `sparkles.aio`), JVM (`sparkles-jena`) and Node.js packages across feature-flagged crates ([libraries](integrations/README.md#libraries-and-bindings)). |
+The [cold start study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m)
+illustrates why the timing boundary matters. At 1.05M triples, median
+`count-all` latency immediately after readiness was 2.1 ms for Sparkles and
+19.2 ms for Fluree. With a one-second pause it was 10.1 ms and 2.8 ms respectively.
 
-Sparkles leads Fluree in four areas:
-
-* Sparkles passes W3C SPARQL 1.0, 1.1 and 1.2 in full alongside SHACL Core (98/98), SHACL-SPARQL (20/20) and SHACL 1.2 (8/8 list, 146/146 node expression), whereas Fluree documents unsupported SPARQL 1.1 tests (such as timezone-offset retention) and no SPARQL 1.2 suite run.
-* Sparkles ships Fuseki endpoints, the `/$/` admin API, Jena-style CLI and rules, an embedded Ontology/SKOS/SHACL workbench and general HTTP `SERVICE` federation, whereas Fluree federates only between its own ledgers and omits remote `LOAD`.
-* Sparkles implements GeoSPARQL 1.1 with a packed R-tree spatial index and spatial joins, native OWL 2 EL/Horn-SHIQ/bounded DL classification and ShEx 2.2 alongside SHACL.
-* Sparkles maintains seven index orders with DP planning, Leapfrog Triejoin WCOJ, range/band inequality joins and factorized aggregation compared to Fluree's four orders and greedy planner, with automatic online compaction ([C13](specs/C13-automatic-compaction.md)).
-
-[BENCHMARKS.md](BENCHMARKS.md) reports the head-to-head measurements.
+| Ledger requirement | Sparkles boundary |
+|---|---|
+| Verify who signed a commit | Sparkles supports optional chained SHA-256 digests and log checks. A digest cannot establish signer identity. Commits are unsigned. |
+| Revisit a transaction or event | [Version history](storage/versioning.md) follows recording time and retention. [Validity intervals](ai/graphrag-and-ingestion.md#valid-time-profile) need explicit claim records. |
+| Merge a branch | Compare retained commits, merge three ways, revert or cherry-pick. [History queries](API.md#history-queries) expose changes. Git export and ref import do not provide ledger rebase. |
+| Reproduce policy | Sparkles stores [settings](operations/README.md#settings-and-notifications) outside data commits. Check the caller’s current grants when reading old data. Live files need host encryption. |
+| Translate queries and writes | Use SPARQL, Graph Store or read-only GraphQL. JSON-LD queries and openCypher need translation. [Write previews](storage/versioning.md#commits) roll back without consuming a revision. |
+| Combine sources | Use HTTP `SERVICE` for remote SPARQL. [Mapping imports](storage/README.md#loading-data) load tabular or relational data into the store. They do not expose live virtual SQL graphs. |
+| Preserve annotations | Sparkles supports directional literals and triple terms in object position. The [SPARQL 1.2 suite](querying/README.md#standards-conformance) tests query language coverage. |
+| Replicate data | [Operations](operations/README.md) covers asynchronous replication of a single dataset’s `main` branch and manual promotion. Sparkles supports neither clustering nor automatic failover. |
+| Monitor a deployment | Check [metrics and traces](operations/README.md#observability) for the signals used by existing dashboards. Sparkles supports Prometheus and OpenTelemetry. |
+| Port search and inference | Check [hybrid ranking](search/README.md#search), the rule profile and classification coverage independently. Query rewriting and materialized rules affect how an application reads inferred facts. |
+| Connect an assistant | [MCP and Ask](ai/README.md) expose scoped tools and cited memory. Ingestion accepts text and office documents, with optional OCR for PDFs. Audio input is unsupported. |
 
 ### vs. Oxigraph
 
-[Oxigraph](https://github.com/oxigraph/oxigraph) (MIT / Apache-2.0) is a Rust RDF database and toolkit built on RocksDB. Sparkles reuses Oxigraph's crates for RDF terms, parsers, serializers, SPARQL parsing and XSD datatypes (`oxrdf`, `oxttl`, `oxrdfio`, `spargebra`, `sparesults`, `oxsdatatypes`), while implementing its own storage engine, planner and executor.
+[Oxigraph](https://github.com/oxigraph/oxigraph) supplies RDF terms, parsers
+and serializers that Sparkles also uses. Sparkles has its own storage engine,
+planner and executor. The shared crates do not imply matching write guarantees.
 
-| Area | Oxigraph | Sparkles |
-|---|---|---|
-| Embedding | Rust library, Python (`pyoxigraph`), JavaScript/WebAssembly packages and an in-memory store. | Persistent or in-memory Rust, Python (`pyoxigraph`-style, async, `rdflib`), JVM (`sparkles-jena`) and Node.js packages, unpublished and without WASM ([libraries](integrations/README.md#libraries-and-bindings)). |
-| Storage | RocksDB LSM tree with 9 index orders, string dictionary, in-place updates and hard-linked checkpoints. | Seven compressed sorted-block orders, WAL delta with online compaction and encrypted incremental local/S3 backup repositories ([storage](storage/README.md)). |
-| Spatial | GeoSPARQL functions (`spargeo` in CLI) without a spatial index. | GeoSPARQL 1.1 functions (geodesic measures, EPSG:4326 axis order, metric buffers) backed by a packed Hilbert R-tree spatial index ([GeoSPARQL](search/README.md#geosparql)). |
-| Write durability | One RocksDB transaction per request written to RocksDB's WAL without `fsync` by default. | Group-committed WAL fences (write-through on FUA drives or `fdatasync`) before acknowledgement; `--no-group-commit` restores solo fences ([durability](storage/README.md#transactions-and-durability)). |
+| Decision | What to test against Oxigraph 0.5.11 |
+|---|---|
+| Embed the database | Compare the native Rust and Python APIs and the JavaScript runtime. Sparkles builds a Node.js addon from source. Oxigraph also offers a browser WebAssembly package. |
+| Move a persistent store | Export RDF from RocksDB and load it into [Sparkles storage](storage/README.md). A RocksDB checkpoint cannot serve as a Sparkles backup. |
+| Compare spatial queries | Check [GeoSPARQL](search/README.md#geosparql) functions and coordinate order. Sparkles can build a spatial index per dataset. |
+| Compare writes | The reference Oxigraph configuration wrote the RocksDB log without synchronizing it. Sparkles waits for a [durability fence](storage/README.md#transactions-and-durability), shared by default across concurrent commits. |
 
-Workload-specific measurements appear in [query measurements](benchmarks/synthetic/RESULTS.md#synthetic-suite-at-105m-triples), [write measurements](benchmarks/writes/RESULTS.md#writes-and-updates) and [binding comparisons](benchmarks/bindings/RESULTS.md#bindings).
+The [serial insert study](benchmarks/writes/RESULTS.md#serial-writes-with-reader-work)
+used different synchronization settings and excluded write-through fences.
+See the [write report](benchmarks/writes/RESULTS.md#writes-and-updates) for concurrent commits.
 
-Oxigraph omits reasoning, OWL classification, SHACL/ShEx, full-text and vector search, path search, graph algorithms, CSV/RML imports, time travel and branches, authentication and ACLs, the Fuseki admin API, GraphQL, MCP, query budgets, result caching and a web workbench.
+## What the measurements cover
+
+The [workload index](benchmarks/README.md#workloads) links the methods and data.
+Use each report’s answer checks, host, build and workload when interpreting a result.
+
+| Evidence | What it establishes |
+|---|---|
+| Peer measurements | [SPARQL](benchmarks/synthetic/RESULTS.md#synthetic-suite-at-105m-triples), [full-text](benchmarks/full-text/RESULTS.md#full-text-search) and [bindings](benchmarks/bindings/RESULTS.md#bindings) compare named engines. The text study compares counts alone for two queries. |
+| Measurements within Sparkles | [Vector recall](benchmarks/vector/RESULTS.md#vector-search) uses exact search as its reference. [Typeahead](benchmarks/entity-search/RESULTS.md#typeahead-latency) separates warm queries from [index construction](benchmarks/entity-search/RESULTS.md#index-build-and-memory). |
+| Comparisons between configurations | [Paths](benchmarks/graph/RESULTS.md#path-search) compare query forms. [Spatial queries](benchmarks/spatial/RESULTS.md#spatial-queries) compare index settings. |
+| Correctness checks | The [GeoSPARQL 1.0 benchmark](benchmarks/spatial/RESULTS.md#geosparql-compliance-benchmark) checks requirements by configuration. It gives no comparative latency for GeoSPARQL 1.1. |
+| Missing comparisons | The [coverage summary](BENCHMARKS.md#measurement-coverage) identifies unmeasured work, including peer comparisons for evidence and durable jobs. |
+
+For small Python calls, the [per-call study](benchmarks/bindings/RESULTS.md#per-call-costs)
+measured `contains` at 3.1 µs in rdflib Memory and 4.0 µs through the Sparkles
+plugin. `Graph.value` took 5.1 µs and 6.7 µs respectively. These calls measure
+a different cost from consuming a complete SPARQL answer.
 
 ## Divergences from Jena / QLever (decisions)
 
 ### General
 
-| Decision | Rationale |
+| Decision | Consequence |
 |---|---|
-| Rust instead of Java or C++ | [AUDIT.md](AUDIT.md#3-language-decision-rust) §3: `spargebra` and `oxttl` supply the RDF/SPARQL parser stack without garbage collection for predictable latency. |
-| Sorted-block permutations over TDB2 B+trees | Accelerates scan-heavy analytics with smaller index files; updates land in a WAL-backed delta compacted online instead of mutating blocks in place. |
-| Inline only canonical lexical forms | Preserves exact term identity (`"01"^^xsd:integer` != `"1"^^xsd:integer`) like Jena, keeping non-canonical or wide literals in the vocabulary instead of QLever's lossy inlining. |
-| Keep distinct numerically equal lexical forms | RDF 1.1 distinguishes literals by lexical form and datatype, matching Jena over QLever's float/double folding (DBpedia counts 1,014,683,275 triples vs. QLever's 1,014,683,273). |
-| Graph as fourth column plus GSPO | Matches QLever's graph column while GSPO adds TDB2-style graph-leading scans for dumps and `GRAPH ?g {}`. |
-| Persistent B+tree delta sets logged to WAL | Publishes MVCC snapshots in O(1); per-block delta indexing like QLever's remains a future option. |
-| Stored blank nodes serialize as `_:b<hex>` | Keeps blank-node labels stable across requests and bindings, while query-created blank nodes serialize as `_:q<hex>` per result. |
-| LZ4 index blocks and front-coded vocabulary default | Prioritizes decode speed, reserving zstd for backups, dumps, HTTP and text. Optional `--vocab-codec fsst` saves ~30% vocabulary size; zstd blocks would save 12%–19% index size. |
-| XSD 1.1 canonical decimals (`"4"^^xsd:decimal`) | Inherited from `oxsdatatypes` rather than Jena's `"4.0"`; numeric values stay equal for comparisons. |
-| Vendored `spargebra` over ARQ JavaCC grammar | Supplies SPARQL 1.1/1.2 algebra, ARQ syntax (`LATERAL`, `LET`, `FOLD`, `UNFOLD`, aggregates, path ranges, `CONSTRUCT` `GRAPH`) and `apf:` ([API.md](API.md#arq-syntax-extensions)). `p{0,}` matches zero length like `p{*}`. |
-| `agg:median` and `agg:mode` accepted beside keywords | ARQ rejects the IRIs; Sparkles accepts both so parsed queries round-trip cleanly to keyword syntax. |
-| `MODE` with unique values returns the first value | Every value ties at count 1 so the first wins under ARQ's rule, whereas ARQ throws `NumberFormatException` and fails `MODE(DISTINCT ...)`. |
-| Duration accessors normalize and preserve sign | Follows F&O 3.1 §8.2 (`PT90M` yields 1 hour, 30 minutes), whereas ARQ returns raw unsigned fields (90 minutes for `PT90M`, 0 hours for `-PT90M`). |
-| Gregorian casts from dates preserve timezones | Follows F&O 3.1 §19.1.5 (`"2024-05-06T10:00:00Z"` becomes `"--05-06Z"`), whereas ARQ drops the timezone (`"--05-06"`). |
-| `xsd:unsignedByte(...)` is a supported cast | ARQ omits `unsignedByte` from its derived integer casts and rejects it as unknown. |
-| Filter placement and equality run in planner | Matches ARQ's `TransformFilterPlacement` and `TransformFilterEquality` in one fewer algebra pass. |
-| `REDUCED` is a no-op | Permitted directly by the SPARQL specification. |
-| `DESCRIBE` includes reifiers by default (W3C CBD) | Jena's `DescribeBNodeClosure` omits reifiers and drops annotations; `"reifiers": false` reproduces Jena everywhere. |
-| `DESCRIBE` reads default graph under `unionDefaultGraph` | Matches Jena's TDB2 handler by reading the default graph and each named graph containing the resource individually. |
-| `GRAPH ?g { P }` binds `?g` as a scan column | Optimizes plain groups while falling back to per-graph evaluation (like `OpGraph`) to preserve `OPTIONAL` and `MINUS` scoping. |
-| `GROUP_CONCAT` returns a simple literal | Follows the SPARQL specification; Jena preserves a shared language tag. |
-| Triple terms store in vocabulary with canonical keys | Keeps 64-bit IDs and permutations unchanged; ordering between literals and IRIs preserves O(1) term-kind checks and blank-node identity. |
-| EBV of ill-typed boolean or numeric literals errors | Follows SPARQL 1.2 §17.2.2; SPARQL 1.1 returned `false`. |
-| Materialized forward chaining (`urn:x-sparkles:inferred`) is default | Runs queries at index speed with freshness tracking and `--auto-reason`, while opt-in RDFS on read, OWL 2 QL, `@hybrid jena` and `reasoning=auto` provide on-the-fly inference. |
-| Rejects `AS ?v` targets already in scope (SPARQL §18.2.1) | `spargebra` omits this check, so Sparkles enforces it to match Jena and QLever. |
-| Tantivy Snowball default over Lucene analyzers | Opt-in Lucene-compatible analyzers cover 28 languages plus CJK (29 analyzers) alongside CJK dictionary segmenters; Fuseki import maps only the earlier language-tag subset (item 251). Matching analyzers agree with Jena on 1,576/1,590 stemmed queries; 14 stop-word-only queries return `400`. |
-| Language matching uses primary subtag (`en-GB` matches `lang:en`) | Jena matches language tags verbatim and excludes `en-GB` from `lang:en`. |
-| Full-text commits lazily on reads or 1 s tick | Amortizes Tantivy flushes across write bursts while keeping exact snapshot visibility and WAL recovery; Jena commits per transaction. |
-| N-Quads backups default to zstd level 3 (`.nq.zst`) | At 10.5M triples, zstd runs 5× faster (8.2 s, 81.5 MB) than gzip level 6 (41 s, 74.9 MB). `?compression=gzip` or `--compress gzip` selects Fuseki's format. |
+| Rust engine | The [language decision](AUDIT.md#3-language-decision-rust) records the parser choice. The [patched grammar](../vendor/spargebra/PATCHED.md) accepts selected [ARQ extensions](API.md#arq-syntax-extensions). |
+| Sorted blocks and a write-ahead log | Seven index orders include graph-leading scans. Writes enter a separate delta, so readers can keep a snapshot while compaction rebuilds blocks. |
+| Front coding and LZ4 | [FSST measurements](specs/X11-index-compression-and-predicate-patterns.md#phase-2a-measurements) show a 29–32% smaller vocabulary but only 2.6–8.9% less storage overall. Some reads cost more. |
+| Alternative block codecs | [Compression trials](specs/X11-index-compression-and-predicate-patterns.md#phase-3-column-codecs) estimated 19% less total space at 10.5M and 12% less on DBpedia with zstd. Both missed the 25% target. |
+| RDF term identity | `"01"^^xsd:integer` and `"1"^^xsd:integer` compare equal numerically but remain distinct terms. Only canonical lexical forms are eligible for numeric inlining. |
+| Blank nodes and triple terms | Stored labels use `_:b<hex>` and query-created labels use `_:q<hex>` per result. Triple terms use vocabulary keys that preserve blank-node identity. |
+| Decimal formatting | A computed decimal four can serialize as `"4"^^xsd:decimal` where a Jena client expects `"4.0"^^xsd:decimal`. Compare numeric values when spelling is immaterial. |
+| Aggregate syntax and ties | `agg:median` and `agg:mode` round-trip to keywords. If every value occurs once, `MODE` returns the first value. `GROUP_CONCAT` returns a simple literal. |
+| Dates and durations | Accessors preserve signs and normalize `PT90M` to one hour and thirty minutes. Gregorian casts preserve time zones, and `xsd:unsignedByte` is available. |
+| Filter and graph scope | The planner places filters and handles equality. Plain patterns can bind the graph as a scan column. `OPTIONAL` and `MINUS` can require per-graph evaluation. |
+| Projection and filtering | `REDUCED` may retain duplicates. Rebinding a variable already in scope with `AS` fails. Ill-typed numeric and boolean terms raise effective boolean value errors. |
+| `DESCRIBE` | The default includes reifiers. Set `"reifiers": false` for Jena-style blank-node closure. Under `unionDefaultGraph`, descriptions also consult the default graph. |
+| Inference | Materialized facts live in `urn:x-sparkles:inferred`. Check freshness or select query-time reasoning when answers must reflect recent edits. |
+| Text analysis | Snowball is the default and Fuseki import maps a subset of language tags. With [matching analyzers](search/README.md#full-text-search), 1,576 of 1,590 queries agreed and the 14 stop-word-only queries returned `400`. |
+| Language and visibility | `lang:en` also matches `en-GB`. Text changes flush on search or a timer, with results scoped to the query snapshot. |
+| N-Quads dumps | [Backup medians](benchmarks/memory/RESULTS.md#compression-105m-triples) at 10.5M triples were 9.70 s and 81.5 MB for default zstd-3 against 45.11 s and 74.9 MB for gzip-6. |
 
 ### Server defaults
 
-| Decision | Rationale |
+| Default | Deployment consequence |
 |---|---|
-| `serve` binds `127.0.0.1` and requires `--allow-open-network` without `--auth-config` | Unauthenticated servers grant full admin access, so network exposure must be explicit (unlike Fuseki's all-interface bind). |
-| Unauthenticated servers disable CORS without `--cors-origin` and check `Host` | Stops arbitrary web pages or DNS rebinding from reading, writing or loading local files, unlike Fuseki's open CORS default. |
-| `--max-export-mb` defaults to `0`; query results cap at 1 GiB (`--max-result-mb`) | Streams Graph Store `GET` exports without truncation. Exposed servers should set `--max-export-mb` and rate-limit `query`. |
-| Background compaction runs by default (`--no-auto-compact` disables) | Keeps statistics and scans fast as deltas grow ([compaction](storage/README.md#compaction-clones-and-integrity)), pausing writes milliseconds at switch instead of TDB2's blocking compaction. |
-| Client `timeout=` caps at 1800 s; queries default to 60 s and writes have no deadline | Stops runaway queries from pinning workers while letting long loads finish unless the client disconnects. |
+| Loopback on `127.0.0.1` | Configure authentication before binding externally. Unauthenticated non-loopback binds require `--allow-open-network` because reachable clients have administrative access. |
+| Host checks on unauthenticated servers | Cross-origin browser access requires an explicit `--cors-origin`. Review the public host names and allowed origins together. |
+| A 1 GiB query response limit | `--max-result-mb` limits serialized query results. Graph Store GET has a separate `--max-export-mb` limit, unlimited by default. |
+| [Background compaction](storage/README.md#compaction-clones-and-integrity) | Writes pause briefly during the final switch. `--no-auto-compact` leaves scheduling to the operator. |
+| A 60-second query timeout | Updates have no default deadline. Clients can request timeouts up to 1,800 seconds by default. |
 
 ### GeoSPARQL
 
-| Decision | Rationale |
+| Decision | Consequence |
 |---|---|
-| Distances, lengths and areas use WGS 84 Karney geodesics | Up to 0.5% more accurate than Jena's sphere (R = 6,371,008.7714 m); `geo.json` `"distance": "haversine"` selects Jena's sphere. |
-| Literals follow CRS axis order (EPSG:4326 is lat/lon) | Follows GeoSPARQL Req 16; legacy `.../def/crs/EPSG/4326` maps to CRS84 and `minX`–`maxY` report literal axes as in Jena. |
-| Unknown CRSs stay planar, error on metric/mixed calls and skip indexing | Avoids Jena's silent fallback of treating unknown coordinates as CRS84 degrees. |
-| DE-9IM: empty geometries are `sfDisjoint`; equal points satisfy `sfEquals` | Curve `sfCrosses` is `0********` and RCC8 covers regions only; Jena returns false on empties and `TFFFTFFFT` for `sfEquals`. |
-| Spatial query rewrite is opt-in (`geo.json` `"queryRewrite": true`) | Unlike Jena's enabled default, enabling a spatial index never silently alters asserted-triple queries or adds join costs. |
-| `geof:getSRID` returns `xsd:anyURI`; empty `geof:dimension` returns type dimension | Matches GeoSPARQL 1.1 signatures (Jena returns `xsd:string`), using `-1` for empty collections without type errors. |
-| `concaveHull` scales `targetPercent / 25`; `spatialF:angle` runs clockwise from +y | GeoSPARQL leaves concavity implementation-defined (`aggConcaveHull` uses default concavity), and Jena's `angle` is off by 90 degrees in two quadrants. |
-| Extra CRSs load via `--geo-crs` proj4, `geo-epsg` and `register_grid_dir` datum grids | Replaces Apache SIS while keeping EPSG terms opt-in; exact Helmert shifts run cleanly and grid-superseded datums warn until loaded (server `--geo-grids` is item 24). |
-| `infer --vocab geosparql` derives geometry types from literal keywords | Lets `?g a sf:Polygon` match WKT and GML literals directly without parsing coordinates. |
-| Spatial indexes are opt-in (`geo.json`) and refine every hit exactly | Guarantees identical answers with or without an index, unlike Jena's startup-wide index and envelope-only box hits. |
+| WGS 84 geodesics | For spherical distance calculations like Jena’s, select `"distance": "haversine"` in `geo.json`. |
+| Coordinate order follows the CRS | EPSG:4326 uses latitude then longitude. The legacy `.../def/crs/EPSG/4326` maps to CRS84. Bounds use literal axes. |
+| Unknown coordinate systems | Coordinates stay planar and outside the index. Metric operations and calls mixing incompatible systems fail. |
+| Topological relations | Empty geometries satisfy `sfDisjoint`. Equal points satisfy `sfEquals`. RCC8 applies to regions, and curve crossing uses `0********`. |
+| Optional spatial index and query rewrite | Enabling the index leaves asserted-triple semantics in place. Set `"queryRewrite": true` separately to enable spatial rewriting. |
+| Accessor types | `geof:getSRID` returns `xsd:anyURI`. For empty geometries, `geof:dimension` uses the type dimension or `-1` for an empty collection. |
+| Concavity and angle | `concaveHull` scales `targetPercent / 25`. `spatialF:angle` measures clockwise from the positive y-axis. |
+| Additional coordinate systems | `--geo-crs` loads proj4 definitions. The geometry library accepts datum grids through `register_grid_dir`. The server CLI lacks `--geo-grids`. |
+| Geometry types | `infer --vocab geosparql` uses WKT and GML keywords to derive types such as `sf:Polygon`. |
 
-For storage and execution internals adopted from QLever, see [ARCHITECTURE.md](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays) and the [query optimization reference](internals/OPTIMIZATIONS.md). For remaining capability gaps, see [known gaps](CAPABILITIES.md#known-gaps).
+The [architecture](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)
+and [optimization reference](internals/OPTIMIZATIONS.md) explain the storage and
+execution choices. The [known gaps](CAPABILITIES.md#known-gaps) list the remaining limits.

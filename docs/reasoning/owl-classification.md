@@ -6,8 +6,6 @@ description: OWL 2 axiom model, functional and Manchester syntax, concurrent EL,
 
 `sparkles-owl` (cargo feature `ontology`, on by default) implements the OWL 2 structural axiom model, RDF mappings, functional-style and Manchester syntax parsers, profile validators, a concurrent consequence-based classifier, DL Query, ROBOT-compatible CLI pipelines, and openCAESAR/OML interoperability. Return to [Reasoning and validation](README.md) for rule-based materialization and query-time reasoning.
 
-[OWL 2 reasoning architecture and optimizations](optimizations.md) explains how the classifier shares deductions, handles property chains and checks completeness under resource limits.
-
 ## OWL 2 ontologies
 
 | Capability | Behavior and surfaces |
@@ -16,19 +14,17 @@ description: OWL 2 axiom model, functional and Manchester syntax, concurrent EL,
 | Profile and literal checks | Validates OWL 2 DL global restrictions and EL, QL, and RL grammars alongside datatype lexical forms, facets, XML Schema regexes, RFC 4647 language ranges, and `rdf:XMLLiteral` content in exclusive canonical form, which the RDF/XML reader writes for `rdf:parseType="Literal"`. `sparkles_owl::profiles::partition` splits axioms for `owl-rl` diagnostics and `owl-ql` rewriting. |
 | APIs, edits, diffs, and syntaxes | Rust `ds.ontology()`, HTTP `/$/ontology/{ds}`, CLI `sparkles ontology`, Python, Node.js, JVM (`SparklesOnt.model` / `jena-ontapi`), and MCP expose summaries, entity listings, atomic axiom edits (auto-declaring entities and cleaning orphan blank nodes), commit diffs, and [entity search](../search/README.md#entity-search). |
 
-OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into triples across loaders, `LOAD`, and Graph Store writes. The W3C OWL 2 suite runs via `mise run test:owl` (`crates/sparkles-owl/tests/w3c_owl_known.txt` tracks five data differences). `sparkles_owl::manchester` (`POST /$/ontology/{ds}/parse`, CLI, bindings, MCP) parses Manchester expressions and one-line axioms against prefixes, local names, and labels ([API.md](../API.md#ontology), [F21](../specs/F21-ontology-api.md)).
-
-![Ontology editor with the class tree and Manchester-syntax frame of Professor](../images/ontology-editor.png)
+OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into triples across loaders, `LOAD`, and Graph Store writes. The W3C OWL 2 suite has [five known data differences](../../crates/sparkles-owl/tests/w3c_owl_known.txt). `sparkles_owl::manchester` (`POST /$/ontology/{ds}/parse`, CLI, bindings, MCP) parses Manchester expressions and one-line axioms against prefixes, local names, and labels ([API.md](../API.md#ontology), [ontology API design](../specs/F21-ontology-api.md)).
 
 ## OWL 2 classification
 
-`sparkles_owl::classify` (`ds.ontology().classify()`, `POST /$/ontology/{ds}/classify`, `sparkles ontology classify`, bindings, and MCP `ontology_classify`) computes named-class taxonomies, equivalences, unsatisfiable classes, and consistency across three tiers ([F24](../specs/F24-owl-classification/SPEC.md#outcome)).
+`sparkles_owl::classify` (`ds.ontology().classify()`, `POST /$/ontology/{ds}/classify`, `sparkles ontology classify`, bindings, and MCP `ontology_classify`) computes named-class taxonomies, equivalences, unsatisfiable classes, and consistency across three tiers ([classification design](../specs/F24-owl-classification/SPEC.md#outcome)).
 
 | Tier | Covered constructs | Defaults and fallback |
 |---|---|---|
 | **OWL 2 EL** | Intersections, existentials, `owl:Thing`/`owl:Nothing`, individuals, property hierarchy, chains, transitivity, reflexivity, domains, ranges, disjointness, `ObjectHasSelf`, EL datatypes and keys, negative assertions, and anonymous individuals. | Always active. `--el-only`, `elOnly`, or `--reasoner ELK` restricts runs to EL alone. |
 | **Horn-SHIQ** | Inverses, universals, positive `≤1` maxima, simple-role object minima of two or more beside individuals, property characteristics, dualizable complements, and OWL 2 DL datatypes. | Active by default (64× input budget, 1 GiB floor). Overflow retries with deferred automaton states (`horn_deferred`) before falling back to EL (`horn_over_budget`). |
-| **Disjunctive Tier D** | Unions, complements, left-hand universals, self restrictions, reflexive properties, data restrictions, functionality, datatype definitions, plus bounded counting and rooted runs for nominals, assertions, and keys. | Active by default under bounded work and width limits. Overflow falls back to Horn (`dl_over_budget`; roadmap [item 1011](../ROADMAP-DETAILS.md#performance-follow-ups)). |
+| **Disjunctive Tier D** | Unions, complements, left-hand universals, self restrictions, reflexive properties, data restrictions, functionality, datatype definitions, plus bounded counting and rooted runs for nominals, assertions, and keys. | Active by default under bounded work and width limits. Overflow falls back to Horn (`dl_over_budget`). |
 
 Tier D checks large datatype components as their premises meet at one subject. Conflicts preserve premise conditions, and a cover can supply several alternative data values.
 
@@ -36,12 +32,12 @@ Tier D keeps an inclusion with two classes on its left, such as `A ⊓ B ⊑ C �
 
 An inclusion of the form `⊤ ⊑ ∀r.¬A ⊔ H`, where `A` is a named class and `H` is a union of named classes, is read as `∃r.A ⊑ H`. It then fires where an `r` edge reaches an `A` and no longer adds a universal restriction to every context. A run that counts successors keeps the first reading, since its cardinality rules use the universal restriction. A run over an ontology with individuals or nominals keeps the first reading too, since its rules for individuals can pass their work bound on the second reading where they finish on the first.
 
-Horn and disjunctive rules activate only when the ontology requires them. When Horn saturation exceeds its memory budget, the classifier retries with eligible unfolded automaton states deferred and sets `Stats::horn_deferred` when the retry completes within budget ([F24 deferred states](../specs/F24-owl-classification/SPEC.md#deferred-states-of-the-horn-rules)). Any tier that still exceeds its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
+Horn and disjunctive rules activate only when the ontology requires them. When Horn saturation exceeds its memory budget, the classifier retries with eligible unfolded automaton states deferred and sets `Stats::horn_deferred` when the retry completes within budget ([deferred automaton states](../specs/F24-owl-classification/SPEC.md#deferred-states-of-the-horn-rules)). Any tier that still exceeds its budget falls back to the tier below and records overflow and omitted axioms in its coverage report.
 
 A complete Horn run can also classify certain ontologies with finite enumerations
 and union domains or ranges. The classifier checks that the reduced ontology
 preserves named-class and instance answers, then reports coverage against the
-original axioms. The [F24 projection rules](../specs/F24-owl-classification/SPEC.md#item-1706-model-projection-and-universal-propagation)
+original axioms. The [projection rules](../specs/F24-owl-classification/SPEC.md#item-1706-model-projection-and-universal-propagation)
 describe which occurrences allow this reduction.
 
 For nonrecursive unions of named classes combined with positive qualified
@@ -62,7 +58,7 @@ that are not known to satisfy the axiom already, and a further round gives each
 kind of element choices of its own. Tier D then classifies the bottom-locality
 module of the classes left open, when that module names no individual. The answer is complete
 and reports `bounds_certified`, and the bounds share the run's memory limit,
-deadline and cancellation. The [F24 bounds](../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
+deadline and cancellation. The [Horn bounds](../specs/F24-owl-classification/SPEC.md#horn-bounds-after-a-fallback)
 give the rewriting and the cases that decline.
 
 An axiom with a literal of a datatype outside the OWL 2 datatype map, with a datatype
@@ -72,7 +68,7 @@ checker reads, and their equal answers are the ontology's complete answer, which
 reports `shape_certified`. A datatype without a definition is read as a set of values
 that no axiom fixes, and a literal of a datatype outside the map as some value. An
 ontology whose bounds differ keeps the answer of its own run, with those axioms left
-out. The [F24 bounds](../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
+out. The [datatype bounds](../specs/F24-owl-classification/SPEC.md#bounds-for-constructs-outside-the-datatype-checker)
 give the rewriting and the cases that decline.
 
 For repeated named individuals, the DL classifier can share one type row among
@@ -85,7 +81,7 @@ For counted ontologies with enumerated classes or ranges, the classifier can
 check a finite countermodel against the original axioms. Positive answers
 require a forward derivation or a resolution proof valid over arbitrary
 domains. Classification publishes the checked result once every class pair and
-named type is decided. The [F24 finite-model rules](../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)
+named type is decided. The [finite-model rules](../specs/F24-owl-classification/SPEC.md#checked-finite-models-for-counted-frontiers)
 describe the work allowance and fallback.
 
 A complete rooted run without counting normally has an allowance of at least
@@ -99,17 +95,51 @@ precedence. Every allocation still needs memory admission.
 
 ### Completeness, partial results, and benchmarks
 
-Classification reads assertions alongside terminology by default. `complete` holds when the taxonomy is complete for the whole input (matching HermiT), whereas `completeForTaken` reports completeness for accepted axioms (matching ELK). `--strict` or `strict: true` refuses incomplete runs with HTTP 422 `classification-incomplete`. Passing `--partial` or `partial: true` (CLI exit 2) returns proven subsumptions, `incomplete` class lists, and consistency (`consistent`, `inconsistent`, or `unknown`) on deadline, cancellation, or budget stop without caching or writing to a graph.
+Classification reads assertions alongside terminology by default. `complete` holds when the taxonomy is complete for the whole input, whereas `completeForTaken` reports completeness for accepted axioms. `--strict` or `strict: true` refuses incomplete runs with HTTP 422 `classification-incomplete`. Passing `--partial` or `partial: true` (CLI exit 2) returns proven subsumptions, `incomplete` class lists, and consistency (`consistent`, `inconsistent`, or `unknown`) on deadline, cancellation, or budget stop without caching or writing to a graph.
 
-On the quiet Intel benchmark host `atlas`, GO classifies in 77 ms and ChEBI lite in 393 ms on 8 threads (3.1×–20× faster than ELK and faster than Konclude), 47 ORE 2015 DL Horn-with-individuals ontologies run 11.5× faster than Konclude on 1 thread and 11.9× faster on 4 threads by geometric mean, and `ore_ont_8737` (2.5M existentials) runs in 1.39 s on 4 threads. Across the 384-file ORE 2015 DL parity sweep, all 249 complete runs match Konclude and all 236 HermiT-completed runs match HermiT with zero soundness mismatches ([EL and DL classification results](../benchmarks/el-classification/RESULTS.md)). Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory.
+For example, the [GO comparison](../benchmarks/el-classification/RESULTS.md#whelk-and-konclude)
+found that Konclude inferred seven more direct edges and fourteen more subsumptions
+from an inverse property axiom outside EL. Check `completeForTaken` alongside the
+excluded axioms before treating the result as complete for the input.
+
+* On `forge`, [eight-thread EL classification](../benchmarks/el-classification/RESULTS.md#against-elk)
+  took 77 ms for GO and 393 ms for ChEBI lite. ELK took 579 ms and 2,591 ms.
+* On `atlas`, [47 ORE Horn files](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude)
+  gave geometric mean speedups over Konclude of 11.5× at one thread and 12.0× at four.
+* The [ORE 2015 DL coverage study](../benchmarks/el-classification/RESULTS.md#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set)
+  recorded 345 complete results, 38 partial results and one timeout across 384 inputs.
+  The separate [reference comparison](../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)
+  found agreement with Konclude on 249 completed inputs and with HermiT on 236.
+
+Direct file commands (`sparkles ontology classify|check FILE`) parse RDF/XML, Turtle, N-Triples, N3, and `.ofn` in parallel in memory.
 
 ### Kept reads, restart reload, and background jobs
 
-Datasets cache the latest unrestricted classification across four slots (terminology-only vs. assertion-inclusive, default vs. EL-only) under a 1 GiB LRU cap (~74 MB for GO). Eligible EL, Horn, and unrooted disjunctive edits patch normalized axioms and reuse unaffected contexts incrementally, while assertion-only commits reuse cached terminologies. A kept EL run also patches the last taxonomy, and a classifier that covers each run as it ends keeps and patches the coverage of a run that leaves axioms out (raising its retained estimate for an EL-only GO run from about 122 MB to 209 MB; dataset slots cover after the run and keep no retained coverage; [F24](../specs/F24-owl-classification/SPEC.md#incremental-native-dl-classification)). `GET /$/ontology/{ds}/classification` and kept-classification bindings return bounded parents, equivalents, unsatisfiability, and warnings pinned to exact commits without re-running classification, feeding Browse and Workbench frames via `classification=kept`. Each kept result also pages its object and data property hierarchies (`part=objectRoots`, `objectParents`, `objectChildren`, `objectEquivalents` and their `data` forms) and, with `assertions=true`, the direct named types of individuals and the members of a class (`part=types`, `part=members`). These entailments cost retained memory in proportion to the properties, individuals and types, and a restart reload keeps the class taxonomy alone ([F24](../specs/F24-owl-classification/SPEC.md#kept-property-and-individual-entailments-item-1380)).
+Each dataset caches unrestricted classifications under a 1 GiB LRU limit.
+Four slots distinguish terminology-only from assertion-inclusive runs and
+default classification from EL-only classification. GO uses about 74 MB.
+Assertion-only commits can reuse the terminology. [Incremental classification](../specs/F24-owl-classification/SPEC.md#incremental-native-dl-classification)
+updates normalized axioms and reuses unaffected contexts for eligible EL,
+Horn and unrooted disjunctive edits. A kept EL run also updates the taxonomy.
+
+Keeping coverage for incremental updates increases the retained estimate for
+an EL-only GO run from about 122 MB to 209 MB. Dataset slots compute coverage
+after each run and do not retain it.
+
+`GET /$/ontology/{ds}/classification` and the bindings read parents, equivalents,
+unsatisfiability and warnings at an exact commit without rerunning the classifier.
+Browse and Workbench use `classification=kept` to request these results.
+
+The [retained entailments](../specs/F24-owl-classification/SPEC.md#kept-property-and-individual-entailments-item-1380)
+include paged property hierarchies. Use `part=objectRoots`, `objectParents`,
+`objectChildren`, `objectEquivalents` or their `data` counterparts.
+With `assertions=true`, `part=types` lists direct named types of an individual
+and `part=members` lists class members. Memory grows with the numbers of
+properties, individuals and types. A restart restores only the class taxonomy.
 
 Persistent datasets and branches save kept slots in checksummed `SPKCLSF` v1 files for on-demand restart reload. Large ontologies such as SNOMED CT run as durable `classify` server jobs with lease renewal, and `PUT /$/ontology/{ds}/auto` debounces automatic classification after commits without reclassifying its own taxonomy writes ([API: Automatic classification](../API.md#automatic-classification)).
 
-![Ontology editor showing asserted and classifier-inferred class trees side by side](../images/ontology-inferred.png)
+[Compare the asserted and inferred hierarchy in Diff](../visualization/ontology-workbench.md#ontology-editor).
 
 ## DL Query and ROBOT commands
 
@@ -131,13 +161,18 @@ sparkles ontology reason --input go.owl \
 
 ## OML and openCAESAR models
 
-Sparkles reads openCAESAR OWL 2 exports from files or named graphs while following `owl:imports`. On openCAESAR's Kepler16b sample, the classifier matches Openllet's taxonomy and individual types (excluding SWRL rule variables) and detects bundle inconsistencies across disjointness, keys, functional properties, universals, and OWL 2 DL datatypes ([F24](../specs/F24-owl-classification/SPEC.md#oml-and-opencaesar-models)). `sparkles serve --fuseki-config` runs openCAESAR `.fuseki.ttl` configurations directly to serve `owl-load`, `owl-query`, and `owl-shacl` against `owl-reason` graphs.
+Sparkles reads openCAESAR OWL 2 exports from files or named graphs while following `owl:imports`. On openCAESAR's Kepler16b sample, the classifier matches Openllet's taxonomy and individual types (excluding SWRL rule variables) and detects bundle inconsistencies across disjointness, keys, functional properties, universals, and OWL 2 DL datatypes ([openCAESAR compatibility](../specs/F24-owl-classification/SPEC.md#oml-and-opencaesar-models)). `sparkles serve --fuseki-config` runs openCAESAR `.fuseki.ttl` configurations directly to serve `owl-load`, `owl-query`, and `owl-shacl` against `owl-reason` graphs.
 
 ## Known gaps
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Reads and ROBOT | Only the summary and check reads fetch missing `owl:imports`, and reads lack a dedicated size budget and full cold-read cancellation. Ill-typed literal semantics remain open, and ROBOT commands lack `--server` and `--prevent-invalid-references true`. | [Items 539, 559, 663, 685, 687](../ROADMAP-DETAILS.md#tier-3-big-bets) |
-| Classification coverage | Bounded rooted and counting runs can fall back to Horn (partial inputs remain on the 384-file ORE 2015 DL sweep). Horn bounds decline when a module or full ontology falls outside the SROIQ(D) tableau's fragment or bounds, or exceeds the memory ceiling before closing. Rooted edits and edits touching keys, data properties, datatypes, anonymous individuals, or role ranges rebuild in full; the editor frames do not read kept property and individual entailments, a restart reload drops them, and explanation links and typed Python/Node kept selectors remain open. | [Items 603, 954, 955, 1011, 1220, 1339, 1365, 1380, 1381, 1670, 1745, 1746](../ROADMAP-DETAILS.md#contents) |
-| OML and SWRL | OWL 2 DL classification evaluates DL-safe SWRL rules parsed from functional-style syntax, RDF/XML, Turtle, OWL/XML and JSON, while materialization, query-time reasoning, and dataset-store SWRL routing remain open. Lenient reads skip `owl:AllDisjointClasses` with undeclared members, large `all-disjoint-classes` lists hit row limits, closed-world cardinality checks and OML textual syntax are absent, and Jena rule `@prefix` IRIs require angle brackets. | [Items 971, 973–977, 1020, 1302](../ROADMAP-DETAILS.md#contents) |
-| Datatypes outside the checker | The bounds for undefined datatypes, literals without a value and patterns decline when an axiom tells two such values or patterns apart, and an ontology whose bounds decline pays for their runs. A pattern has no automaton, and an edit of a kept ontology with such a construct classifies from nothing. | [Item 1750](../ROADMAP-DETAILS.md#tier-3-big-bets) |
+| Area | Current limitation |
+|---|---|
+| Ontology reads | Only summary and check reads fetch missing `owl:imports`. Reads lack a separate size budget and may not respond immediately to cancellation on a cold cache. |
+| ROBOT and literals | ROBOT commands lack `--server` and `--prevent-invalid-references true`. Support for ill-typed literals is incomplete. |
+| Coverage | Rooted and counting runs can fall back to Horn. Horn bounds cannot certify a module or ontology outside the SROIQ(D) tableau’s fragment, work limits or memory budget. |
+| Incremental edits | Rooted edits and changes to keys, data properties, datatypes, anonymous individuals or role ranges require a full rebuild. |
+| Kept classifications | Editor frames omit retained property and individual entailments and links to explanations. Python and Node.js lack typed selectors for kept results. |
+| SWRL | OWL 2 DL classification reads DL-safe rules from functional-style syntax, RDF/XML, Turtle, OWL/XML and JSON. Materialization, query-time reasoning and dataset routing do not support SWRL. |
+| Disjointness | Lenient reads skip `owl:AllDisjointClasses` with undeclared members. Large `all-disjoint-classes` lists can exceed row limits. |
+| OML | Sparkles lacks textual OML syntax and closed-world cardinality checks. In Jena rules, enclose `@prefix` IRIs in angle brackets. |
+| Datatype bounds | Bounds can fail when an axiom distinguishes undefined datatypes, literals without values or patterns. Even unsuccessful checks consume the run’s budget. Patterns lack automata and edits require full reclassification. |

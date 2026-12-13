@@ -4,9 +4,15 @@ description: Methodology for exact and approximate vector search benchmarks.
 
 # Vector search
 
-The vector measurements cover exact and approximate search under the dimensions and index settings stated in the report. These internal measurements do not establish an engine-wide peer ranking.
+The vector harness searches 100,000
+clustered vectors of 384 dimensions by cosine distance. Each configuration
+runs 20 warm-ups and 1,000 top-ten queries over a persistent HTTP connection.
+Latency includes the complete TSV response.
 
-The [results](RESULTS.md) are a
-[manual report](../README.md#evidence-and-generated-reports). Read them with the
-[run catalog](RUNS.json) and the [shared reference setup](../reference/README.md).
-Commands and output formats are in the [harness guide](../../BENCHMARKING.md).
+Recall@10 measures how many of the ten exact neighbors HNSW retrieves on
+the same vectors. The graph uses a half-precision copy. Compare recall as
+search breadth `ef` changes. Means below about 0.7 ms vary too much between
+runs on this host to select the fastest setting. The comparison covers one
+synthetic distribution and one engine.
+
+[Manual results](RESULTS.md) · [Empty run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../../scripts/bench-vector.sh)

@@ -82,7 +82,7 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 Item 1706 completes bounded native classification on all five development inputs. The [model projection and universal propagation rules](#item-1706-model-projection-and-universal-propagation) cover the four Horn projections and the finite-union certificate.
 
-The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)
 recorded all 197 held-out and 187 final ORE 2015 DL inputs. Konclude agreed with
 all 249 complete results, 126 held-out and 123 final. HermiT agreed with all 236
 complete results for which it returned a taxonomy, with seven timeouts and six
@@ -402,7 +402,7 @@ unsatisfiable classes and zero false inconsistencies (raw summary in
 `.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`). `ore_ont_15803` times
 out in HermiT at 120 s on Boat, completes all 398,583 classes, and matches the current
 `--no-rooted` taxonomy byte for byte; separately, the earlier factored-key benchmark record in
-[EL classification results](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
+[EL classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
 confirmed semantic HermiT-exact taxonomy equality (named subsumption, equivalence, bottom
 classes and consistency) on earlier builds. Across 3,040 fresh generated fixtures (250 per family across 12 families plus
 40 hand cases, seed `8232026`, raw report in
@@ -544,7 +544,7 @@ the completed generated cases, including sparse keys newly admitted at 64
 names. It derives more conclusions even where the reduction in the input
 makes classification faster. On the paired two-property case with nine names,
 it reaches the rooted work bound while the pair encoding finishes. The
-[comparison](../../benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
+[comparison](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#factored-object-keys-in-rooted-classification)
 records the approximate crossover and controls.
 
 Item 1545 chooses the encoding per key and gives the factored encoding item 1227's
@@ -626,7 +626,7 @@ propagations from negative existentials. The rule still expands the retained
 holders in ascending expression order and visits each matching consequence and
 each live clause in its original order. Expressions outside the bit table keep
 the ordinary lookup. Each index charges the bit table at eight bytes per group
-of up to 64 expressions. The [development census](../../benchmarks/el-classification/RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
+of up to 64 expressions. The [development census](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
 records the remaining keys and the cost of a selective reverse index.
 
 Item 719 adds partial-classification controls and display to the Ontology Workbench. Both the explicit inferred-tree run and the class frame accept a partial-answer toggle, a microsecond-precision bounded deadline in seconds sent as the `timeout` query parameter (blank omits the override and uses the server default) and the `cautious` or `eager` expansion strategy on `POST /$/ontology/{ds}/classify`. When a partial answer returns, the Workbench displays the partial status with its tier, open-class count and any excluded-axiom or unmapped-triple gaps, marks classes in the `incomplete` set as open in the inferred class tree (including accessible row names) and marks the selected class from `entity.incomplete` or `frame.incomplete` in the class frame, while rendering `unknown` consistency distinctly from `consistent` and `inconsistent` verdicts. Partial tree responses keep only their first page with a single-page partial truncation notice distinct from the 50,000-node browser cap, and open-class list sample caps are reported on both partial and finished incomplete runs. Both the explicit tree and the class frame reject unrequested partial answers, and the class frame also rejects any partial projection that advertises shared retention.
@@ -1161,7 +1161,7 @@ tradeoff this item takes. The first edit after a run without kept axioms counts 
 every axiom, which took it from 33.1 to 42.6 ms over 24 runs, and the second edit, at 20.6
 against 31.8 ms, recovers that cost. A fresh classifier run beside the kept one measured 1.05
 to 1.06 of the earlier time with one thread and between 0.92 and 1.04 with four. Boat
-timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
+timings are approximate, and item 1365 checks that effect on `atlas`. The [benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#incremental-el-normalization-item-1254)
 records that run, whose tip binary came from a working state before the item's first
 commit. A second run on the same worker at commit `f6afc3bb`, which holds the later fixes,
 measured the kept edit at 0.60 to 0.82 of the base's time with one thread and 0.65 to
@@ -1488,7 +1488,7 @@ ground order. Atom comparisons cancel their common truth term. The remaining
 predicate order puts successor atoms above all other atoms, ties named classes over
 `x`, and compares ground atoms by canonical predicate and arguments. Selection
 retains every maximal literal in head order. Heads with an equality or a disequality
-and other mixed heads use the pairwise order. The [development comparison](../../benchmarks/el-classification/RESULTS.md#rooted-maximal-literal-selection)
+and other mixed heads use the pairwise order. The [development comparison](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-maximal-literal-selection)
 checks taxonomy, status and work counts on rooted fixtures.
 
 Item 805 delivers keys over object properties and the universal object property in rooted
@@ -1693,7 +1693,7 @@ the repaired partners with the selection still on removed 337 conjunction
 conclusions and six other Hyper conclusions. With the promotion check, the
 eager runs finish after 512,956 conclusions on one and
 four threads against 549,214 before the check. All six bounded runs agree with
-HermiT. The [work census](../../benchmarks/el-classification/RESULTS.md#recovered-bounds-after-repaired-selection)
+HermiT. The [work census](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#recovered-bounds-after-repaired-selection)
 describes the controls.
 
 Item 1229 records a loss of runs that count and of rooted runs. Pred takes each clause
@@ -3343,7 +3343,7 @@ With the switch on, the 24 part022 p01 runs with either selection setting, each
 of marker modes 0, 129 and 1, both classifier entry points, one cautious thread
 and four eager threads take 276,317 to 515,974 conclusions. Each of the 24 C4
 runs also finishes within the bound. Both files give the exact HermiT 1.4.5
-taxonomy in every cell. The [classification results](../../benchmarks/el-classification/RESULTS.md#rooted-work-on-part022-p01-and-c4)
+taxonomy in every cell. The [classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-work-on-part022-p01-and-c4)
 give the configuration and work ranges. The weighted queue exceeds the bound on
 some `dl603/shoi-022.ofn` runs with shared facts and merging enabled and on
 `dl_repair_bounds/shoi-022-merged.ofn` under the ordinary profile with sharing,
@@ -3954,7 +3954,7 @@ ore_ont_9663 take 2.3 and 4.9 s against 57.4 and 74.3 s for the base. GO, which 
 disjunctive attempt, takes 0.99 times the base's time. On four threads the rounds of one
 binary spread by up to 24% on those two files, so the forge run decides nothing there,
 and the four other files take 0.88 to 0.96 times the base's time. The
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#the-disjunctive-attempt-and-the-universals-on-the-benchmark-host)
+[benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#the-disjunctive-attempt-and-the-universals-on-the-benchmark-host)
 gives every file.
 
 Item 1011 measured the bound beyond the first development set at `e45808db` on a Boat
@@ -4034,7 +4034,7 @@ whose 243,972 to 457,662 such axioms the reader leaves out. Item 1281 replaced t
 refusal, and those files now classify by the EL rules. GO, ChEBI lite, the 298 ORE
 2015 EL files and the files of the development set keep their taxonomies byte for byte
 on one and eight threads, as the
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#conjunctions-with-an-individual)
+[benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#conjunctions-with-an-individual)
 records with the files that pass its limits on both builds. The flush of R3 and R5 keeps
 what it gives its own context, so that the context takes each conclusion once, and counts
 what it sends an individual against the run's bounds. R5 could still give a context one
@@ -4076,7 +4076,7 @@ contexts against 15,866 and derives 20.8 against 21.1 million conclusions on one
 A sweep on the laptop classified GO, ChEBI lite, the 298 ORE 2015 EL files and the 207
 files of the development set with the base and with both items on one and eight threads,
 and the 994 pairs that both builds classified gave the same taxonomy bytes, as the
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#assertions-under-a-range)
+[benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#assertions-under-a-range)
 records with the files that pass its limits. GO, `ore_ont_1370`, `ore_ont_16744` and
 ChEBI lite, which derive the same conclusions on both builds, are 2.3, 1.6, 1.5 and 0.9%
 slower on one thread on `atlas` in every round, and item 1028 follows that. Item 1025
@@ -4129,7 +4129,7 @@ level 2 gave different taxonomies in 51 cases, gives the same taxonomies at ever
 with the fix, and the four files keep their conclusions. A narrower propagation of
 singular contexts measured no faster and was reverted. Item 1620 later reduced the extra subsumers. Item 1621 owns the remaining
 realness timing and item 1720 owns the later subsumer panel. The [benchmark
-report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
+report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
 gives the attribution, the levels and the evidence.
 
 Item 1620 attributed the remaining extra subsumers on the four assertion-heavy
@@ -4154,7 +4154,7 @@ for byte across all 410 passing 5 GiB ORE 2015 DL development pairs (74 files
 with fewer conclusions, none with more), `ore_ont_7192` at 13 GiB, GO, ChEBI
 lite, 1,800 generated Horn pairs, 2,714 fixture pairs and 1,948 debug-assertion
 runs. Item 1720 repeats the timings on `atlas`. The [benchmark
-report](../../benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals)
+report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals)
 gives the full attribution, per-lever A/Bs, instruction counts and parity
 evidence.
 
@@ -4181,7 +4181,7 @@ instructions in the attempt of ore_ont_14817 on the base and on the build with a
 without the reductions, which suggests that the attempt does the same work there. On four threads
 `ore_ont_8737` takes 1.03 to 1.04 times the base's time on the build with and without
 the reductions, within the range of the base's own rounds. Item 1090 follows both, and
-the [benchmark report](../../benchmarks/el-classification/RESULTS.md#reduced-automata)
+the [benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#reduced-automata)
 holds every file. Item 712 applies the first two reductions in the unfolding of the
 disjunctive rules as well. Item 693 keeps the remaining cost of the Horn rules on the two files, which
 still derive 22.1 and 35.6 million conclusions against 16.5 and 10.8 million for the EL
@@ -4258,7 +4258,7 @@ ore_ont_5438's 2.9% lower. The buckets alone remove 2.1% of ore_ont_5438's instr
 and 4.2% of ore_ont_16680's, whose stores are large, and add 0.4% to BioTop's. On one
 thread the taxonomies and Tier D work are equal on ten development files, and on four
 threads the taxonomies are equal on eight, while the work of a parallel run varies.
-The [benchmark report](../../benchmarks/el-classification/RESULTS.md#subsumption-buckets-and-single-premise-products)
+The [benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#subsumption-buckets-and-single-premise-products)
 gives the builds, the host and the thread count of each comparison. Boat timings are
 approximate and decide nothing. The profile of the run that remains spends about a sixth of its time admitting
 memory, since a run of the disjunctive rules serializes its admissions behind one lock,
@@ -4288,7 +4288,7 @@ are equal on the 389 development and final-set files of the ORE 2015 DL sample t
 sides classify, and on 3,537 generated Horn ontologies, of which the 853 that leave a
 universal out and that HermiT accepts give HermiT's taxonomy. `ore_ont_7646` now
 classifies within 8 GiB on one thread with the attempt bounded at 1, with 219.2 million conclusions against 398.7
-million. The [benchmark report](../../benchmarks/el-classification/RESULTS.md#range-universals-that-the-links-cover)
+million. The [benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#range-universals-that-the-links-cover)
 holds the rounds and the sweeps.
 
 Item 693 then took the two candidates that its row left. The negative existential
@@ -4317,7 +4317,7 @@ contexts, and on GO 0.06%. A member could leave out the classes that no rule tak
 premise, which in a conjunction context only give their told subsumers, and then the
 bound is 0.6%, 4.2% and 5.2% of the conclusions, before that cost and that of the record
 of which contexts read which member. That candidate was not built. The
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#unfolded-negative-existentials-out-of-the-table)
+[benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#unfolded-negative-existentials-out-of-the-table)
 holds the counts.
 
 Item 868 asked for a cheaper criterion for the witnesses of a run of the Horn rules with
@@ -5127,7 +5127,7 @@ index stage moved by up to 7% with changes to code that EL runs never reach. One
 classifies `ore_ont_3836` on one thread on forge in 543 ms against 559 ms and
 `ore_ont_13482` in 868 against 902 ms, with 3.8% fewer instructions on `ore_ont_3836`, and
 the crate takes 25 to 27 s to compile instead of 9 to 12 s ([code layout
-results](../../benchmarks/el-classification/RESULTS.md#code-layout)). The [benchmark
+results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#code-layout)). The [benchmark
 report](../../benchmarks/el-classification/RESULTS.md) has the numbers and the records.
 
 **Testing.** Tests in `crates/sparkles-owl/tests/integration/classify.rs` cover worked examples of
@@ -5734,7 +5734,7 @@ resident set falls from 10.5 to 7.5 GiB on four threads on `atlas` and the run f
 to 29.0 s, so the comparison's 10 GiB cap no longer stops it, while a run on one thread
 still peaks at 9.4 GiB, item 721. Every ORE 2015 EL ontology, GO, ChEBI lite and
 development file keeps its taxonomy byte for byte on one and eight threads, and
-the [small files and memory results](../../benchmarks/el-classification/RESULTS.md#small-files)
+the [small files and memory results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#small-files)
 give the numbers. Five variants that measured no better are in
 [PERFORMANCE-EXPERIMENTS.md](../../PERFORMANCE-EXPERIMENTS.md).
 
@@ -5930,7 +5930,7 @@ both builds. On the laptop so do the 298 ORE 2015 EL files, GO and ChEBI lite on
 four threads with commit 3f20f7db, and 205 of the 207 files of the ORE 2015 DL
 development set on four with commit 05838a64, which has the item's engine code, where
 both builds refuse one file at the reader and stop one at its memory budget. The
-[EL classification results](../../benchmarks/el-classification/RESULTS.md#left-linear-chains-of-transitive-roles)
+[EL classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#left-linear-chains-of-transitive-roles)
 give the rounds.
 
 Item 1269 removes allocations from the index stage. The profile check of each axiom ran
@@ -5942,11 +5942,11 @@ table of role ids. On forge `ore_ont_13482` classifies on one thread in 898 ms a
 999 ms, with an index stage of 216 against 345 ms, and in 0.918 of the time on four
 threads. ChEBI lite classifies in 0.964 and 0.956 of the time. GO's index stage is
 faster, but its saturation moved with the code's layout, and its classification takes
-1.0% longer on one thread, which item 1288 recorded for that historical arm. The [later layout report](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks) gives the matched reruns. On GO, ChEBI lite, the 298 ORE 2015 EL
+1.0% longer on one thread, which item 1288 recorded for that historical arm. The [later layout report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks) gives the matched reruns. On GO, ChEBI lite, the 298 ORE 2015 EL
 files and the 207 DL development files on one and four threads, the 1,010 pairs that both
 builds classify give the base's taxonomies and the base's axioms left out, with their
 rules and messages, and both builds fail on the same two DL files. The
-[EL classification results](../../benchmarks/el-classification/RESULTS.md#allocations-of-the-index-stage)
+[EL classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#allocations-of-the-index-stage)
 give the rounds.
 
 Items 722 and 1288 stabilize the one-thread code layout of the EL and Horn classifier
@@ -5978,7 +5978,7 @@ one thread at `0.9925` against `5f3f69c2-o` (`931.6` against `939.3 ms`), while
 against `445.7 ms`, flat against `9390dcc5` at `0.9939`), so item 1224 remains open for
 its four-thread closure criterion and matched `MBX_LEARNED_INCREMENTAL=false` historical
 comparison. The
-[EL classification results](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks)
+[EL classification results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks)
 and their immutable run record give the full measurements.
 
 The references disagree on two files of the set. On ore_ont_15516, Konclude's parsers all
@@ -6981,7 +6981,7 @@ activation too large to inline, and GO and ChEBI lite classified 0.9% and 1.4% s
 one thread on the benchmark host. Each rule set now has a worker of its own that inlines
 its activation, and with `sparkles-owl` in one codegen unit GO classifies on one thread in
 0.99 of the time of the build before and ChEBI lite in 0.98, with the same taxonomies, as
-the [code layout results](../../benchmarks/el-classification/RESULTS.md#code-layout) give.
+the [code layout results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#code-layout) give.
 
 #### Item 1525: anchored conditional contradictions
 
@@ -7074,7 +7074,7 @@ the entries that the anchored searches reached. The runs that the deadline stopp
 most of the entries. In the stopped run of ore_ont_9663 with the rooted option, the
 anchored searches reached 979,422 entries and the list's 5,427,694, while the backward pass
 read 10,003,593 clauses. Item 1565 follows the backward pass. The
-[development results](../../benchmarks/el-classification/RESULTS.md#anchored-conditional-contradictions-on-ore-2015-dl-development-files)
+[development results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#anchored-conditional-contradictions-on-ore-2015-dl-development-files)
 record the census and the timings.
 
 Release timings on one Boat worker found no difference that the rotation's own rule
@@ -10706,7 +10706,7 @@ the bound at 60,715 conclusions, with HermiT's exact taxonomy and 17 axioms
 left out. Both equality settings produce that result. At the wider bound of
 8,388,608 the cut saves 20,119 conclusions on `ore_ont_10006` and
 2,495,621 on `ore_ont_16462`, both of which still need more than the
-fixed cap. The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-equality-pruning-on-ore-2015-dl-development-files)
+fixed cap. The [development results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-equality-pruning-on-ore-2015-dl-development-files)
 give the paired measurements and HermiT comparisons.
 
 The fixed-bound traces with sharing, merging and the cut on show where
@@ -10795,9 +10795,9 @@ without opt-in switches and match HermiT exactly. `ore_ont_1673` finishes under
 the per-class bound in stock one-thread (4,679,658) and shared one- and
 four-thread eager runs (2,182,847 and 2,176,928, HermiT 0/0), and
 `ore_ont_16462` drops from 4,434,826 to 2,444,024 DL work units (HermiT 0/0).
-The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
+The [development results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
 record the full table and build provenance. Items 1705, 1410 and 1666 track the remaining development gaps.
-The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) records the separate held-out and final sets.
+The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set) records the separate held-out and final sets.
 
 #### Item 1705: inert negative existentials and orders outside query contexts
 
@@ -11246,7 +11246,7 @@ follow the ordinary classifier path.
 On the original input the 13 upper runs leave two pairs. The native module
 refutes both in 172,924 DL conclusions. The lower and upper runs use zero DL
 conclusions. Konclude agrees on the full signature, equivalences, direct
-edges and unsatisfiable classes. The [development measurements](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
+edges and unsatisfiable classes. The [development measurements](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
 record the native replay.
 
 #### Retraction of repeated named individual assertions
@@ -11938,7 +11938,7 @@ shows. The
 and the
 [record of 781da4c8](../../benchmarks/el-classification/runs/2026-11-21-anonymous-individuals-atlas-781da4c8/record.json),
 which holds the earlier timings, the census and the judgements, are discussed in the
-[benchmark report](../../benchmarks/el-classification/RESULTS.md#anonymous-individuals-and-top-property-inclusions).
+[benchmark report](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/el-classification/RESULTS.md#anonymous-individuals-and-top-property-inclusions).
 
 ### ROBOT-compatible commands
 
@@ -13239,7 +13239,7 @@ taxonomy work and recomputes STAR-module coverage on eligible partial
 classifications when `coverage` is enabled (estimated at 798/779 ms on GO and
 955/985 ms on ChEBI lite at one and four threads from comparing the separate
 coverage-on and coverage-off ten-edit cohorts). The
-[ELK incremental report](../../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+[ELK incremental report](../../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk)
 records the full matrix and memory figures, and items 954, 955 and 1365 track
 the remaining index, taxonomy, first-edit and coverage costs.
 

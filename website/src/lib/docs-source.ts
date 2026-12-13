@@ -8,18 +8,16 @@
  * - Link and image destinations are found by parsing the Markdown, so code
  *   spans and code blocks are never changed. A link to a public page becomes
  *   its site route (with raw `.md` filename labels replaced by the target
- *   page's title), a link to an unpublished local `.md` file is unwrapped to
- *   plain text so readers stay inside the docs site, and a link to any other
- *   file in the repository becomes its GitHub URL.
+ *   page's title). Public repository references link to GitHub without
+ *   importing their contents. Other local Markdown links become plain text.
  * - Local images must live in an approved asset directory. Any other local
  *   image, such as a screenshot under `docs/plans/` or a raw benchmark run,
  *   fails the build before Astro imports it.
- * - A benchmark workload joins its methodology (`README.md`) and its results
- *   (`RESULTS.md`) into one page, with the results under a `## Results`
- *   heading. Links to `RESULTS.md` and to its headings point into that page.
+ * - A workload keeps its README title and metadata. Its results appear
+ *   before the workload method in both the HTML and the Markdown exports.
  *
  * Each page has two forms. The render form keeps relative image paths for
- * Astro and the leading `# Title`, which the HTML plugin removes after heading
+ * Astro and the leading `# Title`, which the HTML plugin removes before heading
  * ids are assigned, so ids match GitHub's. The export form feeds the Markdown
  * versions and `llms-full.txt`. It drops the title, which Nimbus writes from
  * the entry's data, makes same-page `#anchor` links absolute so they still
@@ -57,6 +55,18 @@ export const DOCS_DIR = path.join(REPO_ROOT, "docs");
 
 /** The heading that introduces a workload's results on its joined page. */
 export const RESULTS_HEADING = "Results";
+const METHOD_HEADING = "Workload method";
+
+/** Jump links above the charts, also included in the Markdown versions. */
+export function workloadLinks(pageId: string, resultsId: string, methodId: string) {
+  const route = routeOf(pageId);
+  return [
+    { label: RESULTS_HEADING, href: `${route}#${resultsId}` },
+    { label: METHOD_HEADING, href: `${route}#${methodId}` },
+    { label: "How comparisons work", href: routeOf("benchmarks/reference") },
+    { label: "Run the benchmarks", href: routeOf("benchmarks/methodology") },
+  ];
+}
 
 function toPosix(p: string): string {
   return p.split(path.sep).join("/");
@@ -69,6 +79,35 @@ function inside(dir: string, file: string): boolean {
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+// Outbound references only. This list never adds pages or assets to the site.
+const REPOSITORY_REFERENCES = new Set([
+  "docs/AUDIT.md",
+  "docs/DEVELOPMENT.md",
+  "docs/PERFORMANCE-EXPERIMENTS.md",
+  "docs/REMOTE-EXECUTORS.md",
+  "docs/ROADMAP.md",
+  "docs/ROADMAP-DETAILS.md",
+  "docs/benchmarks/synthetic/RECORDS.md",
+  "docs/examples/resource-catalog/README.md",
+  "crates/sparkles/resources/entity-representation/v1/README.md",
+  "crates/sparkles/resources/evidence/v1/README.md",
+  "crates/sparkles/resources/valid-time/v1/README.md",
+  "deploy/helm/sparkles/README.md",
+  "js/client/README.md",
+  "js/engine/README.md",
+  "testsuite/entity-representation/v1/README.md",
+  "testsuite/memory/acceptance/README.md",
+  "testsuite/memory/agent-memory/README.md",
+  "ui/README.md",
+  "vendor/spargebra/PATCHED.md",
+]);
+
+function repositoryReference(repoPath: string): boolean {
+  return REPOSITORY_REFERENCES.has(repoPath)
+    || repoPath.startsWith("docs/specs/")
+    || /^docs\/benchmarks\/[^/]+\/(runs|records)\//.test(repoPath);
+}
+
 const RAW_MD_LABEL = /^(?:(?:\.\.?\/)*[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+\.md$/i;
 
 /**
@@ -385,17 +424,21 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     return target;
   }
 
-  const anchorMaps = new Map<string, { resultsId: string; map: Map<string, string> }>();
+  interface WorkloadAnchors {
+    resultsId: string;
+    methodId: string;
+    map: Map<string, string>;
+    resultHeadings: Map<number, string>;
+  }
+  const anchorMaps = new Map<string, WorkloadAnchors>();
 
   /**
-   * For a joined page, the ids that the results' headings take on the page.
-   * The slugger runs over the methodology's headings, then `Results`, then
-   * the results' own headings, matching the rendered order, so a results
-   * heading that repeats a methodology heading gets its `-1` suffix here too.
-   * The page's title heading is removed before the renderer assigns ids
-   * (src/lib/docs-markdown.ts), so it takes no id.
+   * Preserve published fragments by assigning ids in the original order.
+   * The README headings keep their unsuffixed ids, even when the report now
+   * comes first. Astro skips explicitly named headings in its slugger, so we
+   * pin the report ids and the new method heading only in the render form.
    */
-  function anchors(page: DocPage): { resultsId: string; map: Map<string, string> } {
+  function anchors(page: DocPage): WorkloadAnchors {
     const cached = anchorMaps.get(page.id);
     if (cached) return cached;
     const [first, second] = page.sources;
@@ -405,16 +448,19 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     for (const h of methodology) if (h !== title) slugger.slug(h.text);
     const resultsId = slugger.slug(RESULTS_HEADING);
     const map = new Map<string, string>();
+    const resultHeadings = new Map<number, string>();
     if (second !== undefined) {
       const standalone = new GithubSlugger();
       const results = scanMarkdown(splitFrontmatter(fs.readFileSync(approvedSource(second), "utf8")).markdown).headings;
       const resultsTitle = results.find((h) => h.depth === 1);
       for (const h of results) {
         const own = standalone.slug(h.text);
-        map.set(own, h === resultsTitle ? resultsId : slugger.slug(h.text));
+        const id = h === resultsTitle ? resultsId : slugger.slug(h.text);
+        map.set(own, id);
+        resultHeadings.set(h.start, id);
       }
     }
-    const result = { resultsId, map };
+    const result = { resultsId, methodId: slugger.slug(METHOD_HEADING), map, resultHeadings };
     anchorMaps.set(page.id, result);
     return result;
   }
@@ -425,7 +471,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
    * fragment such as `r%C3%A9sum%C3%A9` is decoded before the lookup.
    */
   function siteFragment(page: DocPage, part: number, fragment: string): string {
-    if (part === 0) return fragment;
+    if (part === 0) return !fragment && page.sources.length > 1 ? anchors(page).methodId : fragment;
     const { resultsId, map } = anchors(page);
     if (fragment === "") return resultsId;
     let id = fragment;
@@ -447,8 +493,8 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   /**
    * Classify one link written in `fromFile` (an absolute path inside `docs/`).
    * A relative link to a public page becomes its site route, a relative link
-   * to an unpublished repository `.md` file is marked to unwrap to plain text,
-   * a relative link to any other file in the repository becomes its GitHub URL,
+   * to an approved repository reference or a non-Markdown file goes to GitHub,
+   * unpublished Markdown and private working notes lose their links,
    * and every other link is returned unchanged. In export mode a same-page
    * `#anchor` becomes `/route/#anchor`, which Nimbus makes absolute.
    */
@@ -499,13 +545,14 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
       };
     }
 
-    // Unpublished local Markdown files unwrap to plain text so the docs site
-    // never bounces readers out to raw GitHub `.md` files.
-    if (!isDir && /\.md$/i.test(target)) {
+    const repoPath = toPosix(path.relative(repoRoot, target));
+    if (repoPath === "docs/plans" || repoPath.startsWith("docs/plans/")) {
+      return { kind: "unwrap" };
+    }
+    if (!isDir && /\.md$/i.test(target) && !repositoryReference(repoPath)) {
       return { kind: "unwrap" };
     }
 
-    const repoPath = toPosix(path.relative(repoRoot, target));
     const kind = isDir ? "tree" : "blob";
     return {
       kind: "github",
@@ -515,8 +562,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
 
   /**
    * Rewrite one link written in `fromFile` (an absolute path inside `docs/`).
-   * Returns `null` when the link targets an unpublished local `.md` file that
-   * should unwrap to plain text.
+   * Returns `null` for a link that should unwrap to plain text.
    */
   function resolveLink(href: string, fromFile: string, mode: Mode = "render"): string | null {
     const res = classifyLink(href, fromFile, mode);
@@ -565,8 +611,8 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
   }
 
   /**
-   * Prepare one source of a page. `part` 1 is a workload's results: its
-   * title becomes `## Results` and its other headings move down one level.
+   * Prepare one source of a page. A joined section nests its headings
+   * one level deeper and replaces its title with a section introduction.
    *
    * Reference-style links and images become inline ones with their
    * definition's destination and title, and the definitions are removed.
@@ -574,7 +620,10 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
    * workload's two sources are joined and when `llms-full.txt` concatenates
    * pages, and Astro sees every local image as an inline image it imports.
    */
-  function preparePart(markdown: string, file: string, part: number, mode: Mode, images: Set<string>): string {
+  function preparePart(
+    markdown: string, file: string, mode: Mode, images: Set<string>,
+    section?: { intro: string; kind: "method" } | { intro: string; kind: "report"; resultHeadings: Map<number, string> },
+  ): string {
     const scan = scanMarkdown(markdown);
     const edits: Edit[] = [];
     const removed: Span[] = [];
@@ -586,27 +635,33 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
       return mode === "export" ? exportImageUrl(real) : src;
     };
 
-    if (part === 0 && mode === "export" && scan.firstNodeIsH1) {
-      let end = scan.firstNodeIsH1.end;
-      while (markdown[end] === "\n" || markdown[end] === "\r") end++;
-      removed.push({ start: scan.firstNodeIsH1.start, end });
-      edits.push({ start: scan.firstNodeIsH1.start, end, text: "" });
-    }
-    if (part === 1) {
-      const title = scan.headings.find((h) => h.depth === 1);
+    const title = scan.firstNodeIsH1;
+    if (section) {
       for (const h of scan.headings) {
         if (h.setext) {
           throw new Error(`${file}: setext headings cannot be joined into a workload page; use # headings`);
         }
-        if (h === title) {
-          removed.push(h);
-          edits.push({ start: h.start, end: h.end, text: `## ${RESULTS_HEADING}` });
-        } else if (h.depth < 6) {
-          const hash = markdown.indexOf("#", h.start);
-          edits.push({ start: hash, end: hash, text: "#" });
+        if (h === title) continue;
+        if (h.depth < 6) edits.push({ start: h.start, end: h.start, text: "#" });
+        const id = section.kind === "report" && section.resultHeadings.get(h.start);
+        if (mode === "render" && id) {
+          edits.push({ start: h.end, end: h.end, text: ` {#${id}}` });
         }
       }
-      if (!title) edits.push({ start: 0, end: 0, text: `## ${RESULTS_HEADING}\n\n` });
+      if (!title) {
+        edits.push({ start: 0, end: 0, text: `${section.intro}\n\n` });
+      } else if (mode === "render" && section.kind === "method") {
+        // Keep the README title for the layout and insert the report below it.
+        edits.push({ start: title.end, end: title.end, text: `\n\n${section.intro}` });
+      } else {
+        removed.push(title);
+        edits.push({ start: title.start, end: title.end, text: section.intro });
+      }
+    } else if (mode === "export" && title) {
+      let end = title.end;
+      while (markdown[end] === "\n" || markdown[end] === "\r") end++;
+      removed.push({ start: title.start, end });
+      edits.push({ start: title.start, end, text: "" });
     }
 
     for (const item of scan.items) {
@@ -771,11 +826,24 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     const files = page.sources.map(approvedSource);
     const images = new Set<string>();
     const parts = files.map((file) => splitFrontmatter(fs.readFileSync(file, "utf8")));
-    const join = (mode: Mode) =>
-      parts
-        .map((part, i) => preparePart(part.markdown, files[i] as string, i, mode, images).replace(/\s+$/, ""))
-        .join("\n\n") + "\n";
-    const filePath = files[0] as string;
+    const filePath = files[0]!;
+    const join = (mode: Mode) => {
+      const method = parts[0]!.markdown;
+      if (!parts[1]) return preparePart(method, filePath, mode, images).trimEnd() + "\n";
+
+      const { resultsId, methodId, resultHeadings } = anchors(page);
+      const heading = (label: string, id: string) => `## ${label}${mode === "render" ? ` {#${id}}` : ""}`;
+      const report = preparePart(parts[1].markdown, files[1]!, mode, images, {
+        kind: "report",
+        intro: heading(RESULTS_HEADING, resultsId),
+        resultHeadings,
+      });
+      const links = mode === "export"
+        ? workloadLinks(page.id, resultsId, methodId).map(({ label, href }) => `[${label}](${href})`).join(" · ") + "\n\n"
+        : "";
+      const intro = `${links}${report.trim()}\n\n${heading(METHOD_HEADING, methodId)}`;
+      return preparePart(method, filePath, mode, images, { kind: "method", intro }).trimEnd() + "\n";
+    };
     return {
       page,
       filePath,

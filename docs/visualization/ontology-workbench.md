@@ -13,80 +13,95 @@ Links cross-navigate between **Browse** and **Workbench** with the active IRI re
 | Address | View |
 |---|---|
 | `/ui/browse?ds=NAME&iri=IRI` | Reference term page (`edit=1` opens inline edit mode; `view=graph` opens the local graph). |
-| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty|DataProperty|AnnotationProperty|NamedIndividual`, `iri`, `view=usage`, `tab=dlquery|header|history`). |
-| `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view=labels|relations|members|notes`, `tab=history|validation`). |
+| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty`, `kind=DataProperty`, `kind=AnnotationProperty`, `kind=NamedIndividual`, `iri`, `view=usage`, `tab=dlquery`, `tab=header`, `tab=history`). |
+| `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view=labels`, `view=relations`, `view=members`, `view=notes`, `tab=history`, `tab=validation`). |
 | `/ui/workbench/shapes?ds=NAME` | Visual SHACL shape editor on the selected branch and shapes graph. |
 
 ## Ontology editor
 
-The **Ontology** editor (`/ui/workbench/ontology`) authors OWL 2 classes, properties, and individuals in Manchester or functional-style syntax ([U12](../specs/U12-ontology-workbench/SPEC.md#outcome), [OWL 2 classification guide](../reasoning/owl-classification.md)). It loads headers and top levels lazily, groups named individuals by type (100/page; [individuals](../images/ontology-individuals.png)), computes on-demand [Ontology metrics](../images/ontology-metrics.png) and DL expressivity up to SROIQ(D), displays kept **Inferred** trees beside asserted trees, and evaluates **DL Query** expressions.
+Open **Workbench → Ontology**, select **Classes** in the tree and choose **Diff**.
+If the hierarchy is missing, run **Classify tree**. **Asserted** shows the
+relationships people entered. **Inferred** puts the classified tree beside them.
+**Diff** marks what classification adds.
+
+In the university example, **Professor** has the explicit parent **Employee**
+and a restriction that every professor teaches some course. The classifier
+also places **Professor** under **Teacher**. Open **Teacher** and compare its definition
+with the restrictions on **Professor**. A teacher is a person who teaches
+some course. Every employee is a person, and every professor meets the
+teaching requirement.
+
+![The Diff view marks Professor under Employee and Teacher. Its frame lists the explicit restriction and both inferred direct parents.](../images/ontology-diff.png)
+
+Read the classification status before interpreting the highlights. An unexamined
+class may still have inferred parents. The timing bar separates indexing,
+saturation and taxonomy construction.
+
+If a class cannot have any instances, the **Unsatisfiability debugger** lists
+it. With enough of the asserted hierarchy loaded, the debugger separates root
+causes from subclasses that inherit the conflict. Start with a root and choose
+**Why?** to inspect the axioms.
+
+Use **DL Query** to [test a class expression](../reasoning/owl-classification.md#dl-query-and-robot-commands).
+Edit class and property frames in Manchester or functional-style syntax.
+A preview shows the proposed axioms and RDF changes before they become a commit.
 
 | Workflow | Behavior and bounds |
 |---|---|
 | Previews and co-editing | Edits run dry-run previews on the active or session branch. Frame edits support axiom-level merge (`merge: true`) with presence badges and live SSE deltas ([API.md](../API.md#ontology)). |
-| History and discussions | Pages entity commits (200/position; [history](../images/entity-history.png)) with single-commit revert beside WebProtégé-style W3C Web Annotation threads (up to 1,000 items; [discussions](../images/ontology-discussions.png)). |
+| History and discussions | Pages entity commits (200 per page) with single-commit revert beside WebProtégé-style W3C Web Annotation threads (up to 1,000 items). |
 | Watches and governance | Watches entities or subtrees with unread badges and email digests ([API: Watches](../API.md#watches)). Governed vocabularies enforce **Approve**, **Ask for changes**, **Merge**, and **Reject** on change requests ([API: Change requests](../API.md#change-requests)). |
-| Bulk edits, patterns, and imports | Single-commit bulk edits handle up to 1,000 entities ([bulk](../images/ontology-bulk.png)); patterns compile ROBOT/DOSDP CSV templates (up to 5,000 rows); imports plot the `owl:imports` tree ([imports](../images/ontology-imports.png)). |
+| Bulk edits, patterns, and imports | Single-commit bulk edits handle up to 1,000 entities; patterns compile ROBOT/DOSDP CSV templates (up to 5,000 rows); imports plot the `owl:imports` tree. |
 
-| ![Ontology editor class tree and Manchester frame](../images/ontology-editor.png) | ![Asserted and EL-inferred class trees side by side](../images/ontology-inferred.png) |
-|---|---|
-| Class and property trees beside a Manchester-syntax frame. | Asserted and classifier-inferred hierarchies side by side. |
-| ![DL Query answering a Manchester expression via OWL 2 EL](../images/ontology-dl-query.png) | ![Ontology edit preview listing axioms and triples](../images/ontology-preview.png) |
-| DL Query evaluates expressions and labels the answering tier. | Edits preview exact axiom and triple diffs before commit. |
+Select **Discussion** on a class to review a proposed definition with another editor.
 
-![Watches page listing commits under a watched subtree](../images/watches.png)
-
-*Entity and subtree watches list commits that modified watched terms.*
+![Discussion of the selected Professor class alongside its place in the hierarchy.](../images/ontology-discussions.png)
 
 ## Ontology browser
 
-**Browse** (`/ui/browse`) serves OLS- and Ontobee-style reference pages at constant cost on large ontologies such as GO and ChEBI ([U12](../specs/U12-ontology-workbench/SPEC.md#ontology-browser)). Landing pages show metadata, search, top classes, and counts; term pages combine lead definitions, disclosed secondary texts, logical definitions, synonyms, Manchester axioms, mappings, cross-dataset hits, downloads, and a **Tree**/**Graph** hierarchy rail ([phone view](../images/browse-phone.png)).
+Search for a term in **Browse** and open its definition, synonyms, mappings and
+position in the hierarchy. Class frames use kept classification. A property
+or individual can also show fresh materialized RDFS or OWL RL facts.
 
-Class frames read direct parents and equivalences from kept classification; property and individual pages read fresh materialized RDFS or OWL RL frames ([materialized properties](../images/ontology-materialized-properties.png), [individual](../images/browse-materialized-individual.png)). Writers press `E` for inline editing on a session branch with shared undo/redo and dry-run previews ([phone edit](../images/browse-edit-phone.png)).
+Press `E` to edit on the current branch. On writable `main`, a commit goes
+straight to `main`. To isolate the edit, choose **Start session** first and
+check the branch name before editing. Protected `main` requires a session.
 
-| ![Browse landing page with search and top classes](../images/browse-landing.png) | ![Browse term page for mitochondrion with hierarchy rail](../images/browse-term.png) |
-|---|---|
-| Browse landing page with search, top classes, and counts. | Reference term page with definitions, axioms, and hierarchy. |
-| ![Browse term page in branch-aware inline edit mode](../images/browse-edit.png) | ![Browse edit preview showing dry-run triple diffs](../images/browse-edit-preview.png) |
-| Inline edit mode supports session branches, undo, and redo. | Edits preview exact dry-run triple diffs before committing. |
+Choose **Preview change**
+and compare the removed definition with its replacement. Expanding the RDF
+changes shows why a single edit can affect several triples.
+
+![A curator adds ATP synthesis to the definition of mitochondrion. The preview shows six triples removed and six added.](../images/browse-edit-preview.png)
 
 ## Thesaurus editor
 
-The **Thesaurus** editor (`/ui/workbench/thesaurus`) manages SKOS concept schemes, concepts, collections, and SKOS-XL labels ([U12](../specs/U12-ontology-workbench/SPEC.md#thesaurus-editor)). Trees expand `skos:broader`/`skos:narrower` lazily with polyhierarchy badges and multilingual search. Dragging a concept moves it (`Ctrl`/`Alt` adds a broader parent) while previewing both directions and refusing cycles. Tabs edit **Labels**, **Relations**, **Members**, and **Notes**, while **Validation** runs built-in SKOS Reference SHACL shapes ([API: SKOS shapes](../API.md#skos-shapes)) and can install them as the write guard. Edits share the ontology session-branch model.
+The **Thesaurus** editor (`/ui/workbench/thesaurus`) manages SKOS concept schemes, concepts, collections, and SKOS-XL labels ([thesaurus editor](../specs/U12-ontology-workbench/SPEC.md#thesaurus-editor)). Trees expand `skos:broader`/`skos:narrower` lazily with polyhierarchy badges and multilingual search. Dragging a concept moves it (`Ctrl`/`Alt` adds a broader parent) while previewing both directions and refusing cycles. Tabs edit **Labels**, **Relations**, **Members**, and **Notes**, while **Validation** runs built-in SKOS Reference SHACL shapes ([API: SKOS shapes](../API.md#skos-shapes)) and can install them as the write guard. Edits share the ontology session-branch model.
 
-| ![Thesaurus polyhierarchical tree and multilingual labels](../images/thesaurus-editor.png) | ![Thesaurus drag preview moving a concept atomically](../images/thesaurus-move.png) |
-|---|---|
-| Polyhierarchical SKOS tree with SKOS-XL label controls. | Dragging previews both hierarchy directions as one commit. |
-
-![Thesaurus validation flagging an S13 clash with write-guard install](../images/thesaurus-checks.png)
-
-*Built-in SHACL shapes verify SKOS Reference integrity and can guard writes.*
+![Moving Bats under Flying animals previews the change to both sides of the hierarchy.](../images/thesaurus-move.png)
 
 ## Visual SHACL shape editor
 
 **SHACL shapes** (`/ui/workbench/shapes`) edits node and property shapes on a selected branch and shapes graph, covering Core targets, SHACL 1.2 lists, logical constraints, and recursive paths (up to 64 levels). Local drafts keep 30 undo/redo states, **Preview commit** pins up to 50 changed triples to the source commit, and debounced sample validation checks up to 100 targets (5 s server deadline). Graphs cap at 5,000 triples and 2 MiB, preserving unrecognized RDF under **Additional RDF**.
 
-| ![SHACL shape tree beside the Employer property shape form](../images/shape-editor.png) | ![SHACL shape edit preview showing a commit-pinned RDF patch](../images/shape-editor-preview.png) |
-|---|---|
-| Shape tree paired with forms for targets, paths, and constraints. | Shape edits preview a commit-pinned RDF patch before saving. |
+![The Employer shape shows the path from worksFor to organization beside Targets.](../images/shape-editor.png)
 
 ## Nested forms, lists and alternatives
 
-SHACL editing forms open from Explore's **Edit** button or `/datasets/{name}/edit?iri=…` (Rust `Dataset::forms()`, Python `Dataset.forms`; [U02](../specs/U02-shape-driven-forms/SPEC.md#outcome), [API.md](../API.md#editing-forms)). Forms merge shapes via `sh:group`, `sh:order`, and DASH widgets with live client/server validation, **Preview**, and **Save** to `main` or a session branch when protected.
+SHACL editing forms open from Explore's **Edit** button or `/datasets/{name}/edit?iri=…` (Rust `Dataset::forms()`, Python `Dataset.forms`; [form generation](../specs/U02-shape-driven-forms/SPEC.md#outcome), [API.md](../API.md#editing-forms)). Forms merge shapes via `sh:group`, `sh:order`, and DASH widgets with live client/server validation, **Preview**, and **Save** to `main` or a session branch when protected.
 
 `sh:node` shapes render blank-node children as nested forms committed atomically; SHACL 1.2 lists edit ordered `rdf:List` entries with live length and uniqueness checks; path-free `sh:or`/`sh:xone` shapes offer a **Kind of** selector per value. Requests admit up to 64 nested identities, 512 field views, and 16 levels before falling back to a flat read-only view.
 
-| ![SHACL form flagging an invalid email and server check](../images/forms.png) | ![Editing form saved to a session branch with review banner](../images/forms-branch.png) |
-|---|---|
-| SHACL forms validate values inline and against the server. | Saves on protected `main` commit to a session branch. |
-| ![SKOS form editing nested SKOS-XL label sub-forms](../images/forms-nested.png) | ![SKOS collection form choosing an sh:or ordered member](../images/forms-list.png) |
-| `sh:node` blank nodes render atomic nested sub-forms. | SHACL 1.2 lists and `sh:or`/`sh:xone` validate inline. |
+![A nested SKOS label form shows the proposed changes before saving.](../images/forms-nested.png)
 
 ## Known gaps
 
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Editing forms | Node-level `sh:or`/`sh:xone` sub-forms, complex nested paths, blank-named graph contexts, blank-node lists, ShEx forms, and graph-reading target filters are unsupported (500-target cap without a SHACL heap cap). | [Items 395, 612–615](../ROADMAP-DETAILS.md#contents) |
-| Ontology editor and DL Query | Classifier-backed property/individual entailments and explanation links wait on F24; IRI policy stays in browser storage, rename skips triple terms, non-EL DL Query copies into memory, and inferred frames cap at 1,000 rows/part. | [Items 457, 610, 662, 1380, 1381](../ROADMAP-DETAILS.md#contents) |
-| Thesaurus editor | Caps at 2,000 narrower concepts, 5,000 roots, and 100 search hits; cross-dataset mappings show local IRIs, `skosxl:labelRelation` is unedited, notes/members are read-only in multi-graph datasets, and SKOS guards replace existing guards. | [Items 638–642](../ROADMAP-DETAILS.md#graph-interaction-ui) |
-| Browse, history, and governance | Browse edit defers SKOS-XL, collections, property assertions, keys, and chains and keeps derived frames read-only; writes check dataset-level access, entity history omits blank-node-only commits, and store-wide co-edit broadcasts remain open. | [Items 611, 658, 660, 706, 707, 736, 749, 751, 765, 769, 770, 772, 1630, 1631, 1655–1659](../ROADMAP-DETAILS.md#graph-interaction-ui) |
+| Area | Current limitation |
+|---|---|
+| Forms | Forms support up to 500 targets without a separate SHACL heap cap. They exclude ShEx, graph-reading target filters, blank graph names and lists of blank nodes. |
+| Nested forms | Complex nested paths and node-level `sh:or` or `sh:xone` subforms are unsupported. |
+| Ontology editor | The browser stores the IRI policy locally. Rename skips triple terms. Inferred frames show up to 1,000 rows per part and omit property and individual entailments. **Why?** looks for a triple derivation. It can return no proof for a classified parent. |
+| DL Query | Queries outside OWL 2 EL copy the ontology into memory. |
+| Thesaurus | The editor shows up to 2,000 narrower concepts, 5,000 roots and 100 search hits. Cross-dataset mappings display local IRIs. |
+| SKOS edits | The editor cannot change `skosxl:labelRelation`. Notes and members are read-only across multiple graphs. Installing a SKOS guard replaces any existing guard. |
+| Browse | Derived frames are read-only. Browse cannot edit SKOS-XL, collections, property assertions, keys or chains. |
+| History and collaboration | Writes check dataset-level access. Entity history omits commits that affect only blank nodes. Co-editing events do not broadcast across the store. |

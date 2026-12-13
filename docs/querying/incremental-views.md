@@ -4,7 +4,10 @@ description: Incremental materialized views (IVM), SSE live queries, maintained 
 
 # Incremental views and live queries
 
-Sparkles maintains incremental materialized table views and Server-Sent Events (SSE) live queries across commits so repeated queries and subscribers receive updates without re-scanning the dataset ([API.md](../API.md#incremental-views), [F13](../specs/F13-incremental-views-and-provenance.md)). Return to the [Querying overview](README.md) for general SPARQL execution.
+Sparkles updates [table views](../API.md#incremental-views) after each relevant
+commit and sends live query changes over Server-Sent Events (SSE). The
+[view design](../specs/F13-incremental-views-and-provenance.md) explains which
+operations can reuse earlier results and when a [query](README.md) must run again.
 
 ```mermaid
 flowchart TD
@@ -48,7 +51,7 @@ View reads enforce dataset grants and explicit memory limits so background maint
 | Grants and auditing | Reads succeed when caller grants cover every quad, match the view principal's grants, or include `view:{name}` for explicit declassification. Refusals return `403 view-access`; access decisions cache up to 1,024 entries per caller and view, and audit logs omit graph names. |
 | Streamed reads and rewinds | `SERVICE view:read` streams current and stale table versions and rewinds within retained history. Paused readers keep their pinned version charged to the view pool, and versions sharing a local term key share its credit. |
 | Circuit and live-queue budgets | Each circuit charges operator state and scratch space to its local limit and the query pool, releasing credit when dropped. Live query limits also cap decoded event queues: overflow triggers a fresh `reset` on the next read, while initial snapshot or unrecoverable diff overflow ends with `over-budget`. |
-| Mode changes and reruns | If `SERVICE view:read` must rerun a view query, the child runs under the caller's request budgets and permissions. Reads spanning an inference or aggregate-error mode change honor deadlines and cancellation without holding the registry lock across unrelated passes ([F13 mode-change contract](../specs/F13-incremental-views-and-provenance.md#view-read-deadlines-across-mode-changes)). |
+| Mode changes and reruns | If `SERVICE view:read` must rerun a view query, the child runs under the caller's request budgets and permissions. Reads spanning an inference or aggregate-error mode change honor deadlines and cancellation without holding the registry lock across unrelated passes ([deadlines during mode changes](../specs/F13-incremental-views-and-provenance.md#view-read-deadlines-across-mode-changes)). |
 
 ## Internal circuits and provenance
 
@@ -58,11 +61,13 @@ Embedded Rust callers can attach hidden incremental circuits with `Dataset::atta
 
 ## Known gaps
 
-Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
-
-| Area | Current limitation | Roadmap |
-|---|---|---|
-| Scope and surfaces | Only post-commit `table` views on `main` are available. `graph` views, commit-time maintenance, WebSocket, MCP, Node, JVM, UI, per-branch views, and `view:witness`/`view:why` on named views remain planned; unsupported stored options (`onFailure: reject`, `declassify: true`) fail with `unsupported-option`. | [Items 17, 429](../ROADMAP-DETAILS.md#contents) |
-| Ordered windows | Windows use a sorted vector that shifts trailing rows at large offsets, emit unknown provenance witnesses, fall back to `recompute` for unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` over unprojected order keys, and return unordered rows at past commits. Recomputed live windows omit `position`, skip `coalesceMs` merging, and resume with a `reset`. | [Items 1294–1296](../ROADMAP-DETAILS.md#parts-of-item-17) |
-| Property paths | Paths with `?`, negated sets, nested closures, or closures inside sequences recompute; provenance reports one witness; unbound-end paths walk all step subjects; union default graphs can briefly show a stale zero-length `*` row for graph-restricted readers. | [Items 543–546](../ROADMAP-DETAILS.md#performance-follow-ups) |
-| Budgets, recovery, and security | Named view builds check `memoryBytes` after a pass and shared circuits inherit their creator's budget. Backups and persistent clones restore views suspended while in-memory clones drop them. Views recompute under inference, run single-threaded per dataset, skip disclosure-guarded graphs, and refuse certain multi-wildcard or clock-reading protection patterns. | [Items 221–224, 227, 401, 1298, 1346, 1347](../ROADMAP-DETAILS.md#contents) |
+| Area | Current limitation |
+|---|---|
+| View definitions | Sparkles maintains only `table` views on `main`, after commit. Named views lack `view:witness` and `view:why`. Stored options `onFailure: reject` and `declassify: true` fail with `unsupported-option`. |
+| Clients | Live queries use Server-Sent Events. There is no WebSocket, MCP, Node.js, JVM or web UI interface for views. |
+| Ordered windows | Large offsets require shifting rows in a sorted vector. Witnesses are unknown and historical reads return unordered rows. |
+| Window recomputation | Unordered `LIMIT`, unlimited `ORDER BY` and `DISTINCT` over unprojected order keys trigger recomputation. These live windows omit `position`, ignore `coalesceMs` and resume with a `reset`. |
+| Property paths | Provenance gives one witness. Paths with unbound endpoints scan all step subjects. In union default graphs, restricted readers can briefly see stale zero-length `*` rows. |
+| Memory and execution | Named views check `memoryBytes` after a pass. Shared circuits inherit the creator’s budget. Maintenance runs on one thread per dataset. |
+| Recovery | Backups and persistent clones restore views in a suspended state. In-memory clones drop them. |
+| Access | Views skip disclosure-guarded graphs and refuse some protection patterns with multiple wildcards or clock reads. |
