@@ -1,5 +1,5 @@
 ---
-import { MUSEUM_ID, MUSEUM_TASKS, primaryNavigation, routeOf } from "../lib/docs-manifest";
+import { primaryNavigation } from "../lib/docs-manifest";
 import Logo from "./Logo.astro";
 import type { SidebarSection } from "@cloudflare/nimbus-docs/types";
 import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
@@ -18,7 +18,7 @@ interface Props {
   entryId?: string;
   /**
    * Pages with a sidebar use the Nimbus drawer on phones. Standalone pages
-   * use a native disclosure with primary destinations and tutorial links.
+   * use a native disclosure with the primary destinations.
    */
   showSidebar?: boolean;
   sections?: SidebarSection[];
@@ -142,10 +142,6 @@ const primaryLinks = primaryNavigation(currentSlug);
               class="block py-2.5 font-medium text-foreground hover:underline aria-[current]:underline">
               {link.label}
             </a>
-          ))}
-          <p class="mt-2 border-t border-border pt-3 text-sm text-muted-foreground">Museum tutorial</p>
-          {MUSEUM_TASKS.map(({ label, anchor }) => (
-            <a class="block py-2.5 text-foreground hover:underline" href={resolveSectionHref(`${routeOf(MUSEUM_ID)}#${anchor}`)}>{label}</a>
           ))}
         </nav>
       </details>

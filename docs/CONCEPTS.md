@@ -4,10 +4,12 @@ description: Datasets, 64-bit term IDs, commits, index generations, snapshots, b
 
 # Core concepts
 
-A museum corrects the artist credited for a work. Which attribution does the
-catalog show now, and which one did a researcher see before the correction?
-The **graph** identifies the catalog. The **commit** identifies its state at
-the time of the query.
+When comparing query results, first check the graph and the revision.
+A **graph** groups facts, and a **commit** identifies a version of the
+dataset. The same query can return different answers when either changes.
+
+The examples below follow one catalog entry through a correction. They
+show how to select the graph, keep an earlier version and read it again.
 
 ## Datasets and graphs
 

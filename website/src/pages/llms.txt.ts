@@ -11,6 +11,8 @@ export const { GET } = llmsRoute({
       "",
       "## Museum tutorial",
       "",
+      "Follow one correction through branch review, query results and the evidence behind an earlier answer.",
+      "",
       `[Load the collection](${museum}#load-the-collection) first. Run the steps in order in the same shell.`,
       "",
       ...tasks,

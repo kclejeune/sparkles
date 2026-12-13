@@ -124,6 +124,12 @@ for (const file of files.filter((f) => f.endsWith(".html"))) {
   const where = urlPathOf(file);
   const pageUrl = `${SITE}${where.replace(/index\.html$/, "")}`;
   const html = fs.readFileSync(file, "utf8");
+  // Astro can trim a line break between prose and an inline link.
+  if (where === "/index.html" || where === "/404.html") {
+    for (const m of html.matchAll(/[a-zA-Z0-9.]<a\s|<\/a>[a-zA-Z0-9]/g)) {
+      fail(where, `missing space beside a link near ${html.slice(m.index - 24, m.index + 32)}`);
+    }
+  }
   for (const m of html.matchAll(/<(a|img|link|script|source)\b[^>]*?\s(href|src)="([^"]*)"/g)) {
     const [, tag, , value] = m;
     const raw = decodeEntities(value ?? "");

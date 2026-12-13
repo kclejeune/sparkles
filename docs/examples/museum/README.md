@@ -1,14 +1,19 @@
 # Who engraved Salt Marsh?
 
-The museum has learned that Mira Vale signed her work “M. Vale”. Searching
-under both names turns up *Salt Marsh*, a plate engraved four years after
-she died. Should it appear in her catalog?
+A single edit can change the answers an application returns. In this
+tutorial, you’ll test an edit on a branch, compare two versions of a
+catalog and trace the difference back to the records behind each answer.
 
-Three people use the same fictional collection to answer that question.
+A fictional museum has learned that Mira Vale signed her work “M. Vale”.
+Searching under both names turns up *Salt Marsh*, a plate engraved four
+years after she died. Should it appear in her catalog?
 
-1. The curator [reviews the identity link](#review-the-identity-link) and corrects a credit.
-2. The developer [tests the catalog query](#test-the-catalog-query) before and after the change.
-3. The AI assistant's developer [retrieves the evidence](#cite-a-retained-attribution) behind both answers.
+Start by [loading the collection](#load-the-collection). The three steps
+use the same store and run in order.
+
+1. [Review the identity link](#review-the-identity-link). Try the link on a branch and check which credits need a second look.
+2. [Test the catalog query](#test-the-catalog-query). Compare the list of works before and after the correction.
+3. [Cite a retained attribution](#cite-a-retained-attribution). Find the quote and commit that support each answer.
 
 ## Load the collection
 
@@ -76,10 +81,14 @@ reads “1952. Theo Reed engraved P3 after a sketch by Mira Vale.” The curator
 accepts the identity evidence and requests a correction to P3 before
 publishing the link.
 
-```text
-original ─┬─ review ── link the names ─────────────── 3 works
-          └─ main ──── correct P3 ── link the names ─ 2 works
-```
+> **Engravings by Mira Vale**
+>
+> - **Original catalog · 1 work**
+>   West Pier
+> - **Review branch · 3 works**
+>   West Pier, Breakwater, *Salt Marsh (1952)*
+> - **Proposed correction · 2 works**
+>   West Pier, Breakwater
 
 ### Correct the register
 
@@ -136,7 +145,18 @@ West Pier,1934,Mira Vale
 Breakwater,1941,M. Vale
 ```
 
-An application test can check both lists in year order. This prints `true`
+To check who received the credit instead, run this query against the
+`original` and `corrected` snapshots. Both return one row. The value changes
+from `m:mv` to `m:reed`, so checking the count alone would miss the edit.
+
+```sparql
+PREFIX m: <https://museum.example/>
+SELECT ?artist WHERE {
+  GRAPH m:plates { m:p3 m:engraver ?artist }
+}
+```
+
+An application test can check the two lists of titles in year order. This prints `true`
 and exits successfully only when both match.
 
 ```sh

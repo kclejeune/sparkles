@@ -1,8 +1,9 @@
 # Documentation
 
-**[Load one book and count its triples](../README.md#getting-started).** A local
-SPARQL query should return `1`. See the [project overview](../README.md) or
-[browse the published guides](https://sparkles.kclj.io/).
+Sparkles brings RDF storage, SPARQL queries and ontology editing into one
+engine. [Getting started](GETTING-STARTED.md) explains how they fit together
+and walks through a first query. The [published guides](https://sparkles.kclj.io/)
+cover the same material.
 
 > **Sparkles is experimental.** Build the server and bindings from source.
 > There are no releases or published binding packages. Formats and APIs can change
@@ -12,14 +13,9 @@ SPARQL query should return `1`. See the [project overview](../README.md) or
 
 ## Learning
 
-**[Who engraved Salt Marsh?](examples/museum/README.md)** A museum discovers
-an engraving credited to an artist who died before it was made. Follow one
-correction from the [curator’s review](examples/museum/README.md#review-the-identity-link)
-through a [catalog query](examples/museum/README.md#test-the-catalog-query)
-to a [cited answer](examples/museum/README.md#cite-a-retained-attribution).
-The exercise runs offline without a model or API key.
-
-For a shorter introduction, choose one exercise below.
+Choose a short exercise below to try one part of Sparkles. For a longer
+walkthrough, the [learning paths](LEARN.md) connect queries, reasoning and
+validation to the changes they help check.
 
 | Audience | First exercise | Next step |
 |---|---|---|

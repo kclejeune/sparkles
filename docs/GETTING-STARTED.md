@@ -4,16 +4,28 @@ description: Build or deploy Sparkles, load and query a dataset, curate an OWL 2
 
 # Getting started and operations
 
-> Sparkles is experimental with no released packages, and its on-disk format, HTTP API, CLI and library APIs can change between commits without a migration path. Keep original source data and the pipeline to regenerate it, as backups restore within a compatible build without guaranteeing forward compatibility.
+Sparkles is an RDF database and ontology workbench. The goal is to let
+people who define a model and people who build applications check their
+work against the same graph. A change to a class definition can alter a
+query result even when nobody has edited the underlying records.
 
-```mermaid
-flowchart TD
-    install["1. Install · Source, Docker or Nix"] --> open["2. Open Store or Start Server"]
-    open --> query["3. Load and Query · SPARQL and Update"]
-    query --> explore["4. Explore · Web UI, MCP and Bindings"]
-```
+With Sparkles, a team can try that change on a branch, inspect what the
+reasoner infers and run the queries its applications depend on. A snapshot
+keeps the earlier version available to explain why an answer changed.
 
 ## On this page
+
+For a first run, [build from source](#build-from-source) and follow the
+[quickstart](#quickstart). It starts with one fact about a book so the
+result is easy to check. The same query runs locally and over HTTP.
+
+If you already have Sparkles running, [choose a learning path](LEARN.md)
+to explore queries, reasoning and validation. For a specific command or
+request, go straight to the [CLI reference](USAGE.md) or [HTTP API](API.md).
+
+> **Sparkles is experimental.** Keep the original data and the steps to
+> rebuild the store. Formats and APIs can change without a migration path.
+> Restoring a backup requires a compatible build.
 
 | Section | What it covers |
 |---|---|
@@ -22,16 +34,6 @@ flowchart TD
 | [Browse and curate an ontology](#browse-and-curate-an-ontology) | Classify a small ontology, try a SHACL guard and merge a label from a session branch in `/ui/`. |
 | [Evaluate compatibility](#evaluate-compatibility) | Check capability maturity, engine differences and measured benchmark tradeoffs before migrating a workload. |
 | [Secure a server](#secure-a-server) and [Protect and recover data](#protect-and-recover-data) | Configure authentication, TLS, query budgets, encrypted backups, integrity checks and format upgrades. |
-
-## Deep-dive guides by track
-
-| Track | Focus | Guide |
-|---|---|---|
-| Ontology workbench | Edit OWL 2 ontologies, SKOS vocabularies and SHACL shapes in `/ui/` with live classification, DL Query, branches and explanations. | [Ontology workbench](visualization/ontology-workbench.md) |
-| AI agents and GraphRAG | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask` and scratch-branch handoffs. | [AI and agents](ai/README.md) |
-| SPARQL and reasoning | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution and incremental RDFS or OWL reasoning. | [Querying](querying/README.md) and [Reasoning](reasoning/README.md) |
-| Search and spatial | Combine BM25 full-text search, quantized HNSW vectors, reciprocal rank fusion, weighted paths, graph algorithms and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
-| Versioning and branches | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, diffs and Git exports. | [Versioning and branches](storage/versioning.md) |
 
 ## Install and try Sparkles
 
@@ -128,9 +130,13 @@ Offline loading, dumping, compaction and inspection are covered in [command-line
 
 ## Browse and curate an ontology
 
-This example uses a build with the [web UI](#build-from-source). Stop the books
-server first and work in a fresh directory. A professor is a member of staff,
-and every member of staff is a person.
+The book query counted facts that were written explicitly. An ontology
+can also imply facts. If every professor is a member of staff and every
+member of staff is a person, the classifier should place `Professor` under
+`Person` even without a direct link.
+
+Use a build with the [web UI](#build-from-source). Stop the books server
+if it is running and work in a fresh directory.
 
 ```sh
 cat > university.ttl <<'EOF'
@@ -227,3 +233,13 @@ and write-ahead logs.
 | Format upgrades | Inspect on-disk format versions and run documented migration commands between compatible builds. | [Upgrading databases](USAGE.md#upgrading-databases) |
 
 Backups cover one dataset at a time. Sparkles does not guarantee compatibility across builds. Review the [operational limits](operations/README.md#known-gaps) before deployment.
+
+## Deep-dive guides by track
+
+| Track | Focus | Guide |
+|---|---|---|
+| Ontology workbench | Edit OWL 2 ontologies, SKOS vocabularies and SHACL shapes in `/ui/` with live classification, DL Query, branches and explanations. | [Ontology workbench](visualization/ontology-workbench.md) |
+| AI agents and GraphRAG | Wire scoped MCP tool profiles, cited agent memory, Leiden GraphRAG community reports, verified `ask` and scratch-branch handoffs. | [AI and agents](ai/README.md) |
+| SPARQL and reasoning | Run SPARQL 1.0–1.2, Fuseki endpoints, Apache Jena `DatasetGraph`, disk-spilling execution and incremental RDFS or OWL reasoning. | [Querying](querying/README.md) and [Reasoning](reasoning/README.md) |
+| Search and spatial | Combine BM25 full-text search, quantized HNSW vectors, reciprocal rank fusion, weighted paths, graph algorithms and GeoSPARQL 1.1. | [Search and graph analysis](search/README.md) |
+| Versioning and branches | Use immutable commits, `AS OF` time travel, Git-style branches, SSE change feeds, diffs and Git exports. | [Versioning and branches](storage/versioning.md) |

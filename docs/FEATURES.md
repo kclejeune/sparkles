@@ -4,15 +4,13 @@ description: Choose how to query a graph, review an ontology edit, cite a source
 
 # Features
 
-A museum discovers a mistake in an engraving credit. Which catalog entries
-will change? Can a curator check the correction before publishing it?
-Which source supported the previous answer?
+Sparkles combines an RDF database with an ontology workbench. A team can
+[edit a model](#visualization-and-editing), [check what it implies](#reasoning-validation-and-schema)
+and [query the resulting graph](#querying) from an application. Branches let
+the team try a change while readers keep using the published data.
 
-The [museum exercise](examples/museum/README.md) follows that correction
-from a proposed edit to a query result and a citation.
-
-[Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) can require the
-selected branch and head to match at publication.
+For a first run, [start with a local dataset](GETTING-STARTED.md).
+The [learning paths](LEARN.md) show how these features work together.
 
 ## Status, compatibility and gaps
 
@@ -27,20 +25,14 @@ The [design specifications](specs/README.md) describe their behavior.
 
 ## Querying
 
-**Did the correction change the answer?** Run this query against the
-`original` and `corrected` snapshots in the museum exercise.
+Run SPARQL locally, over HTTP or through an embedded library. To see how an
+edit affects an application, [compare the same query across two revisions](API.md#comparing-a-query-between-two-states).
+The comparison shows which rows were added or removed, even when the total
+count stayed the same.
 
-```sparql
-PREFIX m: <https://museum.example/>
-SELECT ?artist WHERE {
-  GRAPH m:plates { m:p3 m:engraver ?artist }
-}
-```
-
-Both snapshots return one row. The artist changes from `m:mv` to `m:reed`.
-The [query comparison](API.md#comparing-a-query-between-two-states) shows one
-removed row and one added row. To inspect a proposed write before it happens,
-[preview the update](USAGE.md#previewing-a-write).
+[Preview an update](USAGE.md#previewing-a-write) before applying it.
+[Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) can require
+the branch and its latest commit to match the version that was reviewed.
 
 A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
 another endpoint through `SERVICE`. Use an [incremental view](querying/incremental-views.md)
@@ -109,11 +101,11 @@ and RDF clients request different representations of a resource.
 
 ## AI and agents
 
-**Which source supports an attribution?** The [memory example](ai/README.md#agent-memory)
+**Which source supports an answer?** The [memory example](ai/README.md#agent-memory)
 records a fact with a citation and recalls it without a model. Keep
 [evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile) with the
 claim. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile) describe
-when the claim held, which can differ from when the catalog recorded it.
+when the claim held, which can differ from when the database recorded it.
 
 [MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
 opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a

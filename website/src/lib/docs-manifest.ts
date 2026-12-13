@@ -87,7 +87,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Get started",
     icon: "ph:rocket-launch",
     pages: [
-      page("getting-started", "Install and run Sparkles", "GETTING-STARTED.md"),
+      page("getting-started", "Start with Sparkles", "GETTING-STARTED.md"),
       page("editors", "Set up an editor", "editors.md"),
     ],
   },
@@ -95,6 +95,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     label: "Learn",
     icon: "ph:book-open-text",
     pages: [
+      page("learn", "Choose a learning path", "LEARN.md"),
       page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
         description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
       }),

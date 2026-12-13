@@ -38,7 +38,6 @@ function textOf(node: HastNode): string {
 // Match a distinctive node or participant, so moving a diagram does not
 // detach its accessible description. check-dist requires a match for each one.
 const summaries = new Map([
-  ["1. Install", "Load and query the store locally before opening it with the server."],
   ["Inside a write transaction?", "Execution mode and transaction state determine whether a query can return batches."],
   ["Affected Pattern Filter", "Changes unrelated to a view can skip its update pass."],
   ["Candidate Write State", "Validation checks the proposed state before a write can commit."],

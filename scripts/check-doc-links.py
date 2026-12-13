@@ -15,6 +15,7 @@ PAGES = (
     'README.md',
     'docs/README.md',
     'docs/GETTING-STARTED.md',
+    'docs/LEARN.md',
     'docs/FEATURES.md',
     'docs/CAPABILITIES.md',
     'docs/BENCHMARKS.md',

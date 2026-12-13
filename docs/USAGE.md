@@ -4,7 +4,8 @@ description: Operational reference for the Sparkles server, CLI tools, embedded 
 
 # Usage
 
-The [quickstart](GETTING-STARTED.md#quickstart) loads one book and checks the triple count.
+Use this reference to look up command syntax, server options and library calls.
+For a first run, the [quickstart](GETTING-STARTED.md#quickstart) walks through a local query and an HTTP update.
 For an existing database, check which process owns it before running a command. Use [HTTP](API.md) while a server holds the directory.
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.

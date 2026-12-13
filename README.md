@@ -6,9 +6,11 @@ with a compressed columnar index inspired by [QLever](https://github.com/ad-frei
 One binary provides a SPARQL server, CLI and optional web UI. The same engine
 also runs inside [Rust, Python, Node.js and JVM applications](docs/integrations/README.md#libraries-and-bindings).
 
-Use a branch to edit data or OWL axioms, check the results against SHACL shapes
-and rerun the queries your application uses before merging. A snapshot keeps
-the earlier graph available so you can reproduce an answer and see what changed.
+Sparkles brings ontology authors and application developers together around
+the same versioned graph. Editing a class definition can alter a query result
+even when the data stays the same. A team can test the edit on a branch,
+inspect what the reasoner infers and run the application’s queries before
+merging. A pinned snapshot keeps the earlier graph available for comparison.
 
 [Get started](#getting-started) · [Browse the guides](https://sparkles.kclj.io/) · [Compare benchmarks](docs/BENCHMARKS.md)
 
@@ -16,102 +18,76 @@ the earlier graph available so you can reproduce an answer and see what changed.
 > **Sparkles is experimental.** There are no releases or published binding packages.
 > The disk format, CLI, HTTP API and library APIs can change without a migration path.
 > Use only data you can regenerate. Keep the originals, rebuild steps and a compatible build.
+>
+> Much of the code, tests, and documentation was written with AI models under the
+> maintainer's direction and review. W3C conformance suites and differential tests guard
+> behavior, but expect bugs. Issues and bug reports are welcome.
 
-## Getting started
+![A CONSTRUCT query's results drawn as a graph of people, who they know and where they work, with one person's neighborhood highlighted](docs/images/graph.png)
 
-**Load one book and count its triples with SPARQL.** The source build needs
-Git and the [pinned Rust toolchain](rust-toolchain.toml). Linux also needs
-system CA certificates. To include the optional [web UI](#web-ui), follow the
-[Node.js and pnpm steps](docs/GETTING-STARTED.md#build-from-source) before `cargo build`.
-
-```sh
-git clone https://github.com/kclejeune/sparkles
-cd sparkles
-cargo build --release -p sparkles-server
-export PATH="$PWD/target/release:$PATH"
-cd "$(mktemp -d)"
-```
-
-The last command opens a fresh directory. In the same terminal, load and query the book.
-
-```sh
-cat > books.ttl <<'EOF'
-<https://example.org/book> <https://example.org/title> "A book" .
-EOF
-sparkles load --loc ./books books.ttl
-sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
-```
-
-The graph contains one triple. The query prints a CSV header and one row.
-
-```csv
-n
-1
-```
+See the [Web UI highlights](#web-ui) below or browse every workflow in the
+[Web UI tour](docs/visualization/README.md#web-ui-tour).
 
 ## Choose your starting path
 
-| Task | What to check |
+Start with the [local quickstart](#getting-started) to run a first query.
+The [learning paths](docs/LEARN.md) offer short exercises, and the guides
+below cover individual parts of the system.
+
+| Task | Guide |
 |---|---|
-| [Curate an ontology](docs/GETTING-STARTED.md#browse-and-curate-an-ontology) | Follow `Professor` through `Staff` to `Person`. Review a label change on a branch before merging it in the web UI. |
-| [Query the books dataset over HTTP](#query-the-same-graph-over-http) | Check that the server returns `1`. Add a second title and repeat the query to get `2`. |
-| [Store a fact for an AI assistant](docs/ai/README.md#agent-memory) | Recall the title locally and find the quote, source graph `urn:catalog` and commit. This needs no model or API key. |
+| Edit an OWL ontology or SKOS vocabulary and review changes on a branch. | [Ontology workbench](docs/GETTING-STARTED.md#browse-and-curate-an-ontology) |
+| Load RDF, run SPARQL queries and choose which inferences to include. | [Querying](docs/querying/README.md) and [reasoning](docs/reasoning/README.md) |
+| Connect an agent to a dataset and trace a recalled fact to its source. | [AI and agents](docs/ai/README.md) |
+| Combine graph traversal with text, vector or spatial search. | [Search and graph analysis](docs/search/README.md) |
+| Compare versions, pin snapshots and manage changes across branches. | [Storage and history](docs/storage/README.md) |
+| Embed Sparkles in an application or deploy a server. | [Libraries and integrations](docs/integrations/README.md) and [operations](docs/operations/README.md) |
 
-### Query the same graph over HTTP
+## Architecture
 
-In the first terminal, start the server from the directory containing `books.ttl`.
-While it holds the store lock, use HTTP. Stop it with Ctrl+C before running
-another local `--loc` command on the same store.
+The server, CLI and language bindings share a synchronous Rust core. It
+plans and executes queries over seven compressed orderings of RDF quads.
+Multi-version concurrency control lets readers query a consistent snapshot
+while writers commit changes. The [architecture guide](docs/ARCHITECTURE.md)
+describes the storage layout and query engine.
 
-```sh
-sparkles serve --data ./data --loc books=./books
-```
+![Sparkles architecture: CLI, Fuseki HTTP and SPARQL, Web UI, MCP, and Python, JVM, and Node bindings call Sparkles Core for planning, reasoning, and search over the columnar MVCC store](docs/images/architecture-overview.svg)
 
-In a second terminal, use `curl` to check that `books` is open. If the server
-returns `503` while opening the dataset, wait and retry.
+## Philosophy
 
-```sh
-curl --retry 5 -fsS 'http://localhost:3030/$/ready'
-```
-
-Run the same count over HTTP.
-
-```sh
-curl -fsS localhost:3030/books/sparql -H 'Accept: text/csv' \
-  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
-```
-
-The response again contains `n` and `1`. Follow
-[steps 5 and 6 of the quickstart](docs/GETTING-STARTED.md#quickstart) to insert
-a second title and repeat the query.
+* **Use existing standards.** Applications can keep their SPARQL queries and
+  Fuseki request formats. The [compatibility guide](docs/COMPARISON.md)
+  describes where the implementations differ.
+* **Measure performance on reproducible workloads.** The [benchmark reports](docs/BENCHMARKS.md)
+  pair timings and memory use with answer checks and workload details.
+* **Share one engine.** The same database runs inside an application or
+  behind an HTTP endpoint. Each binding documents its own
+  [transaction and result handling](docs/integrations/README.md).
+* **Keep answers traceable.** A commit identifies the graph version behind
+  a result. A [pinned snapshot](docs/storage/README.md#versioning-and-history)
+  keeps that version readable across compaction.
+* **Review model changes like code.** A review can compare both the axioms
+  someone edited and the conclusions the reasoner drew from those edits.
 
 ## Highlights
 
-* [Pin a snapshot](docs/storage/README.md#versioning-and-history) to keep a committed version readable across compaction.
-* [Choose a reasoner](docs/reasoning/README.md) for OWL 2 RL inference, QL query rewriting, EL or Horn-SHIQ classification, or bounded DL classification.
-* [Combine text and vector search](docs/search/README.md#search) or [connect an AI agent](docs/ai/README.md#ai-and-agents) to a dataset with scoped grants.
-
-### Web UI
-
-**Does every professor count as a teacher?** In the example below, the ontology
-defines a teacher as a person who teaches a course. The asserted tree lists
-`Professor` under `Employee`. The classifier also places it under `Teacher`.
-
-![Diff highlights Professor under Employee and Teacher. The frame shows the restriction that every professor teaches a course.](docs/images/ontology-diff.png)
-
-With the [web UI](docs/visualization/README.md#web-ui) built, open
-<http://localhost:3030/ui/> and select an ontology dataset. In the
-[ontology editor](docs/visualization/ontology-workbench.md#ontology-editor),
-check which axioms the classifier handled before relying on a result.
-The [Web UI tour](docs/visualization/README.md#web-ui-tour) covers the other views.
-
-### Architecture
-
-The [architecture diagram](docs/images/architecture-overview.svg) shows how the server,
-CLI and [embedded libraries](docs/integrations/README.md#libraries-and-bindings) share a
-[Rust storage and query engine](docs/ARCHITECTURE.md). Check [transaction and result handling](docs/integrations/README.md)
-when choosing a [library or client](docs/README.md#libraries-and-clients).
-The JVM binding can fall back to Jena ARQ.
+* **Ontology editing.** The [workbench](docs/visualization/ontology-workbench.md#ontology-editor)
+  shows asserted and inferred class hierarchies side by side. Inspect the
+  axioms behind a classification and check which axioms the reasoner handled.
+* **Queries and reasoning.** Sparkles supports streaming SPARQL execution
+  with disk spill. The [reasoning guide](docs/reasoning/README.md) covers
+  OWL 2 RL inference, QL query rewriting, EL and Horn-SHIQ classification
+  and bounded DL classification.
+* **Search and graph analysis.** Combine [BM25 text search and HNSW vector search](docs/search/README.md#search)
+  with graph patterns, explore paths and communities or map GeoSPARQL results.
+* **AI and GraphRAG.** [MCP tools](docs/ai/README.md#ai-and-agents) respect dataset
+  grants. Agent memory records sources, and community reports summarize
+  connected parts of a graph.
+* **Versioning and validation.** Query earlier commits, compare branches
+  and check proposed merges against [SHACL shapes or ShEx schemas](docs/reasoning/validation.md).
+* **Embedding and deployment.** The [JVM binding](docs/integrations/README.md#libraries-and-bindings)
+  exposes a Jena `DatasetGraph` and can fall back to Jena ARQ. Rust, Python
+  and Node.js applications can also use the engine directly.
 
 ## Performance
 
@@ -147,9 +123,103 @@ Sparkles passes the [listed W3C SPARQL suites](docs/querying/README.md#standards
 Review the [limits of SHACL, ShEx 2.2 and OGC GeoSPARQL 1.1](docs/CAPABILITIES.md#compatibility-boundaries)
 and [compare engines](docs/COMPARISON.md) against the needs of the application.
 
+## Web UI
+
+The optional [web UI](docs/visualization/README.md#web-ui) runs at `/ui/`.
+These six views show how to inspect data, edit queries and check the effects
+of a change to the graph or its schema.
+
+| ![The diff graph of one commit, drawing a new employee, a new job title and a move to Los Angeles in green and the removed job title, home city and acquaintance as dashed red ghosts](docs/images/diff-graph.png) | ![The query editor with the Pattern pane beside it, drawing the query's variables as nodes joined by its triple patterns, an optional part in a dashed hull, a filter as a chip under its variable and a BIND as a locked block, with the projection checkboxes, the count of matches and seven result rows](docs/images/pattern.png) |
+|---|---|
+| Inspect a commit's added and removed triples directly as a graph diff. | Inspect and edit SPARQL graph patterns visually beside the query text. |
+| ![The Explore overview drawing seven GraphRAG communities of a freight network as circles sized by their members and coloured by report status, with the head office selected and its report, findings, sub-communities and members beside the picture](docs/images/explore-communities.png) | ![The resource explorer showing a freight company's graph as a world map, with arcs from its head office in Dubai to its offices, partners and employees on six continents, coloured by predicate](docs/images/map-arcs.png) |
+| Explore GraphRAG communities sized by members alongside their reports. | Plot geographic entities and predicate relations as arcs on a world map. |
+| ![The resource explorer with a person's graph and an editing form generated from SHACL shapes in the side panel, showing an email that fails the shape's pattern under its field and a server check that reports an employer which is not a company](docs/images/forms.png) | ![The ontology editor with the asserted and inferred class trees side by side, the EL classifier placing Professor under Teacher, which is defined as a Person who teaches some Course](docs/images/ontology-inferred.png) |
+| Edit resources with SHACL-generated forms checked in the browser and on the server. | Compare asserted and EL-inferred OWL class hierarchies side by side. |
+
+See the full [Web UI tour](docs/visualization/README.md#web-ui-tour) for the time slider,
+branch merges, cited plain-language answers, agent memory, facets, embedding projections,
+the ontology browser, and the thesaurus and SHACL shape editors.
+
+## Getting started
+
+**Load one book and count its triples with SPARQL.** The source build needs
+Git and the [pinned Rust toolchain](rust-toolchain.toml). Linux also needs
+system CA certificates. To include the optional [web UI](#web-ui), follow the
+[Node.js and pnpm steps](docs/GETTING-STARTED.md#build-from-source) before `cargo build`.
+
+```sh
+git clone https://github.com/kclejeune/sparkles
+cd sparkles
+cargo build --release -p sparkles-server
+export PATH="$PWD/target/release:$PATH"
+cd "$(mktemp -d)"
+```
+
+The last command opens a fresh directory. In the same terminal, load and query the book.
+
+```sh
+cat > books.ttl <<'EOF'
+<https://example.org/book> <https://example.org/title> "A book" .
+EOF
+sparkles load --loc ./books books.ttl
+sparkles query --loc ./books --results csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+```
+
+The graph contains one triple. The query prints a CSV header and one row.
+
+```csv
+n
+1
+```
+
+### Query the same graph over HTTP
+
+In the first terminal, start the server from the directory containing `books.ttl`.
+While it holds the store lock, use HTTP. Stop it with Ctrl+C before running
+another local `--loc` command on the same store.
+
+```sh
+sparkles serve --data ./data --loc books=./books
+```
+
+In a second terminal, use `curl` to check that `books` is open. If the server
+returns `503` while opening the dataset, wait and retry.
+
+```sh
+curl --retry 5 -fsS 'http://localhost:3030/$/ready'
+```
+
+Run the same count over HTTP.
+
+```sh
+curl -fsS localhost:3030/books/sparql -H 'Accept: text/csv' \
+  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
+```
+
+The response again contains `n` and `1`. Follow
+[steps 5 and 6 of the quickstart](docs/GETTING-STARTED.md#quickstart) to insert
+a second title and repeat the query.
+
 ## Documentation
 
-[Guides and examples](docs/README.md) · [HTTP API](docs/API.md) · [Operations](docs/operations/README.md) · [Published documentation](https://sparkles.kclj.io/)
+| Document | Contents |
+|---|---|
+| [Getting started and operations](docs/GETTING-STARTED.md) | Installation, compatibility checks, securing a server, and planning backups. |
+| [Learn](docs/LEARN.md) | Exercises in querying, reasoning, validation and version history. |
+| [Features](docs/FEATURES.md) | Feature overview and links to category guides. |
+| [Capability matrix](docs/CAPABILITIES.md) | Delivery status, compatibility boundaries, and known gaps. |
+| [Benchmarks](docs/benchmarks/README.md) | Methodology, published results, charts, raw run catalogs, and measured losses. |
+| [Comparison](docs/COMPARISON.md) | Feature gaps and design tradeoffs against Jena, QLever, Fluree, and Oxigraph. |
+| [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, storage layout, execution engine, and design decisions. |
+| [Usage](docs/USAGE.md) | Server operations, CLI tools, bindings, MCP, backups, Docker, and NixOS. |
+| [HTTP API](docs/API.md) | Fuseki endpoints, Sparkles extensions, status codes, and formats. |
+| [Development](docs/DEVELOPMENT.md) | Repository layout, builds, test suites, and mise tasks. |
+| [Roadmap](docs/ROADMAP.md) | Project direction and links to the engineering roadmap. |
+| [Design specs](docs/specs/README.md) | Design rationale, scope, and outcome of each major feature. |
+
+Browse [the documentation index](docs/README.md) for every guide and reference. The same
+public pages are published at <https://sparkles.kclj.io>, built from the files in `docs/`.
 
 ## Acknowledgments and dependencies
 
