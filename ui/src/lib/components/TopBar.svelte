@@ -4,6 +4,9 @@
   // The shell's top bar (docs/visualization/README.md, "Web UI"): the brand, the scope and
   // search field, the connection status, the theme and the account. On a phone the status,
   // theme, account, dataset switcher and pages move into a drawer that the menu button opens.
+  import { onMount } from 'svelte';
+  import { page } from '$app/state';
+  import { connectionStatus, navLink } from '$lib/shell';
   import { afterNavigate } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { app } from '$lib/app.svelte';
@@ -20,24 +23,12 @@
   let drawerOpen = $state(false);
   let menuButton: HTMLButtonElement | undefined = $state();
 
-  const status = $derived(
-    app.online === null
-      ? 'Connecting…'
-      : app.online
-        ? `Connected${app.lastPingMs != null ? `, ${app.lastPingMs.toFixed(0)} ms` : ''}`
-        : 'Offline: the server does not answer',
-  );
-  const themeName = $derived(
-    app.theme === 'system'
-      ? 'Theme: system'
-      : app.theme === 'light'
-        ? 'Theme: light'
-        : 'Theme: dark',
-  );
-
-  function cycleTheme() {
-    app.setTheme(app.theme === 'system' ? 'light' : app.theme === 'light' ? 'dark' : 'system');
-  }
+  let clock = $state(Date.now());
+  onMount(() => {
+    const id = setInterval(() => (clock = Date.now()), 5000);
+    return () => clearInterval(id);
+  });
+  const status = $derived(connectionStatus(app.online, app.checkedAt, clock, app.lastPingMs));
 
   function closeDrawer() {
     if (drawer?.open) drawer.close();
@@ -49,21 +40,25 @@
 {#snippet statusDot()}
   <span
     class="dot"
-    class:on={app.online === true}
-    class:off={app.online === false}
+    class:on={status.online === true}
+    class:off={status.online === false}
     role="img"
-    aria-label={status}
-    title={status}
+    aria-label={status.label}
+    title={status.label}
   ></span>
 {/snippet}
 
 {#snippet themeButton()}
-  <button class="btn ghost icon" onclick={cycleTheme} title={themeName} aria-label={themeName}>
-    <Icon
-      name={app.theme === 'light' ? 'sun' : app.theme === 'dark' ? 'moon' : 'monitor'}
-      size={16}
-    />
-  </button>
+  <select
+    class="select sm"
+    aria-label="Theme"
+    value={app.theme}
+    onchange={(e) => app.setTheme(e.currentTarget.value as typeof app.theme)}
+  >
+    <option value="system">System</option><option value="light">Light</option><option value="dark"
+      >Dark</option
+    >
+  </select>
 {/snippet}
 
 {#snippet iriButton()}
@@ -82,7 +77,11 @@
 {/snippet}
 
 <header class="topbar">
-  <a class="brand" href={resolve('/query')} aria-label="Sparkles home">
+  <a
+    class="brand"
+    href={navLink(resolve('/').replace(/\/$/, ''), '/query', app.current, page.url.searchParams)}
+    aria-label="Sparkles home"
+  >
     <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
       <path d="M16 3l2.9 8.1L27 14l-8.1 2.9L16 25l-2.9-8.1L5 14l8.1-2.9z" fill="var(--spark)" />
       <circle cx="25.5" cy="6.5" r="2.2" fill="var(--spark)" />
@@ -154,7 +153,7 @@
       <div class="drawer-foot">
         <UserMenu variant="drawer" />
         <div class="row">
-          {@render statusDot()}<span class="status-text">{status}</span>
+          {@render statusDot()}<span class="status-text">{status.label}</span>
           <span class="spacer"></span>
           {@render iriButton()}<RenderingPreferences />
           {@render themeButton()}

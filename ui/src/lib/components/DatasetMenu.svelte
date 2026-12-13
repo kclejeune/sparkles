@@ -3,6 +3,7 @@
   // and the list of datasets under it. The top bar shows it as the scope of its search
   // field, the phone drawer as a full-width row. Choosing a dataset on a page whose URL
   // names one reopens that page on the new dataset.
+  import { tick } from 'svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
@@ -36,7 +37,26 @@
     button?.focus();
   }
 
-  function onkeydown(e: KeyboardEvent) {
+  async function onkeydown(e: KeyboardEvent) {
+    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) && app.datasets.length) {
+      e.preventDefault();
+      e.stopPropagation();
+      const wasOpen = open;
+      open = true;
+      await tick();
+      const choices = [...(root?.querySelectorAll<HTMLButtonElement>('[role="option"]') ?? [])];
+      const index = choices.findIndex((el) => el === document.activeElement);
+      const current = choices.findIndex((el) => el.getAttribute('aria-selected') === 'true');
+      const next =
+        e.key === 'Home'
+          ? 0
+          : e.key === 'End'
+            ? choices.length - 1
+            : !wasOpen || index < 0
+              ? Math.max(0, current)
+              : (index + (e.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length;
+      choices[next]?.focus();
+    }
     if (e.key === 'Escape' && open) {
       // preventDefault too: in the phone drawer, Escape would otherwise also close the dialog
       e.preventDefault();

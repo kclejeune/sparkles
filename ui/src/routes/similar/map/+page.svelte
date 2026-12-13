@@ -605,7 +605,7 @@
   }
 </script>
 
-<svelte:head><title>Embedding map | Sparkles</title></svelte:head>
+<svelte:head><title>Embedding map{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 <svelte:window onkeydown={onkey} />
 
 <div class="page-container">

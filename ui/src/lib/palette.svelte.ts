@@ -16,8 +16,10 @@ import {
 } from './launcher.svelte';
 import { datasetSwitchHref, navItems, navLink } from './shell';
 
-/** The ranking, loaded with the first typed query rather than with the shell. */
-const ranking = () => import('./fuzzy').then((m) => m.rank);
+import { rank } from './fuzzy';
+
+const currentScope = () =>
+  typeof location !== 'undefined' ? new URLSearchParams(location.search) : undefined;
 
 /** Rows of a group on an empty query outside a mode. */
 export const SUGGEST = 6;
@@ -57,7 +59,6 @@ export function commandProvider(group: 'page' | 'global'): LauncherProvider {
         if (mode === '>') return list.slice(0, LIST_MAX).map((c) => commandItem(c));
         return pageGroup ? list.slice(0, SUGGEST).map((c) => commandItem(c)) : [];
       }
-      const rank = await ranking();
       return rank(list, q, (c) => ({ id: c.id, title: c.label, keywords: c.keywords }), recent)
         .slice(0, 8)
         .map(({ item, match }) => commandItem(item, match.ranges));
@@ -96,10 +97,17 @@ export function pageProvider(
             id: c.href,
             title: `${n.label} › ${c.label}`,
             icon: c.icon,
-            href: navLink(base, c.href, ds),
+            href: navLink(base, c.href, ds, currentScope()),
             keywords: [c.label.toLowerCase(), ...(KEYWORDS[c.href] ?? [])],
           }))
-        : [{ id: n.href, title: n.label, icon: n.icon, href: navLink(base, n.href, ds) }],
+        : [
+            {
+              id: n.href,
+              title: n.label,
+              icon: n.icon,
+              href: navLink(base, n.href, ds, currentScope()),
+            },
+          ],
     );
     if (ds) {
       out.push({
@@ -121,7 +129,6 @@ export function pageProvider(
     async search(q, { ds, mode, recent }) {
       const all = pages(ds);
       if (!q) return mode === '>' ? all : mode ? [] : all.slice(0, 4);
-      const rank = await ranking();
       return rank(all, q, (p) => ({ id: p.id, title: p.title, keywords: p.keywords }), recent)
         .slice(0, 6)
         .map(({ item, match }) => ({ ...item, highlight: match.ranges }));
@@ -159,7 +166,6 @@ export function datasetProvider(): LauncherProvider {
     watch: () => app.datasets,
     async search(q, { mode, recent }) {
       if (!q) return mode === '#' ? app.datasets.slice(0, LIST_MAX).map((d) => item(d)) : [];
-      const rank = await ranking();
       return rank(app.datasets, q, (d) => ({ id: d.name, title: d.name }), recent)
         .slice(0, 6)
         .map(({ item: d, match }) => item(d, match.ranges));
@@ -173,31 +179,37 @@ export function datasetProvider(): LauncherProvider {
 
 /** The open dataset's stored queries, cached for a minute. */
 export function savedQueryProvider(base: string): LauncherProvider {
-  let cache: { ds: string; at: number; list: Promise<api.StoredQuery[]> } | null = null;
+  let cache: { version: number; ds: string; at: number; list: Promise<api.StoredQuery[]> } | null =
+    null;
   const list = (ds: string) => {
-    if (!cache || cache.ds !== ds || Date.now() - cache.at > 60_000) {
+    if (
+      !cache ||
+      cache.version !== app.libraryVersion ||
+      cache.ds !== ds ||
+      Date.now() - cache.at > 60_000
+    ) {
       const p = api.storedQueries(ds).catch((e) => {
         // servers without stored queries answer 404
         if (e instanceof api.ApiError && e.status === 404) return [];
         if (cache?.list === p) cache = null;
         throw e;
       });
-      cache = { ds, at: Date.now(), list: p };
+      cache = { version: app.libraryVersion, ds, at: Date.now(), list: p };
     }
     return cache.list;
   };
   const href = (ds: string, name: string) =>
-    `${base}/query?ds=${encodeURIComponent(ds)}&saved=${encodeURIComponent(name)}`;
+    `${navLink(base, '/query', ds, currentScope())}&saved=${encodeURIComponent(name)}`;
   return {
     id: 'saved-queries',
     label: ({ ds }) => (ds ? `Saved queries in ${ds}` : 'Saved queries'),
     order: 20,
     modes: ['?'],
+    watch: () => app.libraryVersion,
     active: ({ ds }) => !!ds,
     async search(q, { ds, mode, recent }) {
       if (!ds || (!q && mode !== '?')) return [];
       const all = await list(ds);
-      const rank = await ranking();
       const ranked = q
         ? rank(
             all,
@@ -240,7 +252,6 @@ export function branchProvider(opts: {
       if (!q && mode !== '#') return [];
       const names = await opts.list();
       const cur = opts.current();
-      const rank = await ranking();
       const ranked = q
         ? rank(names, q, (n) => ({ id: n, title: n })).slice(0, 6)
         : names.slice(0, LIST_MAX).map((n) => ({ item: n, match: { score: 0, ranges: [] } }));
@@ -323,6 +334,14 @@ export function shellCommands(
       keywords: ['prefixes', 'forms', 'validation', 'reasoning', 'preferences'],
       active: () => !!ds(),
       run: () => void goto(`${base}/datasets/${encodeURIComponent(ds()!)}?tab=settings`),
+    },
+    {
+      id: 'go.tasks',
+      label: 'View recent tasks',
+      group: 'global',
+      icon: 'clock',
+      keywords: ['activity', 'operations', 'jobs'],
+      run: go('/datasets#tasks'),
     },
     {
       id: 'go.server',

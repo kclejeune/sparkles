@@ -193,7 +193,7 @@
     </section>
   {/if}
 
-  <section class="panel">
+  <section class="panel" id="tasks" tabindex="-1">
     <div class="panel-head"><h2>Recent tasks</h2></div>
     <div class="panel-body"><TaskList ondone={() => app.refreshDatasets()} /></div>
   </section>

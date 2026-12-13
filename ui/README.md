@@ -11,21 +11,21 @@ serves under `/ui/`, and `/` redirects to `/ui/`. Datasets live at the server ro
 
 The routes below map the SvelteKit views to the underlying `/$/` and `/{ds}` endpoints. See the [Web UI tour](../docs/visualization/README.md#web-ui-tour) for user workflows.
 
-| Route | Purpose |
-|---|---|
-| `/ui/query` | CodeMirror 6 SPARQL editor with autocomplete, live linting, saved queries, branch/commit selectors, and Table, Graph, Map, Plan, Raw and Explain views. |
-| `/ui/explore?ds=…&iri=…` | Resource graph explorer with lazy expansion, vector **Similar** lookups, **Text search** (`&tab=search&q=`), and an ontology **Schema** tab (`&tab=schema`). |
-| `/ui/similar?ds=…&index=…&iri=…` | Nearest-neighbour search via `spk:vectorSearch` from an entity or pasted vector, with k, metric, `ef`, exact toggle and **Open in query editor**. |
-| `/ui/browse?ds=…&iri=…` | Read-only ontology and thesaurus term reference page over `GET /$/ontology/{ds}/hierarchy` and `term`, reusing components from `src/lib/components/browse`. |
-| `/ui/workbench/ontology?ds=…&branch=…&iri=…` | Ontology editor over `/$/ontology/{ds}` with Tree, DL Query, Header and History tabs, dry-run previews and `If-Match` commits; see [Ontology editor](#ontology-editor). |
-| `/ui/workbench/thesaurus?ds=…&iri=…` | SKOS thesaurus editor with Tree, History and Validation tabs for concepts and collections, shown in the rail only to callers with write access. |
-| `/ui/datasets` | Lists datasets with head commits, recent tasks, dataset creation and typed-name deletion (disabled for `--loc`/`--mem` declared datasets). |
-| `/ui/datasets/{name}` | Per-dataset stats, uploads, compaction, reasoning, history, full-text/vector/spatial indexes, backups, clones, SHACL/ShEx validation, branches (`?branch=`), merges and **Settings** (`?tab=settings`) with prefixes and memory maintenance. |
-| `/ui/admin/backups` | Dataset admins see backups for their datasets and a limited repository list. Server admins also configure repositories and manage retention policies. |
-| `/ui/admin/server` | Server version, uptime, endpoints, tasks and server-admin **Models** configuration with locked sources, budgets and write-only API key updates. |
-| `/ui/login` | Signs in with a password or the configured OIDC provider. |
-| `/ui/admin/tokens` | Lists, creates (with scopes and expiry) and revokes the caller's API tokens. |
-| `/ui/cli/authorize`, `/ui/cli/device` | Approves or denies `sparkles auth login` requests via browser loopback or device code. |
+| Route                                        | Purpose                                                                                                                                                                                                                                      |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/ui/query`                                  | CodeMirror 6 SPARQL editor with autocomplete, live linting, saved queries, branch/commit selectors, and Table, Graph, Map, Plan, Raw and Explain views.                                                                                      |
+| `/ui/explore?ds=…&iri=…`                     | Resource graph explorer with lazy expansion, vector **Similar** lookups, **Text search** (`&tab=search&q=`), and an ontology **Schema** tab (`&tab=schema`).                                                                                 |
+| `/ui/similar?ds=…&index=…&iri=…`             | Nearest-neighbour search via `spk:vectorSearch` from an entity or pasted vector, with k, metric, `ef`, exact toggle and **Open in query editor**.                                                                                            |
+| `/ui/browse?ds=…&iri=…`                      | Read-only ontology and thesaurus term reference page over `GET /$/ontology/{ds}/hierarchy` and `term`, reusing components from `src/lib/components/browse`.                                                                                  |
+| `/ui/workbench/ontology?ds=…&branch=…&iri=…` | Ontology editor over `/$/ontology/{ds}` with Tree, DL Query, Header and History tabs, dry-run previews and `If-Match` commits; see [Ontology editor](#ontology-editor).                                                                      |
+| `/ui/workbench/thesaurus?ds=…&iri=…`         | SKOS thesaurus editor with Tree, History and Validation tabs for concepts and collections, shown in the rail only to callers with write access.                                                                                              |
+| `/ui/datasets`                               | Lists datasets with head commits, recent tasks, dataset creation and typed-name deletion (disabled for `--loc`/`--mem` declared datasets).                                                                                                   |
+| `/ui/datasets/{name}`                        | Per-dataset stats, uploads, compaction, reasoning, history, full-text/vector/spatial indexes, backups, clones, SHACL/ShEx validation, branches (`?branch=`), merges and **Settings** (`?tab=settings`) with prefixes and memory maintenance. |
+| `/ui/admin/backups`                          | Dataset admins see backups for their datasets and a limited repository list. Server admins also configure repositories and manage retention policies.                                                                                        |
+| `/ui/admin/server`                           | Server version, uptime, endpoints, tasks and server-admin **Models** configuration with locked sources, budgets and write-only API key updates.                                                                                              |
+| `/ui/login`                                  | Signs in with a password or the configured OIDC provider.                                                                                                                                                                                    |
+| `/ui/admin/tokens`                           | Lists, creates (with scopes and expiry) and revokes the caller's API tokens.                                                                                                                                                                 |
+| `/ui/cli/authorize`, `/ui/cli/device`        | Approves or denies `sparkles auth login` requests via browser loopback or device code.                                                                                                                                                       |
 
 ## App shell and design system
 

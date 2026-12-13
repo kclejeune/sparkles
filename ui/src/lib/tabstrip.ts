@@ -1,3 +1,4 @@
+import { observeElements } from './observe-elements';
 // Every tab strip (`.tabs`) is one row that scrolls sideways inside itself (ROADMAP item
 // 633). This watches the document for strips: each gets `data-more-start` and
 // `data-more-end` while tabs are off screen on that side, which app.css draws as a fade,
@@ -56,7 +57,10 @@ export function tabListKeyMove(count: number, current: number, key: string): num
 /** Watch `root` for tab strips; returns the function that stops. */
 export function watchTabStrips(root: HTMLElement = document.body): () => void {
   const resize = new ResizeObserver((es) => {
-    for (const e of es) edges(e.target as HTMLElement);
+    for (const e of es) {
+      reveal(e.target as HTMLElement);
+      edges(e.target as HTMLElement);
+    }
   });
   const sel = new MutationObserver((ms) => {
     for (const m of ms) {
@@ -64,18 +68,29 @@ export function watchTabStrips(root: HTMLElement = document.body): () => void {
       if (strip) (reveal(strip), edges(strip));
     }
   });
-  const scan = () =>
-    root.querySelectorAll<HTMLElement>('.tabs').forEach((t) => attach(t, resize, sel));
-  // at most one scan a frame, however busy the document is
-  let queued = 0;
-  const added = new MutationObserver(() => {
-    if (!queued) queued = requestAnimationFrame(() => ((queued = 0), scan()));
-  });
-  added.observe(root, { childList: true, subtree: true });
-  scan();
+  const stop = observeElements(root, '.tabs', (el) => attach(el, resize, sel));
+  // Let components with their own navigation handle the event first.
+  function move(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.metaKey || event.altKey || event.ctrlKey) return;
+    const tab = event.target;
+    if (!(tab instanceof HTMLElement) || !tab.matches('[role="tab"]')) return;
+    const list = tab.closest('[role="tablist"]');
+    if (!list) return;
+    const tabs = [
+      ...list.querySelectorAll<HTMLElement>(
+        '[role="tab"]:not(:disabled):not([aria-disabled="true"])',
+      ),
+    ].filter((t) => t.closest('[role="tablist"]') === list && t.getClientRects().length);
+    const index = tabListKeyMove(tabs.length, tabs.indexOf(tab), event.key);
+    if (index == null) return;
+    event.preventDefault();
+    tabs[index].focus();
+    tabs[index].click();
+  }
+  root.addEventListener('keydown', move);
   return () => {
-    cancelAnimationFrame(queued);
-    added.disconnect();
+    root.removeEventListener('keydown', move);
+    stop();
     sel.disconnect();
     resize.disconnect();
   };

@@ -94,12 +94,18 @@
       }),
       launcher.register(commandProvider('page')),
       launcher.register(commandProvider('global')),
-      launcher.register(pageProvider(base, backupsVisible, (ds) => !!ds && auth.can(ds, 'write'))),
+      launcher.register(
+        pageProvider(
+          base,
+          backupsVisible,
+          (ds) => !!auth.who && !auth.error && !!ds && auth.can(ds, 'write'),
+        ),
+      ),
       launcher.register(datasetProvider()),
       launcher.register(savedQueryProvider(base)),
       launcher.command(
         shellCommands(base, {
-          createDataset: () => auth.hasServer('server-admin'),
+          createDataset: () => !!auth.who && !auth.error && auth.hasServer('server-admin'),
           backups: backupsVisible,
         }),
       ),
@@ -209,18 +215,35 @@
     busy = true;
     const timer = setTimeout(
       async () => {
-        const out = await Promise.all(
-          providers.map(async (p): Promise<LauncherGroup> => {
-            const label = typeof p.label === 'function' ? p.label({ ds: d }) : p.label;
-            const recent = new Set(rec.filter((e) => e.provider === p.id).map((e) => e.id));
-            try {
-              const found = await p.search(q, { ds: d, signal: ctrl.signal, mode, recent });
-              return { provider: p.id, label, items: found };
-            } catch (e) {
-              return { provider: p.id, label, items: [], error: errorMessage(e) };
-            }
-          }),
-        );
+        const search = async (p: LauncherProvider): Promise<LauncherGroup> => {
+          const label = typeof p.label === 'function' ? p.label({ ds: d }) : p.label;
+          const recent = new Set(rec.filter((e) => e.provider === p.id).map((e) => e.id));
+          try {
+            const found = await p.search(q, { ds: d, signal: ctrl.signal, mode, recent });
+            return { provider: p.id, label, items: found };
+          } catch (e) {
+            return { provider: p.id, label, items: [], error: errorMessage(e) };
+          }
+        };
+        // Local actions remain keyboard-accessible while an entity or saved-query
+        // request is stalled. Append remote results without moving the active item.
+        const local = new Set(['page-commands', 'commands', 'pages', 'datasets', 'branches']);
+        const pending = providers.map(search);
+        const fast = await Promise.all(pending.filter((_, i) => local.has(providers[i].id)));
+        if (ctrl.signal.aborted) return;
+        const ready = fast.filter((g) => g.items.length);
+        const partial = !!q && !!ready.length;
+        if (partial) {
+          groups = ready;
+          groupsFor = key;
+          active = 0;
+          if (pendingKey === key && launcher.open) {
+            pendingKey = null;
+            void pick(ready[0], 0);
+            return;
+          }
+        }
+        const out = await Promise.all(pending);
         if (ctrl.signal.aborted) return;
         let next = out.filter((g) => g.items.length || g.error);
         // nothing typed: the recent picks first, and not again in their own groups
@@ -242,9 +265,9 @@
             });
           }
         }
-        groups = next;
+        groups = partial ? [...ready, ...next.filter((g) => !local.has(g.provider))] : next;
         groupsFor = key;
-        active = 0;
+        if (!partial) active = 0;
         busy = false;
         if (pendingKey === key && launcher.open) {
           pendingKey = null;

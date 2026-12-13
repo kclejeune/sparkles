@@ -6,6 +6,7 @@
 
 import { onMount } from 'svelte';
 import * as api from './api';
+import { RESULT_BYTES } from './query-stream';
 import * as askApi from './ask-api';
 import { MAIN, onBranch } from './branches';
 import {
@@ -124,7 +125,7 @@ class AskThreadState {
   #gen = 0;
   #sink: AskSink | null = null;
   /** Where the focus was before the drawer opened. */
-  #returnFocus: HTMLElement | null = null;
+  #returnFocus: (() => void) | null = null;
   /** The composer's field, to focus. */
   #focus: (() => void) | null = null;
 
@@ -188,8 +189,28 @@ class AskThreadState {
 
   /** Open the drawer, optionally with a question to ask at once. */
   show(question?: string) {
-    if (!this.open && typeof document !== 'undefined')
-      this.#returnFocus = document.activeElement as HTMLElement | null;
+    if (!this.open && typeof document !== 'undefined') {
+      const el = document.activeElement;
+      const input = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement ? el : null;
+      const start = input?.selectionStart,
+        end = input?.selectionEnd,
+        direction = input?.selectionDirection;
+      const selection = document.getSelection();
+      const range =
+        selection?.rangeCount && el?.contains(selection.anchorNode)
+          ? selection.getRangeAt(0).cloneRange()
+          : null;
+      this.#returnFocus = () => {
+        if (!(el instanceof HTMLElement) || !el.isConnected) return;
+        el.focus({ preventScroll: true });
+        if (input && start != null && end != null)
+          input.setSelectionRange(start, end, direction ?? undefined);
+        else if (selection && range && el.contains(range.commonAncestorContainer)) {
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+      };
+    }
     this.open = true;
     if (question?.trim()) {
       this.draft = '';
@@ -201,7 +222,10 @@ class AskThreadState {
     this.open = false;
     const el = this.#returnFocus;
     this.#returnFocus = null;
-    if (el?.isConnected) queueMicrotask(() => el.focus());
+    if (el)
+      queueMicrotask(() => {
+        if (!this.open) el();
+      });
   }
 
   /** The Query page attaches while it is mounted. */
@@ -399,13 +423,14 @@ class AskThreadState {
       try {
         res = await api.query(ds, q, {
           send: 200,
+          preview: { rows: 200, bytes: RESULT_BYTES },
           ...(commit != null ? { at: `commit:${commit}` } : {}),
         });
       } catch (e) {
         // only a state the server no longer keeps falls back to the current one
         const gone = e instanceof api.ApiError && (e.status === 410 || e.code === 'history-gone');
         if (commit == null || !gone) throw e;
-        res = await api.query(ds, q, { send: 200 });
+        res = await api.query(ds, q, { send: 200, preview: { rows: 200, bytes: RESULT_BYTES } });
         note = `Commit ${commit} is no longer kept, so these rows are from the current state.`;
       }
       t.result = { ...(t.result ?? {}), results: res };

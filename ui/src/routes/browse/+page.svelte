@@ -1384,7 +1384,9 @@
   const pageTitle = $derived(iri ? (term ? title : 'Browse') : landingTitle);
 </script>
 
-<svelte:head><title>{pageTitle || 'Browse'} | Sparkles</title></svelte:head>
+<svelte:head
+  ><title>{pageTitle || 'Browse'}{target ? ` · ${target}` : ''} | Sparkles</title></svelte:head
+>
 
 <div class="wrap">
   {#if !name}

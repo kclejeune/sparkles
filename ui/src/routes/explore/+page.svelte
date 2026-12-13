@@ -2702,7 +2702,9 @@
   });
 </script>
 
-<svelte:head><title>Explore | Sparkles</title></svelte:head>
+<svelte:head
+  ><title>Explore{resourceTarget ? ` · ${resourceTarget}` : ''} | Sparkles</title></svelte:head
+>
 
 <h1 class="sr-only">Explore</h1>
 <div class="page">

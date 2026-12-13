@@ -38,7 +38,7 @@
         !e.altKey &&
         !el?.closest?.('input, textarea, select, [contenteditable], .cm-editor')
       ) {
-        if (!askThread.canAsk) return;
+        if (!askThread.canAsk || e.defaultPrevented || el?.closest?.('dialog')) return;
         e.preventDefault();
         if (onAskPage) askThread.focus();
         else askThread.show();
@@ -194,7 +194,7 @@
     bind:this={sheet}
     class="sheet"
     aria-labelledby="ask-drawer-title"
-    onclose={() => askThread.open && askThread.close()}
+    onclose={(e) => phone && !e.currentTarget.open && askThread.open && askThread.close()}
     onclick={(e) => e.target === sheet && askThread.close()}
   >
     {#if showing}<div class="drawer-in">{@render body()}</div>{/if}

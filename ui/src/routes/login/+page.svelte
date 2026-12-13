@@ -25,6 +25,10 @@
 
   async function done() {
     await auth.load();
+    if (auth.error || !auth.who || (auth.enabled && !signedIn(auth.who))) {
+      if (!auth.error) formError = 'The server did not confirm sign-in. Try again.';
+      return;
+    }
     // a full navigation, so every page reloads its data as the new principal
     window.location.assign(returnTo);
   }
@@ -46,6 +50,7 @@
 
   onMount(async () => {
     await auth.ensure();
+    if (auth.error || !auth.who) return;
     if (!auth.enabled) await goto(returnTo, { replaceState: true });
     else if (signedIn(auth.who) && !page.url.searchParams.get('error'))
       await goto(returnTo, { replaceState: true });
@@ -61,6 +66,12 @@
 
   {#if urlError}<div class="error-box" role="alert">{urlError}</div>{/if}
 
+  {#if auth.error}
+    <div role="alert" class="error-box">Could not check sign-in. {auth.error}</div>
+    <button class="btn" disabled={auth.rechecking} onclick={done}
+      >{auth.rechecking ? 'Checking…' : 'Retry sign-in check'}</button
+    >
+  {/if}
   {#if !auth.loaded}
     <p class="faint">Loading…</p>
   {:else}

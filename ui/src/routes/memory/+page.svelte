@@ -241,7 +241,7 @@
   const when = (t: Term | undefined) => v(t).slice(0, 16).replace('T', ' ');
 </script>
 
-<svelte:head><title>Memory | Sparkles</title></svelte:head>
+<svelte:head><title>Memory{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 
 <div class="page page-container">
   <header class="page-head">

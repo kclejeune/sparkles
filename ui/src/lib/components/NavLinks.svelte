@@ -22,7 +22,9 @@
     auth.hasServer('server-admin') || Object.values(auth.who?.datasets ?? {}).includes('admin'),
   );
   // the Workbench: callers who may write the open dataset, as edit mode decides
-  const workbench = $derived(!!app.current && auth.can(app.current, 'write'));
+  const workbench = $derived(
+    !!auth.who && !auth.error && !!app.current && auth.can(app.current, 'write'),
+  );
   const items = $derived(navItems({ backupsVisible, workbench }));
   const review = $derived(reviewCounts.of(app.current));
 
@@ -69,7 +71,7 @@
       >
         <div class="row">
           <a
-            href={navLink(base, item.href, app.current)}
+            href={navLink(base, item.href, app.current, page.url.searchParams)}
             class="parent"
             class:active
             title={variant === 'rail' ? item.label : undefined}
@@ -92,7 +94,7 @@
               {@const on = isActive(c)}
               <li>
                 <a
-                  href={navLink(base, c.href, app.current)}
+                  href={navLink(base, c.href, app.current, page.url.searchParams)}
                   class:active={on}
                   aria-current={on ? 'page' : undefined}
                   onclick={() => onnavigate?.()}><span class="label">{c.label}</span></a
@@ -113,7 +115,7 @@
               {@const on = isActive(c)}
               <li>
                 <a
-                  href={navLink(base, c.href, app.current)}
+                  href={navLink(base, c.href, app.current, page.url.searchParams)}
                   class:active={on}
                   aria-current={on ? 'page' : undefined}
                   onclick={() => ((fly = null), onnavigate?.())}
@@ -126,7 +128,7 @@
       </div>
     {:else}
       <a
-        href={navLink(base, item.href, app.current)}
+        href={navLink(base, item.href, app.current, page.url.searchParams)}
         class:active
         aria-current={active ? 'page' : undefined}
         title={variant === 'rail' ? item.label : undefined}

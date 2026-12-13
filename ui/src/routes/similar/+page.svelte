@@ -405,7 +405,7 @@
     t?.type === 'literal' ? abbreviateVector(t.value, 8, t.datatype) : '';
 </script>
 
-<svelte:head><title>Similar | Sparkles</title></svelte:head>
+<svelte:head><title>Similar{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 
 <div class="page-container">
   <header class="page-head">

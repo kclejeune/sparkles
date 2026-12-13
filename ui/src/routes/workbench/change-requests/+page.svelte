@@ -52,7 +52,7 @@
   }
 </script>
 
-<svelte:head><title>Change requests · Sparkles</title></svelte:head>
+<svelte:head><title>Change requests{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
 
 <div class="page-container">
   <header class="page-head">

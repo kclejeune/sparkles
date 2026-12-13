@@ -1,3 +1,4 @@
+import { observeElements } from './observe-elements';
 // Every data table (`table.data`) stays usable when it is wider than its box (ROADMAP item
 // 633). This watches the document for them. A table whose box scrolls sideways gets
 // `data-clipped` on that box, which app.css answers by pinning an actions column
@@ -67,27 +68,18 @@ export function watchTables(root: HTMLElement = document.body): () => void {
       if (t?.hasAttribute('data-stack')) label(t);
     }
   });
-  const scan = () => {
-    root.querySelectorAll<HTMLTableElement>('table.data').forEach((t) => {
-      if (SEEN.has(t)) return;
-      SEEN.add(t);
-      tables.add(t);
-      resize.observe(t);
-      if (t.parentElement) resize.observe(t.parentElement);
-      rows.observe(t, { childList: true, subtree: true });
-      fit(t, phone.matches);
-    });
-  };
-  let queued = 0;
-  const added = new MutationObserver(() => {
-    if (!queued) queued = requestAnimationFrame(() => ((queued = 0), scan()));
+  const stop = observeElements<HTMLTableElement>(root, 'table.data', (t) => {
+    if (SEEN.has(t)) return;
+    SEEN.add(t);
+    tables.add(t);
+    resize.observe(t);
+    if (t.parentElement) resize.observe(t.parentElement);
+    rows.observe(t, { childList: true, subtree: true });
+    fit(t, phone.matches);
   });
-  added.observe(root, { childList: true, subtree: true });
   phone.addEventListener('change', refit);
-  scan();
   return () => {
-    cancelAnimationFrame(queued);
-    added.disconnect();
+    stop();
     rows.disconnect();
     resize.disconnect();
     phone.removeEventListener('change', refit);

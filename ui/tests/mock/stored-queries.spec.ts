@@ -1,13 +1,21 @@
 // The query page's saved queries against the mock: save the editor's query with a typed
-// parameter, then open it from the Saved menu and get its parameter form. (The mock keeps
+// parameter, then open it from the Library menu and get its parameter form. (The mock keeps
 // stored queries but does not run them; the server's own tests cover runs.)
 
 import { expect, test } from '@playwright/test';
+import { openPalette, paletteOption } from '../helpers/shell';
 import { selectAll } from '../phone';
 
 test('save a query with a parameter and open it again', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'foaf'));
   await page.goto('/ui/query');
+  // Warm the saved-query provider before the Library changes the list.
+  await expect(page.locator('.cm-content')).toBeVisible();
+  const listed = page.waitForResponse('**/$/queries/foaf');
+  await openPalette(page, '?');
+  await listed;
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
   await page.locator('.cm-content').click();
   await selectAll(page);
   await page.keyboard.insertText('SELECT ?s WHERE { ?s ?p ?o FILTER(?o = ?wanted) } LIMIT 10');
@@ -22,6 +30,11 @@ test('save a query with a parameter and open it again', async ({ page }) => {
   const params = page.getByLabel('Saved query parameters');
   await expect(params).toContainText('by-value');
   await expect(params.getByText('?wanted*')).toBeVisible();
+
+  await openPalette(page, '?by-value');
+  await expect(paletteOption(page, 'by-value')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
 
   // a fresh tab opens it from the menu
   await page.getByRole('button', { name: 'New query tab' }).click();

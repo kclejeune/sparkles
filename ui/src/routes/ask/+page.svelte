@@ -53,7 +53,7 @@
   }
 </script>
 
-<svelte:head><title>Ask | Sparkles</title></svelte:head>
+<svelte:head><title>Ask{app.current ? ` · ${app.current}` : ''} | Sparkles</title></svelte:head>
 
 {#snippet list()}
   {#if askThread.historyError}

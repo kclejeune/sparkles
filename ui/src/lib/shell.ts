@@ -24,6 +24,7 @@ export interface NavItem extends NavLink {
 
 /** The pages whose link carries the open dataset as `?ds=`. */
 const CARRIES_DATASET = new Set([
+  '/query',
   '/ask',
   '/explore',
   '/browse',
@@ -107,9 +108,35 @@ export function navItems({ backupsVisible = false, workbench = false }: NavAcces
 }
 
 /** The link of `href` under `base`, with the open dataset where the page takes one. */
-export function navLink(base: string, href: string, ds: string | null): string {
+export function navLink(
+  base: string,
+  href: string,
+  ds: string | null,
+  scope?: URLSearchParams,
+): string {
   const url = base + href;
-  return CARRIES_DATASET.has(href) && ds ? `${url}?ds=${encodeURIComponent(ds)}` : url;
+  if (!CARRIES_DATASET.has(href) || !ds) return url;
+  let link = `${url}?ds=${encodeURIComponent(ds)}`;
+  if (scope?.get('ds') === ds) {
+    const branch = scope.get('branch');
+    if (
+      branch &&
+      [
+        '/query',
+        '/explore',
+        '/browse',
+        '/similar',
+        '/similar/map',
+        '/workbench/ontology',
+        '/workbench/shapes',
+        '/workbench/thesaurus',
+      ].includes(href)
+    )
+      link += '&branch=' + encodeURIComponent(branch);
+    const at = scope.get('at');
+    if (at && ['/query', '/explore'].includes(href)) link += '&at=' + encodeURIComponent(at);
+  }
+  return link;
 }
 
 /** Whether `pathname` is the page of `href` or one under it. */
@@ -135,4 +162,21 @@ export function datasetSwitchHref(url: URL, ds: string): string | null {
   }
   if (!url.searchParams.has('ds')) return null;
   return `${url.pathname}?ds=${encodeURIComponent(ds)}`;
+}
+
+export function connectionStatus(
+  online: boolean | null,
+  checked: number | null,
+  now: number,
+  latency: number | null,
+) {
+  if (online == null || checked == null) return { label: 'Connecting…', online: null };
+  if (now - checked > 60_000)
+    return { label: 'Connection status is stale. Waiting for a fresh check.', online: null };
+  return {
+    online,
+    label: online
+      ? `Connected${latency == null ? '' : ', ' + latency.toFixed(0) + ' ms'}`
+      : 'Offline. The server did not respond.',
+  };
 }
