@@ -11431,7 +11431,21 @@ impl Saturation {
                 });
             let can_shed = if shed_eligible {
                 match self.pre_plan_live_bytes_poll(held_bytes.saturating_add(held), limits) {
-                    Ok(fallback_live) => fallback_live > bounds_limit / 4,
+                    Ok(fallback_live) => {
+                        // A larger earlier DL peak does not enlarge a Horn pass.
+                        // Leave room for its immutable successor proofs.
+                        let available = if self
+                            .index
+                            .as_ref()
+                            .and_then(|ix| ix.horn.as_ref())
+                            .is_some_and(|h| h.share_successors)
+                        {
+                            bounds_limit.min(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING))
+                        } else {
+                            bounds_limit
+                        };
+                        fallback_live > available / 4
+                    }
                     Err(Error::Memory { .. } | Error::Timeout) => false,
                     Err(e) => {
                         self.invalidate_for_error();
@@ -17107,6 +17121,20 @@ impl Saturation {
                 limits
                     .horn_memory
                     .unwrap_or_else(|| own.min(HORN_MEMORY_CEILING.max(floor)))
+            } else if self.no_projection
+                && limits.bounds
+                && disj
+                && !self.dl_counted
+                && !self.dl_rooted
+                && !self.settling
+                && limits.dl_attempt_work.is_none()
+            {
+                // Projection holds the core columns throughout its probe runs.
+                // Multiplying those retained bytes by the index factor can
+                // grant the speculative disjunctive attempt several times the
+                // space of the Horn pass. Bound this attempt too. A refusal
+                // still requires every probe to be certified by the bounds.
+                own.min(HORN_MEMORY_CEILING.max(floor))
             } else {
                 own
             };

@@ -5407,3 +5407,159 @@ fn pruning_declines_when_the_fixed_point_exhausts_row_work() {
     assert_eq!(s.work.get(), ROW_WORK + 1);
     assert_eq!(meter.live(), 0);
 }
+
+#[test]
+fn transitive_union_requires_both_directions_for_each_disjunct() {
+    let body = [
+        "TransitiveObjectProperty(:r)",
+        "SubObjectPropertyOf(:s :r)",
+        "SubClassOf(:A ObjectSomeValuesFrom(:s :A))",
+        "SubClassOf(:B ObjectSomeValuesFrom(:r :B))",
+        "EquivalentClasses(:A ObjectSomeValuesFrom(:r :P))",
+        "EquivalentClasses(:B ObjectSomeValuesFrom(:r :Q))",
+        "EquivalentClasses(:X ObjectSomeValuesFrom(:r ObjectUnionOf(:A :B)))",
+    ];
+    for omit in 0..body.len() {
+        let mut parts = body;
+        let rewrite = omit == body.len() - 1;
+        if !rewrite {
+            parts[omit] = "";
+        }
+        let axioms = ontology(&parts.join(" "));
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let mut triggers: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|k| matches!(k,K::EquivalentClasses(cs) if cs.contains(&C::Class(class("X")))))
+            .collect();
+        let mut base = Vec::new();
+        let meter = Meter::new(None);
+        let limits = Limits::default();
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut made = MeteredAxioms::new(&meter);
+        assert!(closed_unions(&rows, &mut triggers, &mut base, &mut made, &s).unwrap());
+        assert_eq!(base.len(), usize::from(rewrite));
+        if rewrite {
+            let expected = ontology(
+                "EquivalentClasses(:X ObjectUnionOf(:A :B)) SubClassOf(ObjectSomeValuesFrom(:r :X) :X)",
+            );
+            for ax in &expected {
+                assert!(base.contains(&&ax.kind) || triggers.contains(&&ax.kind));
+            }
+        }
+        meter.free(vec_bytes(&base));
+        drop(made);
+        assert_eq!(meter.mark(), 0);
+    }
+}
+
+#[test]
+fn cyclic_transitive_unions_preserve_the_predecessor_inclusion() {
+    let axioms = ontology(
+        "
+        TransitiveObjectProperty(:has)
+        SubObjectPropertyOf(:part :has)
+        SubClassOf(:X ObjectSomeValuesFrom(:part :X))
+        SubClassOf(:Y ObjectSomeValuesFrom(:part :Y))
+        SubClassOf(:B ObjectSomeValuesFrom(:part :B))
+        EquivalentClasses(:X ObjectSomeValuesFrom(:has ObjectUnionOf(:Y :B)))
+        EquivalentClasses(:Y ObjectSomeValuesFrom(:has ObjectUnionOf(:X :B)))
+        EquivalentClasses(:B ObjectSomeValuesFrom(:has :W))
+        SubClassOf(:A ObjectSomeValuesFrom(:has :X))",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let answer = classify(&rows, &tight()).0;
+    assert!(answer.complete && answer.consistent);
+    assert!(answer.taxonomy.is_subclass(&class("A"), &class("Y")));
+    assert!(!answer.taxonomy.is_subclass(&class("A"), &class("B")));
+    assert_eq!(
+        lines(&answer.taxonomy),
+        lines(&classify(&rows, &Limits::default()).0.taxonomy)
+    );
+}
+
+#[test]
+fn recursive_union_does_not_infer_identity_or_reflexivity() {
+    let axioms = ontology(
+        "
+        TransitiveObjectProperty(:r)
+        SubObjectPropertyOf(:s :r)
+        IrreflexiveObjectProperty(:s)
+        SubClassOf(:A ObjectSomeValuesFrom(:s :A))
+        SubClassOf(:B ObjectSomeValuesFrom(:s :B))
+        EquivalentClasses(:A ObjectSomeValuesFrom(:r :P))
+        EquivalentClasses(:B ObjectSomeValuesFrom(:r :Q))
+        EquivalentClasses(:X ObjectSomeValuesFrom(:r ObjectUnionOf(:A :B)))
+        ClassAssertion(:A :a)
+        SubClassOf(ObjectHasSelf(:s) :Loop)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
+    let reference = classify(&rows, &Limits::default()).0;
+    assert!(reference.complete && reference.consistent);
+    let answer = classify(&rows, &tight()).0;
+    assert!(answer.consistent);
+    assert!(!answer.taxonomy.is_subclass(&class("A"), &class("Loop")));
+    if answer.complete {
+        assert_eq!(lines(&reference.taxonomy), lines(&answer.taxonomy));
+    }
+}
+
+#[test]
+fn union_replays_only_shared_existentials_into_transitive_chains() {
+    // A probe for a named superclass does not carry its witness back
+    // through the two incoming roles. The restriction itself must survive.
+    for (last, shared) in [
+        ("SubClassOf(:B ObjectSomeValuesFrom(:r :A))", true),
+        ("SubClassOf(:B ObjectSomeValuesFrom(:other :A))", false),
+        ("SubClassOf(:B ObjectSomeValuesFrom(:r :B))", false),
+        ("", false),
+    ] {
+        let axioms = ontology(&format!(
+            "TransitiveObjectProperty(:r)
+             EquivalentClasses(:X ObjectUnionOf(:A :B))
+             SubClassOf(:A ObjectSomeValuesFrom(:r :A))
+             {last}
+             SubClassOf(:S ObjectSomeValuesFrom(:r :X))
+             SubClassOf(:Outer ObjectSomeValuesFrom(:q :S))
+             SubClassOf(ObjectSomeValuesFrom(:r :A) :T)
+             SubClassOf(ObjectSomeValuesFrom(:q :T) :Goal)
+             EquivalentClasses(:Z ObjectSomeValuesFrom(:r ObjectUnionOf(:B :A)))"
+        ));
+        let rows: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
+        let mut triggers: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|k| matches!(k, K::EquivalentClasses(_)))
+            .collect();
+        let mut base = Vec::new();
+        let meter = Meter::new(None);
+        let limits = Limits::default();
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let mut made = MeteredAxioms::new(&meter);
+        assert!(closed_unions(&rows, &mut triggers, &mut base, &mut made, &s).unwrap());
+        let restriction = ontology("SubClassOf(:X ObjectSomeValuesFrom(:r :A))");
+        assert_eq!(base.contains(&&restriction[0].kind), shared);
+        meter.free(vec_bytes(&base));
+        drop(made);
+        assert_eq!(meter.mark(), 0);
+        let reference = classify(&rows, &limits).0;
+        assert!(reference.complete && reference.consistent);
+        assert_eq!(
+            reference
+                .taxonomy
+                .is_subclass(&class("Outer"), &class("Goal")),
+            shared
+        );
+        let bounded = classify(&rows, &tight()).0;
+        assert!(bounded.complete && bounded.consistent);
+        assert_eq!(lines(&bounded.taxonomy), lines(&reference.taxonomy));
+    }
+}

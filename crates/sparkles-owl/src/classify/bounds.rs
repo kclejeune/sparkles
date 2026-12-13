@@ -93,6 +93,231 @@ const EXPR_NODES: usize = 32_768;
 /// The most entries of the rows that the closures and comparisons of one call read.
 const ROW_WORK: usize = 1 << 29;
 
+/// B ≡ ∃R.F and transitivity give ∃R.B ⊑ B. The reverse inclusion
+/// follows from B ⊑ ∃S.B with S ⊑ R. When both hold for every member
+/// of a union U, X ≡ ∃R.U entails X ≡ U and ∃R.X ⊑ X. Conversely,
+/// X ≡ U gives X ⊑ ∃R.U by the self existentials, and ∃R.X ⊑ X
+/// gives ∃R.U ⊑ X. Keep this last inclusion even when the definitions
+/// refer to one another. The split bound can now guard X at the source.
+fn closed_unions<'a>(
+    rows: &[&K],
+    triggers: &mut [&'a K],
+    base: &mut Vec<&'a K>,
+    made: &'a mut MeteredAxioms<'_>,
+    s: &Scratch<'_>,
+) -> Result<bool, Error> {
+    fn definition(k: &K) -> Option<(&Class, &ObjectPropertyExpression, &C)> {
+        let K::EquivalentClasses(cs) = k else {
+            return None;
+        };
+        if cs.len() != 2 {
+            return None;
+        }
+        let (C::Class(x), C::ObjectSomeValuesFrom(p, f)) = (cs.first()?, cs.last()?) else {
+            return None;
+        };
+        Some((x, p, f))
+    }
+    let tick = || s.spend_with_poll_interval(1, 32);
+    let mut scratch = Held::new(s.meter);
+    let mut roles = FxHashMap::default();
+    let mut links = FxHashMap::<_, Vec<_>>::default();
+    let mut defined = FxHashMap::default();
+    for &k in triggers.iter() {
+        if !tick()? {
+            return Ok(false);
+        }
+        if let Some((_, r, C::ObjectUnionOf(cs))) = definition(k)
+            && (2..=16).contains(&cs.len())
+        {
+            scratch.map_entry(&mut roles, r, s)?;
+            for c in cs {
+                if !tick()? {
+                    return Ok(false);
+                }
+                if let C::Class(a) = c {
+                    scratch.map_entry(&mut links, a, s)?;
+                    scratch.map_entry(&mut defined, (a, r), s)?;
+                }
+            }
+        }
+    }
+    if roles.is_empty() {
+        return Ok(true);
+    }
+    // Keep common existential consequences as restrictions. A shared
+    // named superclass alone cannot feed a transitive chain through X.
+    let union = |k: &'a K| match k {
+        K::EquivalentClasses(cs) if cs.len() == 2 => match (cs.first(), cs.last()) {
+            (Some(C::Class(x)), Some(C::ObjectUnionOf(arms))) if (2..=16).contains(&arms.len()) => {
+                Some((x, arms))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut restrictions = FxHashMap::<_, Vec<&C>>::default();
+    for &k in triggers.iter() {
+        if !tick()? {
+            return Ok(false);
+        }
+        if let Some((_, arms)) = union(k) {
+            for arm in arms {
+                if !tick()? {
+                    return Ok(false);
+                }
+                if let C::Class(a) = arm {
+                    scratch.map_entry(&mut restrictions, a, s)?;
+                }
+            }
+        }
+    }
+    let mut sub = FxHashMap::<_, ()>::default();
+    for &k in rows {
+        if !tick()? {
+            return Ok(false);
+        }
+        if let K::SubClassOf(C::Class(a), e @ C::ObjectSomeValuesFrom(_, f)) = k
+            && matches!(f.as_ref(), C::Class(_))
+            && let Some(es) = restrictions.get_mut(a)
+        {
+            scratch.push_vec(es, e, s)?;
+        }
+        match k {
+            K::TransitiveObjectProperty(r) => {
+                if let Some(v) = roles.get_mut(r) {
+                    *v = true;
+                }
+            }
+            K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(p), r)
+                if roles.contains_key(r) =>
+            {
+                scratch.map_entry(&mut sub, (p, r), s)?;
+            }
+            K::SubClassOf(C::Class(a), C::ObjectSomeValuesFrom(p, f)) if matches!(f.as_ref(), C::Class(b) if a == b) => {
+                if let Some(ps) = links.get_mut(a) {
+                    scratch.push_vec(ps, p, s)?;
+                }
+            }
+            _ => {
+                if let Some((a, r, _)) = definition(k)
+                    && let Some(v) = defined.get_mut(&(a, r))
+                {
+                    *v = true;
+                }
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    'next: for (i, &k) in triggers.iter().enumerate() {
+        if !tick()? {
+            return Ok(false);
+        }
+        let Some((x, r, u @ C::ObjectUnionOf(cs))) = definition(k) else {
+            continue;
+        };
+        if !(2..=16).contains(&cs.len()) || !roles[r] {
+            continue;
+        }
+        for c in cs {
+            if !tick()? {
+                return Ok(false);
+            }
+            let C::Class(a) = c else {
+                continue 'next;
+            };
+            if !defined[&(a, r)] {
+                continue 'next;
+            }
+            let mut ok = false;
+            for &p in &links[a] {
+                if !tick()? {
+                    return Ok(false);
+                }
+                if p == r || sub.contains_key(&(p, r)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if !ok {
+                continue 'next;
+            }
+        }
+        let mut staging = Held::new(s.meter);
+        staging.grow(dl_reduce::axiom_retained_heap_bytes(k).saturating_mul(2), s)?;
+        let x = C::Class(x.clone());
+        made.push(K::EquivalentClasses([x.clone(), u.clone()].into()), s)?;
+        made.push(
+            K::SubClassOf(C::ObjectSomeValuesFrom(r.clone(), Box::new(x.clone())), x),
+            s,
+        )?;
+        scratch.push_vec(&mut changed, i, s)?;
+    }
+    let paired = made.len();
+    for &k in triggers.iter() {
+        if !tick()? {
+            return Ok(false);
+        }
+        let Some((x, arms)) = union(k) else { continue };
+        let Some(C::Class(first)) = arms.first() else {
+            continue;
+        };
+        'candidate: for &e in &restrictions[first] {
+            if !tick()? {
+                return Ok(false);
+            }
+            for arm in arms.iter().skip(1) {
+                if !tick()? {
+                    return Ok(false);
+                }
+                let C::Class(a) = arm else {
+                    continue 'candidate;
+                };
+                let mut found = false;
+                for &other in &restrictions[a] {
+                    if !tick()? {
+                        return Ok(false);
+                    }
+                    if e == other {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    continue 'candidate;
+                }
+            }
+            let mut staging = Held::new(s.meter);
+            staging.grow(
+                x.as_str()
+                    .len()
+                    .saturating_add(dl_reduce::ce_retained_bytes_poll(e, &mut |_| {
+                        poll(s.limits)
+                    })?),
+                s,
+            )?;
+            made.push(K::SubClassOf(C::Class(x.clone()), e.clone()), s)?;
+        }
+    }
+    for k in &made.as_slice()[paired..] {
+        if !tick()? {
+            return Ok(false);
+        }
+        s.push(base, k)?;
+    }
+    for (i, k) in changed
+        .into_iter()
+        .zip(made.as_slice()[..paired].as_chunks::<2>().0)
+    {
+        if !tick()? {
+            return Ok(false);
+        }
+        triggers[i] = &k[0];
+        s.push(base, &k[1])?;
+    }
+    Ok(true)
+}
+
 fn thing() -> C {
     C::Class(Class::thing())
 }
@@ -3300,6 +3525,7 @@ fn classify_inner(
 
     // the axioms that every bound keeps, those it rewrites, and the names of the latter
     let mut base: Vec<&K> = Vec::new();
+    let mut made = MeteredAxioms::new(&meter);
     let mut triggers: Vec<&K> = Vec::new();
     let mut classes: Vec<&Class> = Vec::new();
     let mut individuals: Vec<&NamedIndividual> = Vec::new();
@@ -3385,6 +3611,11 @@ fn classify_inner(
     if triggers.is_empty() && eliminated_datatypes.is_empty() {
         return Ok(None);
     }
+    let fixed = base.len();
+    if !closed_unions(rows, &mut triggers, &mut base, &mut made, &s)? {
+        return Ok(None);
+    }
+    let refined_unions = base.len() != fixed;
     for v in [&mut individuals, &mut mentioned] {
         sort(v, limits)?;
         v.dedup();
@@ -3891,7 +4122,7 @@ fn classify_inner(
             let mut held: Vec<&K> = Vec::with_capacity(base.len() + lower.len());
             held.extend(base.iter().copied());
             held.extend(lower.iter());
-            let Some(plain) = split::plain(
+            let Some(mut plain) = split::plain(
                 &slots,
                 &heads,
                 &held,
@@ -3906,6 +4137,11 @@ fn classify_inner(
             else {
                 return Ok(None);
             };
+            if refined_unions
+                && !plain.isolate_results(&held, triggers, low_rows.top as usize, &s)?
+            {
+                return Ok(None);
+            }
             // a guarded union takes a disjunct by an order that each bound moves
             let orders = if split::covers(&heads) {
                 split::COVERS
@@ -4466,6 +4702,71 @@ fn classify_inner(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                // First shrink the open roots before constructing their
+                // alternative probes. Each open root can otherwise require
+                // a second family of marked existential witnesses.
+                // A single preference for all open targets can hide opposing
+                // choices. After moving a union out of an existential, try
+                // avoiding the most frequent remaining target at both depths.
+                // Keep every pass subject to the normal split certificate.
+                if refined_unions && !stalled_split && !closed(cap) {
+                    let mut scratch = Held::new(&meter);
+                    let mut mask = Vec::new();
+                    scratch.reserve_vec(&mut mask, words, &s)?;
+                    mask.resize(words, 0u64);
+                    let mut tried = FxHashMap::<u32, ()>::default();
+                    for _ in 0..AVOIDING {
+                        if closed(cap) {
+                            break;
+                        }
+                        let mut held = Held::new(&meter);
+                        let mut counts = FxHashMap::<u32, usize>::default();
+                        let mut best = None;
+                        for (x, extra) in cap.extras.iter().enumerate() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if x == low_rows.bottom as usize || low_tax.node(x).classes.is_empty() {
+                                continue;
+                            }
+                            let Some(extra) = extra else {
+                                continue;
+                            };
+                            for &id in extra {
+                                if !s.spend_with_poll_interval(1, 32)? {
+                                    return Ok(None);
+                                }
+                                if tried.contains_key(&id) {
+                                    continue;
+                                }
+                                let n = held.map_entry(&mut counts, id, &s)?;
+                                *n += 1;
+                                best = best.max(Some((*n, std::cmp::Reverse(id))));
+                            }
+                        }
+                        drop((counts, held));
+                        let Some((_, std::cmp::Reverse(target))) = best else {
+                            break;
+                        };
+                        scratch.map_entry(&mut tried, target, &s)?;
+                        mask[target as usize / 64] = 1u64 << (target % 64);
+                        let result = run_split(
+                            best_pick,
+                            best_pick,
+                            Some(&mask),
+                            Some(&mask),
+                            None,
+                            None,
+                            cap,
+                            runs,
+                        )?;
+                        mask[target as usize / 64] = 0;
+                        if matches!(result, SplitRun::Stop) {
+                            stalled_split = true;
+                            break;
                         }
                     }
                 }

@@ -696,6 +696,7 @@ pub(super) struct Plain<'a> {
     quiet: Vec<bool>,
     /// whether the classes of a node have a probe
     probed: Vec<bool>,
+    passive: Vec<bool>,
     /// for each pair of slots, whether a later witness of the first takes the part of
     /// the same number in the second
     aligned: Vec<bool>,
@@ -712,6 +713,68 @@ pub(super) struct Plain<'a> {
 }
 
 impl Plain<'_> {
+    /// A result name T in C ⊑ T or ∃R.T ⊑ U never supplies a witness.
+    /// Mark its root through a probe. Putting a guard directly on T can
+    /// force a second, conflicting choice on elements that already satisfy
+    /// a union. Neither children nor individuals may inherit marks from T.
+    pub(super) fn isolate_results(
+        &mut self,
+        held: &[&K],
+        triggers: &[&K],
+        top: usize,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        s.reserve(&mut self.passive, self.tax.nodes().len())?;
+        for (i, node) in self.tax.nodes().iter().enumerate() {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(false);
+            }
+            self.passive.push(
+                i != top
+                    && i != self.bottom
+                    && node.classes.len() == 1
+                    && !guarded::ours(node.classes[0].as_str()),
+            );
+        }
+        for &ax in held.iter().chain(triggers) {
+            if !s.spend_with_poll_interval(1, 32)? {
+                return Ok(false);
+            }
+            let mut active = |a: &Class| {
+                if let Some(i) = self.tax.node_of(a) {
+                    self.passive[i] = false;
+                }
+            };
+            match ax {
+                K::Declaration(_) => {}
+                K::SubClassOf(C::Class(a), C::Class(_)) => active(a),
+                K::SubClassOf(C::ObjectSomeValuesFrom(_, f), C::Class(_))
+                    if matches!(f.as_ref(), C::Class(_)) => {}
+                _ => {
+                    let result = visit_axiom_entities(ax, &mut |e| {
+                        if !s.spend_with_poll_interval(1, 32).map_err(Some)? {
+                            return Err(None);
+                        }
+                        if let EntityRef::Class(a) = e {
+                            active(a);
+                        }
+                        Ok(())
+                    });
+                    match result {
+                        Err(Some(e)) => return Err(e),
+                        Err(None) => return Ok(false),
+                        Ok(()) => {}
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn passive(&self, x: usize) -> bool {
+        self.passive.get(x).copied().unwrap_or(false)
+    }
+
     /// The node of a class that the lower bound leaves satisfiable.
     fn node(&self, k: &Class) -> Option<usize> {
         self.tax.node_of(k).filter(|&n| n != self.bottom)
@@ -3837,6 +3900,7 @@ pub(super) fn plain<'a>(
         }
     }
     Ok(Some(Plain {
+        passive: Vec::new(),
         tax,
         bottom,
         above,
@@ -4346,6 +4410,7 @@ pub(super) fn marked<'a>(
         .enumerate()
         .map(|(x, node)| {
             x != plain.bottom
+                && !plain.passive(x)
                 && node
                     .classes
                     .iter()
@@ -4364,6 +4429,18 @@ pub(super) fn marked<'a>(
     };
     for (x, node) in plain.tax.nodes().iter().enumerate() {
         if x == plain.bottom {
+            continue;
+        }
+        if !s.spend_with_poll_interval(1, 32)? {
+            return Ok(None);
+        }
+        if plain.passive(x) {
+            let k = &node.classes[0];
+            let root = probe(k);
+            below(&mut owned, root.clone(), C::Class(k.clone()), s)?;
+            for mark in plain.all() {
+                below(&mut owned, root.clone(), mark, s)?;
+            }
             continue;
         }
         marks.clear();
@@ -4463,6 +4540,14 @@ pub(super) fn marked<'a>(
             }
             if open_anc {
                 let fp = fill_probe(class);
+                if !fill_marks.is_empty() {
+                    below(
+                        &mut owned,
+                        and(std::iter::once(this.clone()).chain(fill_marks.iter().cloned())),
+                        fp.clone(),
+                        s,
+                    )?;
+                }
                 below(&mut owned, fp.clone(), this.clone(), s)?;
                 for mark in &fill_marks {
                     below(&mut owned, fp.clone(), mark.clone(), s)?;
@@ -4478,6 +4563,17 @@ pub(super) fn marked<'a>(
                 }
             } else if plain.probed[x] {
                 let probe = probe(class);
+                // A marked witness of this class already satisfies every
+                // requirement of its probe. Let the upper bound name that
+                // intersection so recursive successors can share it.
+                if !marks.is_empty() {
+                    below(
+                        &mut owned,
+                        and(std::iter::once(this.clone()).chain(marks.iter().cloned())),
+                        probe.clone(),
+                        s,
+                    )?;
+                }
                 below(&mut owned, probe.clone(), this, s)?;
                 for mark in &marks {
                     below(&mut owned, probe.clone(), mark.clone(), s)?;
@@ -4805,6 +4901,89 @@ fn guarded_union_admission_stops_before_publishing() {
 mod leaf_tests {
     use super::super::tests::{class, classify, ontology};
     use super::*;
+
+    #[test]
+    fn result_probes_keep_guards_off_nested_targets_and_mark_their_children() {
+        let axioms = ontology(
+            "SubClassOf(:P ObjectSomeValuesFrom(:r :A))
+             SubClassOf(ObjectSomeValuesFrom(:r :A) :T)
+             SubClassOf(ObjectSomeValuesFrom(:s :T) :U)
+             SubClassOf(:D :T)
+             SubClassOf(:W ObjectSomeValuesFrom(:s :D))
+             SubClassOf(:Z :Active)
+             SubClassOf(:Active :U)",
+        );
+        let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let limits = Limits::default();
+        let meter = Meter::new(None);
+        let s = Scratch {
+            meter: &meter,
+            limits: &limits,
+            work: Cell::new(0),
+        };
+        let tax = classify(&refs, &limits).0.taxonomy;
+        let rows = closure(&tax, false, &s).unwrap().unwrap();
+        let slots = slots(&refs, &s).unwrap().unwrap();
+        let plan = || {
+            plain(
+                &slots,
+                &[],
+                &refs,
+                refs.len(),
+                &[],
+                &tax,
+                &rows,
+                &[],
+                &[],
+                &s,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut p = plan();
+        assert!(
+            p.isolate_results(&refs, &[], rows.top as usize, &s)
+                .unwrap()
+        );
+        for name in ["T", "U", "A", "P", "Active", "D", "W", "Z"] {
+            assert_eq!(
+                p.passive(tax.node_of(&class(name)).unwrap()),
+                matches!(name, "T" | "U"),
+                "{name}"
+            );
+        }
+        let output = marked(&refs, &[], &slots, &p, None, &[], &[], &[], &s)
+            .unwrap()
+            .unwrap();
+        let t = C::Class(class("T"));
+        assert!(
+            output
+                .owned
+                .contains(&K::SubClassOf(probe(&class("T")), t.clone()))
+        );
+        assert!(!output.owned.contains(&K::SubClassOf(t, made())));
+        let cancel = Limits {
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let gate = |_: usize| false;
+        let refused = Meter::new(Some(&gate));
+        let check = |meter, limits, start| {
+            let scratch = Scratch {
+                meter,
+                limits,
+                work: Cell::new(start),
+            };
+            plan().isolate_results(&refs, &[], rows.top as usize, &scratch)
+        };
+        assert!(matches!(
+            check(&refused, &limits, 0),
+            Err(Error::Memory { .. })
+        ));
+        assert_eq!(refused.live(), 0);
+        assert!(matches!(check(&meter, &cancel, 31), Err(Error::Cancelled)));
+        assert!(!check(&meter, &limits, ROW_WORK).unwrap());
+    }
 
     #[test]
     fn leaf_cover_admits_operands_before_cloning_heads_and_spans() {
