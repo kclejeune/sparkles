@@ -3759,16 +3759,24 @@ impl Sink for WorldSink<'_> {
         self.grew();
     }
 
-    fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
-        out.clear();
+    fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
         if (e as usize) < self.ctx_len {
-            flatten(ix, e, out);
+            None
         } else if let Some(d) = self.dynamic
             && d.holds(e)
         {
-            out.extend_from_slice(d.core(e));
+            Some(d.core(e))
         } else {
-            out.extend_from_slice(self.table.core(e));
+            Some(self.table.core(e))
+        }
+    }
+
+    fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+        out.clear();
+        if let Some(core) = self.borrowed_core(e) {
+            out.extend_from_slice(core);
+        } else {
+            flatten(ix, e, out);
         }
     }
 

@@ -89,7 +89,7 @@ const AVOIDING: usize = 8;
 /// The most lower bounds refined by the common superclasses of an earlier one.
 const ROUNDS: usize = 4;
 /// The most nodes of one axiom's expressions that a rewrite visits.
-const EXPR_NODES: usize = 4096;
+const EXPR_NODES: usize = 32_768;
 /// The most entries of the rows that the closures and comparisons of one call read.
 const ROW_WORK: usize = 1 << 29;
 
@@ -854,6 +854,20 @@ impl<'m> Held<'m> {
         s.grow(bytes)?;
         self.bytes = self.bytes.saturating_add(bytes);
         Ok(())
+    }
+
+    fn map_entry<'a, K: Eq + std::hash::Hash, V: Default>(
+        &mut self,
+        map: &'a mut FxHashMap<K, V>,
+        key: K,
+        s: &Scratch<'_>,
+    ) -> Result<&'a mut V, Error> {
+        let before = self.meter.mark();
+        let entry = s.hash_map_entry(map, key);
+        self.bytes = self
+            .bytes
+            .saturating_add(self.meter.mark().saturating_sub(before));
+        entry
     }
 
     fn push_vec<T>(&mut self, v: &mut Vec<T>, x: T, s: &Scratch<'_>) -> Result<(), Error> {
@@ -2423,6 +2437,710 @@ pub(super) struct Effort {
     pub(super) tableau: usize,
 }
 
+struct HeldVec<'m, T> {
+    meter: &'m Meter<'m>,
+    vec: Vec<T>,
+    bytes: usize,
+}
+impl<'m, T> HeldVec<'m, T> {
+    fn new(meter: &'m Meter<'m>, vec: Vec<T>) -> Self {
+        let bytes = vec_bytes(&vec);
+        HeldVec { meter, vec, bytes }
+    }
+    fn into_vec(mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.vec)
+    }
+}
+impl<T> Drop for HeldVec<'_, T> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.meter.free(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+impl<T> std::ops::Deref for HeldVec<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.vec
+    }
+}
+
+impl Scratch<'_> {
+    /// Keep the same cadence across short axioms, nested loops and tableau scans.
+    fn scan_step(&self) -> Result<(), Error> {
+        let next = self.work.get().saturating_add(1);
+        self.work.set(next);
+        if next.is_multiple_of(32) {
+            poll(self.limits)?;
+        }
+        Ok(())
+    }
+
+    fn scan_any<T>(
+        &self,
+        xs: impl IntoIterator<Item = T>,
+        mut test: impl FnMut(T) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        for x in xs {
+            self.scan_step()?;
+            if test(x)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Visits nested class expressions without allocating an uncharged traversal stack.
+    fn expr_any<'a>(
+        &self,
+        root: &'a C,
+        mut test: impl FnMut(&'a C) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let mut held = Held::new(self.meter);
+        let mut stack = Vec::new();
+        let mut current = Some(root);
+        while let Some(e) = current {
+            self.scan_step()?;
+            if test(e)? {
+                return Ok(true);
+            }
+            match e {
+                C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                    for c in cs {
+                        self.scan_step()?;
+                        held.push_vec(&mut stack, c, self)?;
+                    }
+                }
+                C::ObjectComplementOf(c)
+                | C::ObjectSomeValuesFrom(_, c)
+                | C::ObjectAllValuesFrom(_, c)
+                | C::ObjectMinCardinality(_, _, Some(c))
+                | C::ObjectMaxCardinality(_, _, Some(c))
+                | C::ObjectExactCardinality(_, _, Some(c)) => {
+                    current = Some(c);
+                    continue;
+                }
+                _ => {}
+            }
+            current = stack.pop();
+        }
+        Ok(false)
+    }
+}
+
+/// Maxima and exact bounds also need the successor of the bound for their negation.
+fn has_large_object_cardinality(triggers: &[&K], s: &Scratch<'_>) -> Result<bool, Error> {
+    let large = |root| {
+        s.expr_any(root, |e| {
+            Ok(match e {
+                C::ObjectMinCardinality(n, ..) => *n > tableau::LEAST,
+                C::ObjectMaxCardinality(n, ..) | C::ObjectExactCardinality(n, ..) => {
+                    *n >= tableau::LEAST
+                }
+                _ => false,
+            })
+        })
+    };
+    s.scan_any(triggers, |&ax| match ax {
+        K::SubClassOf(l, r) => Ok(large(l)? || large(r)?),
+        K::EquivalentClasses(cs) => s.scan_any(cs, large),
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => s.scan_any(cs.as_slice(), large),
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c)
+        | K::ClassAssertion(c, _) => large(c),
+        _ => Ok(false),
+    })
+}
+
+/// Prunes disconnected ABox assertions from a consistent bottom module `module` when
+/// deciding purely TBox subsumptions (`C ⊑ D`, `⊤ ⊑ D`).
+///
+/// Soundness: assumes `module` is a subset of a consistent ontology (`cap.count > 0`) and
+/// contains no `ObjectOneOf`, `HasKey`, `ReflexiveObjectProperty`, `owl:topObjectProperty`,
+/// or `owl:topDataProperty`. Let `keep_inds` be the ABox connected component of all
+/// individuals mentioned in `ObjectHasValue` inside `module`'s TBox, and `drop_abox` be
+/// all ABox assertions whose individuals lie outside `keep_inds`. We compute the
+/// bottom-locality closure `(active_classes, active_props, active_dprops)` of `drop_abox`
+/// against `module`'s TBox; if no triggered TBox axiom mentions any individual
+/// (`ObjectHasValue` / `ObjectOneOf`), then every non-triggered TBox axiom is bottom-local
+/// to `active_*`, so a model `I1` of `module \ drop_abox` and a bottom-restricted model
+/// `I2'` of `module` combine by disjoint union `I1 ⊎ I2'` into a model of all of `module`
+/// preserving every TBox counterexample `e ∈ (C ⊓ ¬D)^I1`.
+///
+/// Returns `Ok(Some(pruned))` when at least one ABox assertion was soundly removed, or
+/// `Ok(None)` when no pruning applies.
+fn prune_disconnected_abox<'a, 'm>(
+    module: &[&'a K],
+    s: &Scratch<'m>,
+) -> Result<Option<HeldVec<'m, &'a K>>, Error> {
+    let mark = s.meter.mark();
+    let result = prune_disconnected_abox_inner(module, s);
+    let retained = result
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map_or(0, vec_bytes);
+    s.meter.settle(mark, 0, retained);
+    result.map(|out| out.map(|v| HeldVec::new(s.meter, v)))
+}
+
+fn prune_disconnected_abox_inner<'a>(
+    module: &[&'a K],
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<&'a K>>, Error> {
+    use crate::vocab::{OWL_NOTHING, OWL_THING, OWL_TOP_DATA_PROPERTY, OWL_TOP_OBJECT_PROPERTY};
+
+    let is_top_op = |p: &ObjectPropertyExpression| p.named().as_str() == OWL_TOP_OBJECT_PROPERTY;
+    let is_top_dp = |p: &DataProperty| p.as_str() == OWL_TOP_DATA_PROPERTY;
+    let mut keep_inds = FxHashSet::default();
+    let mut bfs = Vec::new();
+    let mut adj: FxHashMap<&'a Individual, Vec<&'a Individual>> = FxHashMap::default();
+    let mut abox_idxs = Vec::new();
+    let mut tbox_idxs = Vec::new();
+
+    let connect = |adj: &mut FxHashMap<&'a Individual, Vec<&'a Individual>>, a, b| {
+        s.push(s.hash_map_entry(adj, a)?, b)?;
+        s.push(s.hash_map_entry(adj, b)?, a)
+    };
+    // A value restriction in an assertion connects its subject to the target even
+    // under other constructors. In the terminology its target seeds the traversal.
+    let mut unsafe_expr =
+        |root: &'a C,
+         subject: Option<&'a Individual>,
+         adj: &mut FxHashMap<&'a Individual, Vec<&'a Individual>>| {
+            s.expr_any(root, |e| {
+                Ok(match e {
+                    C::ObjectOneOf(_) => true,
+                    C::ObjectHasValue(p, ind) => {
+                        if let Some(a) = subject {
+                            connect(adj, a, ind)?;
+                        } else if s.hash_set_insert(&mut keep_inds, ind)? {
+                            s.push(&mut bfs, ind)?;
+                        }
+                        is_top_op(p)
+                    }
+                    C::ObjectSomeValuesFrom(p, _)
+                    | C::ObjectAllValuesFrom(p, _)
+                    | C::ObjectMinCardinality(_, p, _)
+                    | C::ObjectMaxCardinality(_, p, _)
+                    | C::ObjectExactCardinality(_, p, _)
+                    | C::ObjectHasSelf(p) => is_top_op(p),
+                    C::DataSomeValuesFrom(dps, _) | C::DataAllValuesFrom(dps, _) => {
+                        s.scan_any(dps, |p| Ok(is_top_dp(p)))?
+                    }
+                    C::DataHasValue(dp, _)
+                    | C::DataMinCardinality(_, dp, _)
+                    | C::DataMaxCardinality(_, dp, _)
+                    | C::DataExactCardinality(_, dp, _) => is_top_dp(dp),
+                    _ => false,
+                })
+            })
+        };
+
+    for (idx, &ax) in module.iter().enumerate() {
+        s.scan_step()?;
+        match ax {
+            K::ClassAssertion(c, subject) => {
+                if unsafe_expr(c, Some(subject), &mut adj)? {
+                    return Ok(None);
+                }
+                s.push(&mut abox_idxs, idx)?;
+            }
+            K::ObjectPropertyAssertion(p, a, b) | K::NegativeObjectPropertyAssertion(p, a, b) => {
+                if is_top_op(p) {
+                    return Ok(None);
+                }
+                connect(&mut adj, a, b)?;
+                s.push(&mut abox_idxs, idx)?;
+            }
+            K::DataPropertyAssertion(dp, _, _) | K::NegativeDataPropertyAssertion(dp, _, _) => {
+                if is_top_dp(dp) {
+                    return Ok(None);
+                }
+                s.push(&mut abox_idxs, idx)?;
+            }
+            K::SameIndividual(inds) => {
+                let mut it = inds.iter();
+                if let Some(first) = it.next() {
+                    for other in it {
+                        s.scan_step()?;
+                        connect(&mut adj, first, other)?;
+                    }
+                }
+                s.push(&mut abox_idxs, idx)?;
+            }
+            K::DifferentIndividuals(inds) => {
+                let mut it = inds.iter();
+                if let Some(first) = it.next() {
+                    for other in it {
+                        s.scan_step()?;
+                        connect(&mut adj, first, other)?;
+                    }
+                }
+                s.push(&mut abox_idxs, idx)?;
+            }
+            K::SubClassOf(l, r) => {
+                if unsafe_expr(l, None, &mut adj)? || unsafe_expr(r, None, &mut adj)? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::EquivalentClasses(cs) => {
+                for c in cs {
+                    if unsafe_expr(c, None, &mut adj)? {
+                        return Ok(None);
+                    }
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DisjointClasses(cs) => {
+                for c in cs.as_slice() {
+                    if unsafe_expr(c, None, &mut adj)? {
+                        return Ok(None);
+                    }
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+                if is_top_op(p) || unsafe_expr(c, None, &mut adj)? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::SubObjectPropertyOf(sub, sup) => {
+                if is_top_op(sup) {
+                    return Ok(None);
+                }
+                match sub {
+                    SubObjectPropertyExpression::Expression(p) => {
+                        if is_top_op(p) {
+                            return Ok(None);
+                        }
+                    }
+                    SubObjectPropertyExpression::Chain(ch) => {
+                        if s.scan_any(ch, |p| Ok(is_top_op(p)))? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::EquivalentObjectProperties(ps) => {
+                if s.scan_any(ps, |p| Ok(is_top_op(p)))? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DisjointObjectProperties(ps) => {
+                if s.scan_any(ps, |p| Ok(is_top_op(p)))? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::InverseObjectProperties(a, b) => {
+                if is_top_op(a) || is_top_op(b) {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::FunctionalObjectProperty(p)
+            | K::InverseFunctionalObjectProperty(p)
+            | K::SymmetricObjectProperty(p)
+            | K::AsymmetricObjectProperty(p)
+            | K::TransitiveObjectProperty(p)
+            | K::IrreflexiveObjectProperty(p) => {
+                if is_top_op(p) {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DataPropertyDomain(dp, c) => {
+                if is_top_dp(dp) || unsafe_expr(c, None, &mut adj)? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DataPropertyRange(dp, _) | K::FunctionalDataProperty(dp) => {
+                if is_top_dp(dp) {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::SubDataPropertyOf(a, b) => {
+                if is_top_dp(a) || is_top_dp(b) {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::EquivalentDataProperties(ds) => {
+                if s.scan_any(ds, |p| Ok(is_top_dp(p)))? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DisjointDataProperties(ds) => {
+                if s.scan_any(ds, |p| Ok(is_top_dp(p)))? {
+                    return Ok(None);
+                }
+                s.push(&mut tbox_idxs, idx)?;
+            }
+            K::DatatypeDefinition(..) | K::Declaration(_) => {}
+            K::ReflexiveObjectProperty(_) | K::DisjointUnion(..) | K::HasKey(..) => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+
+    if abox_idxs.is_empty() {
+        return Ok(None);
+    }
+
+    // Follow every assertion edge from the individuals named by the terminology.
+    while let Some(u) = bfs.pop() {
+        s.scan_step()?;
+        if let Some(nbrs) = adj.get(u) {
+            for &v in nbrs {
+                s.scan_step()?;
+                if s.hash_set_insert(&mut keep_inds, v)? {
+                    s.push(&mut bfs, v)?;
+                }
+            }
+        }
+    }
+
+    // Partition ABox axioms into kept vs candidate-drop.
+    s.grow(module.len())?;
+    let mut drop_mask = vec![false; module.len()];
+    let mut drop_count = 0usize;
+    let mut active_classes: FxHashSet<&'a str> = FxHashSet::default();
+    let mut active_props: FxHashSet<&'a str> = FxHashSet::default();
+    let mut active_dprops: FxHashSet<&'a str> = FxHashSet::default();
+
+    let add_expr_syms = |root: &'a C,
+                         ac: &mut FxHashSet<&'a str>,
+                         ap: &mut FxHashSet<&'a str>,
+                         ad: &mut FxHashSet<&'a str>| {
+        let rejected = s.expr_any(root, |e| {
+            match e {
+                C::Class(c) => {
+                    let iri = c.as_str();
+                    if iri != OWL_THING && iri != OWL_NOTHING {
+                        s.hash_set_insert(ac, iri)?;
+                    }
+                }
+                C::ObjectOneOf(_) | C::ObjectHasValue(..) => return Ok(true),
+                C::ObjectSomeValuesFrom(p, _)
+                | C::ObjectAllValuesFrom(p, _)
+                | C::ObjectMinCardinality(_, p, _)
+                | C::ObjectMaxCardinality(_, p, _)
+                | C::ObjectExactCardinality(_, p, _)
+                | C::ObjectHasSelf(p) => {
+                    s.hash_set_insert(ap, p.named().as_str())?;
+                }
+                C::DataSomeValuesFrom(dps, _) | C::DataAllValuesFrom(dps, _) => {
+                    for dp in dps {
+                        s.scan_step()?;
+                        s.hash_set_insert(ad, dp.as_str())?;
+                    }
+                }
+                C::DataHasValue(dp, _)
+                | C::DataMinCardinality(_, dp, _)
+                | C::DataMaxCardinality(_, dp, _)
+                | C::DataExactCardinality(_, dp, _) => {
+                    s.hash_set_insert(ad, dp.as_str())?;
+                }
+                _ => {}
+            }
+            Ok(false)
+        })?;
+        Ok::<_, Error>(!rejected)
+    };
+
+    for &idx in &abox_idxs {
+        s.scan_step()?;
+        let ax = module[idx];
+        let touches_keep = match ax {
+            K::ClassAssertion(_, a)
+            | K::DataPropertyAssertion(_, a, _)
+            | K::NegativeDataPropertyAssertion(_, a, _) => keep_inds.contains(a),
+            K::ObjectPropertyAssertion(_, a, b) | K::NegativeObjectPropertyAssertion(_, a, b) => {
+                keep_inds.contains(a) || keep_inds.contains(b)
+            }
+            // All members are connected to the first by construction.
+            K::SameIndividual(inds) => inds.iter().next().is_some_and(|i| keep_inds.contains(i)),
+            K::DifferentIndividuals(inds) => {
+                inds.iter().next().is_some_and(|i| keep_inds.contains(i))
+            }
+            _ => true,
+        };
+        if touches_keep {
+            continue;
+        }
+        match ax {
+            K::ClassAssertion(c, _) => {
+                if !add_expr_syms(
+                    c,
+                    &mut active_classes,
+                    &mut active_props,
+                    &mut active_dprops,
+                )? {
+                    return Ok(None);
+                }
+            }
+            K::ObjectPropertyAssertion(p, _, _) | K::NegativeObjectPropertyAssertion(p, _, _) => {
+                s.hash_set_insert(&mut active_props, p.named().as_str())?;
+            }
+            K::DataPropertyAssertion(dp, _, _) | K::NegativeDataPropertyAssertion(dp, _, _) => {
+                s.hash_set_insert(&mut active_dprops, dp.as_str())?;
+            }
+            K::SameIndividual(_) | K::DifferentIndividuals(_) => {}
+            _ => continue,
+        }
+        drop_mask[idx] = true;
+        drop_count += 1;
+    }
+
+    if drop_count == 0 {
+        return Ok(None);
+    }
+
+    // Bottom-locality emptiness test under setting all symbols outside `active_*` to `∅`.
+    fn expr_is_bot_empty(
+        e: &C,
+        ac: &FxHashSet<&str>,
+        ap: &FxHashSet<&str>,
+        ad: &FxHashSet<&str>,
+        s: &Scratch<'_>,
+    ) -> Result<bool, Error> {
+        s.scan_step()?;
+        Ok(match e {
+            C::Class(c) => {
+                let s = c.as_str();
+                s == OWL_NOTHING || (s != OWL_THING && !ac.contains(s))
+            }
+            C::ObjectIntersectionOf(cs) => {
+                s.scan_any(cs, |c| expr_is_bot_empty(c, ac, ap, ad, s))?
+            }
+            C::ObjectUnionOf(cs) => {
+                !s.scan_any(cs, |c| Ok(!expr_is_bot_empty(c, ac, ap, ad, s)?))?
+            }
+            C::ObjectSomeValuesFrom(p, f) => {
+                !ap.contains(p.named().as_str()) || expr_is_bot_empty(f, ac, ap, ad, s)?
+            }
+            C::ObjectMinCardinality(n, p, f) | C::ObjectExactCardinality(n, p, f) if *n > 0 => {
+                !ap.contains(p.named().as_str())
+                    || match f {
+                        Some(f) => expr_is_bot_empty(f, ac, ap, ad, s)?,
+                        None => false,
+                    }
+            }
+            C::ObjectHasSelf(p) | C::ObjectHasValue(p, _) => !ap.contains(p.named().as_str()),
+            C::DataSomeValuesFrom(dps, _) => s.scan_any(dps, |dp| Ok(!ad.contains(dp.as_str())))?,
+            C::DataHasValue(dp, _) => !ad.contains(dp.as_str()),
+            C::DataMinCardinality(n, dp, _) | C::DataExactCardinality(n, dp, _) if *n > 0 => {
+                !ad.contains(dp.as_str())
+            }
+            _ => false,
+        })
+    }
+
+    // Fixpoint: trigger every TBox axiom not bottom-local to `active_*`; bail if any
+    // triggered axiom mentions a nominal (`ObjectHasValue` / `ObjectOneOf`).
+    s.grow(tbox_idxs.len())?;
+    let mut triggered = vec![false; tbox_idxs.len()];
+    loop {
+        let mut changed = false;
+        for (ti, &idx) in tbox_idxs.iter().enumerate() {
+            s.scan_step()?;
+            if triggered[ti] {
+                continue;
+            }
+            let ax = module[idx];
+            match ax {
+                K::SubClassOf(l, r) => {
+                    if expr_is_bot_empty(l, &active_classes, &active_props, &active_dprops, s)? {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    if !add_expr_syms(
+                        l,
+                        &mut active_classes,
+                        &mut active_props,
+                        &mut active_dprops,
+                    )? || !add_expr_syms(
+                        r,
+                        &mut active_classes,
+                        &mut active_props,
+                        &mut active_dprops,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+                K::EquivalentClasses(cs) => {
+                    if !s.scan_any(cs, |c| {
+                        Ok(!expr_is_bot_empty(
+                            c,
+                            &active_classes,
+                            &active_props,
+                            &active_dprops,
+                            s,
+                        )?)
+                    })? {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    for c in cs {
+                        if !add_expr_syms(
+                            c,
+                            &mut active_classes,
+                            &mut active_props,
+                            &mut active_dprops,
+                        )? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                K::DisjointClasses(cs) => {
+                    let mut non_empty = 0;
+                    for c in cs.as_slice() {
+                        if !expr_is_bot_empty(c, &active_classes, &active_props, &active_dprops, s)?
+                        {
+                            non_empty += 1;
+                            if non_empty > 1 {
+                                break;
+                            }
+                        }
+                    }
+                    if non_empty <= 1 {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    for c in cs.as_slice() {
+                        if !add_expr_syms(
+                            c,
+                            &mut active_classes,
+                            &mut active_props,
+                            &mut active_dprops,
+                        )? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+                    if !active_props.contains(p.named().as_str()) {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    if !add_expr_syms(
+                        c,
+                        &mut active_classes,
+                        &mut active_props,
+                        &mut active_dprops,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+                K::SubObjectPropertyOf(sub, sup) => {
+                    let fire = match sub {
+                        SubObjectPropertyExpression::Expression(p) => {
+                            active_props.contains(p.named().as_str())
+                        }
+                        SubObjectPropertyExpression::Chain(ch) => {
+                            !s.scan_any(ch, |p| Ok(!active_props.contains(p.named().as_str())))?
+                        }
+                    };
+                    if !fire {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    s.hash_set_insert(&mut active_props, sup.named().as_str())?;
+                }
+                K::EquivalentObjectProperties(ps) => {
+                    if !s.scan_any(ps, |p| Ok(active_props.contains(p.named().as_str())))? {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    for p in ps {
+                        s.scan_step()?;
+                        s.hash_set_insert(&mut active_props, p.named().as_str())?;
+                    }
+                }
+                K::InverseObjectProperties(a, b) => {
+                    let na = a.named().as_str();
+                    let nb = b.named().as_str();
+                    if !active_props.contains(na) && !active_props.contains(nb) {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    s.hash_set_insert(&mut active_props, na)?;
+                    s.hash_set_insert(&mut active_props, nb)?;
+                }
+                K::DataPropertyDomain(dp, c) => {
+                    if !active_dprops.contains(dp.as_str()) {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    if !add_expr_syms(
+                        c,
+                        &mut active_classes,
+                        &mut active_props,
+                        &mut active_dprops,
+                    )? {
+                        return Ok(None);
+                    }
+                }
+                K::SubDataPropertyOf(a, b) => {
+                    if !active_dprops.contains(a.as_str()) {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    s.hash_set_insert(&mut active_dprops, b.as_str())?;
+                }
+                K::EquivalentDataProperties(ds) => {
+                    if !s.scan_any(ds, |d| Ok(active_dprops.contains(d.as_str())))? {
+                        continue;
+                    }
+                    triggered[ti] = true;
+                    changed = true;
+                    for d in ds {
+                        s.scan_step()?;
+                        s.hash_set_insert(&mut active_dprops, d.as_str())?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    s.reserve(&mut out, module.len() - drop_count)?;
+    for (idx, &ax) in module.iter().enumerate() {
+        s.scan_step()?;
+        if !drop_mask[idx] {
+            out.push(ax);
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Classifies `rows` in full from Horn bounds, or declines. `held` is the answer of the
 /// fallback, which stays live beside the call, and `fallback_consistent` is its verdict.
 /// On an answer the saturation holds the state of the last lower bound's run, as it
@@ -3718,8 +4436,8 @@ fn classify_inner(
                                         rot_no_shrink += 1;
                                         let ow = cap.open_work(&low_tax, &low_rows);
                                         if rot >= 2
-                                            && ow.0 == 0
-                                            && (rot_no_shrink >= 2 || ow.2 <= 100)
+                                            && ((ow.0 == 0 && (rot_no_shrink >= 2 || ow.2 <= 100))
+                                                || (rot_no_shrink >= 2 && ow.2 <= 100))
                                         {
                                             break;
                                         }
@@ -4029,9 +4747,11 @@ fn classify_inner(
                     }
                 }
             }
-            // Remaining unshunned picks only when unsat-in-all classes remain.
+            // Remaining unshunned picks only when unsat-in-all classes remain and earlier
+            // cover picks have not already plateaued on `unsat`.
             let mut extra_no_shrink = 0usize;
             while !stalled_split
+                && unsat_no_shrink == 0
                 && pick < picks
                 && !closed(cap)
                 && (cap.count == 0 || cap.open_work(&low_tax, &low_rows).0 > 0)
@@ -4841,8 +5561,7 @@ fn classify_inner(
                 drop(seen_guard);
                 Ok(Some(()))
             };
-            let rr = round(cap, runs);
-            match rr {
+            match round(cap, runs) {
                 // a refusal of memory ends the round and keeps the bounds it made
                 Ok(_) | Err(Error::Memory { .. }) => {}
                 Err(e) => return Err(e),
@@ -4955,29 +5674,6 @@ fn classify_inner(
         // subsumption `x ⊑ d` for classes `x` satisfiable in at least one upper bound,
         // and preserves unsatisfiability `u ⊑ ⊥` for any `unsat_in_all` class `u`.
         // A full `⊥`-module preserves every subsumption unconditionally when small.
-        struct HeldVec<'m, T> {
-            meter: &'m Meter<'m>,
-            vec: Vec<T>,
-            bytes: usize,
-        }
-        impl<'m, T> HeldVec<'m, T> {
-            fn new(meter: &'m Meter<'m>, vec: Vec<T>) -> Self {
-                let bytes = vec_bytes(&vec);
-                HeldVec { meter, vec, bytes }
-            }
-            fn into_vec(mut self) -> Vec<T> {
-                self.bytes = 0;
-                std::mem::take(&mut self.vec)
-            }
-        }
-        impl<T> Drop for HeldVec<'_, T> {
-            fn drop(&mut self) {
-                if self.bytes > 0 {
-                    self.meter.free(self.bytes);
-                    self.bytes = 0;
-                }
-            }
-        }
         const FULL_MODULE_CAP: usize = 3500;
         let mut unsat_open: Vec<&Class> = Vec::new();
         let mut star_mode = false;
@@ -5308,8 +6004,16 @@ fn classify_inner(
             work: Cell::new(0),
         };
         let res = (|| -> Result<Option<Rows>, Error> {
+            // Keep the wider module budget for ordinary batches. Counted probes
+            // share a tableau work bound and need smaller multi-seed modules.
+            let max_batch_module =
+                if skip_plain_uppers || has_large_object_cardinality(&triggers, &s)? {
+                    4_096
+                } else {
+                    max_batch_module
+                };
             const SINGLETON_MODULE_CAP: usize = 65_536;
-            const UNSAT_BATCH_SIZE: usize = 32;
+            const UNSAT_BATCH_SIZE: usize = 16;
             const BACKUP_BATCH_SIZE: usize = 16;
             const QUERY_BATCH_OBLS: usize = 64;
             const QUERY_BATCH_SEEDS: usize = 64;
@@ -5396,7 +6100,10 @@ fn classify_inner(
                 loc.free(&meter);
                 return Ok(None);
             }
-            // Phase 1a: settle `unsat_nodes` in top-down star-module batches.
+            // Phase 1a: settle `unsat_nodes` top-down. Try a pruned bottom module first so
+            // satisfiable classes settle both satisfiability and their full subsumption row
+            // in one pass without re-running in Phase 1b; fall back to star modules only if
+            // a singleton's bottom module exceeds the cap.
             let mut need_bottom_backup: Vec<u32> = Vec::new();
             let mut unsat_queue: Vec<Vec<u32>> = unsat_nodes
                 .chunks(UNSAT_BATCH_SIZE)
@@ -5409,6 +6116,10 @@ fn classify_inner(
                 if batch.is_empty() {
                     continue;
                 }
+                if shared_work == 0 && limits.dl_attempt_work.is_none() {
+                    loc.free(&meter);
+                    return Ok(None);
+                }
                 let seed_iris: Vec<&str> = batch
                     .iter()
                     .filter_map(|&x| low_tax.node(x as usize).classes.first().map(Class::as_str))
@@ -5420,7 +6131,8 @@ fn classify_inner(
                 };
                 let stopped = OnceCell::new();
                 let stop = || record_stop(limits, &stopped);
-                let extracted = match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                let mut is_bottom = true;
+                let extracted = match loc.bottom_module_iris(&seed_iris, cap_limit, &stop, &meter) {
                     Ok(m) => m,
                     Err(Stopped::Memory) => None,
                     Err(Stopped::Caller) => {
@@ -5428,34 +6140,63 @@ fn classify_inner(
                         return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
                     }
                 };
-                let Some(mut m) = extracted else {
-                    if batch.len() > 1 {
+                let extracted = match extracted {
+                    Some(m) => Some(m),
+                    None if batch.len() > 1 => {
                         let mid = batch.len() / 2;
                         let right = batch.split_off(mid);
                         unsat_queue.push(right);
                         unsat_queue.push(batch);
                         continue;
                     }
+                    None => {
+                        is_bottom = false;
+                        match loc.star_module_iris(&seed_iris, cap_limit, &stop, &meter) {
+                            Ok(m) => m,
+                            Err(Stopped::Memory) => None,
+                            Err(Stopped::Caller) => {
+                                loc.free(&meter);
+                                return Err(stopped.into_inner().unwrap_or(Error::Cancelled));
+                            }
+                        }
+                    }
+                };
+                let Some(mut m) = extracted else {
                     loc.free(&meter);
                     return Ok(None);
                 };
+                let pruned_mod = if is_bottom {
+                    match prune_disconnected_abox(&m.axioms, &s) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            m.free(&meter);
+                            loc.free(&meter);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mod_axioms: &[&K] = pruned_mod.as_deref().unwrap_or(&m.axioms);
                 let bq = tableau::BatchQueries {
                     top_candidates: &[],
                     class_pairs: &[],
                     unsat_nodes: &batch,
                     ind_pairs: &[],
-                    is_bottom_module: false,
+                    is_bottom_module: is_bottom,
                 };
                 let tab_res = if limits.dl_attempt_work.is_none() {
                     let slice_cap = if batch.len() > 1 {
                         PER_BATCH_WORK
+                            .max(batch.len().saturating_mul(1_500_000))
+                            .min(48_000_000)
                     } else {
                         PER_SINGLETON_WORK
                     };
                     let mut slice = shared_work.min(slice_cap);
                     let before_slice = slice;
                     let r = tableau::settle_batch(
-                        &m.axioms,
+                        mod_axioms,
                         &bq,
                         &low_tax,
                         &low_rows,
@@ -5478,18 +6219,47 @@ fn classify_inner(
                 };
                 if let Some(res) = tab_res {
                     total_tests += res.tests;
-                    total_settled += batch.len();
                     for u in res.proved_unsat {
                         mark_unsat_subtree(u, &kids, &mut proved_unsat);
                     }
-                    for u in res.sat_unsat_open {
-                        if !proved_unsat[u as usize] {
-                            s.push(&mut need_bottom_backup, u)?;
+                    if !is_bottom {
+                        for u in res.sat_unsat_open {
+                            if !proved_unsat[u as usize] {
+                                s.push(&mut need_bottom_backup, u)?;
+                            }
                         }
                     }
                     push_proved(&mut proved_all, res.proved)?;
-                    m.free(&meter);
-                    continue;
+                    if res.complete {
+                        total_settled += batch.len();
+                        m.free(&meter);
+                        continue;
+                    }
+                    let mut settled_unsat = res.settled_unsat;
+                    settled_unsat.sort_unstable();
+                    let before_len = batch.len();
+                    batch.retain(|x| {
+                        !proved_unsat[*x as usize] && settled_unsat.binary_search(x).is_err()
+                    });
+                    total_settled += before_len.saturating_sub(batch.len());
+                    if batch.is_empty() {
+                        m.free(&meter);
+                        continue;
+                    }
+                    if batch.len() < before_len {
+                        m.free(&meter);
+                        if batch.len() <= 8 {
+                            for x in batch.into_iter().rev() {
+                                unsat_queue.push(vec![x]);
+                            }
+                        } else {
+                            let mid = batch.len() / 2;
+                            let right = batch.split_off(mid);
+                            unsat_queue.push(right);
+                            unsat_queue.push(batch);
+                        }
+                        continue;
+                    }
                 }
                 if batch.len() > 1 {
                     m.free(&meter);
@@ -5499,12 +6269,12 @@ fn classify_inner(
                     unsat_queue.push(batch);
                     continue;
                 }
-                // Singleton fallback: Tier D on the star module.
+                // Singleton fallback: Tier D on the module.
                 let x = batch[0];
                 let c_cls = &low_tax.node(x as usize).classes[0];
-                let td = match component(session, &m.axioms, beside(&meter), false, true, runs)? {
+                let td = match component(session, mod_axioms, beside(&meter), false, true, runs)? {
                     Some(ans) => Some(ans),
-                    None => component(session, &m.axioms, beside(&meter), false, false, runs)?,
+                    None => component(session, mod_axioms, beside(&meter), false, false, runs)?,
                 };
                 m.free(&meter);
                 let Some((_, true, hierarchy, _)) = td else {
@@ -5519,6 +6289,9 @@ fn classify_inner(
                         &mut proved_all,
                         vec![K::SubClassOf(C::Class(c_cls.clone()), nothing())],
                     )?;
+                } else if is_bottom {
+                    let h_rows = Rows::from_taxonomy(&hierarchy, &meter, limits)?;
+                    push_proved(&mut proved_all, h_rows.axioms)?;
                 } else {
                     s.push(&mut need_bottom_backup, x)?;
                 }
@@ -5538,6 +6311,10 @@ fn classify_inner(
                 batch.retain(|&x| !proved_unsat[x as usize]);
                 if batch.is_empty() {
                     continue;
+                }
+                if shared_work == 0 && limits.dl_attempt_work.is_none() {
+                    loc.free(&meter);
+                    return Ok(None);
                 }
                 let seed_iris: Vec<&str> = batch
                     .iter()
@@ -5569,6 +6346,15 @@ fn classify_inner(
                     loc.free(&meter);
                     return Ok(None);
                 };
+                let pruned_backup = match prune_disconnected_abox(&m.axioms, &s) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        m.free(&meter);
+                        loc.free(&meter);
+                        return Err(e);
+                    }
+                };
+                let backup_axioms: &[&K] = pruned_backup.as_deref().unwrap_or(&m.axioms);
                 let bq = tableau::BatchQueries {
                     top_candidates: &[],
                     class_pairs: &[],
@@ -5579,13 +6365,15 @@ fn classify_inner(
                 let tab_res = if limits.dl_attempt_work.is_none() {
                     let slice_cap = if batch.len() > 1 {
                         PER_BATCH_WORK
+                            .max(batch.len().saturating_mul(1_500_000))
+                            .min(48_000_000)
                     } else {
                         PER_SINGLETON_WORK
                     };
                     let mut slice = shared_work.min(slice_cap);
                     let before_slice = slice;
                     let r = tableau::settle_batch(
-                        &m.axioms,
+                        backup_axioms,
                         &bq,
                         &low_tax,
                         &low_rows,
@@ -5612,8 +6400,34 @@ fn classify_inner(
                         mark_unsat_subtree(u, &kids, &mut proved_unsat);
                     }
                     push_proved(&mut proved_all, res.proved)?;
-                    m.free(&meter);
-                    continue;
+                    if res.complete {
+                        m.free(&meter);
+                        continue;
+                    }
+                    let mut settled_unsat = res.settled_unsat;
+                    settled_unsat.sort_unstable();
+                    let before_len = batch.len();
+                    batch.retain(|x| {
+                        !proved_unsat[*x as usize] && settled_unsat.binary_search(x).is_err()
+                    });
+                    if batch.is_empty() {
+                        m.free(&meter);
+                        continue;
+                    }
+                    if batch.len() < before_len {
+                        m.free(&meter);
+                        if batch.len() <= 8 {
+                            for x in batch.into_iter().rev() {
+                                backup_queue.push(vec![x]);
+                            }
+                        } else {
+                            let mid = batch.len() / 2;
+                            let right = batch.split_off(mid);
+                            backup_queue.push(right);
+                            backup_queue.push(batch);
+                        }
+                        continue;
+                    }
                 }
                 if batch.len() > 1 {
                     m.free(&meter);
@@ -6412,7 +7226,22 @@ fn classify_inner(
         let added = guard(2, true, &mut cap, &mut effort.runs)?
             || (!cap.broken && guard(1, true, &mut cap, &mut effort.runs)?)
             || (!cap.broken && guard(0, true, &mut cap, &mut effort.runs)?);
+        let has_counted_gap = skip_plain_uppers || has_large_object_cardinality(&triggers, &s)?;
         if !added || cap.broken {
+            if !cap.broken && cap.count > 0 && has_counted_gap && plain_roles {
+                let cur_work = cap.open_work(&low_tax, &low_rows);
+                if last_batched_work != Some(cur_work)
+                    && let Some(rows) = settle_batched(
+                        &cap,
+                        &mut effort.runs,
+                        &mut effort.settled,
+                        &mut effort.tableau,
+                    )?
+                {
+                    generators = rows;
+                    break;
+                }
+            }
             return Ok(None);
         }
         let after = cap.open(&low_tax, &low_rows, &s)?;
@@ -6420,6 +7249,20 @@ fn classify_inner(
         meter.free(vec_bytes(&after));
         drop(after);
         if !shrunk {
+            if cap.count > 0 && has_counted_gap && plain_roles {
+                let cur_work = cap.open_work(&low_tax, &low_rows);
+                if last_batched_work != Some(cur_work)
+                    && let Some(rows) = settle_batched(
+                        &cap,
+                        &mut effort.runs,
+                        &mut effort.settled,
+                        &mut effort.tableau,
+                    )?
+                {
+                    generators = rows;
+                    break;
+                }
+            }
             return Ok(None);
         }
     }

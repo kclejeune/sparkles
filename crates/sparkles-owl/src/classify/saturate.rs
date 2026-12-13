@@ -224,6 +224,57 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
         true
     }
 
+    pub(super) fn exact_bytes(&self) -> usize {
+        let size = std::mem::size_of::<T>();
+        self.list.capacity() * size
+            + self.set.as_ref().map_or(0, |s| {
+                super::dl_clause::hash_table_bytes(s.capacity(), size)
+            })
+    }
+
+    /// Pre-admit both allocations that an insertion into the dominance set
+    /// can move. The old allocations are still charged until insertion ends.
+    pub(super) fn insert_admitted<S: Sink>(&mut self, item: T, out: &mut S) -> bool {
+        let size = std::mem::size_of::<T>();
+        let growth = || {
+            let list = if self.list.len() == self.list.capacity() {
+                self.list
+                    .capacity()
+                    .checked_mul(2)?
+                    .max(4)
+                    .checked_mul(size)?
+            } else {
+                0
+            };
+            let set = match &self.set {
+                None if self.list.len() == SMALL => {
+                    super::dl_clause::checked_hash_table_bytes(2 * SMALL, size)?
+                }
+                Some(set) if set.len() == set.capacity() => {
+                    super::dl_clause::next_hash_table_bytes(set.capacity(), size)?
+                }
+                _ => 0,
+            };
+            list.checked_add(set)
+        };
+        let Some(peak) = growth() else {
+            out.speculative_overflow();
+            return false;
+        };
+        if peak == 0 {
+            self.insert(item);
+            return true;
+        }
+        if !out.admit_data(peak) {
+            return false;
+        }
+        let before = self.exact_bytes();
+        self.insert(item);
+        let kept = self.exact_bytes() - before;
+        out.release_data(peak - kept);
+        true
+    }
+
     // always inlined, since the delivery of each conclusion asks it and an outlined call
     // cost 4% of the instructions of ore_ont_8737 (item 710's lane)
     #[inline(always)]
@@ -1725,6 +1776,31 @@ pub(super) const STEP_CALLER: u8 = 3;
 #[cfg(test)]
 pub(super) const STEP_HELPER: u8 = 4;
 
+// Zero is a free link. END terminates either list, including the empty list.
+const END: u64 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    Immediate,
+    Settle,
+    Permit,
+}
+
+#[cfg(test)]
+thread_local! {
+    static R3S: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn r3s_enabled() -> bool {
+    #[cfg(test)]
+    return R3S.get();
+    // Only diagnostic runs expose the comparison arm.
+    #[cfg(not(test))]
+    {
+        !horn_trace() || std::env::var_os("R3S").is_none_or(|v| v != "0")
+    }
+}
+
 struct Run<'a> {
     assembly_work: Option<&'a AtomicUsize>,
     ix: &'a Index,
@@ -1742,6 +1818,17 @@ struct Run<'a> {
     /// ends when it is 0. A worker that wakes a context keeps it, so this changes only
     /// when contexts go to the shared queue and when a worker goes idle.
     pending: AtomicUsize,
+    // Unclaimed released permits also have credits. Held flushes do not.
+    r3s: bool,
+    // A context can be active while it waits on a flush list. Keep the links
+    // independent of its state lock and allocate segments only on the first hold.
+    r3_links: [OnceLock<Box<[AtomicU64]>>; 32],
+    held_head: AtomicU64,
+    released_head: AtomicU64,
+    held_n: AtomicUsize,
+    strata: AtomicUsize,
+    released: AtomicUsize,
+    reheld: AtomicUsize,
     /// the workers waiting for the queue
     idle: AtomicUsize,
     stop: AtomicU8,
@@ -1877,6 +1964,79 @@ struct ReservationDebit<'r, 'a> {
 impl Drop for ReservationDebit<'_, '_> {
     fn drop(&mut self) {
         self.run.credit(self.bytes);
+    }
+}
+
+/// Joins precede this guard's drop, even when a helper unwinds. No new context
+/// may be allocated while discarding the two outstanding generations.
+struct FlushRetirement<'r, 'a>(&'r Run<'a>, bool);
+
+impl Drop for FlushRetirement<'_, '_> {
+    fn drop(&mut self) {
+        let run = self.0;
+        if run.stopped() || unwinds(self.1) {
+            // Preserve the terminal count for diagnostics, but unlink all IDs.
+            for head in [&run.held_head, &run.released_head] {
+                let mut link = head.swap(END, Ordering::SeqCst);
+                while link != END {
+                    let ctx = run.linked(link);
+                    link = run.r3_link((link - 2) as Ex).swap(0, Ordering::SeqCst);
+                    if run.bounds.partial {
+                        ctx.st.lock().interrupted = true;
+                    }
+                }
+            }
+        } else {
+            debug_assert_eq!(run.pending.load(Ordering::SeqCst), 0);
+            debug_assert_eq!(run.held_n.load(Ordering::SeqCst), 0);
+            debug_assert_eq!(run.held_head.load(Ordering::SeqCst), END);
+            debug_assert_eq!(run.released_head.load(Ordering::SeqCst), END);
+            #[cfg(test)]
+            {
+                for segment in run.r3_links.iter().filter_map(OnceLock::get) {
+                    assert!(segment.iter().all(|link| link.load(Ordering::SeqCst) == 0));
+                }
+                let check = |c: &Ctx| {
+                    assert!(!c.is_active());
+                    let st = c.st.lock();
+                    assert!(!st.init || st.extra.as_ref().is_none_or(|x| x.horn.is_idle()));
+                };
+                for c in run.ctx.iter().filter_map(OnceLock::get) {
+                    check(c);
+                }
+                if let Some(d) = run.dynamic {
+                    for i in 0..d.len() {
+                        if let Some(c) = d.get_ctx(d.base + i as Ex) {
+                            check(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The owner of a detached permit must retire its link even if polling panics.
+struct Detached<'a> {
+    link: &'a AtomicU64,
+    armed: bool,
+    ctx: &'a Ctx,
+    owned: bool,
+    partial: bool,
+}
+
+impl Drop for Detached<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.link.store(0, Ordering::SeqCst);
+        if self.owned {
+            self.ctx.active.store(false, Ordering::SeqCst);
+        }
+        if self.partial {
+            self.ctx.st.lock().interrupted = true;
+        }
     }
 }
 
@@ -2114,6 +2274,9 @@ impl<S: Sink> Sink for Guard<'_, S> {
     fn merged(&mut self) {
         self.out.merged();
     }
+    fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
+        self.out.borrowed_core(e)
+    }
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
         self.out.core(ix, e, out);
     }
@@ -2290,6 +2453,9 @@ impl<S: Sink> Sink for DlGuard<'_, S> {
     fn merged(&mut self) {
         self.out.merged();
     }
+    fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
+        self.out.borrowed_core(e)
+    }
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
         self.out.core(ix, e, out);
     }
@@ -2429,6 +2595,9 @@ impl<S: Sink> Sink for CreditGuard<'_, S> {
     }
     fn merged(&mut self) {
         self.out.merged();
+    }
+    fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
+        self.out.borrowed_core(e)
     }
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
         self.out.core(ix, e, out);
@@ -2712,6 +2881,9 @@ fn emit_horn_trace(
                 h.blocks.bytes(),
             )
         });
+    let mut dom_bytes = 0usize;
+    let mut queued_bytes = 0usize;
+    let mut payload_bytes = 0usize;
     let mut started_static = 0usize;
     let mut subs_bytes = 0usize;
     let mut props_bytes = 0usize;
@@ -2726,11 +2898,15 @@ fn emit_horn_trace(
         if !st.init {
             return false;
         }
+        queued_bytes += c.todo.lock().capacity() * std::mem::size_of::<Concl>();
         subs_n += st.subs.len();
         subs_bytes += st.subs.bytes();
         props_n += st.props.len();
         props_bytes += st.props.capacity() * std::mem::size_of::<(Role, Ex)>();
         if let Some(x) = &st.extra {
+            dom_bytes += x.horn.dom.as_deref().map_or(0, horn_rules::DomSt::bytes);
+            queued_bytes += (x.horn.pending.capacity() + x.horn.merges.capacity())
+                * std::mem::size_of::<(Role, Ex)>();
             alls_n += x.horn.alls.len();
             alls_bytes += x.horn.alls.capacity() * std::mem::size_of::<(Role, Ex)>();
             holders_n += x.horn.holders.len();
@@ -2748,7 +2924,8 @@ fn emit_horn_trace(
     let mut started_dyn = 0usize;
     if let Some(d) = bounds.dynamic {
         for i in 0..d.len() {
-            if visit_ctx(d.ctx(d.base + i as Ex)) {
+            payload_bytes += std::mem::size_of_val(d.core(d.base + i as Ex));
+            if d.get_ctx(d.base + i as Ex).is_some_and(&mut visit_ctx) {
                 started_dyn += 1;
             }
         }
@@ -2776,7 +2953,7 @@ fn emit_horn_trace(
     if is_horn {
         let univ_bucket = alls_bytes + holders_bytes + blocks_ix_bytes;
         eprintln!(
-            "HORNTRACE-MEM attempt={attempt_id} subs_mib={:.1} props_mib={:.1} \
+            "HORNTRACE-MEM attempt={attempt_id} dom_bytes={dom_bytes} queued_bytes={queued_bytes} payload_bytes={payload_bytes} subs_mib={:.1} props_mib={:.1} \
              alls_mib={:.1} holders_mib={:.1} blocks_ix_mib={:.1} univ_bucket_mib={:.1} \
              (subs_n={subs_n} props_n={props_n} alls_n={alls_n} holders_n={holders_n})",
             mib(subs_bytes),
@@ -2824,7 +3001,7 @@ pub fn saturate_counted_tracked(
         && (bounds.max_memory.is_some() || bounds.charge.is_some());
     let track = track
         .filter(|t| t.real_parent.is_some() || t.modified.is_some() || t.any_newly_real.is_some());
-    let run = Run {
+    let mut run = Run {
         assembly_work,
         ix,
         ctx,
@@ -2835,6 +3012,18 @@ pub fn saturate_counted_tracked(
         ready: Condvar::new(),
         // the first worker, which the others join when they start (`Run::workers`)
         pending: AtomicUsize::new(1),
+        r3s: ix.horn.is_some()
+            && bounds.dynamic.is_some()
+            && ix.dl.is_none()
+            && !bounds.steps
+            && r3s_enabled(),
+        r3_links: Default::default(),
+        held_head: AtomicU64::new(END),
+        released_head: AtomicU64::new(END),
+        held_n: AtomicUsize::new(0),
+        strata: AtomicUsize::new(0),
+        released: AtomicUsize::new(0),
+        reheld: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stop: AtomicU8::new(STOP_NONE),
         memory: AtomicUsize::new(bounds.base_memory),
@@ -2872,6 +3061,9 @@ pub fn saturate_counted_tracked(
         #[cfg(test)]
         helper_worked: AtomicBool::new(false),
     };
+    let flush_lists = run
+        .r3s
+        .then(|| FlushRetirement(&run, std::thread::panicking()));
     let pending_tags = ix.top_chain.as_ref().map(|_| {
         assert!(
             !bounds.steps
@@ -2927,7 +3119,17 @@ pub fn saturate_counted_tracked(
             run.workers::<Full>(threads);
         }
     }
+    drop(flush_lists);
     drop(pending_tags);
+    if run.r3s {
+        let mut bytes = 0;
+        for segment in &mut run.r3_links {
+            if let Some(links) = segment.take() {
+                bytes += std::mem::size_of_val(&*links);
+            }
+        }
+        run.credit(bytes);
+    }
     #[cfg(test)]
     if ix.top_chain.is_some() && run.stopped() && super::admission_test::has_hook() {
         use super::admission_test::{Point, hit};
@@ -3072,6 +3274,18 @@ pub fn saturate_counted_tracked(
         _ => None,
     };
     if let Some((attempt_id, parent_id, caller, dyn_before, t0)) = trace_ctx {
+        eprintln!(
+            "HORNTRACE-R3S attempt={attempt_id} enabled={} strata={} released={} reheld={} held={} dyn_interned={}",
+            run.r3s,
+            run.strata.load(Ordering::Relaxed),
+            run.released.load(Ordering::Relaxed),
+            run.reheld.load(Ordering::Relaxed),
+            run.held_n.load(Ordering::Relaxed),
+            bounds
+                .dynamic
+                .map_or(0, Dynamic::len)
+                .saturating_sub(dyn_before)
+        );
         emit_horn_trace(
             attempt_id,
             parent_id,
@@ -3580,6 +3794,11 @@ pub trait Sink {
     fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
         false
     }
+    /// The immutable dynamic payload, when the sink can lend it. Other sinks
+    /// resolve the same key into caller-owned scratch via `core`.
+    fn borrowed_core(&self, _e: Ex) -> Option<&[Ex]> {
+        None
+    }
     /// the conjunction a context stands for, as the sorted expressions that are not
     /// intersections, which the Horn rules read
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
@@ -4086,6 +4305,10 @@ impl Sink for Out<'_, '_> {
         }
     }
 
+    fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
+        (e as usize >= self.run.ctx.len()).then(|| self.run.get_dynamic_core(e))
+    }
+
     fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
         out.clear();
         if (e as usize) < self.run.ctx.len() {
@@ -4538,7 +4761,7 @@ impl Profiles {
 }
 
 /// One shard of [`Dynamic`]'s table from conjunctions to ids.
-type Shard = Mutex<FxHashMap<Box<[Ex]>, Ex>>;
+type Shard = Mutex<hashbrown::HashTable<(u64, Ex)>>;
 
 #[derive(Default)]
 struct Slot {
@@ -4592,7 +4815,7 @@ impl Dynamic {
         Dynamic {
             base,
             shards: (0..SHARDS)
-                .map(|_| Mutex::new(FxHashMap::default()))
+                .map(|_| Mutex::new(hashbrown::HashTable::new()))
                 .collect(),
             alloc_lock: Mutex::new(()),
             next: std::sync::atomic::AtomicU32::new(0),
@@ -4681,18 +4904,21 @@ impl Dynamic {
         let h = rustc_hash::FxBuildHasher.hash_one(core);
         let shard_idx = (h >> 32) as usize % SHARDS;
         // Fast read path: hit requires zero bytes and never acquires `alloc_lock`.
-        if let Some(&e) = self.shards[shard_idx].lock().get(core) {
+        if let Some(&(_, e)) = self.shards[shard_idx]
+            .lock()
+            .find(h, |&(hash, id)| hash == h && self.core(id) == core)
+        {
             return Some(e);
         }
         let Some(entry_bytes) = core
             .len()
-            .checked_mul(2 * std::mem::size_of::<Ex>())
+            .checked_mul(std::mem::size_of::<Ex>())
             .and_then(|n| n.checked_add(64 + std::mem::size_of::<Ctx>()))
         else {
             budget.on_overflow();
             return None;
         };
-        let map_entry = std::mem::size_of::<(Box<[Ex]>, Ex)>();
+        let map_entry = std::mem::size_of::<(u64, Ex)>();
         let mut guard = DynamicCredit { held: 0, budget };
         loop {
             enum Step {
@@ -4703,7 +4929,7 @@ impl Dynamic {
             }
             let step = {
                 let mut m = self.shards[shard_idx].lock();
-                if let Some(&e) = m.get(core) {
+                if let Some(&(_, e)) = m.find(h, |&(hash, id)| hash == h && self.core(id) == core) {
                     Step::Hit(e)
                 } else {
                     let _alloc = self.alloc_lock.lock();
@@ -4726,10 +4952,10 @@ impl Dynamic {
                             debug_assert_eq!(actual_off, next_off);
                             let (slot, seg_grown) = self.slot_with_delta(e);
                             let b: Box<[Ex]> = core.into();
-                            let _ = slot.core.set(b.clone());
+                            assert!(slot.core.set(b).is_ok());
                             let before_map =
                                 super::dl_clause::hash_table_bytes(m.capacity(), map_entry);
-                            m.insert(b, e);
+                            m.insert_unique(h, (h, e), |entry| entry.0);
                             let map_grown =
                                 super::dl_clause::hash_table_bytes(m.capacity(), map_entry)
                                     .saturating_sub(before_map);
@@ -4772,20 +4998,21 @@ impl Dynamic {
         debug_assert!(core.len() >= 2 && core.is_sorted());
         let h = rustc_hash::FxBuildHasher.hash_one(core);
         let mut m = self.shards[(h >> 32) as usize % SHARDS].lock();
-        if let Some(&e) = m.get(core) {
+        if let Some(&(_, e)) = m.find(h, |&(hash, id)| hash == h && self.core(id) == core) {
             return e;
         }
         let _alloc = self.alloc_lock.lock();
         let e = self.base + self.next.fetch_add(1, Ordering::Relaxed);
         let (slot, seg_grown) = self.slot_with_delta(e);
         let b: Box<[Ex]> = core.into();
-        let _ = slot.core.set(b.clone());
-        let map_entry = std::mem::size_of::<(Box<[Ex]>, Ex)>();
+        assert!(slot.core.set(b).is_ok());
+        let map_entry = std::mem::size_of::<(u64, Ex)>();
         let before_map = super::dl_clause::hash_table_bytes(m.capacity(), map_entry);
-        m.insert(b, e);
+        m.insert_unique(h, (h, e), |entry| entry.0);
         let map_grown =
             super::dl_clause::hash_table_bytes(m.capacity(), map_entry).saturating_sub(before_map);
-        let added = 2 * core.len() * 4 + 64 + std::mem::size_of::<Ctx>() + seg_grown + map_grown;
+        let added =
+            std::mem::size_of_val(core) + 64 + std::mem::size_of::<Ctx>() + seg_grown + map_grown;
         self.bytes.fetch_add(added, Ordering::Relaxed);
         self.unadmitted_bytes.fetch_add(added, Ordering::Relaxed);
         e
@@ -4797,8 +5024,8 @@ impl Dynamic {
         let h = rustc_hash::FxBuildHasher.hash_one(core);
         self.shards[(h >> 32) as usize % SHARDS]
             .lock()
-            .get(core)
-            .copied()
+            .find(h, |&(hash, id)| hash == h && self.core(id) == core)
+            .map(|&(_, id)| id)
     }
 
     /// The first id of the table's contexts.
@@ -4822,8 +5049,11 @@ impl Dynamic {
         self.base = base;
         for shard in self.shards.iter_mut() {
             tick(1)?;
-            for e in shard.get_mut().values_mut() {
-                *e += delta;
+            for (_, e) in shard.get_mut().iter_mut() {
+                *e = e.checked_add(delta).ok_or(super::Error::Memory {
+                    limit: Ex::MAX as usize,
+                    used: usize::MAX,
+                })?;
                 tick(1)?;
             }
         }
@@ -4925,6 +5155,176 @@ impl<'a> Run<'a> {
     #[inline]
     fn mark(&self, c: &Ctx) -> bool {
         !(c.active.load(Ordering::SeqCst) || c.active.swap(true, Ordering::SeqCst))
+    }
+
+    fn linked(&self, link: u64) -> &'a Ctx {
+        let e = (link - 2) as Ex;
+        if let Some(slot) = self.ctx.get(e as usize) {
+            slot.get().expect("initialized static flush context")
+        } else {
+            self.dynamic
+                .and_then(|d| d.get_ctx(e))
+                .expect("initialized dynamic flush context")
+        }
+    }
+
+    /// An empty segment records a refused reservation. The run has stopped,
+    /// and no worker may publish a context from that segment.
+    fn prepare_link(&self, e: Ex, admit: impl FnOnce(usize) -> bool) -> Option<&AtomicU64> {
+        let (k, at) = seg_of(e as usize);
+        let links = self.r3_links[k].get_or_init(|| {
+            let len = SEG0 << k;
+            if !admit(len.saturating_mul(std::mem::size_of::<AtomicU64>())) {
+                return Box::default();
+            }
+            (0..len).map(|_| AtomicU64::new(0)).collect()
+        });
+        links.get(at)
+    }
+
+    fn r3_link(&self, e: Ex) -> &AtomicU64 {
+        let (k, at) = seg_of(e as usize);
+        &self.r3_links[k].get().expect("published flush segment")[at]
+    }
+
+    /// Publish the count before giving up either active ownership or the busy credit.
+    /// A collision transfers an existing, nonzero link directly to the next batch.
+    fn hold(&self, e: Ex, link: &AtomicU64) {
+        self.link_hold(e, link);
+        self.held_n.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn link_hold(&self, e: Ex, link: &AtomicU64) {
+        let mut head = self.held_head.load(Ordering::SeqCst);
+        loop {
+            link.store(head, Ordering::SeqCst);
+            match self.held_head.compare_exchange(
+                head,
+                u64::from(e) + 2,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    /// A busy credit or the queue mutex prevents a new generation during this pop.
+    /// Within one generation the released list only shrinks.
+    fn pop_permit(&self) -> Option<Ex> {
+        loop {
+            let head = self.released_head.load(Ordering::SeqCst);
+            if head == END {
+                return None;
+            }
+            let next = self.r3_link((head - 2) as Ex).load(Ordering::SeqCst);
+            if self
+                .released_head
+                .compare_exchange(head, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some((head - 2) as Ex);
+            }
+        }
+    }
+
+    /// Transfer the current credit to the next task, or retire and wait. Only the
+    /// last busy worker can freeze a generation. It replaces 1 with k in one store.
+    fn next_settled(&self) -> Option<(Ex, Activation)> {
+        if self.stopped() {
+            return None;
+        }
+        if let Some(e) = self.pop_permit() {
+            let old = self.pending.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(old >= 2);
+            return Some((e, Activation::Permit));
+        }
+        let mut q = loop {
+            if self.stopped() {
+                return None;
+            }
+            let p = self.pending.load(Ordering::SeqCst);
+            debug_assert!(p >= 1);
+            if p > 1 {
+                if self
+                    .pending
+                    .compare_exchange(p, p - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break self.queue.lock();
+                }
+                continue;
+            }
+            if !self.check(0, 0, 0) {
+                return None;
+            }
+            let q = self.queue.lock();
+            if self.stopped() {
+                self.ready.notify_all();
+                return None;
+            }
+            debug_assert!(q.is_empty());
+            debug_assert_eq!(self.pending.load(Ordering::SeqCst), 1);
+            debug_assert_eq!(self.released_head.load(Ordering::SeqCst), END);
+            let k = self.held_n.swap(0, Ordering::SeqCst);
+            let batch = self.held_head.swap(END, Ordering::SeqCst);
+            debug_assert_eq!(k == 0, batch == END);
+            self.pending.store(k, Ordering::SeqCst);
+            self.released_head.store(batch, Ordering::SeqCst);
+            if k != 0 {
+                self.strata.fetch_add(1, Ordering::Relaxed);
+                self.released.fetch_add(k, Ordering::Relaxed);
+            }
+            self.ready.notify_all();
+            break q;
+        };
+        loop {
+            if self.stopped() {
+                return None;
+            }
+            if let Some(e) = self.pop_permit() {
+                return Some((e, Activation::Permit));
+            }
+            if let Some(e) = q.pop() {
+                return Some((e, Activation::Settle));
+            }
+            if self.pending.load(Ordering::SeqCst) == 0 {
+                return None;
+            }
+            self.idle.fetch_add(1, Ordering::SeqCst);
+            #[cfg(test)]
+            super::admission_test::hit(super::admission_test::Point::Idle);
+            self.ready.wait(&mut q);
+            self.idle.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn claim_permit(&self, e: Ex) -> bool {
+        let ctx = self.linked(u64::from(e) + 2);
+        let mut guard = Detached {
+            link: self.r3_link(e),
+            ctx,
+            armed: true,
+            owned: false,
+            partial: self.bounds.partial,
+        };
+        if !self.check(0, 0, 0) {
+            return false;
+        }
+        guard.owned = self.mark(ctx);
+        if !guard.owned {
+            self.hold(e, guard.link);
+            self.reheld.fetch_add(1, Ordering::Relaxed);
+            guard.armed = false;
+            return false;
+        }
+        if self.stopped() {
+            return false;
+        }
+        guard.link.store(0, Ordering::SeqCst);
+        guard.armed = false;
+        true
     }
 
     /// Delivers a worker's outbox: the messages grouped by destination, each
@@ -5708,6 +6108,13 @@ impl<'a> Run<'a> {
                 }
             }
         }
+        #[cfg(test)]
+        if self.r3s
+            && FORCE_HELPER_WORK.get()
+            && let Some(o) = others.take()
+        {
+            (o.start)(true);
+        }
         if self.roots.len() >= EAGER_ROOTS
             && let Some(o) = others.take()
         {
@@ -5742,6 +6149,11 @@ impl<'a> Run<'a> {
             } else {
                 None
             };
+            let mut activation = if R::HORN && self.r3s {
+                Activation::Settle
+            } else {
+                Activation::Immediate
+            };
             let next = if let Some(r) = root {
                 round += 1;
                 r
@@ -5771,34 +6183,46 @@ impl<'a> Run<'a> {
                     }
                     return;
                 }
-                // the worker goes idle; the last to do so with the queue empty ends the
-                // saturation
-                if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    let _q = self.queue.lock();
-                    self.ready.notify_all();
-                    return;
-                }
-                let mut q = self.queue.lock();
-                loop {
-                    if self.stopped() {
+                if activation == Activation::Settle {
+                    let Some((e, task)) = self.next_settled() else {
+                        return;
+                    };
+                    activation = task;
+                    e
+                } else {
+                    // the worker goes idle; the last to do so with the queue empty ends the
+                    // saturation
+                    if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        let _q = self.queue.lock();
+                        self.ready.notify_all();
                         return;
                     }
-                    // a context taken from the queue makes the worker busy again, which
-                    // leaves the count as it was
-                    if let Some(e) = q.pop() {
-                        break e;
+                    let mut q = self.queue.lock();
+                    loop {
+                        if self.stopped() {
+                            return;
+                        }
+                        // a context taken from the queue makes the worker busy again, which
+                        // leaves the count as it was
+                        if let Some(e) = q.pop() {
+                            break e;
+                        }
+                        if self.pending.load(Ordering::SeqCst) == 0 {
+                            return;
+                        }
+                        self.idle.fetch_add(1, Ordering::SeqCst);
+                        #[cfg(test)]
+                        super::admission_test::hit(super::admission_test::Point::Idle);
+                        self.ready.wait(&mut q);
+                        self.idle.fetch_sub(1, Ordering::SeqCst);
                     }
-                    if self.pending.load(Ordering::SeqCst) == 0 {
-                        return;
-                    }
-                    self.idle.fetch_add(1, Ordering::SeqCst);
-                    #[cfg(test)]
-                    super::admission_test::hit(super::admission_test::Point::Idle);
-                    self.ready.wait(&mut q);
-                    self.idle.fetch_sub(1, Ordering::SeqCst);
                 }
             };
-            if self.stopped() {
+            if activation == Activation::Permit {
+                if !self.claim_permit(next) {
+                    continue;
+                }
+            } else if self.stopped() {
                 #[cfg(test)]
                 if self.ix.top_chain.is_some() && !self.bounds.partial && !outbox.is_empty() {
                     let tagged = tag_count(&outbox.msgs);
@@ -5822,7 +6246,9 @@ impl<'a> Run<'a> {
             if WORKER.with(|w| w.get() == HELPER) {
                 self.helper_worked.store(true, Ordering::Release);
             }
-            self.process::<R>(next, &mut mine, tally, &mut local, outbox, marks);
+            self.activate::<R>(
+                next, &mut mine, tally, &mut local, outbox, marks, activation,
+            );
             #[cfg(test)]
             if R::DISJ && !self.stopped() && self.bounds.dl.is_some_and(|d| d.split_probe_reached())
             {
@@ -6633,6 +7059,21 @@ impl<'a> Run<'a> {
         outbox: &mut Outbox,
         marks: &mut Marks,
     ) -> (usize, usize) {
+        self.activate::<R>(me, mine, tally, local, outbox, marks, Activation::Immediate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn activate<R: Rules>(
+        &self,
+        me: Ex,
+        mine: &mut VecDeque<Ex>,
+        tally: &mut Tally,
+        local: &mut Vec<Concl>,
+        outbox: &mut Outbox,
+        marks: &mut Marks,
+        mut activation: Activation,
+    ) -> (usize, usize) {
         let ctx = self.get(me);
         let mut st = ctx.st.lock();
         local.clear();
@@ -6843,18 +7284,30 @@ impl<'a> Run<'a> {
                     if !out.local.is_empty() {
                         continue;
                     }
-                    // R3 of the Horn rules waits for the activation's universals, and a
-                    // run that defers the states of the automata publishes the context's
-                    // profile once the activation has nothing left for the context
-                    if R::DEFER {
-                        if horn_rules::flush_defer(self.ix, me, &mut st, &mut out) {
+                    // The empty inbox under its mutex is the cut for a permit.
+                    // A flush that sends locally spends its permit before re-entering.
+                    if R::HORN {
+                        let sent = if activation == Activation::Settle {
+                            if R::DEFER {
+                                horn_rules::record_profile_pending(self.ix, &mut st, &mut out);
+                            }
+                            false
+                        } else {
+                            if activation == Activation::Permit {
+                                activation = Activation::Settle;
+                            }
+                            if R::DEFER {
+                                horn_rules::flush_defer(self.ix, me, &mut st, &mut out)
+                            } else {
+                                horn_rules::flush(self.ix, me, &mut st, &mut out)
+                            }
+                        };
+                        if self.stopped() {
+                            break 'outer;
+                        }
+                        if sent || (R::DEFER && horn_rules::publish(self.ix, me, &st, &mut out)) {
                             continue;
                         }
-                        if horn_rules::publish(self.ix, me, &st, &mut out) {
-                            continue;
-                        }
-                    } else if R::HORN && horn_rules::flush(self.ix, me, &mut st, &mut out) {
-                        continue;
                     }
                     // Tier D's clauses wait for the units, which the EL rules take first
                     if R::DISJ {
@@ -6880,6 +7333,9 @@ impl<'a> Run<'a> {
                     }
                     break;
                 };
+                if activation == Activation::Permit {
+                    activation = Activation::Settle;
+                }
                 if taken.active_run.is_none() {
                     tally.queued -= batch.len() as isize;
                 }
@@ -6936,6 +7392,18 @@ impl<'a> Run<'a> {
         // the activation charges what it kept as it ends
         #[cfg(test)]
         let wake_split = out.wake_split;
+        if R::HORN
+            && activation != Activation::Immediate
+            && st.extra.as_ref().is_some_and(|x| !x.horn.is_idle())
+        {
+            if let Some(link) = self.prepare_link(me, |bytes| out.admit_data(bytes)) {
+                if link.load(Ordering::SeqCst) == 0 {
+                    self.hold(me, link);
+                }
+            } else if self.bounds.partial {
+                st.interrupted = true;
+            }
+        }
         drop(out);
         drop(st);
         #[cfg(test)]
@@ -7899,6 +8367,14 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         queue: Mutex::new(Vec::new()),
         ready: Condvar::new(),
         pending: AtomicUsize::new(0),
+        r3s: false,
+        r3_links: Default::default(),
+        held_head: AtomicU64::new(END),
+        released_head: AtomicU64::new(END),
+        held_n: AtomicUsize::new(0),
+        strata: AtomicUsize::new(0),
+        released: AtomicUsize::new(0),
+        reheld: AtomicUsize::new(0),
         idle: AtomicUsize::new(0),
         stop: AtomicU8::new(STOP_NONE),
         memory: AtomicUsize::new(base),
@@ -7987,6 +8463,63 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
 #[cfg(test)]
 mod retained_storage_tests {
     use super::*;
+
+    #[test]
+    fn dynamic_payload_is_unique_and_collision_checked_across_rebase() {
+        use std::hash::BuildHasher;
+        let mut d = Dynamic::new(16);
+        let a = [2, 3];
+        let b = [3, 4];
+        let id = d.intern(&a);
+        let h = rustc_hash::FxBuildHasher.hash_one(b.as_slice());
+        // Force an equal hash for a distinct payload in the destination shard.
+        d.shards[(h >> 32) as usize % SHARDS]
+            .lock()
+            .insert_unique(h, (h, id), |entry| entry.0);
+        assert_eq!(d.find(&b), None);
+        let barrier = std::sync::Barrier::new(4);
+        struct Budget(usize);
+        impl DynamicBudget for Budget {
+            fn admit(&mut self, bytes: usize) -> bool {
+                self.0 += bytes;
+                true
+            }
+            fn credit(&mut self, bytes: usize) {
+                self.0 -= bytes;
+            }
+            fn on_overflow(&mut self) {
+                panic!("unexpected overflow");
+            }
+        }
+        let before = d.bytes();
+        let paid = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut budget = Budget(0);
+                        barrier.wait();
+                        assert_eq!(d.intern_with_budget(&b, &mut budget), Some(17));
+                        budget.0
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(d.len(), 2);
+        assert_eq!(paid, d.bytes() - before);
+        let mut hit = Budget(0);
+        assert_eq!(d.intern_with_budget(&b, &mut hit), Some(17));
+        assert_eq!(hit.0, 0);
+        let ptr = d.core(17).as_ptr();
+        d.rebase(22, &mut |_| Ok(())).unwrap();
+        assert_eq!(d.find(&a), Some(22));
+        assert_eq!(d.find(&b), Some(23));
+        assert_eq!(d.core(23).as_ptr(), ptr);
+        assert_eq!(d.core(23), b);
+    }
 
     #[test]
     fn retained_dynamic_bytes_include_states_without_initializing_contexts() {
@@ -8694,6 +9227,14 @@ mod horn_accounting_tests {
             queue: Mutex::default(),
             ready: Condvar::new(),
             pending: AtomicUsize::new(1),
+            r3s: false,
+            r3_links: Default::default(),
+            held_head: AtomicU64::new(END),
+            released_head: AtomicU64::new(END),
+            held_n: AtomicUsize::new(0),
+            strata: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+            reheld: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             stop: AtomicU8::new(STOP_NONE),
             memory: AtomicUsize::new(bounds.base_memory),
@@ -10522,6 +11063,283 @@ mod horn_accounting_tests {
         }
     }
 
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn r3s_keeps_links_out_of_the_shared_context() {
+        // Dynamic interning counts 64 bytes of metadata beside the context.
+        assert_eq!(CONTEXT_BYTES, 320);
+        assert_eq!(std::mem::size_of::<Ctx>() + 64, CONTEXT_BYTES);
+        let f = fixture();
+        let ctx = Contexts::new();
+        let b = bounds(false);
+        let mut r = run(&f.ix, &ctx, &b);
+        assert!(r.r3_links.iter().all(|s| s.get().is_none()));
+        r.r3s = true;
+        assert!(
+            r.prepare_link(f.root, |bytes| {
+                assert_eq!(bytes, SEG0 * size_of::<AtomicU64>());
+                false
+            })
+            .is_none()
+        );
+        assert!(r.r3_links[0].get().unwrap().is_empty());
+        assert_eq!(r.held_head.load(Ordering::SeqCst), END);
+    }
+
+    #[test]
+    fn r3s_four_worker_stress() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            // The accounting fixture deliberately builds an EL index that retains
+            // the forward links of its chain. Supply the Horn tables for the
+            // universal restrictions seeded directly in the four contexts.
+            let mut f = fixture();
+            f.ix.horn = Some(Box::new(HornIx {
+                base: f.size as Ex,
+                flags: Vec::new(),
+                dominate: true,
+                dead: Vec::new(),
+                uncounted: Vec::new(),
+                top_atmost: Vec::new(),
+                body_exist: Vec::new(),
+                blocks: Default::default(),
+                defer: None,
+            }));
+            with_force_helper_work(|| {
+                for i in 0..1000 {
+                    let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+                    let d = Dynamic::new(f.size as Ex);
+                    let b = Bounds {
+                        threads: 4,
+                        dynamic: Some(&d),
+                        ..bounds(false)
+                    };
+                    // Rootless, as in a seeded second phase. All four sources trigger
+                    // the same extension and the new link needs another flush.
+                    for &e in &f.targets[2..6] {
+                        let c = ctx[e as usize].get_or_init(Box::default);
+                        let mut st = c.st.lock();
+                        st.init = true;
+                        c.started.store(true, Ordering::Release);
+                        let h = &mut st.extra.get_or_insert_with(Box::default).horn;
+                        h.alls.push((f.r, f.targets[1]));
+                        h.all_roles.push(f.r);
+                        h.succ.insert((f.r, f.targets[0]));
+                        h.dirty = true;
+                    }
+                    saturate(&f.ix, &ctx, &[], &f.targets[2..6], &[], &b).unwrap();
+                    assert_eq!(d.len(), 1, "iteration {i}");
+                    assert_eq!(d.core(d.base), &f.targets[..2]);
+                    for &e in &f.targets[2..6] {
+                        let c = ctx[e as usize].get().unwrap();
+                        let st = c.st.lock();
+                        assert!(
+                            st.extra
+                                .as_ref()
+                                .unwrap()
+                                .horn
+                                .succ
+                                .contains(&(f.r, d.base))
+                        );
+                    }
+                }
+            });
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn r3s_last_publisher_keeps_credit_across_spurious_wake() {
+        let f = fixture();
+        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+        let b = bounds(false);
+        let mut r = run(&f.ix, &ctx, &b);
+        r.r3s = true;
+        r.pending.store(4, Ordering::SeqCst);
+        let c = r.get(f.root);
+        assert!(r.mark(c));
+        r.link_hold(f.root, r.prepare_link(f.root, |_| true).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let _halt = HaltOnPanic::new(&r);
+            for _ in 0..3 {
+                let (r, barrier, tx) = (&r, &barrier, tx.clone());
+                scope.spawn(move || {
+                    barrier.wait();
+                    with_hook(
+                        move |point| {
+                            if point == Point::Idle {
+                                tx.send(()).unwrap();
+                            }
+                        },
+                        || assert!(r.next_settled().is_none()),
+                    );
+                });
+            }
+            barrier.wait();
+            for _ in 0..3 {
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            {
+                let _q = r.queue.lock();
+                assert_eq!(r.pending.load(Ordering::SeqCst), 1);
+                assert_eq!(r.held_n.load(Ordering::SeqCst), 0);
+                r.ready.notify_all();
+            }
+            for _ in 0..3 {
+                rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            r.held_n.fetch_add(1, Ordering::SeqCst);
+            c.active.store(false, Ordering::SeqCst);
+            let (id, task) = r.next_settled().unwrap();
+            assert!(task == Activation::Permit && id == f.root);
+            assert!(r.claim_permit(id));
+            c.active.store(false, Ordering::SeqCst);
+            assert!(r.next_settled().is_none());
+        });
+        assert_eq!(r.strata.load(Ordering::Relaxed), 1);
+        assert_eq!(r.pending.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn r3s_busy_collision_and_partial_stop_retire_both_lists() {
+        let f = fixture();
+        let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+        let b = bounds(true);
+        let mut r = run(&f.ix, &ctx, &b);
+        r.r3s = true;
+        let retire = FlushRetirement(&r, false);
+        for &e in &f.targets[..2] {
+            r.get(e);
+            r.hold(e, r.prepare_link(e, |_| true).unwrap());
+        }
+        let (id, task) = r.next_settled().unwrap();
+        assert!(task == Activation::Permit);
+        let c = r.get(id);
+        assert!(r.mark(c));
+        assert!(!r.claim_permit(id));
+        assert!(c.is_active());
+        assert_eq!(r.held_n.load(Ordering::SeqCst), 1);
+        c.active.store(false, Ordering::SeqCst);
+        r.halt(STOP_WORK);
+        drop(retire);
+        for &e in &f.targets[..2] {
+            let c = r.get(e);
+            assert!(c.st.lock().interrupted);
+            assert_eq!(r.r3_link(e).load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(r.stop.load(Ordering::SeqCst), STOP_WORK);
+    }
+
+    #[test]
+    fn r3s_detached_poll_and_held_refusal_leave_partial_open() {
+        let f = fixture();
+        for mode in 0..4 {
+            let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+            let calls = AtomicUsize::new(0);
+            let cancel = || {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return false;
+                }
+                assert_ne!(mode, 1, "callback panic after detach");
+                true
+            };
+            let b = Bounds {
+                cancelled: (mode < 2).then_some(&cancel),
+                deadline: (mode == 2).then(Instant::now),
+                max_memory: (mode == 3).then_some(0),
+                ..bounds(true)
+            };
+            let mut r = run(&f.ix, &ctx, &b);
+            r.r3s = true;
+            let c = r.get(f.root);
+            r.hold(f.root, r.prepare_link(f.root, |_| true).unwrap());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _retire = FlushRetirement(&r, false);
+                let _halt = HaltOnPanic::new(&r);
+                if let Some((e, _)) = r.next_settled() {
+                    assert!(mode < 2);
+                    assert!(!r.claim_permit(e));
+                }
+            }));
+            assert_eq!(result.is_err(), mode == 1);
+            assert_eq!(
+                r.stop.load(Ordering::SeqCst),
+                [STOP_CANCEL, STOP_CANCEL, STOP_TIMEOUT, STOP_MEMORY][mode]
+            );
+            assert!(c.st.lock().interrupted);
+            assert!(!c.is_active());
+            assert_eq!(r.r3_link(f.root).load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn r3s_taxonomy_matches_immediate_in_eager_and_deferred_runs() {
+        use crate::classify::{Limits, Saturation, horn};
+        let ax = crate::ofn_read::parse(
+            "Prefix(:=<urn:t:>) Ontology(
+            SubObjectPropertyOf(ObjectPropertyChain(:p :q) :r)
+            SubClassOf(:X ObjectSomeValuesFrom(:p :Y))
+            SubClassOf(:Y ObjectSomeValuesFrom(:q :Z))
+            SubClassOf(:X ObjectAllValuesFrom(:r :A))
+            SubClassOf(ObjectSomeValuesFrom(:q ObjectIntersectionOf(:Z :A)) :B)
+            SubClassOf(ObjectSomeValuesFrom(:p :B) :Goal)
+            SubClassOf(:X ObjectSomeValuesFrom(:s :C))
+            SubClassOf(:X ObjectSomeValuesFrom(:s :D))
+            DisjointClasses(:C :D)
+            IrreflexiveObjectProperty(:s)
+            SubClassOf(:X ObjectSomeValuesFrom(:s :X))
+            FunctionalObjectProperty(:f)
+            SubClassOf(:M ObjectSomeValuesFrom(:f :C))
+            SubClassOf(:M ObjectSomeValuesFrom(:f :D))
+            ClassAssertion(:X :x)
+            ObjectPropertyAssertion(:p :x :y)
+            ObjectPropertyAssertion(:q :y :z)
+            SameIndividual(:z :z2)
+        )",
+        )
+        .unwrap()
+        .axioms;
+        let kinds: Vec<_> = ax.iter().map(|a| &a.kind).collect();
+        let mut reference = None;
+        for enabled in [false, true] {
+            for blocks in [false, true] {
+                for mode in [horn::DeferStates::Never, horn::DeferStates::Always] {
+                    for threads in [1, 4] {
+                        let old = R3S.replace(enabled);
+                        let answer = with_force_helper_work(|| {
+                            horn::with_holder_blocks(blocks, || {
+                                horn::with_defer_states(mode, || {
+                                    Saturation::new()
+                                        .classify(
+                                            &kinds,
+                                            None,
+                                            &Limits {
+                                                threads,
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .unwrap()
+                                })
+                            })
+                        });
+                        R3S.set(old);
+                        assert!(answer.complete && answer.consistent);
+                        assert_eq!(answer.stats.dl_work, 0);
+                        let t = answer.taxonomy;
+                        assert!(t.is_subclass(&Class::new("urn:t:X"), &Class::new("urn:t:Goal")));
+                        assert!(t.is_unsatisfiable(&Class::new("urn:t:M")));
+                        assert!(!t.is_unsatisfiable(&Class::new("urn:t:X")));
+                        let rows = t.axioms();
+                        assert_eq!(&rows, reference.get_or_insert_with(|| rows.clone()));
+                    }
+                }
+            }
+        }
+    }
     /// An activation composes the links its rules store through the deferred flush: the
     /// first sends the backward link of the chain s∘r ⊑ t for the pair it finds, a later
     /// one only for its new forward link, and one with a new source pairs it with the old
@@ -13772,5 +14590,167 @@ mod hot_loop_opt_tests {
             2,
             "expected zero duplicate or spurious R4 sends, got {delivered:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod r3s_model {
+    use std::collections::HashSet;
+
+    // Workers are interchangeable. Keep the transient extra credit of a fast
+    // pop visible until the decrement and distinguish retiring from sleeping.
+    #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+    enum Worker {
+        Late,
+        Busy,
+        Publish(u8),
+        Fast(u8),
+        Detached(u8),
+        Retired,
+        Waiting,
+    }
+    use Worker::*;
+
+    #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+    struct Model {
+        workers: Vec<Worker>,
+        credits: u8,
+        held: u8,
+        counted: u8,
+        released: u8,
+        generation: u8,
+        done: u8,
+        stopped: bool,
+    }
+
+    impl Model {
+        fn visit(mut self, seen: &mut HashSet<Self>, broken: bool) -> bool {
+            self.workers.sort_unstable();
+            if !seen.insert(self.clone()) {
+                return true;
+            }
+            let mut credits = self.released.count_ones() as u8;
+            let mut owned = self.held | self.released | self.done;
+            assert_eq!(self.held & self.released, 0);
+            for &w in &self.workers {
+                credits += match w {
+                    Fast(_) => 2,
+                    Late | Busy | Publish(_) | Detached(_) => 1,
+                    _ => 0,
+                };
+                if let Fast(id) | Detached(id) = w {
+                    assert_eq!(owned & id, 0);
+                    owned |= id;
+                }
+            }
+            assert_eq!(credits, self.credits);
+            if self.stopped {
+                return true;
+            }
+            if self.credits == 0 {
+                return self.done == 3
+                    && self.held == 0
+                    && self.generation == 2
+                    && !self.workers.contains(&Waiting);
+            }
+            let mut stop = self.clone();
+            stop.stopped = true;
+            if !stop.visit(seen, broken) {
+                return false;
+            }
+            let mut progressed = false;
+            for (i, &w) in self.workers.iter().enumerate() {
+                if i > 0 && self.workers[i - 1] == w {
+                    continue;
+                }
+                let mut next = self.clone();
+                let worker = &mut next.workers[i];
+                match w {
+                    Late => *worker = Busy,
+                    Publish(id) => {
+                        next.counted |= id;
+                        *worker = Busy;
+                        if broken {
+                            let mut early = self.clone();
+                            early.workers[i] = Busy;
+                            if !early.visit(seen, broken) {
+                                return false;
+                            }
+                        }
+                    }
+                    Fast(id) => {
+                        next.credits -= 1;
+                        *worker = Detached(id);
+                    }
+                    Detached(id) => {
+                        if self.generation == 2 {
+                            next.done |= id;
+                            *worker = Busy;
+                        } else {
+                            next.held |= id;
+                            *worker = Publish(id);
+                        }
+                    }
+                    Busy if self.released != 0 => {
+                        let id = self.released & self.released.wrapping_neg();
+                        next.released ^= id;
+                        *worker = Fast(id);
+                    }
+                    Busy if self.credits > 1 => {
+                        next.credits -= 1;
+                        *worker = Retired;
+                    }
+                    Busy => {
+                        if self.held != self.counted {
+                            return false;
+                        }
+                        next.credits = self.counted.count_ones() as u8;
+                        next.released = self.held;
+                        next.held = 0;
+                        next.counted = 0;
+                        next.generation += u8::from(next.released != 0);
+                        *worker = Retired;
+                        for worker in &mut next.workers {
+                            if *worker == Waiting {
+                                *worker = Retired;
+                            }
+                        }
+                    }
+                    Retired if self.released != 0 => {
+                        let id = self.released & self.released.wrapping_neg();
+                        next.released ^= id;
+                        *worker = Detached(id);
+                    }
+                    Retired => *worker = Waiting,
+                    Waiting => continue,
+                }
+                progressed = true;
+                if !next.visit(seen, broken) {
+                    return false;
+                }
+            }
+            progressed
+        }
+    }
+
+    #[test]
+    fn count_must_precede_retirement() {
+        for n in [2, 4] {
+            let mut workers = vec![Late; n];
+            workers[0] = Publish(1);
+            workers[1] = Publish(2);
+            let initial = Model {
+                workers,
+                credits: n as u8,
+                held: 3,
+                counted: 0,
+                released: 0,
+                generation: 0,
+                done: 0,
+                stopped: false,
+            };
+            assert!(initial.clone().visit(&mut HashSet::new(), false));
+            assert!(!initial.visit(&mut HashSet::new(), true));
+        }
     }
 }

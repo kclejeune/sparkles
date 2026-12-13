@@ -2225,3 +2225,375 @@ fn wide_component_over_ilp_limit_declines_cleanly_without_role_list_clone() {
         "verify_count_plan on a 40-role counted component with anchor link must succeed cleanly"
     );
 }
+
+#[test]
+fn dl15687c_safe_forward_nominals_admission_and_unconstrained_parity() {
+    // 1. Positive: `ObjectHasValue` on pure-forward eligible component alongside disjoint
+    //    inverse + transitive components and large cardinality is admitted & active.
+    let safe_mixed = "Declaration(ObjectProperty(:card))
+        Declaration(ObjectProperty(:unit))
+        Declaration(ObjectProperty(:t))
+        Declaration(ObjectProperty(:invA))
+        Declaration(ObjectProperty(:invB))
+        TransitiveObjectProperty(:t)
+        InverseObjectProperties(:invA :invB)
+        SubClassOf(:Sat ObjectIntersectionOf(
+            ObjectExactCardinality(1000 :card :Atom)
+            ObjectHasValue(:unit :u1)
+            ObjectSomeValuesFrom(:t :T)
+            ObjectSomeValuesFrom(:invA :I)
+        ))
+        SubClassOf(:Unsat ObjectIntersectionOf(
+            ObjectMinCardinality(1000 :card :Atom)
+            ObjectMaxCardinality(100 :card :Atom)
+            ObjectHasValue(:unit :u1)
+        ))";
+    let safe_ax = ontology(safe_mixed);
+    let safe_rows: Vec<&K> = safe_ax.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mark = s.meter.mark();
+        let mut kb = Kb::read(&safe_rows, s)
+            .unwrap()
+            .expect("safe forward ObjectHasValue mixed module must read");
+        assert!(kb.counted.admitted);
+        assert!(kb.counted.active);
+        assert!(kb.counted.safe_forward_nominals);
+        kb.mem.free(s);
+        assert_eq!(s.meter.mark(), mark);
+    });
+    assert_eq!(sat_mode(safe_mixed, "Sat", CountedMode::Auto), Some(true));
+    assert_eq!(
+        sat_mode(safe_mixed, "Unsat", CountedMode::Auto),
+        Some(false)
+    );
+
+    // 2. Negative: `ObjectHasValue` on an inverse (ineligible) component alongside a large
+    //    cardinality MUST decline counted admission (cannot safely duplicate proxy copies into
+    //    a backward-observable nominal).
+    let unsafe_mixed = "Declaration(ObjectProperty(:card))
+        Declaration(ObjectProperty(:invA))
+        Declaration(ObjectProperty(:invB))
+        InverseObjectProperties(:invA :invB)
+        SubClassOf(:A ObjectIntersectionOf(
+            ObjectMinCardinality(1000 :card :Atom)
+            ObjectHasValue(:invA :u1)
+        ))";
+    assert_eq!(
+        sat_mode(unsafe_mixed, "A", CountedMode::Auto),
+        None,
+        "ObjectHasValue on an inverse component must decline counted mode"
+    );
+
+    // 3. Unconstrained-Most fast path parity: ExplicitOnly vs CountedOnly on small n with
+    //    many `Least`s, contradicted observer, role disjointness, and late `Most` via `Or`.
+    let mut parity = String::from(
+        "Declaration(ObjectProperty(:r))
+         Declaration(ObjectProperty(:sub1))
+         Declaration(ObjectProperty(:sub2))
+         SubObjectPropertyOf(:sub1 :r)
+         SubObjectPropertyOf(:sub2 :r)
+         DisjointObjectProperties(:sub1 :sub2)
+         SubObjectPropertyOf(:badSub :sub1)
+         SubObjectPropertyOf(:badSub :sub2)
+         SubClassOf(ObjectSomeValuesFrom(:r :BadObs) :Hit)
+         DisjointClasses(:Hit :NoHit)
+         SubClassOf(:OkMany ObjectIntersectionOf(
+             ObjectMinCardinality(2 :r :A) ",
+    );
+    for i in 0..8 {
+        writeln!(parity, "ObjectSomeValuesFrom(:r :Q{i})").unwrap();
+    }
+    parity.push_str(
+        "))
+         SubClassOf(:BadObsNode ObjectIntersectionOf(
+             :NoHit
+             ObjectMinCardinality(2 :r :BadObs)
+         ))
+         SubClassOf(:BadRoleDisj ObjectMinCardinality(2 :badSub :A))
+         SubClassOf(:LateMostNode ObjectIntersectionOf(
+             ObjectMinCardinality(3 :r :A)
+             ObjectUnionOf(
+                 ObjectMaxCardinality(2 :r :A)
+                 :AltOk
+             )
+         ))",
+    );
+    for cls in ["OkMany", "BadObsNode", "BadRoleDisj", "LateMostNode"] {
+        let exp = sat_mode(&parity, cls, CountedMode::ExplicitOnly);
+        let cnt = sat_mode(&parity, cls, CountedMode::CountedOnly);
+        assert_eq!(exp, cnt, "ExplicitOnly vs CountedOnly mismatch on {cls}");
+    }
+    assert_eq!(
+        entails_mode(&parity, "LateMostNode", "AltOk", CountedMode::CountedOnly),
+        Some(true)
+    );
+}
+
+#[test]
+fn dl15687c_counted_back_edge_to_nominal_parent_completes() {
+    let axioms = ontology(
+        "TransitiveObjectProperty(:t)
+         ClassAssertion(ObjectIntersectionOf(ObjectMinCardinality(40 :r :B) ObjectSomeValuesFrom(:r :C)) :a)
+         SubClassOf(:B ObjectHasValue(:r :a))",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        assert!(kb.counted.active);
+        let mut work = 10_000;
+        let result = Search::new(&mut kb, s, &mut work).run(&[], true, None);
+        kb.mem.free(s);
+        assert_eq!(result.unwrap(), Some(true));
+    });
+}
+
+#[test]
+fn dl15687c_unconstrained_admission_and_cancel_inside_anchor_scan() {
+    use std::sync::atomic::AtomicUsize;
+
+    let axioms = ontology(
+        "SubClassOf(:A ObjectIntersectionOf(
+        ObjectMinCardinality(40 :r :B) ObjectSomeValuesFrom(:r :C)))",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let polls = Arc::clone(&remaining);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || polls.fetch_sub(1, Ordering::Relaxed) == 1)),
+        ..Limits::default()
+    };
+    let cap = Cell::new(usize::MAX);
+    let accept = |n| n <= cap.get();
+    let meter = Meter::new(Some(&accept));
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    let comp = kb.counted.role_comp_of[0];
+    let mut label = Vec::new();
+    for (n, name) in [(40, "B"), (1, "C")] {
+        let q = kb.intern(Con::Atom(kb.atom_of[&class(name)]), &s).unwrap();
+        label.push((kb.intern(Con::Least(n, 0, q), &s).unwrap(), 0));
+    }
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    let root = search.alloc_node(u32::MAX, false, 0).unwrap();
+    let baseline = (meter.live(), search.mem.other, search.mem.nodes.get());
+    search.st.count.budget.ilp.max_atoms = 1;
+    assert!(matches!(
+        search.try_solve_counted_unconstrained(root, comp, &label, &[]),
+        Err(Stop::Over)
+    ));
+    assert_eq!(
+        (meter.live(), search.mem.other, search.mem.nodes.get()),
+        baseline
+    );
+    search.st.count.budget = CountBudget::default();
+
+    // Forty dependency visits put the second poll inside the first row's anchor scan.
+    let anchors = vec![(root, vec![0], 0); 40];
+    s.work.set(0);
+    remaining.store(2, Ordering::Relaxed);
+    assert!(matches!(
+        search.try_solve_counted_unconstrained(root, comp, &label, &anchors),
+        Err(Stop::Fail(Error::Cancelled))
+    ));
+    assert_eq!(s.work.get(), 64);
+    assert_eq!(
+        (meter.live(), search.mem.other, search.mem.nodes.get()),
+        baseline
+    );
+
+    remaining.store(usize::MAX, Ordering::Relaxed);
+    cap.set(meter.peak() + 4096);
+    let wide = vec![(root, vec![0], 0); 4096];
+    assert!(matches!(
+        search.try_solve_counted_unconstrained(root, comp, &label, &wide),
+        Err(Stop::Fail(Error::Memory { .. }))
+    ));
+    assert!(meter.peak() <= cap.get());
+    assert_eq!(
+        (meter.live(), search.mem.other, search.mem.nodes.get()),
+        baseline
+    );
+    assert!(search.st.nodes[root as usize].count_plans.is_empty());
+
+    cap.set(usize::MAX);
+    assert_eq!(
+        search
+            .try_solve_counted_unconstrained(root, comp, &label, &[])
+            .unwrap(),
+        Some(true)
+    );
+    let plan = &search.st.nodes[root as usize].count_plans[0];
+    assert!(search.mem.nodes.get() >= baseline.2 + plan.bytes + plan.shared.bytes);
+    drop(search);
+    kb.mem.free(&s);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn dl15687c_verification_holds_components_across_nominal_anchor_collection() {
+    let mut body = String::from("SubClassOf(:B ObjectHasValue(:r :a))\n");
+    for i in 0..64 {
+        writeln!(body, "SubObjectPropertyOf(:r :p{i})").unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let cap = Cell::new(usize::MAX);
+    let accept = |bytes| bytes <= cap.get();
+    let meter = Meter::new(Some(&accept));
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, &s)
+        .unwrap()
+        .unwrap();
+    let (value, role) = kb
+        .cons
+        .iter()
+        .enumerate()
+        .find_map(|(c, con)| match *con {
+            Con::Least(1, r, q) if matches!(kb.cons[q as usize], Con::Nom(_)) => {
+                Some((c as u32, r))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let comp = kb.counted.role_comp_of[(role / 2) as usize];
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    search.start(&[], false, None).unwrap();
+    let parent = search.st.nom_node[0];
+    let child = search.alloc_node(parent, false, 0).unwrap();
+    search.add(child, value, 0).unwrap();
+
+    // Leave room for the snapshot copy but not its first new role. Verification
+    // must admit both before mutating the node and release the snapshot on refusal.
+    let mut padding = Held::new(&meter);
+    padding.grow(meter.peak() - meter.live(), &s).unwrap();
+    let before = meter.live();
+    let spare = search.mem.reserved - search.mem.other - search.mem.nodes.get();
+    let fill = spare - search.st.nodes[child as usize].bytes;
+    search.mem.take(fill, &s).unwrap();
+    cap.set(before + 4 * size_of::<u32>());
+    assert!(matches!(
+        search.verify_count_plan(),
+        Err(Stop::Fail(Error::Memory { .. }))
+    ));
+    assert!(search.st.nodes[child as usize].up.is_empty());
+    assert_eq!(Rc::strong_count(&search.st.nodes[child as usize]), 1);
+    assert_eq!(meter.live(), before);
+    search.mem.give(fill);
+    cap.set(usize::MAX);
+    assert!(!search.verify_count_plan().unwrap());
+    assert_eq!(search.anchor_dep(child, parent, role), Some(0));
+    assert_eq!(Rc::strong_count(&search.st.nodes[child as usize]), 1);
+    let width = search.st.nodes[child as usize].up.len();
+    assert_eq!(width, 65);
+
+    // Bring live credit up to the previous high-water mark. Allow the first
+    // component buffer but refuse its growth before the wide edge is scanned.
+    padding.grow(meter.peak() - meter.live(), &s).unwrap();
+    let baseline = meter.live();
+    cap.set(baseline + 4 * size_of::<u32>());
+    s.work.set(0);
+    assert!(matches!(
+        search.verify_count_plan(),
+        Err(Stop::Fail(Error::Memory { .. }))
+    ));
+    assert!(s.work.get() < width);
+    assert_eq!(meter.live(), baseline);
+    assert_eq!(meter.peak(), cap.get());
+
+    // The component vector must still be charged when anchor scratch peaks.
+    cap.set(usize::MAX);
+    {
+        let mut held = Held::new(&meter);
+        let anchors = search
+            .collect_required_anchors(child, comp, &mut held)
+            .unwrap();
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].1.len(), width);
+    }
+    let anchor_peak = meter.peak();
+    cap.set(anchor_peak);
+    assert!(matches!(
+        search.verify_count_plan(),
+        Err(Stop::Fail(Error::Memory { .. }))
+    ));
+    assert_eq!(meter.live(), baseline);
+    assert_eq!(Rc::strong_count(&search.st.nodes[child as usize]), 1);
+
+    cap.set(usize::MAX);
+    assert!(search.verify_count_plan().unwrap());
+    assert!(meter.peak() >= anchor_peak + width * size_of::<u32>());
+    assert_eq!(meter.live(), baseline);
+    drop(padding);
+    drop(search);
+    kb.mem.free(&s);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn dl15687c_nonmatching_observers_cancel_on_nominal_back_edge() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut body = String::from("ClassAssertion(:Parent :a)\n");
+    for i in 0..128 {
+        writeln!(
+            body,
+            "SubClassOf(ObjectSomeValuesFrom(:r :Missing{i}) :Hit{i})"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let armed = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::clone(&armed);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || cancel.load(Ordering::Relaxed))),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read_with_mode(&rows, CountedMode::CountedOnly, &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kb.counted.observers_by_role[0].len(), 128);
+    for verify in [false, true] {
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, &s, &mut work);
+        search.start(&[], false, None).unwrap();
+        let parent = search.st.nom_node[0];
+        let child = search.alloc_node(parent, false, 0).unwrap();
+        if verify {
+            search.add_edge(child, parent, 0, 0).unwrap();
+        }
+        let baseline = meter.live();
+        s.work.set(0);
+        armed.store(true, Ordering::Relaxed);
+        let result = if verify {
+            search.verify_count_plan().map(|_| ())
+        } else {
+            search.add_edge(child, parent, 0, 0)
+        };
+        armed.store(false, Ordering::Relaxed);
+        assert!(matches!(result, Err(Stop::Fail(Error::Cancelled))));
+        assert_eq!(s.work.get(), 32);
+        assert_eq!(search.anchor_dep(child, parent, 0), Some(0));
+        assert!(search.st.nodes[child as usize].label.is_empty());
+        assert_eq!(meter.live(), baseline);
+    }
+    kb.mem.free(&s);
+    assert_eq!(meter.live(), 0);
+}

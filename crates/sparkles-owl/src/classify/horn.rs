@@ -5404,6 +5404,43 @@ impl Norm<'_, '_> {
                 Ok(())
             }
             K::DisjointClasses(cs) => {
+                // An A witness excludes every non-A witness along this same
+                // property. Without an A witness there is no range constraint.
+                let pair = taxon_pair(cs, self.stop).map_err(|halt| {
+                    self.halt = Some(halt);
+                    "cancelled"
+                })?;
+                if let Some(positive @ C::ObjectSomeValuesFrom(p, a)) = pair {
+                    // Both singleton vectors own the same property and boxed filler.
+                    // Only the outer constructor differs between the two copies.
+                    let mut held = None;
+                    if let Some(budget) = self.budget.as_deref_mut().filter(|b| b.is_bounded()) {
+                        let heap = super::dl_reduce::ce_retained_bytes_poll(
+                            positive,
+                            &mut taxon_poll(self.stop),
+                        )
+                        .map_err(|halt| {
+                            self.halt = Some(halt);
+                            "cancelled"
+                        })?;
+                        let copies = size_of::<C>().saturating_add(heap).saturating_mul(2);
+                        let extra = self.out.bytes().saturating_add(copies);
+                        budget.check(self.it, extra).map_err(|halt| {
+                            self.halt = Some(halt);
+                            "memory budget exceeded"
+                        })?;
+                        held = Some(budget.accum_bytes);
+                        budget.add_accum(copies);
+                    }
+                    let result = self.sub(
+                        vec![positive.clone()],
+                        vec![C::ObjectAllValuesFrom(p.clone(), a.clone())],
+                    );
+                    if let Some(previous) = held {
+                        self.budget.as_deref_mut().unwrap().set_accum(previous);
+                    }
+                    return result;
+                }
                 let (unique, repeated) = super::dl::split_multiset(cs);
                 for &r in &repeated {
                     self.empty(r)?;
@@ -5578,12 +5615,78 @@ fn is_top(p: &ObjectPropertyExpression) -> bool {
     p.named().as_str() == vocab::OWL_TOP_OBJECT_PROPERTY
 }
 
+/// Check before the first node and every 32 steps of either structural walk.
+fn taxon_poll(stop: &dyn Fn() -> bool) -> impl FnMut(usize) -> Result<(), Halt> + '_ {
+    let mut work = 32usize;
+    move |steps| {
+        if work >= 32 {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            work %= 32;
+        }
+        work = work.saturating_add(steps);
+        Ok(())
+    }
+}
+
+/// Match the original binary multiset before splitting out repetitions.
+fn taxon_pair<'a>(
+    cs: &'a Multiset<ClassExpression>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<&'a ClassExpression>, Halt> {
+    use ClassExpression as C;
+    let [left, right] = cs.as_slice() else {
+        return Ok(None);
+    };
+    let mut poll = taxon_poll(stop);
+    for (positive, negative) in [(left, right), (right, left)] {
+        if let C::ObjectSomeValuesFrom(p, a) = positive
+            && let C::ObjectSomeValuesFrom(q, other) = negative
+            && let C::ObjectComplementOf(b) = other.as_ref()
+            && p == q
+            && super::dl_reduce::class_eq_polled(a, b, &mut || poll(1))?
+        {
+            return Ok(Some(positive));
+        }
+    }
+    Ok(None)
+}
+
 /// Normalizes the axioms outside OWL 2 EL that the Horn rules can take, after the EL
 /// axioms are in `ax`. The answer says which were taken. Nothing is taken when the role
 /// inclusions are not regular, their automata are too large or no axiom is Horn, and
 /// then `ax` is as it was, the interner aside. The closure of the roles counts against
 /// `limit` and polls `stop`, as the index's does.
 pub fn normalize(
+    axioms: &[&AxiomKind],
+    it: &mut Interner,
+    ax: &mut Axioms,
+    limit: Option<usize>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<bool>, Halt> {
+    let taken = normalize_inner(axioms, it, ax, limit, stop)?;
+    if super::saturate::horn_trace() {
+        let mut matched = 0;
+        let mut accepted = 0;
+        for (k, &ok) in axioms.iter().zip(&taken) {
+            if let AxiomKind::DisjointClasses(cs) = k
+                && taxon_pair(cs, stop)?.is_some()
+            {
+                matched += 1;
+                accepted += usize::from(ok);
+            }
+        }
+        eprintln!(
+            "HORNTRACE-C0 axioms={} matched={matched} taken={accepted} excluded={}",
+            axioms.len(),
+            matched - accepted
+        );
+    }
+    Ok(taken)
+}
+
+fn normalize_inner(
     axioms: &[&AxiomKind],
     it: &mut Interner,
     ax: &mut Axioms,
@@ -8339,5 +8442,177 @@ mod reduction_tests {
             scope_before,
             "cancelled split scan must leave scope_bytes unchanged"
         );
+    }
+}
+
+#[cfg(test)]
+mod taxon_tests {
+    use super::*;
+    use crate::classify::{Limits, Saturation, certified};
+    use std::cell::Cell;
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    fn parsed(body: &str) -> Vec<Axiom> {
+        crate::ofn_read::parse(&format!("Prefix(:=<urn:t:>) Ontology({body})"))
+            .unwrap()
+            .axioms
+    }
+
+    #[test]
+    fn taxon_pair_is_exact_and_polled() {
+        use ClassExpression as C;
+        let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:t:p"));
+        let inverse = ObjectPropertyExpression::InverseOf(p.named().clone());
+        let a = C::Class(Class::new("urn:t:A"));
+        let b = C::Class(Class::new("urn:t:B"));
+        let some = |r: &ObjectPropertyExpression, f: &C| {
+            C::ObjectSomeValuesFrom(r.clone(), Box::new(f.clone()))
+        };
+        let neg = |r: &ObjectPropertyExpression, f: &C| {
+            some(r, &C::ObjectComplementOf(Box::new(f.clone())))
+        };
+        let normalize_one = |ax: &AxiomKind, cap, cancel| {
+            normalize(
+                &[ax],
+                &mut Interner::new(),
+                &mut Axioms::default(),
+                cap,
+                &|| cancel,
+            )
+        };
+        for r in [&p, &inverse] {
+            for f in [
+                &a,
+                &C::ObjectIntersectionOf([a.clone(), b.clone()].into_iter().collect()),
+            ] {
+                let yes = some(r, f);
+                let no = neg(r, f);
+                for operands in [vec![yes.clone(), no.clone()], vec![no.clone(), yes.clone()]] {
+                    let cs = Multiset::from_sorted_vec(operands);
+                    assert_eq!(taxon_pair(&cs, &|| false).unwrap(), Some(&yes));
+                    let ax = AxiomKind::DisjointClasses(cs);
+                    assert_eq!(normalize_one(&ax, None, false).unwrap(), [true]);
+                    assert!(matches!(
+                        normalize_one(&ax, Some(0), false),
+                        Err(Halt::Memory(_))
+                    ));
+                    assert_eq!(normalize_one(&ax, None, true), Err(Halt::Stopped));
+                }
+            }
+        }
+        let yes = some(&p, &a);
+        for operands in [
+            vec![yes.clone(), neg(&inverse, &a)],
+            vec![yes.clone(), neg(&p, &b)],
+            vec![yes.clone(), yes.clone()],
+            vec![yes.clone(), neg(&p, &a), b.clone()],
+        ] {
+            assert!(taxon_pair(&operands.into(), &|| false).unwrap().is_none());
+        }
+        let unsupported = C::ObjectUnionOf([a, b].into_iter().collect());
+        let ax =
+            AxiomKind::DisjointClasses(vec![some(&p, &unsupported), neg(&p, &unsupported)].into());
+        assert_eq!(normalize_one(&ax, None, false).unwrap(), [false]);
+    }
+
+    #[test]
+    fn taxon_match_polls_wide_fillers_and_admits_both_copies() {
+        use ClassExpression as C;
+        let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:t:p"));
+        let a = C::ObjectIntersectionOf(
+            (0..100)
+                .map(|i| C::Class(Class::new(format!("urn:t:{i}"))))
+                .collect(),
+        );
+        let positive = C::ObjectSomeValuesFrom(p.clone(), Box::new(a.clone()));
+        let copy = size_of::<C>() + super::super::dl_reduce::ce_retained_bytes(&positive);
+        let ax = AxiomKind::DisjointClasses(
+            vec![
+                positive,
+                C::ObjectSomeValuesFrom(p, Box::new(C::ObjectComplementOf(Box::new(a)))),
+            ]
+            .into(),
+        );
+        let axioms = Axioms::default();
+        let mut it = Interner::new();
+        let mut budget = PairBudget::new(Some(0), &axioms);
+        let Err(Halt::Memory(base)) = budget.check(&it, 0) else {
+            panic!("expected baseline")
+        };
+        budget.limit = Some(base + 2 * copy - 1);
+        let polls = Cell::new(0);
+        let mut norm = Norm {
+            it: &mut it,
+            rb: None,
+            out: Out::default(),
+            budget: Some(&mut budget),
+            stop: &|| {
+                polls.set(polls.get() + 1);
+                polls.get() == 2
+            },
+            halt: None,
+        };
+        assert!(norm.axiom(&ax).is_err());
+        assert_eq!(norm.halt, Some(Halt::Stopped));
+        norm.stop = &|| false;
+        norm.halt = None;
+        assert!(norm.axiom(&ax).is_err());
+        assert_eq!(norm.halt, Some(Halt::Memory(base + 2 * copy)));
+        assert!(norm.out.subs.is_empty());
+    }
+
+    #[test]
+    fn taxon_disjointness_matches_conditional_range_in_horn_session() {
+        // Two distinct possible successors, independently present and in A.
+        for edges in 0u8..4 {
+            for members in 0u8..4 {
+                let exists = edges & members != 0;
+                let outside = edges & !members != 0;
+                let all = (0..2).all(|i| edges & (1 << i) == 0 || members & (1 << i) != 0);
+                assert_eq!(!(exists && outside), !exists || all);
+            }
+        }
+        let disjoint = "DisjointClasses(ObjectSomeValuesFrom(:r :A) ObjectSomeValuesFrom(:r ObjectComplementOf(:A)))";
+        let gci = "SubClassOf(ObjectSomeValuesFrom(:r :A) ObjectAllValuesFrom(:r :A))";
+        for (facts, consistent) in [
+            ("", true),
+            (
+                "ObjectPropertyAssertion(:r :x :a) ClassAssertion(:A :a)",
+                true,
+            ),
+            (
+                "ObjectPropertyAssertion(:r :x :b) ClassAssertion(ObjectComplementOf(:A) :b)",
+                true,
+            ),
+            (
+                "ObjectPropertyAssertion(:r :x :a) ClassAssertion(:A :a) ObjectPropertyAssertion(:r :x :b) ClassAssertion(ObjectComplementOf(:A) :b)",
+                false,
+            ),
+            (
+                "SubObjectPropertyOf(ObjectPropertyChain(:p :q) :r) ObjectPropertyAssertion(:p :x :y) ObjectPropertyAssertion(:q :y :a) ClassAssertion(:A :a) ObjectPropertyAssertion(:r :x :b) ClassAssertion(ObjectComplementOf(:A) :b)",
+                false,
+            ),
+        ] {
+            for rule in [disjoint, gci] {
+                let rows = parsed(&format!("{rule} {facts}"));
+                let kinds = rows.iter().map(|a| &a.kind).collect::<Vec<_>>();
+                let session = certified::Session {
+                    limits: &Limits {
+                        threads: 4,
+                        ..Default::default()
+                    },
+                    admitted: &Arc::new(AtomicUsize::new(0)),
+                    peak: Cell::new(0),
+                    held: 0,
+                    defer: Cell::new(false),
+                };
+                let (ok, _, stats) = session
+                    .exact(&mut Saturation::new(), &kinds, None, 0, true)
+                    .unwrap()
+                    .expect("complete Horn lower run");
+                assert_eq!(ok, consistent, "{rule} {facts}");
+                assert_eq!(stats.dl_work, 0);
+            }
+        }
     }
 }

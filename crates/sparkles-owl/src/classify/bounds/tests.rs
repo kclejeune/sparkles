@@ -4948,3 +4948,442 @@ fn leaf_range_ancestors_poll_inside_a_wide_row() {
     assert!(matches!(cancelled, Err(Error::Cancelled)));
     assert!(work < before + 4 * RANGE_POLL_STEP, "{before} {work}");
 }
+
+#[test]
+fn dl15687c_large_expression_over_4096_nodes_completes_bounds() {
+    use std::fmt::Write as _;
+
+    // Build a valid class expression exceeding the old 4,096-node EXPR_NODES cap (~5,000 AST
+    // nodes via nested intersections + existentials) alongside an exact-cardinality class so
+    // bounds rewriting, split bounds, and tableau settlement must all accept it cleanly.
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:hasPart))
+         Declaration(ObjectProperty(:rel))
+         Declaration(Class(:Big))
+         Declaration(Class(:Atom))
+         Declaration(Class(:CardClass))
+         Declaration(Class(:Tag))
+         SubClassOf(:CardClass ObjectExactCardinality(100 :hasPart :Atom))
+         SubClassOf(:Big ObjectIntersectionOf(:Tag ",
+    );
+    for i in 0..2500 {
+        write!(body, "ObjectSomeValuesFrom(:rel :P{i}) ").unwrap();
+    }
+    body.push_str("))");
+
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        dl_work: Some(1),
+        bounds: true,
+        ..Limits::default()
+    };
+    let (out, _) = classify(&rows, &limits);
+    assert!(
+        out.complete,
+        "large-expression ontology must reach complete=true"
+    );
+    assert!(out.consistent);
+    assert!(out.taxonomy.is_subclass(&class("Big"), &class("Tag")));
+    assert!(
+        !out.taxonomy
+            .is_subclass(&class("CardClass"), &Class::nothing())
+    );
+}
+
+#[test]
+fn dl15687c_mixed_forward_has_value_and_unconstrained_counted_fast_path() {
+    use std::fmt::Write as _;
+
+    // Mixed-component ontology matching `ore_ont_15687.ofn` structure:
+    // - pure-forward high-cardinality role `:hasPart` (up to n = 1000)
+    // - pure-forward `ObjectHasValue` role `:unit` targeting constant `:unity`
+    // - disjoint transitive role `:t` and inverse pair `:invA` / `:invB`
+    // - node `:ManySome` with 14 independent `ObjectSomeValuesFrom(:hasPart, :Q_i)` and ZERO
+    //   `Most` constraints (exercises the deterministic unconstrained fast path + observers)
+    // - node `:ObsClash` where a global `SourceObserver` (`∃:hasPart.:BadFill ⊑ :Forbidden`)
+    //   is contradicted by `¬:Forbidden`
+    // - node `:FuncClash` where `:subFunc ⊑ :funcP` (functional) and `≥2 :subFunc.:A` clashes
+    // - node `:LateMost` where a disjunction introduces `≤1 :hasPart.:A` alongside `≥2 :hasPart.:A`
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:hasPart))
+         Declaration(ObjectProperty(:unit))
+         Declaration(ObjectProperty(:t))
+         Declaration(ObjectProperty(:invA))
+         Declaration(ObjectProperty(:invB))
+         Declaration(ObjectProperty(:funcP))
+         Declaration(ObjectProperty(:subFunc))
+         TransitiveObjectProperty(:t)
+         InverseObjectProperties(:invA :invB)
+         FunctionalObjectProperty(:funcP)
+         SubObjectPropertyOf(:subFunc :funcP)
+         Declaration(NamedIndividual(:unity))
+         ClassAssertion(:UnitConst :unity)
+         SubClassOf(:BigCard ObjectIntersectionOf(
+             ObjectExactCardinality(1000 :hasPart :Atom)
+             ObjectHasValue(:unit :unity)
+             ObjectSomeValuesFrom(:t :TNode)
+             ObjectSomeValuesFrom(:invA :INode)
+         ))
+         SubClassOf(:CardClash ObjectIntersectionOf(
+             ObjectMinCardinality(1000 :hasPart :Atom)
+             ObjectMaxCardinality(500 :hasPart :Atom)
+             ObjectHasValue(:unit :unity)
+         ))
+         SubClassOf(ObjectSomeValuesFrom(:hasPart :BadFill) :Forbidden)
+         DisjointClasses(:Forbidden :Allowed)
+         SubClassOf(:ObsClash ObjectIntersectionOf(
+             :Allowed
+             ObjectMinCardinality(1000 :hasPart :BadFill)
+         ))
+         SubClassOf(:FuncClash ObjectIntersectionOf(
+             ObjectMinCardinality(2 :subFunc :Atom)
+             ObjectMinCardinality(1000 :hasPart :Atom)
+         ))
+         SubClassOf(:LateMost ObjectIntersectionOf(
+             ObjectMinCardinality(2 :hasPart :Atom)
+             ObjectUnionOf(
+                 ObjectMaxCardinality(1 :hasPart :Atom)
+                 :Fallback
+             )
+         ))
+         SubClassOf(:ManySome ObjectIntersectionOf(
+             ObjectMinCardinality(1000 :hasPart :Atom)
+             ObjectHasValue(:unit :unity) ",
+    );
+    for i in 0..14 {
+        write!(body, "ObjectSomeValuesFrom(:hasPart :Q{i}) ").unwrap();
+    }
+    body.push_str("))");
+
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        dl_work: Some(1),
+        bounds: true,
+        ..Limits::default()
+    };
+    let (out, _) = classify(&rows, &limits);
+    assert!(
+        out.complete,
+        "mixed forward hasValue ontology must complete"
+    );
+    assert!(out.consistent);
+    assert!(
+        !out.taxonomy
+            .is_subclass(&class("BigCard"), &Class::nothing()),
+        "BigCard must be satisfiable"
+    );
+    assert!(
+        !out.taxonomy
+            .is_subclass(&class("ManySome"), &Class::nothing()),
+        "ManySome with 14 unconstrained existentials must be satisfiable"
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("CardClash"), &Class::nothing()),
+        "CardClash (min 1000 > max 500) must be unsatisfiable"
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("ObsClash"), &Class::nothing()),
+        "ObsClash contradicted observer must be unsatisfiable"
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("FuncClash"), &Class::nothing()),
+        "FuncClash (subproperty of functional with min 2) must be unsatisfiable"
+    );
+    assert!(
+        out.taxonomy
+            .is_subclass(&class("LateMost"), &class("Fallback")),
+        "LateMost must refute the ≤1 branch and entail :Fallback"
+    );
+}
+
+#[test]
+fn dl15687c_prune_disconnected_abox_soundness_and_cancellation() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    // 1. Positive pruning: 40 disconnected constant assertions with nominal-free TBox closure
+    //    are pruned, while the TBox-referenced `:unity` assertion is retained.
+    let mut pos_body = String::from(
+        "Declaration(ObjectProperty(:unit))
+         SubClassOf(:A ObjectHasValue(:unit :unity))
+         SubClassOf(:Const :BaseConst)
+         ClassAssertion(:UnitClass :unity)",
+    );
+    for i in 0..40 {
+        write!(pos_body, " ClassAssertion(:Const :c{i})").unwrap();
+    }
+    let pos_axioms = ontology(&pos_body);
+    let pos_rows: Vec<&K> = pos_axioms.iter().map(|a| &a.kind).collect();
+    let pruned = prune_disconnected_abox(&pos_rows, &s)
+        .unwrap()
+        .expect("should prune 40 disconnected constant assertions");
+    assert_eq!(pruned.len(), pos_rows.len() - 40);
+    assert!(
+        pruned
+            .iter()
+            .any(|ax| matches!(ax, K::ClassAssertion(_, _))),
+        "must retain ClassAssertion for TBox-mentioned individual :unity"
+    );
+
+    // 2. Negative: disconnected individual whose class entails `ObjectHasValue` on `:unity`
+    //    must NOT be pruned (it can force new types onto `:unity` via `ObjectAllValuesFrom`).
+    let reach_body = "Declaration(ObjectProperty(:unit))
+        SubClassOf(:A ObjectHasValue(:unit :unity))
+        SubClassOf(:Trigger ObjectIntersectionOf(
+            ObjectHasValue(:unit :unity)
+            ObjectAllValuesFrom(:unit :Forced)
+        ))
+        ClassAssertion(:Trigger :other)";
+    let reach_axioms = ontology(reach_body);
+    let reach_rows: Vec<&K> = reach_axioms.iter().map(|a| &a.kind).collect();
+    assert!(
+        prune_disconnected_abox(&reach_rows, &s).unwrap().is_none(),
+        "must not prune disconnected ABox whose class closure reaches ObjectHasValue"
+    );
+
+    // 3. Negative: `ObjectOneOf` anywhere in the module disables pruning.
+    let oneof_body = "SubClassOf(:A ObjectOneOf(:unity))
+        ClassAssertion(:Const :c0)";
+    let oneof_axioms = ontology(oneof_body);
+    let oneof_rows: Vec<&K> = oneof_axioms.iter().map(|a| &a.kind).collect();
+    assert!(
+        prune_disconnected_abox(&oneof_rows, &s).unwrap().is_none(),
+        "must not prune when ObjectOneOf is present"
+    );
+
+    // 4. Connected component: `SameIndividual` linking `:c0` to `:unity` retains `:c0`.
+    let conn_body = "Declaration(ObjectProperty(:unit))
+        SubClassOf(:A ObjectHasValue(:unit :unity))
+        SameIndividual(:unity :c0)
+        ClassAssertion(:Const :c0)
+        ClassAssertion(:Const :c1)";
+    let conn_axioms = ontology(conn_body);
+    let conn_rows: Vec<&K> = conn_axioms.iter().map(|a| &a.kind).collect();
+    let conn_pruned = prune_disconnected_abox(&conn_rows, &s)
+        .unwrap()
+        .expect("should prune only unconnected :c1");
+    assert_eq!(conn_pruned.len(), conn_rows.len() - 1);
+
+    // 5. Cancellation polling inside `prune_disconnected_abox`.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_cl = Arc::clone(&polls);
+    let cancel_limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            polls_cl.fetch_add(1, Ordering::Relaxed) >= 2
+        })),
+        ..Limits::default()
+    };
+    let cancel_s = Scratch {
+        limits: &cancel_limits,
+        ..s
+    };
+    let cancel_res = prune_disconnected_abox(&pos_rows, &cancel_s);
+    assert!(
+        matches!(cancel_res, Err(Error::Cancelled)),
+        "expected Err(Error::Cancelled) from prune_disconnected_abox"
+    );
+}
+
+#[test]
+fn dl15687c_batched_settlement_respects_memory_budget_and_cancellation() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut body = String::from(
+        "Declaration(ObjectProperty(:hasPart))
+         Declaration(ObjectProperty(:unit))
+         Declaration(NamedIndividual(:unity))
+         ClassAssertion(:UnitConst :unity)
+         SubClassOf(:Base ObjectIntersectionOf(
+             ObjectExactCardinality(500 :hasPart :Atom)
+             ObjectHasValue(:unit :unity)
+         ))",
+    );
+    for i in 0..24 {
+        write!(
+            body,
+            " SubClassOf(:C{i} ObjectIntersectionOf(:Base ObjectSomeValuesFrom(:hasPart :F{i})))"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+
+    // Tight memory budget must refuse cleanly without panicking.
+    let mem_limits = Limits {
+        dl_work: Some(1),
+        bounds: true,
+        max_memory: Some(16 * 1024),
+        ..Limits::default()
+    };
+    let mut s_mem = Saturation::new();
+    let mem_res = s_mem.classify(&rows, None, &mem_limits);
+    assert!(
+        matches!(mem_res, Err(Error::Memory { .. }))
+            || mem_res
+                .as_ref()
+                .is_ok_and(|out| out.stats.peak_memory <= mem_limits.max_memory.unwrap()),
+        "tight memory cap must return Err(Memory) or bounded Ok, got {mem_res:?}"
+    );
+
+    // Pre-cancelled limits must return Err(Error::Cancelled).
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cl = Arc::clone(&hits);
+    let cancel_limits = Limits {
+        dl_work: Some(1),
+        bounds: true,
+        cancelled: Some(Arc::new(move || {
+            hits_cl.fetch_add(1, Ordering::Relaxed) >= 8
+        })),
+        ..Limits::default()
+    };
+    let mut s_can = Saturation::new();
+    let can_res = s_can.classify(&rows, None, &cancel_limits);
+    assert!(
+        matches!(can_res, Err(Error::Cancelled)),
+        "expected Err(Error::Cancelled), got {can_res:?}"
+    );
+}
+
+#[test]
+fn dl15687c_nested_has_value_keeps_the_target_type() {
+    let axioms = ontology(
+        "SubClassOf(:A ObjectHasValue(:p :a))
+         SubClassOf(:A ObjectAllValuesFrom(:p ObjectAllValuesFrom(:r ObjectComplementOf(:B))))
+         ClassAssertion(ObjectHasValue(:r :b) :a)
+         ClassAssertion(:B :b)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let pruned = prune_disconnected_abox(&rows, &s).unwrap();
+    let (out, _) = classify(pruned.as_deref().unwrap_or(&rows), &limits);
+    assert!(out.complete && out.consistent);
+    assert!(out.taxonomy.is_subclass(&class("A"), &Class::nothing()));
+}
+
+#[test]
+fn dl15687c_wide_different_individuals_polls_during_connectivity() {
+    let names = (0..256).map(|i| format!(" :i{i}")).collect::<String>();
+    let axioms = ontology(&format!("DifferentIndividuals({names})"));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    assert!(matches!(
+        prune_disconnected_abox(&rows, &s),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(s.work.get(), 32);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn dl15687c_pruning_charges_scratch_and_retains_only_the_output() {
+    let axioms = ontology(
+        "SubClassOf(:A ObjectHasValue(:p :a))
+         ClassAssertion(ObjectIntersectionOf(:D ObjectHasValue(:r :b)) :a)
+         ClassAssertion(:B :b)
+         DifferentIndividuals(:b :c :d :e)
+         ClassAssertion(:E :other)",
+    );
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    let pruned = prune_disconnected_abox(&rows, &s).unwrap().unwrap();
+    assert_eq!(pruned.len(), rows.len() - 1);
+    assert_eq!(meter.live(), vec_bytes(&pruned.vec));
+    assert!(meter.peak() > meter.live());
+    drop(pruned);
+    assert_eq!(meter.live(), 0);
+
+    let cap = meter.peak() - 1;
+    let accept = |n| n <= cap;
+    let tight = Meter::new(Some(&accept));
+    let s = Scratch { meter: &tight, ..s };
+    assert!(matches!(
+        prune_disconnected_abox(&rows, &s),
+        Err(Error::Memory { .. })
+    ));
+    assert_eq!(tight.live(), 0);
+    assert!(tight.peak() <= cap);
+}
+
+#[test]
+fn dl15687c_routing_uses_the_explicit_tableau_boundary() {
+    let limits = Limits::default();
+    let meter = Meter::new(None);
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    for (kind, n, expected) in [
+        ("Min", 9, false),
+        ("Min", 32, false),
+        ("Min", 33, true),
+        ("Max", 31, false),
+        ("Max", 32, true),
+        ("Exact", 31, false),
+        ("Exact", 32, true),
+    ] {
+        let axioms = ontology(&format!(
+            "SubClassOf(:A ObjectSomeValuesFrom(:p Object{kind}Cardinality({n} :r :B)))"
+        ));
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        assert_eq!(
+            has_large_object_cardinality(&rows, &s).unwrap(),
+            expected,
+            "{kind} {n}"
+        );
+    }
+    let names = (0..128).map(|i| format!(" :C{i}")).collect::<String>();
+    let axioms = ontology(&format!("SubClassOf(:A ObjectIntersectionOf({names}))"));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| true)),
+        ..Limits::default()
+    };
+    let s = Scratch {
+        limits: &limits,
+        meter: &meter,
+        work: Cell::new(0),
+    };
+    assert!(matches!(
+        has_large_object_cardinality(&rows, &s),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(s.work.get(), 32);
+    assert_eq!(meter.live(), 0);
+}

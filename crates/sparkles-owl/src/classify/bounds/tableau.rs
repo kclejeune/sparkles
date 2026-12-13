@@ -97,7 +97,7 @@ const PAIRWISE_DISJOINT: usize = 16;
 /// The most disjunctions that one axiom is read as.
 const READINGS: usize = 64;
 /// The largest number of an at-least restriction.
-const LEAST: u32 = 32;
+pub(super) const LEAST: u32 = 32;
 /// Maximum nominal nesting level created by the NN-rule.
 const MAX_NN_LEVEL: u32 = 32;
 /// The most states of the role-chain automata of one module.
@@ -268,6 +268,12 @@ struct CountedProfile {
     told_types: ToldInfo,
     /// Whether the module mentions any individuals or nominals (`ObjectOneOf`/`ObjectHasValue`).
     has_nominals: bool,
+    /// Whether every TBox nominal in the module is an `ObjectHasValue(p, _)` on a pure-forward
+    /// eligible role component (no `ObjectOneOf`, no `ObjectHasValue` on any non-eligible
+    /// component, and no unknown roles). When true, anonymous subtrees can never create
+    /// backward-observable edges into nominals, so both mixed counted-proxy unraveling and
+    /// core single blocking remain sound in the presence of nominals.
+    safe_forward_nominals: bool,
 }
 
 impl CountedProfile {
@@ -2350,7 +2356,7 @@ impl Kb {
     ) -> Result<Option<()>, Error> {
         let nprops = self.properties.len();
         let temp_bytes = nprops.saturating_mul(
-            2 * size_of::<usize>() + size_of::<u8>() + 4 * size_of::<bool>() + size_of::<u32>(),
+            2 * size_of::<usize>() + size_of::<u8>() + 6 * size_of::<bool>() + size_of::<u32>(),
         );
         self.mem.need(temp_bytes, s)?;
 
@@ -2375,6 +2381,7 @@ impl Kb {
         let mut uf_rank: Vec<u8> = vec![0; nprops];
         let mut role_ineligible: Vec<bool> = vec![false; nprops];
         let mut role_has_large_card: Vec<bool> = vec![false; nprops];
+        let mut role_has_value: Vec<bool> = vec![false; nprops];
 
         fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
             let mut root = x;
@@ -2456,7 +2463,7 @@ impl Kb {
         }
 
         let mut has_nominals = !self.individuals.is_empty();
-        let mut has_tbox_nominals = false;
+        let mut has_object_oneof = false;
         let mut module_unknown_role = false;
 
         let is_top_sub = |ax: &K| {
@@ -2490,8 +2497,9 @@ impl Kb {
         let scan_expr = |root: &C,
                          role_ineligible: &mut [bool],
                          role_has_large_card: &mut [bool],
+                         role_has_value: &mut [bool],
                          has_nominals: &mut bool,
-                         has_tbox_nominals: &mut bool,
+                         has_object_oneof: &mut bool,
                          module_unknown_role: &mut bool|
          -> Result<Option<()>, Error> {
             let mut stack: Vec<&C> = vec![root];
@@ -2523,11 +2531,15 @@ impl Kb {
                     C::ObjectComplementOf(c) => stack.push(c),
                     C::ObjectOneOf(_) => {
                         *has_nominals = true;
-                        *has_tbox_nominals = true;
+                        *has_object_oneof = true;
                     }
                     C::ObjectHasValue(p, _) => {
                         *has_nominals = true;
-                        *has_tbox_nominals = true;
+                        if let Some(pid) = prop_of(p) {
+                            role_has_value[pid] = true;
+                        } else {
+                            *module_unknown_role = true;
+                        }
                         if matches!(p, ObjectPropertyExpression::InverseOf(_)) {
                             mark_ineligible(p, role_ineligible, module_unknown_role);
                         }
@@ -2699,8 +2711,9 @@ impl Kb {
                         c,
                         &mut role_ineligible,
                         &mut role_has_large_card,
+                        &mut role_has_value,
                         &mut has_nominals,
-                        &mut has_tbox_nominals,
+                        &mut has_object_oneof,
                         &mut module_unknown_role,
                     )?
                     .is_none()
@@ -2719,8 +2732,9 @@ impl Kb {
                         l,
                         &mut role_ineligible,
                         &mut role_has_large_card,
+                        &mut role_has_value,
                         &mut has_nominals,
-                        &mut has_tbox_nominals,
+                        &mut has_object_oneof,
                         &mut module_unknown_role,
                     )?
                     .is_none()
@@ -2728,8 +2742,9 @@ impl Kb {
                             r,
                             &mut role_ineligible,
                             &mut role_has_large_card,
+                            &mut role_has_value,
                             &mut has_nominals,
-                            &mut has_tbox_nominals,
+                            &mut has_object_oneof,
                             &mut module_unknown_role,
                         )?
                         .is_none()
@@ -2743,8 +2758,9 @@ impl Kb {
                             c,
                             &mut role_ineligible,
                             &mut role_has_large_card,
+                            &mut role_has_value,
                             &mut has_nominals,
-                            &mut has_tbox_nominals,
+                            &mut has_object_oneof,
                             &mut module_unknown_role,
                         )?
                         .is_none()
@@ -2759,8 +2775,9 @@ impl Kb {
                             c,
                             &mut role_ineligible,
                             &mut role_has_large_card,
+                            &mut role_has_value,
                             &mut has_nominals,
-                            &mut has_tbox_nominals,
+                            &mut has_object_oneof,
                             &mut module_unknown_role,
                         )?
                         .is_none()
@@ -2775,8 +2792,9 @@ impl Kb {
                             c,
                             &mut role_ineligible,
                             &mut role_has_large_card,
+                            &mut role_has_value,
                             &mut has_nominals,
-                            &mut has_tbox_nominals,
+                            &mut has_object_oneof,
                             &mut module_unknown_role,
                         )?
                         .is_none()
@@ -2790,8 +2808,9 @@ impl Kb {
                         c,
                         &mut role_ineligible,
                         &mut role_has_large_card,
+                        &mut role_has_value,
                         &mut has_nominals,
-                        &mut has_tbox_nominals,
+                        &mut has_object_oneof,
                         &mut module_unknown_role,
                     )?
                     .is_none()
@@ -2805,8 +2824,9 @@ impl Kb {
                         c,
                         &mut role_ineligible,
                         &mut role_has_large_card,
+                        &mut role_has_value,
                         &mut has_nominals,
-                        &mut has_tbox_nominals,
+                        &mut has_object_oneof,
                         &mut module_unknown_role,
                     )?
                     .is_none()
@@ -2826,6 +2846,7 @@ impl Kb {
         let mut comp_sizes: Vec<usize> = Vec::with_capacity(nprops);
         let mut comp_eligible: Vec<bool> = Vec::with_capacity(nprops);
         let mut comp_has_large_card: Vec<bool> = Vec::with_capacity(nprops);
+        let mut comp_has_value: Vec<bool> = Vec::with_capacity(nprops);
         for (p, &ineligible) in role_ineligible.iter().enumerate() {
             if !step_poll()? {
                 return Ok(None);
@@ -2837,6 +2858,7 @@ impl Kb {
                 comp_sizes.push(0);
                 comp_eligible.push(true);
                 comp_has_large_card.push(false);
+                comp_has_value.push(false);
                 id
             } else {
                 root_to_comp[root]
@@ -2848,12 +2870,16 @@ impl Kb {
             if role_has_large_card[p] {
                 comp_has_large_card[cid as usize] = true;
             }
+            if role_has_value[p] {
+                comp_has_value[cid as usize] = true;
+            }
         }
 
         let mut all_eligible = !module_unknown_role;
         let mut any_eligible = false;
         let mut has_eligible_large_card = false;
         let mut all_counted_if_auto = !module_unknown_role;
+        let mut has_unsafe_mixed_tbox_nominal = has_object_oneof;
         for cid in 0..comp_eligible.len() {
             if !step_poll()? {
                 return Ok(None);
@@ -2870,16 +2896,21 @@ impl Kb {
             } else {
                 all_eligible = false;
                 all_counted_if_auto = false;
+                if comp_has_value[cid] {
+                    has_unsafe_mixed_tbox_nominal = true;
+                }
             }
         }
 
         // Pure forward-only modules admit nominals via anchor slots. Mixed modules (which also
-        // contain transitive/inverse/chained/reflexive/symmetric/IFP/Self components) require no
-        // TBox nominals (`ObjectOneOf` / `ObjectHasValue`) so every counted proxy subtree unravels
-        // independently without sharing nominal targets across copies.
+        // contain transitive/inverse/chained/reflexive/symmetric/IFP/Self components) reject
+        // `ObjectOneOf` and `ObjectHasValue` on any non-eligible component so `m >= 2` counted
+        // proxy copies can never share a nominal target under backward-inspecting (inverse/IFP/
+        // symmetric) or non-counted role axioms, while admitting `ObjectHasValue` on disjoint
+        // pure-forward eligible components (whose incoming edges cannot affect the nominal).
         let admitted = if all_eligible {
             true
-        } else if has_tbox_nominals {
+        } else if has_unsafe_mixed_tbox_nominal {
             false
         } else {
             any_eligible
@@ -2903,6 +2934,7 @@ impl Kb {
         self.counted.active = active;
         self.counted.all_counted = all_counted;
         self.counted.has_nominals = has_nominals;
+        self.counted.safe_forward_nominals = !module_unknown_role && !has_unsafe_mixed_tbox_nominal;
 
         if !active {
             drop((
@@ -2910,10 +2942,12 @@ impl Kb {
                 uf_rank,
                 role_ineligible,
                 role_has_large_card,
+                role_has_value,
                 root_to_comp,
                 comp_sizes,
                 comp_eligible,
                 comp_has_large_card,
+                comp_has_value,
             ));
             self.mem.release(temp_bytes, s);
             return Ok(Some(()));
@@ -2971,10 +3005,12 @@ impl Kb {
             uf_rank,
             role_ineligible,
             role_has_large_card,
+            role_has_value,
             root_to_comp,
             comp_sizes,
             comp_eligible,
             comp_has_large_card,
+            comp_has_value,
         ));
         self.mem.release(temp_bytes, s);
 
@@ -4319,12 +4355,6 @@ struct ProxyEdge {
     existence_dep: u32,
 }
 
-impl ProxyEdge {
-    fn heap_bytes(&self) -> usize {
-        self.region.heap_bytes()
-    }
-}
-
 /// Resolved named anchor slot on a source node for a counted role component.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AnchorSlot {
@@ -5067,6 +5097,28 @@ impl Search<'_, '_, '_> {
             .map(|at| links[at].2)
     }
 
+    /// Mirrors add_edge for a counted edge to a nominal, including a proxy's
+    /// back-edge stored in the opposite direction on its incoming tree edge.
+    fn anchor_dep(&self, source: u32, anchor: u32, role: u32) -> Option<u32> {
+        if source == anchor {
+            self.self_dep(source, role)
+        } else if self.nominal_parent(source) == Some(anchor) {
+            self.edge_dep(source, inv(role))
+        } else {
+            self.link_dep(source, anchor, role)
+        }
+    }
+
+    fn nominal_parent(&self, source: u32) -> Option<u32> {
+        let parent = self.st.nodes[source as usize].parent;
+        if parent == u32::MAX {
+            return None;
+        }
+        let rep = self.rep(parent);
+        let node = &self.st.nodes[rep as usize];
+        (node.is_nominal && !node.pruned).then_some(rep)
+    }
+
     fn self_dep(&self, x: u32, r: u32) -> Option<u32> {
         if self.kb.reflexive[r as usize] {
             return Some(0);
@@ -5801,8 +5853,10 @@ impl Search<'_, '_, '_> {
         if start == end {
             return Ok(());
         }
-        let cands: Vec<(u32, u32, u32)> = sg[start..end].iter().map(|e| (e.1, e.2, e.3)).collect();
-        for (target, rest, dg) in cands {
+        // add queues expansion, so this guard range stays stable during dispatch.
+        for at in start..end {
+            self.s.scan_step()?;
+            let (_, target, rest, dg) = self.st.nodes[from as usize].some_guards[at];
             let db = if target == TOP {
                 Some(0)
             } else {
@@ -5989,6 +6043,16 @@ impl Search<'_, '_, '_> {
         }
         self.propagate_edge_universals(parent, y, &new, false, dep)?;
         self.propagate_edge_universals(y, parent, &new, true, dep)?;
+        if let Some(anchor) = self.nominal_parent(y) {
+            for &t in &new {
+                self.s.scan_step()?;
+                let r = inv(t);
+                if self.kb.counted.is_counted_role(r) {
+                    self.fire_global_observers_for_edge(y, anchor, r, dep)?;
+                    self.push_count_dirty(y, self.kb.counted.role_comp_of[(r / 2) as usize])?;
+                }
+            }
+        }
         if self.kb.counted.has_non_counted_roles() {
             self.push_dirty(parent)?;
             self.push_dirty(y)?;
@@ -6253,10 +6317,15 @@ impl Search<'_, '_, '_> {
         let distinct = self.st.nodes[y as usize].distinct.clone();
         let y_children = self.st.nodes[y as usize].children.clone();
         {
+            let y_was_nom = self.st.nodes[y as usize].is_nominal;
             let ny = self.change(y, 0)?;
             ny.pruned = true;
             ny.merged_into = z;
             self.invalidate_blocking(y);
+            if y_was_nom && self.kb.counted.active {
+                self.blocked_dirty_from = 0;
+                self.leasts_scan = self.leasts_scan.min(self.first_blocked_least);
+            }
         }
         let mut requeue: Vec<u32> = Vec::new();
         if y_parent != u32::MAX && !self.st.nodes[y_parent as usize].pruned {
@@ -6512,6 +6581,7 @@ impl Search<'_, '_, '_> {
                     plan.enum_complete,
                     plan.interface_sig,
                     dep,
+                    true,
                 )
             }
             Alt::CountSupportCut {
@@ -6642,6 +6712,7 @@ impl Search<'_, '_, '_> {
     }
 
     fn undo_to(&mut self, choice: &Choice) {
+        self.blocked_valid_len = 0;
         self.blocked_dirty_from = 0;
         self.leasts_scan = 0;
         self.first_blocked_least = usize::MAX;
@@ -7429,22 +7500,35 @@ impl Search<'_, '_, '_> {
     /// allocation IDs.
     fn blocking_map(&mut self) -> Result<Vec<BlockState>, Stop> {
         let n = self.st.nodes.len();
+        let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
         let bytes = n
             * (size_of::<BlockState>()
-                + 4 * size_of::<(u64, u64, u64, u64, u64)>()
-                + 2 * size_of::<Vec<u32>>());
+                + 4 * size_of::<(u64, u64)>()
+                + 2 * size_of::<u64>()
+                + 4 * size_of::<Vec<u32>>());
         self.mem.room(bytes, self.s)?;
         let mut blocked = vec![BlockState::Unblocked; n];
-        let mut seen: HashMap<(u64, u64, u64, u64, u64), Vec<u32>> = HashMap::new();
+        let mut seen: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
+        let mut by_atoms: HashMap<u64, Vec<u32>> = HashMap::new();
         for x in 0..n as u32 {
             if x % 32 == 0 {
                 self.tick()?;
             }
-            let node = &self.st.nodes[x as usize];
-            if node.pruned || node.is_nominal || node.parent == u32::MAX {
+            let (is_skip, parent, sig, links_sig, akey, is_proxy, x_len) = {
+                let node = &self.st.nodes[x as usize];
+                (
+                    node.pruned || node.is_nominal || node.parent == u32::MAX,
+                    node.parent,
+                    node.sig,
+                    node.links_sig,
+                    node.atoms_sig,
+                    node.proxy.is_some(),
+                    node.label.len(),
+                )
+            };
+            if is_skip {
                 continue;
             }
-            let parent = node.parent;
             match blocked[parent as usize] {
                 BlockState::Direct(b) | BlockState::Indirect(b) => {
                     blocked[x as usize] = BlockState::Indirect(b);
@@ -7452,22 +7536,15 @@ impl Search<'_, '_, '_> {
                 }
                 BlockState::Unblocked => {}
             }
-            let pnode = &self.st.nodes[parent as usize];
-            if pnode.is_nominal {
+            if self.st.nodes[parent as usize].is_nominal {
                 continue;
             }
-            let edge = node
-                .up
-                .iter()
-                .fold(0u64, |h, e| h.wrapping_mul(31).wrapping_add(mix(e.0)));
-            let key = (node.sig, node.links_sig, pnode.sig, pnode.links_sig, edge);
-            let blocker = seen.get(&key).and_then(|earlier| {
+            let key = (sig, links_sig);
+            let mut blocker = seen.get(&key).and_then(|earlier| {
                 earlier.iter().copied().find(|&t| {
+                    let node = &self.st.nodes[x as usize];
                     let other = &self.st.nodes[t as usize];
-                    other.up.len() == node.up.len()
-                        && other.up.iter().zip(&node.up).all(|(p, q)| p.0 == q.0)
-                        && self.same(x, t)
-                        && self.same(parent, other.parent)
+                    self.can_block(t, x)
                         && (!self.kb.counted.active
                             || (self.same_proxy_region(x, t)
                                 && node.proxy.as_ref().is_none_or(|pe| {
@@ -7475,10 +7552,41 @@ impl Search<'_, '_, '_> {
                                 })))
                 })
             });
+            if blocker.is_none() && use_subset && !is_proxy {
+                let mut cands = [0u32; 8];
+                let mut n_cands = 0usize;
+                if let Some(earlier) = by_atoms.get(&akey) {
+                    for &t in earlier.iter().rev().take(4) {
+                        let tn = &self.st.nodes[t as usize];
+                        if tn.proxy.is_none() && tn.label.len() >= x_len {
+                            cands[n_cands] = t;
+                            n_cands += 1;
+                        }
+                    }
+                    let head_lim = earlier.len().saturating_sub(4).min(4);
+                    for &t in earlier.iter().take(head_lim) {
+                        let tn = &self.st.nodes[t as usize];
+                        if tn.proxy.is_none() && tn.label.len() >= x_len {
+                            cands[n_cands] = t;
+                            n_cands += 1;
+                        }
+                    }
+                }
+                for &t in &cands[..n_cands] {
+                    self.tick()?;
+                    if self.can_subset_block(t, x)? {
+                        blocker = Some(t);
+                        break;
+                    }
+                }
+            }
             if let Some(t) = blocker {
                 blocked[x as usize] = BlockState::Direct(t);
             } else {
                 seen.entry(key).or_default().push(x);
+                if use_subset && !is_proxy {
+                    by_atoms.entry(akey).or_default().push(x);
+                }
             }
         }
         Ok(blocked)
@@ -7520,7 +7628,7 @@ impl Search<'_, '_, '_> {
         {
             return true;
         }
-        if !self.st.nom_node.is_empty() {
+        if !self.st.nom_node.is_empty() && !self.kb.counted.safe_forward_nominals {
             return false;
         }
         // Core single blocking (nominal-free): verify neither inverse `Most` on `x` nor
@@ -7553,16 +7661,25 @@ impl Search<'_, '_, '_> {
     /// `IfSome` in `L(t) \ L(x)` looking back into `p = parent(x)`, and no `Most`/`IfSome`
     /// on `p` newly triggered by `L(t) \ L(x)`.
     fn can_subset_block(&mut self, t: u32, x: u32) -> Result<bool, Stop> {
-        if !self.st.nom_node.is_empty() {
+        if !self.st.nom_node.is_empty() && !self.kb.counted.safe_forward_nominals {
             return Ok(false);
         }
         let (xl_len, tl_len, parent, other_parent) = {
             let node = &self.st.nodes[x as usize];
             let other = &self.st.nodes[t as usize];
+            let same_links = if self.st.nom_node.is_empty() {
+                node.links.is_empty() && other.links.is_empty()
+            } else {
+                node.links.len() == other.links.len()
+                    && node
+                        .links
+                        .iter()
+                        .zip(&other.links)
+                        .all(|(a, b)| a.0 == b.0 && a.1 == b.1)
+            };
             if node.label.len() > other.label.len()
                 || node.self_roles.len() != other.self_roles.len()
-                || !node.links.is_empty()
-                || !other.links.is_empty()
+                || !same_links
                 || !node
                     .self_roles
                     .iter()
@@ -7725,24 +7842,6 @@ impl Search<'_, '_, '_> {
     /// earlier nodes `t < x` (and their parents `< t < x`), mutating node `k` only
     /// invalidates suffix `k..blocked_valid_len`.
     fn ensure_blocking(&mut self) -> Result<(), Stop> {
-        if self.kb.counted.active {
-            let map = self.blocking_map()?;
-            let n = map.len();
-            if n > self.blocked_cache.capacity() {
-                let grown = (2 * self.blocked_cache.capacity()).max(n).max(4);
-                let add = grown.saturating_sub(self.blocked_cache.capacity());
-                self.mem.room(grown, self.s)?;
-                self.mem.other += add;
-                self.blocked_cache
-                    .reserve_exact(grown - self.blocked_cache.len());
-            }
-            self.blocked_cache.clear();
-            self.blocked_cache
-                .extend(map.into_iter().map(|b| !matches!(b, BlockState::Unblocked)));
-            self.blocked_valid_len = 0;
-            self.blocked_dirty_from = usize::MAX;
-            return Ok(());
-        }
         let n = self.st.nodes.len();
         if self.blocked_valid_len == n && self.blocked_dirty_from >= n {
             return Ok(());
@@ -7814,7 +7913,7 @@ impl Search<'_, '_, '_> {
         let active = n - from;
         let bytes = active * (6 * size_of::<(u64, u64)>() + 4 * size_of::<Vec<u32>>());
         self.mem.room(bytes, self.s)?;
-        let use_subset = self.st.nom_node.is_empty();
+        let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
         for x in from as u32..n as u32 {
             if (x - from as u32).is_multiple_of(32) {
                 self.tick()?;
@@ -7832,26 +7931,40 @@ impl Search<'_, '_, '_> {
             if pnode.is_nominal {
                 continue;
             }
+            let is_proxy = self.kb.counted.active && node.proxy.is_some();
             let key = (node.sig, node.links_sig);
-            let mut found = self
-                .blocked_seen
-                .get(&key)
-                .is_some_and(|earlier| earlier.iter().any(|&t| self.can_block(t, x)));
+            let mut found = self.blocked_seen.get(&key).is_some_and(|earlier| {
+                earlier.iter().any(|&t| {
+                    let other = &self.st.nodes[t as usize];
+                    self.can_block(t, x)
+                        && (!self.kb.counted.active
+                            || (self.same_proxy_region(x, t)
+                                && node.proxy.as_ref().is_none_or(|pe| {
+                                    self.same_parent_anchors(parent, other.parent, pe.comp)
+                                })))
+                })
+            });
             let akey = node.atoms_sig;
-            if !found && use_subset {
+            if !found && use_subset && !is_proxy {
                 let mut cands = [0u32; 8];
                 let mut n_cands = 0usize;
                 let x_len = node.label.len();
                 if let Some(earlier) = self.blocked_by_atoms.get(&akey) {
                     for &t in earlier.iter().rev().take(4) {
-                        if self.st.nodes[t as usize].label.len() >= x_len {
+                        let tn = &self.st.nodes[t as usize];
+                        if (!self.kb.counted.active || tn.proxy.is_none())
+                            && tn.label.len() >= x_len
+                        {
                             cands[n_cands] = t;
                             n_cands += 1;
                         }
                     }
                     let head_lim = earlier.len().saturating_sub(4).min(4);
                     for &t in earlier.iter().take(head_lim) {
-                        if self.st.nodes[t as usize].label.len() >= x_len {
+                        let tn = &self.st.nodes[t as usize];
+                        if (!self.kb.counted.active || tn.proxy.is_none())
+                            && tn.label.len() >= x_len
+                        {
                             cands[n_cands] = t;
                             n_cands += 1;
                         }
@@ -7870,7 +7983,7 @@ impl Search<'_, '_, '_> {
             } else {
                 self.blocked_seen.entry(key).or_default().push(x);
                 self.blocked_keys[x as usize] = Some(key);
-                if use_subset {
+                if use_subset && !is_proxy {
                     self.blocked_by_atoms.entry(akey).or_default().push(x);
                     self.blocked_atom_keys[x as usize] = Some(akey);
                 }
@@ -7897,6 +8010,8 @@ impl Search<'_, '_, '_> {
         let p = (r / 2) as usize;
         let count = self.kb.counted.observers_by_role[p].len();
         for at in 0..count {
+            // A miss never calls add, even for a role with thousands of observers.
+            self.s.scan_step()?;
             let obs_idx = self.kb.counted.observers_by_role[p][at] as usize;
             let obs = self.kb.counted.observers[obs_idx];
             let db = if obs.target == TOP {
@@ -7931,6 +8046,7 @@ impl Search<'_, '_, '_> {
             let p = (r / 2) as usize;
             let count = search.kb.counted.observers_by_role[p].len();
             for at in 0..count {
+                search.s.scan_step()?;
                 let obs_idx = search.kb.counted.observers_by_role[p][at] as usize;
                 let obs = search.kb.counted.observers[obs_idx];
                 if obs.target == target_con {
@@ -7996,29 +8112,30 @@ impl Search<'_, '_, '_> {
         };
         // Proxy children
         for &(_, child) in &plan.children {
+            self.s.scan_step()?;
             if self.st.nodes[child as usize].pruned {
                 continue;
             }
-            let Some(pe) = self.st.nodes[child as usize].proxy.clone() else {
+            let node = Rc::clone(&self.st.nodes[child as usize]);
+            let Some(pe) = &node.proxy else {
                 continue;
             };
             for &r in pe.region.roles.iter() {
+                self.s.scan_step()?;
                 self.fire_global_observers_for_edge(source, child, r, pe.existence_dep)?;
                 self.fire_some_guards_for_edge(source, child, r, pe.existence_dep)?;
             }
         }
         // Anchors
         for slot in &plan.anchor_slots {
+            self.s.scan_step()?;
             let a = self.rep(slot.rep);
             if self.st.nodes[a as usize].pruned {
                 continue;
             }
             for &r in slot.chosen_roles.iter() {
-                let edge_dep = if a == source {
-                    self.self_dep(source, r).unwrap_or(slot.dep)
-                } else {
-                    self.link_dep(source, a, r).unwrap_or(slot.dep)
-                };
+                self.s.scan_step()?;
+                let edge_dep = self.anchor_dep(source, a, r).unwrap_or(slot.dep);
                 let d = self.union(edge_dep, slot.dep)?;
                 self.fire_global_observers_for_edge(source, a, r, d)?;
                 self.fire_some_guards_for_edge(source, a, r, d)?;
@@ -8085,6 +8202,7 @@ impl Search<'_, '_, '_> {
             let w_links = self.st.nodes[w as usize].links.clone();
             let w_children = self.st.nodes[w as usize].children.clone();
             self.change(w, 0)?.pruned = true;
+            self.invalidate_blocking(w);
             for (u, r, _) in w_links {
                 if !self.st.nodes[u as usize].pruned {
                     self.remove_link_entry(u, w, inv(r))?;
@@ -8124,17 +8242,17 @@ impl Search<'_, '_, '_> {
         }
     }
 
-    fn is_pure_nominal_concept(&self, c: u32) -> bool {
-        match &self.kb.cons[c as usize] {
+    fn is_pure_nominal_concept(&self, c: u32) -> Result<bool, Error> {
+        Ok(match &self.kb.cons[c as usize] {
             Con::Nom(_) => true,
             Con::Or(ds) => {
                 !ds.is_empty()
-                    && ds
-                        .iter()
-                        .all(|&d| matches!(self.kb.cons[d as usize], Con::Nom(_)))
+                    && !self.s.scan_any(ds, |&d| {
+                        Ok(!matches!(self.kb.cons[d as usize], Con::Nom(_)))
+                    })?
             }
             _ => false,
-        }
+        })
     }
 
     /// Cooperative work + cancellation poll for counted-proxy inner loops.
@@ -8686,12 +8804,14 @@ impl Search<'_, '_, '_> {
                     }
                 }
             } else {
-                if self.kb.asymmetric[t as usize] && self.link_dep(source, anchor, inv(t)).is_some()
+                if self.kb.asymmetric[t as usize]
+                    && self.anchor_dep(source, anchor, inv(t)).is_some()
                 {
                     return Ok(false);
                 }
                 for &u in self.kb.disjoint_roles[t as usize].iter() {
-                    if self.link_dep(source, anchor, u).is_some() || sups.binary_search(&u).is_ok()
+                    if self.anchor_dep(source, anchor, u).is_some()
+                        || sups.binary_search(&u).is_ok()
                     {
                         return Ok(false);
                     }
@@ -8713,6 +8833,7 @@ impl Search<'_, '_, '_> {
             }
             ny.up.sort_unstable_by_key(|e| e.0);
         }
+        self.invalidate_blocking(y);
         self.tick()?;
         for &t in roles {
             for at in 0..self.kb.range[t as usize].len() {
@@ -8743,6 +8864,7 @@ impl Search<'_, '_, '_> {
         enum_complete: bool,
         interface_sig: u64,
         dep: u32,
+        record_assumptions: bool,
     ) -> Result<(), Stop> {
         let mut held = anchor_slots_credit;
         let res = self.install_count_plan_inner(
@@ -8753,6 +8875,7 @@ impl Search<'_, '_, '_> {
             enum_complete,
             interface_sig,
             dep,
+            record_assumptions,
             &mut held,
         );
         if held > 0 {
@@ -8771,6 +8894,7 @@ impl Search<'_, '_, '_> {
         enum_complete: bool,
         interface_sig: u64,
         dep: u32,
+        record_assumptions: bool,
         held: &mut usize,
     ) -> Result<(), Stop> {
         let source = self.rep(source);
@@ -8780,34 +8904,48 @@ impl Search<'_, '_, '_> {
         self.prune_count_plan(source, comp)?;
 
         // Pre-admit `CountPlanState.children` capacity before allocating/pushing proxy children.
-        let occupied = shared.counts.iter().filter(|&&mult| mult > 0).count();
+        let mut occupied = 0usize;
+        for &mult in &shared.counts {
+            self.s.scan_step()?;
+            occupied += usize::from(mult > 0);
+        }
         let children_bytes = occupied.saturating_mul(size_of::<(usize, u32)>());
         self.mem.take(children_bytes, self.s)?;
         *held = held.saturating_add(children_bytes);
         let mut children: Vec<(usize, u32)> = Vec::with_capacity(occupied);
         for (ci, &mult) in shared.counts.iter().enumerate() {
+            self.s.scan_step()?;
             if mult == 0 {
                 continue;
             }
+            // Materializing the three sorted slices may briefly hold both a
+            // growing vector and its replacement. Each nonempty vector starts
+            // at four entries and at most doubles on growth.
+            let mut key_mem = Held::new(self.s.meter);
+            let width =
+                shared.interface.roles.len().max(4) + 2 * shared.interface.preds.len().max(4);
+            key_mem.grow(3 * width * size_of::<u32>(), self.s)?;
             let sem_key = SemanticRegionKey::from_region(&shared.interface, &shared.columns[ci]);
-            self.record_count_assumption(
-                source,
-                comp,
-                interface_sig,
-                sem_key.clone(),
-                ColumnAssumption::Positive,
-                dep,
-            )?;
+            if record_assumptions {
+                self.record_count_assumption(
+                    source,
+                    comp,
+                    interface_sig,
+                    sem_key.clone(),
+                    ColumnAssumption::Positive,
+                    dep,
+                )?;
+            }
             let y = self.alloc_node(source, false, 0)?;
-            let pe = ProxyEdge {
+            let pe_bytes = size_of::<ProxyEdge>().saturating_add(sem_key.heap_bytes());
+            let child = self.change(y, pe_bytes)?;
+            child.proxy = Some(ProxyEdge {
                 owner: source,
                 comp,
                 region: sem_key.clone(),
                 multiplicity: mult,
                 existence_dep: dep,
-            };
-            let pe_bytes = size_of::<ProxyEdge>().saturating_add(pe.heap_bytes());
-            self.change(y, pe_bytes)?.proxy = Some(pe);
+            });
             // Install globals with `dep` (never `0`!) so an optional proxy never backjumps
             // past its own creation choice.
             self.apply_global_with_dep(y, dep)?;
@@ -8815,15 +8953,22 @@ impl Search<'_, '_, '_> {
             self.link_proxy(y, &sem_key.roles, dep)?;
             // Install exact signed region predicates onto `y`.
             for &c in sem_key.pos.iter() {
+                self.s.scan_step()?;
                 self.add(y, c, dep)?;
             }
             for &c in sem_key.neg.iter() {
+                self.s.scan_step()?;
                 let nc = self.kb.not(c, self.s)?;
                 self.add(y, nc, dep)?;
             }
             children.push((ci, y));
         }
 
+        let mut slot_bytes = vec_bytes(&anchor_slots);
+        for slot in &anchor_slots {
+            self.s.scan_step()?;
+            slot_bytes = slot_bytes.saturating_add(slot.heap_bytes());
+        }
         let state_bytes = size_of::<CountPlanState>()
             .saturating_add(2 * size_of::<usize>())
             .saturating_add(
@@ -8831,12 +8976,7 @@ impl Search<'_, '_, '_> {
                     .capacity()
                     .saturating_mul(size_of::<(usize, u32)>()),
             )
-            .saturating_add(
-                anchor_slots
-                    .capacity()
-                    .saturating_mul(size_of::<AnchorSlot>()),
-            )
-            .saturating_add(anchor_slots.iter().map(AnchorSlot::heap_bytes).sum());
+            .saturating_add(slot_bytes);
         let transferred = *held;
         let live = self
             .mem
@@ -8864,38 +9004,48 @@ impl Search<'_, '_, '_> {
         &mut self,
         source: u32,
         comp: u32,
+        held: &mut Held<'_>,
     ) -> Result<Vec<(u32, Vec<u32>, u32)>, Stop> {
-        let mut by_rep: HashMap<u32, (Vec<u32>, u32)> = HashMap::new();
-        let n_sr = self.st.nodes[source as usize].self_roles.len();
-        for idx in 0..n_sr {
-            let (r, e) = self.st.nodes[source as usize].self_roles[idx];
+        let mut scratch = Held::new(self.s.meter);
+        let mut edges = Vec::new();
+        let mut collect = |rep, r, dep| -> Result<(), Error> {
+            self.s.scan_step()?;
             if self.kb.counted.role_in_comp(r, comp) {
-                let entry = by_rep.entry(source).or_insert_with(|| (Vec::new(), 0));
-                entry.0.push(r);
-                entry.1 = self.union(entry.1, e)?;
+                scratch.push_vec(&mut edges, (rep, r, dep), self.s)?;
+            }
+            Ok(())
+        };
+        let node = &self.st.nodes[source as usize];
+        for &(r, dep) in &node.self_roles {
+            collect(source, r, dep)?;
+        }
+        if let Some(parent) = self.nominal_parent(source) {
+            for &(r, dep) in &node.up {
+                collect(parent, inv(r), dep)?;
             }
         }
-        let n_lk = self.st.nodes[source as usize].links.len();
-        for idx in 0..n_lk {
-            let (raw_y, r, e) = self.st.nodes[source as usize].links[idx];
-            if self.kb.counted.role_in_comp(r, comp) {
-                let y = self.rep(raw_y);
-                if !self.st.nodes[y as usize].pruned {
-                    let entry = by_rep.entry(y).or_insert_with(|| (Vec::new(), 0));
-                    entry.0.push(r);
-                    entry.1 = self.union(entry.1, e)?;
-                }
+        for &(raw, r, dep) in &node.links {
+            let rep = self.rep(raw);
+            if !self.st.nodes[rep as usize].pruned {
+                collect(rep, r, dep)?;
+            } else {
+                self.s.scan_step()?;
             }
         }
-        let mut out: Vec<(u32, Vec<u32>, u32)> = by_rep
-            .into_iter()
-            .map(|(rep, (mut roles, dep))| {
-                roles.sort_unstable();
-                roles.dedup();
-                (rep, roles, dep)
-            })
-            .collect();
-        out.sort_unstable_by_key(|e| e.0);
+
+        dl_rules::sort_polled(&mut edges, &mut |_| self.s.scan_step())?;
+        let mut out: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+        for (rep, r, dep) in edges {
+            self.s.scan_step()?;
+            if out.last().is_none_or(|entry| entry.0 != rep) {
+                held.push_vec(&mut out, (rep, Vec::new(), 0), self.s)?;
+            }
+            let (_, roles, edge_dep) = out.last_mut().unwrap();
+            if roles.last() != Some(&r) {
+                held.push_vec(roles, r, self.s)?;
+            }
+            *edge_dep = self.union(*edge_dep, dep)?;
+        }
         Ok(out)
     }
 
@@ -8917,6 +9067,7 @@ impl Search<'_, '_, '_> {
         }
         let _plan_dep = plan.plan_dep;
         for &(ci, child) in &plan.children {
+            self.s.scan_step()?;
             if (child as usize) >= self.st.nodes.len()
                 || self.st.nodes[child as usize].pruned
                 || self.st.nodes[child as usize].parent != source
@@ -8927,6 +9078,9 @@ impl Search<'_, '_, '_> {
                     .is_none_or(|pe| pe.multiplicity != plan.shared.counts[ci])
             {
                 return Ok(false);
+            }
+            if self.st.nodes[source as usize].count_assumptions.is_empty() {
+                continue;
             }
             let sem =
                 SemanticRegionKey::from_region(&plan.shared.interface, &plan.shared.columns[ci]);
@@ -8945,11 +9099,13 @@ impl Search<'_, '_, '_> {
         }
 
         // Check required anchors match `plan.anchor_slots` with distinct live reps & valid types.
-        let req_anchors = self.collect_required_anchors(source, comp)?;
+        let mut anchor_mem = Held::new(self.s.meter);
+        let req_anchors = self.collect_required_anchors(source, comp, &mut anchor_mem)?;
         if req_anchors.len() != plan.anchor_slots.len() {
             return Ok(false);
         }
         for ((rep, req_roles, _), slot) in req_anchors.iter().zip(&plan.anchor_slots) {
+            self.s.scan_step()?;
             if *rep != slot.rep
                 || self.rep(slot.rep) != slot.rep
                 || self.st.nodes[slot.rep as usize].pruned
@@ -8958,6 +9114,7 @@ impl Search<'_, '_, '_> {
                 return Ok(false);
             }
             for &(c, pos) in slot.interface_type.iter() {
+                self.s.scan_step()?;
                 let want = if pos { c } else { self.kb.not(c, self.s)? };
                 if !self.has_or_disjoint(slot.rep, want) {
                     return Ok(false);
@@ -8966,49 +9123,39 @@ impl Search<'_, '_, '_> {
         }
 
         // Check all active `Least`, `Most`, and `All` constraints on `source` in `comp`.
-        let label = self.st.nodes[source as usize].label.clone();
-        for &(c, _) in &label {
+        let node = Rc::clone(&self.st.nodes[source as usize]);
+        for &(c, _) in &node.label {
+            self.s.scan_step()?;
             match self.kb.cons[c as usize] {
                 Con::Least(1, r, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {
                     if self.kb.counted.role_in_comp(r, comp)
                         && let Con::Nom(i) = self.kb.cons[q as usize]
                     {
                         let z = self.rep(self.st.nom_node[i as usize]);
-                        let has_edge = if z == source {
-                            self.self_dep(source, r).is_some()
-                        } else {
-                            self.link_dep(source, z, r).is_some()
-                        };
+                        let has_edge = self.anchor_dep(source, z, r).is_some();
                         if !has_edge {
                             return Ok(false);
                         }
                     }
                 }
                 Con::Least(n, r, q) if self.kb.counted.role_in_comp(r, comp) => {
-                    let nq = if q == TOP {
-                        None
-                    } else {
-                        Some(self.kb.not(q, self.s)?)
-                    };
                     let mut total = 0u128;
                     for &(ci, child) in &plan.children {
+                        self.s.scan_step()?;
                         if self.edge_dep(child, r).is_none() {
                             continue;
                         }
                         if q == TOP || self.has_or_disjoint(child, q) {
                             total = total.saturating_add(plan.shared.counts[ci]);
-                        } else if nq.is_some_and(|not_q| !self.has_or_disjoint(child, not_q)) {
-                            return Ok(false);
                         }
                     }
                     for slot in &plan.anchor_slots {
+                        self.s.scan_step()?;
                         if slot.chosen_roles.binary_search(&r).is_err() {
                             continue;
                         }
                         if q == TOP || self.has_or_disjoint(slot.rep, q) {
                             total = total.saturating_add(1);
-                        } else if nq.is_some_and(|not_q| !self.has_or_disjoint(slot.rep, not_q)) {
-                            return Ok(false);
                         }
                     }
                     if total < u128::from(n) {
@@ -9023,6 +9170,7 @@ impl Search<'_, '_, '_> {
                     };
                     let mut total = 0u128;
                     for &(ci, child) in &plan.children {
+                        self.s.scan_step()?;
                         if self.edge_dep(child, r).is_none() {
                             continue;
                         }
@@ -9033,6 +9181,7 @@ impl Search<'_, '_, '_> {
                         }
                     }
                     for slot in &plan.anchor_slots {
+                        self.s.scan_step()?;
                         if slot.chosen_roles.binary_search(&r).is_err() {
                             continue;
                         }
@@ -9048,11 +9197,13 @@ impl Search<'_, '_, '_> {
                 }
                 Con::All(r, f) if self.kb.counted.role_in_comp(r, comp) => {
                     for &(_, child) in &plan.children {
+                        self.s.scan_step()?;
                         if self.edge_dep(child, r).is_some() && !self.has(child, f) {
                             return Ok(false);
                         }
                     }
                     for slot in &plan.anchor_slots {
+                        self.s.scan_step()?;
                         if slot.chosen_roles.binary_search(&r).is_ok() && !self.has(slot.rep, f) {
                             return Ok(false);
                         }
@@ -9061,7 +9212,477 @@ impl Search<'_, '_, '_> {
                 _ => {}
             }
         }
+        for &r in self.kb.counted.role_components[comp as usize].roles.iter() {
+            if self.kb.functional[r as usize] {
+                let mut total = 0u128;
+                for &(ci, child) in &plan.children {
+                    self.s.scan_step()?;
+                    if self.edge_dep(child, r).is_some() {
+                        total = total.saturating_add(plan.shared.counts[ci]);
+                    }
+                }
+                for slot in &plan.anchor_slots {
+                    self.s.scan_step()?;
+                    if slot.chosen_roles.binary_search(&r).is_ok() {
+                        total = total.saturating_add(1);
+                    }
+                }
+                if total > 1 {
+                    return Ok(false);
+                }
+            }
+        }
         Ok(true)
+    }
+
+    /// Deterministic fast path for `(source, comp)` when there are NO upper-bound (`Most` or
+    /// functional) constraints on `comp` and no `ObjectOneOf` / nominal fillers: each `Least`
+    /// row is witnessed directly by an independent proxy child of multiplicity `n - anchors`
+    /// without `2^k` region enumeration, ILP solving, or `CountSupportCut` branching.
+    /// Returns `Ok(Some(changed))` when handled, or `Ok(None)` to fall back to the full ILP path.
+    fn try_solve_counted_unconstrained(
+        &mut self,
+        source: u32,
+        comp: u32,
+        label: &[(u32, u32)],
+        req_anchors: &[(u32, Vec<u32>, u32)],
+    ) -> Result<Option<bool>, Stop> {
+        let mut held = 0;
+        let result = self.solve_unconstrained_inner(source, comp, label, req_anchors, &mut held);
+        self.mem.give(held);
+        result
+    }
+
+    fn solve_unconstrained_inner(
+        &mut self,
+        source: u32,
+        comp: u32,
+        label: &[(u32, u32)],
+        req_anchors: &[(u32, Vec<u32>, u32)],
+        temp_credit: &mut usize,
+    ) -> Result<Option<bool>, Stop> {
+        let budget = self.st.count.budget;
+        let s = self.s;
+        let step = |work: &mut usize| -> Result<(), Stop> {
+            s.scan_step()?;
+            if s.work.get().is_multiple_of(32) {
+                *work = work.checked_sub(1).ok_or(Stop::Over)?;
+            }
+            Ok(())
+        };
+        let mut scratch = Held::new(s.meter);
+        let nroles = self.kb.counted.role_components[comp as usize].roles.len();
+        if nroles > budget.ilp.max_roles {
+            return Err(Stop::Over);
+        }
+        let mut base_dep = 0u32;
+        for &(_, _, ed) in req_anchors {
+            step(self.work)?;
+            base_dep = self.union(base_dep, ed)?;
+        }
+
+        let mut preds: Vec<u32> = Vec::new();
+        let mut pred_idx = FxHashMap::default();
+        let mut least_map: FxHashMap<(usize, u32), u128> = FxHashMap::default();
+        for &(c, d) in label {
+            step(self.work)?;
+            match self.kb.cons[c as usize] {
+                Con::Least(1, _, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {}
+                Con::Least(n, r, q) if n > 0 => {
+                    if let Some(lr) = self.kb.counted.local_role_index(r, comp) {
+                        base_dep = self.union(base_dep, d)?;
+                        if q == BOT {
+                            let live = self.live_choice_dep()?;
+                            let live_dep = self.union(base_dep, live)?;
+                            self.clash_on(source, live_dep)?;
+                            unreachable!()
+                        }
+                        if self.is_pure_nominal_concept(q)? {
+                            return Ok(None);
+                        }
+                        if q != TOP && self.canonical_pred(q)?.is_none() {
+                            return Ok(None);
+                        }
+                        let entry = scratch.map_entry(&mut least_map, (lr, q), s)?;
+                        *entry = (*entry).max(u128::from(n));
+                    }
+                }
+                Con::All(r, _) if self.kb.counted.role_in_comp(r, comp) => {
+                    base_dep = self.union(base_dep, d)?;
+                }
+                _ => {}
+            }
+        }
+
+        if least_map.len() < 2 {
+            return Ok(None);
+        }
+
+        // Build local role closure & disjointness tables.
+        let role_bytes = nroles.saturating_mul(2 * size_of::<Vec<usize>>() + size_of::<u32>());
+        self.mem.take(role_bytes, s)?;
+        *temp_credit += role_bytes;
+        let mut role_sup: Vec<Vec<usize>> = vec![Vec::new(); nroles];
+        let mut role_disjoint: Vec<Vec<usize>> = vec![Vec::new(); nroles];
+        for i in 0..nroles {
+            step(self.work)?;
+            let comp_roles: &[u32] = &self.kb.counted.role_components[comp as usize].roles;
+            let r = comp_roles[i];
+            for &u in self.kb.sup[r as usize].iter() {
+                step(self.work)?;
+                if let Ok(j) = comp_roles.binary_search(&u) {
+                    Self::admit_vec_push_ledger(
+                        &mut role_sup[i],
+                        j,
+                        &mut self.mem,
+                        s,
+                        temp_credit,
+                    )?;
+                }
+            }
+            for &d in self.kb.disjoint_roles[r as usize].iter() {
+                step(self.work)?;
+                if let Ok(j) = comp_roles.binary_search(&d) {
+                    Self::admit_vec_push_ledger(
+                        &mut role_disjoint[i],
+                        j,
+                        &mut self.mem,
+                        s,
+                        temp_credit,
+                    )?;
+                }
+            }
+        }
+
+        // Collect ONLY contradicted observers (whose effect is already contradicted on `source`).
+        // Non-contradicted observers fire dynamically via `fire_count_observers` / target hooks.
+        scratch.grow(
+            nroles.saturating_mul(size_of::<bool>() + size_of::<Vec<(usize, bool)>>()),
+            s,
+        )?;
+        let mut forbidden_role: Vec<bool> = vec![false; nroles];
+        let mut forced_lits_by_role: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nroles];
+        let mut index_mem = Held::new(s.meter);
+        let mut add_fast_pred = |search: &mut Self,
+                                 c: u32,
+                                 preds: &mut Vec<u32>,
+                                 pred_idx: &mut FxHashMap<u32, usize>|
+         -> Result<Option<(usize, bool)>, Stop> {
+            let Some((canon, pos)) = search.canonical_pred(c)? else {
+                return Ok(None);
+            };
+            let idx = if let Some(&i) = pred_idx.get(&canon) {
+                i
+            } else {
+                let i = preds.len();
+                if i >= budget.ilp.max_atoms {
+                    return Err(Stop::Over);
+                }
+                Self::admit_vec_push_ledger(preds, canon, &mut search.mem, s, temp_credit)?;
+                *index_mem.map_entry(pred_idx, canon, s)? = i;
+                i
+            };
+            Ok(Some((idx, pos)))
+        };
+
+        for gi in 0..self.st.nodes[source as usize].some_guards.len() {
+            let (r, target, rest, dg) = self.st.nodes[source as usize].some_guards[gi];
+            step(self.work)?;
+            if let Some(lr) = self.kb.counted.local_role_index(r, comp)
+                && !self.has(source, rest)
+            {
+                let eff_contradicted = rest == BOT
+                    || self
+                        .kb
+                        .try_not(rest, self.s)?
+                        .is_some_and(|nr| self.has(source, nr));
+                if eff_contradicted {
+                    base_dep = self.union(base_dep, dg)?;
+                    if let Some(nr) = self.kb.try_not(rest, self.s)?
+                        && let Some(dn) = self.dep_of(source, nr)
+                    {
+                        base_dep = self.union(base_dep, dn)?;
+                    }
+                    if target == TOP {
+                        forbidden_role[lr] = true;
+                    } else if let Some((pi, pos)) =
+                        add_fast_pred(self, target, &mut preds, &mut pred_idx)?
+                    {
+                        scratch.push_vec(&mut forced_lits_by_role[lr], (pi, !pos), s)?;
+                    }
+                } else if matches!(self.kb.cons[rest as usize], Con::Or(_)) {
+                    // Disjunctive observer effects (e.g. `∃r.G ⊑ C1 ⊔ C2` under `¬C1 ∧ ¬C2`)
+                    // stay on the full ILP path so observer targets are eagerly split.
+                    return Ok(None);
+                }
+            }
+        }
+        for lr in 0..nroles {
+            step(self.work)?;
+            let r = self.kb.counted.role_components[comp as usize].roles[lr];
+            let p_idx = (r / 2) as usize;
+            let ocount = self.kb.counted.observers_by_role[p_idx].len();
+            for at in 0..ocount {
+                step(self.work)?;
+                let obs_idx = self.kb.counted.observers_by_role[p_idx][at] as usize;
+                let obs = self.kb.counted.observers[obs_idx];
+                if self.has(source, obs.effect) {
+                    continue;
+                }
+                let eff_contradicted = obs.effect == BOT
+                    || self
+                        .kb
+                        .try_not(obs.effect, self.s)?
+                        .is_some_and(|ne| self.has(source, ne));
+                if eff_contradicted {
+                    if let Some(ne) = self.kb.try_not(obs.effect, self.s)?
+                        && let Some(de) = self.dep_of(source, ne)
+                    {
+                        base_dep = self.union(base_dep, de)?;
+                    }
+                    if obs.target == TOP {
+                        forbidden_role[lr] = true;
+                    } else if let Some((pi, pos)) =
+                        add_fast_pred(self, obs.target, &mut preds, &mut pred_idx)?
+                    {
+                        scratch.push_vec(&mut forced_lits_by_role[lr], (pi, !pos), s)?;
+                    }
+                } else if matches!(self.kb.cons[obs.effect as usize], Con::Or(_)) {
+                    return Ok(None);
+                }
+            }
+        }
+
+        // Register filler predicates and sort rows deterministically.
+        type FastLeastEntry = (usize, u32, Option<(usize, bool)>, u128);
+        let mut least_entries: Vec<FastLeastEntry> = Vec::new();
+        scratch.reserve_vec(&mut least_entries, least_map.len(), s)?;
+        let mut least_keys = Vec::new();
+        scratch.reserve_vec(&mut least_keys, least_map.len(), s)?;
+        for &key in least_map.keys() {
+            step(self.work)?;
+            least_keys.push(key);
+        }
+        dl_rules::sort_polled(&mut least_keys, &mut |_| step(self.work))?;
+        for (lr, q) in least_keys {
+            step(self.work)?;
+            let min_n = least_map[&(lr, q)];
+            let filler = if q == TOP {
+                None
+            } else {
+                add_fast_pred(self, q, &mut preds, &mut pred_idx)?
+            };
+            least_entries.push((lr, q, filler, min_n));
+        }
+
+        let live = self.live_choice_dep()?;
+        let live_dep = self.union(base_dep, live)?;
+
+        // Build one independent proxy column per unsatisfied `Least` row.
+        // Each row contributes at most one column. Allow for the temporary hash key,
+        // both boxed-slice conversions and all three bitsets on every anchor and column.
+        let bits = WordSet::word_count(nroles)
+            .saturating_add(2 * WordSet::word_count(preds.len()))
+            .saturating_mul(size_of::<u64>());
+        let nrows = least_entries.len();
+        let column_bytes = size_of::<RegionKey>() + size_of::<u128>();
+        let payload_bound = size_of::<SharedCountPlanData>()
+            .saturating_add(2 * size_of::<usize>())
+            .saturating_add(nrows.saturating_mul(size_of::<CountRow>() + column_bytes + bits))
+            .saturating_add(
+                req_anchors
+                    .len()
+                    .saturating_mul(size_of::<AnchorChoice>() + bits),
+            );
+        self.mem.take(payload_bound, s)?;
+        *temp_credit += payload_bound;
+        scratch.grow(nrows.saturating_mul(column_bytes + bits), s)?;
+        let mut columns_vec: Vec<RegionKey> = Vec::with_capacity(nrows);
+        let mut counts_vec: Vec<u128> = Vec::with_capacity(nrows);
+        let mut col_map: FxHashMap<RegionKey, usize> = FxHashMap::default();
+        let mut rows: Vec<CountRow> = Vec::with_capacity(least_entries.len());
+        for (lr, q, filler, min_n) in least_entries {
+            step(self.work)?;
+            rows.push(CountRow {
+                role: lr,
+                filler,
+                min: min_n,
+                max: None,
+            });
+            let r = self.kb.counted.role_components[comp as usize].roles[lr];
+            let mut anchor_sat = 0u128;
+            for (rep, req_roles, _) in req_anchors {
+                step(self.work)?;
+                if req_roles.binary_search(&r).is_ok()
+                    && (q == TOP || self.has_or_disjoint(*rep, q))
+                {
+                    anchor_sat = anchor_sat.saturating_add(1);
+                }
+            }
+            let need = min_n.saturating_sub(anchor_sat);
+            if need == 0 {
+                continue;
+            }
+            // Check role-disjointness and forbidden-role clashes within `role_sup[lr]`.
+            let sup = &role_sup[lr];
+            for (si, &a) in sup.iter().enumerate() {
+                step(self.work)?;
+                if forbidden_role[a] {
+                    self.clash_on(source, live_dep)?;
+                    unreachable!()
+                }
+                for &b in &sup[si + 1..] {
+                    step(self.work)?;
+                    if role_disjoint[a].contains(&b) {
+                        self.clash_on(source, live_dep)?;
+                        unreachable!()
+                    }
+                }
+            }
+            let mut rbits = WordSet::new(nroles);
+            let mut pos_bits = WordSet::new(preds.len());
+            let mut neg_bits = WordSet::new(preds.len());
+            for &t in sup {
+                step(self.work)?;
+                rbits.set(t);
+            }
+            if let Some((pi, pos)) = filler {
+                if pos {
+                    pos_bits.set(pi);
+                } else {
+                    neg_bits.set(pi);
+                }
+            }
+            for &t in sup {
+                step(self.work)?;
+                for &(opi, opos) in &forced_lits_by_role[t] {
+                    step(self.work)?;
+                    if opos {
+                        if neg_bits.get(opi) {
+                            self.clash_on(source, live_dep)?;
+                            unreachable!()
+                        }
+                        pos_bits.set(opi);
+                    } else {
+                        if pos_bits.get(opi) {
+                            self.clash_on(source, live_dep)?;
+                            unreachable!()
+                        }
+                        neg_bits.set(opi);
+                    }
+                }
+            }
+            let rk = RegionKey {
+                roles: rbits,
+                positive: pos_bits,
+                negative: neg_bits,
+            };
+            if let Some(&ci) = col_map.get(&rk) {
+                counts_vec[ci] = counts_vec[ci].max(need);
+            } else {
+                let ci = columns_vec.len();
+                if ci >= budget.max_regions.min(budget.ilp.max_regions) {
+                    return Err(Stop::Over);
+                }
+                *scratch.map_entry(&mut col_map, rk.clone(), s)? = ci;
+                columns_vec.push(rk);
+                counts_vec.push(need);
+            }
+        }
+        drop(col_map);
+
+        // Pre-admit `anchor_slots` (empty `interface_type` since no `Most` needs anchor splitting).
+        let mut anchor_slots_credit = req_anchors.len().saturating_mul(size_of::<AnchorSlot>());
+        for (_, req_roles, _) in req_anchors {
+            step(self.work)?;
+            anchor_slots_credit = anchor_slots_credit.saturating_add(
+                req_roles
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_mul(size_of::<u32>()),
+            );
+        }
+        self.mem.take(anchor_slots_credit, self.s)?;
+        *temp_credit = temp_credit.saturating_add(anchor_slots_credit);
+
+        let mut anchor_choices: Vec<AnchorChoice> = Vec::with_capacity(req_anchors.len());
+        let mut anchor_slots: Vec<AnchorSlot> = Vec::with_capacity(req_anchors.len());
+        for (rep, req_roles, edge_dep) in req_anchors {
+            step(self.work)?;
+            let mut rbits = WordSet::new(nroles);
+            for &r in req_roles {
+                step(self.work)?;
+                if let Some(lr) = self.kb.counted.local_role_index(r, comp) {
+                    rbits.set(lr);
+                }
+            }
+            anchor_choices.push(AnchorChoice {
+                rep: *rep,
+                roles: rbits,
+                positive: WordSet::new(preds.len()),
+                negative: WordSet::new(preds.len()),
+            });
+            anchor_slots.push(AnchorSlot {
+                rep: *rep,
+                required_roles: req_roles.clone().into_boxed_slice(),
+                chosen_roles: req_roles.clone().into_boxed_slice(),
+                interface_type: Box::new([]),
+                dep: *edge_dep,
+            });
+        }
+
+        let mut interface_sig = mix(comp)
+            .wrapping_mul(31)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        for &p in &preds {
+            step(self.work)?;
+            interface_sig = interface_sig.wrapping_mul(31).wrapping_add(mix(p));
+        }
+
+        let interface = CountInterface {
+            roles: self.kb.counted.role_components[comp as usize]
+                .roles
+                .to_vec(),
+            role_sup,
+            role_disjoint,
+            preds,
+            rows,
+            observers: Vec::new(),
+            role_clauses: Vec::new(),
+            forced_false_anon: Vec::new(),
+            forced_true_anon: Vec::new(),
+            anchors: anchor_choices,
+        };
+        // Every ledger allocation except the slots now belongs to the shared
+        // payload. Boxing sheds the unused column capacity. The scratch guard
+        // covers the old buffers until both conversions have finished.
+        let unused = (nrows - columns_vec.len()) * (column_bytes + bits);
+        let payload_bytes = *temp_credit - anchor_slots_credit - unused;
+        let columns = columns_vec.into_boxed_slice();
+        let counts = counts_vec.into_boxed_slice();
+        let live_counter = self.mem.transfer_to_live(payload_bytes, payload_bytes, s)?;
+        *temp_credit -= payload_bytes;
+        let shared = Rc::new(SharedCountPlanData {
+            interface,
+            columns,
+            counts,
+            bytes: payload_bytes,
+            live: live_counter,
+        });
+
+        *temp_credit = temp_credit.saturating_sub(anchor_slots_credit);
+        self.install_count_plan(
+            source,
+            comp,
+            &shared,
+            anchor_slots,
+            anchor_slots_credit,
+            true,
+            interface_sig,
+            live_dep,
+            false,
+        )?;
+        Ok(Some(true))
     }
 
     /// Resolves the counted-proxy cardinality constraints of `(source, comp)`.
@@ -9091,11 +9712,26 @@ impl Search<'_, '_, '_> {
             return Ok(false);
         }
 
-        let req_anchors = self.collect_required_anchors(source, comp)?;
-        let label = self.st.nodes[source as usize].label.clone();
+        let mut anchor_mem = Held::new(self.s.meter);
+        let req_anchors = self.collect_required_anchors(source, comp, &mut anchor_mem)?;
+        let mut label = Vec::new();
+        anchor_mem.reserve_vec(
+            &mut label,
+            self.st.nodes[source as usize].label.len(),
+            self.s,
+        )?;
+        for &entry in &self.st.nodes[source as usize].label {
+            self.s.scan_step()?;
+            label.push(entry);
+        }
+        let comp_has_functional = self.kb.counted.role_components[comp as usize]
+            .roles
+            .iter()
+            .any(|&r| self.kb.functional[r as usize]);
         let mut has_least = false;
-        let mut has_most = false;
+        let mut has_most = comp_has_functional;
         for &(c, _) in &label {
+            self.s.scan_step()?;
             match self.kb.cons[c as usize] {
                 Con::Least(1, _, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {}
                 Con::Least(_, r, _) if self.kb.counted.role_in_comp(r, comp) => has_least = true,
@@ -9116,6 +9752,7 @@ impl Search<'_, '_, '_> {
             let before_sig = self.st.nodes[source as usize].sig;
             for (rep, roles, edge_dep) in &req_anchors {
                 for &r in roles {
+                    self.s.scan_step()?;
                     self.fire_global_observers_for_edge(source, *rep, r, *edge_dep)?;
                     self.fire_some_guards_for_edge(source, *rep, r, *edge_dep)?;
                 }
@@ -9146,6 +9783,20 @@ impl Search<'_, '_, '_> {
         if nroles > budget.ilp.max_roles {
             return Err(Stop::Over);
         }
+
+        // Deterministic unconstrained fast path: when `(source, comp)` has no `Most` or
+        // functional upper bounds and no `ObjectOneOf`, create one independent proxy per
+        // unsatisfied `Least` row without `2^k` region enumeration or ILP branching.
+        if has_least
+            && !has_most
+            && !comp_has_functional
+            && self.kb.counted.safe_forward_nominals
+            && let Some(changed) =
+                self.try_solve_counted_unconstrained(source, comp, &label, &req_anchors)?
+        {
+            return Ok(changed);
+        }
+
         let max_atoms = budget.ilp.max_atoms;
 
         // Build `CountInterface` for `(source, comp)`.
@@ -9205,6 +9856,15 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 _ => {}
+            }
+        }
+        if comp_has_functional {
+            for lr in 0..nroles {
+                let r = self.kb.counted.role_components[comp as usize].roles[lr];
+                if self.kb.functional[r as usize] {
+                    let entry = row_map.entry((lr, None)).or_insert((0, None));
+                    entry.1 = Some(entry.1.map_or(1, |cur| cur.min(1)));
+                }
             }
         }
         let mut rows: Vec<CountRow> = Vec::with_capacity(row_map.len());
@@ -9409,7 +10069,7 @@ impl Search<'_, '_, '_> {
         let mut forced_false_anon: Vec<usize> = Vec::new();
         let mut has_nom_pred = false;
         for (i, &c) in preds.iter().enumerate() {
-            if self.is_pure_nominal_concept(c) {
+            if self.is_pure_nominal_concept(c)? {
                 forced_false_anon.push(i);
                 has_nom_pred = true;
             }
@@ -9737,11 +10397,7 @@ impl Search<'_, '_, '_> {
                     for cand_rep in cand_reps {
                         for lr in 0..nroles {
                             let r = self.kb.counted.role_components[comp as usize].roles[lr];
-                            let already = if cand_rep == source {
-                                self.self_dep(source, r).is_some()
-                            } else {
-                                self.link_dep(source, cand_rep, r).is_some()
-                            };
+                            let already = self.anchor_dep(source, cand_rep, r).is_some();
                             if already {
                                 continue;
                             }
@@ -9827,6 +10483,7 @@ impl Search<'_, '_, '_> {
                         true,
                         interface_sig,
                         live_dep,
+                        true,
                     )?;
                     return Ok(true);
                 }
@@ -9938,78 +10595,84 @@ impl Search<'_, '_, '_> {
             {
                 continue;
             }
-            match block_map[x as usize] {
-                BlockState::Direct(t) => {
-                    debug_assert!(
-                        !self.st.nodes[t as usize].pruned
-                            && matches!(block_map[t as usize], BlockState::Unblocked)
-                    );
-                    // Any live blocked node with a cardinality constraint discharged by blocking
-                    // sets `used_blocking` so `ModelCache::harvest` and `ind_models` are skipped.
-                    let has_card = self.st.nodes[x as usize].label.iter().any(|&(c, _)| {
-                        matches!(self.kb.cons[c as usize], Con::Least(..) | Con::Most(..))
-                    });
-                    if has_card {
-                        self.st.count.used_blocking = true;
-                    }
-                    continue;
+            let node = &self.st.nodes[x as usize];
+            if let BlockState::Direct(t) = block_map[x as usize] {
+                debug_assert!(
+                    !self.st.nodes[t as usize].pruned
+                        && matches!(block_map[t as usize], BlockState::Unblocked)
+                );
+            }
+            if !matches!(block_map[x as usize], BlockState::Unblocked) {
+                // Skip model harvesting if blocking discharged a cardinality constraint.
+                if self.s.scan_any(&node.label, |&(c, _)| {
+                    Ok(matches!(
+                        self.kb.cons[c as usize],
+                        Con::Least(..) | Con::Most(..)
+                    ))
+                })? {
+                    self.st.count.used_blocking = true;
                 }
-                BlockState::Indirect(_) => {
-                    let has_card = self.st.nodes[x as usize].label.iter().any(|&(c, _)| {
-                        matches!(self.kb.cons[c as usize], Con::Least(..) | Con::Most(..))
-                    });
-                    if has_card {
-                        self.st.count.used_blocking = true;
-                    }
-                    continue;
-                }
-                BlockState::Unblocked => {}
+                continue;
             }
 
-            // Collect all counted-eligible forward components touched by `x`'s label, plans, links, or self_roles.
-            let mut comps: Vec<u32> = Vec::new();
-            for &(c, _) in &self.st.nodes[x as usize].label {
-                match self.kb.cons[c as usize] {
-                    Con::Least(_, r, _) | Con::Most(_, r, _)
-                        if self.kb.counted.is_counted_role(r) =>
-                    {
-                        comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
-                    }
-                    _ => {}
-                }
+            // Keep component capacity charged through the last anchor scan, even
+            // when many roles on one nominal back-edge share a component.
+            let mut component_mem = Held::new(self.s.meter);
+            let mut comps = Vec::new();
+            for plan in &node.count_plans {
+                self.s.scan_step()?;
+                component_mem.push_vec(&mut comps, plan.comp, self.s)?;
             }
-            for p in &self.st.nodes[x as usize].count_plans {
-                comps.push(p.comp);
-            }
-            for &(_, r, _) in &self.st.nodes[x as usize].links {
+            let mut add_role = |r| -> Result<(), Error> {
                 if self.kb.counted.is_counted_role(r) {
-                    comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
+                    let comp = self.kb.counted.role_comp_of[(r / 2) as usize];
+                    component_mem.push_vec(&mut comps, comp, self.s)?;
+                }
+                Ok(())
+            };
+            for &(c, _) in &node.label {
+                self.s.scan_step()?;
+                if let Con::Least(_, r, _) | Con::Most(_, r, _) = self.kb.cons[c as usize] {
+                    add_role(r)?;
                 }
             }
-            for &(r, _) in &self.st.nodes[x as usize].self_roles {
-                if self.kb.counted.is_counted_role(r) {
-                    comps.push(self.kb.counted.role_comp_of[(r / 2) as usize]);
+            for &(_, r, _) in &node.links {
+                self.s.scan_step()?;
+                add_role(r)?;
+            }
+            if self.nominal_parent(x).is_some() {
+                for &(incoming, _) in &node.up {
+                    self.s.scan_step()?;
+                    add_role(inv(incoming))?;
                 }
             }
-            comps.sort_unstable();
-            comps.dedup();
+            for &(r, _) in &node.self_roles {
+                self.s.scan_step()?;
+                add_role(r)?;
+            }
+            dl_rules::sort_polled(&mut comps, &mut |_| self.s.scan_step())?;
 
+            let mut previous = None;
             for comp in comps {
+                self.s.scan_step()?;
+                if previous == Some(comp) {
+                    continue;
+                }
+                previous = Some(comp);
                 let mut has_least = false;
                 let mut has_most = false;
-                let x_label = self.st.nodes[x as usize].label.clone();
-                for &(c, _) in &x_label {
+                // Adding a missing edge can change x. Keep this component's label
+                // stable through change's metered copy-on-write, then read it afresh.
+                let snapshot = Rc::clone(&self.st.nodes[x as usize]);
+                for &(c, _) in &snapshot.label {
+                    self.s.scan_step()?;
                     match self.kb.cons[c as usize] {
                         Con::Least(1, r, q) if matches!(self.kb.cons[q as usize], Con::Nom(_)) => {
                             if self.kb.counted.role_in_comp(r, comp)
                                 && let Con::Nom(i) = self.kb.cons[q as usize]
                             {
                                 let z = self.rep(self.st.nom_node[i as usize]);
-                                let has_edge = if z == x {
-                                    self.self_dep(x, r).is_some()
-                                } else {
-                                    self.link_dep(x, z, r).is_some()
-                                };
+                                let has_edge = self.anchor_dep(x, z, r).is_some();
                                 if !has_edge {
                                     let d = self.dep_of(x, c).unwrap_or(0);
                                     self.add_edge(x, z, r, d)?;
@@ -10026,7 +10689,9 @@ impl Search<'_, '_, '_> {
                         _ => {}
                     }
                 }
-                let req_anchors = self.collect_required_anchors(x, comp)?;
+                drop(snapshot);
+                let mut anchor_mem = Held::new(self.s.meter);
+                let req_anchors = self.collect_required_anchors(x, comp, &mut anchor_mem)?;
                 if has_least || (has_most && !req_anchors.is_empty()) {
                     if !self.plan_still_valid(x, comp)? {
                         self.push_count_dirty(x, comp)?;
@@ -10038,6 +10703,7 @@ impl Search<'_, '_, '_> {
                     let before_sig = self.st.nodes[x as usize].sig;
                     for (rep, roles, ed) in &req_anchors {
                         for &r in roles {
+                            self.s.scan_step()?;
                             self.fire_global_observers_for_edge(x, *rep, r, *ed)?;
                             self.fire_some_guards_for_edge(x, *rep, r, *ed)?;
                         }
@@ -10287,7 +10953,6 @@ impl Search<'_, '_, '_> {
         }
         if self.kb.counted.active && !self.st.count.dirty.is_empty() {
             // Shallowest-first / nominal-first counted-proxy solving, skipping blocked nodes.
-            let mut block_map: Option<Vec<BlockState>> = None;
             loop {
                 let mut best_idx: Option<usize> = None;
                 let mut best_key: (bool, u32, u32) = (true, u32::MAX, u32::MAX);
@@ -10302,12 +10967,8 @@ impl Search<'_, '_, '_> {
                     let is_nom = self.st.nodes[x as usize].is_nominal;
                     let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
                     if can_be_blocked {
-                        if block_map.is_none() {
-                            block_map = Some(self.blocking_map()?);
-                        }
-                        if let Some(bm) = &block_map
-                            && !matches!(bm[x as usize], BlockState::Unblocked)
-                        {
+                        self.ensure_blocking()?;
+                        if self.blocked_cache[x as usize] {
                             self.st.count.used_blocking = true;
                             i += 1;
                             continue;
@@ -10333,12 +10994,8 @@ impl Search<'_, '_, '_> {
             // FIFO shallowest-first `≥`-rule for non-counted roles: finds shallow contradictions
             // in O(depth) before expanding deep irrelevant branches, resuming from `leasts_scan`
             // while blocking grows monotonically and checking blocking before `satisfied_status`.
-            let mut i = if self.kb.counted.active {
-                self.st.leasts_head
-            } else {
-                self.leasts_scan.max(self.st.leasts_head)
-            };
-            let mut can_advance = !self.kb.counted.active;
+            let mut i = self.leasts_scan.max(self.st.leasts_head);
+            let mut can_advance = true;
             while i < self.st.leasts.len() {
                 let (x, c) = self.st.leasts[i];
                 if x == u32::MAX {
@@ -10370,7 +11027,9 @@ impl Search<'_, '_, '_> {
                 if can_be_blocked {
                     self.ensure_blocking()?;
                     if self.blocked_cache[x as usize] {
-                        self.st.count.used_blocking = true;
+                        if self.kb.counted.active {
+                            self.st.count.used_blocking = true;
+                        }
                         self.first_blocked_least = self.first_blocked_least.min(i);
                         if can_advance {
                             self.leasts_scan = i + 1;
@@ -11436,7 +12095,7 @@ fn full_of(
 }
 
 /// Default total tableau work budget shared across a batched module-settlement call.
-pub(super) const BATCH_WORK: usize = 1 << 28;
+pub(super) const BATCH_WORK: usize = 1 << 29;
 
 /// Obligations to settle against one signature-preserving module `module`.
 /// Every subject/target pair in `top_candidates`, `class_pairs`, and `ind_pairs` MUST be
@@ -11457,6 +12116,9 @@ pub(super) struct BatchResult {
     pub(super) sat_unsat_open: Vec<u32>,
     /// Lower-bound nodes newly proved `⊑ owl:Nothing` in this batch.
     pub(super) proved_unsat: Vec<u32>,
+    /// `unsat_nodes` completely settled in this batch (proved unsat, proved sat in a star
+    /// module, or full row settled in a bottom module) when `complete == false`.
+    pub(super) settled_unsat: Vec<u32>,
     /// Class subsumption pairs `(x, d)` soundly decided (either proved or refuted) in this
     /// batch when `complete == false` (partial settlement after a per-test cap).
     pub(super) settled_class_pairs: Vec<(u32, u32)>,
@@ -12124,6 +12786,7 @@ pub(super) fn settle_batch(
             .saturating_add(heap(&res.proved))
             .saturating_add(vec_bytes(&res.sat_unsat_open))
             .saturating_add(vec_bytes(&res.proved_unsat))
+            .saturating_add(vec_bytes(&res.settled_unsat))
             .saturating_add(vec_bytes(&res.settled_class_pairs)),
         Ok(None) | Err(_) => 0,
     };
@@ -12148,9 +12811,13 @@ fn batch_of(
     };
     let mut sat_unsat_open: Vec<u32> = Vec::new();
     let mut proved_unsat: Vec<u32> = Vec::new();
+    let mut settled_unsat: Vec<u32> = Vec::new();
     let mut settled_class_pairs: Vec<(u32, u32)> = Vec::new();
     let allow_partial = !queries.is_bottom_module
         && queries.unsat_nodes.is_empty()
+        && queries.ind_pairs.is_empty()
+        && queries.top_candidates.is_empty();
+    let allow_partial_unsat = queries.class_pairs.is_empty()
         && queries.ind_pairs.is_empty()
         && queries.top_candidates.is_empty();
     let mut complete = true;
@@ -12217,17 +12884,43 @@ fn batch_of(
     };
 
     // Phase 1: `unsat_nodes` (ordered top-down by caller so ancestors precede descendants).
+    // Inside a multi-class batch with partial settlement enabled, bound each individual
+    // tableau check so one expensive class in a wide batch module cannot drain the entire
+    // batch budget and starve the remaining easy classes; any capped class falls back to
+    // its own tighter module with the full singleton budget.
+    const MULTI_UNSAT_TEST_WORK: usize = 2_000_000;
+    let per_test_limit = if allow_partial_unsat && queries.unsat_nodes.len() > 1 {
+        Some(MULTI_UNSAT_TEST_WORK)
+    } else {
+        None
+    };
     for &x in queries.unsat_nodes {
         poll(s.limits)?;
+        if *work == 0 {
+            complete = false;
+            if !allow_partial_unsat {
+                return Ok(None);
+            }
+            break;
+        }
         if proved_unsat.iter().any(|&u| rows.has(x, u)) {
+            if allow_partial_unsat {
+                s.push(&mut settled_unsat, x)?;
+            }
             continue;
         }
         let Some(class) = low.node(x as usize).classes.first() else {
+            if allow_partial_unsat {
+                s.push(&mut settled_unsat, x)?;
+            }
             continue;
         };
         let Some(&a) = kb.atom_of.get(class) else {
             if !queries.is_bottom_module {
                 s.push(&mut sat_unsat_open, x)?;
+                if allow_partial_unsat {
+                    s.push(&mut settled_unsat, x)?;
+                }
             } else {
                 // `class` does not appear in its own bottom module: only `⊤ ⊑ D` could apply.
                 if cache_guard.cache.labels.is_empty() {
@@ -12244,12 +12937,20 @@ fn batch_of(
                         s,
                     )?
                     else {
-                        return Ok(None);
+                        complete = false;
+                        if !allow_partial_unsat {
+                            return Ok(None);
+                        }
+                        if *work == 0 {
+                            break;
+                        }
+                        continue;
                     };
                     if !sat {
                         return Ok(None);
                     }
                 }
+                let mut node_done = true;
                 if let Some(first_label) = cache_guard.cache.labels.first() {
                     open.clear();
                     for &d in first_label.iter() {
@@ -12262,16 +12963,24 @@ fn batch_of(
                         open.retain(|d| label.binary_search(d).is_ok());
                     }
                     for &d in &open {
-                        let Some(holds) = entails_top(
+                        let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
+                        let mut sub_work = cap;
+                        let ans = entails_top(
                             kb,
                             d,
                             &mut cache_guard.cache,
                             &mut atoms,
-                            work,
+                            &mut sub_work,
                             &mut tests,
-                        )?
-                        else {
-                            return Ok(None);
+                        )?;
+                        *work = work.saturating_sub(cap - sub_work);
+                        let Some(holds) = ans else {
+                            complete = false;
+                            node_done = false;
+                            if !allow_partial_unsat {
+                                return Ok(None);
+                            }
+                            break;
                         };
                         if holds {
                             out.push(
@@ -12283,6 +12992,12 @@ fn batch_of(
                             )?;
                         }
                     }
+                }
+                if node_done && allow_partial_unsat {
+                    s.push(&mut settled_unsat, x)?;
+                }
+                if !node_done && *work == 0 {
+                    break;
                 }
             }
             continue;
@@ -12310,7 +13025,9 @@ fn batch_of(
         }
         let atom_a = kb.intern(Con::Atom(a), s)?;
         if !seen_sat {
-            let Some(sat) = run_test(
+            let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
+            let mut sub_work = cap;
+            let ans = run_test(
                 kb,
                 &[atom_a],
                 true,
@@ -12318,16 +13035,27 @@ fn batch_of(
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
-                work,
+                &mut sub_work,
                 &mut tests,
                 s,
-            )?
-            else {
-                return Ok(None);
+            )?;
+            *work = work.saturating_sub(cap - sub_work);
+            let Some(sat) = ans else {
+                complete = false;
+                if !allow_partial_unsat {
+                    return Ok(None);
+                }
+                if *work == 0 {
+                    break;
+                }
+                continue;
             };
             if !sat {
                 out.push(K::SubClassOf(C::Class(class.clone()), nothing()), s)?;
                 s.push(&mut proved_unsat, x)?;
+                if allow_partial_unsat {
+                    s.push(&mut settled_unsat, x)?;
+                }
                 continue;
             }
             if queries.is_bottom_module {
@@ -12341,12 +13069,16 @@ fn batch_of(
         }
         if !queries.is_bottom_module {
             s.push(&mut sat_unsat_open, x)?;
+            if allow_partial_unsat {
+                s.push(&mut settled_unsat, x)?;
+            }
             continue;
         }
         // Bottom module: settle the full row of this satisfiable class.
         proved.clear();
         let below = C::Class(class.clone());
         let mut root = [atom_a, 0u32];
+        let mut node_done = true;
         while let Some(&d) = open.first() {
             let dn = node_of[d as usize];
             if dn == u32::MAX || rows.has(x, dn) {
@@ -12362,7 +13094,9 @@ fn batch_of(
                 continue;
             }
             root[1] = kb.intern(Con::Not(d), s)?;
-            let Some(sat) = run_test(
+            let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
+            let mut sub_work = cap;
+            let ans = run_test(
                 kb,
                 &root,
                 true,
@@ -12370,12 +13104,18 @@ fn batch_of(
                 &mut atoms,
                 Some(&mut cache_guard.cache),
                 None,
-                work,
+                &mut sub_work,
                 &mut tests,
                 s,
-            )?
-            else {
-                return Ok(None);
+            )?;
+            *work = work.saturating_sub(cap - sub_work);
+            let Some(sat) = ans else {
+                complete = false;
+                node_done = false;
+                if !allow_partial_unsat {
+                    return Ok(None);
+                }
+                break;
             };
             if sat {
                 open.retain(|c| atoms.binary_search(c).is_ok());
@@ -12388,6 +13128,12 @@ fn batch_of(
                 proved.push(d);
                 open.remove(0);
             }
+        }
+        if node_done && allow_partial_unsat {
+            s.push(&mut settled_unsat, x)?;
+        }
+        if !node_done && *work == 0 {
+            break;
         }
     }
 
@@ -12808,6 +13554,7 @@ fn batch_of(
         }
     }
     if !complete
+        && settled_unsat.is_empty()
         && settled_class_pairs.is_empty()
         && out.axioms.is_empty()
         && proved_unsat.is_empty()
@@ -12818,6 +13565,7 @@ fn batch_of(
         proved: out.into_vec(),
         sat_unsat_open,
         proved_unsat,
+        settled_unsat,
         settled_class_pairs,
         complete,
         tests,

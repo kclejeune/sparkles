@@ -35,17 +35,14 @@ use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-context dominance tracking for runs without individuals (`HornIx::dominate`).
-/// Boxed lazily on [`HornSt`] so ABox / OBO contexts pay 8 bytes instead of 144 bytes.
+/// Boxed lazily on [`HornSt`] so ABox / OBO contexts pay 8 bytes for the optional box.
 #[derive(Clone, Default)]
 pub struct DomSt {
     /// the successors that no other successor dominates, in a run without individuals
     /// (item 710)
     pub live: Vec<(Role, Ex)>,
-    /// the place of the core of each successor of `live` in `cores`, its length and its
-    /// signature
-    pub meta: Vec<(u32, u32, u64)>,
-    /// the cores of the successors in `live`
-    pub cores: Vec<Ex>,
+    /// One rejection signature per live target. The target owns the exact key.
+    pub signatures: Vec<u64>,
     /// the successors that another successor dominates, which R3, R5 and R6 pass over
     pub dominated: Small<(Role, Ex)>,
     /// the successors of `succ` that `live` and `dominated` sort, from the first
@@ -59,9 +56,8 @@ impl DomSt {
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<DomSt>()
             + self.live.capacity() * 8
-            + self.meta.capacity() * 16
-            + self.cores.capacity() * 4
-            + self.dominated.bytes()
+            + self.signatures.capacity() * 8
+            + self.dominated.exact_bytes()
             + self.told.bytes()
     }
 }
@@ -182,8 +178,7 @@ impl HornSt {
     pub fn forget_dominance(&mut self) {
         if let Some(d) = self.dom.as_deref_mut() {
             d.live = Vec::new();
-            d.meta = Vec::new();
-            d.cores = Vec::new();
+            d.signatures = Vec::new();
             d.dominated = Small::default();
             d.sorted = 0;
         }
@@ -355,22 +350,34 @@ fn dominates(ix: &Index) -> bool {
     ix.horn.as_ref().is_some_and(|h| h.dominate)
 }
 
-/// Whether the sorted `a` is a subset of the sorted `b`.
-fn subset(a: &[Ex], b: &[Ex]) -> bool {
+/// Carry one counter across nested scans so short runs also count towards a poll.
+fn scan_step(work: &mut usize, out: &impl Sink) -> bool {
+    *work = work.wrapping_add(1);
+    !work.is_multiple_of(POLL) || out.go_on()
+}
+
+/// Whether the sorted `a` is a subset of the sorted `b`, or none on cancellation.
+fn subset(a: &[Ex], b: &[Ex], work: &mut usize, out: &impl Sink) -> Option<bool> {
     if a.len() > b.len() {
-        return false;
+        return Some(false);
     }
     let mut j = 0;
     for &x in a {
+        if !scan_step(work, out) {
+            return None;
+        }
         while j < b.len() && b[j] < x {
+            if !scan_step(work, out) {
+                return None;
+            }
             j += 1;
         }
         if j == b.len() || b[j] != x {
-            return false;
+            return Some(false);
         }
         j += 1;
     }
-    true
+    Some(true)
 }
 
 /// Sorts the successors that came since the last call into those that another successor
@@ -406,100 +413,235 @@ fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if cur_sorted == h.succ.list.len() {
         return;
     }
+    if h.dom.is_none() && !out.admit_data(std::mem::size_of::<DomSt>()) {
+        return;
+    }
     let d = h.dom.get_or_insert_with(Box::default);
-    let roles = &ix.roles;
-    let mut core = Vec::new();
-    // the sort's entries are charged to the run's memory at each check of the bounds and
-    // at the end, as data the activation keeps, whose charge the run's sink batches
-    let mut charge = 0usize;
-    while d.sorted < h.succ.list.len() {
-        // a sort of many successors polls the run's bounds, and one that stops leaves
-        // the rest unsorted, which the rules read as successors that no other dominates
-        if d.sorted.is_multiple_of(64) {
-            if charge > 0 {
-                out.keep_data(std::mem::take(&mut charge));
-            }
-            if !out.go_on() {
+    let mut scratch = Scratch::new(out);
+    let mut candidate = Core::default();
+    let mut other = Core::default();
+    let mut stack = Vec::new();
+    let mut work = 0;
+    'successor: while d.sorted < h.succ.list.len() {
+        if d.sorted.is_multiple_of(POLL) && !scratch.out.go_on() {
+            return;
+        }
+        let (r, n) = h.succ.list[d.sorted];
+        if !candidate.resolve(ix, n, &mut stack, &mut scratch) {
+            return;
+        }
+        let mut sig = 0;
+        for chunk in candidate.get(scratch.out).chunks(POLL) {
+            sig |= signature(chunk);
+            if chunk.len() == POLL && !scratch.out.go_on() {
                 return;
             }
         }
-        let (r, n) = h.succ.list[d.sorted];
+        if d.live.len() < LIVE_MOST {
+            // Roles and signatures reject most pairs without resolving a key.
+            for (&(r2, n2), &sig2) in d.live.iter().zip(&d.signatures) {
+                if !scan_step(&mut work, scratch.out) {
+                    return;
+                }
+                if sig & !sig2 != 0 || !ix.roles.sub(r2, r) {
+                    continue;
+                }
+                if !other.resolve(ix, n2, &mut stack, &mut scratch) {
+                    return;
+                }
+                let out = &mut *scratch.out;
+                match subset(candidate.get(out), other.get(out), &mut work, out) {
+                    None => return,
+                    Some(false) => continue,
+                    Some(true) => {
+                        if !d.dominated.insert_admitted((r, n), out) {
+                            return;
+                        }
+                        d.sorted += 1;
+                        continue 'successor;
+                    }
+                }
+            }
+            let mut remove = [0u64; LIVE_MOST / 64];
+            for (i, (&(r2, n2), &sig2)) in d.live.iter().zip(&d.signatures).enumerate() {
+                if !scan_step(&mut work, scratch.out) {
+                    return;
+                }
+                if sig2 & !sig != 0 || !ix.roles.sub(r, r2) {
+                    continue;
+                }
+                if !other.resolve(ix, n2, &mut stack, &mut scratch) {
+                    return;
+                }
+                let out = &*scratch.out;
+                match subset(other.get(out), candidate.get(out), &mut work, out) {
+                    None => return,
+                    Some(false) => {}
+                    Some(true) => remove[i / 64] |= 1 << (i % 64),
+                }
+            }
+            let mut kept = 0;
+            for i in 0..d.live.len() {
+                let removed = remove[i / 64] & (1 << (i % 64)) != 0;
+                if !scan_step(&mut work, scratch.out)
+                    || (removed && !d.dominated.insert_admitted(d.live[i], scratch.out))
+                {
+                    // Close any gap before leaving the unsorted candidate for a retry.
+                    let len = kept + d.live.len() - i;
+                    d.live.copy_within(i.., kept);
+                    d.signatures.copy_within(i.., kept);
+                    d.live.truncate(len);
+                    d.signatures.truncate(len);
+                    return;
+                }
+                if !removed {
+                    d.live[kept] = d.live[i];
+                    d.signatures[kept] = d.signatures[i];
+                    kept += 1;
+                }
+            }
+            d.live.truncate(kept);
+            d.signatures.truncate(kept);
+        }
+        if !preadmit_vec_push(&mut d.live, (r, n), scratch.out) {
+            return;
+        }
+        if !preadmit_vec_push(&mut d.signatures, sig, scratch.out) {
+            d.live.pop();
+            return;
+        }
         d.sorted += 1;
-        out.core(ix, n, &mut core);
-        let sig = signature(&core);
-        // the sort's entry for the successor, in `live` with its core or in `dominated`,
-        // is charged to the run's memory as it is kept, and the cores that a compaction
-        // drops are released; a run past its budget stops at its next check
-        // past LIVE_MOST successors that no other dominates, a successor is compared with
-        // none, so that the sort costs at most that many comparisons for each successor
-        if d.live.len() >= LIVE_MOST {
-            d.meta.push((d.cores.len() as u32, core.len() as u32, sig));
-            d.cores.extend_from_slice(&core);
-            d.live.push((r, n));
-            charge += SORT_BYTES + 4 * core.len();
-            continue;
+    }
+}
+
+/// Temporary capacities stay charged through the last read, including early
+/// returns and unwinding. Declare the guard before the buffers it covers.
+struct Scratch<'a, S: Sink> {
+    out: &'a mut S,
+    bytes: usize,
+}
+
+impl<'a, S: Sink> Scratch<'a, S> {
+    fn new(out: &'a mut S) -> Self {
+        Self { out, bytes: 0 }
+    }
+
+    fn admit(&mut self, bytes: usize) -> bool {
+        let Some(total) = self.bytes.checked_add(bytes) else {
+            self.out.speculative_overflow();
+            return false;
+        };
+        if !self.out.admit_data(bytes) {
+            return false;
         }
-        let cores = &d.cores;
-        let of = |at: u32, len: u32| &cores[at as usize..(at + len) as usize];
-        // a core is part of another only when its signature is part of the other's, which
-        // passes over most pairs before the roles and the cores are compared
-        if d.meta
-            .iter()
-            .zip(&d.live)
-            .any(|(&(at, len, sig2), &(r2, _))| {
-                sig & !sig2 == 0 && roles.sub(r2, r) && subset(&core, of(at, len))
-            })
-        {
-            d.dominated.insert((r, n));
-            charge += SORT_BYTES;
-            continue;
+        self.bytes = total;
+        true
+    }
+
+    fn insert_fillers(
+        &mut self,
+        map: &mut FxHashMap<Role, Vec<Ex>>,
+        role: Role,
+        fs: Vec<Ex>,
+    ) -> bool {
+        use super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
+        if map.len() == map.capacity() {
+            let entry = size_of::<(Role, Vec<Ex>)>();
+            let old = hash_table_bytes(map.capacity(), entry);
+            let Some(next) = next_hash_table_bytes(map.capacity(), entry) else {
+                self.out.speculative_overflow();
+                return false;
+            };
+            if !self.admit(next) {
+                return false;
+            }
+            map.reserve(1);
+            self.bytes -= old;
+            self.out.release_data(old);
         }
-        // the successors that the new one dominates leave `live`, keeping an entry in
-        // `dominated`, and their cores stay charged until a compaction drops them
-        let mut kept = 0;
-        for i in 0..d.live.len() {
-            let (r2, n2) = d.live[i];
-            let (at, len, sig2) = d.meta[i];
-            if sig2 & !sig == 0 && roles.sub(r, r2) && subset(of(at, len), &core) {
-                d.dominated.insert((r2, n2));
-            } else {
-                d.live[kept] = d.live[i];
-                d.meta[kept] = d.meta[i];
-                kept += 1;
-            }
+        map.insert(role, fs);
+        true
+    }
+
+    fn push<T>(&mut self, v: &mut Vec<T>, item: T) -> bool {
+        let old = v.capacity();
+        if !preadmit_vec_push(v, item, self.out) {
+            return false;
         }
-        let left = kept < d.live.len();
-        d.live.truncate(kept);
-        d.meta.truncate(kept);
-        d.meta.push((d.cores.len() as u32, core.len() as u32, sig));
-        d.cores.extend_from_slice(&core);
-        d.live.push((r, n));
-        charge += SORT_BYTES + 4 * core.len();
-        // the cores of the successors that left `live` go once they take half the room,
-        // which only a successor's leaving can bring about
-        if left
-            && d.cores.len() > 64
-            && d.cores.len() > 2 * d.meta.iter().map(|l| l.1 as usize).sum::<usize>()
-        {
-            let mut cores = Vec::with_capacity(d.cores.len() / 2);
-            for l in &mut d.meta {
-                let at = cores.len() as u32;
-                cores.extend_from_slice(&d.cores[l.0 as usize..(l.0 + l.1) as usize]);
-                l.0 = at;
-            }
-            // the cores this sort has not charged yet come off what it has still to
-            // charge, and only the rest, charged before, is released
-            let freed = 4 * (d.cores.len() - cores.len());
-            let unpaid = freed.min(charge);
-            charge -= unpaid;
-            if freed > unpaid {
-                out.release_data(freed - unpaid);
-            }
-            d.cores = cores;
+        self.bytes += (v.capacity() - old) * size_of::<T>();
+        true
+    }
+}
+
+impl<S: Sink> Drop for Scratch<'_, S> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.out.release_data(self.bytes);
         }
     }
-    if charge > 0 {
-        out.keep_data(charge);
+}
+
+/// Keep only a key's identity across admission callbacks. Dynamic payloads
+/// are immutable, singleton keys live inline and only conjunctions need scratch.
+#[derive(Default)]
+struct Core {
+    id: Ex,
+    single: bool,
+    flat: Vec<Ex>,
+}
+
+impl Core {
+    fn resolve<S: Sink>(
+        &mut self,
+        ix: &Index,
+        e: Ex,
+        stack: &mut Vec<Ex>,
+        scratch: &mut Scratch<'_, S>,
+    ) -> bool {
+        self.id = e;
+        self.single = false;
+        self.flat.clear();
+        if scratch.out.borrowed_core(e).is_some() {
+            return true;
+        }
+        match ix.head(e).node {
+            Node::Top => return true,
+            Node::Conj(..) => {}
+            _ => {
+                self.single = true;
+                return true;
+            }
+        }
+        if !scratch.push(stack, e) {
+            return false;
+        }
+        let mut work = 0;
+        while let Some(x) = stack.pop() {
+            if !scan_step(&mut work, scratch.out) {
+                return false;
+            }
+            match ix.head(x).node {
+                Node::Conj(a, b) => {
+                    if !scratch.push(stack, a) || !scratch.push(stack, b) {
+                        return false;
+                    }
+                }
+                Node::Top => {}
+                _ if !scratch.push(&mut self.flat, x) => return false,
+                _ => {}
+            }
+        }
+        self.flat.sort_unstable();
+        self.flat.dedup();
+        true
+    }
+
+    fn get<'a>(&'a self, out: &'a impl Sink) -> &'a [Ex] {
+        if self.single {
+            std::slice::from_ref(&self.id)
+        } else {
+            out.borrowed_core(self.id).unwrap_or(&self.flat)
+        }
     }
 }
 
@@ -514,10 +656,6 @@ fn signature(core: &[Ex]) -> u64 {
 /// The successors that no other dominates past which [`sync`] compares a successor with
 /// none of them.
 const LIVE_MOST: usize = 512;
-
-/// The bytes of a successor's entry in [`HornSt::live`] or [`HornSt::dominated`], without
-/// its core.
-const SORT_BYTES: usize = 24;
 
 /// Whether a dominated successor, which [`sync`] sorted, is the one by `r` in `n`.
 fn is_dominated(ix: &Index, st: &State, r: Role, n: Ex) -> bool {
@@ -603,6 +741,9 @@ impl Told {
         if let Some(t) = self.0
             && (!t.list.is_empty() || hs(st).dom.is_some())
         {
+            if hs(st).dom.is_none() && !out.admit_data(std::mem::size_of::<DomSt>()) {
+                return;
+            }
             hs(st).dom.get_or_insert_with(Box::default).told = t;
         }
         if self.1 > 0 {
@@ -785,8 +926,8 @@ fn succ_body<S: Sink>(
                 }
             }
         }
-        if !skip {
-            h.pending.push((r, n));
+        if !skip && !queue_pair(&mut h.pending, (r, n), out) {
+            return false;
         }
     }
     let mut i = 0;
@@ -814,15 +955,20 @@ fn extend<S: Sink, const DEFER: bool>(
     if fs.is_empty() {
         return false;
     }
+    let mut scratch = Scratch::new(out);
     let kept;
     let mut gave = false;
     let fs = if DEFER {
-        match deferred(ix, fs, n, r, sends, out, &mut gave) {
-            Some(k) => {
+        match deferred(ix, fs, n, r, sends, &mut scratch, &mut gave) {
+            Err(()) => {
+                sends.stop = true;
+                return false;
+            }
+            Ok(Some(k)) => {
                 kept = k;
                 &kept[..]
             }
-            None => fs,
+            Ok(None) => fs,
         }
     } else {
         fs
@@ -830,9 +976,22 @@ fn extend<S: Sink, const DEFER: bool>(
     if DEFER && fs.is_empty() {
         return gave;
     }
-    let mut core = Vec::new();
-    out.core(ix, n, &mut core);
-    let before = core.clone();
+    let mut target = Core::default();
+    let mut stack = Vec::new();
+    if !target.resolve(ix, n, &mut stack, &mut scratch) {
+        return false;
+    }
+    let Some(len) = target.get(scratch.out).len().checked_add(fs.len()) else {
+        scratch.out.speculative_overflow();
+        return false;
+    };
+    if !scratch.admit(len.saturating_mul(size_of::<Ex>())) {
+        return false;
+    }
+    let out = &mut *scratch.out;
+    let before = target.get(out);
+    let mut core = Vec::with_capacity(len);
+    core.extend_from_slice(before);
     core.extend_from_slice(fs);
     core.retain(|&e| e != TOP);
     core.sort_unstable();
@@ -843,6 +1002,9 @@ fn extend<S: Sink, const DEFER: bool>(
     let m = match named(ix, real, &core) {
         Some(a) => {
             send_named(a, &core, sends, out);
+            if sends.stop {
+                return false;
+            }
             if a != n {
                 out.me(Concl::Succ(r, a));
             }
@@ -975,7 +1137,8 @@ pub fn profile_back<S: Sink>(ix: &Index, me: Ex, e: Ex, r: Role, out: &mut S) {
 
 /// Marks the links to the successors whose profile the activation heard of, for R3 to
 /// extend them again with the states they need now.
-fn profile_pending(ix: &Index, d: &Defer, st: &mut State) {
+pub(super) fn record_profile_pending<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    let Some(d) = defer(ix) else { return };
     let done = PROFILE_DONE.with(|c| c.get());
     let mut changed: Vec<Ex> = PROFILE_SUCC.with(|v| {
         let v = v.borrow();
@@ -994,18 +1157,28 @@ fn profile_pending(ix: &Index, d: &Defer, st: &mut State) {
     changed.sort_unstable();
     changed.dedup();
     let roles = &ix.roles;
-    let again: Vec<(Role, Ex)> = h
-        .succ
-        .list
-        .iter()
-        .copied()
-        .filter(|&(r, n)| {
-            changed.binary_search(&n).is_ok()
-                && d.carries(r)
-                && h.all_roles.iter().any(|&s| roles.sub(r, s))
-        })
-        .collect();
-    h.pending.extend(again);
+    let mut work = 0usize;
+    for &(r, n) in &h.succ.list {
+        work += 1;
+        if work.is_multiple_of(POLL) && !out.go_on() {
+            return;
+        }
+        if changed.binary_search(&n).is_err() || !d.carries(r) {
+            continue;
+        }
+        for &s in &h.all_roles {
+            work += 1;
+            if work.is_multiple_of(POLL) && !out.go_on() {
+                return;
+            }
+            if roles.sub(r, s) {
+                if !queue_pair(&mut h.pending, (r, n), out) {
+                    return;
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Whether the context can stand for the same element as another context, which then
@@ -1219,109 +1392,172 @@ fn deferred<S: Sink>(
     n: Ex,
     r: Role,
     sends: &mut Sends,
-    out: &mut S,
+    parent: &mut Scratch<'_, S>,
     gave: &mut bool,
-) -> Option<Vec<Ex>> {
-    let d = defer(ix)?;
-    if !d.carries(r) || !fs.iter().any(|&a| d.state(a).is_some()) {
-        return None;
+) -> Result<Option<Vec<Ex>>, ()> {
+    let Some(d) = defer(ix) else { return Ok(None) };
+    if !d.carries(r) {
+        return Ok(None);
+    }
+    let mut work = 0;
+    let mut has_state = false;
+    for &a in fs {
+        if !scan_step(&mut work, parent.out) {
+            return Err(());
+        }
+        if d.state(a).is_some() {
+            has_state = true;
+            break;
+        }
+    }
+    if !has_state {
+        return Ok(None);
     }
     let roles = &ix.roles;
     let inv = roles.inv(r);
     let link_ex = d.link_exist(r);
+    let mut scratch = Scratch::new(parent.out);
+    if !scratch.admit(fs.len() * size_of::<bool>()) {
+        return Err(());
+    }
     let mut kept_flag = vec![false; fs.len()];
     let mut kept_count = 0usize;
+    // Read one pair of profiles for the entire decision, then release the
+    // borrows before growing the lists of back edges and tags.
+    let prof = scratch.out.profile(n);
+    let my_prof = scratch.out.profile(sends.me);
+    for (idx, &a) in fs.iter().enumerate() {
+        if !scan_step(&mut work, scratch.out) {
+            return Err(());
+        }
+        let keep = d.state(a).is_none_or(|s| {
+            d.needed(s, prof)
+                || (!link_ex.is_empty() && d.needed(s, link_ex))
+                || (prof.binary_search(&zig_token(s.key)).is_ok() && d.needed_any(s, my_prof))
+        });
+        kept_flag[idx] = keep;
+        kept_count += usize::from(keep);
+    }
     let mut back: Vec<Ex> = Vec::new();
     let mut tagged: Vec<(u32, u32, usize)> = Vec::new();
     let mut skipped_tagged = false;
-    {
-        let prof = out.profile(n);
-        let my_prof = out.profile(sends.me);
-        for (idx, &a) in fs.iter().enumerate() {
-            match d.state(a) {
-                None => {
-                    kept_flag[idx] = true;
-                    kept_count += 1;
+    for (idx, &a) in fs.iter().enumerate() {
+        if !scan_step(&mut work, scratch.out) {
+            return Err(());
+        }
+        let Some(s) = d.state(a) else { continue };
+        if let Some(i) = inv
+            && d.passes(s.key, i)
+        {
+            for &t in ix.told_of(ix.head(a)) {
+                if !scan_step(&mut work, scratch.out) {
+                    return Err(());
                 }
-                Some(s) => {
-                    if let Some(i) = inv
-                        && d.passes(s.key, i)
-                    {
-                        for &t in ix.told_of(ix.head(a)) {
-                            if let Node::Forall(l, p) = ix.head(t).node
-                                && roles.sub(i, l)
-                            {
-                                back.push(p);
-                            }
-                        }
-                        if let Some(hi) = ix.horn.as_deref() {
-                            for &(l, p) in hi.blocks.all_of(a) {
-                                if roles.sub(i, l) {
-                                    back.push(p);
-                                }
-                            }
-                        }
+                if let Node::Forall(l, p) = ix.head(t).node
+                    && roles.sub(i, l)
+                    && !scratch.push(&mut back, p)
+                {
+                    return Err(());
+                }
+            }
+            if let Some(hi) = ix.horn.as_deref() {
+                for &(l, p) in hi.blocks.all_of(a) {
+                    if !scan_step(&mut work, scratch.out) {
+                        return Err(());
                     }
-                    let keep = d.needed(s, prof)
-                        || (!link_ex.is_empty() && d.needed(s, link_ex))
-                        || (prof.binary_search(&zig_token(s.key)).is_ok()
-                            && d.needed_any(s, my_prof));
-                    if keep {
-                        kept_flag[idx] = true;
-                        kept_count += 1;
-                    }
-                    let tags = d.state_tags(s);
-                    if !tags.is_empty() {
-                        if !keep {
-                            skipped_tagged = true;
-                        }
-                        for &tag in tags {
-                            tagged.push((tag, s.group, idx));
-                        }
+                    if roles.sub(i, l) && !scratch.push(&mut back, p) {
+                        return Err(());
                     }
                 }
             }
         }
+        let tags = d.state_tags(s);
+        skipped_tagged |= !kept_flag[idx] && !tags.is_empty();
+        collect_tags(tags, s.group, idx, &mut tagged, &mut work, &mut scratch)?;
     }
     if skipped_tagged && tagged.len() >= 2 {
-        tagged.sort_unstable();
-        let mut i = 0usize;
-        while i < tagged.len() {
-            let tag = tagged[i].0;
-            let mut j = i + 1;
-            let mut distinct = false;
-            while j < tagged.len() && tagged[j].0 == tag {
-                if tagged[j].1 != tagged[i].1 {
-                    distinct = true;
-                }
-                j += 1;
-            }
-            if distinct {
-                for &(_, _, idx) in &tagged[i..j] {
-                    if !kept_flag[idx] {
-                        kept_flag[idx] = true;
-                        kept_count += 1;
-                    }
-                }
-            }
-            i = j;
-        }
+        super::dl_rules::sort_polled(&mut tagged, &mut |_| {
+            scan_step(&mut work, scratch.out).then_some(()).ok_or(())
+        })?;
+        kept_count += keep_conflicts(&tagged, &mut kept_flag, &mut work, scratch.out)?;
     }
     for a in back {
-        sends.me(Concl::Sub(a), out);
+        if !scan_step(&mut work, scratch.out) || !sends.me(Concl::Sub(a), scratch.out) {
+            return Err(());
+        }
         *gave = true;
     }
     if kept_count == fs.len() {
-        return None;
+        return Ok(None);
     }
+    // The filtered vector lives through the caller's combined-core allocation.
+    let bytes = kept_count * size_of::<Ex>();
+    if bytes != 0 && !scratch.admit(bytes) {
+        return Err(());
+    }
+    scratch.bytes -= bytes;
+    parent.bytes += bytes;
     let mut kept = Vec::with_capacity(kept_count);
     for (idx, &a) in fs.iter().enumerate() {
+        if !scan_step(&mut work, scratch.out) {
+            return Err(());
+        }
         if kept_flag[idx] {
             kept.push(a);
         }
     }
     DEFER_SKIPPED.with(|c| c.set(true));
-    Some(kept)
+    Ok(Some(kept))
+}
+
+/// A single deferred state may have many conflict tags.
+fn collect_tags<S: Sink>(
+    tags: &[u32],
+    group: u32,
+    idx: usize,
+    tagged: &mut Vec<(u32, u32, usize)>,
+    work: &mut usize,
+    scratch: &mut Scratch<'_, S>,
+) -> Result<(), ()> {
+    for &tag in tags {
+        if !scan_step(work, scratch.out) || !scratch.push(tagged, (tag, group, idx)) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Tags are sorted by tag and then by group. A run spans distinct unfoldings
+/// exactly when its first and last groups differ.
+fn keep_conflicts(
+    tagged: &[(u32, u32, usize)],
+    kept_flag: &mut [bool],
+    work: &mut usize,
+    out: &impl Sink,
+) -> Result<usize, ()> {
+    let mut kept_count = 0;
+    let mut start = 0;
+    for (i, &(tag, group, _)) in tagged.iter().enumerate() {
+        if !scan_step(work, out) {
+            return Err(());
+        }
+        if tagged.get(i + 1).is_some_and(|next| next.0 == tag) {
+            continue;
+        }
+        if tagged[start].1 != group {
+            for &(_, _, idx) in &tagged[start..=i] {
+                if !scan_step(work, out) {
+                    return Err(());
+                }
+                if !kept_flag[idx] {
+                    kept_flag[idx] = true;
+                    kept_count += 1;
+                }
+            }
+        }
+        start = i + 1;
+    }
+    Ok(kept_count)
 }
 
 /// The neighbours of the context along which a run that defers the states of the automata
@@ -1398,19 +1634,45 @@ struct Sends {
     me: Ex,
     /// the conclusions that R5 and the step to an individual gave the context itself
     own: FxHashSet<Concl>,
-    /// whether a check of the run's bounds after a send stopped the run
+    /// Core entries visited across all named sends in this flush.
+    work: usize,
+    /// whether an admission or a check of the run's bounds stopped the run
     stop: bool,
 }
 
-impl Sends {
-    fn new(me: Ex) -> Sends {
-        Sends {
-            me,
-            own: FxHashSet::default(),
-            stop: false,
+/// The deduplication table spans both R5 and R3. Keep it charged until the
+/// flush returns, including on cancellation or refused growth.
+struct FlushSends<'a, S: Sink> {
+    sends: Sends,
+    out: &'a mut S,
+}
+
+impl<'a, S: Sink> FlushSends<'a, S> {
+    fn new(me: Ex, out: &'a mut S) -> Self {
+        Self {
+            sends: Sends {
+                me,
+                own: FxHashSet::default(),
+                work: 0,
+                stop: false,
+            },
+            out,
         }
     }
+}
 
+impl<S: Sink> Drop for FlushSends<'_, S> {
+    fn drop(&mut self) {
+        let own = std::mem::take(&mut self.sends.own);
+        if own.capacity() != 0 {
+            let bytes = super::dl_clause::hash_table_bytes(own.capacity(), size_of::<Concl>());
+            drop(own);
+            self.out.release_data(bytes);
+        }
+    }
+}
+
+impl Sends {
     /// Gives the context itself a conclusion, once in a flush. The conclusions wait in
     /// the activation's own list, which no bound counts, and successors by several roles
     /// give the context the same ones. The list then takes each member of the cores and
@@ -1418,10 +1680,36 @@ impl Sends {
     /// pair of a role and the target of R5. A flush merges the successors of one at-most
     /// restriction and leaves the others to the next, so the pairs are those of one
     /// restriction (roadmap item 1026).
-    fn me<S: Sink>(&mut self, c: Concl, out: &mut S) {
+    fn me<S: Sink>(&mut self, c: Concl, out: &mut S) -> bool {
+        use super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
+        if self.own.len() == self.own.capacity() {
+            if self.own.contains(&c) {
+                return true;
+            }
+            let entry = size_of::<Concl>();
+            let old = hash_table_bytes(self.own.capacity(), entry);
+            let Some(next) = next_hash_table_bytes(self.own.capacity(), entry) else {
+                out.speculative_overflow();
+                self.stop = true;
+                return false;
+            };
+            // The old table remains live while the new table is allocated.
+            if !out.admit_data(next) {
+                self.stop = true;
+                return false;
+            }
+            if self.own.try_reserve(1).is_err() {
+                out.release_data(next);
+                out.speculative_overflow();
+                self.stop = true;
+                return false;
+            }
+            out.release_data(old);
+        }
         if self.own.insert(c) {
             out.me(c);
         }
+        true
     }
 }
 
@@ -1431,20 +1719,26 @@ impl Sends {
 /// `sends.stop` says that the run stopped there. The context itself takes each member
 /// once in a flush ([`Sends::me`]).
 fn send_named<S: Sink>(a: Ex, core: &[Ex], sends: &mut Sends, out: &mut S) {
-    if a == sends.me {
-        for &e in core {
-            if e != a {
-                sends.me(Concl::Sub(e), out);
-            }
-        }
-        return;
-    }
+    let local = a == sends.me;
     for &e in core {
-        if e != a {
+        if !scan_step(&mut sends.work, out) {
+            sends.stop = true;
+            return;
+        }
+        if e == a {
+            continue;
+        }
+        if local {
+            if !sends.me(Concl::Sub(e), out) {
+                return;
+            }
+        } else {
             out.send(a, Concl::Sub(e));
         }
     }
-    sends.stop |= !out.sent_go_on();
+    if !local {
+        sends.stop |= !out.sent_go_on();
+    }
 }
 
 /// R3 at the end of an activation, over the successors that came since the last call, or
@@ -1473,8 +1767,9 @@ pub(super) fn flush_cold<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut 
 /// extended again, since they may need a state that the last flush left out.
 #[inline(never)]
 pub fn flush_defer<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
-    if let Some(d) = defer(ix) {
-        profile_pending(ix, d, st);
+    record_profile_pending(ix, st, out);
+    if out.stopped() {
+        return false;
     }
     DEFER_SKIPPED.with(|c| c.set(false));
     let sent = flush_body::<_, true>(ix, me, st, out);
@@ -1497,30 +1792,45 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     }
     sync(ix, st, out);
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
-    let mut sent = false;
-    let mut merges = std::mem::take(&mut h.merges);
-    merges.sort_unstable();
-    merges.dedup();
-    // what the flush sent the context itself, and whether the run stopped at a send
-    let mut sends = Sends::new(me);
-    let mut merges = merges.into_iter();
-    while let Some((s, b)) = merges.next() {
-        let gave = merge_all(ix, st, s, b, &mut sends, out);
-        // a run that stopped keeps nothing of the flush
-        if sends.stop {
+    if out.stopped() {
+        return false;
+    }
+    let mut flush = FlushSends::new(me, out);
+    let sends = &mut flush.sends;
+    let mut merges = PairBatch::take(&mut h.merges, flush.out);
+    merges.pairs.sort_unstable();
+    merges.pairs.dedup();
+    for (i, &(s, b)) in merges.pairs.iter().enumerate() {
+        if i != 0 && i.is_multiple_of(POLL) && !merges.out.go_on() {
             return false;
         }
-        // The conclusions R5 gives the context wait in the activation's own list, which
-        // no bound counts. One restriction gives at most a link for each successor it
-        // counts and the members of their cores, which the context's state holds and
-        // the run has charged. The other restrictions and R3 wait until the activation
-        // has applied them, so the list never holds the links of every restriction at
-        // once (roadmap item 1026).
+        let gave = merge_all(ix, st, s, b, sends, merges.out);
+        if sends.stop || merges.out.stopped() {
+            return false;
+        }
+        // Apply one restriction's local conclusions before the next. Transfer
+        // the already charged allocation with the unprocessed suffix.
         if gave {
-            hs(st).merges.extend(merges);
+            if i + 1 < merges.pairs.len() {
+                merges.pairs.drain(..=i);
+                hs(st).merges = std::mem::take(&mut merges.pairs);
+            }
             return true;
         }
     }
+    drop(merges);
+    let pending = PairBatch::take(&mut hs(st).pending, flush.out);
+    flush_r3::<_, DEFER>(ix, st, &pending.pairs, sends, pending.out)
+}
+
+fn flush_r3<S: Sink, const DEFER: bool>(
+    ix: &Index,
+    st: &mut State,
+    pending: &[(Role, Ex)],
+    sends: &mut Sends,
+    out: &mut S,
+) -> bool {
+    let mut sent = false;
     let real = st.real;
     let bottom = st.bottom;
     let back = &st.back;
@@ -1529,49 +1839,41 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     let prev_alls = h.flushed_alls as usize;
     let prev_holders = h.flushed_holders as usize;
     let prev_succ = h.flushed_succ as usize;
-    let mut todo: Vec<(Role, Ex)> = if was_dirty {
-        h.pending.clear();
-        if dominates(ix) {
-            match h.dom.as_deref() {
-                Some(d) => d
-                    .live
-                    .iter()
-                    .copied()
-                    .chain(h.succ.list[d.sorted..].iter().copied())
-                    .collect(),
-                None => h.succ.list.to_vec(),
-            }
-        } else {
-            h.succ.list.to_vec()
-        }
+    // Read the original successor order directly. Only a dominating sort
+    // has a separate live prefix and unsorted tail.
+    let dom = h.dom.as_deref().filter(|_| dominates(ix));
+    let (prefix, tail): (&[_], &[_]) = if !was_dirty {
+        (pending, &[])
+    } else if let Some(d) = dom {
+        (&d.live, &h.succ.list[d.sorted..])
     } else {
-        std::mem::take(&mut h.pending)
+        (&h.succ.list, &[])
     };
-    // a dominated successor's extension is dominated by that of the successor that
-    // dominates it, which R3 extends as well
-    if dominates(ix)
-        && let Some(d) = h.dom.as_deref()
-        && !d.dominated.list.is_empty()
-    {
-        todo.retain(|&(r, n)| !d.dominated.contains(&(r, n)));
-    }
     h.dirty = false;
     // the fillers of the universals that apply to each role of the successors
     let roles = &ix.roles;
     let use_nom_fast = real && !bottom;
+    let mut scratch = Scratch::new(out);
     let mut nom_fs: Vec<Ex> = Vec::new();
     // a short list for the few roles of most contexts, and a map beyond them
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
     let hi = ix.horn.as_deref();
     let mut scan_work = 0usize;
-    let collect_fillers = |r: Role, scan_work: &mut usize, out: &S| -> Option<Vec<Ex>> {
-        let mut fs: Vec<Ex> = h
-            .alls
-            .iter()
-            .filter(|&&(s, _)| roles.sub(r, s))
-            .map(|&(_, a)| a)
-            .collect();
+    let collect_fillers = |r: Role,
+                           scan_work: &mut usize,
+                           scratch: &mut Scratch<'_, S>|
+     -> Option<Vec<Ex>> {
+        let mut fs = Vec::new();
+        for &(s, a) in &h.alls {
+            *scan_work += 1;
+            if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
+                return None;
+            }
+            if roles.sub(r, s) && !scratch.push(&mut fs, a) {
+                return None;
+            }
+        }
         if let Some(hi) = hi
             && !h.holders.is_empty()
         {
@@ -1584,7 +1886,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                 if r3.len() > 16 && r3.len() > (r_sup.len() + 1) * 4 {
                     for s in std::iter::once(r).chain(r_sup.iter().copied().filter(|&s| s != r)) {
                         *scan_work += 1;
-                        if (*scan_work).is_multiple_of(POLL) && !out.go_on() {
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
                             return None;
                         }
                         let start = r3.partition_point(|&(role, _)| role < s);
@@ -1593,20 +1895,23 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                                 break;
                             }
                             *scan_work += 1;
-                            if (*scan_work).is_multiple_of(32) && !out.go_on() {
+                            if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
                                 return None;
                             }
-                            fs.push(a);
+                            if !scratch.push(&mut fs, a) {
+                                return None;
+                            }
                         }
                     }
                 } else {
                     for &(s, a) in r3 {
                         *scan_work += 1;
-                        if (*scan_work).is_multiple_of(POLL) && !out.go_on() {
+                        if (*scan_work).is_multiple_of(POLL) && !scratch.out.go_on() {
                             return None;
                         }
-                        if s == r || r_sup.binary_search(&s).is_ok() {
-                            fs.push(a);
+                        if (s == r || r_sup.binary_search(&s).is_ok()) && !scratch.push(&mut fs, a)
+                        {
+                            return None;
                         }
                     }
                 }
@@ -1618,7 +1923,13 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
         }
         Some(fs)
     };
-    for (idx, (r, n)) in todo.into_iter().enumerate() {
+    for (idx, &(r, n)) in prefix.iter().chain(tail).enumerate() {
+        if idx != 0 && idx.is_multiple_of(POLL) && !scratch.out.go_on() {
+            return false;
+        }
+        if !was_dirty && dom.is_some_and(|d| d.dominated.contains(&(r, n))) {
+            continue;
+        }
         if use_nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
             let (start_all, start_holder) = if was_dirty && !dominates(ix) && idx < prev_succ {
                 (prev_alls, prev_holders)
@@ -1629,7 +1940,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
             let mut has_other_nom = false;
             for &(s, a) in &h.alls[start_all..] {
                 scan_work += 1;
-                if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
                     return false;
                 }
                 if roles.sub(r, s) && a != TOP && a != n {
@@ -1637,9 +1948,13 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                         has_other_nom = true;
                         break;
                     }
-                    match r4_covers_poll(ix, back, s, a, n, &mut scan_work, out) {
+                    match r4_covers_poll(ix, back, s, a, n, &mut scan_work, scratch.out) {
                         Some(true) => {}
-                        Some(false) => nom_fs.push(a),
+                        Some(false) => {
+                            if !scratch.push(&mut nom_fs, a) {
+                                return false;
+                            }
+                        }
                         None => return false,
                     }
                 }
@@ -1652,7 +1967,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                 'nom_holders: for &hd in &h.holders[start_holder..] {
                     for &(s, a) in hi.blocks.r3_of(hd) {
                         scan_work += 1;
-                        if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                        if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
                             return false;
                         }
                         if (s == r || r_sup.binary_search(&s).is_ok()) && a != TOP && a != n {
@@ -1660,9 +1975,13 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                                 has_other_nom = true;
                                 break 'nom_holders;
                             }
-                            match r4_covers_poll(ix, back, s, a, n, &mut scan_work, out) {
+                            match r4_covers_poll(ix, back, s, a, n, &mut scan_work, scratch.out) {
                                 Some(true) => {}
-                                Some(false) => nom_fs.push(a),
+                                Some(false) => {
+                                    if !scratch.push(&mut nom_fs, a) {
+                                        return false;
+                                    }
+                                }
                                 None => return false,
                             }
                         }
@@ -1672,7 +1991,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
             if !has_other_nom {
                 if nom_fs.is_empty() {
                     scan_work += 1;
-                    if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                    if scan_work.is_multiple_of(POLL) && !scratch.out.go_on() {
                         return false;
                     }
                     continue;
@@ -1681,7 +2000,7 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                     nom_fs.sort_unstable();
                     nom_fs.dedup();
                 }
-                send_named(n, &nom_fs, &mut sends, out);
+                send_named(n, &nom_fs, sends, scratch.out);
                 sent = true;
                 if sends.stop {
                     return false;
@@ -1689,48 +2008,90 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
                 continue;
             }
         }
-        let fs = if many.is_empty() {
-            match few.iter().position(|(x, _)| *x == r) {
-                Some(at) => &few[at].1,
-                None if few.len() < 8 => {
-                    let Some(v) = collect_fillers(r, &mut scan_work, out) else {
-                        return false;
-                    };
-                    few.push((r, v));
-                    &few[few.len() - 1].1
-                }
-                None => {
-                    many.extend(few.drain(..));
-                    if let std::collections::hash_map::Entry::Vacant(e) = many.entry(r) {
-                        let Some(v) = collect_fillers(r, &mut scan_work, out) else {
-                            return false;
-                        };
-                        e.insert(v);
-                    }
-                    &many[&r]
+        if few.len() == 8 && !few.iter().any(|(role, _)| *role == r) {
+            for (role, fs) in few.drain(..) {
+                if !scratch.insert_fillers(&mut many, role, fs) {
+                    return false;
                 }
             }
-        } else {
-            if let std::collections::hash_map::Entry::Vacant(e) = many.entry(r) {
-                let Some(v) = collect_fillers(r, &mut scan_work, out) else {
+        }
+        let fs = if many.is_empty() {
+            if let Some(at) = few.iter().position(|(role, _)| *role == r) {
+                &few[at].1
+            } else {
+                let Some(v) = collect_fillers(r, &mut scan_work, &mut scratch) else {
                     return false;
                 };
-                e.insert(v);
+                if !scratch.push(&mut few, (r, v)) {
+                    return false;
+                }
+                &few[few.len() - 1].1
+            }
+        } else {
+            if !many.contains_key(&r) {
+                let Some(v) = collect_fillers(r, &mut scan_work, &mut scratch) else {
+                    return false;
+                };
+                if !scratch.insert_fillers(&mut many, r, v) {
+                    return false;
+                }
             }
             &many[&r]
         };
-        sent |= extend::<_, DEFER>(ix, real, fs, n, r, &mut sends, out);
+        sent |= extend::<_, DEFER>(ix, real, fs, n, r, sends, scratch.out);
         // a run that stopped keeps nothing of the flush
-        if sends.stop {
+        if sends.stop || scratch.out.stopped() {
             return false;
         }
     }
-    if use_nom_fast && was_dirty && !dominates(ix) {
+    if use_nom_fast && was_dirty && !dominates(ix) && !scratch.out.stopped() {
         h.flushed_alls = h.alls.len() as u32;
         h.flushed_holders = h.holders.len() as u32;
         h.flushed_succ = h.succ.list.len() as u32;
     }
     sent
+}
+
+/// Repeated profile notifications and R5 counts may all name the same pair.
+/// Check for a duplicate before growing a full retained buffer.
+fn queue_pair<S: Sink>(v: &mut Vec<(Role, Ex)>, pair: (Role, Ex), out: &mut S) -> bool {
+    if v.len() == v.capacity() {
+        for chunk in v.chunks(POLL) {
+            if !out.go_on() {
+                return false;
+            }
+            if chunk.contains(&pair) {
+                return true;
+            }
+        }
+    }
+    preadmit_vec_push(v, pair, out)
+}
+
+/// A taken queue keeps its capacity charge through the last read, including
+/// early exits and unwinding. Moving its suffix back transfers that charge.
+struct PairBatch<'a, S: Sink> {
+    pairs: Vec<(Role, Ex)>,
+    out: &'a mut S,
+}
+
+impl<'a, S: Sink> PairBatch<'a, S> {
+    fn take(pairs: &mut Vec<(Role, Ex)>, out: &'a mut S) -> Self {
+        Self {
+            pairs: std::mem::take(pairs),
+            out,
+        }
+    }
+}
+
+impl<S: Sink> Drop for PairBatch<'_, S> {
+    fn drop(&mut self) {
+        let bytes = self.pairs.capacity() * std::mem::size_of::<(Role, Ex)>();
+        if bytes != 0 {
+            drop(std::mem::take(&mut self.pairs));
+            self.out.release_data(bytes);
+        }
+    }
 }
 
 /// Pre-admits any moving-reallocation overlap of `v` into `out` before pushing `item`.
@@ -1747,10 +2108,9 @@ fn preadmit_vec_push<T, S: Sink>(v: &mut Vec<T>, item: T, out: &mut S) -> bool {
             out.speculative_overflow();
             return false;
         };
-        let Some(overlap) = old_cap
-            .checked_add(next_cap)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<T>()))
-        else {
+        // The old capacity is already charged. Reserve the full new
+        // allocation while it can overlap the old one.
+        let Some(overlap) = next_cap.checked_mul(std::mem::size_of::<T>()) else {
             out.speculative_overflow();
             return false;
         };
@@ -1985,7 +2345,9 @@ pub fn at_most<S: Sink>(ix: &Index, me: Ex, st: &mut State, s: Role, b: Ex, out:
         return;
     }
     h.atmost.push((s, b));
-    h.merges.push((s, b));
+    if !queue_pair(&mut h.merges, (s, b), out) {
+        return;
+    }
     sync(ix, st, out);
     let k = members(ix, st, s, b);
     let ps = preds(ix, st, s, b);
@@ -2004,7 +2366,9 @@ pub fn at_most<S: Sink>(ix: &Index, me: Ex, st: &mut State, s: Role, b: Ex, out:
 /// A successor that `≤1 s.b` counts is new: R5 at the end of the activation, and R6
 /// with every predecessor.
 fn counted<S: Sink>(ix: &Index, me: Ex, st: &mut State, s: Role, b: Ex, x: Member, out: &mut S) {
-    hs(st).merges.push((s, b));
+    if !queue_pair(&mut hs(st).merges, (s, b), out) {
+        return;
+    }
     let ps = preds(ix, st, s, b);
     if ps.is_empty() {
         return;
@@ -2059,8 +2423,7 @@ fn merge_all<S: Sink>(
                         return false;
                     };
                     if clashes {
-                        sends.me(Concl::Sub(BOTTOM), out);
-                        return true;
+                        return sends.me(Concl::Sub(BOTTOM), out);
                     }
                 }
             }
@@ -2072,9 +2435,13 @@ fn merge_all<S: Sink>(
         for &(r, n) in &links {
             out.core(ix, n, &mut core);
             for &m in &core {
-                sends.me(Concl::Sub(m), out);
+                if !sends.me(Concl::Sub(m), out) {
+                    return false;
+                }
             }
-            sends.me(Concl::Loop(r), out);
+            if !sends.me(Concl::Loop(r), out) {
+                return false;
+            }
         }
         return !links.is_empty();
     }
@@ -2099,6 +2466,9 @@ fn merge_all<S: Sink>(
     let m = match a {
         Some(a) => {
             send_named(a, &u, sends, out);
+            if sends.stop {
+                return false;
+            }
             a
         }
         None if u.len() == 1 => u[0],
@@ -2112,7 +2482,9 @@ fn merge_all<S: Sink>(
     let mut sent = a.is_some();
     for (&(r, n), c) in links.iter().zip(&cores) {
         if *c != u && a != Some(n) {
-            sends.me(Concl::Succ(r, m), out);
+            if !sends.me(Concl::Succ(r, m), out) {
+                return false;
+            }
             sent = true;
         }
     }
@@ -2407,7 +2779,7 @@ pub fn spread<S: Sink>(st: &State, c: Concl, noms: bool, members: bool, out: &mu
 
 /// The messages or scanned pairs between two polls of the run's bounds in the rules of
 /// individuals, whose one inference can send many messages.
-pub(super) const POLL: usize = 256;
+pub(super) const POLL: usize = 32;
 
 /// A new subsumer goes to the partners R7 identified; the rules of individuals give it
 /// to the context's individuals and the contexts that stand for them.
@@ -3397,18 +3769,150 @@ mod tests {
         for &(r, n) in &succs {
             hst.succ.list.push((r, n));
         }
-        let mut sends = Sends::new(TOP);
         let mut out = Stopped {
             sent: 0,
             checks: std::cell::Cell::new(0),
             allow: 0,
         };
-        let sent = merge_all(&ix, &mut st, s, TOP, &mut sends, &mut out);
+        let mut flush = FlushSends::new(TOP, &mut out);
+        let sent = merge_all(&ix, &mut st, s, TOP, &mut flush.sends, flush.out);
+        drop(flush);
         assert!(!sent, "stopped miss-heavy clash scan must abort cleanly");
         assert!(
             out.checks.get() >= 1,
             "merge_all must poll out.go_on() on miss-heavy unprojected/equal role pairs"
         );
+    }
+
+    #[test]
+    fn deferred_tags_poll_within_one_state_and_release_scratch() {
+        let mut out = Checks::new(0);
+        {
+            let mut scratch = Scratch::new(&mut out);
+            let mut tagged = Vec::new();
+            let mut work = 1;
+            let tags = [0; POLL];
+            assert!(collect_tags(&tags, 0, 0, &mut tagged, &mut work, &mut scratch).is_err());
+            assert_eq!(tagged.len(), POLL - 2);
+        }
+        assert_eq!(out.reserved, out.released);
+    }
+
+    #[test]
+    fn deferred_tags_poll_singletons_long_runs_and_conflicting_fillers() {
+        let n = POLL * 2;
+        for (unique, conflict, allow) in [(true, false, 0), (false, false, 0), (false, true, 2)] {
+            let tags: Vec<_> = (0..n)
+                .map(|i| {
+                    (
+                        if unique { i as u32 } else { 0 },
+                        u32::from(conflict && i > 0),
+                        i,
+                    )
+                })
+                .collect();
+            let mut kept = vec![false; n];
+            let mut work = 0;
+            let out = Checks::new(allow);
+            assert_eq!(keep_conflicts(&tags, &mut kept, &mut work, &out), Err(()));
+            assert_eq!(work, (allow + 1) * POLL);
+            assert!(kept.iter().filter(|&&keep| keep).count() < POLL);
+            kept.fill(false);
+            let kept_count = keep_conflicts(&tags, &mut kept, &mut 0, &Checks::new(4)).unwrap();
+            assert_eq!(kept_count, if conflict { n } else { 0 });
+            assert!(kept.iter().all(|&flag| flag == conflict));
+        }
+    }
+
+    #[test]
+    fn named_sends_poll_local_and_remote_cores() {
+        let core: Vec<Ex> = (10..10 + (POLL * 3) as Ex).collect();
+        for a in [TOP, BOTTOM] {
+            let mut out = Stopped {
+                sent: 0,
+                checks: std::cell::Cell::new(0),
+                allow: 1,
+            };
+            let mut flush = FlushSends::new(TOP, &mut out);
+            send_named(a, &core, &mut flush.sends, flush.out);
+            assert!(flush.sends.stop);
+            drop(flush);
+            assert_eq!(out.checks.get(), 2);
+            assert_eq!(out.sent, POLL * 2 - 1);
+        }
+    }
+
+    #[test]
+    fn local_sends_preadmit_rehash_and_release_on_refusal_and_success() {
+        use super::super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
+
+        #[derive(Default)]
+        struct Limited {
+            limit: usize,
+            held: usize,
+            refused: bool,
+            sent: usize,
+        }
+        impl Sink for Limited {
+            fn send(&mut self, _: Ex, _: Concl) {
+                unreachable!()
+            }
+            fn me(&mut self, _: Concl) {
+                self.sent += 1;
+            }
+            fn admit_data(&mut self, bytes: usize) -> bool {
+                if self.held + bytes > self.limit {
+                    self.refused = true;
+                    return false;
+                }
+                self.held += bytes;
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+        }
+        let entry = size_of::<Concl>();
+        let mut denied = Limited::default();
+        {
+            let mut flush = FlushSends::new(TOP, &mut denied);
+            send_named(TOP, &[10, 11], &mut flush.sends, flush.out);
+            assert!(flush.sends.stop);
+            assert_eq!(flush.sends.own.capacity(), 0);
+        }
+        assert!(denied.refused);
+        assert_eq!((denied.sent, denied.held), (0, 0));
+
+        for refuse in [true, false] {
+            let mut out = Limited {
+                limit: next_hash_table_bytes(0, entry).unwrap(),
+                ..Default::default()
+            };
+            {
+                let mut flush = FlushSends::new(TOP, &mut out);
+                let sends = &mut flush.sends;
+                let out = &mut *flush.out;
+                sends.me(Concl::Sub(10), out);
+                let cap = sends.own.capacity();
+                assert_eq!(out.held, hash_table_bytes(cap, entry));
+                for i in 1..cap {
+                    sends.me(Concl::Sub(10 + i as Ex), out);
+                }
+                // A duplicate at capacity must not attempt a growth reservation.
+                sends.me(Concl::Sub(10), out);
+                assert!(!out.refused);
+                assert_eq!(out.sent, cap);
+                out.limit =
+                    out.held + next_hash_table_bytes(cap, entry).unwrap() - usize::from(refuse);
+                sends.me(Concl::Sub(10 + cap as Ex), out);
+                assert_eq!(sends.stop, refuse);
+                assert_eq!(out.refused, refuse);
+                assert_eq!(out.sent, cap + usize::from(!refuse));
+                assert_eq!(sends.own.capacity() == cap, refuse);
+                assert_eq!(out.held, hash_table_bytes(sends.own.capacity(), entry));
+            }
+            assert_eq!(out.held, 0);
+        }
     }
 
     /// R3 at a real context sends each individual among its successors the fillers of
@@ -3674,7 +4178,7 @@ mod tests {
         assert!(told.first(cs[0], cs[1]));
         assert!(!told.first(cs[0], cs[1]));
         told.put(&mut st, &mut out);
-        assert_eq!(out.reserved, TOLD_BYTES);
+        assert_eq!(out.reserved, TOLD_BYTES + std::mem::size_of::<DomSt>());
         assert_eq!(
             st.extra
                 .as_ref()
@@ -3699,11 +4203,11 @@ mod tests {
         for &c in &cs {
             hs(&mut st).succ.insert((0, c));
         }
-        // the run stops at the sort's third check, after it sorted 128 successors
+        // One initial poll and one poll per 32 comparisons across the nested scans.
         let mut out = Checks::new(2);
         sync(&ix, &mut st, &mut out);
         let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
-        assert_eq!(d.sorted, 128, "the sort did not poll");
+        assert!((1..=8).contains(&d.sorted), "the nested scans did not poll");
         assert_eq!(members(&ix, &st, 0, TOP).len(), cs.len());
         let mut out = Checks::new(usize::MAX);
         sync(&ix, &mut st, &mut out);
@@ -3722,8 +4226,141 @@ mod tests {
         assert!(out.reserved > 0);
     }
 
-    /// The sort charges a dominated successor its entry alone, and a compaction releases
-    /// the cores it drops, so that the charge follows what the sort keeps.
+    #[test]
+    fn dominance_polls_each_scan_and_the_tail_after_the_cutoff() {
+        assert_eq!(POLL, 32);
+        let (ix, cs) = index(LIVE_MOST + 65);
+        for allow in 0..3 {
+            let mut st = State::default();
+            for &c in &cs[..33] {
+                hs(&mut st).succ.insert((0, c));
+            }
+            sync(&ix, &mut st, &mut Checks::new(usize::MAX));
+            hs(&mut st).succ.insert((0, cs[33]));
+            sync(&ix, &mut st, &mut Checks::new(allow));
+            let d = hs(&mut st).dom.as_ref().unwrap();
+            assert_eq!(d.sorted, 33, "cancelled scan {allow}");
+            assert_eq!(d.live.len(), d.signatures.len());
+            sync(&ix, &mut st, &mut Checks::new(usize::MAX));
+            assert_eq!(hs(&mut st).dom.as_ref().unwrap().sorted, 34);
+        }
+        let mut st = State::default();
+        for &c in &cs[..LIVE_MOST] {
+            hs(&mut st).succ.insert((0, c));
+        }
+        sync(&ix, &mut st, &mut Checks::new(usize::MAX));
+        for &c in &cs[LIVE_MOST..] {
+            hs(&mut st).succ.insert((0, c));
+        }
+        sync(&ix, &mut st, &mut Checks::new(1));
+        assert_eq!(hs(&mut st).dom.as_ref().unwrap().sorted, LIVE_MOST + 32);
+    }
+
+    #[test]
+    fn r3_scratch_refuses_growth_before_sending_and_releases_on_exit() {
+        #[derive(Default)]
+        struct Limited {
+            remaining: usize,
+            held: usize,
+            refused: bool,
+            sent: bool,
+        }
+        impl Sink for Limited {
+            fn send(&mut self, _: Ex, _: Concl) {
+                self.sent = true;
+            }
+            fn me(&mut self, _: Concl) {
+                self.sent = true;
+            }
+            fn conjunction(&mut self, _: &[Ex]) -> Option<Ex> {
+                Some(100)
+            }
+            fn admit_data(&mut self, bytes: usize) -> bool {
+                if self.remaining == 0 {
+                    self.refused = true;
+                    return false;
+                }
+                self.remaining -= 1;
+                self.held += bytes;
+                true
+            }
+            fn release_data(&mut self, bytes: usize) {
+                self.held -= bytes;
+            }
+            fn stopped(&self) -> bool {
+                self.refused
+            }
+        }
+        let mut it = Interner::new();
+        let cs: Vec<_> = (0..12)
+            .map(|i| it.class(&Class::new(format!("urn:scratch:{i}"))))
+            .collect();
+        let target = it.node(Node::Conj(cs[0], cs[1]));
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.horn = index(12).0.horn;
+        ix.horn.as_mut().unwrap().base = it.nodes.len() as Ex;
+        let mut st = State::default();
+        hs(&mut st).alls.extend(cs[2..].iter().map(|&e| (0, e)));
+        // Refuse each successive allocation, including filler growth, the flattening
+        // stack and output, and finally the combined core.
+        for remaining in 0..16 {
+            let mut out = Limited {
+                remaining,
+                ..Default::default()
+            };
+            let mut flush = FlushSends::new(TOP, &mut out);
+            let sent =
+                flush_r3::<_, false>(&ix, &mut st, &[(0, target)], &mut flush.sends, flush.out);
+            drop(flush);
+            assert_eq!(out.held, 0);
+            if !out.refused {
+                assert!(remaining >= 6 && sent && out.sent);
+                return;
+            }
+            assert!(!sent && !out.sent);
+        }
+        panic!("no successful flush");
+    }
+
+    #[test]
+    fn dominance_keeps_one_signature_per_live_target_across_the_cutoff() {
+        let (ix, cs) = index(LIVE_MOST + 1);
+        let mut st = State::default();
+        let mut out = Checks::new(usize::MAX);
+        for (i, &c) in cs.iter().enumerate() {
+            hs(&mut st).succ.insert((0, c));
+            if i + 2 >= LIVE_MOST {
+                sync(&ix, &mut st, &mut out);
+                let d = hs(&mut st).dom.as_ref().unwrap();
+                assert_eq!(d.live.len(), i + 1);
+                assert_eq!(d.signatures.len(), d.live.len());
+                for (&(_, target), &sig) in d.live.iter().zip(&d.signatures) {
+                    assert_eq!(sig, signature(&[target]));
+                }
+                assert_eq!(out.reserved - out.released, d.bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn retained_pairs_admit_growth_and_poll_duplicates_before_allocating() {
+        let mut out = Checks::new(usize::MAX);
+        let mut pairs = Vec::new();
+        for n in 0..POLL {
+            assert!(queue_pair(&mut pairs, (0, n as Ex), &mut out));
+        }
+        let bytes = pairs.capacity() * size_of::<(Role, Ex)>();
+        assert_eq!(out.reserved - out.released, bytes);
+        assert!(queue_pair(&mut pairs, (0, 1), &mut out));
+        assert_eq!(pairs.len(), POLL);
+        out.left.set(0);
+        assert!(!queue_pair(&mut pairs, (0, POLL as Ex), &mut out));
+        assert_eq!(pairs.len(), POLL);
+        drop(PairBatch::take(&mut pairs, &mut out));
+        assert_eq!(out.reserved, out.released);
+    }
+
+    /// Only the live IDs, signatures and dominated pairs stay charged to a source.
     #[test]
     fn the_sort_charges_what_it_keeps() {
         let mut it = Interner::new();
@@ -3755,21 +4392,26 @@ mod tests {
             hs(&mut st).succ.insert((0, c));
         }
         sync(&ix, &mut st, &mut out);
-        assert_eq!(out.reserved, 100 * (SORT_BYTES + 4));
+        assert_eq!(
+            out.reserved - out.released,
+            hs(&mut st).dom.as_ref().unwrap().bytes()
+        );
         // owl:Thing's successor is dominated and takes its entry alone
         hs(&mut st).succ.insert((0, TOP));
         sync(&ix, &mut st, &mut out);
-        assert_eq!(out.reserved, 100 * (SORT_BYTES + 4) + SORT_BYTES);
+        assert_eq!(
+            out.reserved - out.released,
+            hs(&mut st).dom.as_ref().unwrap().bytes()
+        );
         // the conjunction of the hundred classes dominates them, and that of all of them
-        // dominates it, which compacts the cores
+        // dominates it, leaving one signature
         hs(&mut st).succ.insert((0, k));
         hs(&mut st).succ.insert((0, k2));
         sync(&ix, &mut st, &mut out);
         let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
         assert_eq!(d.live.len(), 1);
-        assert_eq!(d.cores.len(), 101);
-        let kept = SORT_BYTES + d.dominated.list.len() * SORT_BYTES + 4 * d.cores.len();
-        assert_eq!(out.reserved - out.released, kept);
+        assert_eq!(d.signatures, [signature(&cs)]);
+        assert_eq!(out.reserved - out.released, d.bytes());
     }
 
     /// A sink whose count, like the run's, stops at zero on a release.
@@ -3791,11 +4433,9 @@ mod tests {
         }
     }
 
-    /// A compaction within one sort releases the cores that the sort has not charged
-    /// yet from what it has still to charge, so that a count that stops at zero ends at
-    /// what the sort keeps.
+    /// Several compactions in the same sort keep only the final live signature.
     #[test]
-    fn a_compaction_within_one_sort_nets_its_release_against_the_charge() {
+    fn compaction_charges_only_metadata() {
         let mut it = Interner::new();
         let cs: Vec<Ex> = (0..40)
             .map(|k| it.class(&Class::new(format!("urn:dominate:c{k}"))))
@@ -3830,9 +4470,8 @@ mod tests {
         sync(&ix, &mut st, &mut out);
         let d = st.extra.as_ref().unwrap().horn.dom.as_deref().unwrap();
         assert_eq!(d.live.len(), 1);
-        assert_eq!(d.cores.len(), 40, "the sort did not compact");
-        let kept = SORT_BYTES + d.dominated.list.len() * SORT_BYTES + 4 * d.cores.len();
-        assert_eq!(out.0, kept);
+        assert_eq!(d.signatures, [signature(&cs)]);
+        assert_eq!(out.0, d.bytes());
     }
 
     #[derive(Default)]
@@ -4755,7 +5394,7 @@ Ontology(
         }
 
         // Allow `Extra` + `holders` (4*4=16) + up to 16 roles (`all_roles` cap 16 = 64 bytes),
-        // refusing the next growth (16 -> 32, overlap = 48 * 4 = 192 bytes).
+        // refusing the next growth (16 -> 32, peak = 48 * 4 = 192 bytes).
         let cap = std::mem::size_of::<super::super::saturate::Extra>() + 16 + 128;
         let mut st = State::default();
         let mut sink = CappedSink {
