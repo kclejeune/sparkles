@@ -385,6 +385,66 @@ pub(crate) fn expand_run(
     Ok(end)
 }
 
+/// Compare lexicographically in the common physical order. The caller
+/// includes only variables that both inputs bind in this prefix.
+pub(crate) fn compare(
+    left: &Table,
+    i: usize,
+    right: &Table,
+    j: usize,
+    keys: &[Vec<usize>; 2],
+) -> std::cmp::Ordering {
+    keys[0]
+        .iter()
+        .map(|&c| left.cols[c][i])
+        .cmp(keys[1].iter().map(|&c| right.cols[c][j]))
+}
+
+/// Visit matching tuple runs in left-major order. A count consumes the
+/// lengths directly and only a materializing join expands the ranges.
+pub(crate) fn matching_runs(
+    ctx: &Ctx,
+    left: &Table,
+    right: &Table,
+    keys: &[Vec<usize>; 2],
+    mut visit: impl FnMut(std::ops::Range<usize>, std::ops::Range<usize>) -> Result<()>,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    let end = |table: &Table, start: usize, cols: &[usize]| {
+        let mut n = start + 1;
+        while n < table.len
+            && cols
+                .iter()
+                .all(|&c| table.cols[c][start] == table.cols[c][n])
+        {
+            if (n - start).is_multiple_of(POLL) {
+                ctx.check()?;
+            }
+            n += 1;
+        }
+        Ok::<_, Error>(n)
+    };
+    let (mut i, mut j, mut steps) = (0, 0, 0usize);
+    while i < left.len && j < right.len {
+        if steps.is_multiple_of(POLL) {
+            ctx.check()?;
+        }
+        steps += 1;
+        let cmp = compare(left, i, right, j, keys);
+        let (li, rj) = (i, j);
+        if cmp != Ordering::Greater {
+            i = end(left, i, &keys[0])?;
+        }
+        if cmp != Ordering::Less {
+            j = end(right, j, &keys[1])?;
+        }
+        if cmp == Ordering::Equal {
+            visit(li..i, rj..j)?;
+        }
+    }
+    Ok(())
+}
+
 /// Count rows from ordered exact keys and return the lower bound of the last left
 /// key. The cursor uses that bound to resume in the right batch.
 pub(crate) fn count(ctx: &Ctx, lk: &[Id], rk: &[Id], optional: bool) -> Result<(u64, usize)> {

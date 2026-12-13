@@ -54,6 +54,18 @@ pub(super) fn eligible_key(
         .then_some(key)
 }
 
+/// Child shells carry the order the operators actually guarantee.
+pub(super) fn bound_prefix(node: &Node) -> &[VarId] {
+    let (left, right) = (&node.children[0], &node.children[1]);
+    let len = left
+        .sorted
+        .iter()
+        .zip(&right.sorted)
+        .take_while(|(a, b)| a == b && left.certain.contains(a) && right.certain.contains(b))
+        .count();
+    &left.sorted[..len]
+}
+
 #[derive(Default)]
 struct Input {
     buffer: Option<Buffer>,
@@ -278,7 +290,7 @@ impl Input {
                 break;
             }
             let end = self.end(ctx, columns)?;
-            rows += (end - self.at) as u64;
+            rows = crate::sparql::join::add_product(rows, (end - self.at) as u64, 1)?;
             self.at = end;
             if end < self.table().len || child.done {
                 break;
@@ -652,7 +664,8 @@ impl Merge {
     /// The merge takes the condition of an OPTIONAL out of `node`, which the operator
     /// does not keep, so building it copies no expression.
     pub(super) fn new(ctx: &Ctx, node: &mut Node, key: VarId) -> Result<Self> {
-        let keys = [key];
+        let keys = bound_prefix(node);
+        debug_assert_eq!(keys.first(), Some(&key));
         let charge =
             ctx.retained_charge(node.vars.len() as u64 * 64 + keys.len() as u64 * 32 + 1024)?;
         let (left, right) = (
@@ -661,13 +674,8 @@ impl Merge {
         );
         let mut columns: Vec<(Option<usize>, Option<usize>)> =
             left.into_iter().zip(right).collect();
-        let condition = match &mut node.kind {
-            Kind::LeftJoin { expr } => expr.take().map(Arc::new),
-            _ => None,
-        };
         let key_columns = |side: usize| {
-            keys[..1]
-                .iter()
+            keys.iter()
                 .map(|key| {
                     node.children[side]
                         .vars
@@ -677,16 +685,21 @@ impl Merge {
                 })
                 .collect()
         };
+        let keys = [key_columns(0), key_columns(1)];
+        let condition = match &mut node.kind {
+            Kind::LeftJoin { expr } => expr.take().map(Arc::new),
+            _ => None,
+        };
         if condition.is_some() {
             // The right key, which the right input binds on every row, marks the pairs.
-            let marker = node.children[1].vars.iter().position(|v| *v == keys[0]);
+            let marker = node.children[1].vars.iter().position(|v| *v == key);
             columns.push((None, Some(marker.expect("certain merge key"))));
         }
         Ok(Self {
-            key: keys[0],
+            key,
             inputs: Default::default(),
             widths: [node.children[0].vars.len(), node.children[1].vars.len()],
-            keys: [key_columns(0), key_columns(1)],
+            keys,
             columns,
             pair: None,
             spooled: None,
@@ -842,7 +855,13 @@ impl Merge {
     /// Whether a parent may count the output with [`Merge::count`], which takes the key
     /// alone and so cannot test an OPTIONAL condition.
     pub(super) fn supports_count(&self) -> bool {
-        self.key_only() && self.condition.is_none()
+        self.condition.is_none()
+            && self
+                .columns
+                .iter()
+                .filter(|(l, r)| l.is_some() && r.is_some())
+                .count()
+                == self.keys[0].len()
     }
 
     /// Join the left rows whose right run lies wholly inside the loaded right batch,
@@ -1039,8 +1058,73 @@ impl Merge {
         })
     }
 
+    fn compare(&self) -> Ordering {
+        let [l, r] = &self.inputs;
+        kernel::compare(l.table(), l.at, r.table(), r.at, &self.keys)
+    }
+
+    /// Equal tuple runs can cross any number of batches. Keep only the
+    /// current key and two lengths, even when the product exceeds u32.
+    fn count_tuples(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+        limit_rows: bool,
+    ) -> Result<u64> {
+        let cap = options.batch_rows;
+        let mut total = 0;
+        while self.inputs[0].ensure(ctx, &mut children[0], options, cap)? {
+            ctx.check()?;
+            let cmp = if self.inputs[1].ensure(ctx, &mut children[1], options, cap)? {
+                self.compare()
+            } else if self.optional {
+                Ordering::Less
+            } else {
+                break;
+            };
+            let mut skip = |i: usize| {
+                self.inputs[i].skip_run(ctx, &mut children[i], options, cap, &self.keys[i])
+            };
+            match cmp {
+                Ordering::Greater => {
+                    skip(1)?;
+                }
+                Ordering::Less => {
+                    let left = skip(0)?;
+                    if self.optional {
+                        total = crate::sparql::join::add_product(total, left, 1)?;
+                    }
+                }
+                Ordering::Equal => {
+                    total = crate::sparql::join::add_product(total, skip(0)?, skip(1)?)?;
+                }
+            }
+            if limit_rows {
+                ctx.check_rows(
+                    usize::try_from(total)
+                        .map_err(|_| Error::invalid("join row count overflow"))?,
+                )?;
+            }
+        }
+        // A CountJoin charges both inputs through EOF just like the eager
+        // count. An empty left input skips the entire right subtree.
+        if !limit_rows {
+            if children[0].rows == 0 {
+                children[1].mark_skipped(crate::sparql::exec::LEFT_EMPTY);
+            } else {
+                for (input, child) in self.inputs.iter_mut().zip(children) {
+                    input.buffer = None;
+                    while !child.done && child.next(ctx, options, cap)?.is_some() {
+                        ctx.check()?;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
     /// Count compatible run multiplicities without constructing join output.
-    /// The first key is bound on both sides and is the only shared variable.
     pub(super) fn count(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -1049,6 +1133,9 @@ impl Merge {
         limit_rows: bool,
     ) -> Result<u64> {
         debug_assert!(self.supports_count());
+        if self.keys[0].len() > 1 {
+            return self.count_tuples(ctx, children, options, limit_rows);
+        }
         // The pairs a count over a join counts are rows no eager operator holds, so
         // the row limit applies to them only when the count stands for a join's rows.
         let check_rows = |n: usize| match limit_rows {
@@ -1436,15 +1523,7 @@ impl Merge {
                         Step::Stuck => {}
                     }
                 }
-                let cmp = self.keys[0]
-                    .iter()
-                    .zip(&self.keys[1])
-                    .map(|(&l, &r)| {
-                        self.inputs[0].table().cols[l][self.inputs[0].at]
-                            .cmp(&self.inputs[1].table().cols[r][self.inputs[1].at])
-                    })
-                    .find(|o| *o != Ordering::Equal)
-                    .unwrap_or(Ordering::Equal);
+                let cmp = self.compare();
                 match cmp {
                     Ordering::Less => {
                         if self.optional {
@@ -1773,6 +1852,126 @@ mod tests {
                 assert_eq!(spill.reserved_bytes(), 0);
             }
         }
+    }
+
+    fn tuples(n: usize, repeats: usize) -> Node {
+        let mut t = Table::new(vec![0, 1]);
+        for i in 0..n {
+            t.push_row(&[Id(7), Id(100 + (i / repeats) as u64)]);
+        }
+        t.sorted = t.vars.clone();
+        let mut node = Node::leaf(Kind::Values(t), vec![0, 1], n as f64, String::new());
+        node.certain = node.vars.clone();
+        node.sorted = node.vars.clone();
+        node
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn checked_row_addresses_allow_streams_past_the_local_limit() {
+        let ctx = context_set(128 << 10, None, true, |ctx| ctx.max_rows = usize::MAX);
+        let mut op = Operator::build(
+            &ctx,
+            join(tuples(2, 2), tuples(2, 2)),
+            FallbackPolicy::RejectMaterialization,
+        )
+        .unwrap();
+        // Simulate the rows already drained before these last four.
+        op.rows = u32::MAX as usize - 1;
+        let options = CursorOptions {
+            batch_rows: 2,
+            ..Default::default()
+        };
+        let mut n = 0;
+        while let Some(batch) = op.next(&ctx, &options, 2).unwrap() {
+            n += batch.table.len;
+        }
+        assert_eq!(n, 4);
+        assert_eq!(op.rows, u32::MAX as usize + 3);
+    }
+
+    #[test]
+    fn composite_count_crosses_the_address_limit_without_pairs() {
+        let n = 65537;
+        let side = tuples(n, n);
+        let expected = (n as u64).pow(2);
+        for algo in [JoinAlgo::Merge, JoinAlgo::Hash] {
+            let ctx = context(16 << 20);
+            let mut node = join(side.clone(), side.clone());
+            node.kind = Kind::Join {
+                algo,
+                keys: vec![0, 1],
+            };
+            let mut op =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            op.skip_row_accounting = true;
+            let options = CursorOptions {
+                batch_rows: 97,
+                ..Default::default()
+            };
+            assert_eq!(op.count_input(&ctx, &options).unwrap(), Some(expected));
+            assert_eq!(ctx.rows_produced(), 2 * n as u64);
+        }
+        let Kind::Values(table) = &side.kind else {
+            unreachable!()
+        };
+        let ctx = context(u64::MAX);
+        for merge in [false, true] {
+            assert_eq!(
+                exec::join_count(&ctx, table, table, merge).unwrap(),
+                expected
+            );
+        }
+        assert!(crate::sparql::join::add_product(u64::MAX, 1, 1).is_err());
+        assert!(crate::sparql::join::add_product(0, 1u64 << 32, 1u64 << 32).is_err());
+        assert!(!exec::count_id(&ctx, u64::MAX).unwrap().is_undef());
+    }
+
+    #[test]
+    fn composite_count_peak_excludes_both_inputs_and_pair_indices() {
+        let side = tuples(8192, 64);
+        let Kind::Values(table) = &side.kind else {
+            unreachable!()
+        };
+        let expected = 8192 * 64;
+        let ctx = context(128 << 10);
+        let mut op = Operator::build(
+            &ctx,
+            join(side.clone(), side.clone()),
+            FallbackPolicy::RejectMaterialization,
+        )
+        .unwrap();
+        let options = CursorOptions {
+            batch_rows: 31,
+            ..Default::default()
+        };
+        assert_eq!(op.count_input(&ctx, &options).unwrap(), Some(expected));
+        let streamed = ctx.mem_peak();
+        // Reproduce the retired fallback's live allocations with real pair
+        // vectors, excluding the joined table since it only counted pairs.
+        let eager = context(u64::MAX);
+        let _inputs = eager.charge(2 * table.capacity_bytes()).unwrap();
+        let (mut li, mut rj) = (Vec::new(), Vec::new());
+        kernel::zip(
+            &eager,
+            &table.cols[0],
+            &table.cols[0],
+            false,
+            |i, j| table.cols[1][i] == table.cols[1][j],
+            |_| Ok(()),
+            &mut li,
+            &mut rj,
+        )
+        .unwrap();
+        assert_eq!(li.len() as u64, expected);
+        let _pairs = eager
+            .charge(((li.capacity() + rj.capacity()) * size_of::<u32>()) as u64)
+            .unwrap();
+        eprintln!(
+            "streamed peak {streamed} bytes, both inputs and pairs {} bytes",
+            eager.mem_peak()
+        );
+        assert!(streamed < eager.mem_peak());
     }
 
     /// Counting a merge join needs only the lengths of its equal-key runs, so a run

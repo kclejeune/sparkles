@@ -145,6 +145,8 @@ pub(crate) struct Binary {
     probe_certain: Vec<bool>,
     build_certain: Vec<bool>,
     pub(super) index: Option<HashIndex>,
+    counting: bool,
+    counts: Option<crate::sparql::join::hash::Counts<Option<RetainedCharge>>>,
     /// Key definition used to build `index`, when `index` is `Some`.
     index_key: Option<JoinKey>,
     /// A keyed OPTIONAL's equality ([`Kind::KeyedLeftJoin`]): its variable's column on
@@ -271,6 +273,8 @@ impl Binary {
             probe_certain,
             build_certain,
             index: None,
+            counting: false,
+            counts: None,
             index_key: None,
             equality,
             equality_index: None,
@@ -329,6 +333,7 @@ impl Binary {
     }
 
     pub(super) fn clear_index(&mut self) {
+        self.counts = None;
         self.index = None;
         self.index_key = None;
     }
@@ -342,6 +347,17 @@ impl Binary {
     pub(super) fn build_index(&mut self, ctx: &Ctx, table: &Table, key: JoinKey) -> Result<()> {
         self.clear_index();
         crate::sparql::table::row_end(table.len)?;
+        if self.counting
+            && matches!(&key, JoinKey::Composite { build_cols, .. } if build_cols.len() == self.shared.len())
+        {
+            self.counts = Some(crate::sparql::join::hash::Counts::new(
+                ctx,
+                table,
+                &self.shared,
+                ctx.retained_charge(0)?,
+            )?);
+            return Ok(());
+        }
         let index = match &key {
             JoinKey::Single(p, b) => {
                 let certain = self
@@ -492,62 +508,63 @@ impl Binary {
         Ok(())
     }
 
-    /// Select the hash key for an in-memory materialized build table.
-    pub(crate) fn select_build_key(&self, ctx: &Ctx, table: &Table) -> Result<Option<JoinKey>> {
-        if let Some(scope_idx) = self.minus_skip {
-            let (sp, sb) = self.shared[scope_idx];
-            let mut probe_cols = vec![sp];
-            let mut build_cols = vec![sb];
-            for (idx, &(p, b)) in self.shared.iter().enumerate() {
-                ctx.check()?;
-                if idx != scope_idx
-                    && self.probe_certain[idx]
-                    && table.cols[b].iter().all(|x| !x.is_undef())
-                {
-                    probe_cols.push(p);
-                    build_cols.push(b);
+    /// Use every certainly bound shared column. A complete build can prove
+    /// additional columns bound. A spill must also cover batches still to come.
+    fn tuple_key(&self, ctx: &Ctx, complete: Option<&Table>) -> Result<Option<JoinKey>> {
+        if self.shared.len() < 2 && self.minus_skip.is_none() {
+            return Ok(None);
+        }
+        let mut probe_cols = Vec::new();
+        let mut build_cols = Vec::new();
+        for (i, &(p, b)) in self.shared.iter().enumerate() {
+            let scope = self.minus_skip == Some(i);
+            if !scope && !self.probe_certain[i] {
+                continue;
+            }
+            if !scope && !self.build_certain[i] {
+                let Some(table) = complete else { continue };
+                let mut bound = true;
+                for chunk in table.cols[b].chunks(4096) {
+                    ctx.check()?;
+                    if chunk.iter().any(|id| id.is_undef()) {
+                        bound = false;
+                        break;
+                    }
+                }
+                if !bound {
+                    continue;
                 }
             }
-            if probe_cols.len() > 1 {
-                return Ok(Some(JoinKey::Composite {
-                    probe_cols,
-                    build_cols,
-                }));
-            }
-            return Ok(Some(JoinKey::Single(sp, sb)));
+            probe_cols.push(p);
+            build_cols.push(b);
+        }
+        Ok(match probe_cols.len() {
+            0 => None,
+            1 => Some(JoinKey::Single(probe_cols[0], build_cols[0])),
+            _ => Some(JoinKey::Composite {
+                probe_cols,
+                build_cols,
+            }),
+        })
+    }
+
+    pub(crate) fn select_build_key(&self, ctx: &Ctx, table: &Table) -> Result<Option<JoinKey>> {
+        if let Some(key) = self.tuple_key(ctx, Some(table))? {
+            return Ok(Some(key));
         }
         Ok(self
             .key_column(ctx, table)?
             .map(|(p, b)| JoinKey::Single(p, b)))
     }
 
-    /// Select the partition + hash key for a spilling join. For scoped `MINUS`, combines
-    /// the active-graph column with every user shared column statically guaranteed
-    /// non-UNDEF on both sides so later streaming build batches can never introduce UNDEF
-    /// into a composite partition key.
     pub(crate) fn select_spill_key(
         &self,
         ctx: &Ctx,
         build: &Table,
         pending: Option<&Table>,
     ) -> Result<Option<JoinKey>> {
-        if let Some(scope_idx) = self.minus_skip {
-            let (sp, sb) = self.shared[scope_idx];
-            let mut probe_cols = vec![sp];
-            let mut build_cols = vec![sb];
-            for (idx, &(p, b)) in self.shared.iter().enumerate() {
-                if idx != scope_idx && self.probe_certain[idx] && self.build_certain[idx] {
-                    probe_cols.push(p);
-                    build_cols.push(b);
-                }
-            }
-            if probe_cols.len() > 1 {
-                return Ok(Some(JoinKey::Composite {
-                    probe_cols,
-                    build_cols,
-                }));
-            }
-            return Ok(Some(JoinKey::Single(sp, sb)));
+        if let Some(key) = self.tuple_key(ctx, None)? {
+            return Ok(Some(key));
         }
         let key = match self.key_column(ctx, build)? {
             Some(key) => Some(key),
@@ -716,12 +733,11 @@ impl Binary {
         self.spill = None;
     }
 
-    /// Whether a count over this join counts the probe rows that pass instead of forming
-    /// its rows ([`Self::count`]): a semi-join or anti-join without a condition that has
-    /// read nothing yet.
+    /// An unstarted inner join or enabled half join can count its
+    /// matches directly when no condition needs the merged rows.
     pub(super) fn counts_rows(&self, ctx: &Ctx) -> bool {
-        ctx.opt.keyset_half_count
-            && matches!(self.mode, Mode::Semi | Mode::Anti)
+        (self.mode == Mode::Inner
+            || (ctx.opt.keyset_half_count && matches!(self.mode, Mode::Semi | Mode::Anti)))
             && self.expression.is_none()
             && self.equality.is_none()
             && self.range.is_none()
@@ -731,14 +747,8 @@ impl Binary {
             && self.spill.is_none()
     }
 
-    /// The rows of this semi-join or anti-join, counted without forming them. The build
-    /// input is read and indexed on its keys as [`Self::next`] does, after the first probe
-    /// batch, and may spill the same way. Each probe batch is then filtered against the
-    /// index, which decides unbound keys on either side as the join does, and only the
-    /// number of passing rows is kept: no output batch is gathered and no row reaches the
-    /// count above. The passing rows of a batch are listed in scratch sized from the
-    /// batch. A join that spilled counts the rows its partitions form, in batches of at
-    /// most `cap` rows, which the caller bounds as it bounds the join's batches.
+    /// Count inner multiplicities directly, including spilled partitions.
+    /// A half join needs only the number of passing rows in each batch.
     pub(super) fn count(
         &mut self,
         ctx: &Arc<Ctx>,
@@ -748,14 +758,35 @@ impl Binary {
         cap: usize,
     ) -> Result<u64> {
         debug_assert!(self.counts_rows(ctx));
-        if !self.ensure_probe(ctx, children, options, cap)? {
+        self.counting = self.mode == Mode::Inner;
+        // Read the left child first even when it is the smaller build side.
+        if self.probe_side == 0 && !self.ensure_probe(ctx, children, options, cap)? {
+            children[1].mark_skipped(crate::sparql::exec::LEFT_EMPTY);
             return Ok(0);
         }
         self.build(ctx, children, options)?;
+        if self.probe_side == 1 && children[0].rows == 0 {
+            children[1].mark_skipped(crate::sparql::exec::LEFT_EMPTY);
+            self.release_working_sets();
+            return Ok(0);
+        }
         let mut count = 0u64;
+        if self.counting {
+            if let Some(mut spill) = self.spill.take() {
+                let result = spill.count(self, ctx, children, options);
+                self.spill = Some(spill);
+                return result;
+            }
+            while self.ensure_probe(ctx, children, options, cap)? {
+                count = crate::sparql::join::add_product(count, self.count_batch(ctx)?, 1)?;
+                self.set_probe(None);
+            }
+            self.release_working_sets();
+            return Ok(count);
+        }
         if self.spill.is_some() {
             while let Some(batch) = self.next(ctx, children, options, vars, cap)? {
-                count += batch.table.len as u64;
+                count = crate::sparql::join::add_product(count, batch.table.len as u64, 1)?;
             }
             return Ok(count);
         }
@@ -774,7 +805,7 @@ impl Binary {
             }
             lp.clear();
             self.filter(ctx, rows, &mut lp)?;
-            count += lp.len() as u64;
+            count = crate::sparql::join::add_product(count, lp.len() as u64, 1)?;
         }
         drop(lp);
         drop(scratch);
@@ -782,11 +813,20 @@ impl Binary {
         Ok(count)
     }
 
+    pub(super) fn count_batch(&self, ctx: &Ctx) -> Result<u64> {
+        let join = self.join();
+        match &self.counts {
+            Some(counts) => counts.probe(ctx, join.probe, join.build, join.shared),
+            None => join.count(ctx),
+        }
+    }
+
     /// Whether [`Self::count_by_key_set`] counts this join: [`Self::counts_rows`], on one
     /// shared variable that is the build input's only column, with the probe input
     /// streamed.
     pub(super) fn counts_by_key_set(&self, ctx: &Ctx, children: &[Operator]) -> bool {
-        self.counts_rows(ctx)
+        self.mode != Mode::Inner
+            && self.counts_rows(ctx)
             && self.probe_side == 0
             && self.shared.len() == 1
             && children[1].vars.len() == 1

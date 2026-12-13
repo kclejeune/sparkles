@@ -1297,6 +1297,30 @@ impl JoinSpill {
         Ok(())
     }
 
+    /// Inner counts visit each partition and heavy-key chunk once per
+    /// probe frame. Neither output order nor a pair buffer is needed.
+    pub(super) fn count(
+        &mut self,
+        binary: &mut Binary,
+        ctx: &Arc<Ctx>,
+        children: &mut [Operator],
+        options: &CursorOptions,
+    ) -> Result<u64> {
+        self.partition_probe(binary, ctx, children, options)?;
+        let mut total = 0;
+        while self.pass.is_some() || self.start_pass(ctx, binary)? {
+            match self.next_probe(ctx, binary)? {
+                Probe::Batch => {
+                    total = crate::sparql::join::add_product(total, binary.count_batch(ctx)?, 1)?;
+                    binary.set_probe(None);
+                }
+                Probe::NextFile => {}
+                Probe::End => self.end_of_probe(ctx, binary)?,
+            }
+        }
+        Ok(total)
+    }
+
     pub(super) fn next(
         &mut self,
         binary: &mut Binary,
@@ -1485,6 +1509,114 @@ mod tests {
         firsts.dedup();
         assert_eq!(firsts.len() as u64, n, "rows must differ");
         rows
+    }
+
+    #[test]
+    fn composite_hash_counts_and_optional_keep_tuple_order_with_wildcards() {
+        let keys = fx_colliding_rows(3);
+        let value = |i| Id::from_i64(i).unwrap();
+        let side = |column, rows: &[(usize, Option<i64>)]| {
+            let mut table = Table::new(vec![0, 1, 2, column]);
+            for (i, &(key, shared)) in rows.iter().enumerate() {
+                let [a, b] = keys[key];
+                table.push_row(&[a, b, shared.map_or(Id::UNDEF, value), value(i as i64)]);
+            }
+            let mut n = Node::leaf(
+                Kind::Values(table),
+                vec![0, 1, 2, column],
+                rows.len() as f64,
+                String::new(),
+            );
+            n.certain = vec![0, 1, column];
+            n
+        };
+        let left = side(3, &[(1, None), (0, Some(2)), (1, Some(1)), (2, None)]);
+        let right = side(4, &[(1, Some(1)), (0, Some(1)), (1, Some(2)), (1, None)]);
+        let ctx = context(1 << 20, None);
+        ctx.var("right_payload");
+        let options = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        for optional in [false, true] {
+            let kind = if optional {
+                Kind::LeftJoin { expr: None }
+            } else {
+                Kind::Join {
+                    algo: JoinAlgo::Hash,
+                    keys: vec![0, 1, 2],
+                }
+            };
+            let node = binary(kind, left.clone(), right.clone());
+            let build = || {
+                Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization).unwrap()
+            };
+            let mut op = build();
+            let mut actual = Vec::new();
+            while let Some(batch) = op.next(&ctx, &options, 1).unwrap() {
+                actual.push((batch.table.get(0, 3), batch.table.get(0, 4)));
+            }
+            let mut expected = vec![
+                (value(0), value(0)),
+                (value(0), value(2)),
+                (value(0), value(3)),
+            ];
+            if optional {
+                expected.push((value(1), Id::UNDEF));
+            }
+            expected.extend([(value(2), value(0)), (value(2), value(3))]);
+            if optional {
+                expected.push((value(3), Id::UNDEF));
+            }
+            assert_eq!(actual, expected);
+            if !optional {
+                assert_eq!(build().count_input(&ctx, &options).unwrap(), Some(5));
+            }
+        }
+    }
+
+    #[test]
+    fn composite_hash_counts_recheck_collisions_and_spill_skew() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 30,
+            query_bytes: 1 << 30,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let kind = Kind::Join {
+            algo: JoinAlgo::Hash,
+            keys: vec![0, 1],
+        };
+        let colliding = fx_colliding_rows(16);
+        for (n, budget) in [(128, 1 << 20), (24000, 512 << 10)] {
+            let mut table = Table::new(vec![0, 1]);
+            for i in 0..n {
+                if n == 128 {
+                    table.push_row(&colliding[i % 16]);
+                } else {
+                    table.push_row(&[Id(7), Id(100 + (i / 3) as u64)]);
+                }
+            }
+            let mut side = Node::leaf(Kind::Values(table), vec![0, 1], n as f64, String::new());
+            side.certain = side.vars.clone();
+            let node = binary(kind.clone(), side.clone(), side);
+            let ctx = context(budget, Some(&spill));
+            let mut op =
+                Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+            let options = CursorOptions {
+                batch_rows: 64,
+                ..Default::default()
+            };
+            let expected = if n == 128 { 128 * 8 } else { 24000 * 3 };
+            assert_eq!(op.count_input(&ctx, &options).unwrap(), Some(expected));
+            if n > 128 {
+                assert!(spill.written_bytes() > 0);
+                assert_eq!(spill.reserved_bytes(), 0);
+            }
+        }
     }
 
     /// Rows whose FxHash values collide spread over the partitions of a spilled grouping

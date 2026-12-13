@@ -3798,13 +3798,12 @@ fn count_join_counts_a_streamed_join() {
         // a hash join on two variables that BIND leaves unsorted, whose four pairs come
         // before rows that match nothing, so the join reads input after its last pair
         // (a merge join would stop at the end of one input, which eager reads whole);
-        // eager refuses it at a work limit equal to its own work, as item 1103 records,
-        // and so must the streamed count once it has read that input
+        // the count must admit a replay at exactly its reported work.
         (
             "SELECT (COUNT(*) AS ?n) WHERE { { ?a <urn:q> ?b BIND(?a AS ?s) BIND(?b AS ?t) } ?s <urn:w> ?t }".to_string(),
             true,
         ),
-        // a merge join on two variables, which the eager kernel counts (item 1129)
+        // a merge join counted from ordered two-variable runs
         (
             "SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:q> ?t . ?s <urn:w> ?t }".to_string(),
             true,
@@ -3833,12 +3832,8 @@ fn count_join_counts_a_streamed_join() {
             }
             assert_eq!(all(c), expected, "{q}; {rows}");
         }
-        // The pairs of the join below the count are not rows that the eager count
-        // produces, so they stay out of the work count. The eager count admits them
-        // against the row limit and the work limit when it forms them, and not when it
-        // counts a merge join's key runs, and the streamed count follows it, so both
-        // modes give the same outcome at each limit (Sol review of item 829, findings 1
-        // of rounds 1 and 2).
+        // Both modes charge the input rows and the answer. Counted
+        // multiplicities never become intermediate rows.
         let with = |rows: Option<usize>, limit: Option<u64>, work: Option<Arc<AtomicU64>>| {
             QueryOptions {
                 no_cache: true,
@@ -3877,6 +3872,9 @@ fn count_join_counts_a_streamed_join() {
         let produced = query(s.snapshot(), q, &with(None, None, None))
             .unwrap()
             .rows_produced;
+        if count_join {
+            assert_eq!(eager(None, Some(produced)), Ok(expected.clone()), "{q}");
+        }
         let count = match expected[0][0].as_ref() {
             Some(Term::Literal(l)) => l.value().parse::<u64>().unwrap(),
             other => panic!("{q}: {other:?}"),
@@ -3908,11 +3906,9 @@ fn count_join_counts_a_streamed_join() {
     }
 }
 
-/// A count over a merge join on two variables runs its eager kernel as a whole-input
-/// operator under either policy, with no join operator below it, because the streamed
-/// join costs 1.8 times the eager count (item 1129). It gives the eager answer.
+/// An ordered tuple count streams both inputs under either fallback policy.
 #[test]
-fn a_count_over_a_two_variable_merge_join_runs_the_eager_kernel() {
+fn a_count_over_a_two_variable_merge_join_streams_runs() {
     let s = store(60);
     let data = (0..60)
         .map(|i| {
@@ -3969,24 +3965,8 @@ fn a_count_over_a_two_variable_merge_join_runs_the_eager_kernel() {
                 "{fallback:?}: {names:?}"
             );
             assert!(
-                !names
-                    .iter()
-                    .any(|n| n.ends_with("Join") && n != "CountJoin"),
+                names.iter().any(|n| n == "MergeJoin"),
                 "{fallback:?}: {names:?}"
-            );
-            fn count_join(
-                plan: &sparkles_core::sparql::CursorPlan,
-            ) -> Option<&sparkles_core::sparql::CursorPlan> {
-                match plan.operator.operator == "CountJoin" {
-                    true => Some(plan),
-                    false => plan.children.iter().find_map(count_join),
-                }
-            }
-            // It holds both of its inputs.
-            assert!(
-                count_join(c.plan()).is_some_and(|p| p.growing_state),
-                "{fallback:?}: {:?}",
-                c.plan()
             );
             assert_eq!(all(c), expected, "{fallback:?}; {rows}");
         }
@@ -4020,9 +4000,7 @@ fn a_count_over_a_two_variable_merge_join_runs_the_eager_kernel() {
                 "{fallback:?}: {names:?}"
             );
             assert!(
-                !names
-                    .iter()
-                    .any(|n| n.ends_with("Join") && n != "CountJoin"),
+                names.iter().any(|n| n == "MergeJoin"),
                 "{fallback:?}: {names:?}"
             );
             let mut c = c;
@@ -4052,7 +4030,7 @@ fn a_count_over_a_two_variable_merge_join_runs_the_eager_kernel() {
                     && plan.operator.time_ms == 0.0
                     && plan.children.iter().all(all_skipped)
             }
-            let count = find(c.plan(), "CountJoin").expect("a count join");
+            let count = find(c.plan(), "MergeJoin").expect("a merge below the count");
             assert_eq!(count.children.len(), 2, "{:?}", count);
             assert!(all_skipped(&count.children[1]), "{fallback:?}: {:?}", count);
             assert!(count.children[0].operator.fidelity().skipped.is_none());
@@ -4123,7 +4101,7 @@ fn a_skipped_count_input_marks_its_described_children() {
             }
             assert_eq!(c.status(), CursorStatus::Complete);
             assert_eq!(answer, expected, "{fallback:?}; {rows}");
-            let count = find(c.plan(), "CountJoin").expect("a count join");
+            let count = find(c.plan(), "MergeJoin").expect("a merge below the count");
             assert_eq!(count.children.len(), 2, "{count:?}");
             let runs = find(&count.children[1], "CountJoinFromRuns")
                 .unwrap_or_else(|| panic!("{fallback:?}: {count:?}"));

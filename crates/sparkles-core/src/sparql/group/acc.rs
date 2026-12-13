@@ -1117,22 +1117,23 @@ impl Running {
     }
 
     /// Count `rows` more rows in a `COUNT(*)` of an ungrouped grouping.
-    pub(crate) fn add_rows(&mut self, rows: u64) {
+    pub(crate) fn add_rows(&mut self, rows: u64) -> Result<()> {
         match &mut self.storage {
             RunningStorage::Count(counts) => {
                 for n in counts {
-                    *n += rows;
+                    *n = crate::sparql::join::add_product(*n, rows, 1)?;
                 }
             }
             RunningStorage::Generic(states) => {
                 for state in states {
                     if let AggState::Count(n) = state {
-                        *n += rows;
+                        *n = crate::sparql::join::add_product(*n, rows, 1)?;
                     }
                 }
             }
             RunningStorage::IntSum(_) | RunningStorage::DoubleSum(_) => {}
         }
+        Ok(())
     }
 
     /// Set per-group `COUNT` totals directly (used by parallel hash-partitioned DISTINCT).
@@ -2045,7 +2046,7 @@ impl Accumulator for Running {
         let id = match &mut self.storage {
             RunningStorage::Count(counts) => {
                 let n = std::mem::take(&mut counts[group]);
-                Id::from_i64(n as i64).unwrap_or(Id::UNDEF)
+                crate::sparql::exec::count_id(ctx, n)?
             }
             RunningStorage::IntSum(sums) => {
                 let entry = std::mem::take(&mut sums[group]);
@@ -2092,9 +2093,7 @@ impl Accumulator for Running {
     fn read(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
         let is_avg = matches!(self.agg.func, AggregateFunction::Avg);
         match &self.storage {
-            RunningStorage::Count(counts) => {
-                Ok(Id::from_i64(counts[group] as i64).unwrap_or(Id::UNDEF))
-            }
+            RunningStorage::Count(counts) => crate::sparql::exec::count_id(ctx, counts[group]),
             RunningStorage::IntSum(sums) => {
                 let mut scratch = crate::sparql::exec::DirectScratch;
                 finish_compact_int_sum(ctx, is_avg, sums[group], &mut scratch)

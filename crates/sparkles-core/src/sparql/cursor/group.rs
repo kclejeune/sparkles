@@ -111,7 +111,7 @@ impl Group {
             && self.source.is_none()
             && let Some(count) = child.count_input(ctx, options)?
         {
-            self.grouping.count_rows(count);
+            self.grouping.count_rows(count)?;
             self.loaded = true;
             return Ok(());
         }
@@ -137,7 +137,7 @@ impl Group {
                 },
             };
             if counts {
-                self.grouping.count_rows(table.len as u64);
+                self.grouping.count_rows(table.len as u64)?;
                 continue;
             }
             self.grouping.add(ctx, &table, &mut report)?;

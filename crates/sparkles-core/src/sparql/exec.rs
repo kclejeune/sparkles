@@ -1688,9 +1688,7 @@ fn run_node<'ctx>(
                 };
                 infos.push(info);
             }
-            let mut t = Table::new(vec![*var]);
-            t.push_row(&[Id::from_i64(total.min(i64::MAX as u64) as i64).unwrap_or(Id::UNDEF)]);
-            t
+            count_row_table(ctx, *var, total)?
         }
         Kind::CountScan { spec, var } => {
             let c = ctx.snap.count(spec.perm, &spec.prefix)?;
@@ -1743,7 +1741,7 @@ fn run_node<'ctx>(
                 Some(c) => *c,
                 None => count_distinct_scan(ctx, spec)?,
             };
-            count_row_table(*var, c)
+            count_row_table(ctx, *var, c)?
         }
         Kind::CountFilterScan {
             spec,
@@ -1754,7 +1752,7 @@ fn run_node<'ctx>(
         } => {
             let (c, why) = count_filter_scan(ctx, spec, *key, filter, *distinct)?;
             note = Some(why);
-            count_row_table(*var, c)
+            count_row_table(ctx, *var, c)?
         }
         Kind::CountJoin { algo, var, .. } => {
             let l = child(0, infos)?;
@@ -1769,7 +1767,7 @@ fn run_node<'ctx>(
             } else {
                 join_count(ctx, &l, &r, *algo == JoinAlgo::Merge)?
             };
-            count_row_table(*var, c)
+            count_row_table(ctx, *var, c)?
         }
         Kind::CountHalfJoin { anti, var } => {
             let l = child(0, infos)?;
@@ -1781,7 +1779,7 @@ fn run_node<'ctx>(
                     child(1, infos)?
                 };
             let c = count_half_join(ctx, &l, &r, *anti, &mut note)?;
-            count_row_table(*var, c)
+            count_row_table(ctx, *var, c)?
         }
         Kind::Unpack { t, parts } => {
             let input = child(0, infos)?;
@@ -2567,12 +2565,18 @@ pub(super) fn vector_order_fallback_note(k: usize) -> String {
     format!("[fewer than {k} rows have a score: ran the generic plan]")
 }
 
-/// Build the single-row result table for a count operator (`CountDistinctScan`,
-/// `CountFilterScan`, `CountJoin`).
-pub(super) fn count_row_table(var: VarId, count: u64) -> Table {
+/// Counts beyond the inline range are still exact RDF integers.
+pub(super) fn count_id(ctx: &Ctx, count: u64) -> Result<Id> {
+    match i64::try_from(count).ok().and_then(Id::from_i64) {
+        Some(id) => Ok(id),
+        None => ctx.try_intern_value(&Value::from_bigint(super::bignum::BigInt::from_u64(count))),
+    }
+}
+
+fn count_row_table(ctx: &Ctx, var: VarId, count: u64) -> Result<Table> {
     let mut t = Table::new(vec![var]);
-    t.push_row(&[Id::from_i64(count as i64).unwrap_or(Id::UNDEF)]);
-    t
+    t.push_row(&[count_id(ctx, count)?]);
+    Ok(t)
 }
 
 /// Append `extra` to an optional plan description note, separated by a single space.
@@ -3509,14 +3513,14 @@ fn key_run_parts(ctx: &Ctx, spec: &ScanSpec, held: &Charge<'_>) -> Result<RunPar
             }
             // the runs' bytes are charged above, so only their number is checked here
             ctx.check_output_rows(total)?;
-            return Ok(RunParts::new(runs));
+            return RunParts::new(runs);
         }
     }
     // the rows in order, each run admitted before the buffers grow, as a piece above
     let charge = ctx.charge(0)?;
     let (keys, counts) = seq_key_runs(ctx, spec, Some(&charge))?;
     held.adopt_charge(&mut Some(charge))?;
-    Ok(RunParts::new(vec![(keys, counts)]))
+    RunParts::new(vec![(keys, counts)])
 }
 
 /// Push run `(k, n)` onto the buffers of a piece of [`key_run_parts`], admitting their
@@ -3553,7 +3557,7 @@ struct RunParts {
 }
 
 impl RunParts {
-    fn new(mut parts: Vec<(Vec<Id>, Vec<u64>)>) -> Self {
+    fn new(mut parts: Vec<(Vec<Id>, Vec<u64>)>) -> Result<Self> {
         // the last piece that holds a run
         let mut prev: Option<usize> = None;
         for i in 0..parts.len() {
@@ -3562,7 +3566,7 @@ impl RunParts {
                 let ((pk, pc), (k, c)) = (&mut head[p], &mut tail[0]);
                 if !k.is_empty() && pk.last() == k.first() {
                     let rows = pc.last_mut().expect("a count per key");
-                    *rows = rows.saturating_add(c[0]);
+                    *rows = super::join::add_product(*rows, c[0], 1)?;
                     k.remove(0);
                     c.remove(0);
                 }
@@ -3573,7 +3577,7 @@ impl RunParts {
         }
         parts.retain(|(k, _)| !k.is_empty());
         let runs = parts.iter().map(|(k, _)| k.len()).sum();
-        Self { parts, runs }
+        Ok(Self { parts, runs })
     }
 }
 
@@ -3624,23 +3628,22 @@ impl<'a> RunCursor<'a> {
                 None => 0,
             };
         }
-        let mut rows = 0u64;
         while let Some((keys, counts)) = parts.get(self.part) {
             while self.at < keys.len() && keys[self.at].0 < k {
                 self.at += 1;
             }
-            while self.at < keys.len() && keys[self.at].0 == k {
-                rows = rows.saturating_add(counts[self.at]);
-                self.at += 1;
-            }
             if self.at < keys.len() {
-                break;
+                // RunParts already folded every split run into one entry.
+                return if keys[self.at].0 == k {
+                    counts[self.at]
+                } else {
+                    0
+                };
             }
-            // the run may continue into the next piece
             self.part += 1;
             self.at = 0;
         }
-        rows
+        0
     }
 }
 
@@ -3662,9 +3665,11 @@ fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usi
             PIECE,
             |b, s, e| -> Result<Piece> {
                 let mut cursor = RunCursor::new(runs);
-                let (mut total, mut n_runs, mut first, mut last) = (0u64, 0usize, None, None);
+                let (mut total, mut n_runs, mut first, mut last) = (Ok(0u64), 0usize, None, None);
                 block_runs(spec, b, s, e, |k, n| {
-                    total = total.saturating_add(cursor.rows_of(k).saturating_mul(n));
+                    if let Ok(value) = total {
+                        total = super::join::add_product(value, cursor.rows_of(k), n);
+                    }
                     if last != Some(k) {
                         n_runs += 1;
                     }
@@ -3672,13 +3677,13 @@ fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usi
                     last = Some(k);
                 });
                 ctx.check()?;
-                Ok((total, n_runs, first, last))
+                Ok((total?, n_runs, first, last))
             },
         )?;
         if let Some(pieces) = pieces {
             let (mut total, mut n_runs, mut prev) = (0u64, 0usize, None);
             for (t, r, first, last) in pieces {
-                total = total.saturating_add(t);
+                total = super::join::add_product(total, t, 1)?;
                 n_runs += r;
                 if first.is_some() && first == prev {
                     n_runs -= 1;
@@ -3693,9 +3698,11 @@ fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usi
     let kc = spec.cols[0].0;
     let kcs: Vec<usize> = spec.cols.iter().map(|(k, _)| *k).collect();
     let mut cursor = RunCursor::new(runs);
-    let (mut total, mut n_runs, mut prev) = (0u64, 0usize, None);
+    let (mut total, mut n_runs, mut prev) = (Ok(0u64), 0usize, None);
     let mut add = |k: u64, n: u64| {
-        total = total.saturating_add(cursor.rows_of(k).saturating_mul(n));
+        if let Ok(value) = total {
+            total = super::join::add_product(value, cursor.rows_of(k), n);
+        }
         if prev != Some(k) {
             n_runs += 1;
             prev = Some(k);
@@ -3740,7 +3747,7 @@ fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usi
             ctx.check()?;
             Ok(true)
         })?;
-    Ok((total, n_runs))
+    Ok((total?, n_runs))
 }
 
 /// The distinct values of a scan's first free key column with the number of rows of each,
@@ -5996,12 +6003,7 @@ fn hash_index<'a>(
         let keys = ctx.charge((probe.len() + build.len()) as u64 * 8 + 64)?;
         let composite = |t: &Table, cols: &[usize]| -> Result<Vec<Id>> {
             map_rows(ctx, t.len(), t.len() >= PAR_THRESHOLD, |i| {
-                use std::hash::{Hash, Hasher};
-                let mut h = rustc_hash::FxHasher::default();
-                for &c in cols {
-                    t.cols[c][i].0.hash(&mut h);
-                }
-                Id(h.finish())
+                hash::composite_key(cols, |c| t.cols[c][i])
             })
         };
         let bcols: Vec<usize> = exact.iter().map(|&(_, b)| b).collect();
@@ -6028,6 +6030,19 @@ fn hash_index<'a>(
         probe_keys,
         _keys: keys,
     })
+}
+
+/// The common, bound sort prefix in physical order, independent of
+/// projection order. A suffix after a gap cannot be used for merging.
+fn ordered_keys(l: &Table, r: &Table, exact: &[(usize, usize)]) -> [Vec<usize>; 2] {
+    let (left, right) = l
+        .sorted
+        .iter()
+        .zip(&r.sorted)
+        .take_while(|(a, b)| a == b)
+        .map_while(|(v, _)| exact.iter().copied().find(|&(c, _)| l.vars[c] == *v))
+        .unzip();
+    [left, right]
 }
 
 /// Pairs of compatible rows (inner join), as (left rows, right rows).
@@ -6064,12 +6079,45 @@ fn join_pairs(
         .copied()
         .filter(|&(lc, rc)| !has_undef(l, lc) && !has_undef(r, rc))
         .collect();
-    if merge
-        && let Some(&(lk, rk)) = exact.first()
-        && sorted_on(l, lk)
-        && sorted_on(r, rk)
-    {
-        return merge_pairs(ctx, l, r, lay, (lk, rk), w);
+    if merge && !exact.is_empty() {
+        let keys = ordered_keys(l, r, &exact);
+        if keys[0].len() == 1 && exact.len() == 1 {
+            return merge_pairs(ctx, l, r, lay, exact[0], w);
+        }
+        if keys[0].len() == exact.len() {
+            let (mut li, mut rj) = (Vec::new(), Vec::new());
+            let mut steps = 0usize;
+            merge::matching_runs(ctx, l, r, &keys, |left, right| {
+                if exact.len() == lay.shared.len() {
+                    ctx.check_output(
+                        li.len()
+                            .saturating_add(left.len().saturating_mul(right.len())),
+                        w,
+                    )?;
+                }
+                for i in left {
+                    for j in right.clone() {
+                        if steps.is_multiple_of(4096) {
+                            ctx.check()?;
+                        }
+                        steps += 1;
+                        if exact.len() == lay.shared.len() || compatible(l, r, i, j, &lay.shared) {
+                            if exact.len() != lay.shared.len() {
+                                ctx.check_output(li.len() + 1, w)?;
+                            }
+                            li.push(i as u32);
+                            rj.push(j as u32);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            return Ok((li, rj));
+        }
+        // The suffix is bound but unordered. Probe in left order instead
+        // of expanding the product of a potentially constant leading key.
+        let index = hash_index(ctx, l, r, &lay.shared, note)?;
+        return hash_pairs(ctx, &index.join(Mode::Inner, l, r, &lay.shared), w);
     }
     // hash join: build on the smaller side, probe preserves the larger side's order
     let build_left = l.len() < r.len();
@@ -6182,19 +6230,42 @@ fn merge_expand(
     Ok((li, rj))
 }
 
-/// Number of join results; merge joins on a single exact key count run products.
+/// Count exact tuple runs or hash multiplicities. Wildcards need a
+/// compatibility test but never require storing the pairs.
 pub(super) fn join_count(ctx: &Ctx, l: &Table, r: &Table, merge: bool) -> Result<u64> {
     let lay = layout(l, r);
-    if merge && lay.shared.len() == 1 {
-        let (lk, rk) = lay.shared[0];
-        let lsorted = l.sorted.first().is_some_and(|v| l.col_of(*v) == Some(lk));
-        let rsorted = r.sorted.first().is_some_and(|v| r.col_of(*v) == Some(rk));
-        if lsorted && rsorted && !has_undef(l, lk) && !has_undef(r, rk) {
-            let (a, b) = (&l.cols[lk], &r.cols[rk]);
-            return Ok(merge::count(ctx, a, b, false)?.0);
+    if lay.shared.is_empty() {
+        return super::join::add_product(0, l.len as u64, r.len as u64);
+    }
+    let all_bound = lay
+        .shared
+        .iter()
+        .all(|&(a, b)| !has_undef(l, a) && !has_undef(r, b));
+    if merge && all_bound {
+        let keys = ordered_keys(l, r, &lay.shared);
+        if keys[0].len() == lay.shared.len() {
+            if keys[0].len() == 1 && u32::try_from(l.len.max(r.len)).is_ok() {
+                return Ok(merge::count(ctx, &l.cols[keys[0][0]], &r.cols[keys[1][0]], false)?.0);
+            }
+            let mut count = 0;
+            merge::matching_runs(ctx, l, r, &keys, |left, right| {
+                count = super::join::add_product(count, left.len() as u64, right.len() as u64)?;
+                Ok(())
+            })?;
+            return Ok(count);
         }
     }
-    Ok(join_pairs(ctx, l, r, &lay, merge, &mut None)?.0.len() as u64)
+    let (probe, build, shared) = if l.len < r.len {
+        (r, l, lay.shared.into_iter().map(|(a, b)| (b, a)).collect())
+    } else {
+        (l, r, lay.shared)
+    };
+    if all_bound {
+        return hash::Counts::new(ctx, build, &shared, ctx.charge(0)?)?
+            .probe(ctx, probe, build, &shared);
+    }
+    let index = hash_index(ctx, probe, build, &shared, &mut None)?;
+    index.join(Mode::Inner, probe, build, &shared).count(ctx)
 }
 
 /// Resumable streaming reader over `reifiers.bin` and `Delta::reifiers_ins` for
@@ -23697,7 +23768,8 @@ mod reach_seen_tests {
             piece(&[5, 7], &[6, 1]),
             piece(&[7], &[2]),
             piece(&[9], &[3]),
-        ]);
+        ])
+        .unwrap();
         assert_eq!(runs.runs, 4);
         let keys: Vec<u64> = runs
             .parts

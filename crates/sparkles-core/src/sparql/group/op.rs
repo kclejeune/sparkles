@@ -504,13 +504,14 @@ impl Grouping {
 
     /// Count `rows` more rows in every aggregate of an ungrouped grouping of which
     /// [`Grouping::only_counts_rows`] holds.
-    pub(crate) fn count_rows(&mut self, rows: u64) {
+    pub(crate) fn count_rows(&mut self, rows: u64) -> Result<()> {
         for acc in &mut self.accs {
             acc.as_any()
                 .downcast_mut::<Running>()
                 .expect("a running count")
-                .add_rows(rows);
+                .add_rows(rows)?;
         }
+        Ok(())
     }
 
     /// Peak transient old-buffer overlap held concurrently with newly grown
@@ -986,7 +987,7 @@ pub(super) fn whole_sequential_with_computed(
         ctx.check_output_rows(grouping.groups)?;
     }
     if grouping.only_counts_rows() {
-        grouping.count_rows(table.len as u64);
+        grouping.count_rows(table.len as u64)?;
     } else {
         grouping.add_with_computed(ctx, table, &computed)?;
     }
@@ -1022,12 +1023,7 @@ fn whole_inner(
         let vars: Vec<VarId> = aggs.iter().map(|(v, _)| *v).collect();
         let mut out = Table::new(vars);
         if !aggs.is_empty() {
-            let count = match i64::try_from(table.len).ok().and_then(Id::from_i64) {
-                Some(id) => id,
-                None => ctx.try_intern_value(&super::super::value::Value::Integer(
-                    (table.len as i64).into(),
-                ))?,
-            };
+            let count = crate::sparql::exec::count_id(ctx, table.len as u64)?;
             for col in &mut out.cols {
                 col.reserve_exact(1);
                 col.push(count);
@@ -1076,7 +1072,7 @@ fn whole_inner(
         ctx.check_output_rows(grouping.groups)?;
     }
     if grouping.only_counts_rows() {
-        grouping.count_rows(table.len as u64);
+        grouping.count_rows(table.len as u64)?;
     } else {
         grouping.add(ctx, table, report)?;
     }

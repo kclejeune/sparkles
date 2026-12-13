@@ -1993,7 +1993,7 @@ fn from_prepared(
                 // The lookup checked the rows against the output limit, and they count as
                 // produced once, as an eager hit's do, not as an operator's rows.
                 ctx.produced(rows)?;
-                root.count_pairs = Some(false);
+                root.skip_row_accounting = true;
                 (root, plan, None, Some(charge))
             }
             lookup => {
@@ -3841,12 +3841,9 @@ struct Operator {
     /// Whether the operator's rows stay out of the produced-row count, because an eager
     /// operator that runs this tree counts them as its own.
     uncounted: bool,
-    /// For the join below a count over a join, whether the eager count admits the pairs
-    /// as an intermediate result (`countjoin::eager_checks_pairs`). Such a join counts
-    /// none of its rows as produced. With `true` it holds the pairs so far to the row
-    /// limit and, with the rows produced so far, to the work limit, as the eager
-    /// admission does once for all of them, and with `false` it checks neither.
-    count_pairs: Option<bool>,
+    /// A count consumes multiplicities, which are never produced rows.
+    /// A cached answer has also already accounted for its rows.
+    skip_row_accounting: bool,
     /// The variables every output batch, and the concatenation of all of them, is
     /// sorted on in raw ID order. It is fixed when the operator is built, and each
     /// output batch carries it.
@@ -4346,9 +4343,6 @@ impl Operator {
             Kind::CountHalfJoin { anti: true, .. } => Some("CountAntiJoin"),
             _ => None,
         };
-        // A count whose eager kernel runs holds no join below it (see `whole`).
-        let count_pairs =
-            countjoin::eager_checks_pairs(&node).filter(|_| !countjoin::eager_kernel(&node));
         let mut node = countjoin::rewrite(ctx, node);
         // Every merge-eligible join is also binary-eligible, so whether the node
         // materializes does not depend on the order its children turn out to have.
@@ -4607,7 +4601,17 @@ impl Operator {
             .as_ref()
             .is_some_and(|spec| node.children[0].est <= spec.max_keys as f64);
         let merge_key = if joins && !prefer_optional_probe {
-            merge::eligible_key(ctx, &node, |i| children[i].order.first().copied())
+            merge::eligible_key(ctx, &node, |i| children[i].order.first().copied()).filter(|_| {
+                let [l, r] = &node.children[..] else {
+                    return false;
+                };
+                let prefix = merge::bound_prefix(&node);
+                // A further bound key outside this common sort prefix needs
+                // a tuple hash to avoid a product on a constant leading key.
+                l.certain
+                    .iter()
+                    .all(|v| !r.certain.contains(v) || prefix.contains(v))
+            })
         } else {
             None
         };
@@ -4972,12 +4976,10 @@ impl Operator {
         {
             order.clear();
         }
-        // The pairs of the join below a count over a join are no rows the eager count
-        // produces, and it admits them only when it forms them.
-        if let Some(checks) = count_pairs
+        if count_join_op.is_some()
             && let Some(join) = children.first_mut()
         {
-            join.count_pairs = Some(checks);
+            join.skip_row_accounting = true;
         }
         let ahead = (reads_ahead && matches!(state, State::Unary(_))).then(Box::default);
         Ok(Self {
@@ -4993,7 +4995,7 @@ impl Operator {
             bind_reuse,
             released: false,
             uncounted: false,
-            count_pairs: None,
+            skip_row_accounting: false,
             order,
             #[cfg(debug_assertions)]
             last: None,
@@ -5045,7 +5047,7 @@ impl Operator {
             bind_reuse: None,
             released: false,
             uncounted: false,
-            count_pairs: None,
+            skip_row_accounting: false,
             order,
             #[cfg(debug_assertions)]
             last: None,
@@ -5422,12 +5424,9 @@ impl Operator {
     fn count_input(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<Option<u64>> {
         let began = Instant::now();
         let count = match &mut self.state {
-            State::Merge(merge) if merge.supports_count() => merge.count(
-                ctx,
-                &mut self.children,
-                options,
-                self.count_pairs != Some(false),
-            )?,
+            State::Merge(merge) if merge.supports_count() => {
+                merge.count(ctx, &mut self.children, options, !self.skip_row_accounting)?
+            }
             State::Binary(binary) if binary.counts_rows(ctx) => {
                 // the batches of a spilled join are bounded as the join's own are
                 let cap = batch_cap(ctx, options, options.batch_rows, self.vars.len());
@@ -5454,15 +5453,11 @@ impl Operator {
         self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;
         self.rows =
             usize::try_from(count).map_err(|_| Error::invalid("cursor row count overflow"))?;
-        match self.count_pairs {
-            None => {
-                ctx.check_rows(self.rows)?;
-                if !self.uncounted {
-                    ctx.produced(self.rows)?;
-                }
+        if !self.skip_row_accounting {
+            ctx.check_rows(self.rows)?;
+            if !self.uncounted {
+                ctx.produced(self.rows)?;
             }
-            Some(true) => ctx.check_output_rows(self.rows)?,
-            Some(false) => {}
         }
         self.info.actual_rows = self.rows.min(i64::MAX as usize) as i64;
         self.done = true;
@@ -5487,7 +5482,7 @@ impl Operator {
             .min(options.batch_rows)
             .min(crate::index::BLOCK_ROWS)
             .min((options.batch_bytes / self.vars.len().max(1).saturating_mul(8)).max(1));
-        if self.count_pairs.is_none() {
+        if !self.skip_row_accounting {
             cap = row_budget_cap(ctx, self.rows, cap);
         }
         let result = match &mut self.state {
@@ -5540,23 +5535,14 @@ impl Operator {
                     .rows
                     .checked_add(rows)
                     .ok_or_else(|| Error::invalid("cursor operator row count overflow"))?;
-                match self.count_pairs {
-                    None => {
-                        ctx.check_rows(self.rows)?;
-                        if !self.uncounted {
-                            ctx.produced(rows)?;
-                        }
+                if !self.skip_row_accounting {
+                    ctx.check_rows(self.rows)?;
+                    if !self.uncounted {
+                        ctx.produced(rows)?;
                     }
-                    Some(true) => ctx.check_output_rows(self.rows)?,
-                    Some(false) => {}
                 }
                 self.info.actual_rows = self.rows.min(i64::MAX as usize) as i64;
             } else {
-                // The inputs' last rows count once the pairs are all out, as they
-                // counted before the eager count admitted the pairs.
-                if self.count_pairs == Some(true) {
-                    ctx.check_output_rows(self.rows)?;
-                }
                 self.done = true;
                 self.release_finished();
             }
@@ -5577,7 +5563,7 @@ impl Operator {
         ctx.check()?;
         let began = Instant::now();
         let mut cap = batch_cap(ctx, options, want, self.vars.len());
-        if self.count_pairs.is_none() {
+        if !self.skip_row_accounting {
             cap = row_budget_cap(ctx, self.rows, cap);
         }
         let result = (|| {
@@ -5592,14 +5578,12 @@ impl Operator {
                     .rows
                     .checked_add(b.table.len)
                     .ok_or_else(|| Error::invalid("cursor operator row count overflow"))?;
-                match self.count_pairs {
-                    None => ctx.check_rows(self.rows)?,
-                    Some(true) => ctx.check_output_rows(self.rows)?,
-                    Some(false) => {}
+                if !self.skip_row_accounting {
+                    ctx.check_rows(self.rows)?;
                 }
                 // Eager kernels already counted all their operator work during execution.
                 if !self.uncounted
-                    && self.count_pairs.is_none()
+                    && !self.skip_row_accounting
                     && !matches!(
                         self.state,
                         State::Fallback { .. }
@@ -5615,11 +5599,6 @@ impl Operator {
                 // a fallback counts the rows it emitted; `materializedRows` holds its table
                 self.info.actual_rows = self.rows.min(i64::MAX as usize) as i64;
             } else {
-                // The inputs' last rows count once the pairs are all out, as they
-                // counted before the eager count admitted the pairs.
-                if self.count_pairs == Some(true) {
-                    ctx.check_output_rows(self.rows)?;
-                }
                 self.done = true;
                 self.release_finished();
             }

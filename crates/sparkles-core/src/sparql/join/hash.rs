@@ -17,6 +17,7 @@
 //! cannot take.
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::sparql::charged::{Account, Charged};
 use crate::sparql::ctx::{Ctx, RetainedCharge};
 use crate::sparql::eqkey::{EqKey, eq_key};
 use crate::sparql::exec;
@@ -274,6 +275,75 @@ impl Part {
     }
 }
 
+/// A representative row and its multiplicity for each fully bound tuple.
+/// Hash equality alone never establishes a match.
+pub(in crate::sparql) struct Counts<A: Account>(Charged<hashbrown::HashTable<(usize, u64)>, A>);
+
+impl<A: Account> Counts<A> {
+    pub(in crate::sparql) fn new(
+        ctx: &Ctx,
+        table: &Table,
+        shared: &[(usize, usize)],
+        account: A,
+    ) -> Result<Self> {
+        let mut counts = Self(Charged::empty(account)?);
+        let hash =
+            |&(row, _): &(usize, u64)| tuple_hash(shared.iter().map(|&(_, b)| table.cols[b][row]));
+        for row in 0..table.len {
+            if row.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            let entry = (row, 1);
+            let h = hash(&entry);
+            if let Some((_, n)) = counts.0.find_mut(h, |&(other, _)| {
+                shared
+                    .iter()
+                    .all(|&(_, b)| table.cols[b][row] == table.cols[b][other])
+            }) {
+                // A multiplicity is bounded by the number of rows in this table.
+                *n += 1;
+            } else {
+                counts.0.reserve(1, hash)?;
+                counts.0.insert_reserved(h, entry, hash);
+            }
+        }
+        Ok(counts)
+    }
+
+    pub(in crate::sparql) fn probe(
+        &self,
+        ctx: &Ctx,
+        probe: &Table,
+        build: &Table,
+        shared: &[(usize, usize)],
+    ) -> Result<u64> {
+        let mut total = 0;
+        for row in 0..probe.len {
+            if row.is_multiple_of(4096) {
+                ctx.check()?;
+            }
+            let h = tuple_hash(shared.iter().map(|&(p, _)| probe.cols[p][row]));
+            if let Some(&(_, n)) = self.0.find(h, |&(other, _)| {
+                shared
+                    .iter()
+                    .all(|&(p, b)| probe.cols[p][row] == build.cols[b][other])
+            }) {
+                total = super::add_product(total, n, 1)?;
+            }
+        }
+        Ok(total)
+    }
+}
+
+fn tuple_hash(ids: impl Iterator<Item = Id>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    for id in ids {
+        id.0.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// The build rows of a keyed join by the value of its equality's build variable. Each
 /// value has a candidate key ([`crate::sparql::eqkey`]): a probe value meets the build
 /// rows with the same key, a loose value meets every loose build value, and an unbound
@@ -498,6 +568,36 @@ impl Join<'_> {
             }
             None => Candidates::All(self.build.len),
         })
+    }
+
+    /// Count compatible candidates directly, including wildcards on either
+    /// side. A single indexed column needs no residual compatibility test.
+    pub(crate) fn count(&self, ctx: &Ctx) -> Result<u64> {
+        debug_assert_eq!(self.mode, Mode::Inner);
+        if self.shared.is_empty() {
+            return super::add_product(0, self.probe.len as u64, self.build.len as u64);
+        }
+        crate::sparql::table::row_end(self.build.len)?;
+        let mut total = 0;
+        for row in 0..self.probe.len {
+            if row.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            let candidates = self.candidates(ctx, row)?;
+            let mut n = 0;
+            if self.checks() {
+                for i in 0..candidates.len() {
+                    if i > 0 && i.is_multiple_of(4096) {
+                        ctx.check()?;
+                    }
+                    n += u64::from(self.compatible(row, candidates.get(i) as usize));
+                }
+            } else {
+                n = candidates.len() as u64;
+            }
+            total = super::add_product(total, n, 1)?;
+        }
+        Ok(total)
     }
 
     /// Inner and OPTIONAL joins without a condition: the pairs of the probe rows from

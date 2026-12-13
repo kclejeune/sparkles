@@ -14,3 +14,10 @@ pub(crate) mod merge;
 pub(crate) mod zipper;
 
 pub(crate) use gallop::{gallop, gallop_to, search};
+
+/// Count a matching pair of runs without forming its Cartesian product.
+pub(super) fn add_product(total: u64, left: u64, right: u64) -> crate::error::Result<u64> {
+    left.checked_mul(right)
+        .and_then(|n| total.checked_add(n))
+        .ok_or_else(|| crate::Error::invalid("join count overflow"))
+}
