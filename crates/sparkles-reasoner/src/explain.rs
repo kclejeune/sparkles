@@ -156,6 +156,8 @@ struct Settlement {
     users: Vec<Vec<u32>>,
     open: Vec<u32>,
     agenda: Vec<u32>,
+    steps: Cell<u8>,
+    /// Own facts, instances and their dependency lists until the search drops.
     held: Held,
 }
 
@@ -165,6 +167,7 @@ impl Settlement {
             users: Vec::new(),
             open: Vec::new(),
             agenda: Vec::new(),
+            steps: Cell::new(0),
             held: Held::new(budget),
         }
     }
@@ -246,6 +249,13 @@ enum Stop {
     Error(anyhow::Error),
 }
 
+fn stop(e: Stop) -> anyhow::Error {
+    match e {
+        Stop::Budget(m) => ExplainBudgetExceeded(m).into(),
+        Stop::Error(e) => e,
+    }
+}
+
 /// The heap one fact takes in the search: its triple, its index entry, its leaf and its
 /// list of instances.
 const FACT_BYTES: usize = 3 * 8 + 48 + 16 + 24 + 8;
@@ -254,8 +264,8 @@ const INST_BYTES: usize = std::mem::size_of::<Inst>() + 4;
 
 impl<'a> Search<'a> {
     /// Charge `n` bytes of the search's own state to the budget.
-    fn charge(&self, n: usize) -> Result<(), Stop> {
-        self.budget.try_charge(n).map_err(|e| {
+    fn charge(&mut self, n: usize) -> Result<(), Stop> {
+        self.settlement.held.try_grow(n).map_err(|e| {
             Stop::Error(
                 e.with_context(" while explaining a triple".to_string())
                     .into(),
@@ -317,6 +327,62 @@ impl<'a> Search<'a> {
         Ok(())
     }
 
+    /// Count across short lists and across phases, including scans that
+    /// find no new support. A deadline still allows a partial answer.
+    fn proof_step(&self) -> Result<(), Stop> {
+        let n = self.settlement.steps.get().wrapping_add(1);
+        self.settlement.steps.set(n);
+        if n.is_multiple_of(32) {
+            self.check_cancel()?;
+        }
+        Ok(())
+    }
+
+    fn premise_depth(&self, ps: &[u32]) -> Result<u32, Stop> {
+        let mut depth = 0;
+        for &p in ps {
+            self.proof_step()?;
+            depth = depth.max(self.depth[p as usize]);
+            if depth == NONE {
+                break;
+            }
+        }
+        Ok(depth)
+    }
+
+    /// Reserve both payloads before copying even a single premise. Keep
+    /// the original order for the proof, including implicit list reads.
+    fn collect_instance(
+        &self,
+        matched: &[Triple],
+        implicit: &[Triple],
+        vals: &[u64],
+        found: &mut Vec<(Vec<Triple>, Vec<u64>)>,
+        held: &mut Held,
+    ) -> Result<(), Stop> {
+        let len = matched.len().saturating_add(implicit.len());
+        held.try_grow(
+            len.saturating_mul(size_of::<Triple>())
+                .saturating_add(std::mem::size_of_val(vals)),
+        )?;
+        let mut body = Vec::with_capacity(len);
+        let mut seen = FxHashSet::default();
+        let mut scratch = Held::new(self.budget);
+        for &u in matched.iter().chain(implicit) {
+            self.proof_step()?;
+            let fresh = if len <= 8 {
+                !body.contains(&u)
+            } else {
+                insert_set_charged(&mut seen, u, &mut scratch)?
+            };
+            if fresh {
+                body.push(u);
+            }
+        }
+        push_charged(found, (body, vals.to_vec()), held)?;
+        Ok(())
+    }
+
     fn check_time(&self) -> Result<(), Stop> {
         self.check_cancel()?;
         if self.opts.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -347,11 +413,11 @@ impl<'a> Search<'a> {
             let premise = [t[0], has, t[2]];
             if self.g.contains(&premise) {
                 self.visited += 1;
-                self.keep_one(f, GEO_RULE, vec![premise], Vec::new(), next)?;
+                self.keep_one(f, GEO_RULE, &[premise], &[], next)?;
             }
         }
-        let heads: Vec<(usize, usize)> = self.plans.heads(t[1]).collect();
-        for (ri, hi) in heads {
+        let plans = self.plans;
+        for (ri, hi) in plans.heads(t[1]) {
             self.check_time()?;
             let Some((steps, pre)) = &self.plans.back[ri][hi] else {
                 continue;
@@ -386,43 +452,38 @@ impl<'a> Search<'a> {
             let Some(mut b) = bind_head(rule, hi, pre, t) else {
                 continue;
             };
-            let mut found: Vec<(Vec<Triple>, Vec<u64>)> = Vec::new();
-            let over = Cell::new(false);
-            let no_room = Cell::new(None);
-            let held = Cell::new(0usize);
+            let mut held = Held::new(self.budget);
+            let mut found = Vec::new();
+            let mut over = false;
+            let mut stopped = None;
             let room = self.opts.max_instances.saturating_sub(self.visited);
             let deadline = self.opts.deadline;
-            let budget = self.budget;
             let failed = {
                 let mut sink = |matched: &[Triple], implicit: &[Triple], vals: &[u64]| -> bool {
-                    if cutoff.is_some_and(|end| {
-                        matched
-                            .iter()
-                            .chain(implicit)
-                            .any(|fact| self.g.position(fact).is_some_and(|row| row >= end))
-                    }) {
-                        return true;
-                    }
-                    if found.len() >= room
-                        || deadline.is_some_and(|d| found.len() % 64 == 63 && Instant::now() >= d)
-                    {
-                        over.set(true);
-                        return false;
-                    }
-                    let mut body: Vec<Triple> = Vec::with_capacity(matched.len() + implicit.len());
-                    for u in matched.iter().chain(implicit) {
-                        if !body.contains(u) {
-                            body.push(*u);
+                    if let Some(end) = cutoff {
+                        for fact in matched.iter().chain(implicit) {
+                            if let Err(e) = self.proof_step() {
+                                stopped = Some(e);
+                                return false;
+                            }
+                            if self.g.position(fact).is_some_and(|row| row >= end) {
+                                return true;
+                            }
                         }
                     }
-                    // the buffers until the instances are kept, given back below
-                    let n = 48 + body.capacity() * std::mem::size_of::<Triple>() + vals.len() * 8;
-                    if let Err(e) = budget.try_charge(n) {
-                        no_room.set(Some(e));
+                    if found.len() >= room
+                        || deadline
+                            .is_some_and(|d| found.len().is_multiple_of(32) && Instant::now() >= d)
+                    {
+                        over = true;
                         return false;
                     }
-                    held.set(held.get() + n);
-                    found.push((body, vals.to_vec()));
+                    if let Err(e) =
+                        self.collect_instance(matched, implicit, vals, &mut found, &mut held)
+                    {
+                        stopped = Some(e);
+                        return false;
+                    }
                     true
                 };
                 let mut ev = Eval::new(
@@ -445,34 +506,19 @@ impl<'a> Search<'a> {
                 ev.run(0, &mut b, None);
                 ev.err.take()
             };
-            let held = held.get();
-            if let Some(e) = no_room.take() {
-                self.budget.release(held);
-                return Err(Stop::Error(
-                    e.with_context(" while explaining a triple".to_string())
-                        .into(),
-                ));
-            }
-            if let Some(e) = failed {
-                self.budget.release(held);
-                return Err(Stop::Error(e));
-            }
-            // a rule whose candidates all failed stops at the deadline without an instance
-            if let Err(e) = self.check_time() {
-                self.budget.release(held);
+            if let Some(e) = stopped {
                 return Err(e);
             }
-            let mut kept = Ok(());
-            for (body, vals) in found {
-                self.visited += 1;
-                kept = self.keep_one(f, ri as u32, body, vals, next);
-                if kept.is_err() {
-                    break;
-                }
+            if let Some(e) = failed {
+                return Err(Stop::Error(e));
             }
-            self.budget.release(held);
-            kept?;
-            if over.get() {
+            self.check_time()?;
+            for (body, vals) in found {
+                self.proof_step()?;
+                self.visited += 1;
+                self.keep_one(f, ri as u32, &body, &vals, next)?;
+            }
+            if over {
                 self.check_time()?;
                 return Err(Stop::Budget(format!(
                     "the explanation visited its limit of {} rule instances",
@@ -489,18 +535,22 @@ impl<'a> Search<'a> {
         &mut self,
         f: u32,
         ri: u32,
-        body: Vec<Triple>,
-        vals: Vec<u64>,
+        body: &[Triple],
+        vals: &[u64],
         next: &mut Vec<u32>,
     ) -> Result<(), Stop> {
         let t = self.facts[f as usize];
         // an instance among whose premises is its own head supports nothing
-        if body.contains(&t) {
-            return Ok(());
+        for premise in body {
+            self.proof_step()?;
+            if *premise == t {
+                return Ok(());
+            }
         }
         self.charge(INST_BYTES + 4 * body.len() + 8 * vals.len())?;
         let from = self.premises.len() as u32;
-        for u in body {
+        for &u in body {
+            self.proof_step()?;
             let (m, new) = self.fact(u)?;
             self.premises.push(m);
             if self.leaf[m as usize].is_none() {
@@ -517,7 +567,7 @@ impl<'a> Search<'a> {
             }
         }
         let binds = self.binds.len() as u32;
-        self.binds.extend(vals);
+        self.binds.extend_from_slice(vals);
         let i = self.insts.len() as u32;
         self.insts.push(Inst {
             rule: ri,
@@ -535,16 +585,12 @@ impl<'a> Search<'a> {
     /// exactly one notification. No unresolved cycle can initiate a proof.
     fn settle(&mut self) -> Result<(), Stop> {
         for i in self.settlement.open.len()..self.insts.len() {
-            if i % 256 == 0 {
-                self.check_cancel()?;
-            }
+            self.proof_step()?;
             let inst = &self.insts[i];
             let ps = &self.premises[inst.from as usize..inst.to as usize];
             let mut open = 0;
-            for (j, &p) in ps.iter().enumerate() {
-                if j % 256 == 255 {
-                    self.check_cancel()?;
-                }
+            for &p in ps {
+                self.proof_step()?;
                 push_charged(
                     &mut self.settlement.users[p as usize],
                     i as u32,
@@ -567,11 +613,8 @@ impl<'a> Search<'a> {
         let inst = &self.insts[i];
         let h = inst.head as usize;
         if self.depth[h] == NONE {
-            self.depth[h] = 1 + self.premises[inst.from as usize..inst.to as usize]
-                .iter()
-                .map(|&p| self.depth[p as usize])
-                .max()
-                .unwrap_or(0);
+            let ps = &self.premises[inst.from as usize..inst.to as usize];
+            self.depth[h] = 1 + self.premise_depth(ps)?;
             self.via[h] = i as u32;
             self.settlement.enqueue(inst.head)?;
         }
@@ -581,12 +624,11 @@ impl<'a> Search<'a> {
     fn propagate(&mut self) -> Result<(), Stop> {
         let mut cursor = 0;
         while cursor < self.settlement.agenda.len() {
+            self.proof_step()?;
             let f = self.settlement.agenda[cursor] as usize;
             cursor += 1;
             for j in 0..self.settlement.users[f].len() {
-                if j % 256 == 0 {
-                    self.check_cancel()?;
-                }
+                self.proof_step()?;
                 let i = self.settlement.users[f][j] as usize;
                 self.settlement.open[i] -= 1;
                 if self.settlement.open[i] == 0 {
@@ -604,9 +646,7 @@ impl<'a> Search<'a> {
     fn minimum_depths(&mut self) -> Result<(), Stop> {
         self.settle()?;
         for (f, leaf) in self.leaf.iter().enumerate() {
-            if f % 256 == 0 {
-                self.check_cancel()?;
-            }
+            self.proof_step()?;
             self.via[f] = NONE;
             self.depth[f] = if leaf.is_some() {
                 self.settlement.enqueue(f as u32)?;
@@ -616,9 +656,7 @@ impl<'a> Search<'a> {
             };
         }
         for i in 0..self.insts.len() {
-            if i % 256 == 0 {
-                self.check_cancel()?;
-            }
+            self.proof_step()?;
             let inst = &self.insts[i];
             self.settlement.open[i] = inst.to - inst.from;
             if inst.to == inst.from {
@@ -634,29 +672,48 @@ impl<'a> Search<'a> {
     fn tops(&self, cutoff: Option<usize>) -> Result<(Vec<u32>, Held), Stop> {
         let mut held = Held::new(self.budget);
         let mut ranked = Vec::new();
+        let mut key = Vec::new();
+        let mut prefixes = FxHashMap::default();
         let mut seen = FxHashSet::default();
-        for (j, &i) in self.by_head[0].iter().enumerate() {
-            if j % 256 == 0 {
-                self.check_cancel()?;
-            }
+        for &i in &self.by_head[0] {
+            self.proof_step()?;
             let inst = &self.insts[i as usize];
             let ps = &self.premises[inst.from as usize..inst.to as usize];
-            if ps.iter().any(|&p| self.depth[p as usize] == NONE) {
+            let depth = self.premise_depth(ps)?;
+            if depth == NONE {
                 continue;
             }
-            let bytes = std::mem::size_of_val(ps);
-            held.try_grow(bytes)?;
-            let mut key = ps.to_vec();
-            sparkles_budget::sort_checked(&mut key, || self.check_cancel())?;
-            if !insert_set_charged(&mut seen, (inst.rule, key), &mut held)? {
-                held.shrink(bytes);
+            key.clear();
+            for &p in ps {
+                self.proof_step()?;
+                push_charged(&mut key, p, &mut held)?;
+            }
+            sparkles_budget::sort_checked_by(
+                &mut key,
+                || self.proof_step(),
+                |a, b| {
+                    self.proof_step()?;
+                    Ok(a.cmp(b))
+                },
+            )?;
+            // Intern fixed-size chunks so neither hashing nor comparing a
+            // single wide support can scan an unbounded slice without polling.
+            let mut prefix = 0;
+            for chunk in key.chunks(8) {
+                let mut words = [NONE; 8];
+                for (slot, &word) in words.iter_mut().zip(chunk) {
+                    self.proof_step()?;
+                    *slot = word;
+                }
+                let entry = (prefix, words);
+                crate::incremental::reserve_map_charged(&mut prefixes, &entry, &mut held)?;
+                let next = prefixes.len() + 1;
+                prefix = *prefixes.entry(entry).or_insert(next);
+            }
+            if !insert_set_charged(&mut seen, (inst.rule, prefix), &mut held)? {
                 continue;
             }
-            let d = 1 + ps
-                .iter()
-                .map(|&p| self.depth[p as usize])
-                .max()
-                .unwrap_or(0);
+            let d = 1 + depth;
             push_charged(&mut ranked, (d, i), &mut held)?;
             if cutoff.is_some_and(|n| ranked.len() > n) {
                 break;
@@ -667,18 +724,19 @@ impl<'a> Search<'a> {
             let rank = |(d, i)| (i != self.via[0], d, i);
             sparkles_budget::sort_checked_by(
                 &mut ranked,
-                || self.check_cancel(),
-                |&a, &b| Ok(rank(a).cmp(&rank(b))),
+                || self.proof_step(),
+                |&a, &b| {
+                    self.proof_step()?;
+                    Ok(rank(a).cmp(&rank(b)))
+                },
             )?;
             self.check_cancel()?;
         }
         let mut given = FxHashSet::default();
         let mut first = Vec::new();
         let mut again = Vec::new();
-        for (j, (_, i)) in ranked.into_iter().enumerate() {
-            if j % 256 == 0 {
-                self.check_cancel()?;
-            }
+        for (_, i) in ranked {
+            self.proof_step()?;
             if cutoff.is_some()
                 || insert_set_charged(&mut given, self.insts[i as usize].rule, &mut held)?
             {
@@ -687,10 +745,8 @@ impl<'a> Search<'a> {
                 push_charged(&mut again, i, &mut held)?;
             }
         }
-        for (j, i) in again.into_iter().enumerate() {
-            if j % 256 == 0 {
-                self.check_cancel()?;
-            }
+        for i in again {
+            self.proof_step()?;
             push_charged(&mut first, i, &mut held)?;
         }
         self.check_cancel()?;
@@ -1001,8 +1057,8 @@ impl Builder<'_, '_> {
         let triple = self.triple(f)?;
         let i = inst.unwrap_or(s.via[f as usize]);
         let ps = &s.insts[i as usize];
-        let ps: Vec<u32> = s.premises[ps.from as usize..ps.to as usize].to_vec();
-        let inst_depth = 1 + ps.iter().map(|&p| s.depth[p as usize]).max().unwrap_or(0);
+        let ps = &s.premises[ps.from as usize..ps.to as usize];
+        let inst_depth = 1 + s.premise_depth(ps).map_err(stop)?;
         let kind = if ps.is_empty() {
             DerivationKind::Axiom
         } else if level >= self.max_depth {
@@ -1018,7 +1074,8 @@ impl Builder<'_, '_> {
         };
         let mut premises = Vec::new();
         if kind == DerivationKind::Derived && !shared {
-            for p in ps {
+            for &p in ps {
+                s.proof_step().map_err(stop)?;
                 premises.push(self.node(p, level + 1, None)?);
             }
         }
@@ -1053,13 +1110,24 @@ impl Builder<'_, '_> {
         let triple = self.triple(f)?;
         let mut best: Option<(usize, usize, u32)> = None;
         if level < self.max_depth {
-            for &i in &s.by_head[f as usize] {
+            'candidate: for &i in &s.by_head[f as usize] {
+                s.proof_step().map_err(stop)?;
                 let inst = &s.insts[i as usize];
                 let ps = &s.premises[inst.from as usize..inst.to as usize];
-                if ps.iter().any(|p| path.contains(p) || *p == f) {
-                    continue;
+                let mut known = 0;
+                for &p in ps {
+                    s.proof_step().map_err(stop)?;
+                    if p == f {
+                        continue 'candidate;
+                    }
+                    for &ancestor in path.iter() {
+                        s.proof_step().map_err(stop)?;
+                        if ancestor == p {
+                            continue 'candidate;
+                        }
+                    }
+                    known += usize::from(s.depth[p as usize] != NONE);
                 }
-                let known = ps.iter().filter(|&&p| s.depth[p as usize] != NONE).count();
                 let key = (known, usize::MAX - ps.len(), i);
                 if best.is_none_or(|b| key > b) {
                     best = Some(key);
@@ -1077,14 +1145,17 @@ impl Builder<'_, '_> {
         let rule = Some(self.rule(i));
         let (bindings, builtins) = self.bindings(i)?;
         let inst = &s.insts[i as usize];
-        let ps: Vec<u32> = s.premises[inst.from as usize..inst.to as usize].to_vec();
+        let ps = &s.premises[inst.from as usize..inst.to as usize];
         path.push(f);
         let mut premises = Vec::new();
-        for p in ps {
-            premises.push(self.partial(p, level + 1, path)?);
+        let mut depth = 1;
+        for &p in ps {
+            s.proof_step().map_err(stop)?;
+            let child = self.partial(p, level + 1, path)?;
+            depth = depth.max(1 + child.depth);
+            premises.push(child);
         }
         path.pop();
-        let depth = 1 + premises.iter().map(|p| p.depth).max().unwrap_or(0);
         Ok(Derivation {
             id,
             triple,
@@ -1495,12 +1566,6 @@ fn search(
         settlement: Settlement::new(budget),
         full_schedule: None,
         _full_schedule_allocation: None,
-    };
-    let stop = |e: Stop| -> anyhow::Error {
-        match e {
-            Stop::Budget(m) => ExplainBudgetExceeded(m).into(),
-            Stop::Error(e) => e,
-        }
     };
     let (r, _) = s.fact(root).map_err(stop)?;
     debug_assert_eq!(r, 0);

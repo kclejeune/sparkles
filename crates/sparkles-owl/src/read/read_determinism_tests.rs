@@ -1262,3 +1262,46 @@ mod characteristics {
         }
     }
 }
+
+#[test]
+fn inference_polls_across_short_scans_and_inside_absent_postings() {
+    let triples = vec![parse_ttl(":s :p 1 .").pop().unwrap(); 96];
+    let graphs = vec![0; triples.len()];
+    let subject = triples[0].subject.as_ref();
+    let refuse = |bytes| bytes != 0;
+    let parser = super::Parser::new(
+        &triples,
+        &graphs,
+        ReadOptions::default(),
+        super::Scope::All,
+        Some(&refuse),
+    );
+    for _ in 0..31 {
+        assert!(
+            parser
+                .inference_objects(subject, "http://example.org/p")
+                .next()
+                .is_some()
+        );
+    }
+    assert!(parser.inference_one(subject, "urn:absent").is_none());
+    assert!(parser.refused.get());
+    assert_eq!(parser.inference_steps.get(), 32);
+
+    let mut parser = super::Parser::new(
+        &triples,
+        &graphs,
+        ReadOptions::default(),
+        super::Scope::All,
+        Some(&refuse),
+    );
+    assert!(
+        parser
+            .typing
+            .infer("http://example.org/p", EntityKind::DataProperty)
+    );
+    parser.warn_inferred();
+    assert!(parser.refused.get());
+    assert_eq!(parser.inference_steps.get(), 32);
+    assert!(parser.diags.is_empty());
+}

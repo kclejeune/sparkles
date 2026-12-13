@@ -65,6 +65,23 @@ impl Drop for AnalysisControl {
 }
 
 impl AnalysisControl {
+    pub(super) fn available(
+        &self,
+        options: &AnalysisOptions,
+        retained: usize,
+    ) -> Result<Option<usize>> {
+        options
+            .max_memory
+            .map(|limit| {
+                limit
+                    .checked_sub(retained)
+                    .and_then(|left| left.checked_sub(self.witness_memory.unwrap_or(0)))
+                    .filter(|left| *left > 0)
+                    .ok_or_else(|| budget("the retained analysis result exhausts its memory limit"))
+            })
+            .transpose()
+    }
+
     pub fn new(options: &AnalysisOptions) -> Result<Self> {
         let deadline =
             Instant::now().checked_add(options.timeout.unwrap_or(Duration::from_secs(30)));
@@ -305,7 +322,7 @@ fn diagnostic_bytes(finding: &sparkles_reasoner::diagnostics::Finding) -> usize 
             .sum::<usize>()
 }
 
-fn decode_fact(
+pub(super) fn decode_fact(
     snapshot: &Snapshot,
     quad: &[crate::id::Id; 4],
     control: &AnalysisControl,
@@ -581,16 +598,7 @@ fn analyze_with_cache_limit(
     use sparkles_reasoner::{GraphRef, ImportMode};
     control.check()?;
     let snapshot = view(snapshot, options)?;
-    let available = options
-        .max_memory
-        .map(|limit| {
-            limit
-                .checked_sub(retained)
-                .and_then(|left| left.checked_sub(control.witness_memory.unwrap_or(0)))
-                .filter(|left| *left > 0)
-                .ok_or_else(|| budget("the retained analysis result exhausts its memory limit"))
-        })
-        .transpose()?;
+    let available = control.available(options, retained)?;
     let pool = dataset.state().pool.clone();
     let parent = pool
         .as_ref()
@@ -950,7 +958,7 @@ mod review_regressions {
         let options = AnalysisOptions::default();
         let control = AnalysisControl::new(&options).unwrap();
         let program = AnalysisProgram {
-            profile: Profile::Rules(r#"[typing: (<urn:s> <urn:p> <urn:o>), (<urn:s> <urn:q> <urn:o>) -> ("abc" <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2001/XMLSchema#integer>)]"#.into()),
+            profile: Profile::Rules(r#"[typing: (<urn:s> <urn:p> <urn:o>), (<urn:s> <urn:q> "abc") -> ("abc" <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2001/XMLSchema#integer>)]"#.into()),
             extras: Default::default(),
             inputs: Default::default(),
         };
@@ -969,10 +977,14 @@ mod review_regressions {
         let mut append = |copy: &crate::store::Store| {
             assert!(copy.snapshot().lookup_iri(graph).is_none());
             let mut tx = copy.write();
-            let mut ids = [crate::id::Id::UNDEF; 4];
-            for (slot, iri) in ids.iter_mut().zip(["urn:s", "urn:q", "urn:o", graph]) {
-                *slot = tx.intern(&oxrdf::NamedNode::new_unchecked(iri).into())?;
-            }
+            // Diagnostics require the typed literal to occur in a checked graph.
+            // Keep it present even when the subset excludes the base premise.
+            let ids = [
+                tx.intern(&oxrdf::NamedNode::new_unchecked("urn:s").into())?,
+                tx.intern(&oxrdf::NamedNode::new_unchecked("urn:q").into())?,
+                tx.intern(&oxrdf::Literal::new_simple_literal("abc").into())?,
+                tx.intern(&oxrdf::NamedNode::new_unchecked(graph).into())?,
+            ];
             tx.insert(ids)?;
             tx.commit()?;
             Ok(())

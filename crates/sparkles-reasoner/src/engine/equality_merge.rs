@@ -517,14 +517,14 @@ impl SpanningEqualityPlan {
                 if !changed {
                     continue;
                 }
-                let mut emit_key = |ri: usize, not_literal: bool| -> Result<(), BudgetFailure> {
-                    let extra = if props.spilled() {
-                        props.capacity() * size_of::<u64>()
-                    } else {
-                        0
-                    };
-                    if extra > 0 {
-                        held.try_grow(extra)?;
+                let mut emit_key = |ri: usize, not_literal: bool| -> anyhow::Result<()> {
+                    if props.len() > 4 {
+                        held.try_grow(std::mem::size_of_val(props.as_slice()))?;
+                    }
+                    let mut copy = SmallVec::with_capacity(props.len());
+                    for &p in &props {
+                        poll.tick()?;
+                        copy.push(p);
                     }
                     push_charged(
                         &mut work,
@@ -537,12 +537,13 @@ impl SpanningEqualityPlan {
                             kind: EqWorkKind::HasKey {
                                 rdf_type: self.vocab.rdf_type,
                                 class,
-                                props: props.clone(),
+                                props: copy,
                                 not_literal,
                                 full: schema_delta,
                             },
                         },
-                    )
+                    )?;
+                    Ok(())
                 };
                 match orig_len {
                     1 => {
@@ -771,7 +772,7 @@ impl<'a> Poll<'a> {
     #[inline(always)]
     fn tick(&mut self) -> anyhow::Result<()> {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0x3FF == 0 {
+        if self.ticks.is_multiple_of(32) {
             return self.check();
         }
         Ok(())
@@ -886,7 +887,14 @@ fn sort_and_dedup_polled<T: Copy + Ord>(v: &mut Vec<T>, poll: &mut Poll<'_>) -> 
     if v.len() < 2 {
         return Ok(());
     }
-    sparkles_budget::sort_checked(v, || poll.tick())?;
+    sparkles_budget::sort_checked_by(
+        v,
+        || Ok::<_, anyhow::Error>(()),
+        |a, b| {
+            poll.tick()?;
+            Ok(a.cmp(b))
+        },
+    )?;
     let mut write = 1usize;
     for read in 1..v.len() {
         poll.tick()?;
@@ -965,7 +973,7 @@ fn map_reserve_one_charged<K: Eq + std::hash::Hash, V>(
 
 /// Scan all visible triples matching `(s, Some(p), o)` in `[lo, hi)`, base tier first
 /// (in deterministic sorted order) and then derived tier (in ascending row ID order).
-/// Polls cancellation/deadlines every 1,024 triples and pre-charges any derived-tier
+/// Polls cancellation/deadlines every 32 triples and pre-charges any derived-tier
 /// candidate spill into `held`.
 #[allow(clippy::too_many_arguments)]
 fn scan_triples<F>(
@@ -1948,7 +1956,11 @@ fn collect_has_key_schemas(
             if wanted {
                 let key: SmallVec<[u64; 4]> = if len > 4 {
                     held.try_grow(len * size_of::<u64>())?;
-                    let mut values = props.to_vec();
+                    let mut values = Vec::with_capacity(len);
+                    for &property in &props {
+                        poll.tick()?;
+                        values.push(property);
+                    }
                     sort_and_dedup_polled(&mut values, poll)?;
                     SmallVec::from_vec(values)
                 } else {
@@ -2473,12 +2485,19 @@ fn eval_has_key(
     if props.len() > 4 {
         emitter.work_held.try_grow(std::mem::size_of_val(props))?;
     }
-    let mut ordered: SmallVec<[u64; 4]> = SmallVec::from_slice(props);
+    let mut ordered = SmallVec::<[u64; 4]>::with_capacity(props.len());
+    for &property in props {
+        poll.tick()?;
+        ordered.push(property);
+    }
     let rank = |p| (g.count_p(p, 0, de), p);
     sparkles_budget::sort_checked_by(
         &mut ordered,
-        || poll.tick(),
-        |&a, &b| Ok(rank(a).cmp(&rank(b))),
+        || Ok::<_, anyhow::Error>(()),
+        |&a, &b| {
+            poll.tick()?;
+            Ok(rank(a).cmp(&rank(b)))
+        },
     )?;
     if g.count_p(ordered[0], 0, de) == 0 {
         return Ok(());
@@ -2793,7 +2812,8 @@ fn eval_has_key_n_full(
 ) -> anyhow::Result<()> {
     let mut memo0 = BaseMemo::new(g);
     let mut check_memo = BaseMemo::new(g);
-    let mut anchors: FxHashMap<SmallVec<[u64; 4]>, BucketAnchor> = FxHashMap::default();
+    let mut anchors: FxHashMap<TupleId, BucketAnchor> = FxHashMap::default();
+    let mut prefixes = FxHashMap::default();
     let mut in_class: FxHashMap<u64, bool> = FxHashMap::default();
     let mut tuples = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
     scan_triples_emit(
@@ -2824,15 +2844,13 @@ fn eval_has_key_n_full(
                 return Ok(true);
             }
             tuples.visit(x, Some(t0[2]), poll, |key, poll| {
-                if let Some(anchor) = anchors.get_mut(key.as_slice()) {
+                let id = tuple_id(key, &mut prefixes, emitter.work_held, poll)?;
+                if let Some(anchor) = anchors.get_mut(&id) {
                     return anchor.feed(x, emitter, poll);
                 }
                 map_reserve_one_charged(&mut anchors, emitter.work_held)?;
-                if key.len() > 4 {
-                    emitter.work_held.try_grow(key.len() * size_of::<u64>())?;
-                }
                 let anchor = BucketAnchor::new(x, emitter.terms, not_literal, emitter.work_held)?;
-                anchors.insert(key.clone(), anchor);
+                anchors.insert(id, anchor);
                 Ok(true)
             })
         },
@@ -2902,7 +2920,7 @@ impl<'g> KeyTuples<'g> {
                 let p = self.props[self.key.len()];
                 if g.is_hidden(p) || g.equiv().is_some_and(|e| e.same_as_id() == p) {
                     // No tuple can satisfy this property.
-                    self.clear_stack();
+                    self.clear_stack(poll)?;
                     return Ok(true);
                 }
                 let frame = if g.reads_base(0, self.de)
@@ -2959,7 +2977,7 @@ impl<'g> KeyTuples<'g> {
             self.key.push(value);
             if self.key.len() == self.props.len() {
                 if !visit(&self.key, poll)? {
-                    self.clear_stack();
+                    self.clear_stack(poll)?;
                     return Ok(false);
                 }
                 self.key.pop();
@@ -2983,10 +3001,12 @@ impl<'g> KeyTuples<'g> {
         }
     }
 
-    fn clear_stack(&mut self) {
+    fn clear_stack(&mut self, poll: &mut Poll<'_>) -> anyhow::Result<()> {
         while !self.stack.is_empty() {
+            poll.tick()?;
             self.pop_frame();
         }
+        Ok(())
     }
 }
 
@@ -3005,18 +3025,27 @@ fn eval_has_key_multi_delta(
     emitter: &mut Emitter<'_>,
     poll: &mut Poll<'_>,
 ) -> anyhow::Result<()> {
-    let mut tuples: FxHashSet<SmallVec<[u64; 4]>> = FxHashSet::default();
+    let mut tuples = FxHashSet::default();
+    let mut prefixes = FxHashMap::default();
     let mut ordered_tuples: Vec<SmallVec<[u64; 4]>> = Vec::new();
     let mut scan = KeyTuples::new(g, props, de, emitter.work_held.budget())?;
     for &x in touched_x {
         poll.tick()?;
-        scan.visit(x, None, poll, |key, _| {
-            record_subject_tuple(key, &mut tuples, &mut ordered_tuples, emitter.work_held)?;
+        scan.visit(x, None, poll, |key, poll| {
+            record_subject_tuple(
+                key,
+                &mut prefixes,
+                &mut tuples,
+                &mut ordered_tuples,
+                emitter.work_held,
+                poll,
+            )?;
             Ok(true)
         })?;
     }
     drop(scan);
     drop(tuples);
+    drop(prefixes);
     sparkles_budget::sort_checked_by(
         &mut ordered_tuples,
         || Ok(()),
@@ -3067,40 +3096,62 @@ fn eval_has_key_multi_delta(
     Ok(())
 }
 
+// Each evaluator handles one schema, so every tuple has the same width.
+// Keep the last four words inline. Intern earlier blocks so a hash lookup
+// (including equality on a hit) never walks an arbitrarily long key.
+type TupleId = (usize, [u64; 4]);
+
+fn tuple_id(
+    mut words: &[u64],
+    prefixes: &mut FxHashMap<TupleId, usize>,
+    held: &mut Held,
+    poll: &mut Poll<'_>,
+) -> anyhow::Result<TupleId> {
+    let mut prefix = 0;
+    while words.len() > 4 {
+        let mut block = [0; 4];
+        for word in &mut block {
+            poll.tick()?;
+            *word = words[0];
+            words = &words[1..];
+        }
+        let entry = (prefix, block);
+        prefix = if let Some(&id) = prefixes.get(&entry) {
+            id
+        } else {
+            map_reserve_one_charged(prefixes, held)?;
+            let id = prefixes.len() + 1;
+            prefixes.insert(entry, id);
+            id
+        };
+    }
+    let mut tail = [0; 4];
+    for (slot, &word) in tail.iter_mut().zip(words) {
+        poll.tick()?;
+        *slot = word;
+    }
+    Ok((prefix, tail))
+}
+
 fn record_subject_tuple(
-    buf: &SmallVec<[u64; 4]>,
-    seen: &mut FxHashSet<SmallVec<[u64; 4]>>,
+    buf: &[u64],
+    prefixes: &mut FxHashMap<TupleId, usize>,
+    seen: &mut FxHashSet<TupleId>,
     out: &mut Vec<SmallVec<[u64; 4]>>,
     held: &mut Held,
+    poll: &mut Poll<'_>,
 ) -> anyhow::Result<()> {
-    if !seen.contains(buf.as_slice()) {
-        let spill_each = if buf.len() > 4 {
-            buf.len() * size_of::<u64>()
-        } else {
-            0
-        };
-        if spill_each > 0 {
-            // Pre-admit both spilled clones (`seen` and `out`) before cloning.
-            held.try_grow(spill_each * 2)?;
+    let id = tuple_id(buf, prefixes, held, poll)?;
+    if set_insert_charged(seen, held, id)? {
+        if buf.len() > 4 {
+            held.try_grow(std::mem::size_of_val(buf))?;
         }
-        let t1 = buf.clone();
-        let t2 = buf.clone();
-        let actual_spill = (if t1.spilled() {
-            t1.capacity() * size_of::<u64>()
-        } else {
-            0
-        }) + (if t2.spilled() {
-            t2.capacity() * size_of::<u64>()
-        } else {
-            0
-        });
-        if actual_spill > spill_each * 2 {
-            held.try_grow(actual_spill - spill_each * 2)?;
-        } else if spill_each * 2 > actual_spill {
-            held.shrink(spill_each * 2 - actual_spill);
+        let mut tuple = SmallVec::with_capacity(buf.len());
+        for &word in buf {
+            poll.tick()?;
+            tuple.push(word);
         }
-        set_insert_charged(seen, held, t1)?;
-        push_charged(out, held, t2)?;
+        push_charged(out, held, tuple)?;
     }
     Ok(())
 }
@@ -4593,7 +4644,7 @@ mod tests {
         let prefix = vec![7; 4096];
         let err = compare_key(&prefix, &prefix, &mut poll).unwrap_err();
         assert!(err.to_string().contains("cancelled"));
-        assert_eq!(poll.ticks, 1024);
+        assert!((1..=32).contains(&poll.ticks));
     }
 
     #[test]
@@ -4620,7 +4671,7 @@ mod tests {
             .visit(10, Some(20), &mut poll, |_, _| panic!("unexpected tuple"))
             .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
-        assert_eq!(poll.ticks, 1024);
+        assert!((1..=32).contains(&poll.ticks));
         drop(scan);
         assert_eq!(budget.used(), 0);
     }
@@ -4649,19 +4700,57 @@ mod tests {
     }
 
     #[test]
-    fn collect_subject_tuples_pre_admits_spilled_clones() {
-        // Spilled clones for 6-element tuple need 2 * 6 * 8 = 96 bytes before cloning.
-        let tight = Budget::new(Some(64));
-        let mut held = Held::new(&tight);
-        let buf = SmallVec::from_slice(&[200, 201, 202, 203, 204, 205]);
+    fn wide_tuple_lookup_polls_on_repeated_prefixes_and_releases_storage() {
+        let budget = Budget::unlimited();
+        let mut held = Held::new(&budget);
+        let mut prefixes = FxHashMap::default();
+        let mut poll = Poll::new(None, None, None);
+        let mut buf = vec![7; 4096];
+        let first = tuple_id(&buf, &mut prefixes, &mut held, &mut poll).unwrap();
+        buf[4095] = 8;
+        let second = tuple_id(&buf, &mut prefixes, &mut held, &mut poll).unwrap();
+        assert_ne!(first, second);
+        buf[0] = 8;
+        assert_ne!(
+            second,
+            tuple_id(&buf, &mut prefixes, &mut held, &mut poll).unwrap()
+        );
+        let cancel = AtomicBool::new(true);
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        assert!(tuple_id(&buf, &mut prefixes, &mut held, &mut poll).is_err());
+        assert_eq!(poll.ticks, 32);
+        drop(prefixes);
+        drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn collect_subject_tuples_pre_admits_spilled_copy() {
+        let buf = [200, 201, 202, 203, 204, 205];
+        let mut poll = Poll::new(None, None, None);
+        let mut prefixes = FxHashMap::default();
         let mut seen = FxHashSet::default();
         let mut out = Vec::new();
-        let err = record_subject_tuple(&buf, &mut seen, &mut out, &mut held).unwrap_err();
+        // Leave enough for both tables but one byte too little for the copy.
+        let cap = table_grown(0, 0, 1);
+        let tables = table_bytes(cap, size_of::<(TupleId, usize)>())
+            + table_bytes(cap, size_of::<TupleId>());
+        let tight = Budget::new(Some(tables + std::mem::size_of_val(&buf) - 1));
+        let mut held = Held::new(&tight);
+        let err = record_subject_tuple(
+            &buf,
+            &mut prefixes,
+            &mut seen,
+            &mut out,
+            &mut held,
+            &mut poll,
+        )
+        .unwrap_err();
         assert!(
             BudgetFailure::from_anyhow(&err).is_some(),
             "expected budget failure, got {err:#}"
         );
-        assert!(seen.is_empty());
+        assert_eq!(held.bytes(), tables);
         assert!(out.is_empty());
     }
 
@@ -4755,7 +4844,7 @@ mod tests {
         }
         assert!(out.is_empty());
 
-        // Flip cancel and start ticks at 1 so only polling INSIDE the drain loop hits 1,024.
+        // Flip cancel and start ticks at 1 so only polling INSIDE the drain loop hits 32.
         cancel.store(true, Ordering::Relaxed);
         poll.ticks = 1;
         let lit_two = terms
@@ -4816,7 +4905,7 @@ mod tests {
             .unwrap();
 
         // Single `(u, prop, v)` triple so outer `scan_triples_emit` ticks only once;
-        // 3,000 restrictions so only `subject_in_restrictions` can reach tick 1,024.
+        // 3,000 restrictions so only `subject_in_restrictions` can reach tick 32.
         let mut g = Graph::default();
         g.add_batch(vec![[subj, prop, val]]);
         let restrictions: Vec<u64> = (0..3_000u64).map(|i| 10_000 + i).collect();
@@ -4935,7 +5024,7 @@ mod tests {
         assert_eq!(edges_before, n - 1);
 
         // Flip cancel and start ticks at 1 so only polling inside `sort_and_dedup_polled`
-        // can hit tick 1,024 before reaching the all-pairs emission loop.
+        // can hit tick 32 before reaching the all-pairs emission loop.
         cancel.store(true, Ordering::Relaxed);
         poll.ticks = 1;
         let trigger_float = terms
@@ -4966,7 +5055,7 @@ mod tests {
             edges_before,
             "cancellation must trigger during sort/dedup before emitting all-pairs edges"
         );
-        assert_eq!(poll.ticks, 1024);
+        assert!((1..=32).contains(&poll.ticks));
 
         // Also verify uncancelled promotion deduplicates `lit.members` properly.
         cancel.store(false, Ordering::Relaxed);

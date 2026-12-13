@@ -1108,6 +1108,7 @@ struct Parser<'a> {
     idx: Index<'a>,
     admission: Option<&'a dyn Fn(usize) -> bool>,
     refused: std::cell::Cell<bool>,
+    inference_steps: std::cell::Cell<u8>,
     opts: ReadOptions,
     strict: bool,
     used: Vec<bool>,
@@ -1161,6 +1162,7 @@ impl<'a> Parser<'a> {
             idx,
             admission,
             refused: std::cell::Cell::new(false),
+            inference_steps: std::cell::Cell::new(0),
             opts,
             strict: opts.mode == Mode::Strict,
             used: vec![false; t.len()],
@@ -1640,14 +1642,54 @@ impl<'a> Parser<'a> {
         });
     }
 
+    /// Share the counter across waves, nested posting scans and warning samples.
+    fn inference_step(&self) -> bool {
+        if self.refused.get() {
+            return false;
+        }
+        let steps = self.inference_steps.get().wrapping_add(1);
+        self.inference_steps.set(steps);
+        !steps.is_multiple_of(32) || self.admit(0)
+    }
+
+    /// Count rejected postings too, including a long scan for an absent filler.
+    fn inference_objects<'b>(
+        &'b self,
+        s: KeyRef<'b>,
+        p: &'b str,
+    ) -> impl Iterator<Item = &'a Term> + 'b {
+        self.idx
+            .about(s)
+            .iter()
+            .take_while(|_| self.inference_step())
+            .filter_map(move |&i| {
+                let t = &self.idx.t[i];
+                (t.predicate.as_str() == p).then_some(&t.object)
+            })
+    }
+
+    fn inference_one(&self, s: KeyRef<'_>, p: &str) -> Option<&'a Term> {
+        let mut objects = self.inference_objects(s, p);
+        let first = objects.next()?;
+        (objects.next().is_none() && !self.refused.get()).then_some(first)
+    }
+
+    fn inference_type(&self, s: KeyRef<'_>, ty: &str) -> bool {
+        self.inference_objects(s, v::RDF_TYPE)
+            .any(|t| matches!(t, Term::NamedNode(n) if n.as_str() == ty))
+    }
+
     /// Lenient typing of undeclared IRIs from their use.
     fn infer(&mut self) {
+        if !self.admit(0) {
+            return;
+        }
         let mut incident: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         let mut pending = FxHashMap::default();
         let mut defaults = Vec::new();
         let mut annotations = FxHashSet::default();
         for (i, tr) in self.idx.t.iter().enumerate() {
-            if i % 256 == 0 && !self.admit(0) {
+            if !self.inference_step() {
                 return;
             }
             if self.terms && !self.reach[i] {
@@ -1698,7 +1740,7 @@ impl<'a> Parser<'a> {
                 v::OWL_ON_PROPERTY => {
                     watch(o);
                     for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-                        if let Some((_, filler)) = self.idx.one(tr.subject.as_ref(), f) {
+                        if let Some(filler) = self.inference_one(tr.subject.as_ref(), f) {
                             watch(filler.as_ref());
                         }
                     }
@@ -1729,8 +1771,8 @@ impl<'a> Parser<'a> {
         };
         self.propagate(&incident, &mut pending, &functional);
         // Use defaults only after structural evidence has reached a fixed point.
-        for (j, i) in defaults.into_iter().enumerate() {
-            if j % 256 == 0 && !self.admit(0) {
+        for i in defaults {
+            if !self.inference_step() {
                 return;
             }
             // An ambiguous restriction (e.g. unqualified cardinality) must
@@ -1760,7 +1802,7 @@ impl<'a> Parser<'a> {
         // Ordinary predicates see the resolved roles of their subjects.
         let mut stats: FxHashMap<&'a str, (usize, usize, usize)> = FxHashMap::default();
         for i in 0..self.idx.t.len() {
-            if i % 256 == 0 && !self.admit(0) {
+            if !self.inference_step() {
                 return;
             }
             if self.terms && !self.reach[i] {
@@ -1818,8 +1860,8 @@ impl<'a> Parser<'a> {
     ) -> Option<FxHashMap<&'a str, EntityKind>> {
         let mut roles = FxHashMap::default();
         let mut component = Vec::new();
-        for (j, &i) in self.idx.pred(v::RDF_TYPE).iter().enumerate() {
-            if j % 256 == 0 && !self.admit(0) {
+        for &i in self.idx.pred(v::RDF_TYPE) {
+            if !self.inference_step() {
                 return None;
             }
             if self.terms && !self.reach[i] {
@@ -1847,11 +1889,14 @@ impl<'a> Parser<'a> {
             let mut resource = false;
             let mut cursor = 0;
             while cursor < component.len() {
+                if !self.inference_step() {
+                    return None;
+                }
                 let p = component[cursor];
                 cursor += 1;
                 if inferable_predicate(p) {
-                    for (j, &use_i) in self.idx.pred(p).iter().enumerate() {
-                        if j % 256 == 0 && !self.admit(0) {
+                    for &use_i in self.idx.pred(p) {
+                        if !self.inference_step() {
                             return None;
                         }
                         if self.terms && !self.reach[use_i] {
@@ -1867,8 +1912,8 @@ impl<'a> Parser<'a> {
                 let Some(edges) = incident.get(p) else {
                     continue;
                 };
-                for (j, &edge) in edges.iter().enumerate() {
-                    if j % 256 == 0 && !self.admit(0) {
+                for &edge in edges {
+                    if !self.inference_step() {
                         return None;
                     }
                     let tr = &self.idx.t[edge];
@@ -1901,8 +1946,8 @@ impl<'a> Parser<'a> {
             }
             // Mixed uses follow the simultaneous object-before-data rule.
             if literal && !resource {
-                for (j, &p) in component.iter().enumerate() {
-                    if j % 256 == 0 && !self.admit(0) {
+                for &p in &component {
+                    if !self.inference_step() {
                         return None;
                     }
                     roles.insert(p, EntityKind::DataProperty);
@@ -1929,6 +1974,9 @@ impl<'a> Parser<'a> {
                 }
                 let mut added = false;
                 for kind in kinds.kinds() {
+                    if !self.inference_step() {
+                        return;
+                    }
                     if kind != EntityKind::AnnotationProperty || !functional.contains_key(iri) {
                         added |= self.typing.infer(iri, kind);
                     }
@@ -1938,9 +1986,12 @@ impl<'a> Parser<'a> {
                 }
             }
             for iri in changed {
+                if !self.inference_step() {
+                    return;
+                }
                 if let Some(rules) = incident.get(iri) {
-                    for (j, &i) in rules.iter().enumerate() {
-                        if j % 256 == 0 && !self.admit(0) {
+                    for &i in rules {
+                        if !self.inference_step() {
                             return;
                         }
                         self.infer_from(i, pending, false);
@@ -1979,7 +2030,7 @@ impl<'a> Parser<'a> {
             return;
         }
         for (i, tr) in self.idx.t.iter().enumerate() {
-            if i % 256 == 0 && !self.admit(0) {
+            if !self.inference_step() {
                 return;
             }
             for term in [
@@ -1987,6 +2038,9 @@ impl<'a> Parser<'a> {
                 TermRef::NamedNode(tr.predicate.as_ref()),
                 tr.object.as_ref(),
             ] {
+                if !self.inference_step() {
+                    return;
+                }
                 if let TermRef::NamedNode(n) = term
                     && let Some((_, samples)) = warnings.get_mut(n.as_str())
                     && samples.len() < 8
@@ -2026,8 +2080,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             let k = KeyRef::BlankNode(b);
-            match (self.idx.one(k, v::RDF_FIRST), self.idx.one(k, v::RDF_REST)) {
-                (Some((_, f)), Some((_, r))) => {
+            match (
+                self.inference_one(k, v::RDF_FIRST),
+                self.inference_one(k, v::RDF_REST),
+            ) {
+                (Some(f), Some(r)) => {
                     if !self.admit(term_payload(f) + term_payload(r)) {
                         break;
                     }
@@ -2045,10 +2102,16 @@ impl<'a> Parser<'a> {
             TermRef::NamedNode(n) => self.typing.is(n.as_str(), EntityKind::Datatype),
             TermRef::BlankNode(b) => {
                 let k = KeyRef::BlankNode(b);
-                self.idx.has_type(k, v::RDFS_DATATYPE).is_some()
-                    || self.idx.has_type(k, v::OWL_DATA_RANGE).is_some()
-                    || self.idx.has_sp(k, v::OWL_ON_DATATYPE)
-                    || self.idx.has_sp(k, v::OWL_DATATYPE_COMPLEMENT_OF)
+                self.inference_type(k, v::RDFS_DATATYPE)
+                    || self.inference_type(k, v::OWL_DATA_RANGE)
+                    || self
+                        .inference_objects(k, v::OWL_ON_DATATYPE)
+                        .next()
+                        .is_some()
+                    || self
+                        .inference_objects(k, v::OWL_DATATYPE_COMPLEMENT_OF)
+                        .next()
+                        .is_some()
             }
             _ => false,
         }
@@ -2059,7 +2122,10 @@ impl<'a> Parser<'a> {
             TermRef::NamedNode(n) => self.typing.is(n.as_str(), k),
             TermRef::BlankNode(b) => {
                 k == EntityKind::ObjectProperty
-                    && self.idx.has_sp(KeyRef::BlankNode(b), v::OWL_INVERSE_OF)
+                    && self
+                        .inference_objects(KeyRef::BlankNode(b), v::OWL_INVERSE_OF)
+                        .next()
+                        .is_some()
             }
             _ => false,
         }
@@ -2107,6 +2173,9 @@ impl<'a> Parser<'a> {
             v::OWL_DISJOINT_UNION_OF => {
                 offer(s, EntityKind::Class);
                 for item in self.list_items_loose(o) {
+                    if !self.inference_step() {
+                        return;
+                    }
                     offer(item, EntityKind::Class);
                 }
             }
@@ -2133,24 +2202,16 @@ impl<'a> Parser<'a> {
             }
             v::SWRL_PROPERTY_PREDICATE => {
                 let k = tr.subject.as_ref();
-                if self
-                    .idx
-                    .has_type(k, v::SWRL_INDIVIDUAL_PROPERTY_ATOM)
-                    .is_some()
-                {
+                if self.inference_type(k, v::SWRL_INDIVIDUAL_PROPERTY_ATOM) {
                     offer(o, EntityKind::ObjectProperty);
-                } else if self
-                    .idx
-                    .has_type(k, v::SWRL_DATAVALUED_PROPERTY_ATOM)
-                    .is_some()
-                {
+                } else if self.inference_type(k, v::SWRL_DATAVALUED_PROPERTY_ATOM) {
                     offer(o, EntityKind::DataProperty);
                 }
             }
             v::OWL_INTERSECTION_OF | v::OWL_UNION_OF => {
                 let k = tr.subject.as_ref();
-                let data = self.idx.has_type(k, v::RDFS_DATATYPE).is_some()
-                    || self.idx.has_type(k, v::OWL_DATA_RANGE).is_some();
+                let data = self.inference_type(k, v::RDFS_DATATYPE)
+                    || self.inference_type(k, v::OWL_DATA_RANGE);
                 let kind = if data {
                     EntityKind::Datatype
                 } else {
@@ -2160,6 +2221,9 @@ impl<'a> Parser<'a> {
                     offer(s, kind);
                 }
                 for item in self.list_items_loose(o) {
+                    if !self.inference_step() {
+                        return;
+                    }
                     offer(item, kind);
                 }
             }
@@ -2191,7 +2255,7 @@ impl<'a> Parser<'a> {
                 // the filler's kind follows the property's
                 let data = self.is_property_kind(o, EntityKind::DataProperty);
                 for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-                    if let Some((_, fv)) = self.idx.one(r, f) {
+                    if let Some(fv) = self.inference_one(r, f) {
                         offer(
                             fv.as_ref(),
                             if data {
@@ -2205,6 +2269,9 @@ impl<'a> Parser<'a> {
             }
             v::OWL_ON_PROPERTIES => {
                 for item in self.list_items_loose(o) {
+                    if !self.inference_step() {
+                        return;
+                    }
                     offer(item, EntityKind::DataProperty);
                 }
             }
@@ -2215,6 +2282,9 @@ impl<'a> Parser<'a> {
             v::OWL_PROPERTY_CHAIN_AXIOM => {
                 offer(s, EntityKind::ObjectProperty);
                 for item in self.list_items_loose(o) {
+                    if !self.inference_step() {
+                        return;
+                    }
                     offer(item, EntityKind::ObjectProperty);
                 }
             }
@@ -2252,9 +2322,9 @@ impl<'a> Parser<'a> {
             v::OWL_SOURCE_INDIVIDUAL => {}
             v::OWL_ASSERTION_PROPERTY => {
                 let x = tr.subject.as_ref();
-                if self.idx.one(x, v::OWL_TARGET_VALUE).is_some() {
+                if self.inference_one(x, v::OWL_TARGET_VALUE).is_some() {
                     offer(o, EntityKind::DataProperty);
-                } else if self.idx.one(x, v::OWL_TARGET_INDIVIDUAL).is_some() {
+                } else if self.inference_one(x, v::OWL_TARGET_INDIVIDUAL).is_some() {
                     offer(o, EntityKind::ObjectProperty);
                 }
             }
@@ -2264,14 +2334,15 @@ impl<'a> Parser<'a> {
 
     /// A restriction with no distinguishing filler can use either role.
     fn restriction_kind(&self, r: KeyRef<'_>) -> Option<EntityKind> {
-        if self.idx.one(r, v::OWL_ON_DATA_RANGE).is_some() {
+        if self.inference_one(r, v::OWL_ON_DATA_RANGE).is_some() {
             return Some(EntityKind::DataProperty);
         }
-        if self.idx.one(r, v::OWL_ON_CLASS).is_some() || self.idx.one(r, v::OWL_HAS_SELF).is_some()
+        if self.inference_one(r, v::OWL_ON_CLASS).is_some()
+            || self.inference_one(r, v::OWL_HAS_SELF).is_some()
         {
             return Some(EntityKind::ObjectProperty);
         }
-        if let Some((_, value)) = self.idx.one(r, v::OWL_HAS_VALUE) {
+        if let Some(value) = self.inference_one(r, v::OWL_HAS_VALUE) {
             return match value {
                 Term::Literal(_) => Some(EntityKind::DataProperty),
                 Term::NamedNode(_) | Term::BlankNode(_) => Some(EntityKind::ObjectProperty),
@@ -2279,7 +2350,7 @@ impl<'a> Parser<'a> {
             };
         }
         for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-            if let Some((_, fv)) = self.idx.one(r, f) {
+            if let Some(fv) = self.inference_one(r, f) {
                 if self.is_datatype_term(fv.as_ref()) {
                     return Some(EntityKind::DataProperty);
                 }

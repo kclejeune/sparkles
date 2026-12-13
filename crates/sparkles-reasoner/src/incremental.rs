@@ -1246,17 +1246,20 @@ impl<'a> Program for TierProgram<'a> {
         let c: &Closure = store.c;
         let (first, rest) = (c.terms.rdf_first, c.terms.rdf_rest);
         let is_list = |t: &Triple| t[1] == first || t[1] == rest;
-        if self.lists
-            && facts.iter().any(|t| {
-                if !is_list(t) {
-                    return false;
+        if self.lists {
+            for (i, t) in facts.iter().enumerate() {
+                if i.is_multiple_of(32) {
+                    check_dispatch(cx.limits)?;
                 }
-                #[cfg(test)]
-                c.graph.list_probe.record_removed_list_check();
-                !self.removed_lists.contains(t)
-            })
-        {
-            self.list_deleted = true;
+                if is_list(t) {
+                    #[cfg(test)]
+                    c.graph.list_probe.record_removed_list_check();
+                    if !self.removed_lists.contains(t) {
+                        self.list_deleted = true;
+                        break;
+                    }
+                }
+            }
         }
         let d = self.deletion()?;
         let Some(bound) = d.bound.as_ref() else {
@@ -2117,7 +2120,7 @@ impl BodyIndex {
         for (ri, forward) in plans.forward.iter().enumerate() {
             check_dispatch(limits)?;
             for (d, plan) in forward.iter().enumerate() {
-                if d % 256 == 0 {
+                if d.is_multiple_of(32) {
                     check_dispatch(limits)?;
                 }
                 if plan.is_none() {
@@ -2158,6 +2161,48 @@ fn consequences(
     Ok((out, held))
 }
 
+/// Stream predicate groups directly into the next wave. Count rejected rows
+/// as well, even for a block with no matching rule and no wildcard.
+fn route_rows<'a>(
+    g: &Graph,
+    bodies: &BodyIndex,
+    rows: &'a mut [u32],
+    tick: impl Fn() -> anyhow::Result<()>,
+    mut emit: impl FnMut(&'a [u32], usize, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let predicate = |&row: &u32| g.triple(row)[1];
+    sparkles_budget::sort_checked_by(rows, &tick, |a, b| {
+        tick()?;
+        Ok(predicate(a).cmp(&predicate(b)))
+    })?;
+    let mut route = |group: &'a [u32], bucket: &[(usize, usize)]| {
+        for &(ri, d) in bucket {
+            for ids in group.chunks(32) {
+                emit(ids, ri, d)?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let mut start = 0;
+    while start < rows.len() {
+        tick()?;
+        let p = predicate(&rows[start]);
+        let mut end = start + 1;
+        while end < rows.len() {
+            tick()?;
+            if predicate(&rows[end]) != p {
+                break;
+            }
+            end += 1;
+        }
+        if let Some(bucket) = bodies.by_pred.get(&p) {
+            route(&rows[start..end], bucket)?;
+        }
+        start = end;
+    }
+    route(rows, &bodies.wildcard)
+}
+
 /// Read the old state throughout. Route a bounded block of rows once and
 /// borrow its predicate ranges, including the whole block for wildcards.
 /// Eval unifies the subject and object as well as repeated variables.
@@ -2180,6 +2225,17 @@ fn consequences_into(
         }
         check_dispatch(limits)
     };
+    // One counter for routing, ordering, grouping and consolidation. The
+    // parallel evaluations use their own limits and report at each task end.
+    let steps = std::cell::Cell::new(0u8);
+    let tick = || {
+        let n = steps.get().wrapping_add(1);
+        steps.set(n);
+        if n.is_multiple_of(32) {
+            visit(0)?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
     let mut seen = FxHashSet::default();
     let mut held = Held::new(&limits.budget);
     let mut rows = Vec::new();
@@ -2188,6 +2244,7 @@ fn consequences_into(
         visit(0)?;
         rows.clear();
         for t in block {
+            tick()?;
             if let Some(row) = g.position(t) {
                 push_charged(&mut rows, row, &mut held)?;
             }
@@ -2196,32 +2253,7 @@ fn consequences_into(
         if rows.is_empty() {
             continue;
         }
-        rows.sort_unstable_by_key(|&row| g.triple(row)[1]);
-        let groups = rows
-            .chunk_by(|&a, &b| g.triple(a)[1] == g.triple(b)[1])
-            .filter_map(|group| {
-                bodies
-                    .by_pred
-                    .get(&g.triple(group[0])[1])
-                    .map(|bucket| (group, bucket))
-            })
-            .chain(std::iter::once((rows.as_slice(), &bodies.wildcard)));
-        let mut tasks = groups
-            .flat_map(|(group, bucket)| {
-                bucket
-                    .iter()
-                    .flat_map(move |&(ri, d)| group.chunks(256).map(move |ids| (ri, d, ids)))
-            })
-            .peekable();
-        while tasks.peek().is_some() {
-            let mut wave = Held::new(&limits.budget);
-            let mut work = Vec::new();
-            for task in tasks.by_ref().take(32) {
-                let bindings = rules[task.0].nvars.saturating_mul(size_of::<u64>());
-                wave.try_grow(size_of::<Output>().saturating_add(bindings))?;
-                push_charged(&mut work, task, &mut wave)?;
-                visit(0)?;
-            }
+        let mut evaluate = |work: &[(usize, usize, &[u32])]| -> anyhow::Result<()> {
             let mut heads: Vec<Output> = work
                 .par_iter()
                 .map(|&(ri, d, ids)| {
@@ -2259,16 +2291,34 @@ fn consequences_into(
             }
             visit(0)?;
             for (out, _charge, _) in heads {
-                for (j, t) in out.into_iter().enumerate() {
-                    if j % 256 == 0 {
-                        visit(0)?;
-                    }
+                tick()?;
+                for t in out {
+                    tick()?;
                     if insert_set_charged(&mut seen, t, &mut held)? {
                         visit(0)?;
                         push(t)?;
                     }
                 }
             }
+            Ok(())
+        };
+        let mut wave = Held::new(&limits.budget);
+        let mut tasks = Held::new(&limits.budget);
+        let mut work = Vec::new();
+        route_rows(g, bodies, &mut rows, tick, |ids, ri, d| {
+            let bindings = rules[ri].nvars.saturating_mul(size_of::<u64>());
+            wave.try_grow(size_of::<Output>().saturating_add(bindings))?;
+            push_charged(&mut work, (ri, d, ids), &mut tasks)?;
+            visit(0)?;
+            if work.len() == 32 {
+                evaluate(&work)?;
+                work.clear();
+                wave.shrink(wave.bytes());
+            }
+            Ok(())
+        })?;
+        if !work.is_empty() {
+            evaluate(&work)?;
         }
     }
     visit(0)
@@ -3033,7 +3083,7 @@ pub(crate) fn insert_set_charged<T: Eq + std::hash::Hash>(
 }
 
 /// Reserve room in `map` for key `k` if absent, charging any table growth before it occurs.
-fn reserve_map_charged<K: Eq + std::hash::Hash, V>(
+pub(crate) fn reserve_map_charged<K: Eq + std::hash::Hash, V>(
     map: &mut FxHashMap<K, V>,
     k: &K,
     held: &mut Held,

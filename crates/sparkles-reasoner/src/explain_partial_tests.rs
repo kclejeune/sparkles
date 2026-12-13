@@ -1794,7 +1794,7 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
         .expect("unlimited proof-depth allocation");
     // The deadline can expire after this expansion and before the next settle.
     search
-        .keep_one(root, 0, vec![premise], Vec::new(), &mut Vec::new())
+        .keep_one(root, 0, &[premise], &[], &mut Vec::new())
         .ok()
         .expect("unlimited rule instance");
     let mut builder = Builder {
@@ -1860,30 +1860,28 @@ fn settlement_keeps_incidence_excludes_root_and_selects_late_shorter_proofs() {
         s.fact(fact(0)).ok().unwrap();
         let mut next = Vec::new();
         for i in 0..100 {
-            s.keep_one(i, i, vec![fact(i + 1)], vec![], &mut next)
+            s.keep_one(i, i, &[fact(i + 1)], &[], &mut next)
                 .ok()
                 .unwrap();
             s.settle().ok().unwrap();
             assert_eq!(s.settlement.open.len(), i as usize + 1);
             assert_eq!(s.depth[0], NONE);
         }
-        s.keep_one(100, 100, vec![], vec![], &mut next)
-            .ok()
-            .unwrap();
+        s.keep_one(100, 100, &[], &[], &mut next).ok().unwrap();
         s.settle().ok().unwrap();
         assert_eq!(s.depth[0], 101);
         let used = s.budget.used();
         s.settle().ok().unwrap();
         assert_eq!(s.budget.used(), used);
         assert_eq!(s.settlement.users.iter().map(Vec::len).sum::<usize>(), 100);
-        s.keep_one(0, 101, vec![fact(101)], vec![], &mut next)
+        s.keep_one(0, 101, &[fact(101)], &[], &mut next)
             .ok()
             .unwrap();
-        s.keep_one(101, 102, vec![fact(0)], vec![], &mut next)
+        s.keep_one(101, 102, &[fact(0)], &[], &mut next)
             .ok()
             .unwrap();
-        s.keep_one(1, 103, vec![], vec![], &mut next).ok().unwrap();
-        s.keep_one(1, 104, vec![], vec![], &mut next).ok().unwrap();
+        s.keep_one(1, 103, &[], &[], &mut next).ok().unwrap();
+        s.keep_one(1, 104, &[], &[], &mut next).ok().unwrap();
         s.minimum_depths().ok().unwrap();
         assert_eq!(s.depth[0], 2);
         assert_eq!(s.via[1], 103);
@@ -1897,9 +1895,7 @@ fn settlement_keeps_incidence_excludes_root_and_selects_late_shorter_proofs() {
 fn final_proof_ranking_honors_cancellation_after_the_scan_poll() {
     with_settlement_search(|mut s| {
         s.fact([10_000, 20_000, 30_000]).ok().unwrap();
-        s.keep_one(0, 0, vec![], vec![], &mut Vec::new())
-            .ok()
-            .unwrap();
+        s.keep_one(0, 0, &[], &[], &mut Vec::new()).ok().unwrap();
         s.minimum_depths().ok().unwrap();
         // The only root instance passes its scan poll before ranking needs
         // its first reservation. A fresh parent makes that point deterministic.
@@ -1941,4 +1937,118 @@ fn settlement_refuses_agenda_growth_before_allocation() {
     assert!(state.enqueue(1).is_err());
     assert_eq!(state.agenda.capacity(), 0);
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn proof_search_releases_fact_and_instance_charges_on_refusal_and_drop() {
+    for room in [
+        FACT_BYTES,
+        FACT_BYTES + 4 * (8 + size_of::<Vec<u32>>()) + INST_BYTES + 4,
+        4096,
+    ] {
+        with_settlement_search(|s| {
+            let budget = Budget::new(Some(room + 17));
+            let _baseline = Held::try_new_exact(&budget, 17).unwrap();
+            let before = budget.used();
+            let mut search = Search {
+                budget: &budget,
+                settlement: Settlement::new(&budget),
+                ..s
+            };
+            let result = search.fact([10, 11, 12]).and_then(|(root, _)| {
+                assert!(room > FACT_BYTES);
+                search.keep_one(root, 0, &[[10, 13, 12]], &[], &mut Vec::new())?;
+                search.settle()
+            });
+            if room == 4096 {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    matches!(result, Err(Stop::Error(ref e)) if BudgetFailure::from_anyhow(e).is_some())
+                );
+                assert_eq!(search.settlement.held.bytes(), room);
+            }
+            drop(search);
+            assert_eq!(budget.used(), before);
+        });
+    }
+}
+
+#[test]
+fn proof_premise_refusal_precedes_the_copy_and_releases_scratch() {
+    with_settlement_search(|s| {
+        let budget = Budget::new(Some(512));
+        let _baseline = Held::try_new_exact(&budget, 17).unwrap();
+        let before = budget.used();
+        let search = Search {
+            budget: &budget,
+            settlement: Settlement::new(&budget),
+            ..s
+        };
+        let mut held = Held::new(&budget);
+        let mut found = Vec::new();
+        search
+            .collect_instance(&[[1, 2, 3]], &[], &[1], &mut found, &mut held)
+            .ok()
+            .unwrap();
+        let wide = vec![[1, 2, 3]; 16_384];
+        let (result, peak) = crate::alloc_probe::peak_of(|| {
+            search.collect_instance(&[], &wide, &[], &mut found, &mut held)
+        });
+        assert!(
+            matches!(result, Err(Stop::Error(ref e)) if BudgetFailure::from_anyhow(e).is_some())
+        );
+        assert!(peak < std::mem::size_of_val(wide.as_slice()));
+        assert_eq!(found.len(), 1);
+        drop(found);
+        drop(held);
+        drop(search);
+        assert_eq!(budget.used(), before);
+    });
+}
+
+#[test]
+fn proof_polling_spans_short_supports_and_wide_depth_reductions() {
+    with_settlement_search(|mut s| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = ExplainOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        s.depth.push(0);
+        let search = Search { opts: &opts, ..s };
+        for _ in 0..31 {
+            assert_eq!(search.premise_depth(&[0]).ok(), Some(0));
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            search.premise_depth(&[0; 128]),
+            Err(Stop::Error(_))
+        ));
+        assert_eq!(search.settlement.steps.get(), 32);
+    });
+}
+
+#[test]
+fn ranking_distinguishes_wide_supports_with_shared_prefixes() {
+    with_settlement_search(|mut s| {
+        let fact = |i: u32| [10_000 + u64::from(i), 20_000, 30_000];
+        s.fact(fact(0)).ok().unwrap();
+        let mut next = Vec::new();
+        for i in 1..=10 {
+            s.fact(fact(i)).ok().unwrap();
+            s.keep_one(i, 1, &[], &[], &mut next).ok().unwrap();
+        }
+        let mut body: Vec<_> = (1..=9).map(fact).collect();
+        s.keep_one(0, 2, &body, &[], &mut next).ok().unwrap();
+        body.reverse();
+        s.keep_one(0, 2, &body, &[], &mut next).ok().unwrap();
+        body[0] = fact(10);
+        s.keep_one(0, 2, &body, &[], &mut next).ok().unwrap();
+        s.keep_one(0, 2, &body[1..], &[], &mut next).ok().unwrap();
+        s.minimum_depths().ok().unwrap();
+        let (mut ranked, _held) = s.tops(None).ok().unwrap();
+        ranked.sort_unstable();
+        assert_eq!(ranked, [10, 12, 13]);
+    });
 }

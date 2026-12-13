@@ -2,6 +2,7 @@
 
 use super::analysis::{self, AnalysisControl, AnalysisOptions, AnalysisProgram, hold};
 use super::diff::{check_complete, finding_json, finding_key};
+use super::memory::Memory;
 use crate::id::Id;
 use crate::store::Snapshot;
 use crate::{Dataset, Error, Result};
@@ -311,22 +312,47 @@ impl Search<'_> {
                 queue.push_back(child);
             }
             if known.insert(support.clone()) {
-                let facts = support
-                    .iter()
-                    .map(|&index| {
-                        let quad = self.snapshot.quad_to_terms(&self.quads[index]).unwrap();
-                        SupportFact {
-                            role: role(&quad),
-                            quad,
+                // A diagnostics-only probe does not decode the asserted facts.
+                // Admit each returned support under the same decoding share
+                // as a full analysis, including previously retained results.
+                let mut facts = Vec::new();
+                for &index in &support {
+                    self.control.check()?;
+                    let mut scratch =
+                        decoding_memory(self.dataset, self.control, self.options, self.bytes)?;
+                    let ids = &self.quads[index];
+                    let [s, p, o] =
+                        analysis::decode_fact(&self.snapshot, ids, self.control, &mut scratch)?;
+                    let graph = if ids[3] == Id::DEFAULT_GRAPH {
+                        GraphName::DefaultGraph
+                    } else {
+                        match super::memory::term(&self.snapshot, ids[3], &mut scratch, &mut || {
+                            self.control.check()
+                        })
+                        .map_err(analysis::share_error)?
+                        {
+                            Some(Term::NamedNode(n)) => GraphName::NamedNode(n),
+                            Some(Term::BlankNode(b)) => GraphName::BlankNode(b),
+                            _ => return Err(Error::Corrupt("invalid support graph".into())),
                         }
-                    })
-                    .collect::<Vec<_>>();
-                for fact in &facts {
+                    };
+                    let quad = Quad::new(
+                        oxrdf::NamedOrBlankNode::try_from(s)
+                            .map_err(|_| Error::Corrupt("invalid support subject".into()))?,
+                        NamedNode::try_from(p)
+                            .map_err(|_| Error::Corrupt("invalid support predicate".into()))?,
+                        o,
+                        graph,
+                    );
                     hold(
                         self.options.max_memory,
                         &mut self.bytes,
-                        256 + fact.quad.to_string().len() * 2,
+                        256 + quad.to_string().len() * 2,
                     )?;
+                    facts.push(SupportFact {
+                        role: role(&quad),
+                        quad,
+                    });
                 }
                 results.push(Justification { facts });
                 if results.len() >= max {
@@ -336,6 +362,20 @@ impl Search<'_> {
         }
         Ok((results, true))
     }
+}
+
+fn decoding_memory(
+    dataset: &Dataset,
+    control: &AnalysisControl,
+    options: &AnalysisOptions,
+    retained: usize,
+) -> Result<Memory> {
+    Ok(Memory::new(
+        control
+            .available(options, retained)?
+            .map(|bytes| (bytes / 8) as u64),
+        dataset.state().pool.as_ref().map(|pool| pool.work_parent()),
+    ))
 }
 
 fn role(quad: &Quad) -> &'static str {
@@ -445,12 +485,20 @@ fn finding_support(req: FindingSupportRequest<'_>, checks: &mut usize) -> Result
     for name in &target_blanks {
         hold(options.max_memory, &mut bytes, 128 + name.len() * 2)?;
     }
-    for quad in quads.iter().chain(&fixed) {
-        control.check()?;
-        let quad = view.quad_to_terms(quad).unwrap();
+    let quad_blanks = |quad: &[Id; 4]| -> Result<HashSet<String>> {
+        let mut scratch = decoding_memory(dataset, control, options, bytes)?;
+        let [subject, _, object] = analysis::decode_fact(&view, quad, control, &mut scratch)?;
         let mut names = HashSet::new();
-        blank_names(&quad.subject.into(), &mut names);
-        blank_names(&quad.object, &mut names);
+        blank_names(&subject, &mut names);
+        blank_names(&object, &mut names);
+        Ok(names)
+    };
+    for quad in quads.iter().chain(&fixed) {
+        if target_blanks.is_empty() {
+            break;
+        }
+        control.check()?;
+        let names = quad_blanks(quad)?;
         target_blanks.retain(|name| !names.contains(name));
     }
     let mut generated_blanks = HashSet::new();
@@ -460,10 +508,7 @@ fn finding_support(req: FindingSupportRequest<'_>, checks: &mut usize) -> Result
         view.for_each_quad(|quad| {
             control.check()?;
             if quad[3] == graph {
-                let quad = view.quad_to_terms(quad).unwrap();
-                let mut names = HashSet::new();
-                blank_names(&quad.subject.into(), &mut names);
-                blank_names(&quad.object, &mut names);
+                let names = quad_blanks(quad)?;
                 generated_blanks.extend(
                     names
                         .into_iter()

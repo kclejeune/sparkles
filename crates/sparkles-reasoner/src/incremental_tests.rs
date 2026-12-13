@@ -1748,6 +1748,7 @@ fn overdeleted_no_revival_drops_buffer_before_releasing_charge() {
     let plans = Plans::new(&mut c.graph, &rules).unwrap();
     let plans_held = Held::try_new(&lim.budget, plans.bytes).unwrap();
     prog.del = Some(Deletion {
+        bodies: BodyIndex::new(&rules, &plans, &lim).unwrap(),
         plans,
         _plans_held: plans_held,
         ops: None,
@@ -2571,4 +2572,34 @@ fn dispatch_admits_before_growth_polls_and_releases_on_failure() {
     .unwrap_err();
     assert_eq!(err.to_string(), "sink stopped");
     assert_eq!(lim.budget.used(), 0);
+}
+
+#[test]
+fn dispatch_polls_while_sorting_and_grouping_unmatched_rows() {
+    let mut graph = Graph::default();
+    let dead: Vec<Triple> = (0..128).map(|n| [10_000 + n, 20_000, 30_000]).collect();
+    graph.try_add_batch(dead.clone()).unwrap();
+    let lim = limits();
+    let plans = Plans::new(&mut graph, &[]).unwrap();
+    let bodies = BodyIndex::new(&[], &plans, &lim).unwrap();
+    let mut rows: Vec<_> = dead.iter().map(|t| graph.position(t).unwrap()).collect();
+    // The sorted fast path checks once at entry and twice per adjacent pair.
+    // Cancel first inside the sort, then inside the one long unmatched group.
+    for stop_at in [32, 1 + 2 * (rows.len() - 1) + 32] {
+        let calls = std::cell::Cell::new(0);
+        let err = route_rows(
+            &graph,
+            &bodies,
+            &mut rows,
+            || {
+                calls.set(calls.get() + 1);
+                anyhow::ensure!(calls.get() != stop_at, "cancelled");
+                Ok(())
+            },
+            |_, _, _| panic!("unmatched predicates must not schedule work"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cancelled");
+        assert_eq!(calls.get(), stop_at);
+    }
 }

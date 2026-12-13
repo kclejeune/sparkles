@@ -49,7 +49,7 @@ fn frontier_poll(limits: &Limits) -> impl Fn() -> anyhow::Result<()> {
     move || {
         let n = ticks.get().wrapping_add(1);
         ticks.set(n);
-        if n == 0 && limits.stopped() {
+        if n.is_multiple_of(32) && limits.stopped() {
             return Err(limits.stop_error());
         }
         Ok(())
@@ -412,6 +412,7 @@ fn collect_frontiers(
         let mut local_held = Held::new(&limits.budget);
         let mut local_out: Vec<FrontierTuple> = Vec::new();
         let mut matched_empty = false;
+        let poll = frontier_poll(limits);
 
         // Pre-admit reusable wide frontier probe buffer and bindings buffer before allocating.
         let probe_bytes = if empty_frontier { 0 } else { spilled_bytes };
@@ -433,6 +434,7 @@ fn collect_frontiers(
             }
             probe_key.clear();
             for &v in &cr.frontier {
+                poll()?;
                 probe_key.push(b[v]);
             }
             if local_seen.contains(&probe_key) {
@@ -523,7 +525,6 @@ fn collect_frontiers(
             }
             let set_bytes = table_bytes(local_seen.capacity(), size_of::<FrontierTuple>());
             local_out = Vec::with_capacity(n);
-            let poll = frontier_poll(limits);
             for row in local_seen.drain() {
                 if let Err(e) = poll() {
                     abort.store(true, Ordering::Relaxed);
@@ -690,7 +691,7 @@ fn cmp_bytes(
     b: &[u8],
     poll: &impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<CmpOrdering> {
-    for (x, y) in a.chunks(256).zip(b.chunks(256)) {
+    for (x, y) in a.iter().zip(b) {
         poll()?;
         let ord = x.cmp(y);
         if ord != CmpOrdering::Equal {
@@ -1246,7 +1247,7 @@ impl<'a> WitnessProbe<'a> {
             return true;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks & 0xFF == 0 {
+        if self.ticks.is_multiple_of(32) {
             if self.limits.stopped() {
                 self.stopped = true;
                 return true;
@@ -1305,6 +1306,13 @@ impl<'a> WitnessProbe<'a> {
         let _b_held = Held::try_new_exact(&self.limits.budget, b_bytes)?;
         let mut b: SmallVec<[u64; 16]> = smallvec::smallvec![0u64; self.cr.body.nvars];
         for (&v, &val) in self.cr.frontier.iter().zip(frontier.iter()) {
+            if self.poll_stop() {
+                return if self.peer_aborted {
+                    Ok(ProbeOutcome::PeerAborted)
+                } else {
+                    Err(self.limits.stop_error())
+                };
+            }
             b[v] = val;
         }
         for comp in &self.cr.witness_components {
@@ -2167,13 +2175,16 @@ fn emit_and_merge(
     let keyed_nulls = semi_oblivious || terms.has_analysis();
     let has_list_head = cr.heads.iter().any(|h| matches!(h, ChaseHead::Action(..)));
 
-    for (fi, f) in frontiers.iter().enumerate() {
-        if (fi & 0xFF) == 0 && limits.stopped() {
+    let tick = frontier_poll(limits);
+    let poll = |memo: &Memo| {
+        tick().inspect_err(|_| {
             if let Some(base) = g.base() {
-                base.add_scans(list_memo.scans);
+                base.add_scans(memo.scans);
             }
-            return Err(limits.stop_error());
-        }
+        })
+    };
+    for f in frontiers {
+        poll(&list_memo)?;
         // In semi-oblivious mode, a `(rule_id, frontier_tuple)` that already fired in an
         // earlier round already emitted all of its head atoms using its deterministic nulls,
         // unless the rule has a list-mapping head action whose RDF list may have gained new
@@ -2189,9 +2200,11 @@ fn emit_and_merge(
             continue;
         }
         for (&v, &x) in cr.frontier.iter().zip(f.iter()) {
+            poll(&list_memo)?;
             b[v] = x;
         }
         for (ei, &ev) in cr.exists.iter().enumerate() {
+            poll(&list_memo)?;
             let null_id = if keyed_nulls {
                 terms.try_chase_null(cr.rule_id, ei, f).map_err(memory)?
             } else {
@@ -2200,6 +2213,7 @@ fn emit_and_merge(
             b[ev] = null_id;
         }
         for head in &cr.heads {
+            poll(&list_memo)?;
             match head {
                 ChaseHead::Triple([s, p, o]) => {
                     let t = [val(*s, &b), val(*p, &b), val(*o, &b)];
@@ -2262,7 +2276,11 @@ fn emit_and_merge(
                     };
                     let _cols_held =
                         Held::try_new_exact(&limits.budget, cols_bytes).map_err(memory)?;
-                    let cols: SmallVec<[u64; 8]> = tail.iter().map(|&s| val(s, &b)).collect();
+                    let mut cols = SmallVec::<[u64; 8]>::with_capacity(tail.len());
+                    for &s in tail {
+                        poll(&list_memo)?;
+                        cols.push(val(s, &b));
+                    }
                     let h = terms.try_tail(*key, &cols).map_err(memory)?;
                     push_triple(
                         [val(*a0, &b), *key, h],
@@ -2308,6 +2326,7 @@ fn emit_and_merge(
                     };
                     if let Some(members) = members {
                         for m in members {
+                            poll(&list_memo)?;
                             let t = match action {
                                 HeadAction::ListMapAsSubject => [m, vals[1], vals[2]],
                                 HeadAction::ListMapAsObject => [vals[0], vals[1], m],
@@ -2779,7 +2798,7 @@ mod tests {
             tick()
         });
         assert!(result.unwrap_err().to_string().contains("cancelled"));
-        assert_eq!(calls.get(), 512);
+        assert!((300..=332).contains(&calls.get()));
         assert_eq!(budget.used(), 0);
     }
 
@@ -2814,7 +2833,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("cancelled"));
-        assert_eq!(calls.get(), 256);
+        assert!((100..=132).contains(&calls.get()));
         assert!(budget.peak() > 0);
         assert_eq!(budget.used(), 0);
 
@@ -3078,7 +3097,7 @@ mod tests {
         let base = Arc::new(Base::new(snap, &[def]).unwrap());
         let mut g = Graph::with_base_in(base, &setup_budget).unwrap();
         // Give every seed 300 derived `ex:link` rows (none matching `ex:tag ex:want`) so
-        // every frontier's witness probe crosses the 256-tick `poll_stop` threshold while
+        // every frontier's witness probe crosses the 32-tick `poll_stop` threshold while
         // scanning candidates.
         let mut derived_rows = Vec::with_capacity(seeds.len() * 300);
         for &s in &seeds {
