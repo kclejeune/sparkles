@@ -692,7 +692,7 @@ pub(super) struct NumWriter {
     /// a non-literal key was pushed: every later key is one too
     done: bool,
     /// too many numbers for the rank's `u32`: no column is written
-    failed: bool,
+    rank_overflow: bool,
 }
 
 impl NumWriter {
@@ -723,14 +723,14 @@ impl NumWriter {
             open: None,
             last: 0,
             done: false,
-            failed: false,
+            rank_overflow: false,
         })
     }
 
     /// The next key of the vocabulary.
     #[inline]
     pub(super) fn push(&mut self, key: &[u8]) -> Result<()> {
-        if self.done {
+        if self.done || self.rank_overflow {
             return Ok(());
         }
         if key.first() != Some(&b'"') {
@@ -751,6 +751,9 @@ impl NumWriter {
             Some(_) if id - self.last - 1 <= GAP => {
                 for _ in self.last + 1..id {
                     self.put(NOT_NUMERIC, 0)?;
+                    if self.rank_overflow {
+                        return Ok(());
+                    }
                 }
             }
             open => {
@@ -767,10 +770,14 @@ impl NumWriter {
     /// The kind at the next position.
     fn put(&mut self, kind: u8, bits: u64) -> Result<()> {
         if self.pos.is_multiple_of(RANK_IDS) {
-            match u32::try_from(self.count) {
-                Ok(r) => self.rank.push(r),
-                Err(_) => self.failed = true,
-            }
+            let Ok(rank) = u32::try_from(self.count) else {
+                // This optional column cannot represent the next rank. Stop
+                // writing both streams and keep the original lexical keys.
+                self.rank_overflow = true;
+                tracing::warn!("numeric rank exceeds u32, falling back to vocabulary keys");
+                return Ok(());
+            };
+            self.rank.push(rank);
         }
         self.word |= (kind as u64) << ((self.pos % 16) * 4);
         if kind & 8 != 0 {
@@ -791,7 +798,7 @@ impl NumWriter {
         let tmp = dir.join(format!("{FILE}.tmp"));
         let values_tmp = dir.join(format!("{FILE}.values.tmp"));
         let result = (|| -> Result<bool> {
-            if self.failed || self.count == 0 {
+            if self.rank_overflow || self.count == 0 {
                 return Ok(false);
             }
             if let Some((lo, base)) = self.open {
@@ -844,6 +851,12 @@ impl NumWriter {
             }
             Ok(false) => {
                 let _ = std::fs::remove_file(&tmp);
+                // A rebuilt vocabulary can have the same size as a stale column.
+                match std::fs::remove_file(dir.join(FILE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
                 Ok(0)
             }
             Err(e) => {
@@ -860,6 +873,41 @@ pub(crate) mod tests {
     use crate::id::{inline_id, term_key};
     use crate::vocab::{Vocab, VocabWriter};
     use oxrdf::{Literal, NamedNode, Term};
+
+    #[test]
+    fn overflowing_rank_discards_the_column_and_preserves_exact_lexical_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = VocabWriter::create(dir.path()).unwrap();
+        let keys = ["01.00", "1.0", "123456789012345678901234567890.123456789"].map(|lexical| {
+            term_key(&Literal::new_typed_literal(lexical, oxrdf::vocab::xsd::DECIMAL).into())
+        });
+        writer.num.count = u64::from(u32::MAX);
+        writer.push(&keys[0]).unwrap();
+        assert_eq!(writer.num.rank, [u32::MAX]);
+        writer.num.pos = RANK_IDS;
+        writer.push(&keys[1]).unwrap();
+        assert!(writer.num.rank_overflow);
+        let count = writer.num.count;
+        writer.push(&keys[2]).unwrap();
+        assert_eq!(writer.num.count, count);
+        std::fs::write(dir.path().join(FILE), b"stale").unwrap();
+        writer.finish().unwrap();
+        for name in [
+            FILE.to_owned(),
+            format!("{FILE}.tmp"),
+            format!("{FILE}.values.tmp"),
+        ] {
+            assert!(!dir.path().join(name).exists());
+        }
+        let vocab = Vocab::open(dir.path()).unwrap();
+        assert!(vocab.numeric().is_none());
+        for (id, key) in keys.iter().enumerate() {
+            assert_eq!(vocab.find(key), Ok(id as u64));
+            let stored = vocab.get(id as u64).unwrap();
+            assert_eq!(&stored, key);
+            assert!(same(&Value::from_key(&stored), &Value::from_key(key)));
+        }
+    }
 
     #[cfg(unix)]
     const PROFILE_NUMBERS: u64 = 32781;

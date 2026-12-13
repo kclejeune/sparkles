@@ -152,10 +152,29 @@ impl Sparse {
         &self.keys[self.starts[g] as usize..end]
     }
 
-    /// The index file's bytes for `entries` of (data offset, first key).
-    fn encode(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(24 + entries.iter().map(|e| 12 + e.1.len()).sum::<usize>());
+    // The wire length and the reader's offsets into the concatenated keys
+    // are both u32. Check each before copying a key, including the final one.
+    fn key_end(start: u32, len: usize) -> Result<u32> {
+        let len = u32::try_from(len)
+            .map_err(|_| crate::Error::invalid("sparse vocabulary key exceeds u32 length"))?;
+        start
+            .checked_add(len)
+            .ok_or_else(|| crate::Error::invalid("sparse vocabulary key offset exceeds u32"))
+    }
+
+    /// The index file's bytes for entries of (data offset, first key).
+    fn encode(entries: &[(u64, Vec<u8>)]) -> Result<Vec<u8>> {
+        let keys = entries
+            .iter()
+            .try_fold(0u32, |start, (_, key)| Self::key_end(start, key.len()))?;
+        let capacity = entries
+            .len()
+            .checked_mul(12)
+            .and_then(|n| n.checked_add(24))
+            .and_then(|n| n.checked_add(keys as usize))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| crate::Error::invalid("sparse vocabulary index too large"))?;
+        let mut out = Vec::with_capacity(capacity);
         out.extend_from_slice(IDX_MAGIC);
         out.extend_from_slice(&(IDX_BLOCKS as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -165,7 +184,7 @@ impl Sparse {
             out.extend_from_slice(&(key.len() as u32).to_le_bytes());
             out.extend_from_slice(key);
         }
-        out
+        Ok(out)
     }
 
     /// Read `vocab.idx` for a vocabulary of `blocks` front-coded blocks and `data_len`
@@ -2857,6 +2876,7 @@ pub struct VocabWriter {
     /// the entries of the sparse index: the data offset and first key of every
     /// [`IDX_BLOCKS`]-th block
     sparse: Vec<(u64, Vec<u8>)>,
+    sparse_key_bytes: u32,
     /// the numeric column, built along
     num: numeric::NumWriter,
     dir: std::path::PathBuf,
@@ -2931,6 +2951,7 @@ impl VocabWriter {
             prev: Vec::new(),
             buf: Vec::with_capacity(256),
             sparse: Vec::new(),
+            sparse_key_bytes: 0,
             num: numeric::NumWriter::create(dir)?,
             dir: dir.to_path_buf(),
             fsst: None,
@@ -2941,6 +2962,9 @@ impl VocabWriter {
     /// Returns the assigned id.
     pub fn push(&mut self, key: &[u8]) -> Result<u64> {
         debug_assert!(self.count == 0 || key > self.prev.as_slice());
+        if self.count.is_multiple_of((FC_BLOCK * IDX_BLOCKS) as u64) {
+            self.sparse_key_bytes = Sparse::key_end(self.sparse_key_bytes, key.len())?;
+        }
         if self.fsst.is_some() {
             return self.push_fsst(key);
         }
@@ -2990,9 +3014,13 @@ impl VocabWriter {
         }
         let shared32 = u32::try_from(shared)
             .map_err(|_| crate::error::Error::invalid("a vocabulary key is over 4 GiB"))?;
+        let end = f
+            .bytes
+            .len()
+            .checked_add(key.len() - shared)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| crate::error::Error::invalid("a vocabulary batch is over 4 GiB"))?;
         f.bytes.extend_from_slice(&key[shared..]);
-        let end = u32::try_from(f.bytes.len())
-            .map_err(|_| crate::error::Error::invalid("a vocabulary batch is over 4 GiB"))?;
         f.ents.push((shared32, end));
         f.peak_bytes = f.peak_bytes.max(f.bytes.len());
         let full = f.ents.len() == FSST_BATCH
@@ -3099,8 +3127,9 @@ impl VocabWriter {
 
 /// Write `vocab.idx` with the given entries (see [`Sparse`]).
 fn write_sparse_index(dir: &Path, entries: &[(u64, Vec<u8>)]) -> Result<()> {
+    let wire = Sparse::encode(entries)?;
     let mut f = File::create(dir.join("vocab.idx"))?;
-    f.write_all(&Sparse::encode(entries))?;
+    f.write_all(&wire)?;
     f.sync_all()?;
     Ok(())
 }
@@ -3229,13 +3258,6 @@ fn write_numeric_column(dir: &Path, v: &Vocab) -> Result<u64> {
         return Err(e);
     }
     let n = w.finish(dir, v.len())?;
-    if n == 0 {
-        match std::fs::remove_file(dir.join(numeric::FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
     crate::store::sync_dir(dir)?;
     Ok(n)
 }
@@ -4883,7 +4905,7 @@ mod tests {
         *first.last_mut().unwrap() = b'b';
         let mut second = first.clone();
         *second.last_mut().unwrap() = b'c';
-        let wire = Sparse::encode(&[(0, first), (8, second)]);
+        let wire = Sparse::encode(&[(0, first), (8, second)]).unwrap();
         for stage in ["sparse copy", "sparse compare"] {
             let cancel = Arc::new(AtomicBool::new(false));
             let options = HistoryOptions {
@@ -6075,6 +6097,29 @@ mod tests {
         std::fs::remove_file(d.path().join(fsst::FILE)).unwrap();
         let e = Vocab::open_codec(d.path(), true).err().unwrap().to_string();
         assert!(e.contains("vocab.fsst") && e.contains("missing"), "{e}");
+    }
+
+    #[test]
+    fn sparse_key_limits_apply_before_either_writer_copies_the_key() {
+        assert_eq!(Sparse::key_end(1, u32::MAX as usize - 1).unwrap(), u32::MAX);
+        assert!(Sparse::key_end(1, u32::MAX as usize).is_err());
+        #[cfg(target_pointer_width = "64")]
+        assert!(Sparse::key_end(0, u32::MAX as usize + 1).is_err());
+        for fsst in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut writer = if fsst {
+                VocabWriter::create_fsst(dir.path(), fsst::Encoder::train([&[], &[]])).unwrap()
+            } else {
+                VocabWriter::create(dir.path()).unwrap()
+            };
+            writer.sparse_key_bytes = u32::MAX - 1;
+            assert!(writer.push(b"<urn:a").is_err());
+            assert!(writer.is_empty());
+            assert!(writer.sparse.is_empty());
+            assert!(writer.prev.is_empty());
+            assert!(writer.offsets.buffer().is_empty());
+            assert!(!dir.path().join("vocab.idx").exists());
+        }
     }
 
     /// A vocabulary of `n` keys spread over several sparse-index groups, in `dir`.
