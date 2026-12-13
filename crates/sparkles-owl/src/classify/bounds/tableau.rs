@@ -11532,19 +11532,27 @@ fn filter_candidates(
     mut keep: impl FnMut(u32) -> bool,
     s: &Scratch<'_>,
 ) -> Result<bool, Error> {
+    Ok(ScanStop::finish(retain_scanned(open, start, |&d| Ok(keep(d)), s))?.is_some())
+}
+
+// Stop immediately on refusal, even for a wide row. Callers discard a
+// partially compacted vector if the scan does not finish.
+fn retain_scanned<T: Copy>(
+    entries: &mut Vec<T>,
+    start: usize,
+    mut keep: impl FnMut(&T) -> Result<bool, ScanStop>,
+    s: &Scratch<'_>,
+) -> Result<(), ScanStop> {
     let mut write = start;
-    for read in start..open.len() {
-        if !s.spend_with_poll_interval(1, 32)? {
-            return Ok(false);
-        }
-        let d = open[read];
-        if keep(d) {
-            open[write] = d;
+    for read in start..entries.len() {
+        s.scan_step()?;
+        if keep(&entries[read])? {
+            entries[write] = entries[read];
             write += 1;
         }
     }
-    open.truncate(write);
-    Ok(true)
+    entries.truncate(write);
+    Ok(())
 }
 
 fn rows_of(
@@ -11982,20 +11990,32 @@ fn full_of(
         open.clear();
         if let Some(extras) = extra_slice {
             for (d, &dn) in node_of.iter().enumerate() {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 let d = d as u32;
                 if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
                 {
                     open.push(d);
                 }
             }
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(Some(("cache extras", s.work.get())));
             for label in &cache_guard.cache.labels {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
-                    open.retain(|d| label.binary_search(d).is_ok());
+                    if !filter_candidates(&mut open, 0, |d| label.binary_search(&d).is_ok(), s)? {
+                        return Ok(None);
+                    }
                     if open.is_empty() {
                         break;
                     }
                 }
             }
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(None);
             if open.is_empty() {
                 continue;
             }
@@ -12026,21 +12046,35 @@ fn full_of(
             }
         } else {
             let mut seen_sat = false;
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(Some(("cache seed", s.work.get())));
             for label in &cache_guard.cache.labels {
+                if !s.spend_with_poll_interval(1, 32)? {
+                    return Ok(None);
+                }
                 if me.is_none_or(|a| label.binary_search(&a).is_ok()) {
                     if !seen_sat {
                         seen_sat = true;
-                        open.extend(
-                            label
-                                .iter()
-                                .copied()
-                                .filter(|&d| Some(d) != me && !known(d)),
-                        );
-                    } else {
-                        open.retain(|d| label.binary_search(d).is_ok());
+                        for &d in label.iter() {
+                            if !s.spend_with_poll_interval(1, 32)? {
+                                return Ok(None);
+                            }
+                            if Some(d) != me && !known(d) {
+                                open.push(d);
+                            }
+                        }
+                    } else if !filter_candidates(
+                        &mut open,
+                        0,
+                        |d| label.binary_search(&d).is_ok(),
+                        s,
+                    )? {
+                        return Ok(None);
                     }
                 }
             }
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(None);
             if !seen_sat {
                 let Some(sat) = run_test(
                     kb,
@@ -12165,7 +12199,7 @@ fn prune_pure_polarity<'a>(
     queries: &BatchQueries<'_>,
     low: &Taxonomy,
     s: &Scratch<'_>,
-) -> Result<Option<PrunedModule<'a>>, Error> {
+) -> Result<Option<PrunedModule<'a>>, ScanStop> {
     fn is_builtin(iri: &str) -> bool {
         matches!(iri, crate::vocab::OWL_THING | crate::vocab::OWL_NOTHING)
     }
@@ -12178,7 +12212,8 @@ fn prune_pure_polarity<'a>(
         pos_c: &mut FxHashMap<&'b str, usize>,
         neg_c: &mut FxHashMap<&'b str, usize>,
         s: &Scratch<'_>,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, ScanStop> {
+        s.scan_step()?;
         let Some(next) = left.checked_sub(1) else {
             return Ok(false);
         };
@@ -12249,25 +12284,32 @@ fn prune_pure_polarity<'a>(
         pos_c: &FxHashMap<&str, usize>,
         pinned: &FxHashSet<&str>,
         left: &mut usize,
-    ) -> bool {
+        s: &Scratch<'_>,
+    ) -> Result<bool, ScanStop> {
+        s.scan_step()?;
         let Some(next) = left.checked_sub(1) else {
-            return false;
+            return Ok(false);
         };
         *left = next;
-        match l {
+        Ok(match l {
             C::Class(k) => {
                 let iri = k.as_str();
                 !is_builtin(iri)
                     && !pinned.contains(iri)
                     && pos_c.get(iri).copied().unwrap_or(0) == 0
             }
-            C::ObjectIntersectionOf(cs) => cs.iter().any(|c| lhs_empty(c, pos_c, pinned, left)),
-            C::ObjectSomeValuesFrom(_, f) => lhs_empty(f, pos_c, pinned, left),
-            C::ObjectMinCardinality(n, _, Some(f)) if *n >= 1 => lhs_empty(f, pos_c, pinned, left),
+            C::ObjectIntersectionOf(cs) => {
+                s.scan_any(cs, |c| lhs_empty(c, pos_c, pinned, left, s))?
+            }
+            C::ObjectSomeValuesFrom(_, f) => lhs_empty(f, pos_c, pinned, left, s)?,
+            C::ObjectMinCardinality(n, _, Some(f)) if *n >= 1 => {
+                lhs_empty(f, pos_c, pinned, left, s)?
+            }
             _ => false,
-        }
+        })
     }
 
+    #[derive(Clone, Copy)]
     enum Item<'a> {
         Orig(&'a K),
         /// Non-cyclic binary `EquivalentClasses(Class(a), e)`.
@@ -12277,11 +12319,13 @@ fn prune_pure_polarity<'a>(
     }
 
     let prune_mark = s.meter.mark();
-    let res = (|| -> Result<Option<PrunedModule<'a>>, Error> {
+    let res = (|| -> Result<Option<PrunedModule<'a>>, ScanStop> {
         let mut pinned: FxHashSet<&str> = FxHashSet::default();
-        let mut pin_node = |n: u32| -> Result<(), Error> {
+        let mut pin_node = |n: u32| -> Result<(), ScanStop> {
+            s.scan_step()?;
             if let Some(node) = low.nodes().get(n as usize) {
                 for c in &node.classes {
+                    s.scan_step()?;
                     s.hash_set_insert(&mut pinned, c.as_str())?;
                 }
             }
@@ -12293,13 +12337,18 @@ fn prune_pure_polarity<'a>(
         for &d in queries.top_candidates {
             pin_node(d)?;
         }
+        #[cfg(test)]
+        tests::SCAN_PHASE.set(Some(("pin pairs", s.work.get())));
         for (x, ds) in queries.class_pairs {
             pin_node(*x)?;
             for &d in ds {
                 pin_node(d)?;
             }
         }
+        #[cfg(test)]
+        tests::SCAN_PHASE.set(None);
         for (_, ds) in queries.ind_pairs {
+            s.scan_step()?;
             for &d in ds {
                 pin_node(d)?;
             }
@@ -12348,13 +12397,11 @@ fn prune_pure_polarity<'a>(
         let count_all = |items: &[Item<'a>],
                          pos_c: &mut FxHashMap<&'a str, usize>,
                          neg_c: &mut FxHashMap<&'a str, usize>|
-         -> Result<bool, Error> {
+         -> Result<bool, ScanStop> {
             pos_c.clear();
             neg_c.clear();
-            for (idx, item) in items.iter().enumerate() {
-                if idx.is_multiple_of(32) {
-                    poll(s.limits)?;
-                }
+            for item in items {
+                s.scan_step()?;
                 let mut left = EXPR_NODES;
                 let ok = match item {
                     Item::Def(k, e, _) => {
@@ -12578,27 +12625,36 @@ fn prune_pure_polarity<'a>(
                 return Ok(None);
             }
             let before = active.len();
-            active.retain(|item| {
-                let head = match item {
-                    Item::Sub(_, C::Class(a)) => Some(a.as_str()),
-                    Item::Orig(
-                        K::SubClassOf(_, C::Class(a))
-                        | K::ObjectPropertyDomain(_, C::Class(a))
-                        | K::ObjectPropertyRange(_, C::Class(a))
-                        | K::DataPropertyDomain(_, C::Class(a))
-                        | K::ClassAssertion(C::Class(a), _),
-                    ) => Some(a.as_str()),
-                    _ => None,
-                };
-                if let Some(a) = head
-                    && !is_builtin(a)
-                    && !pinned.contains(a)
-                    && neg_c.get(a).copied().unwrap_or(0) == 0
-                {
-                    return false;
-                }
-                true
-            });
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(Some(("heads", s.work.get())));
+            retain_scanned(
+                &mut active,
+                0,
+                |item| {
+                    let head = match item {
+                        Item::Sub(_, C::Class(a)) => Some(a.as_str()),
+                        Item::Orig(
+                            K::SubClassOf(_, C::Class(a))
+                            | K::ObjectPropertyDomain(_, C::Class(a))
+                            | K::ObjectPropertyRange(_, C::Class(a))
+                            | K::DataPropertyDomain(_, C::Class(a))
+                            | K::ClassAssertion(C::Class(a), _),
+                        ) => Some(a.as_str()),
+                        _ => None,
+                    };
+                    if let Some(a) = head
+                        && !is_builtin(a)
+                        && !pinned.contains(a)
+                        && neg_c.get(a).copied().unwrap_or(0) == 0
+                    {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+                s,
+            )?;
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(None);
             if active.len() < before {
                 round_changed = true;
             }
@@ -12607,17 +12663,28 @@ fn prune_pure_polarity<'a>(
                 return Ok(None);
             }
             let before = active.len();
-            active.retain(|item| {
-                let mut left = EXPR_NODES;
-                match item {
-                    Item::Sub(l, _) => !lhs_empty(l, &pos_c, &pinned, &mut left),
-                    Item::Orig(K::SubClassOf(l, _)) => !lhs_empty(l, &pos_c, &pinned, &mut left),
-                    Item::Orig(K::DisjointClasses(cs)) if cs.len() == 2 => {
-                        !cs.iter().any(|c| lhs_empty(c, &pos_c, &pinned, &mut left))
-                    }
-                    _ => true,
-                }
-            });
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(Some(("bodies", s.work.get())));
+            retain_scanned(
+                &mut active,
+                0,
+                |item| {
+                    let mut left = EXPR_NODES;
+                    Ok(match item {
+                        Item::Sub(l, _) => !lhs_empty(l, &pos_c, &pinned, &mut left, s)?,
+                        Item::Orig(K::SubClassOf(l, _)) => {
+                            !lhs_empty(l, &pos_c, &pinned, &mut left, s)?
+                        }
+                        Item::Orig(K::DisjointClasses(cs)) if cs.len() == 2 => {
+                            !s.scan_any(cs, |c| lhs_empty(c, &pos_c, &pinned, &mut left, s))?
+                        }
+                        _ => true,
+                    })
+                },
+                s,
+            )?;
+            #[cfg(test)]
+            tests::SCAN_PHASE.set(None);
             if active.len() < before {
                 round_changed = true;
             }
@@ -12628,10 +12695,8 @@ fn prune_pure_polarity<'a>(
             let mut next_active: Vec<Item<'a>> = Vec::new();
             s.reserve(&mut next_active, active.len())?;
             let old_active_bytes = vec_bytes(&active);
-            for (idx, item) in active.into_iter().enumerate() {
-                if idx.is_multiple_of(32) {
-                    poll(s.limits)?;
-                }
+            for item in active {
+                s.scan_step()?;
                 match item {
                     Item::Def(k, e, orig) => {
                         let iri = k.as_str();
@@ -12804,11 +12869,11 @@ pub(super) fn settle_batch<'m>(
             debug_assert_eq!(s.meter.mark(), mark);
             return Ok(None);
         }
-        let found = ScanStop::finish(batch_of(&mut kb, queries, low, rows, individuals, work, s))
-            .map(Option::flatten);
+        let found = batch_of(&mut kb, queries, low, rows, individuals, work, s);
         kb.mem.free(s);
         found
     })();
+    let found = ScanStop::finish(found).map(Option::flatten);
     let kept = match &found {
         Ok(Some(res)) => vec_bytes(&res.proved.axioms)
             .saturating_add(res.proved.heap)

@@ -2067,7 +2067,7 @@ fn prune_pure_polarity_memory_refusal_leaks_zero_bytes() {
             work: Cell::new(0),
         };
         match prune_pure_polarity(&rows, &bq, &low, &s) {
-            Err(Error::Memory { .. }) => {
+            Err(ScanStop::Caller(Error::Memory { .. })) => {
                 refused += 1;
                 assert_eq!(
                     meter.live(),
@@ -2429,7 +2429,7 @@ fn prune_pure_polarity_precharges_large_object_one_of_before_cloning() {
         };
         let res = prune_pure_polarity(&rows, &bq, &low, &s);
         assert!(
-            matches!(res, Err(Error::Memory { .. })),
+            matches!(res, Err(ScanStop::Caller(Error::Memory { .. }))),
             "expected memory refusal at cap {cap}, got {res:?}"
         );
         assert_eq!(
@@ -2671,4 +2671,88 @@ fn batch_transfers_only_the_live_proof_heap() {
         }
         assert_eq!(s.meter.live(), vec_bytes(&proofs) + heap(&proofs));
     });
+}
+
+thread_local! {
+    pub(super) static SCAN_PHASE: Cell<Option<(&'static str, usize)>> = const { Cell::new(None) };
+}
+
+// Find the phase's entry charge on the cancellation run, then leave exactly
+// 32 steps for it. Both stops must occur inside the scan and unwind its scratch.
+fn check_scan_stops(phase: &'static str, run: impl Fn(&Scratch<'_>) -> Result<bool, Error>) {
+    let meter = Meter::new(None);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            SCAN_PHASE.get().is_some_and(|(p, _)| p == phase)
+        })),
+        ..Limits::default()
+    };
+    SCAN_PHASE.set(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    assert!(matches!(run(&s), Err(Error::Cancelled)), "{phase}");
+    let (at, before) = SCAN_PHASE.take().unwrap();
+    assert_eq!(at, phase);
+    assert!((1..=32).contains(&(s.work.get() - before)), "{phase}");
+    assert_eq!(meter.live(), 0);
+    let s = Scratch {
+        limits: &Limits::default(),
+        work: Cell::new(ROW_WORK - before - 32),
+        ..s
+    };
+    assert!(!run(&s).unwrap(), "{phase}");
+    assert_eq!(SCAN_PHASE.take(), Some((phase, ROW_WORK - 32)));
+    assert_eq!(s.work.get(), ROW_WORK + 1);
+    assert_eq!(meter.live(), 0);
+}
+
+#[test]
+fn full_cached_label_scans_charge_and_poll() {
+    let (low, closed, nodes) = batch_test_taxonomy();
+    // Every model label contains C0 and a different second class. The upper
+    // candidate survives all intersections, so both scans reach 64 labels.
+    let body = (1..=64)
+        .map(|i| format!("ClassAssertion(:C0 :a{i}) ClassAssertion(:C{i} :a{i}) "))
+        .collect::<String>();
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut extras = vec![None; low.nodes().len()];
+    extras[closed.top as usize] = Some(vec![nodes[0]]);
+    for (phase, cap) in [
+        ("cache extras", Some(extras.as_slice())),
+        ("cache seed", None),
+    ] {
+        check_scan_stops(phase, |s| {
+            Ok(settle_full(&rows, &low, &closed, &[], &[], cap, None, s)?.is_some())
+        });
+    }
+}
+
+#[test]
+fn nonempty_polarity_scans_charge_and_poll() {
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let pairs = [(nodes[0], nodes[1..].to_vec())];
+    let queries = BatchQueries {
+        top_candidates: &[],
+        class_pairs: &pairs,
+        unsat_nodes: &[],
+        ind_pairs: &[],
+        is_bottom_module: false,
+    };
+    // Pin all the names so both fixed-point passes see the full module.
+    let body = (1..=64)
+        .map(|i| format!("SubClassOf(:C{i} :C0) "))
+        .collect::<String>();
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    assert_eq!(rows.len(), 64);
+    for phase in ["pin pairs", "heads", "bodies"] {
+        check_scan_stops(phase, |s| {
+            let mut work = BATCH_WORK;
+            Ok(settle_batch(&rows, &queries, &low, &closed, &[], &mut work, s)?.is_some())
+        });
+    }
 }
