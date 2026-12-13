@@ -1659,9 +1659,23 @@ the other queries. The same thresholds apply throughout.
 | `star-lookup` | 5.68 | — |
 | `values-star` | 1.81 | — |
 
-Item 328 covers remaining execution and HTTP
-increases across all 30 queries in the Atlas verification of the commit
-introducing the path and join changes against `516bb774`.
+The comparison of `516bb774` and `8e7ea9c5` on Atlas returned the same
+answers on all 30 queries. No execution median rose by 10%. The following
+increases met the same thresholds in the four initial rounds.
+
+| Query | Execution increase in µs | HTTP increase in µs |
+|---|---:|---:|
+| `employee-docs` | 1.122 | — |
+| `optional-chain` | 53.01 | 148.5 |
+| `optional-count` | 2.211 | — |
+| `order-by-full` | — | 1511.5 |
+| `star-join` | 28.646 | 68.5 |
+| `star-lookup` | 1.68 | — |
+| `subquery-agg` | 1.065 | — |
+| `two-hop-count` | 5.909 | 16.5 |
+
+Item 328 also covers the Atlas verification of the batch containing the
+reasoning format and declaration fixes against `516bb774`.
 
 Before the next batch that changes query execution, repeat the comparison in
 both orders on a quiet Intel host. Bisect persistent execution costs with the same data and query plans.
