@@ -12843,13 +12843,13 @@ impl Saturation {
                 }
             }
         }
-        // A bare declaration supplies a name for realization without rooting Tier D.
-        // If the rooted rules are disabled, individuals only in axioms outside EL
-        // cannot decide the tier either. The normalizer still interns a nominal for
-        // every actual use it takes, including member assertions split into EL.
+        // Keep declarations as names when individuals occur only outside EL.
+        // The rooted rules detect individuals in the candidates themselves. If
+        // they give the axioms to Horn, both runs must start with the same EL
+        // interner. Each normalizer interns the nominals it uses, including
+        // member assertions split into EL.
         let mut names_only = declared && !outside.is_empty() && !limits.el_only;
         if names_only {
-            let allow_rooted = limits.rooted() && !self.no_rooted;
             let mut tick = dt_probe_tick(limits);
             for (i, &k) in axioms.iter().enumerate() {
                 tick()?;
@@ -12857,8 +12857,7 @@ impl Saturation {
                     continue;
                 }
                 if matches!(k, AxiomKind::HasKey(..) | AxiomKind::DlSafeRule(_))
-                    || ((allow_rooted || !is_outside[i])
-                        && index::holds_individual_poll(k, &mut tick)?)
+                    || (!is_outside[i] && index::holds_individual_poll(k, &mut tick)?)
                 {
                     names_only = false;
                     break;

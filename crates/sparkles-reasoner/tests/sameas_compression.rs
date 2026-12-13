@@ -951,14 +951,18 @@ fn tight_memory_budget_charges_overlap_rematerialization_and_equality_batch() {
     //    stays within the first write's peak, and a cap between inference-only peak and
     //    unbounded in-memory staging either succeeds within `tight_cap` by spilling bounded
     //    sorted runs or refuses cleanly with `MemoryLimitExceeded` (never exceeding `tight_cap`).
+    // A 192-member chain yields at least 191² derived sameAs pairs. Growing the
+    // spooler past 32,768 quads charges over 2 MiB for the old and new buffers
+    // together, so write staging dominates variable parallel inference scratch.
     let mut ttl = String::from("ex:n0 ex:p ex:v .\n");
-    for i in 0..89 {
+    for i in 0..191 {
         ttl += &format!("ex:n{i} owl:sameAs ex:n{} .\n", i + 1);
     }
     let s = store(&ttl);
     let inf = infer_compressed(s.snapshot(), &Profile::OwlRl, &opts_compressed()).unwrap();
     let r1 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
     let r2 = materialize(&s, &Profile::OwlRl, &opts_compressed()).unwrap();
+    assert!(r2.inferred >= 191 * 191);
     assert!(
         r2.peak_bytes <= r1.peak_bytes + 64 * 1024,
         "overlapping rematerialization peak ({}) should not blow up past first write peak ({})",

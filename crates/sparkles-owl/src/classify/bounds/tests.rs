@@ -767,7 +767,7 @@ fn declared_rows(sat: &Saturation, consistent: bool, rows: &[(&str, &[Class])]) 
 #[test]
 fn declared_individual_in_an_excluded_assertion_does_not_block_unrooted_dl() {
     let input = ontology(
-        "Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
+        "Declaration(NamedIndividual(:bare)) Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
          SubClassOf(owl:Thing :Every) SubClassOf(:A ObjectUnionOf(:L :R))
          SubClassOf(:L :U) SubClassOf(:R :U)
          ClassAssertion(ObjectUnionOf(:L :R) :ghost)",
@@ -791,7 +791,9 @@ fn declared_individual_in_an_excluded_assertion_does_not_block_unrooted_dl() {
         if rooted {
             types.push(class("U"));
         }
-        declared_rows(&sat, true, &[("ghost", &types)]);
+        let universal = [Class::thing(), class("Every")];
+        declared_rows(&sat, true, &[("bare", &universal), ("ghost", &types)]);
+        assert_eq!(sat.interner.nominals().count(), usize::from(rooted));
     }
 }
 
