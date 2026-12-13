@@ -167,9 +167,10 @@ lists inside one branch. This fits the 32-branch limit in the
 [rewrite tests](../../crates/sparkles-reasoner/src/qlrewrite/tests.rs).
 The database may still find many matching combinations at execution time.
 
-Reflexive properties, inclusions with `owl:Thing` on the left and datatype
-existentials disable this shortcut. If expansion exceeds the configured
-limit, the engine can fall back to demand reasoning.
+The rewriter can still factor independent choices when the ontology contains
+reflexive properties, inclusions with `owl:Thing` on the left or datatype
+existentials. If the rewrite exceeds `budget.maxUnion`, the engine falls
+back to demand reasoning for that pattern.
 
 ### Update an RL closure after an edit
 

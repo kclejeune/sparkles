@@ -1440,9 +1440,9 @@ for roadmap item 985.
   pruning, as each is made. The rewriting checks the query's stop function as it makes
   queries and while it scans the terminology, and the scan charges only the triples of the
   input graphs the caller reads. `budget.maxMillis` bounds the rewriting as it bounds a
-  derivation. The factored rewriting of large hierarchies into `VALUES` holds no
-  individual or datatype atom, so a TBox with them is rewritten without it, which item
-  1740 follows.
+  derivation. The factored rewriting handles individual and datatype atoms alongside
+  independent choices expressed with `VALUES`. Enumerating individuals can still scan
+  every triple in the input graphs, which item 1740 covers.
 
 **Decisions where this spec left the choice open.**
 

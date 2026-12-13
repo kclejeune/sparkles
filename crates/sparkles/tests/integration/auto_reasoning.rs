@@ -500,6 +500,119 @@ fn concurrent_setting_changes_keep_memory_and_file_equal() {
     assert_eq!(live, on_disk);
 }
 
+#[test]
+fn auto_owl_ql_registered_property() {
+    check_owl_ql_registered_property(None);
+}
+
+#[test]
+fn auto_owl_ql_registered_property_with_max_millis() {
+    check_owl_ql_registered_property(Some(60_000));
+}
+
+fn check_owl_ql_registered_property(max_millis: Option<u64>) {
+    use oxrdf::{Literal, Term};
+    use sparkles::reasoning::setting::Budget;
+    use sparkles::sparql::extensions::{
+        ArgumentShape, ExtensionRegistry, PropertyContext, PropertyDescriptor, PropertyFunction,
+        PropertyInput, PropertyPosition, PropertyRow, PropertyStream, ScalarError,
+    };
+
+    struct TagPf;
+    struct OneRow(Option<PropertyRow>);
+
+    impl PropertyStream for OneRow {
+        fn next(&mut self, _: &PropertyContext<'_>) -> Result<Option<PropertyRow>, ScalarError> {
+            Ok(self.0.take())
+        }
+    }
+
+    impl PropertyFunction for TagPf {
+        fn open<'query>(
+            &self,
+            _: PropertyContext<'query>,
+            input: PropertyInput,
+        ) -> Result<Box<dyn PropertyStream + 'query>, ScalarError> {
+            let row = input.subject[0].as_ref().map(|subject| PropertyRow {
+                subject: vec![None],
+                object: vec![Some(Term::Literal(Literal::new_simple_literal(format!(
+                    "pf:{subject}"
+                ))))],
+            });
+            Ok(Box::new(OneRow(row)))
+        }
+    }
+
+    let mut registry = ExtensionRegistry::builder();
+    registry
+        .register_property(
+            PropertyDescriptor::new(
+                "http://ex.org/customPf",
+                ArgumentShape::Term,
+                ArgumentShape::Term,
+                vec![PropertyPosition::Subject(0)],
+                vec![PropertyPosition::Object(0)],
+                TagPf,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let registry = registry.build();
+
+    // Only the role expands. The type pattern binds the subject for the generated call.
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("db")).unwrap();
+    ds.load_str(
+        r#"@prefix ex: <http://ex.org/> .
+           @prefix owl: <http://www.w3.org/2002/07/owl#> .
+           @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+           ex:A a owl:Class .
+           ex:rel a owl:ObjectProperty .
+           ex:customPf a owl:ObjectProperty ; rdfs:subPropertyOf ex:rel .
+           ex:bob a ex:A ; ex:rel "stored-rel" ."#,
+        RdfFormat::Turtle,
+    )
+    .unwrap();
+    if let Some(ms) = max_millis {
+        ds.set_query_reasoning(Some(QuerySetting {
+            budget: Budget {
+                max_millis: Some(ms),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    let query = "PREFIX ex: <http://ex.org/> SELECT ?v { ?x a ex:A . ?x ex:rel ?v }";
+    let values = |opts: &QueryOptions| {
+        let result = ds.query_with(query, opts).unwrap();
+        assert_eq!(result.reasoning().unwrap().report.tables, 0);
+        let mut rows: Vec<_> = result
+            .rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values()[0].as_ref().unwrap().to_string())
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut auto_opts = auto(&ds, Some(Profile::OwlQl));
+    assert_eq!(values(&auto_opts), ["\"stored-rel\""]);
+
+    let mut demand_opts = ds
+        .inference_view(ReasoningMode::Demand(Demand {
+            profile: Some(Profile::OwlQl),
+            ..Default::default()
+        }))
+        .unwrap()
+        .query_options();
+    demand_opts.extensions = Some(registry.clone());
+    auto_opts.extensions = Some(registry);
+    let expected = ["\"pf:<http://ex.org/bob>\"", "\"stored-rel\""];
+    assert_eq!(values(&demand_opts), expected);
+    assert_eq!(values(&auto_opts), expected);
+}
+
 /// `budget.maxMillis` bounds the OWL 2 QL rewriting, which a query answered by the
 /// rewriting alone runs without starting a session.
 #[test]

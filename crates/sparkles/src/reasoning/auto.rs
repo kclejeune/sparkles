@@ -167,6 +167,17 @@ impl ReasoningProvider for AutoReasoner {
         self.inner.rewrite_guarded(query, bound, req)
     }
 
+    fn rewrite_guarded_with_extensions(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        self.inner
+            .rewrite_guarded_with_extensions(query, bound, req, extensions)
+    }
+
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
         let (materialization, warning) = self.materialization(&SessionRead::from(&req))?;
         let inner = self.inner.start(req)?;
