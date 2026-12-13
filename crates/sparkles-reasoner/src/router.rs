@@ -930,11 +930,11 @@ fn route_auto(
         snap.scan(Perm::Pos, prefix, |chunk| {
             let mut visit = |k: [u64; 4]| -> bool {
                 *steps = steps.wrapping_add(1);
-                if (*steps & 31) == 0 {
-                    if let Err(e) = stop() {
-                        err = Some(e);
-                        return false;
-                    }
+                if (*steps & 31) == 0
+                    && let Err(e) = stop()
+                {
+                    err = Some(e);
+                    return false;
                 }
                 let q = Perm::Pos.to_quad(&k);
                 if !graph_set.contains(&q[3]) {

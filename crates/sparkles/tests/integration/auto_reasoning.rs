@@ -881,7 +881,7 @@ mod named_freshness {
                     .history()
                     .reconstructable
                     .iter()
-                    .any(|&(lo, hi)| lo <= n + 1 && n + 1 <= hi)
+                    .any(|&(lo, hi)| (lo..=hi).contains(&(n + 1)))
             );
             let f = ds.reasoning().status().unwrap().freshness;
             assert_eq!(f.stale, Some(true));

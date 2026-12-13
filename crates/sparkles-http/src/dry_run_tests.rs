@@ -1381,7 +1381,8 @@ async fn preview_representation_rejects_ambiguous_or_malformed_requests() {
     let body = preview_body(PREVIEW_INSERT);
     let insert = urlencode(PREVIEW_INSERT);
     let uri_update = format!("/d/update?%75pdate={insert}");
-    let cases: &[(&str, &[(&str, &str)], &str)] = &[
+    type PreviewCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+    let cases: &[PreviewCase<'_>] = &[
         ("/d/update", &[], ""),
         ("/d/update", &[], "{}"),
         ("/d/update", &[], r#"{"previewUpdate":null}"#),
