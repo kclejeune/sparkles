@@ -46,7 +46,9 @@
 //! quads the commit can have changed number at most that many. Those are the quads it
 //! loads, the quads of the graphs it drops and its transaction's own changes, counted with
 //! duplicates, so a commit that rewrites many quads it keeps can be a summary even when it
-//! changes few. A larger one is recorded as a summary with the commit's counts. The build
+//! changes few. Each complete path must also fit the build's history allowance,
+//! up to 128 MiB. Otherwise a summary retains the commit's counts and metadata.
+//! An incomplete set of candidates is never evidence of an empty change. The build
 //! collects those quads, and the log keeps the ones that differ between the states, so a
 //! small commit into a large dataset reads neither state in full. History queries report
 //! the commits they could not see.
@@ -4257,7 +4259,7 @@ impl Store {
         let o = crate::history::HistoryOptions::default();
         let (sa, _) = self.snapshot_at(&crate::history::At::Commit(a), &o).ok()?;
         let (sb, _) = self.snapshot_at(&crate::history::At::Commit(b), &o).ok()?;
-        state_change_keys(&sa, &sb, max)
+        state_change_keys(&sa, &sb, max, change_bytes())
     }
 
     /// The most quads a bulk build is to collect for the change log (`None` when the log
@@ -4278,13 +4280,31 @@ impl Store {
         author: Option<Arc<str>>,
         before: &Snapshot,
         after: &Snapshot,
-        candidates: Option<BulkCandidates<'_>>,
+        candidates: BulkCandidates<'_>,
     ) -> Option<Pending> {
         let log = self.changelog.as_ref().filter(|l| l.is_enabled())?;
         let max = log.limits.bulk_max_quads;
-        let body = state_change_keys(before, after, max)
-            .or_else(|| candidates.and_then(|k| candidate_changes(before, after, k, max)))
-            .map_or(PendingBody::Summary, PendingBody::Keys);
+        let total = candidates.byte_limit;
+        let remaining = candidates.remaining_bytes;
+        let compare = |bytes| state_change_keys(before, after, max, bytes);
+        let changes = if candidates.sources.is_none() || candidates.dropped.is_none() {
+            // Incomplete evidence cannot be replayed. Release even rows kept
+            // only for the guard before comparing the distinct states.
+            drop(candidates);
+            compare(total)
+        } else {
+            // Both attempts exclude live evidence. Replay consumes the source
+            // keys, dropped rows, staged ids and runs, so a failed replay can
+            // leave more room for one bounded comparison of the same states.
+            let changes =
+                compare(remaining).or_else(|| candidate_changes(before, after, candidates, max));
+            if changes.is_none() && remaining < total {
+                compare(total)
+            } else {
+                changes
+            }
+        };
+        let body = changes.map_or(PendingBody::Summary, PendingBody::Keys);
         Some(Pending {
             commit: ChangeCommit::of(c, author, message),
             body,
@@ -4362,43 +4382,100 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CHANGE_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_change_bytes<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CHANGE_BYTES.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_CHANGE_BYTES.replace(Some(bytes)));
+    f()
+}
+
+pub(super) fn change_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = TEST_CHANGE_BYTES.get() {
+        return bytes;
+    }
+    crate::builder::change_log_bytes()
+}
+
+// The pending vector and the writer's reordered vector can overlap.
+fn output_charge(rows: u64) -> u64 {
+    rows.saturating_mul(2 * size_of::<(QuadKey, bool)>() as u64)
+}
+
+// The writer's encode() keeps the term table, ordered terms and growing
+// body together, then frames the body in a second allocation. Charge the
+// incremental detail over a summary, allowing for vector growth and up to
+// ten bytes per varint. A repeated long term is written just once.
+fn admit_record_detail(budget: &MemoryBudget, changes: &[(QuadKey, bool)]) -> Option<()> {
+    let mut terms: rustc_hash::FxHashSet<&[u8]> = Default::default();
+    budget
+        .charge((changes.len() as u64).saturating_mul(3 * (1 + 4 * 10)))
+        .ok()?;
+    for (quad, _) in changes {
+        for key in quad {
+            if !terms.contains(key.as_ref()) {
+                // Covers this temporary set or the writer's larger map and
+                // ordering vector, including spare buckets during growth.
+                budget.charge(192 + 3 * (10 + key.len() as u64)).ok()?;
+                terms.insert(key.as_ref());
+            }
+        }
+    }
+    Some(())
+}
+
 /// The net changes from state `a` to state `b` as keys, if both together hold at most
 /// `max` quads, or `a` is empty and `b` holds at most `max` (`None` otherwise).
-fn state_change_keys(a: &Snapshot, b: &Snapshot, max: u64) -> Option<Vec<(QuadKey, bool)>> {
+fn state_change_keys(
+    a: &Snapshot,
+    b: &Snapshot,
+    max: u64,
+    bytes: usize,
+) -> Option<Vec<(QuadKey, bool)>> {
+    let budget = MemoryBudget::new(bytes as u64);
+    let admit = |n| budget.charge(n);
     if a.is_empty() {
         if b.len() > max {
             return None;
         }
-        let mut keys = Keys::new(&b.generation);
+        budget.charge(output_charge(b.len())).ok()?;
+        let mut keys = Keys::with_admission(&b.generation, Some(&admit));
         let mut out = Vec::with_capacity(b.len() as usize);
-        let mut failed = false;
         b.for_each_quad(|q| {
-            match keys.quad(q) {
-                Ok(k) => out.push((k, true)),
-                Err(_) => failed = true,
-            }
+            out.push((keys.quad(q)?, true));
             Ok(())
         })
         .ok()?;
-        return (!failed).then_some(out);
+        admit_record_detail(&budget, &out)?;
+        return Some(out);
     }
     if a.len().saturating_add(b.len()) > max {
         return None;
     }
-    let o = DiffOptions::default();
-    let changes = super::diff::compare_changes(a, b, &o).ok()?;
-    Some(
-        changes
-            .into_iter()
-            .map(|(op, q)| (quad_key(&q), op == DiffOp::Add))
-            .collect(),
-    )
+    let changes =
+        super::diff::compare_change_keys(a, b, &DiffOptions::default(), Some(&admit)).ok()?;
+    admit_record_detail(&budget, &changes)?;
+    Some(changes)
 }
 
 /// The quads that a bulk build found can have changed. Every change of the commit is one
 /// of them, and the log checks each against both states.
 pub(super) struct BulkCandidates<'a> {
-    /// the quads of the build's sources, `None` when there were more than the limit
+    /// Full allowance available once all optional evidence has been dropped.
+    pub byte_limit: usize,
+    /// Remaining allowance after retained source keys and candidate ids.
+    pub remaining_bytes: usize,
+    /// All source keys, or `None` when any evidence is missing.
     pub sources: Option<Vec<QuadKey>>,
     /// the quads of the graphs the build dropped, `None` when there were more than the limit
     pub dropped: Option<Vec<[Id; 4]>>,
@@ -4407,10 +4484,10 @@ pub(super) struct BulkCandidates<'a> {
     /// the changes of the transaction before its bulk batch, if it had one
     pub log: &'a [(u8, [Id; 4])],
     /// the quads of the transaction's bulk batch
-    pub bulk: &'a [[Id; 4]],
+    pub bulk: Vec<[Id; 4]>,
     /// replayable bounded sorted-run replacements streamed directly without materializing a
     /// full-graph `Vec<[Id; 4]>`
-    pub bulk_runs: &'a [super::SortedQuadRuns],
+    pub bulk_runs: Vec<super::SortedQuadRuns>,
 }
 
 /// The net changes from `before` to `after` of a bulk commit whose changed quads are among
@@ -4436,21 +4513,41 @@ fn candidate_changes(
     if total.saturating_add(runs_min) > max {
         return None;
     }
-    let mut keys = Keys::new(&k.view.generation);
+    let budget = MemoryBudget::new(k.remaining_bytes as u64);
+    let admit = |n| budget.charge(n);
+    let mut keys = Keys::with_admission(&k.view.generation, Some(&admit));
+    // The tap already covered its rows. Charge additional rows before
+    // appending, including spare capacity and temporary growth allocations.
+    let row_bytes = (4 * size_of::<QuadKey>()) as u64;
+    budget
+        .charge((total - quads.len() as u64).saturating_mul(row_bytes))
+        .ok()?;
     for q in dropped
         .iter()
-        .chain(k.bulk)
+        .chain(&k.bulk)
         .chain(k.log.iter().map(|(_, q)| q))
     {
         quads.push(keys.quad(q).ok()?);
     }
-    for runs in k.bulk_runs {
+    for runs in &k.bulk_runs {
+        // Memory-backed runs are already charged. Only one spilled replay
+        // needs decoder buffers at a time.
+        let _replay = if runs.is_spilled() {
+            Some(
+                budget
+                    .reserve(runs.replay_working_set_bytes() as u64)
+                    .ok()?,
+            )
+        } else {
+            None
+        };
         for q in runs.iter().ok()? {
             let q = q.ok()?;
             total = total.saturating_add(1);
             if total > max {
                 return None;
             }
+            budget.charge(row_bytes).ok()?;
             quads.push(keys.quad(&q).ok()?);
         }
     }
@@ -4468,31 +4565,19 @@ fn candidate_changes(
             Some(i) => s.contains(&[i[0], i[1], i[2], i[3]]).ok(),
         }
     };
-    let mut out = Vec::new();
+    budget.charge(output_charge(quads.len() as u64)).ok()?;
+    let mut out = Vec::with_capacity(quads.len());
     for q in quads {
+        // Resolving inline literal ids can decode one term at a time.
+        let _scratch = budget.reserve(quad_bytes(&q)).ok()?;
         match (holds(before, &q)?, holds(after, &q)?) {
             (false, true) => out.push((q, true)),
             (true, false) => out.push((q, false)),
             _ => {}
         }
     }
+    admit_record_detail(&budget, &out)?;
     Some(out)
-}
-
-/// The key of a quad (the default graph's is empty).
-pub(crate) fn quad_key(q: &Quad) -> QuadKey {
-    let g: Arc<[u8]> = match &q.graph_name {
-        GraphName::DefaultGraph => Arc::from(&[][..]),
-        GraphName::NamedNode(n) => Arc::from(id::iri_key(n.as_str())),
-        GraphName::BlankNode(b) => Arc::from(id::term_key(&Term::BlankNode(b.clone()))),
-    };
-    let s: Term = q.subject.clone().into();
-    [
-        g,
-        Arc::from(id::term_key(&s)),
-        Arc::from(id::iri_key(q.predicate.as_str())),
-        Arc::from(id::term_key(&q.object)),
-    ]
 }
 
 #[cfg(test)]

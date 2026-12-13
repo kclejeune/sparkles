@@ -747,7 +747,7 @@ fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result
     match src.data {
         SourceData::Bytes(b) if codec == Codec::None => Ok(Loaded::Slice(b)),
         SourceData::Bytes(b) => inflate(&mut &b[..]),
-        SourceData::Reader(r) => buffer_stream(src, codec, r.take()?),
+        SourceData::Reader(r) => buffer_stream(src, codec.reader(r.take()?, src.max_decompressed)?),
         SourceData::File(p) => {
             let mut f = File::open(p).map_err(Error::from)?;
             if codec != Codec::None {
@@ -771,15 +771,13 @@ fn load_bytes<'a, E: FromIoError>(src: &'a SourceRef<'a>) -> std::result::Result
 /// process dies.
 fn buffer_stream<'a, E: FromIoError>(
     src: &SourceRef<'_>,
-    codec: Codec,
-    raw: Box<dyn Read + Send>,
+    mut decoded: impl Read,
 ) -> std::result::Result<Loaded<'a>, E> {
     use std::io::Write;
     let limit = src.buffer_limit();
-    let mut decoded = codec.reader(raw, src.max_decompressed)?;
     let mut head = Vec::new();
     (&mut decoded)
-        .take(limit as u64 + 1)
+        .take((limit as u64).saturating_add(1))
         .read_to_end(&mut head)
         .map_err(E::from_io_error)?;
     if head.len() <= limit {
@@ -2088,11 +2086,68 @@ fn parse_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
         parse_reader(src, parser, source_reader(src, codec)?, |q| sink.quad(q))?;
         return sink.finish();
     }
+    parse_decoded_stream(
+        src,
+        parser,
+        open_stream_reader::<E>(src, codec)?,
+        parallelism,
+        chunk_bytes,
+        max_in_flight_bytes,
+        make_sink,
+    )
+}
+
+/// The bulk loader wraps the decoded N-Triples or N-Quads reader before
+/// any parser or chunk buffer sees it. Borrow byte sources without copying.
+#[doc(hidden)]
+pub fn parse_line_stream_ref<'a, E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &'a SourceRef<'a>,
+    parallelism: usize,
+    wrap: impl FnOnce(Box<dyn Read + Send + 'a>) -> Box<dyn Read + Send + 'a>,
+    make_sink: F,
+) -> std::result::Result<BTreeMap<String, String>, E> {
+    let parser = source_parser(src)?;
+    let reader = wrap(open_stream_reader::<E>(src, src.codec::<E>()?)?);
+    if src.parse_mode == ParseMode::Buffered {
+        return parse_slice(
+            src,
+            parser,
+            buffer_stream::<E>(src, reader)?.as_ref(),
+            parallelism,
+            make_sink,
+        );
+    }
+    if src.parse_mode == ParseMode::Streaming || src.lenient {
+        let mut sink = make_sink();
+        let prefixes = parse_reader(src, parser, reader, |q| sink.quad(q))?;
+        sink.finish()?;
+        return Ok(prefixes);
+    }
+    parse_decoded_stream(
+        src,
+        parser,
+        reader,
+        parallelism,
+        STREAM_CHUNK_BYTES,
+        stream_in_flight_limit(parallelism.max(1), STREAM_CHUNK_BYTES),
+        make_sink,
+    )?;
+    Ok(BTreeMap::new())
+}
+
+fn parse_decoded_stream<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
+    src: &SourceRef<'_>,
+    parser: RdfParser,
+    mut r: Box<dyn Read + Send + '_>,
+    parallelism: usize,
+    chunk_bytes: usize,
+    max_in_flight_bytes: usize,
+    make_sink: F,
+) -> std::result::Result<(), E> {
     let format = src.rdf_format()?;
     let workers = parallelism.max(1);
     let chunk_bytes = chunk_bytes.max(1);
     let effective_max_in_flight = max_in_flight_bytes.max(chunk_bytes.saturating_mul(2));
-    let mut r = open_stream_reader::<E>(src, codec)?;
 
     // Read the first newline-delimited chunk before dispatching tasks so small inputs
     // finish with zero task-dispatch overhead and a single sink.
@@ -3772,7 +3827,7 @@ mod tests {
             } else {
                 nt.clone().into_bytes()
             };
-            for allowance in [Some(100), Some(1 << 30)] {
+            for allowance in [Some(100), Some(1 << 30), Some(usize::MAX)] {
                 let mut src = Source::from_reader(trickle(gzip(&data)), format, None);
                 src.parse_mode = ParseMode::Buffered;
                 src.auto_buffer_bytes = allowance;

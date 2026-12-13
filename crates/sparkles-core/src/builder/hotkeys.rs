@@ -20,7 +20,7 @@
 //! it, so the index does not depend on which keys are hot.
 //!
 //! The hot keys and their table cost about the budget (`BuildOptions::hot_key_bytes`),
-//! and the filter takes [`SEEN_BYTES`]. Both are held until the parse ends, which is
+//! and the filter takes at most [`SEEN_BYTES`]. Both are held until the parse ends, which is
 //! when a load's memory peaks. This trades that memory for fewer bytes of partial
 //! vocabularies and a shorter vocabulary merge.
 
@@ -38,15 +38,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// The hot keys are split into this many shards, each behind a lock of its own.
 const SHARDS: usize = 256;
 /// The bytes of the Bloom filter of seen keys, over all shards.
-pub(super) const SEEN_BYTES: usize = 256 << 20;
-/// The words of the Bloom filter of a shard.
-const SEEN_WORDS: usize = SEEN_BYTES / 8 / SHARDS;
-/// The bytes a hot key costs on top of its own: its start, its hot id, its slot in the
-/// table, and the growth of these vectors.
-const ENTRY_COST: u64 = 48;
+pub(super) const SEEN_BYTES: usize = 64 << 20;
+/// The location and order arrays used to sort each hot id after parsing.
+const SORT_BYTES: u64 = 12;
 
 pub(super) struct HotKeys {
     budget: u64,
+    words: usize,
     used: AtomicU64,
     /// set once the budget is spent, after which no key is made hot or recorded
     full: AtomicBool,
@@ -67,6 +65,7 @@ impl HotKeys {
     pub(super) fn new(budget: u64) -> HotKeys {
         HotKeys {
             budget,
+            words: (budget as usize / 4).min(SEEN_BYTES) / (8 * SHARDS),
             used: AtomicU64::new(0),
             full: AtomicBool::new(budget == 0),
             next: AtomicU32::new(0),
@@ -95,22 +94,32 @@ impl HotKeys {
             return None;
         }
         if shard.seen.is_empty() {
-            shard.seen = vec![0; SEEN_WORDS];
+            shard.seen = vec![0; self.words.max(1)];
         }
-        let word = (m >> 12) as usize % SEEN_WORDS;
+        let word = (m >> 12) as usize % shard.seen.len();
         let bits = (1 << (m & 63)) | (1 << ((m >> 6) & 63));
         if shard.seen[word] & bits != bits {
             shard.seen[word] |= bits;
             return None;
         }
-        let cost = key.len() as u64 + ENTRY_COST;
-        if self.used.fetch_add(cost, Ordering::Relaxed) + cost > self.budget {
+        let (new, old) = shard.keys.growth(&shard.ids, key.len());
+        let cost = new as u64 + SORT_BYTES;
+        if self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(cost).filter(|&n| n <= self.budget)
+            })
+            .is_err()
+        {
             self.full.store(true, Ordering::Relaxed);
             return None;
         }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         shard.keys.insert(hash, key);
         shard.ids.push(id);
+        if old != 0 {
+            self.used.fetch_sub(old as u64, Ordering::Relaxed);
+        }
         Some(id)
     }
 
@@ -227,7 +236,8 @@ mod tests {
 
     #[test]
     fn no_key_is_made_hot_past_the_budget() {
-        let hot = HotKeys::new(ENTRY_COST + 1);
+        let hot =
+            HotKeys::new(KeySet::default().growth(&Vec::<u32>::new(), 1).0 as u64 + SORT_BYTES);
         for k in [b"a", b"b", b"a", b"b"] {
             hot.classify(k);
         }

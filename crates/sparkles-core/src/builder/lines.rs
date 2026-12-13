@@ -1,0 +1,508 @@
+//! Bound each decoded record before the parser grows a buffer for it.
+
+use super::memory::{BuildPlan, MIB, exceeded};
+use crate::codec::Codec;
+use crate::error::Result;
+use crate::io::{QuadSink, RdfFormat, SinkAdapter, Source, SourceData, parse_source};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+
+pub(super) fn parse<S: QuadSink>(
+    src: &Source,
+    plan: BuildPlan,
+    make_sink: impl Fn() -> S + Sync,
+) -> Result<BTreeMap<String, String>> {
+    let Some(limit) = stream_limit(src, plan)? else {
+        return parse_source(src, plan.workers, make_sink);
+    };
+    sparkles_io::io::parse_line_stream_ref(
+        &src.as_io_ref(),
+        plan.workers,
+        |inner| Box::new(Lines::new(inner, limit, src.lenient)),
+        || SinkAdapter(make_sink()),
+    )
+}
+
+fn stream_limit(src: &Source, plan: BuildPlan) -> Result<Option<usize>> {
+    if !matches!(
+        src.format.rdf(),
+        Some(RdfFormat::NTriples | RdfFormat::NQuads)
+    ) {
+        return Ok(None);
+    }
+    let limit = (plan.key_bytes / 2).min(16 * MIB);
+    // A small plain slice cannot contain an oversized line. Keep the
+    // mapped parser for these files and its up-front input budget check.
+    if src.codec()? == Codec::None {
+        let requested = match &src.data {
+            SourceData::File(path) => std::fs::metadata(path)?.len(),
+            SourceData::Bytes(b) => b.len() as u64,
+            SourceData::Reader(_) => return Ok(Some(limit)),
+        };
+        if let Some(limit) = src.max_decompressed
+            && requested > limit
+        {
+            return Err(sparkles_io::Error::DecompressedBytesExceeded { limit, requested }.into());
+        }
+        if requested <= limit.min(plan.share(64)) as u64 {
+            return Ok(None);
+        }
+    }
+    Ok(Some(limit))
+}
+
+struct Lines<R> {
+    inner: R,
+    carry: usize,
+    limit: usize,
+    lenient: Option<Lexeme>,
+}
+
+// In lenient N-Triples and N-Quads a literal or IRI may contain raw
+// line breaks. Track only the delimiters needed to recognize record ends.
+// The RDF parser still validates the syntax, including escape sequences.
+#[derive(Clone, Copy)]
+enum Lexeme {
+    Outside,
+    Less,
+    Iri,
+    Literal,
+    Escape,
+    Comment,
+}
+
+impl Lexeme {
+    fn ends_record(&mut self, byte: u8) -> bool {
+        use Lexeme::*;
+        *self = match (*self, byte) {
+            (Outside | Comment, b'\r' | b'\n') => {
+                *self = Outside;
+                return true;
+            }
+            (Outside, b'#') => Comment,
+            (Outside, b'<') => Less,
+            (Less, b'<') => Outside, // start of a triple term
+            (Less | Iri, b'>') => Outside,
+            (Less, _) => Iri,
+            (Outside, b'"') | (Escape, _) => Literal,
+            (Literal, b'\\') => Escape,
+            (Literal, b'"') => Outside,
+            (state, _) => state,
+        };
+        false
+    }
+}
+
+impl<R> Lines<R> {
+    fn new(inner: R, limit: usize, lenient: bool) -> Self {
+        Self {
+            inner,
+            carry: 0,
+            limit,
+            lenient: lenient.then_some(Lexeme::Outside),
+        }
+    }
+}
+
+impl<R: Read> Read for Lines<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Each read fits in the limit, so only a line crossing a read
+        // boundary can exceed it. Usually one reverse search suffices.
+        let len = buf.len().min(self.limit);
+        let n = self.inner.read(&mut buf[..len])?;
+        let bytes = &buf[..n];
+        if let Some(state) = &mut self.lenient {
+            for &byte in bytes {
+                if state.ends_record(byte) {
+                    self.carry = 0;
+                } else {
+                    self.carry += 1;
+                    if self.carry > self.limit {
+                        return Err(io::Error::other(exceeded(self.limit, self.carry)));
+                    }
+                }
+            }
+            return Ok(n);
+        }
+        if self.carry + n > self.limit {
+            let first = memchr::memchr2(b'\n', b'\r', bytes).unwrap_or(n);
+            if self.carry + first > self.limit {
+                return Err(io::Error::other(exceeded(self.limit, self.carry + first)));
+            }
+        }
+        self.carry =
+            memchr::memrchr2(b'\n', b'\r', bytes).map_or(self.carry + n, |last| n - last - 1);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::{AddSourceError, BuildOptions, Builder, FORMAT_VERSION, INTERRUPT_EVERY};
+    use crate::error::{BudgetKind, Error};
+    use crate::index::Perm;
+    use crate::io::ParseMode;
+    use std::fs::File;
+    use std::io::{BufWriter, Write};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn fixture(path: &Path, nq: bool) {
+        let mut f = BufWriter::new(File::create(path).unwrap());
+        let graph = if nq { " _:b" } else { "" };
+        // Split a UTF-8 scalar across the first 2 MiB read boundary and
+        // exercise CR, LF, CRLF, comments, escapes and an unterminated last line.
+        let first = format!("_:b <urn:p> \"first\"{graph} .\r\n#");
+        f.write_all(first.as_bytes()).unwrap();
+        f.write_all(&vec![b'x'; 2 * MIB - first.len() - 1]).unwrap();
+        write!(f, "雪\r_:b <urn:p> \"\\u2603\\n雪\"{graph} . # comment\r\n").unwrap();
+        let comment = format!("#{}\n", "c".repeat(64 * 1024 - 2));
+        for _ in 0..1024 {
+            f.write_all(comment.as_bytes()).unwrap();
+        }
+        write!(f, "_:b <urn:q> _:b{graph} .").unwrap();
+        f.flush().unwrap();
+    }
+
+    #[test]
+    fn large_auto_files_produce_the_same_v5_index_as_the_slice_parser() {
+        for extension in ["nt", "nq"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(format!("source.{extension}"));
+            fixture(&path, extension == "nq");
+            let mut f = BufWriter::new(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap(),
+            );
+            writeln!(f).unwrap();
+            for i in 0..8192 {
+                writeln!(f, "<urn:s{i}> <urn:p> \"{}\" .", i % 57).unwrap();
+            }
+            f.flush().unwrap();
+            let graph = oxrdf::NamedNode::new("urn:override").unwrap();
+            for mode in [ParseMode::Auto, ParseMode::Buffered] {
+                let mut src = Source::from_path(&path, Some(graph.clone())).unwrap();
+                src.parse_mode = mode;
+                let mut opts = BuildOptions {
+                    threads: 4,
+                    batch_quads: 512,
+                    sort_mem_quads: 4096,
+                    ..Default::default()
+                };
+                let plan = BuildPlan::for_capacity(&mut opts, None).unwrap();
+                assert!(stream_limit(&src, plan).unwrap().is_some());
+                let out = dir.path().join(format!("{mode:?}"));
+                let builder = Builder::with_plan(&out, opts, plan).unwrap();
+                builder.add_source(&src).unwrap();
+                builder.add_source(&src).unwrap();
+                let meta = builder.finish().unwrap();
+                assert_eq!(meta.format_version, FORMAT_VERSION);
+                assert_eq!(meta.next_bnode, 2);
+                assert_eq!(meta.quads, 8192 + 6);
+            }
+            let compare = |name: &str| {
+                let read = |mode: &str| std::fs::read(dir.path().join(mode).join(name)).unwrap();
+                assert_eq!(read("Auto"), read("Buffered"), "{extension} {name}");
+            };
+            for perm in Perm::ALL {
+                for suffix in ["dat", "meta", "seg"] {
+                    compare(&format!("{}.{suffix}", perm.name()));
+                }
+            }
+            for name in [
+                "stats.json",
+                "patterns.bin",
+                "vocab.idx",
+                "vocab.dat",
+                "vocab.off",
+            ] {
+                compare(name);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_checks_byte_limit_and_reports_late_errors_without_mapping_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed.nt");
+        let mut f = BufWriter::new(File::create(&path).unwrap());
+        for _ in 0..INTERRUPT_EVERY + 1 {
+            writeln!(f, "<urn:s> <urn:p> <urn:o> .").unwrap();
+        }
+        let comment = format!("#{}\n", "x".repeat(65534));
+        for _ in 0..1024 {
+            f.write_all(comment.as_bytes()).unwrap();
+        }
+        writeln!(f, "<urn:s> <urn:p> \"bad\\z\" .").unwrap();
+        f.flush().unwrap();
+        let mut src = Source::from_path(&path, None).unwrap();
+        let mut opts = BuildOptions {
+            threads: 1,
+            ..Default::default()
+        };
+        let plan = BuildPlan::for_capacity(&mut opts, None).unwrap();
+        for mode in [ParseMode::Streaming, ParseMode::Buffered] {
+            src.parse_mode = mode;
+            assert!(stream_limit(&src, plan).unwrap().is_some());
+        }
+        src.parse_mode = ParseMode::Auto;
+        src.lenient = true;
+        assert!(stream_limit(&src, plan).unwrap().is_some());
+        src.lenient = false;
+        src.max_decompressed = Some(123);
+        let seen = Arc::new(AtomicBool::new(false));
+        let checked = seen.clone();
+        let out = dir.path().join("index");
+        let b = Builder::with_plan(&out, opts, plan)
+            .unwrap()
+            .with_interrupt(Arc::new(move || {
+                if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+                    assert!(!maps.contains(&*path.to_string_lossy()));
+                }
+                checked.store(true, Ordering::Relaxed);
+                Ok(())
+            }));
+        assert!(
+            matches!(b.add_source_classified(&src),Err(AddSourceError::Source(Error::BudgetExceeded(b))) if b.kind==BudgetKind::DecompressedBytes && b.requested>64<<20)
+        );
+        assert!(!seen.load(Ordering::Relaxed));
+        src.max_decompressed = None;
+        assert!(
+            matches!(b.add_source_classified(&src),Err(AddSourceError::Source(Error::RdfParse(s))) if s.contains("malformed.nt") && s.contains("offset"))
+        );
+        assert!(seen.load(Ordering::Relaxed));
+        assert!(!out.join("meta.json").exists());
+    }
+
+    #[test]
+    fn oversized_decoded_comment_is_rejected_for_files_bytes_and_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.nt.gz");
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writeln!(gzip, "#{}", "x".repeat(5 * MIB)).unwrap();
+        let bytes = gzip.finish().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut opts = BuildOptions::default();
+        let plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        assert!(bytes.len() < plan.share(64));
+        for mode in [ParseMode::Auto, ParseMode::Streaming, ParseMode::Buffered] {
+            for mut src in [
+                Source::from_path(&path, None).unwrap(),
+                Source::from_bytes(bytes.clone(), RdfFormat::NQuads, None),
+                Source::from_reader(io::Cursor::new(bytes.clone()), RdfFormat::NTriples, None),
+                Source::from_decoded_reader(
+                    io::repeat(b'#').take(5 * MIB as u64),
+                    RdfFormat::NQuads,
+                    None,
+                ),
+            ] {
+                src.parse_mode = mode;
+                let out = tempfile::tempdir().unwrap();
+                let b = Builder::with_plan(out.path(), opts.clone(), plan).unwrap();
+                assert!(
+                    matches!(b.add_source_classified(&src),
+                    Err(AddSourceError::Source(Error::BudgetExceeded(e)))
+                    if e.kind == BudgetKind::Memory && e.limit == 4 << 20 && e.requested > e.limit),
+                    "{mode:?} {}",
+                    src.name
+                );
+            }
+        }
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap()
+    }
+
+    #[test]
+    fn maximum_buffer_allowance_preserves_bulk_replacement_and_parse_errors() {
+        use crate::store::{ReplaceTarget, Store, StoreOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let store = Store::open(
+            &db,
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source = |data: &[u8]| {
+            let mut src = Source::from_bytes(gzip(data), RdfFormat::NTriples, None);
+            src.parse_mode = ParseMode::Buffered;
+            src.auto_buffer_bytes = Some(usize::MAX);
+            src
+        };
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:old> <urn:p> <urn:o> .\n".to_vec(),
+                RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let before = store.head_commit().seq;
+        assert!(matches!(
+            store.replace(ReplaceTarget::All, &[source(b"<urn:bad> broken\n")]),
+            Err(Error::RdfParse(_))
+        ));
+        assert_eq!(store.head_commit().seq, before);
+        assert_eq!(store.snapshot().len(), 1);
+        let replacement = source(b"<urn:new> <urn:p> <urn:o> .\n");
+        assert_eq!(
+            store.replace(ReplaceTarget::All, &[replacement]).unwrap(),
+            1
+        );
+        assert!(store.head_commit().bulk);
+        drop(store);
+        let reopened = Store::open(&db, StoreOptions::default()).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(reopened.dump_nquads(&mut out).unwrap(), 1);
+        assert!(out.starts_with(b"<urn:new> "));
+    }
+
+    #[test]
+    fn lenient_record_limit_counts_embedded_line_breaks_after_decoding() {
+        let mut opts = BuildOptions::default();
+        let plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        let part = "x".repeat(5 * MIB / 2);
+        for format in [RdfFormat::NTriples, RdfFormat::NQuads] {
+            let graph = if format == RdfFormat::NQuads {
+                " <urn:g>"
+            } else {
+                ""
+            };
+            let data =
+                gzip(format!("<urn:s#x> <urn:p> \"{part}\\\"\r\n{part}\"{graph} .\n").as_bytes());
+            for mode in [ParseMode::Auto, ParseMode::Streaming, ParseMode::Buffered] {
+                let mut src = Source::from_bytes(data.clone(), format, None);
+                src.parse_mode = mode;
+                src.lenient = true;
+                src.auto_buffer_bytes = Some(128);
+                let dir = tempfile::tempdir().unwrap();
+                let b = Builder::with_plan(dir.path(), opts.clone(), plan).unwrap();
+                assert!(
+                    matches!(b.add_source_classified(&src),
+                    Err(AddSourceError::Source(Error::BudgetExceeded(e)))
+                    if e.kind == BudgetKind::Memory && e.limit == 4 << 20 && e.requested > e.limit),
+                    "{format:?} {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lenient_record_boundaries_survive_one_byte_reads() {
+        let row = b"<urn:s#x> <urn:p> <<( <urn:s> <urn:p> \"a\\\"\nb\r#c\" )>> .";
+        let mut input = b"# \"ignored\r\n".to_vec();
+        input.extend_from_slice(row);
+        input.extend_from_slice(b"\r\n<urn:s> <urn:p> \"a\\\\\" . # \"\n");
+        input.extend_from_slice(row);
+        for limit in [row.len(), row.len() - 1] {
+            let mut reader = Lines::new(input.as_slice(), limit, true);
+            let mut byte = [0];
+            let mut count = 0;
+            loop {
+                match reader.read(&mut byte) {
+                    Ok(0) => {
+                        assert_eq!(limit, row.len());
+                        assert_eq!(count, input.len());
+                        break;
+                    }
+                    Ok(n) => count += n,
+                    Err(e) => {
+                        assert_eq!(limit, row.len() - 1);
+                        assert!(matches!(
+                            crate::codec::io_error(e),
+                            Error::BudgetExceeded(_)
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_record_limit_spans_reads_and_resets_at_each_eol() {
+        for (input, ok) in [
+            ("1234\r5678\r\n1234", true),
+            ("x\n12345\n", false),
+            ("12345", false),
+        ] {
+            let mut reader = Lines::new(input.as_bytes(), 4, false);
+            let mut got = Vec::new();
+            let result = reader.read_to_end(&mut got);
+            if ok {
+                result.unwrap();
+                assert_eq!(got, input.as_bytes());
+            } else {
+                assert!(
+                    matches!(crate::codec::io_error(result.unwrap_err()), Error::BudgetExceeded(b) if b.kind == BudgetKind::Memory)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_store_retries_a_failed_load_and_reopens() {
+        use crate::store::{Store, StoreOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.nq");
+        fixture(&path, true);
+        let db = dir.path().join("db");
+        let src = Source::from_path(&path, None).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let size = file.metadata().unwrap().len();
+        writeln!(&file, "\nbroken").unwrap();
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let before = store.head_commit().seq;
+        assert!(matches!(
+            store.load(std::slice::from_ref(&src)),
+            Err(Error::RdfParse(_))
+        ));
+        assert_eq!(store.head_commit().seq, before);
+        assert_eq!(store.snapshot().len(), 0);
+        file.set_len(size).unwrap();
+        assert_eq!(store.load(&[src]).unwrap(), 3);
+        drop(store);
+        let reopened = Store::open(&db, StoreOptions::default()).unwrap();
+        let mut dump = Vec::new();
+        assert_eq!(reopened.dump_nquads(&mut dump).unwrap(), 3);
+        let text = String::from_utf8(dump).unwrap();
+        let subject = text.split_whitespace().next().unwrap();
+        assert!(subject.starts_with("_:"));
+        for line in text.lines() {
+            assert!(line.starts_with(subject));
+            assert!(line.ends_with(&format!(" {subject} .")));
+        }
+    }
+
+    #[test]
+    fn valid_literal_longer_than_a_parser_block_survives_a_tight_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.nt");
+        let mut f = File::create(&path).unwrap();
+        let literal = "é".repeat(MIB + 1);
+        writeln!(f, "<urn:s> <urn:p> \"{literal}\" .").unwrap();
+        write!(f, "#{}\r\n<urn:s> <urn:q> \"{literal}\" .", "x".repeat(256)).unwrap();
+        let src = Source::from_path(&path, None).unwrap();
+        let mut opts = BuildOptions {
+            threads: 20,
+            ..Default::default()
+        };
+        let plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        assert!(stream_limit(&src, plan).unwrap().is_some());
+        let builder = Builder::with_plan(&dir.path().join("index"), opts, plan).unwrap();
+        builder.add_source(&src).unwrap();
+        assert_eq!(builder.finish().unwrap().quads, 2);
+    }
+}

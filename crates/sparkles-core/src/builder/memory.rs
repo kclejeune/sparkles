@@ -1,0 +1,425 @@
+//! Working sets for the successive phases of a bulk build. These limits cover
+//! builder buffers. They cannot limit other users of the process or the page cache.
+
+use super::BuildOptions;
+use crate::error::{Budget, BudgetKind, Error, Result};
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+
+pub(super) const MIB: usize = 1 << 20;
+const MAX_BYTES: usize = 2816 * MIB;
+
+pub(super) fn exceeded(limit: usize, requested: usize) -> Error {
+    Error::BudgetExceeded(Budget {
+        kind: BudgetKind::Memory,
+        limit: limit as u64,
+        requested: requested as u64,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BuildPlan {
+    pub bytes: usize,
+    pub entries: usize,
+    pub key_bytes: usize,
+    pub workers: usize,
+    pub flush_group: usize,
+    pub remappers: usize,
+    pub fan_in: usize,
+    pub orders: usize,
+}
+
+impl BuildPlan {
+    pub fn new(opts: &mut BuildOptions) -> Result<Self> {
+        Self::for_capacity(opts, capacity())
+    }
+
+    pub fn for_capacity(opts: &mut BuildOptions, capacity: Option<u64>) -> Result<Self> {
+        // Leave 3/16 of physical or cgroup capacity alone. Allow another
+        // 512 MiB for stacks, libraries and allocator retention on large hosts.
+        let target = capacity.unwrap_or(u64::MAX).min(4096 << 20) * 13 / 16;
+        let bytes = (target - (target / 4).min(512 << 20)) as usize;
+        if bytes < 128 * MIB {
+            return Err(exceeded(bytes, 128 * MIB));
+        }
+        // A full slot has 16 MiB of quads, 8 wide, 32 key bytes, 8 offsets,
+        // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,
+        // plus 24 MiB of flush scratch. Scale down a lone slot on small hosts.
+        let workers = opts.threads.clamp(1, 12).min((bytes / (224 * MIB)).max(1));
+        let entries = match bytes / MIB {
+            ..224 => 1 << 18,
+            224..448 => 1 << 19,
+            _ => 1 << 20,
+        };
+        let key_bytes = entries * 32;
+        let plan = Self {
+            bytes,
+            entries,
+            key_bytes,
+            workers,
+            flush_group: (bytes / (112 * MIB) / workers).clamp(1, 4),
+            remappers: (bytes / (224 * MIB)).clamp(1, 12),
+            fan_in: (bytes / (176 * MIB)).clamp(2, 16),
+            orders: (bytes / (640 * MIB)).clamp(1, 4),
+        };
+        opts.threads = workers;
+        opts.sort_mem_quads = opts.sort_mem_quads.clamp(1, plan.share(1792) / 32);
+        opts.batch_quads = opts.batch_quads.clamp(1, entries.min(opts.sort_mem_quads));
+        opts.batch_key_bytes = opts.batch_key_bytes.min(key_bytes);
+        opts.hot_key_bytes = opts.hot_key_bytes.min(plan.share(256));
+        Ok(plan)
+    }
+
+    /// Captured source keys can outlive parsing through generation publication.
+    pub fn change_tap_bytes(self) -> usize {
+        self.share(128)
+    }
+
+    /// Phase allocation in proportion to a 2816 MiB build.
+    pub fn share(self, mib: usize) -> usize {
+        self.bytes / (MAX_BYTES / MIB) * mib
+    }
+}
+
+fn capacity() -> Option<u64> {
+    let physical = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        s.lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    });
+    let limit = std::fs::read("/proc/self/cgroup").ok().and_then(|cg| {
+        cgroup_limit(
+            &cg,
+            std::fs::read("/proc/self/mountinfo").ok().as_deref(),
+            |p| std::fs::read_to_string(p).ok(),
+        )
+    });
+    physical.into_iter().chain(limit).min()
+}
+
+fn mount_path(bytes: &[u8]) -> PathBuf {
+    let mut path = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&b, tail)) = rest.split_first() {
+        if b == b'\\'
+            && let [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', more @ ..] = tail
+        {
+            path.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            rest = more;
+        } else {
+            path.push(b);
+            rest = tail;
+        }
+    }
+    OsString::from_vec(path).into()
+}
+
+fn has_memory(controllers: &[u8]) -> bool {
+    controllers.split(|&b| b == b',').any(|c| c == b"memory")
+}
+
+// Resolve mount roots before walking ancestors. A namespace can expose an
+// ancestor as /.. without exposing the intermediate path to the process.
+fn cgroup_limit(
+    cg: &[u8],
+    mounts: Option<&[u8]>,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<u64> {
+    let mut unified = None;
+    let mut legacy = None;
+    for line in cg.split(|&b| b == b'\n') {
+        let mut fields = line.splitn(3, |&b| b == b':');
+        let (Some(id), Some(controllers), Some(name)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let group = Path::new(OsStr::from_bytes(name));
+        if !group.is_absolute() || group.components().any(|c| c == Component::ParentDir) {
+            continue;
+        }
+        if id == b"0" && controllers.is_empty() {
+            unified = Some(group);
+        } else if has_memory(controllers) {
+            legacy = Some(group);
+        }
+    }
+    let mut limit = None;
+    for line in mounts
+        .unwrap_or(
+            b"0 0 0 / /sys/fs/cgroup rw - cgroup2 none rw\n\
+                     0 0 0 / /sys/fs/cgroup/memory rw - cgroup none rw,memory",
+        )
+        .split(|&b| b == b'\n')
+    {
+        let Some(sep) = memchr::memmem::find(line, b" - ") else {
+            continue;
+        };
+        let mut fs = line[sep + 3..].split(|&b| b == b' ');
+        let (group, files) = match (fs.next(), unified, legacy) {
+            (Some(b"cgroup2"), Some(group), _) => (group, ["memory.max", "memory.high"]),
+            (Some(b"cgroup"), _, Some(group)) if fs.nth(1).is_some_and(has_memory) => {
+                (group, ["memory.limit_in_bytes", "memory.stat"])
+            }
+            _ => continue,
+        };
+        let mut fields = line[..sep].split(|&b| b == b' ').skip(3);
+        let (Some(root), Some(mount)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (root, mount) = (mount_path(root), mount_path(mount));
+        let suffix = match group.strip_prefix(&root) {
+            Ok(s) => s,
+            _ if root.starts_with("/..")
+                && root.components().skip(1).all(|c| c == Component::ParentDir) =>
+            {
+                Path::new("")
+            }
+            _ => continue,
+        };
+        for ancestor in suffix.ancestors() {
+            let base = mount.join(ancestor);
+            for file in files {
+                let Some(contents) = read(&base.join(file)) else {
+                    continue;
+                };
+                // A v1 mount may hide a tighter ancestor above its root.
+                let value = if file == "memory.stat" {
+                    contents.lines().find_map(|line| {
+                        let mut fields = line.split_ascii_whitespace();
+                        if fields.next()? == "hierarchical_memory_limit" {
+                            fields.next()
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    Some(contents.trim())
+                };
+                // The unlimited v1 value is LONG_MAX rounded down to a page.
+                if let Some(n) = value.and_then(|s| s.parse::<u64>().ok())
+                    && n < (1 << 63) - 65536
+                {
+                    limit = Some(limit.map_or(n, |old: u64| old.min(n)));
+                }
+            }
+        }
+    }
+    limit
+}
+
+/// Credit shared by independently growing buffers in one phase. A lease
+/// travels with a queued result until its consumer releases the allocation.
+pub(super) fn pool(bytes: usize) -> sparkles_budget::ParentHandle {
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let limit = bytes as u64;
+    let used = Arc::new(AtomicU64::new(0));
+    let release = used.clone();
+    MemoryDomain::new().parent(
+        move |n| {
+            used.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_add(n).filter(|&v| v <= limit)
+            })
+            .map(|_| ())
+            .map_err(|v| ParentRefused::Limit {
+                limit,
+                requested: v.saturating_add(n),
+                scope: Scope::Work,
+            })
+        },
+        move |n| {
+            release.fetch_sub(n, Ordering::Relaxed);
+        },
+    )
+}
+
+pub(super) fn refused(e: sparkles_budget::ParentRefused) -> Error {
+    match e {
+        sparkles_budget::ParentRefused::Limit {
+            limit, requested, ..
+        } => Error::BudgetExceeded(Budget {
+            kind: BudgetKind::Memory,
+            limit,
+            requested,
+        }),
+        _ => Error::Corrupt(format!("builder memory accounting: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_ancestors_and_pressure_bound_the_plan() {
+        let mounts = b"1 2 0:4 /pod /sys/a\\040b rw - cgroup2 none rw\n";
+        let limit = cgroup_limit(b"0::/pod/child/\xff \n", Some(mounts), |p| {
+            match p.as_os_str().as_bytes() {
+                b"/sys/a b/child/\xff /memory.max" => Some((10u64 << 30).to_string()),
+                b"/sys/a b/child/memory.high" => Some((1u64 << 30).to_string()),
+                b"/sys/a b/memory.max" => Some((2u64 << 30).to_string()),
+                _ => None,
+            }
+        });
+        assert_eq!(limit, Some(1 << 30));
+        assert_eq!(cgroup_limit(b"0::/other", Some(mounts), |_| panic!()), None);
+        assert_eq!(
+            cgroup_limit(b"0::/pod/../sibling", Some(mounts), |_| panic!()),
+            None
+        );
+        assert_eq!(
+            cgroup_limit(
+                b"0::/app",
+                Some(b"1 2 3 /.. /cg rw - cgroup2 none rw"),
+                |p| { (p == Path::new("/cg/memory.max")).then(|| "42".into()) }
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            cgroup_limit(b"0::/foo", None, |p| {
+                (p == Path::new("/sys/fs/cgroup/memory.max")).then(|| "10".into())
+            }),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn legacy_memory_controller_and_hybrid_mounts_obey_the_tightest_ancestor() {
+        let cg = b"2:cpu:/ignored\n4:cpuacct,memory:/pod/a/b\n0::/unified\n";
+        let mounts = b"1 2 3 /pod /legacy rw - cgroup cgroup rw,cpuacct,memory\n\
+                       2 2 3 / /cpu rw - cgroup memory rw,cpu\n\
+                       3 2 3 / /unified rw - cgroup2 none rw\n";
+        let limit = cgroup_limit(cg, Some(mounts), |p| match p.to_str().unwrap() {
+            "/legacy/a/b/memory.limit_in_bytes" => Some((8u64 << 30).to_string()),
+            "/legacy/a/memory.limit_in_bytes" => Some((2u64 << 30).to_string()),
+            "/legacy/memory.limit_in_bytes" => Some((4u64 << 30).to_string()),
+            "/unified/unified/memory.high" => Some((3u64 << 30).to_string()),
+            p if p.starts_with("/cpu/") => panic!("unrelated controller"),
+            _ => None,
+        });
+        assert_eq!(limit, Some(2 << 30));
+    }
+
+    #[test]
+    fn legacy_hierarchy_above_mount_root_and_unlimited_values() {
+        let cg = b"7:memory:/pod/worker\n0::/worker";
+        let mounts = b"1 2 3 /pod /mem rw - cgroup none rw,memory\n\
+                       2 2 3 / /cg rw - cgroup2 none rw";
+        for (hierarchy, expected) in [
+            ("9223372036854771712", None),
+            ("18446744073709551615", None),
+            ("536870912", Some(512 << 20)),
+        ] {
+            assert_eq!(
+                cgroup_limit(cg, Some(mounts), |p| match p.to_str()? {
+                    "/mem/worker/memory.limit_in_bytes" => Some("9223372036854771712\n".into()),
+                    "/mem/worker/memory.stat" => Some(format!(
+                        "cache 42\nhierarchical_memsw_limit 1\nhierarchical_memory_limit {hierarchy}\n"
+                    )),
+                    "/mem/memory.limit_in_bytes" => Some("-1".into()),
+                    "/cg/worker/memory.max" | "/cg/memory.high" => Some("max\n".into()),
+                    _ => None,
+                }),
+                expected
+            );
+        }
+        assert_eq!(
+            cgroup_limit(b"1:memory:/a", None, |p| (p
+                == Path::new("/sys/fs/cgroup/memory/a/memory.limit_in_bytes"))
+            .then(|| "123".into())),
+            Some(123)
+        );
+    }
+
+    #[test]
+    fn phase_limits_scale_and_respect_smaller_options() {
+        for capacity in [None, Some(4 << 30), Some(12 << 30)] {
+            let mut opts = BuildOptions {
+                threads: 20,
+                ..Default::default()
+            };
+            let p = BuildPlan::for_capacity(&mut opts, capacity).unwrap();
+            assert_eq!(p.bytes, 2816 * MIB);
+            assert_eq!(opts.threads, 12);
+            assert_eq!(p.workers * p.flush_group, 24);
+            assert_eq!(opts.sort_mem_quads, 58_720_256);
+            assert_eq!(opts.hot_key_bytes, 256 * MIB);
+            assert!(
+                p.workers * (120 * MIB + p.flush_group * 8 * MIB)
+                    + p.share(512 + 320 + 96 + 128)
+                    + p.change_tap_bytes()
+                    <= p.bytes
+            );
+        }
+        let mut opts = BuildOptions {
+            threads: 32,
+            sort_mem_quads: 33,
+            hot_key_bytes: 0,
+            ..Default::default()
+        };
+        let p = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        assert_eq!(p.bytes, 156 * MIB);
+        assert_eq!((p.workers, p.orders, p.remappers, p.fan_in), (1, 1, 1, 2));
+        assert_eq!(
+            (opts.batch_quads, opts.sort_mem_quads, opts.hot_key_bytes),
+            (33, 33, 0)
+        );
+        assert!(matches!(
+            BuildPlan::for_capacity(&mut opts, Some(64 << 20)),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn simultaneous_leases_cannot_overcommit_or_leak() {
+        let pool = pool(100);
+        let mut a = pool.reserve(64).unwrap();
+        let b = pool.reserve(36).unwrap();
+        assert!(a.try_grow(1).is_err());
+        drop(b);
+        a.try_grow(36).unwrap();
+        assert!(pool.reserve(1).is_err());
+        drop(a);
+        assert!(pool.reserve(100).is_ok());
+    }
+
+    #[test]
+    fn tiny_slot_flushes_whole_quads_before_growth() {
+        use crate::builder::{Builder, Slot};
+        use crate::id::Id;
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions {
+            threads: 1,
+            ..Default::default()
+        };
+        let mut plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        plan.entries = 8;
+        plan.key_bytes = 32;
+        let builder = Builder::with_plan(dir.path(), opts, plan).unwrap();
+        let mut sink = builder.encoder(builder.new_scope());
+        for i in 0..31 {
+            let k = format!("<urn:{i}");
+            sink.push_slots([
+                Slot::Key(k.as_bytes()),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::bnode(i)),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+            assert!(sink.keys.bytes.capacity() <= plan.key_bytes);
+            assert!(sink.keys.len() <= plan.entries);
+            assert!(sink.quads.wide.capacity() <= plan.entries);
+        }
+        sink.flush().unwrap();
+        drop(sink);
+        assert!(builder.batches.lock().len() > 1);
+        assert_eq!(builder.finish().unwrap().quads, 31);
+    }
+}

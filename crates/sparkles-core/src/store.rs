@@ -2900,7 +2900,9 @@ pub struct StoreOptions {
     /// holds at most this many quads, when both states together hold at most this many, or
     /// when the quads the commit can have changed number at most this many: the quads it
     /// loads, the quads of the graphs it drops and its transaction's own changes, counted
-    /// with duplicates. A larger one is recorded with its counts only.
+    /// with duplicates. Detail must also fit the bulk history memory allowance,
+    /// which scales with the build plan up to 128 MiB. If no complete path fits,
+    /// the log keeps the commit metadata and counts only.
     pub change_log_bulk_max_quads: u64,
     /// Branches per dataset, `main` included ([`Store::create_branch`] refuses more).
     pub max_branches: usize,
@@ -3618,6 +3620,8 @@ struct GenerationInput<'a> {
     fence: Option<crate::managed::GraphFence>,
     /// the most changed quads the build collects for the change log
     change_cap: Option<u64>,
+    /// History credit left after retaining candidate ids.
+    change_bytes: usize,
     opts: &'a crate::guard::WriteOptions,
 }
 
@@ -3630,6 +3634,8 @@ struct BuiltGeneration {
     meta: IndexMeta,
     /// the quads the sources gave, when the change tap collected them all
     sourced: Option<Vec<QuadKey>>,
+    /// History credit left while the source evidence remains live.
+    change_bytes: usize,
     /// `extra_quads` retained when `keep_extra_after_write` was true, otherwise empty
     retained_extra: Vec<[Id; 4]>,
     /// replayable bounded `SortedQuadRuns` retained for direct changelog streaming when
@@ -3655,7 +3661,8 @@ struct BulkPublish<'a, 'h> {
     prior: Arc<Snapshot>,
     message: Option<Arc<str>>,
     dry: Option<crate::preview::DryRun>,
-    change_cap: Option<u64>,
+    /// History allowance before the build retained any candidate evidence.
+    history_byte_limit: usize,
     extra_over_cap: bool,
     /// whether bounded `SortedQuadRuns` contributed to the generation
     has_extra_runs: bool,
@@ -10034,7 +10041,7 @@ impl Store {
             return Err(Error::Poisoned);
         }
         let snap = self.snapshot();
-        let graphs: Vec<Id> = match &target {
+        let mut graphs: Vec<Id> = match &target {
             ReplaceTarget::Default => vec![Id::DEFAULT_GRAPH],
             ReplaceTarget::Named(n) => snap.lookup_iri(n.as_str()).into_iter().collect(),
             ReplaceTarget::All => {
@@ -10050,6 +10057,10 @@ impl Store {
                 })
                 .collect(),
         };
+        if matches!(target, ReplaceTarget::Graphs(_)) {
+            graphs.sort_unstable();
+            graphs.dedup();
+        }
         let start_len = snap.len();
         // An unrestricted replace of the whole dataset drops every graph of `snap`: its
         // deletions are the snapshot's size, and the build feeds none of the old rows.
@@ -10059,9 +10070,11 @@ impl Store {
         let dropped = if drop_all {
             start_len
         } else {
-            let mut dropped = 0;
+            let mut dropped = 0u64;
             for g in &graphs {
-                dropped += snap.count(Perm::Gspo, &[g.0])?;
+                dropped = dropped
+                    .checked_add(snap.count(Perm::Gspo, &[g.0])?)
+                    .ok_or_else(|| Error::invalid("bulk deletion count overflow"))?;
             }
             dropped
         };
@@ -10213,17 +10226,29 @@ impl Store {
         // What a bulk commit into a dataset that is not empty changes: the quads of its
         // sources and of the graphs it drops are collected as the build reads them, up to
         // the change log's limit, so the log need not compare the two states.
-        let change_cap = if dry.is_none() && !prior.is_empty() {
-            self.bulk_change_cap()
-        } else {
-            None
-        };
+        let history_cap = dry.is_none().then(|| self.bulk_change_cap()).flatten();
+        let change_cap = history_cap.filter(|_| !prior.is_empty());
+        let history_byte_limit = history_cap.map_or(0, |_| changelog::change_bytes());
+        let mut change_bytes = history_byte_limit;
         let has_extra_runs = !extra_runs.is_empty();
         let runs_min_len: u64 = extra_runs.iter().fold(0u64, |acc, r| {
             acc.saturating_add(r.exact_len().unwrap_or_else(|| r.min_len()))
         });
         let mut extra_over_cap = change_cap
             .is_some_and(|cap| (extra_quads.len() as u64).saturating_add(runs_min_len) > cap);
+        // The guard and preview still get their inputs even when optional
+        // history cannot retain a complete set of candidates.
+        if change_cap.is_some() && !extra_over_cap {
+            let held = extra_runs.iter().filter(|r| !r.is_spilled()).fold(
+                extra_quads.capacity().saturating_mul(size_of::<[Id; 4]>()),
+                |bytes, r| bytes.saturating_add(r.replay_working_set_bytes()),
+            );
+            if held > change_bytes {
+                extra_over_cap = true;
+            } else {
+                change_bytes -= held;
+            }
+        }
         let needs_guard_bulk = drop_graphs.is_empty()
             && !has_extra_runs
             && self.guard().is_some()
@@ -10237,8 +10262,11 @@ impl Store {
         // `replace_graph_bulk` reverted `self.log` still appear in bounded changelog candidates.
         let mut prior_dropped: Option<Vec<[Id; 4]>> = None;
         if let Some(cap) = change_cap
+            && !extra_over_cap
             && !drop_graphs.is_empty()
         {
+            // Leave room for both allocations while the vector grows.
+            let cap = cap.min((change_bytes / (4 * size_of::<[Id; 4]>())) as u64);
             let mut v = Vec::new();
             let mut over = false;
             let mut since_check = 0usize;
@@ -10287,6 +10315,7 @@ impl Store {
                     .map_err(SparqlLoadError::Store)?;
             }
             if !over {
+                change_bytes = change_bytes.saturating_sub(v.capacity() * size_of::<[Id; 4]>());
                 prior_dropped = Some(v);
             }
         }
@@ -10306,7 +10335,10 @@ impl Store {
                 drop_graphs,
                 drop_all: bulk.drop_all,
                 fence,
-                change_cap,
+                change_cap: change_cap.filter(|_| {
+                    !extra_over_cap && (drop_graphs.is_empty() || prior_dropped.is_some())
+                }),
+                change_bytes,
                 opts: o,
             },
         )?;
@@ -10326,7 +10358,7 @@ impl Store {
                 prior,
                 message,
                 dry,
-                change_cap,
+                history_byte_limit,
                 extra_over_cap,
                 has_extra_runs,
                 drop_graphs,
@@ -10356,6 +10388,7 @@ impl Store {
             tmp,
             meta,
             sourced,
+            change_bytes,
             retained_extra,
             retained_runs,
             extra_over_cap: _,
@@ -10371,7 +10404,7 @@ impl Store {
             prior,
             message,
             dry,
-            change_cap,
+            history_byte_limit,
             extra_over_cap,
             has_extra_runs,
             drop_graphs,
@@ -10481,6 +10514,17 @@ impl Store {
             cleanup_dir(&dir);
             return Err(SparqlLoadError::Store(e));
         }
+        let Some((seq, inserted)) = head_seq.checked_add(1).zip(
+            bulk.start_len
+                .checked_sub(bulk.net_del)
+                .and_then(|kept| meta.quads.checked_sub(kept)),
+        ) else {
+            drop(tmp);
+            cleanup_dir(&dir);
+            return Err(SparqlLoadError::Store(Error::invalid(
+                "invalid bulk publication counts",
+            )));
+        };
         let mut storage = crate::preview::StorageCheck::default();
         let old = snap.generation.dir.as_deref();
         if dry.is_some() {
@@ -10534,10 +10578,10 @@ impl Store {
             }
         };
         let head = CommitInfo {
-            seq: w.head.seq + 1,
+            seq,
             timestamp_ms: self.commit_time(&w.head),
             kind: bulk.kind,
-            inserted: (meta.quads + bulk.net_del).saturating_sub(bulk.start_len),
+            inserted,
             deleted: bulk.net_del,
             quads: meta.quads,
             generation: commit::generation_number(&name),
@@ -10804,17 +10848,15 @@ impl Store {
             .build();
         self.rebuild_text_locked(&mut new_snap, &prior);
         // the bulk commit's changes, while the state before it is at hand
-        let candidates = if extra_over_cap {
-            None
-        } else {
-            change_cap.map(|_| changelog::BulkCandidates {
-                sources: sourced,
-                dropped,
-                view: candidate_view,
-                log: txn_log.unwrap_or(&[]),
-                bulk: &retained_extra,
-                bulk_runs: &retained_runs,
-            })
+        let candidates = changelog::BulkCandidates {
+            byte_limit: history_byte_limit,
+            remaining_bytes: change_bytes,
+            sources: sourced.filter(|_| !extra_over_cap),
+            dropped,
+            view: candidate_view,
+            log: txn_log.unwrap_or(&[]),
+            bulk: retained_extra,
+            bulk_runs: retained_runs,
         };
         let change = self.bulk_change(
             &head,
@@ -10824,8 +10866,6 @@ impl Store {
             &new_snap,
             candidates,
         );
-        // Release any retained disk-backed run files immediately after changelog recording.
-        drop(retained_runs);
         // a new generation needs its own spatial base
         self.rebuild_geo_locked(&mut new_snap, snap);
         // The bulk commit has no change list, so the tail announces no delta, and it
@@ -10923,6 +10963,7 @@ impl Store {
             drop_all,
             fence,
             change_cap,
+            mut change_bytes,
             opts: o,
         } = input;
         let (dir, name, tmp) = match &self.root {
@@ -10937,7 +10978,10 @@ impl Store {
                     .and_then(|x| x.parse().ok())
                     .unwrap_or(0)
                     .max(self.compaction.reserved.load(Ordering::Relaxed))
-                    + 1;
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        SparqlLoadError::Store(Error::invalid("bulk generation number overflow"))
+                    })?;
                 let name = format!("gen-{n:04}");
                 let dir = root.join(&name);
                 (dir, name, None)
@@ -10986,7 +11030,7 @@ impl Store {
                 builder = builder.with_graph_fence(f);
             }
             if let Some(cap) = change_cap {
-                builder = builder.with_change_tap(cap);
+                builder = builder.with_change_tap(cap, change_bytes);
             }
             // A whole-dataset drop reads no old row: no graph of `snap` is walked, and no
             // set of the dropped graphs is built. Many dropped graphs are looked up by
@@ -11043,7 +11087,10 @@ impl Store {
                 })?;
             }
             parsed = builder.input_quads() - before;
-            sourced = builder.take_tapped();
+            if let Some((keys, remaining)) = builder.take_tapped() {
+                sourced = Some(keys);
+                change_bytes = remaining;
+            }
             builder.add_prefixes(self.prefixes());
             let meta = builder.finish().map_err(SparqlLoadError::Store)?;
             // a write stopped while it was built publishes nothing
@@ -11059,6 +11106,7 @@ impl Store {
                 tmp,
                 meta,
                 sourced,
+                change_bytes,
                 retained_extra,
                 retained_runs,
                 extra_over_cap: runs_over_cap,
@@ -11453,10 +11501,14 @@ fn write_snapshot_with_runs(
             }
             let q = q?;
             push(&q)?;
-            run_count += 1;
+            run_count = run_count
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("bulk run count overflow"))?;
         }
         runs.set_exact_len(run_count);
-        runs_total = runs_total.saturating_add(run_count);
+        runs_total = runs_total
+            .checked_add(run_count)
+            .ok_or_else(|| Error::invalid("bulk run count overflow"))?;
     }
     enc.flush()?;
     Ok(runs_total)
@@ -13693,7 +13745,10 @@ impl WriteTxn<'_> {
         let commit = BulkCommit {
             hook,
             kind: self.kind,
-            net_del: self.net_del + drop_net_del,
+            net_del: self
+                .net_del
+                .checked_add(drop_net_del)
+                .ok_or_else(|| Error::invalid("bulk deletion count overflow"))?,
             start_len: self.base.len(),
             default_graph,
             admission: self.managed_admission.take(),

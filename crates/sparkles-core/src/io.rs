@@ -92,7 +92,7 @@ pub struct Source {
 
 impl Source {
     #[inline]
-    fn as_io_ref(&self) -> sparkles_io::io::SourceRef<'_> {
+    pub(crate) fn as_io_ref(&self) -> sparkles_io::io::SourceRef<'_> {
         sparkles_io::io::SourceRef {
             data: &self.data,
             format: self.format,
@@ -212,7 +212,7 @@ pub trait QuadSink: Send {
     fn finish(self) -> Result<()>;
 }
 
-struct SinkAdapter<S>(S);
+pub(crate) struct SinkAdapter<S>(pub(crate) S);
 
 impl<S: QuadSink> sparkles_io::io::QuadSink<Error> for SinkAdapter<S> {
     #[inline]

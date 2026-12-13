@@ -386,6 +386,10 @@ impl SortedQuadSpooler {
     #[inline]
     fn push_inner(&mut self, quad: [Id; 4], check: &dyn Fn() -> Result<()>) -> Result<()> {
         self.check_not_poisoned()?;
+        if self.pushed >= UNKNOWN_LEN - 1 {
+            self.poisoned = true;
+            return Err(Error::invalid("quad spool row count overflow"));
+        }
         match self.graph_scope {
             GraphScope::Empty => self.graph_scope = GraphScope::Single(quad[3]),
             GraphScope::Single(g) if g == quad[3] => {}
@@ -588,7 +592,9 @@ impl SortedQuadSpooler {
 
     fn next_run_path(&mut self) -> Result<PathBuf> {
         let id = self.next_run_id;
-        self.next_run_id += 1;
+        self.next_run_id = id
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("spool run count overflow"))?;
         let dir = self.ensure_dir()?;
         Ok(dir.join(format!("run-{id:06}.bin")))
     }
@@ -608,10 +614,10 @@ impl SortedQuadSpooler {
             }));
         }
         let path = self.next_run_path()?;
-        let disk_budget = self
-            .opts
-            .max_disk_bytes
-            .map(|limit| (self.disk_bytes, limit));
+        let disk_budget = Some((
+            self.disk_bytes,
+            self.opts.max_disk_bytes.unwrap_or(u64::MAX),
+        ));
         let bytes = match runs::write_run_bounded(
             &path,
             &self.buf,
@@ -625,7 +631,10 @@ impl SortedQuadSpooler {
                 return Err(e);
             }
         };
-        self.disk_bytes = self.disk_bytes.saturating_add(bytes);
+        self.disk_bytes = self
+            .disk_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| Error::invalid("spool byte count overflow"))?;
         self.peak_disk_bytes = self.peak_disk_bytes.max(self.disk_bytes);
         self.runs.push(RunFile {
             path,
@@ -679,10 +688,10 @@ impl SortedQuadSpooler {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<RunFile> {
         let out_path = self.next_run_path()?;
-        let disk_budget = self
-            .opts
-            .max_disk_bytes
-            .map(|limit| (self.disk_bytes, limit));
+        let disk_budget = Some((
+            self.disk_bytes,
+            self.opts.max_disk_bytes.unwrap_or(u64::MAX),
+        ));
         let res = (|| -> Result<(u64, u64)> {
             let mut cursors = Vec::with_capacity(batch.len());
             for r in batch {
@@ -713,7 +722,10 @@ impl SortedQuadSpooler {
         })();
         match res {
             Ok((bytes, len)) => {
-                self.disk_bytes = self.disk_bytes.saturating_add(bytes);
+                self.disk_bytes = self
+                    .disk_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(|| Error::invalid("spool byte count overflow"))?;
                 self.peak_disk_bytes = self.peak_disk_bytes.max(self.disk_bytes);
                 Ok(RunFile {
                     path: out_path,
@@ -1107,6 +1119,15 @@ mod tests {
             Id::from_i64(o).unwrap(),
             Id::from_i64(g).unwrap(),
         ]
+    }
+
+    #[test]
+    fn overflowing_spool_does_not_finish_as_an_empty_replacement() {
+        let mut spooler = SortedQuadSpooler::with_defaults();
+        spooler.pushed = UNKNOWN_LEN - 1;
+        assert!(spooler.push(make_quad(1, 2, 3, 4)).is_err());
+        assert!(spooler.is_poisoned());
+        assert!(spooler.finish().is_err());
     }
 
     #[test]

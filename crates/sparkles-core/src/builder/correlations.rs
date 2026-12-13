@@ -23,14 +23,17 @@
 //! the member is dropped with its reason, and the planner estimates as without it.
 //! Releases before these statistics ignore the member.
 
+use super::memory::{self, MIB};
 use super::{CharSet, MAX_CHARSETS, class_item};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{self, Id, Tag};
 use crate::index::{Perm, PermIndex};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// The version of `correlations` this build writes and reads (see
@@ -162,6 +165,7 @@ pub(crate) fn keep_top(sets: SetMap, cap: usize, rest: &mut RestTally) -> Vec<Ch
         rest.add(c.subjects, &c.preds, &c.triples, 1);
     }
     v.truncate(cap);
+    v.shrink_to_fit();
     v
 }
 
@@ -423,10 +427,48 @@ impl NodeTally {
 }
 
 /// What one piece of the node pass counted.
-#[derive(Default)]
 struct Piece {
     sets: SetMap,
     rest: RestTally,
+    set_bytes: usize,
+    tally_width: usize,
+    credit: sparkles_budget::MemoryLease,
+}
+
+impl Piece {
+    fn new(pool: &sparkles_budget::ParentHandle) -> Result<Self> {
+        Ok(Self {
+            sets: SetMap::default(),
+            rest: RestTally::default(),
+            set_bytes: 0,
+            tally_width: 0,
+            credit: pool.reserve(0).map_err(memory::refused)?,
+        })
+    }
+
+    // A single node can have a very wide signature. Bound the scratch
+    // vectors while visiting it, before the completed signature is ranked.
+    fn check_tally(&mut self, tally: &NodeTally) -> Result<()> {
+        let width = tally.items.len() + tally.classes.len();
+        if width > self.tally_width {
+            self.tally_width = width.next_multiple_of(1024);
+            self.charge(0)?;
+        }
+        Ok(())
+    }
+
+    // Include the global hash and ranking copies, the worker's signature
+    // and counts and room to reduce worker maps. Keep high-water credit
+    // after pruning since hash tables keep their capacity.
+    fn charge(&mut self, extra: usize) -> Result<()> {
+        let need = self.set_bytes + extra + 128 * (self.rest.items.len() + self.tally_width);
+        if need as u64 > self.credit.bytes() {
+            self.credit
+                .try_grow(need as u64 - self.credit.bytes())
+                .map_err(memory::refused)?;
+        }
+        Ok(())
+    }
 }
 
 /// Count the node sets of the generation in `dir`, whose SPO and OPS are written, on
@@ -445,8 +487,21 @@ pub(crate) fn node_sets_seen(
     seen: usize,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest)> {
-    let spo = PermIndex::open(dir, Perm::Spo)?;
-    let ops = PermIndex::open(dir, Perm::Ops)?;
+    node_sets_budgeted(dir, rdf_type, threads, seen, usize::MAX, interrupted)
+}
+
+pub(super) fn node_sets_budgeted(
+    dir: &Path,
+    rdf_type: Option<u64>,
+    threads: usize,
+    seen: usize,
+    bytes: usize,
+    interrupted: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<(Vec<CharSet>, Rest)> {
+    let spo = Columns::open(dir, Perm::Spo, bytes / 10)?;
+    let ops = Columns::open(dir, Perm::Ops, bytes / 10)?;
+    let pool = memory::pool(bytes / 2);
+    let threads = threads.min((bytes / (128 * MIB)).max(1));
     // pieces of the node ids, split at block boundaries of both permutations
     let mut cuts: Vec<u64> = spo
         .blocks
@@ -484,6 +539,7 @@ pub(crate) fn node_sets_seen(
         seen,
         Rank::Hash,
         Some(&sketch),
+        &pool,
         interrupted,
     )?;
     let (sets, rest) = match first {
@@ -498,6 +554,7 @@ pub(crate) fn node_sets_seen(
             seen,
             Rank::Sketch(&sketch),
             None,
+            &pool,
             interrupted,
         )? {
             Ok(done) => done,
@@ -516,14 +573,15 @@ pub(crate) fn node_sets_seen(
 /// signatures it admits whatever the order of the nodes.
 #[allow(clippy::too_many_arguments)]
 fn count_pass(
-    spo: &PermIndex,
-    ops: &PermIndex,
+    spo: &Columns,
+    ops: &Columns,
     ranges: &[(u64, Option<u64>)],
     threads: usize,
     rdf_type: Option<u64>,
     seen: usize,
     rank: Rank<'_>,
     fill: Option<&Sketch>,
+    pool: &sparkles_budget::ParentHandle,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<std::result::Result<(SetMap, RestTally), ()>> {
     let admitted = Admitted {
@@ -537,7 +595,7 @@ fn count_pass(
         let handles: Vec<_> = (0..threads.max(1).min(ranges.len().max(1)))
             .map(|_| {
                 s.spawn(|| -> Result<Piece> {
-                    let mut acc = Piece::default();
+                    let mut acc = Piece::new(pool)?;
                     let mut worst = None;
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -577,6 +635,7 @@ fn count_pass(
     // with all its nodes; a piece's sets admitted earlier and pushed out later go to the
     // remainder with the nodes that went there directly
     let state = admitted.state.into_inner();
+    drop(state.ranked);
     let mut sets = SetMap::default();
     let mut rest = RestTally::default();
     for r in results {
@@ -603,6 +662,65 @@ fn count_pass(
     Ok(Ok((sets, rest)))
 }
 
+/// Reading every page of a large mapped permutation retains input pages in
+/// RSS. Keep the checked segment directory and read only the columns needed
+/// for this block with positional I/O beyond the mapped allowance.
+struct Columns {
+    index: PermIndex,
+    file: Option<File>,
+}
+
+impl std::ops::Deref for Columns {
+    type Target = PermIndex;
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
+}
+
+impl Columns {
+    fn open(dir: &Path, perm: Perm, allowance: usize) -> Result<Self> {
+        let index = PermIndex::open(dir, perm)?;
+        let file = (index.disk_bytes() > allowance as u64)
+            .then(|| File::open(dir.join(format!("{}.dat", perm.name()))))
+            .transpose()?;
+        Ok(Self { index, file })
+    }
+
+    fn column(&self, b: usize, c: usize, buf: &mut Vec<u8>) -> Result<crate::index::Col> {
+        let (Some(file), Some(segs)) = (&self.file, &self.segs) else {
+            return self.decode_col(b, c);
+        };
+        let m = &self.blocks[b];
+        let bad = || Error::Corrupt(format!("{} block {b} column {c}", self.perm.name()));
+        let off = m
+            .offset
+            .checked_add(m.col_len[..c].iter().map(|&n| u64::from(n)).sum())
+            .ok_or_else(bad)?;
+        let len = m.col_len[c] as usize;
+        // Every frame starts with a length and encodes at most ten bytes
+        // per row. Check before allocating even for a corrupt directory.
+        let rows = m.rows as usize;
+        if rows > crate::index::BLOCK_ROWS || len > rows * 32 {
+            return Err(bad());
+        }
+        buf.resize(len, 0);
+        file.read_exact_at(buf, off)?;
+        let mut out = vec![0; rows];
+        let mut bytes = buf.as_slice();
+        for (s, dst) in out.chunks_mut(segs.seg_rows).enumerate() {
+            let (frame, rest) = bytes
+                .split_at_checked(segs.frame_len(b, s, c))
+                .ok_or_else(bad)?;
+            crate::index::decode_frame_into(frame, dst)?;
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            return Err(bad());
+        }
+        Ok(out.into())
+    }
+}
+
 /// The blocks of `perm` that hold keys whose first column is in `[lo, hi)`.
 fn blocks_of(perm: &PermIndex, lo: u64, hi: Option<u64>) -> std::ops::Range<usize> {
     let b0 = perm.blocks.partition_point(|m| m.last[0] < lo);
@@ -615,7 +733,8 @@ fn blocks_of(perm: &PermIndex, lo: u64, hi: Option<u64>) -> std::ops::Range<usiz
 
 /// Rows of one permutation, read block by block, with the columns `cols` decoded.
 struct Rows<'a> {
-    perm: &'a PermIndex,
+    perm: &'a Columns,
+    buf: Vec<u8>,
     blocks: std::ops::Range<usize>,
     cols: &'a [usize],
     cur: Vec<crate::index::Col>,
@@ -624,9 +743,10 @@ struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn new(perm: &'a PermIndex, blocks: std::ops::Range<usize>, cols: &'a [usize]) -> Rows<'a> {
+    fn new(perm: &'a Columns, blocks: std::ops::Range<usize>, cols: &'a [usize]) -> Rows<'a> {
         Rows {
             perm,
+            buf: Vec::new(),
             blocks,
             cols,
             cur: Vec::new(),
@@ -643,7 +763,7 @@ impl<'a> Rows<'a> {
             };
             self.cur.clear();
             for &c in self.cols {
-                self.cur.push(self.perm.decode_col(b, c)?);
+                self.cur.push(self.perm.column(b, c, &mut self.buf)?);
             }
             self.i = 0;
             self.n = self.perm.blocks[b].rows as usize;
@@ -660,8 +780,8 @@ impl<'a> Rows<'a> {
 /// rows from SPO and their incoming rows from OPS together, in node order.
 #[allow(clippy::too_many_arguments)]
 fn count_piece(
-    spo: &PermIndex,
-    ops: &PermIndex,
+    spo: &Columns,
+    ops: &Columns,
     lo: u64,
     hi: Option<u64>,
     rdf_type: Option<u64>,
@@ -698,10 +818,12 @@ fn count_piece(
         };
         while s_ok && sr[0] == node {
             tally.out(sr[1], sr[2], rdf_type);
+            acc.check_tally(&tally)?;
             s_ok = adv(&mut s, &mut sr)?;
         }
         while o_ok && or[0] == node {
             tally.inn(or[1], 1);
+            acc.check_tally(&tally)?;
             o_ok = adv(&mut o, &mut or)?;
         }
         tally.finish(&mut items, &mut counts);
@@ -711,7 +833,7 @@ fn count_piece(
         if let Some(f) = fill {
             f.add(sig_hash(&items));
         }
-        tally_node(admitted, worst, acc, &items, &counts);
+        tally_node(admitted, worst, acc, &items, &counts)?;
     }
     Ok(())
 }
@@ -877,11 +999,16 @@ impl Admitted<'_> {
         acc.sets.retain(|k, (n, t)| {
             let keep = st.sigs.contains(k);
             if !keep {
+                acc.set_bytes -= set_bytes(k);
                 rest.add(*n, k, t, 1);
             }
             keep
         });
     }
+}
+
+fn set_bytes(items: &[u64]) -> usize {
+    384 + 32 * items.len()
 }
 
 /// Count one node of signature `items`, with `counts` triples per item, into `acc`: into
@@ -892,23 +1019,28 @@ fn tally_node(
     acc: &mut Piece,
     items: &[u64],
     counts: &[u64],
-) {
+) -> Result<()> {
     if let Some((n, t)) = acc.sets.get_mut(items) {
         *n += 1;
         for (x, c) in t.iter_mut().zip(counts) {
             *x += c;
         }
-        return;
+        return Ok(());
     }
+    let size = set_bytes(items);
+    acc.charge(size)?;
     if !admitted.admit(items, worst) {
         acc.rest.add(1, items, counts, 1);
-        return;
+        return acc.charge(0);
     }
+    acc.set_bytes += size;
     acc.sets
         .insert(items.to_vec().into_boxed_slice(), (1, counts.to_vec()));
     if acc.sets.len() >= admitted.cap.saturating_mul(2).max(2) {
         admitted.prune(acc);
+        acc.charge(0)?;
     }
+    Ok(())
 }
 
 /// What is wrong with the shape of `c` among the statistics `s`, for `sparkles check`.
@@ -973,9 +1105,9 @@ mod tests {
         // worst rank, without the lock, and the pass must still see an overflow
         for order in [[0, 1], [1, 0]] {
             let a = admitted(1);
-            let (mut worst, mut acc) = (None, Piece::default());
+            let (mut worst, mut acc) = (None, Piece::new(&memory::pool(32 * MIB)).unwrap());
             for &i in &order {
-                tally_node(&a, &mut worst, &mut acc, &sigs[i], &[1]);
+                tally_node(&a, &mut worst, &mut acc, &sigs[i], &[1]).unwrap();
             }
             assert!(
                 a.overflowed.load(std::sync::atomic::Ordering::Relaxed),
@@ -992,9 +1124,9 @@ mod tests {
         // every signature ranks better than those before it, so each pushes one out
         let sigs = by_rank(10_000);
         let a = admitted(4);
-        let (mut worst, mut acc) = (None, Piece::default());
+        let (mut worst, mut acc) = (None, Piece::new(&memory::pool(32 * MIB)).unwrap());
         for s in sigs.iter().rev() {
-            tally_node(&a, &mut worst, &mut acc, s, &[2]);
+            tally_node(&a, &mut worst, &mut acc, s, &[2]).unwrap();
             assert!(acc.sets.len() <= 8, "{} sets held", acc.sets.len());
         }
         a.prune(&mut acc);
@@ -1008,5 +1140,37 @@ mod tests {
         for s in &sigs[..4] {
             assert!(st.sigs.contains(&s[..]));
         }
+    }
+
+    #[test]
+    fn positional_and_mapped_columns_agree_across_segments() {
+        use crate::index::{BLOCK_ROWS, PermWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PermWriter::create(dir.path(), Perm::Spo).unwrap();
+        for i in 0..(BLOCK_ROWS as u64 + 77) {
+            w.push([i, i % 5, u64::MAX - i, 0]).unwrap();
+        }
+        w.finish(dir.path(), Perm::Spo).unwrap();
+        let cols = Columns::open(dir.path(), Perm::Spo, 0).unwrap();
+        assert!(cols.file.is_some());
+        let mut buf = Vec::new();
+        for block in 0..cols.blocks.len() {
+            for column in 0..4 {
+                assert_eq!(
+                    cols.column(block, column, &mut buf).unwrap(),
+                    cols.decode_col(block, column).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signature_limit_refuses_wide_sets_instead_of_changing_ranking() {
+        let mut piece = Piece::new(&memory::pool(1024)).unwrap();
+        let mut worst = None;
+        let a = admitted(256);
+        let error = tally_node(&a, &mut worst, &mut piece, &[1; 128], &[1; 128]).unwrap_err();
+        assert!(matches!(error, Error::BudgetExceeded(_)));
+        assert!(piece.sets.is_empty());
     }
 }

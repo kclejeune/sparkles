@@ -26,10 +26,15 @@ mod codec;
 pub mod correlations;
 mod hotkeys;
 mod iostat;
+mod labels;
+mod lines;
+mod memory;
 pub mod quad_runs;
 mod runs;
 mod vocabmerge;
 
+pub use labels::LabelScope;
+use memory::BuildPlan;
 pub use quad_runs::{
     DEFAULT_MAX_BLOCK_ROWS, DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS,
     DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions, SortedKeyIter, SortedQuadIter, SortedQuadRuns,
@@ -39,7 +44,7 @@ pub use quad_runs::{
 use crate::error::{Error, Result};
 use crate::id::{self, Id, Tag};
 use crate::index::{Key, Perm, PermWriter};
-use crate::io::{QuadSink, Source, parse_source};
+use crate::io::{QuadSink, Source};
 use crate::sparql::cdt;
 use crate::store::QuadKey;
 use crate::vocab::Vocab;
@@ -67,7 +72,7 @@ pub struct BuildOptions {
     pub sort_mem_quads: usize,
     /// Memory for the keys that recur across batches, which are then written once for
     /// the whole load instead of once per batch (see [`hotkeys`]). They are held until
-    /// the parse ends, together with a filter of [`hotkeys::SEEN_BYTES`]. Zero turns
+    /// the parse ends, together with a filter of at most [`hotkeys::SEEN_BYTES`]. Zero turns
     /// this off.
     pub hot_key_bytes: usize,
     /// First blank node id to allocate.
@@ -357,34 +362,10 @@ struct BatchInfo {
     hot: u64,
     /// the size of the partial vocabulary file
     voc_bytes: u64,
+    max_key: usize,
     quads: u64,
     /// every [`vocabmerge::SAMPLE_EVERY`]th key of the partial vocabulary
     samples: Vec<vocabmerge::Sample>,
-}
-
-/// Blank node label scope (one per source document), sharded to reduce contention.
-pub struct LabelScope {
-    shards: Vec<Mutex<FxHashMap<Box<str>, u64>>>,
-}
-
-impl LabelScope {
-    fn new() -> LabelScope {
-        LabelScope {
-            shards: (0..32).map(|_| Mutex::new(FxHashMap::default())).collect(),
-        }
-    }
-    fn get(&self, label: &str, next: &AtomicU64) -> u64 {
-        let h = label
-            .bytes()
-            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64));
-        let mut shard = self.shards[(h % 32) as usize].lock();
-        if let Some(&id) = shard.get(label) {
-            return id;
-        }
-        let id = next.fetch_add(1, Ordering::Relaxed);
-        shard.insert(label.into(), id);
-        id
-    }
 }
 
 /// Provenance of a failure during [`Builder::add_source_classified`].
@@ -405,9 +386,14 @@ impl AddSourceError {
 
 pub struct Builder {
     dir: PathBuf,
-    tmp: PathBuf,
+    tmp: tempfile::TempDir,
     opts: BuildOptions,
+    memory: BuildPlan,
+    collector_pool: sparkles_budget::ParentHandle,
+    metadata: Mutex<sparkles_budget::MemoryLease>,
     batches: Mutex<Vec<BatchInfo>>,
+    // No failed encoder may leave an apparently complete generation.
+    flush_error: Mutex<Option<Error>>,
     next_batch: AtomicUsize,
     next_bnode: AtomicU64,
     prefixes: Mutex<BTreeMap<String, String>>,
@@ -434,8 +420,21 @@ pub struct Builder {
 struct ChangeTap {
     cap: u64,
     count: AtomicU64,
+    remaining: AtomicUsize,
     overflow: AtomicBool,
     keys: Mutex<Vec<QuadKey>>,
+}
+
+impl ChangeTap {
+    // Charges span all encoders and flushed batches. The tap is consumed
+    // once, so no credit needs to be returned before the build ends.
+    fn charge(&self, bytes: usize) -> bool {
+        self.remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_ok()
+    }
 }
 
 /// The messages of a long-running build, one per phase (`building POS`). A build does
@@ -454,19 +453,43 @@ pub enum Slot<'a> {
     Key(&'a [u8]),
 }
 
+/// The same optional history allowance applies to staged loads and recovery,
+/// where a reference builder need not exist. No headroom means no detail.
+pub(crate) fn change_log_bytes() -> usize {
+    BuildPlan::new(&mut BuildOptions::default()).map_or(0, BuildPlan::change_tap_bytes)
+}
+
 impl Builder {
     /// Start building an index generation in `dir` (must be empty or not exist).
-    pub fn new(dir: &Path, opts: BuildOptions) -> Result<Builder> {
+    pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
+        let memory = BuildPlan::new(&mut opts)?;
+        tracing::debug!(target: "sparkles::builder", ?memory, "bulk working sets");
+        Self::with_plan(dir, opts, memory)
+    }
+
+    fn with_plan(dir: &Path, opts: BuildOptions, memory: BuildPlan) -> Result<Builder> {
         std::fs::create_dir_all(dir)?;
-        let tmp = dir.join("tmp");
-        std::fs::create_dir_all(&tmp)?;
+        // The generation layout reserves this exact name. Only remove a
+        // directory this builder created, even when construction fails.
+        let tmp = tempfile::Builder::new()
+            .prefix("tmp")
+            .rand_bytes(0)
+            .tempdir_in(dir)?;
         Ok(Builder {
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
             hot: hotkeys::HotKeys::new(opts.hot_key_bytes as u64),
             opts,
+            memory,
+            collector_pool: memory::pool(memory.share(512)),
+            metadata: Mutex::new(
+                memory::pool(memory.share(128))
+                    .reserve(0)
+                    .map_err(memory::refused)?,
+            ),
             batches: Mutex::new(Vec::new()),
+            flush_error: Mutex::new(None),
             next_batch: AtomicUsize::new(0),
             prefixes: Mutex::new(BTreeMap::new()),
             input_quads: AtomicU64::new(0),
@@ -488,26 +511,30 @@ impl Builder {
     }
 
     /// Collect the quads that [`add_source`](Self::add_source) takes, as keys, unless
-    /// there are more than `cap` of them. The keys are held in memory until
+    /// the count or byte budget runs out. The keys are held in memory until
     /// [`take_tapped`](Self::take_tapped).
-    pub(crate) fn with_change_tap(mut self, cap: u64) -> Self {
+    pub(crate) fn with_change_tap(mut self, cap: u64, available: usize) -> Self {
         self.tap = Some(ChangeTap {
             cap,
             count: AtomicU64::new(0),
+            remaining: AtomicUsize::new(available.min(self.memory.change_tap_bytes())),
             overflow: AtomicBool::new(false),
             keys: Mutex::new(Vec::new()),
         });
         self
     }
 
-    /// The quads the sources gave, as keys in the order of their batches, once every
-    /// source is added. `None` without a tap, or when there were more than its cap.
-    pub(crate) fn take_tapped(&self) -> Option<Vec<QuadKey>> {
+    /// Return complete source evidence and the remaining credit for publication.
+    /// On overflow no keys survive and the distinct states can use the full allowance.
+    pub(crate) fn take_tapped(&self) -> Option<(Vec<QuadKey>, usize)> {
         let t = self.tap.as_ref()?;
         if t.overflow.load(Ordering::Relaxed) {
             return None;
         }
-        Some(std::mem::take(&mut *t.keys.lock()))
+        Some((
+            std::mem::take(&mut *t.keys.lock()),
+            t.remaining.load(Ordering::Relaxed),
+        ))
     }
 
     pub fn with_progress(mut self, f: MessageFn) -> Self {
@@ -574,11 +601,17 @@ impl Builder {
                 })
             }
         }
-        let scope = Arc::new(LabelScope::new());
+        let scope = self.new_scope();
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         self.report(&format!("parsing {}", src.name));
-        let prefixes = match parse_source(src, self.opts.threads, || TrackedSink {
-            inner: self.encoder(scope.clone()),
+        let prefixes = match lines::parse(src, self.memory, || TrackedSink {
+            inner: {
+                // Successful parsers explicitly finish their sinks. On an
+                // error, discard any incomplete batch without retrying I/O.
+                let mut encoder = self.encoder(scope.clone());
+                encoder.flush_on_drop = false;
+                encoder
+            },
             sink_err: Arc::clone(&sink_err),
         }) {
             Ok(prefixes) => prefixes,
@@ -586,11 +619,20 @@ impl Builder {
                 if let Some(se) = sink_err.lock().take() {
                     return Err(AddSourceError::Sink(se));
                 }
+                self.record_failure(&e);
                 return Err(AddSourceError::Source(e));
             }
         };
         self.add_prefixes(prefixes);
         Ok(())
+    }
+
+    // Explicit calls return the original error. Keep a diagnostic for finish
+    // even if the caller ignores that result and continues encoding.
+    fn record_failure(&self, error: &Error) {
+        self.flush_error
+            .lock()
+            .get_or_insert_with(|| Error::invalid(format!("bulk encoding failed: {error}")));
     }
 
     /// The quads parsed so far, duplicates included.
@@ -599,7 +641,7 @@ impl Builder {
     }
 
     pub fn new_scope(&self) -> Arc<LabelScope> {
-        Arc::new(LabelScope::new())
+        Arc::new(LabelScope::new(self.tmp.path(), self.memory.share(512)))
     }
 
     pub fn encoder(&self, scope: Arc<LabelScope>) -> Encoder<'_> {
@@ -611,7 +653,9 @@ impl Builder {
             order: Vec::new(),
             rank: Vec::new(),
             keybuf: Vec::with_capacity(128),
+            iri_buf: Vec::new(),
             taken: 0,
+            flush_on_drop: true,
             last: Default::default(),
             tapped: Vec::new(),
             tap_keys: FxHashMap::default(),
@@ -633,7 +677,12 @@ impl Builder {
         if quads.is_empty() {
             return Ok(());
         }
-        let id = self.next_batch.fetch_add(1, Ordering::Relaxed);
+        let id = self
+            .next_batch
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::invalid("bulk batch count overflow"))?;
+        let key_count =
+            u32::try_from(keys.len()).map_err(|_| Error::invalid("bulk key count overflow"))?;
         const NOT_HOT: u32 = u32::MAX;
         rank.clear();
         rank.resize(keys.len(), NOT_HOT);
@@ -650,9 +699,9 @@ impl Builder {
                         *r = h;
                     }
                 });
-            order.extend((0..keys.len() as u32).filter(|&i| rank[i as usize] == NOT_HOT));
+            order.extend((0..key_count).filter(|&i| rank[i as usize] == NOT_HOT));
         } else {
-            order.extend(0..keys.len() as u32);
+            order.extend(0..key_count);
         }
         order.par_sort_unstable_by(|&a, &b| keys.key(a).cmp(keys.key(b)));
         let own = order.len() as u32;
@@ -673,25 +722,29 @@ impl Builder {
         }
         if !used.is_empty() {
             let n = hotkeys::write_list(
-                &self.tmp.join(format!("b{id}.h")),
+                &self.tmp.path().join(format!("b{id}.h")),
                 used.iter().map(|&(h, _)| h),
             )?;
             self.tmp_bytes.add(iostat::Tmp::HotLists, n);
         }
-        let (samples, voc_bytes) = vocabmerge::write_partial(
-            &self.tmp.join(format!("b{id}.voc")),
+        let (samples, voc_bytes, max_key) = vocabmerge::write_partial(
+            &self.tmp.path().join(format!("b{id}.voc")),
             order.iter().map(|&i| keys.key(i)),
+            &self.metadata,
         )?;
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, voc_bytes);
         let q_bytes = runs::write_run_from(
-            &self.tmp.join(format!("b{id}.q")),
+            &self.tmp.path().join(format!("b{id}.q")),
             quads.len(),
-            rayon::current_num_threads(),
+            self.memory.flush_group,
             |r, out| quads.expand(r, rank, out),
         )?;
         self.tmp_bytes.add(iostat::Tmp::Quads, q_bytes);
         self.input_quads
-            .fetch_add(quads.len() as u64, Ordering::Relaxed);
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(quads.len() as u64)
+            })
+            .map_err(|_| Error::invalid("bulk input count overflow"))?;
         if quads.named_graphs() {
             self.named_graphs.store(true, Ordering::Relaxed);
         }
@@ -701,6 +754,7 @@ impl Builder {
             keys: own as u64,
             hot: used.len() as u64,
             voc_bytes,
+            max_key,
             quads: quads.len() as u64,
             samples,
         });
@@ -709,20 +763,29 @@ impl Builder {
 
     /// Run the merge / sort phases and write the generation. Returns index metadata.
     pub fn finish(mut self) -> Result<IndexMeta> {
+        if let Some(error) = self.flush_error.get_mut().take() {
+            return Err(error);
+        }
         let mut batches = std::mem::take(&mut *self.batches.lock());
         batches.sort_by_key(|b| b.id);
         for (i, b) in batches.iter_mut().enumerate() {
             b.pos = i;
         }
-        let total_in: u64 = batches.iter().map(|b| b.quads).sum();
+        let total_in = batches
+            .iter()
+            .try_fold(0u64, |sum, b| sum.checked_add(b.quads))
+            .ok_or_else(|| Error::invalid("bulk input count overflow"))?;
+        if total_in != self.input_quads() || batches.len() != *self.next_batch.get_mut() {
+            return Err(Error::Corrupt("incomplete bulk batch set".into()));
+        }
         // the hot keys are one more partial vocabulary, after the batches
         let hot = std::mem::replace(&mut self.hot, hotkeys::HotKeys::new(0));
         let hot_keys = hot.len() as u64;
-        let hot_voc = self.tmp.join("hot.voc");
-        let ((hot_samples, hot_bytes), hot_order) = if hot_keys > 0 {
-            hot.write(|keys| vocabmerge::write_partial(&hot_voc, keys))?
+        let hot_voc = self.tmp.path().join("hot.voc");
+        let ((hot_samples, hot_bytes, hot_max), hot_order) = if hot_keys > 0 {
+            hot.write(|keys| vocabmerge::write_partial(&hot_voc, keys, &self.metadata))?
         } else {
-            ((Vec::new(), 0), Vec::new())
+            ((Vec::new(), 0, 0), Vec::new())
         };
         self.tmp_bytes.add(iostat::Tmp::PartialVocab, hot_bytes);
         self.phase_done("parse");
@@ -739,7 +802,7 @@ impl Builder {
         // the open-file limit allows, down to one, which needs as many files as a merge
         // in one thread
         let files = |t: usize| t as u64 * (batches.len() as u64 + 1) + 256;
-        let mut threads = self.opts.threads.max(1);
+        let mut threads = self.memory.workers;
         while threads > 1 && crate::disk::ensure_open_files(files(threads)).is_err() {
             threads -= 1;
         }
@@ -747,9 +810,10 @@ impl Builder {
         let mut parts: Vec<vocabmerge::Partial> = batches
             .iter_mut()
             .map(|b| vocabmerge::Partial {
-                voc: self.tmp.join(format!("b{}.voc", b.id)),
+                voc: self.tmp.path().join(format!("b{}.voc", b.id)),
                 keys: b.keys,
                 bytes: b.voc_bytes,
+                max_key: b.max_key,
                 samples: std::mem::take(&mut b.samples),
             })
             .collect();
@@ -758,14 +822,16 @@ impl Builder {
                 voc: hot_voc,
                 keys: hot_keys,
                 bytes: hot_bytes,
+                max_key: hot_max,
                 samples: hot_samples,
             });
         }
         let (terms, maps) = vocabmerge::merge(
             &self.dir,
-            &self.tmp,
+            self.tmp.path(),
             &parts,
             threads,
+            self.memory,
             self.opts.vocab_codec.unwrap_or_default(),
             &self.tmp_bytes,
             &|| self.interrupted(),
@@ -798,12 +864,18 @@ impl Builder {
             .map(Id::vocab);
         drop(vocab);
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
-        let mut built = if total_in as usize <= self.opts.sort_mem_quads {
-            let built = self.build_in_memory(&batches, maps, &hot, &plan, rdf_type)?;
+        let mut built = if total_in
+            <= self
+                .opts
+                .sort_mem_quads
+                .min(self.memory.share(768) / size_of::<Key>()) as u64
+        {
+            let built = self.build_in_memory(&batches, maps, hot, &plan, rdf_type)?;
             self.phase_done("sort and permutations");
             built
         } else {
             let runs = self.sorted_runs(&batches, maps, &hot, &plan)?;
+            drop(hot);
             self.phase_done("chunk sorts");
             let built = self.merge_runs(runs, &plan, rdf_type)?;
             self.phase_done("permutations");
@@ -831,31 +903,41 @@ impl Builder {
         }
         stats.quads = rows;
         stats.predicates.sort_by_key(|p| p.p);
-        if let Some(c) = stats.correlations.get_mut() {
-            self.interrupted()?;
-            self.report("counting node sets");
-            let (sets, rest) = correlations::node_sets_seen(
-                &self.dir,
-                rdf_type,
-                self.opts.threads,
-                self.opts.node_sets_seen,
-                &|| self.interrupted(),
-            )?;
-            c.node_sets = sets;
-            c.node_rest = rest;
-            self.phase_done("node sets");
-        }
         // the patterns are written before meta.json, which publishes the generation
         let patterns = match patterns {
             Some(p) => {
                 self.interrupted()?;
                 self.report("writing predicate patterns");
                 let info = p.finish(&self.dir)?;
+                // Only the caller's configured pattern policy may drop patterns.
+                let limit = self.memory.share(1024);
+                if self.opts.pattern_bytes > limit && info.skipped.is_some() {
+                    return Err(memory::exceeded(limit, limit + 1));
+                }
                 self.phase_done("predicate patterns");
                 info
             }
             None => crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD),
         };
+        let available = self
+            .memory
+            .bytes
+            .saturating_sub(stats.heap_bytes() as usize);
+        if let Some(c) = stats.correlations.get_mut() {
+            self.interrupted()?;
+            self.report("counting node sets");
+            let (sets, rest) = correlations::node_sets_budgeted(
+                &self.dir,
+                rdf_type,
+                self.opts.threads,
+                self.opts.node_sets_seen,
+                available,
+                &|| self.interrupted(),
+            )?;
+            c.node_sets = sets;
+            c.node_rest = rest;
+            self.phase_done("node sets");
+        }
         let reifiers = if rdf_reifies.is_some() {
             self.interrupted()?;
             self.report("writing reifier index");
@@ -885,15 +967,20 @@ impl Builder {
             patterns: Some(patterns),
             reifiers: Some(reifiers),
         };
-        crate::store::write_synced(
-            &self.dir.join("stats.json"),
-            &serde_json::to_vec(&stats).unwrap(),
-        )?;
+        {
+            use std::io::Write;
+            let mut writer =
+                std::io::BufWriter::new(std::fs::File::create(self.dir.join("stats.json"))?);
+            serde_json::to_writer(&mut writer, &stats).map_err(std::io::Error::from)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+        }
+        std::fs::remove_dir_all(self.tmp.path())?;
+        self.tmp.disable_cleanup(true);
         crate::store::write_synced(
             &self.dir.join("meta.json"),
             &serde_json::to_vec_pretty(&meta).unwrap(),
         )?;
-        let _ = std::fs::remove_dir_all(&self.tmp);
         crate::store::sync_dir(&self.dir)?;
         {
             let mut phases = self.phases.lock();
@@ -924,6 +1011,12 @@ impl Builder {
         buf: &mut Vec<Key>,
     ) -> Result<()> {
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
+        if n > self.opts.sort_mem_quads {
+            return Err(memory::exceeded(
+                self.opts.sort_mem_quads * size_of::<Key>(),
+                n.saturating_mul(size_of::<Key>()),
+            ));
+        }
         buf.clear();
         buf.resize(n, [0; 4]);
         let mut parts = Vec::with_capacity(chunk.len());
@@ -933,40 +1026,45 @@ impl Builder {
             parts.push(part);
             rest = r;
         }
+        let group_len = chunk.len().div_ceil(self.memory.remappers).max(1);
         chunk
-            .par_iter()
-            .zip(parts)
-            .try_for_each(|(b, out)| -> Result<()> {
-                let qp = self.tmp.join(format!("b{}.q", b.id));
-                let bad = || Error::Corrupt(format!("batch file {}", qp.display()));
-                let mut map = maps.read(b.pos, b.keys)?;
-                if b.hot > 0 {
-                    let hp = self.tmp.join(format!("b{}.h", b.id));
-                    for h in hotkeys::read_list(&hp, b.hot)? {
-                        map.push(*hot.get(h as usize).ok_or_else(bad)?);
-                    }
-                    std::fs::remove_file(&hp)?;
-                }
-                let mut r = runs::RunReader::open(&qp)?;
-                let mut at = 0;
-                while let Some(block) = r.next_block()? {
-                    let dst = out.get_mut(at..at + block.len()).ok_or_else(bad)?;
-                    for (q, k) in dst.iter_mut().zip(&block) {
-                        for (v, &x) in q.iter_mut().zip(k) {
-                            *v = if Id(x).tag() == Tag::Local {
-                                let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
-                                Id::vocab(*g).0
-                            } else {
-                                x
-                            };
+            .par_chunks(group_len)
+            .zip(parts.par_chunks_mut(group_len))
+            .try_for_each(|(group, parts)| -> Result<()> {
+                let mut block = Vec::new();
+                let mut decoder = codec::BlockDecoder::new()?;
+                for (b, out) in group.iter().zip(parts) {
+                    let qp = self.tmp.path().join(format!("b{}.q", b.id));
+                    let bad = || Error::Corrupt(format!("batch file {}", qp.display()));
+                    let mut map = maps.read_with_room(b.pos, b.keys, b.hot)?;
+                    if b.hot > 0 {
+                        let hp = self.tmp.path().join(format!("b{}.h", b.id));
+                        for h in hotkeys::read_list(&hp, b.hot)? {
+                            map.push(*hot.get(h as usize).ok_or_else(bad)?);
                         }
+                        std::fs::remove_file(&hp)?;
                     }
-                    at += block.len();
+                    let mut r = runs::RunReader::open(&qp)?;
+                    let mut at = 0;
+                    while r.next_block_into_with_decoder(&mut block, &mut decoder)? {
+                        let dst = out.get_mut(at..at + block.len()).ok_or_else(bad)?;
+                        for (q, k) in dst.iter_mut().zip(&block) {
+                            for (v, &x) in q.iter_mut().zip(k) {
+                                *v = if Id(x).tag() == Tag::Local {
+                                    let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
+                                    Id::vocab(*g).0
+                                } else {
+                                    x
+                                };
+                            }
+                        }
+                        at += block.len();
+                    }
+                    if at != out.len() {
+                        return Err(bad());
+                    }
+                    std::fs::remove_file(&qp)?;
                 }
-                if at != out.len() {
-                    return Err(bad());
-                }
-                std::fs::remove_file(&qp)?;
                 Ok(())
             })
     }
@@ -989,7 +1087,7 @@ impl Builder {
         maps: vocabmerge::Maps,
         hot: &[u64],
         plan: &Plan,
-    ) -> Result<Vec<Vec<PathBuf>>> {
+    ) -> Result<Vec<Vec<tempfile::TempPath>>> {
         let budget = self.opts.sort_mem_quads.max(1) as u64;
         let mut chunks: Vec<&[BatchInfo]> = Vec::new();
         let mut start = 0;
@@ -1005,8 +1103,15 @@ impl Builder {
         if start < batches.len() {
             chunks.push(&batches[start..]);
         }
-        let mut runs: Vec<Vec<PathBuf>> = vec![Vec::new(); plan.orders.len()];
-        let mut buf: Vec<Key> = Vec::new();
+        let mut runs: Vec<Vec<tempfile::TempPath>> =
+            (0..plan.orders.len()).map(|_| Vec::new()).collect();
+        // Reserve once. A slightly larger second chunk must not double the array.
+        let largest = chunks
+            .iter()
+            .map(|c| c.iter().map(|b| b.quads as usize).sum())
+            .max()
+            .unwrap_or(0);
+        let mut buf: Vec<Key> = Vec::with_capacity(largest);
         for (c, chunk) in chunks.iter().enumerate() {
             self.interrupted()?;
             self.report(&format!(
@@ -1023,8 +1128,9 @@ impl Builder {
                 if o == 0 {
                     buf.dedup();
                 }
-                let p = self.tmp.join(format!("run-{}-{c}", first.name()));
-                let n = runs::write_run(&p, &buf, runs::ENCODE_GROUP)?;
+                let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
+                let p = tempfile::TempPath::try_from_path(p)?;
+                let n = runs::write_run(&p, &buf, self.memory.remappers * 2)?;
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
             }
@@ -1037,43 +1143,57 @@ impl Builder {
     /// in a thread of their own.
     fn merge_runs(
         &self,
-        runs: Vec<Vec<PathBuf>>,
+        mut runs: Vec<Vec<tempfile::TempPath>>,
         plan: &Plan,
         rdf_type: Option<u64>,
     ) -> Result<Vec<Built>> {
         self.interrupted()?;
         self.report(&format!("building permutations {}", plan.names()));
-        let results: Vec<Result<Vec<Built>>> = std::thread::scope(|s| {
-            let handles: Vec<_> = plan
-                .orders
-                .iter()
-                .zip(runs)
-                .map(|((first, derived), files)| {
-                    s.spawn(move || {
-                        let out = std::thread::scope(|rs| {
-                            let mut cursors: Vec<runs::Cursor> = files
-                                .iter()
-                                .map(|p| runs::Cursor::threaded(rs, p.clone()))
-                                .collect();
-                            self.build_perms(*first, derived, rdf_type, |emit| {
-                                runs::merge(&mut cursors, emit)
-                            })
-                        });
-                        for p in &files {
-                            let _ = std::fs::remove_file(p);
-                        }
-                        out
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(panicked())))
-                .collect()
-        });
         let mut out = Vec::new();
-        for r in results {
-            out.extend(r?);
+        for (orders, paths) in plan
+            .orders
+            .chunks(self.memory.orders)
+            .zip(runs.chunks_mut(self.memory.orders))
+        {
+            let results: Vec<Result<Vec<Built>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = orders
+                    .iter()
+                    .zip(paths)
+                    .map(|((first, derived), files)| {
+                        s.spawn(move || {
+                            let bytes =
+                                runs::compact(files, self.memory.fan_in, self.interrupt.as_ref())?;
+                            self.tmp_bytes.add(iostat::Tmp::Runs, bytes);
+                            let built = std::thread::scope(|rs| {
+                                // Only the small, common merge gets decoder threads and
+                                // read-ahead queues. Larger merges share one decoder.
+                                let mut cursors = files
+                                    .iter()
+                                    .map(|p| {
+                                        if files.len() <= 2 && self.memory.orders > 1 {
+                                            Ok(runs::Cursor::threaded(rs, p.to_path_buf()))
+                                        } else {
+                                            runs::Cursor::inline(p)
+                                        }
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                self.build_perms(*first, derived, rdf_type, |emit| {
+                                    runs::merge(&mut cursors, emit)
+                                })
+                            });
+                            files.clear();
+                            built
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err(panicked())))
+                    .collect()
+            });
+            for r in results {
+                out.extend(r?);
+            }
         }
         Ok(out)
     }
@@ -1084,16 +1204,17 @@ impl Builder {
         &self,
         batches: &[BatchInfo],
         maps: vocabmerge::Maps,
-        hot: &[u64],
+        hot: Vec<u64>,
         plan: &Plan,
         rdf_type: Option<u64>,
     ) -> Result<Vec<Built>> {
         let mut buf: Vec<Key> = Vec::new();
-        self.load_chunk(batches, &maps, hot, &mut buf)?;
+        self.load_chunk(batches, &maps, &hot, &mut buf)?;
+        drop(hot);
         maps.remove()?;
         let mut cur = Perm::Spo;
         let mut out = Vec::new();
-        for (first, derived) in &plan.orders {
+        for (i, (first, derived)) in plan.orders.iter().enumerate() {
             self.interrupted()?;
             let names: Vec<&str> = std::iter::once(first)
                 .chain(derived)
@@ -1102,6 +1223,9 @@ impl Builder {
             self.report(&format!("building permutations {}", names.join(", ")));
             Self::sort_as(&mut buf, cur, *first);
             cur = *first;
+            if i == 0 {
+                buf.dedup();
+            }
             out.extend(self.build_perms(*first, derived, rdf_type, |emit| {
                 buf.iter().try_for_each(|&k| emit(k))
             })?);
@@ -1125,26 +1249,33 @@ impl Builder {
             let mut senders = Vec::new();
             let mut handles = Vec::new();
             for &perm in std::iter::once(&first).chain(derived) {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Vec<Key>>>(4);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Vec<Key>>>(2);
                 senders.push(tx);
                 let regroup = (perm != first && perm.order()[0] == first.order()[0]).then(|| {
-                    runs::Regroup::new(&self.tmp, perm.name(), self.opts.sort_mem_quads / 4)
+                    let bytes = self.memory.share(if perm == Perm::Pos { 384 } else { 192 });
+                    runs::Regroup::new(
+                        self.tmp.path(),
+                        perm.name(),
+                        (self.opts.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
+                        self.memory.fan_in,
+                        self.interrupt.clone(),
+                    )
                 });
                 handles.push(s.spawn(move || -> Result<Built> {
                     let mut w = PermWriter::create(dir, perm)?;
                     let mut col = has_stats(perm).then(|| {
-                        let mut c = StatsCollector::new(perm, rdf_type);
+                        let mut c = StatsCollector::new(perm, rdf_type, &self.collector_pool);
                         if perm == Perm::Spo && self.opts.patterns {
                             c.patterns = Some(crate::patterns::PatternCollector::new(
-                                &self.tmp,
-                                self.opts.pattern_bytes,
+                                self.tmp.path(),
+                                self.opts.pattern_bytes.min(self.memory.share(1024)),
                             ));
                         }
                         c
                     });
                     let mut put = |k: Key| -> Result<()> {
                         if let Some(c) = &mut col {
-                            c.push(&k);
+                            c.push(&k)?;
                         }
                         w.push(k)
                     };
@@ -1166,6 +1297,9 @@ impl Builder {
                                 }
                             }
                         }
+                    }
+                    if let Some(c) = &mut col {
+                        c.charset_done()?;
                     }
                     let rows = w.finish(dir, perm)?;
                     Ok((perm, col, rows))
@@ -1303,6 +1437,15 @@ impl QuadBuf {
         self.slots.is_empty()
     }
 
+    // The high bit selects the wide table, and its last index is the
+    // default graph sentinel. Check the entire row before changing either arena.
+    fn check_width(keys: usize, wide: usize) -> Result<()> {
+        if keys > Self::WIDE as usize || wide >= Self::WIDE as usize {
+            return Err(Error::invalid("bulk packed slot overflow"));
+        }
+        Ok(())
+    }
+
     #[inline]
     fn push(&mut self, q: [u64; 4]) {
         let slot = |v: u64, wide: &mut Vec<u64>| -> u32 {
@@ -1313,7 +1456,7 @@ impl QuadBuf {
                 Self::DEFAULT_GRAPH
             } else {
                 wide.push(v);
-                // a batch ends long before 2^31 wide values: four per quad at most
+                // Encoder::prepare reserves four representable slots per row.
                 Self::WIDE | (wide.len() - 1) as u32
             }
         };
@@ -1393,6 +1536,35 @@ impl KeySet {
             .copied()
     }
 
+    /// Bytes to reserve and then release when inserting one new key
+    /// and its parallel id. Count concurrent old and new capacities.
+    fn growth<T>(&self, ids: &Vec<T>, len: usize) -> (usize, usize) {
+        use sparkles_budget::sizes::{table_bytes_for, table_grown, vec_grown};
+        let mut new = 0;
+        let mut old = 0;
+        let mut grow = |from: usize, to: usize, size: usize| {
+            if from != to {
+                new += to * size;
+                old += from * size;
+            }
+        };
+        let table = self.table.capacity();
+        let n = self.len();
+        grow(
+            table_bytes_for::<u32>(table),
+            table_bytes_for::<u32>(table_grown(table, n, 1)),
+            1,
+        );
+        for (cap, used, add, size) in [
+            (self.bytes.capacity(), self.bytes.len(), len, 1),
+            (self.starts.capacity(), n, 1, size_of::<usize>()),
+            (ids.capacity(), n, 1, size_of::<T>()),
+        ] {
+            grow(cap, vec_grown(cap, used, add, size), size);
+        }
+        (new, old)
+    }
+
     /// Add `key`, whose hash is `hash` and which the set does not hold. Returns its id.
     fn insert(&mut self, hash: u64, key: &[u8]) -> u32 {
         let Self {
@@ -1425,6 +1597,12 @@ impl KeySet {
             hashbrown::hash_table::Entry::Vacant(e) => {
                 let id = starts.len() as u32;
                 starts.push(bytes.len());
+                // Large first keys can leave a non-power-of-two capacity.
+                // Round growth explicitly so it never doubles past the slot.
+                if bytes.len() + key.len() > bytes.capacity() {
+                    let cap = (bytes.len() + key.len()).next_power_of_two();
+                    bytes.reserve_exact(cap - bytes.len());
+                }
                 bytes.extend_from_slice(key);
                 e.insert(id);
                 id
@@ -1457,8 +1635,10 @@ pub struct Encoder<'b> {
     order: Vec<u32>,
     rank: Vec<u32>,
     keybuf: Vec<u8>,
+    iri_buf: Vec<u8>,
     /// quads taken, for the [`InterruptFn`] calls
     taken: u64,
+    flush_on_drop: bool,
     /// the last subject and predicate IRIs and their batch-local ids: N-Triples files
     /// usually repeat them on consecutive lines
     last: [(String, u64); 2],
@@ -1473,69 +1653,73 @@ impl Encoder<'_> {
         Id::local(self.keys.id(key) as u64).0
     }
 
-    fn term(&mut self, t: &Term) -> u64 {
+    // Prepare the entire object before assigning any local ids. Composite
+    // term serializers use infallible callbacks, so surface a failed lookup
+    // before interning the result.
+    fn object(&mut self, t: &Term) -> Result<Option<u64>> {
+        self.keybuf.clear();
+        let (scope, next) = (&self.scope, &self.b.next_bnode);
         match t {
-            Term::BlankNode(b) => Id::bnode(self.scope.get(b.as_str(), &self.b.next_bnode)).0,
-            Term::Literal(l) => {
-                if let Some(id) = id::inline_literal(l.value(), l.datatype().as_str()) {
-                    return id.0;
-                }
-                if cdt::may_name_bnodes(l) {
-                    return self.cdt_literal(t);
-                }
-                let mut kb = std::mem::take(&mut self.keybuf);
-                kb.clear();
-                id::write_literal_key(l, &mut kb);
-                let r = self.local(&kb);
-                self.keybuf = kb;
-                r
+            Term::BlankNode(b) => return Ok(Some(Id::bnode(scope.get(b.as_str(), next)?).0)),
+            Term::NamedNode(n) => {
+                self.keybuf.push(b'<');
+                self.keybuf.extend_from_slice(n.as_str().as_bytes());
             }
-            Term::NamedNode(n) => self.iri(n.as_str()),
-            Term::Triple(_) => {
-                let relabeled = self.relabel(t);
-                let t = relabeled.as_ref().unwrap_or(t);
-                let mut kb = std::mem::take(&mut self.keybuf);
-                kb.clear();
-                let (scope, next) = (self.scope.clone(), &self.b.next_bnode);
-                id::write_term_key_with(t, &mut kb, &mut |b| scope.get(b.as_str(), next));
-                let r = self.local(&kb);
-                self.keybuf = kb;
-                r
+            Term::Literal(l) if !cdt::may_name_bnodes(l) => {
+                if let Some(id) = id::inline_literal(l.value(), l.datatype().as_str()) {
+                    return Ok(Some(id.0));
+                }
+                id::write_literal_key(l, &mut self.keybuf);
+            }
+            Term::Literal(_) | Term::Triple(_) => {
+                let mut error = None;
+                let mut lookup = |label: &str| {
+                    if error.is_some() {
+                        return 0;
+                    }
+                    scope.get(label, next).unwrap_or_else(|e| {
+                        error = Some(e);
+                        0
+                    })
+                };
+                let relabeled = cdt::relabel_term(t, &mut |b| id::bnode_label(lookup(b)));
+                id::write_term_key_with(
+                    relabeled.as_ref().unwrap_or(t),
+                    &mut self.keybuf,
+                    &mut |b| lookup(b.as_str()),
+                );
+                if let Some(e) = error {
+                    return Err(e);
+                }
             }
         }
-    }
-
-    /// `t` with the blank node labels inside its composite literals (`cdt:List`,
-    /// `cdt:Map`) replaced by the labels of the nodes this source's labels name, or
-    /// `None` when it holds no such literal.
-    fn relabel(&self, t: &Term) -> Option<Term> {
-        let (scope, next) = (&self.scope, &self.b.next_bnode);
-        cdt::relabel_term(t, &mut |b| id::bnode_label(scope.get(b, next)))
-    }
-
-    /// The id of a composite literal that may name blank nodes (see [`Self::relabel`]).
-    #[cold]
-    fn cdt_literal(&mut self, t: &Term) -> u64 {
-        let relabeled = self.relabel(t);
-        let Term::Literal(l) = relabeled.as_ref().unwrap_or(t) else {
-            unreachable!("a literal stays a literal")
-        };
-        let mut kb = std::mem::take(&mut self.keybuf);
-        kb.clear();
-        id::write_literal_key(l, &mut kb);
-        let r = self.local(&kb);
-        self.keybuf = kb;
-        r
+        Ok(None)
     }
 
     fn iri(&mut self, iri: &str) -> u64 {
-        let mut kb = std::mem::take(&mut self.keybuf);
-        kb.clear();
-        kb.push(b'<');
-        kb.extend_from_slice(iri.as_bytes());
-        let r = self.local(&kb);
-        self.keybuf = kb;
-        r
+        self.iri_buf.clear();
+        self.iri_buf.push(b'<');
+        self.iri_buf.extend_from_slice(iri.as_bytes());
+        Id::local(self.keys.id(&self.iri_buf) as u64).0
+    }
+
+    // Four slots are an upper bound on both new keys and wide values.
+    // Flush before resolving the first local id, never half-way through a row.
+    fn prepare(&mut self, bytes: usize) -> Result<()> {
+        let plan = self.b.memory;
+        if bytes > plan.key_bytes {
+            return Err(memory::exceeded(plan.key_bytes, bytes));
+        }
+        if self.keys.bytes() + bytes > plan.key_bytes
+            || self.keys.len() + 4 > plan.entries
+            || self.quads.wide.len() + 4 > plan.entries
+        {
+            self.flush()?;
+        }
+        QuadBuf::check_width(
+            self.keys.len().saturating_add(4),
+            self.quads.wide.len().saturating_add(4),
+        )
     }
 
     /// [`Self::iri`] for the subject (`slot` 0) or predicate (1), with the last one kept.
@@ -1546,6 +1730,9 @@ impl Encoder<'_> {
             return *id;
         }
         let id = self.iri(iri);
+        if iri.len() > 4096 {
+            return id;
+        }
         let (last, last_id) = &mut self.last[slot];
         last.clear();
         last.push_str(iri);
@@ -1554,10 +1741,23 @@ impl Encoder<'_> {
     }
 
     pub fn push_quad(&mut self, q: &Quad) -> Result<()> {
-        let s = match &q.subject {
-            NamedOrBlankNode::NamedNode(n) => self.iri_cached(n.as_str(), 0),
+        self.encode_quad(q)
+            .inspect_err(|e| self.b.record_failure(e))
+    }
+
+    fn encode_quad(&mut self, q: &Quad) -> Result<()> {
+        let mut bytes = q.predicate.as_str().len() + 1;
+        enum Resource<'a> {
+            Iri(&'a str),
+            Encoded(u64),
+        }
+        let subject = match &q.subject {
+            NamedOrBlankNode::NamedNode(n) => {
+                bytes += n.as_str().len() + 1;
+                Resource::Iri(n.as_str())
+            }
             NamedOrBlankNode::BlankNode(b) => {
-                Id::bnode(self.scope.get(b.as_str(), &self.b.next_bnode)).0
+                Resource::Encoded(Id::bnode(self.scope.get(b.as_str(), &self.b.next_bnode)?).0)
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -1566,20 +1766,39 @@ impl Encoder<'_> {
                 ));
             }
         };
-        let p = self.iri_cached(q.predicate.as_str(), 1);
-        let o = self.term(&q.object);
-        let g = match &q.graph_name {
-            GraphName::DefaultGraph => Id::DEFAULT_GRAPH.0,
+        let object = self.object(&q.object)?;
+        let graph = match &q.graph_name {
+            GraphName::DefaultGraph => Resource::Encoded(Id::DEFAULT_GRAPH.0),
             GraphName::NamedNode(n) => {
                 if let Some(fence) = &self.b.fence
                     && fence.contains(n.as_str())
                 {
                     return Err(crate::managed::protected(n.as_str()));
                 }
-                self.iri(n.as_str())
+                bytes += n.as_str().len() + 1;
+                Resource::Iri(n.as_str())
             }
-            GraphName::BlankNode(b) => Id::bnode(self.scope.get(b.as_str(), &self.b.next_bnode)).0,
+            GraphName::BlankNode(b) => {
+                Resource::Encoded(Id::bnode(self.scope.get(b.as_str(), &self.b.next_bnode)?).0)
+            }
         };
+        self.prepare(bytes + self.keybuf.len())?;
+        let s = match subject {
+            Resource::Iri(iri) => self.iri_cached(iri, 0),
+            Resource::Encoded(id) => id,
+        };
+        let p = self.iri_cached(q.predicate.as_str(), 1);
+        let o = object.unwrap_or_else(|| Id::local(self.keys.id(&self.keybuf) as u64).0);
+        let g = match graph {
+            Resource::Iri(iri) => self.iri(iri),
+            Resource::Encoded(id) => id,
+        };
+        if self.keybuf.capacity() > 1 << 20 {
+            self.keybuf = Vec::new();
+        }
+        if self.iri_buf.capacity() > 1 << 20 {
+            self.iri_buf = Vec::new();
+        }
         self.quads.push([s, p, o, g]);
         if self.b.tap.is_some() {
             self.tap_quad([g, s, p, o]);
@@ -1587,56 +1806,97 @@ impl Encoder<'_> {
         self.maybe_flush()
     }
 
-    /// The key of a term id this encoder gave out.
-    fn tap_key(&mut self, id: u64) -> Arc<[u8]> {
+    /// Charge each distinct key before copying its bytes into the tap.
+    fn tap_key(&mut self, tap: &ChangeTap, id: u64) -> Option<Arc<[u8]>> {
         if let Some(k) = self.tap_keys.get(&id) {
-            return k.clone();
+            return Some(k.clone());
         }
         let i = Id(id);
-        let key: Vec<u8> = match i.tag() {
-            Tag::Local => self.keys.key(i.payload() as u32).to_vec(),
+        let mut scratch = Vec::new();
+        let key = match i.tag() {
+            Tag::Local => self.keys.key(i.payload() as u32),
             Tag::BNode => {
-                let mut k = vec![b'_'];
-                k.extend_from_slice(&i.payload().to_be_bytes());
-                k
+                scratch.push(b'_');
+                scratch.extend_from_slice(&i.payload().to_be_bytes());
+                &scratch
             }
-            _ if i == Id::DEFAULT_GRAPH => Vec::new(),
-            _ => id::inline_to_literal(i)
-                .map(|l| {
-                    let mut k = Vec::new();
-                    id::write_literal_key(&l, &mut k);
-                    k
-                })
-                .unwrap_or_default(),
+            _ if i == Id::DEFAULT_GRAPH => &[][..],
+            _ => {
+                if let Some(l) = id::inline_to_literal(i) {
+                    id::write_literal_key(&l, &mut scratch);
+                }
+                &scratch
+            }
         };
+        // Include the Arc header, alignment and spare hash table buckets.
+        if !tap.charge(key.len() + 128) {
+            return None;
+        }
         let key: Arc<[u8]> = key.into();
         self.tap_keys.insert(id, key.clone());
-        key
+        Some(key)
     }
 
     /// Note the quad `[g, s, p, o]` just pushed for the builder's tap.
     fn tap_quad(&mut self, q: [u64; 4]) {
         let Some(t) = &self.b.tap else { return };
         if t.overflow.load(Ordering::Relaxed) {
+            if !self.tapped.is_empty() {
+                self.tapped = Vec::new();
+                self.tap_keys = FxHashMap::default();
+            }
             return;
         }
-        if t.count.fetch_add(1, Ordering::Relaxed) >= t.cap {
-            t.overflow.store(true, Ordering::Relaxed);
-            self.tapped = Vec::new();
-            self.tap_keys.clear();
+        // Both the encoder and the accumulated batch vector can have
+        // spare capacity. Include space for both copies during append.
+        if t.count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < t.cap).then(|| n + 1)
+            })
+            .is_ok()
+            && t.charge(4 * size_of::<QuadKey>())
+            && let Some(k) = self.tap_keys_for_quad(t, q)
+        {
+            self.tapped.push(k);
             return;
         }
-        let k = [
-            self.tap_key(q[0]),
-            self.tap_key(q[1]),
-            self.tap_key(q[2]),
-            self.tap_key(q[3]),
-        ];
-        self.tapped.push(k);
+        t.overflow.store(true, Ordering::Relaxed);
+        *t.keys.lock() = Vec::new();
+        self.tapped = Vec::new();
+        self.tap_keys = FxHashMap::default();
+    }
+
+    fn tap_keys_for_quad(&mut self, t: &ChangeTap, q: [u64; 4]) -> Option<QuadKey> {
+        Some([
+            self.tap_key(t, q[0])?,
+            self.tap_key(t, q[1])?,
+            self.tap_key(t, q[2])?,
+            self.tap_key(t, q[3])?,
+        ])
     }
 
     /// Push a pre-encoded quad (compaction path): ids are kept, keys go to the vocabulary.
     pub fn push_slots(&mut self, slots: [Slot<'_>; 4]) -> Result<()> {
+        self.encode_slots(slots)
+            .inspect_err(|e| self.b.record_failure(e))
+    }
+
+    fn encode_slots(&mut self, slots: [Slot<'_>; 4]) -> Result<()> {
+        let mut bytes = 0usize;
+        for slot in &slots {
+            match slot {
+                Slot::Key(k) => {
+                    bytes = bytes
+                        .checked_add(k.len())
+                        .ok_or_else(|| Error::invalid("bulk slot byte count overflow"))?
+                }
+                Slot::Id(id) if id.tag() == Tag::Local => {
+                    return Err(Error::invalid("batch-local id supplied without a key"));
+                }
+                Slot::Id(_) => {}
+            }
+        }
+        self.prepare(bytes)?;
         let mut q = [0u64; 4];
         for (i, s) in slots.into_iter().enumerate() {
             q[i] = match s {
@@ -1649,7 +1909,10 @@ impl Encoder<'_> {
     }
 
     fn maybe_flush(&mut self) -> Result<()> {
-        self.taken += 1;
+        self.taken = self
+            .taken
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("encoder row count overflow"))?;
         if self.taken.is_multiple_of(INTERRUPT_EVERY) {
             self.b.interrupted()?;
         }
@@ -1662,10 +1925,19 @@ impl Encoder<'_> {
     }
 
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_batch().inspect_err(|e| self.b.record_failure(e))
+    }
+
+    fn flush_batch(&mut self) -> Result<()> {
         if !self.tapped.is_empty()
             && let Some(t) = &self.b.tap
         {
-            t.keys.lock().append(&mut self.tapped);
+            let mut keys = t.keys.lock();
+            if t.overflow.load(Ordering::Relaxed) {
+                self.tapped = Vec::new();
+            } else {
+                keys.append(&mut self.tapped);
+            }
         }
         self.tap_keys.clear();
         let written = self
@@ -1692,8 +1964,11 @@ impl QuadSink for Encoder<'_> {
 
 impl Drop for Encoder<'_> {
     fn drop(&mut self) {
-        if !self.quads.is_empty() {
-            let _ = self.flush();
+        if self.flush_on_drop
+            && !self.quads.is_empty()
+            && let Err(error) = self.flush_batch()
+        {
+            self.b.flush_error.lock().get_or_insert(error);
         }
     }
 }
@@ -1724,10 +1999,12 @@ struct StatsCollector {
     cs_rest: correlations::RestTally,
     /// the predicate patterns, collected from SPO when the build makes them
     patterns: Option<crate::patterns::PatternCollector>,
+    credit: sparkles_budget::MemoryLease,
+    charset_bytes: usize,
 }
 
 impl StatsCollector {
-    fn new(perm: Perm, rdf_type: Option<u64>) -> Self {
+    fn new(perm: Perm, rdf_type: Option<u64>, pool: &sparkles_budget::ParentHandle) -> Self {
         StatsCollector {
             perm,
             rdf_type,
@@ -1746,13 +2023,31 @@ impl StatsCollector {
             cs_others: 0,
             cs_rest: Default::default(),
             patterns: None,
+            credit: pool.reserve(0).expect("zero-byte reservation"),
+            charset_bytes: 0,
         }
     }
 
+    // Allow for hash table growth, the final sorted vectors and the
+    // predicate lookup used to combine PSO and POS. Charge only on growth.
+    fn charge(&mut self) -> Result<()> {
+        let need = self.charset_bytes
+            + 128 * self.cs_rest.items.len()
+            + 128 * self.out.capacity()
+            + 32 * self.classes.capacity()
+            + 64 * (self.cs_cur.capacity() + self.cs_classes.capacity());
+        if need as u64 > self.credit.bytes() {
+            self.credit
+                .try_grow(need as u64 - self.credit.bytes())
+                .map_err(memory::refused)?;
+        }
+        Ok(())
+    }
+
     /// Count the finished subject's characteristic set.
-    fn charset_done(&mut self) {
+    fn charset_done(&mut self) -> Result<()> {
         if self.cs_cur.is_empty() {
-            return;
+            return Ok(());
         }
         // class items sort after every predicate
         self.cs_cur.append(&mut self.cs_classes);
@@ -1767,6 +2062,8 @@ impl StatsCollector {
                 }
             }
             None if room => {
+                self.charset_bytes += 192 + self.cs_preds.len() * 16;
+                self.charge()?;
                 self.charsets.insert(
                     self.cs_preds.clone().into_boxed_slice(),
                     (1, self.cs_cur.iter().map(|&(_, c)| c).collect()),
@@ -1776,13 +2073,15 @@ impl StatsCollector {
                 self.cs_others += 1;
                 let counts: Vec<u64> = self.cs_cur.iter().map(|&(_, c)| c).collect();
                 self.cs_rest.add(1, &self.cs_preds, &counts, 1);
+                self.charge()?;
             }
         }
         self.cs_cur.clear();
+        Ok(())
     }
 
     #[inline]
-    fn push(&mut self, k: &Key) {
+    fn push(&mut self, k: &Key) -> Result<()> {
         let new0 = self.prev.is_none_or(|p| p[0] != k[0]);
         if new0 {
             // only the predicate and graph statistics read the runs: SPO and OSP would
@@ -1791,6 +2090,7 @@ impl StatsCollector {
                 && self.runs
             {
                 self.out.push((p[0], self.run_count, self.run_distinct1));
+                self.charge()?;
             }
             self.distinct0 += 1;
             self.run_count = 0;
@@ -1806,7 +2106,7 @@ impl StatsCollector {
                 p.push(k);
             }
             if new0 {
-                self.charset_done();
+                self.charset_done()?;
             }
             match self.cs_cur.last_mut() {
                 Some((p, c)) if *p == k[1] => *c += 1,
@@ -1839,6 +2139,10 @@ impl StatsCollector {
             }
         }
         self.prev = Some(*k);
+        if self.run_count.is_multiple_of(INTERRUPT_EVERY) {
+            self.charge()?;
+        }
+        Ok(())
     }
 
     /// Add what was collected to `stats`, and hand over the pattern collector.
@@ -1851,7 +2155,6 @@ impl StatsCollector {
         if let Some((c, n, _)) = self.class_cur.take() {
             self.classes.push((c, n));
         }
-        self.charset_done();
         match self.perm {
             Perm::Spo => {
                 stats.distinct_subjects = self.distinct0;
@@ -1934,6 +2237,145 @@ mod tests {
     use super::*;
     use crate::index::{BlockCache, PermIndex};
     use crate::io::{RdfFormat, Source};
+
+    #[test]
+    fn packed_slot_limits_and_rejected_ids_cannot_publish() {
+        let limit = QuadBuf::WIDE as usize;
+        QuadBuf::check_width(limit, limit - 1).unwrap();
+        assert!(QuadBuf::check_width(limit + 1, 0).is_err());
+        assert!(QuadBuf::check_width(0, limit).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+        let mut sink = b.encoder(b.new_scope());
+        assert!(
+            sink.push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::local(u64::MAX)),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .is_err()
+        );
+        drop(sink);
+        assert!(b.finish().is_err());
+        assert!(!dir.path().join("meta.json").exists());
+    }
+
+    #[test]
+    fn failed_explicit_flush_and_overflow_never_publish_an_empty_build() {
+        for failure in ["write", "batch", "input"] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+            let mut sink = b.encoder(b.new_scope());
+            sink.push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::bnode(1)),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+            match failure {
+                "write" => std::fs::create_dir(b.tmp.path().join("b0.q")).unwrap(),
+                "batch" => b.next_batch.store(usize::MAX, Ordering::Relaxed),
+                _ => b.input_quads.store(u64::MAX, Ordering::Relaxed),
+            }
+            assert!(sink.flush().is_err());
+            assert!(b.flush_error.lock().is_some());
+            drop(sink);
+            assert!(b.finish().is_err());
+            assert!(!dir.path().join("meta.json").exists());
+        }
+    }
+
+    #[test]
+    fn drop_flush_failure_prevents_publishing_earlier_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Builder::new(dir.path(), BuildOptions::default()).unwrap();
+        let append = |b: &Builder, n| {
+            let mut sink = b.encoder(b.new_scope());
+            sink.push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Id(Id::bnode(n)),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+        };
+        append(&b, 1);
+        assert_eq!(b.input_quads(), 1);
+        // Allow the batch descriptor, then refuse the first vocabulary sample.
+        b.metadata = Mutex::new(memory::pool(512).reserve(0).unwrap());
+        append(&b, 2);
+        append(&b, 3);
+        assert!(
+            matches!(b.finish(), Err(Error::BudgetExceeded(e)) if e.limit == 512 && e.requested == 512 + 128 + 6)
+        );
+        assert!(!dir.path().join("meta.json").exists());
+        assert!(!dir.path().join("tmp").exists());
+    }
+
+    #[test]
+    fn bulk_append_overflows_change_tap_on_literal_bytes_before_quad_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = BuildOptions {
+            threads: 1,
+            batch_quads: 2,
+            ..Default::default()
+        };
+        let plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
+        let b = Builder::with_plan(dir.path(), opts, plan)
+            .unwrap()
+            .with_change_tap(1000, plan.change_tap_bytes());
+        // A bulk append first copies the snapshot without tapping its rows.
+        b.encoder(b.new_scope())
+            .push_slots([
+                Slot::Key(b"<urn:s"),
+                Slot::Key(b"<urn:p"),
+                Slot::Key(b"<urn:old"),
+                Slot::Id(Id::DEFAULT_GRAPH),
+            ])
+            .unwrap();
+        let source = |i| {
+            let literal = "x".repeat(512 << 10);
+            Source::from_bytes(
+                format!(
+                    "<urn:s> <urn:p> \"{i}a{literal}\" .\n<urn:s> <urn:p> \"{i}b{literal}\" .\n"
+                )
+                .into_bytes(),
+                RdfFormat::NTriples,
+                None,
+            )
+        };
+        b.add_source(&source(0)).unwrap();
+        assert_eq!(b.tap.as_ref().unwrap().keys.lock().len(), 2);
+        for i in 1..8 {
+            b.add_source(&source(i)).unwrap();
+        }
+        assert!(b.take_tapped().is_none());
+        assert_eq!(b.tap.as_ref().unwrap().keys.lock().capacity(), 0);
+        assert_eq!(b.finish().unwrap().quads, 17);
+    }
+
+    #[test]
+    fn cancelled_build_releases_only_its_scratch_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = Builder::new(dir.path(), BuildOptions::default())
+            .unwrap()
+            .with_interrupt(Arc::new(|| Err(Error::Cancelled)));
+        b.add_source(&Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        ))
+        .unwrap();
+        assert!(dir.path().join("tmp/b0.q").exists());
+        assert!(matches!(b.finish(), Err(Error::Cancelled)));
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+
+        std::fs::create_dir(dir.path().join("tmp")).unwrap();
+        assert!(Builder::new(dir.path(), BuildOptions::default()).is_err());
+        assert!(dir.path().join("tmp").exists());
+    }
 
     /// Every kind of value comes back from the compact batch, with local ids ranked.
     #[test]

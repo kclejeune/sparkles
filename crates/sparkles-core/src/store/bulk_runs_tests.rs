@@ -884,11 +884,11 @@ fn truncate_first_run_at_block1_boundary(runs: &SortedQuadRuns) -> (u32, u64) {
     assert_eq!(files.len(), 1, "expected single multi-block run file");
     let path = &files[0];
     let bytes = std::fs::read(path).unwrap();
-    assert!(bytes.len() >= 20, "run file too short for block header");
-    let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    assert!(bytes.len() >= 36, "run file too short for block header");
+    let u32_at = |i: usize| u32::from_le_bytes(bytes[16 + i..20 + i].try_into().unwrap());
     let rows = u32_at(0);
     let block1_len =
-        20u64 + u32_at(4) as u64 + u32_at(8) as u64 + u32_at(12) as u64 + u32_at(16) as u64;
+        36u64 + u32_at(4) as u64 + u32_at(8) as u64 + u32_at(12) as u64 + u32_at(16) as u64;
     assert!(
         block1_len < bytes.len() as u64,
         "run file must span at least 2 blocks (block1={block1_len}, total={})",
@@ -1211,9 +1211,9 @@ fn replace_graph_runs_truncated_multi_block_run_fails_and_preserves_snapshot() {
             .unwrap()
             .path();
         let bytes = std::fs::read(&run_file).unwrap();
-        let u32_at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let u32_at = |i: usize| u32::from_le_bytes(bytes[16 + i..20 + i].try_into().unwrap());
         let block1_len =
-            20u64 + u32_at(4) as u64 + u32_at(8) as u64 + u32_at(12) as u64 + u32_at(16) as u64;
+            36u64 + u32_at(4) as u64 + u32_at(8) as u64 + u32_at(12) as u64 + u32_at(16) as u64;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&run_file)
@@ -1230,6 +1230,48 @@ fn replace_graph_runs_truncated_multi_block_run_fails_and_preserves_snapshot() {
     assert_eq!(store.head_commit().seq, baseline_seq);
     assert_eq!(assert_all_perms_consistent(&store.snapshot()), baseline);
     assert_eq!(std::fs::read_dir(&spill_parent).unwrap().count(), 0);
+}
+
+#[test]
+fn bulk_history_sorted_candidates_obey_byte_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 1,
+            change_log_bulk_max_quads: 12,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut w = store.write();
+    let other = w.intern(&iri(OTHER_GRAPH)).unwrap();
+    for q in make_dataset_quads(&mut w, other, 0..16, false) {
+        w.insert(q).unwrap();
+    }
+    w.commit().unwrap();
+    let before = store.snapshot().len();
+    let mut w = store.write();
+    let g = w.intern(&iri(TARGET_GRAPH)).unwrap();
+    let rows = make_dataset_quads(&mut w, g, 20..24, false);
+    let runs = build_runs(&rows, 2, 2, dir.path());
+    assert!(runs.is_spilled());
+    assert_eq!(
+        w.replace_graph_runs(g, runs).unwrap().path,
+        GraphReplacePath::BulkRebuild
+    );
+    let head = changelog::with_change_bytes(4096, || w.commit().unwrap().commit);
+    assert!(head.bulk);
+    assert_eq!(store.snapshot().len(), before + rows.len() as u64);
+    store.flush_change_log().unwrap();
+    let result = store.history_changes(&HistoryQuery::default()).unwrap();
+    assert!(result.changes.iter().all(|c| c.commit.seq != head.seq));
+    assert!(
+        result
+            .unrecorded
+            .iter()
+            .any(|u| u.from <= head.seq && head.seq <= u.to && u.reason == UnrecordedReason::Bulk)
+    );
 }
 
 #[test]

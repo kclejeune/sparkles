@@ -918,7 +918,7 @@ impl Store {
             built.parsed = quads;
             return self.publish_staged_locked(
                 &mut w,
-                &stage,
+                stage,
                 &view,
                 built,
                 kind,
@@ -984,7 +984,8 @@ impl Store {
                         name,
                         tmp,
                         meta,
-                        sourced: Some(Vec::new()),
+                        sourced: None,
+                        change_bytes: 0,
                         retained_extra: Vec::new(),
                         retained_runs: Vec::new(),
                         extra_over_cap: false,
@@ -1049,6 +1050,10 @@ impl Store {
         w.settle_compaction_cleanup(root)?;
         let live = commit::generation_number(&self.snapshot().generation.name);
         let reserved = self.compaction.reserved.load(Ordering::Relaxed);
+        let n = live
+            .max(reserved)
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("bulk generation number overflow"))?;
         // The directory a running compaction builds in stays. A compaction writes its
         // `commit.json` only under the writer lock, which this load holds, and removes it
         // before it releases the lock when the switch fails, so a reserved directory that
@@ -1072,7 +1077,7 @@ impl Store {
             w.head.seq,
             keep.as_deref(),
         )?;
-        let n = live.max(reserved) + 1;
+
         let name = format!("gen-{n:04}");
         let dest = root.join(&name);
         match std::fs::symlink_metadata(&dest) {
@@ -1105,7 +1110,7 @@ impl Store {
     fn publish_staged_locked(
         &self,
         w: &mut WriterState,
-        stage: &Stage,
+        stage: Stage,
         view: &Snapshot,
         mut built: BuiltGeneration,
         kind: CommitKind,
@@ -1190,13 +1195,22 @@ impl Store {
         if !skip_if_unchanged {
             w.tap = None;
         }
-        let change_cap = (!prior.is_empty())
-            .then(|| self.bulk_change_cap())
-            .flatten();
-        let extra_over_cap = change_cap.is_some_and(|cap| (stage.rows.len() as u64) > cap);
-        if change_cap.is_some() && !extra_over_cap {
-            // the change log's candidates: the staged quads, in the view's ids
-            built.retained_extra = stage.rows.clone();
+        // A concurrent writer can empty the store before reconciliation.
+        // In that case only the distinct new state supplies evidence.
+        let mut extra_over_cap = false;
+        let history_cap = self.bulk_change_cap();
+        let history_byte_limit = history_cap.map_or(0, |_| changelog::change_bytes());
+        if let Some(cap) = history_cap {
+            built.change_bytes = history_byte_limit;
+            let held = stage.rows.capacity().saturating_mul(size_of::<[Id; 4]>());
+            extra_over_cap = stage.rows.len() as u64 > cap || held > built.change_bytes;
+            if !prior.is_empty() && !extra_over_cap {
+                built.change_bytes -= held;
+                built.sourced = Some(Vec::new());
+                built.retained_extra = stage.rows;
+            } else {
+                drop(stage.rows);
+            }
         }
         let bulk = BulkCommit {
             hook: hook.take(),
@@ -1225,7 +1239,7 @@ impl Store {
                 prior,
                 message,
                 dry: None,
-                change_cap,
+                history_byte_limit,
                 extra_over_cap,
                 has_extra_runs: false,
                 drop_graphs: &[],

@@ -258,7 +258,10 @@ impl<'a> Keys<'a> {
         Self::with_admission(generation, None)
     }
 
-    fn with_admission(generation: &'a Generation, admission: Option<DiffAdmission<'a>>) -> Self {
+    pub(super) fn with_admission(
+        generation: &'a Generation,
+        admission: Option<DiffAdmission<'a>>,
+    ) -> Self {
         Self {
             generation,
             admission,
@@ -2872,6 +2875,32 @@ fn compare_states_streaming(
     })
 }
 
+/// Keep the vocabulary keys for history so a comparison never has to
+/// materialize a second copy of each term as RDF and then encode it again.
+pub(super) fn compare_change_keys(
+    a: &Snapshot,
+    b: &Snapshot,
+    o: &DiffOptions,
+    admission: Option<DiffAdmission<'_>>,
+) -> Result<Vec<(QuadKey, bool)>> {
+    let mut net = Net {
+        admission,
+        map: FxHashMap::default(),
+        opts: o,
+        readable: FxHashMap::default(),
+    };
+    compare_states(a, b, &mut net)?;
+    o.over(net.map.len() as u64)?;
+    // Reserve the output while the map is still live. The history writer
+    // can also reorder it into a second vector when encoding a record.
+    net.grow(
+        net.map
+            .len()
+            .saturating_mul(2 * size_of::<(QuadKey, bool)>()),
+    )?;
+    Ok(net.map.into_iter().collect())
+}
+
 /// The net changes from state `a` to state `b`, removals first, each by graph, subject,
 /// predicate and object. A state comparison under `o`'s budget and deadline (a write
 /// preview of a bulk write).
@@ -2880,15 +2909,7 @@ pub(super) fn compare_changes(
     b: &Snapshot,
     o: &DiffOptions,
 ) -> Result<Vec<(DiffOp, Quad)>> {
-    let mut net = Net {
-        admission: None,
-        map: FxHashMap::default(),
-        opts: o,
-        readable: FxHashMap::default(),
-    };
-    compare_states(a, b, &mut net)?;
-    o.over(net.map.len() as u64)?;
-    let mut changes: Vec<(QuadKey, bool)> = net.map.into_iter().collect();
+    let mut changes = compare_change_keys(a, b, o, None)?;
     changes.sort_unstable_by(|x, y| (x.1, &x.0).cmp(&(y.1, &y.0)));
     Ok(changes
         .into_iter()

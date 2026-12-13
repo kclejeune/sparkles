@@ -32,6 +32,443 @@ impl Drop for CountPagedFilters {
     }
 }
 
+fn history_source(body: &str) -> Source {
+    Source::from_bytes(
+        body.as_bytes().to_vec(),
+        crate::io::RdfFormat::NTriples,
+        None,
+    )
+}
+
+fn assert_bulk_summary(store: &Store, seq: u64, inserted: u64, deleted: u64) {
+    store.flush_change_log().unwrap();
+    let history = store.history_changes(&HistoryQuery::default()).unwrap();
+    assert!(history.changes.iter().all(|c| c.commit.seq != seq));
+    assert!(
+        history
+            .unrecorded
+            .iter()
+            .any(|u| u.from <= seq && seq <= u.to && u.reason == UnrecordedReason::Bulk)
+    );
+    let mut found = false;
+    store
+        .change_log()
+        .unwrap()
+        .commits(seq, seq, &mut || Ok(()), &mut |record| {
+            let LogCommit::Summary(c) = record else {
+                panic!("expected only a summary")
+            };
+            assert!(c.bulk);
+            assert_eq!((c.seq, c.inserted, c.deleted), (seq, inserted, deleted));
+            found = true;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(found);
+}
+
+#[test]
+fn bulk_history_metadata_survives_flush_and_reopen_until_its_segment_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        change_log_segment_bytes: 4096,
+        ..Default::default()
+    };
+    let store = Store::open(dir.path(), opts.clone()).unwrap();
+    let write = |i, limit| {
+        let source = history_source(&format!("<urn:s{i}> <urn:p> \"{}\" .\n", "a".repeat(8192)));
+        let options = crate::guard::WriteOptions {
+            author: Some("user:ann".into()),
+            message: Some(format!("source {i}").into()),
+            ..Default::default()
+        };
+        let receipt = with_change_bytes(limit, || {
+            store.load_with(&[source], CommitKind::Load, &options)
+        })
+        .unwrap();
+        assert!(receipt.commit.bulk);
+        assert_eq!(receipt.commit.inserted, 1);
+    };
+    write(1, 1);
+    write(2, 1 << 20);
+    write(3, 1 << 20);
+    let check = |store: &Store, first| {
+        let metas = store.commit_change_metas(&[1, 2, 3]).unwrap();
+        for seq in 1..=3 {
+            if seq < first {
+                assert!(!metas.contains_key(&seq));
+            } else {
+                assert_eq!(metas[&seq].0.as_deref(), Some("user:ann"));
+                assert_eq!(
+                    metas[&seq].1.as_deref(),
+                    Some(format!("source {seq}").as_str())
+                );
+            }
+        }
+    };
+    store.flush_change_log().unwrap();
+    check(&store, 1);
+    assert_bulk_summary(&store, 1, 1, 0);
+    drop(store);
+    let store = Store::open(dir.path(), opts.clone()).unwrap();
+    check(&store, 1);
+    let status = store
+        .set_change_log_settings(ChangeLogSettings {
+            keep_commits: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let first = status.first.unwrap();
+    assert!(first > 1 && first <= 3, "{status:?}");
+    check(&store, first);
+    drop(store);
+    check(&Store::open(dir.path(), opts).unwrap(), first);
+}
+
+#[test]
+fn bulk_history_failed_final_write_and_generation_overflow_preserve_the_head() {
+    // Obstruct the next run only once the replacement is reading its last
+    // source. The earlier sources are either empty or already on disk.
+    struct ObstructRun {
+        root: std::path::PathBuf,
+        data: &'static [u8],
+    }
+    impl std::io::Read for ObstructRun {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.root.as_os_str().is_empty() {
+                let tmp = std::fs::read_dir(&self.root)?
+                    .map(|entry| entry.unwrap().path().join("tmp"))
+                    .find(|tmp| tmp.is_dir())
+                    .expect("replacement scratch directory");
+                let next = std::fs::read_dir(&tmp)?
+                    .filter(|entry| {
+                        entry
+                            .as_ref()
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|x| x == "q")
+                    })
+                    .count();
+                std::fs::create_dir(tmp.join(format!("b{next}.q")))?;
+                self.root.clear();
+            }
+            self.data.read(buf)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    };
+    let store = Store::open(dir.path(), opts.clone()).unwrap();
+    let source = history_source("<urn:s> <urn:p> <urn:o> .\n");
+    store.load(&[source]).unwrap();
+    let before = store.head_commit();
+    for body in ["# comment\n", "<urn:partial> <urn:p> <urn:o> .\n"] {
+        let first = history_source(&body.repeat(12));
+        let last = Source::from_decoded_reader(
+            ObstructRun {
+                root: dir.path().to_owned(),
+                data: b"<urn:last> <urn:p> <urn:o> .\n",
+            },
+            crate::io::RdfFormat::NTriples,
+            None,
+        );
+        let err = store
+            .replace(ReplaceTarget::All, &[first, last])
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err}");
+        assert_eq!(store.head_commit(), before);
+        assert_eq!(store.snapshot().len(), 1);
+    }
+    store.compaction.reserved.store(u32::MAX, Ordering::Relaxed);
+    let empty = history_source(&"# empty replacement\n".repeat(10));
+    let err = store.replace(ReplaceTarget::All, &[empty]).unwrap_err();
+    assert!(
+        err.to_string().contains("generation number overflow"),
+        "{err}"
+    );
+    store.compaction.reserved.store(0, Ordering::Relaxed);
+    assert_eq!(store.head_commit(), before);
+    store.flush_change_log().unwrap();
+    drop(store);
+    let reopened = Store::open(dir.path(), opts).unwrap();
+    assert_eq!(reopened.head_commit(), before);
+    assert_eq!(reopened.snapshot().len(), 1);
+    assert_eq!(
+        reopened
+            .history_changes(&HistoryQuery::default())
+            .unwrap()
+            .changes
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn bulk_history_record_budget_charges_shared_terms_once_and_keeps_live_credit() {
+    let key: Arc<[u8]> = vec![b'x'; 1024].into();
+    let quad = std::array::from_fn(|_| key.clone());
+    let rows = vec![(quad, true); 2];
+    let budget = MemoryBudget::new(4096);
+    assert!(admit_record_detail(&budget, &rows).is_some());
+    let budget = MemoryBudget::new(4096);
+    let _live = budget.reserve(1024).unwrap();
+    assert!(admit_record_detail(&budget, &rows).is_none());
+}
+
+#[test]
+fn bulk_history_byte_refusal_keeps_published_data_and_no_partial_detail() {
+    for persistent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            bulk_threshold: 1,
+            change_log_bulk_max_quads: 100,
+            ..Default::default()
+        };
+        let db = dir.path().join("db");
+        let store = if persistent {
+            Store::open(&db, opts.clone()).unwrap()
+        } else {
+            Store::in_memory(opts.clone())
+        };
+        let literal = "x".repeat(16 << 10);
+        let input =
+            |i| format!("<urn:a{i}> <urn:p> <urn:o> .\n<urn:b{i}> <urn:p> \"{literal}{i}\" .\n");
+        with_change_bytes(4096, || {
+            // The initial state is distinct. The append goes through a one-shot
+            // reader, so the builder tap and the state comparison both refuse.
+            assert_eq!(store.load(&[history_source(&input(1))]).unwrap(), 2);
+            assert_bulk_summary(&store, 1, 2, 0);
+            let reader = Source::from_reader(
+                std::io::Cursor::new(input(2).into_bytes()),
+                crate::io::RdfFormat::NTriples,
+                None,
+            );
+            assert_eq!(store.load(&[reader]).unwrap(), 2);
+            assert_bulk_summary(&store, 2, 2, 0);
+            // A re-readable append is eligible for staged publication.
+            let _ = staged_load::LAST_STAGED_FOR_TEST.with(|last| last.borrow_mut().take());
+            assert_eq!(store.load(&[history_source(&input(3))]).unwrap(), 2);
+            assert!(
+                staged_load::LAST_STAGED_FOR_TEST
+                    .with(|last| last.borrow_mut().take())
+                    .is_some()
+            );
+            assert_bulk_summary(&store, 3, 2, 0);
+        });
+        assert_eq!(store.snapshot().len(), 6);
+        let mut out = Vec::new();
+        assert_eq!(store.dump_nquads(&mut out).unwrap(), 6);
+        let out = String::from_utf8(out).unwrap();
+        for i in 1..=3 {
+            assert!(out.contains(&format!("{literal}{i}")));
+        }
+        if persistent {
+            drop(store);
+            let reopened = Store::open(&db, opts).unwrap();
+            assert_eq!(reopened.snapshot().len(), 6);
+            assert_bulk_summary(&reopened, 2, 2, 0);
+            assert!(
+                reopened
+                    .snapshot_at(&crate::history::At::Commit(1), &Default::default())
+                    .is_err()
+            );
+            let page = reopened.changes(1, &ChangesOptions::default()).unwrap();
+            let c = &page.commits[0];
+            assert_eq!(c.commit.seq, 2);
+            assert!(!c.complete());
+            assert_eq!(c.iter().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn bulk_history_rebased_onto_an_empty_store_needs_distinct_state_evidence() {
+    let store = Arc::new(Store::in_memory(StoreOptions {
+        bulk_threshold: 1,
+        ..Default::default()
+    }));
+    store
+        .load(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
+        .unwrap();
+    let writer = store.clone();
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {
+        *f.borrow_mut() = Some(Box::new(move |attempt| {
+            if attempt == 0 {
+                crate::sparql::update::update(
+                    &writer,
+                    "DELETE DATA { <urn:s> <urn:p> <urn:o> }",
+                    &Default::default(),
+                )
+                .unwrap();
+                assert!(writer.snapshot().is_empty());
+            }
+        }));
+    });
+    let input = format!("<urn:new> <urn:p> \"{}\" .\n", "x".repeat(16 << 10));
+    let result = with_change_bytes(4096, || store.load(&[history_source(&input)]));
+    staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| f.borrow_mut().take());
+    assert_eq!(result.unwrap(), 1);
+    assert_eq!(store.snapshot().len(), 1);
+    assert_bulk_summary(&store, 3, 1, 0);
+}
+
+#[test]
+fn bulk_history_reuses_comparison_credit_for_a_complete_graph_change() {
+    for persistent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            bulk_threshold: 1,
+            ..Default::default()
+        };
+        let store = if persistent {
+            let store = Store::open(dir.path(), opts).unwrap();
+            store
+                .set_retention(crate::history::Retention {
+                    keep_commits: Some(8),
+                    ..Default::default()
+                })
+                .unwrap();
+            store
+        } else {
+            Store::in_memory(opts)
+        };
+        let seed = format!("<urn:seed> <urn:p> \"{}\" .\n", "x".repeat(16 << 10));
+        store.load(&[history_source(&seed)]).unwrap();
+        let before = store.snapshot();
+        let graph = NamedNode::new("urn:target").unwrap();
+        let mut source = history_source(&format!(
+            "#{}\n<urn:new> <urn:p> <urn:o> .\n",
+            "x".repeat(256)
+        ));
+        source.graph = Some(graph.clone());
+        with_change_bytes(4096, || {
+            assert_eq!(
+                store
+                    .replace(ReplaceTarget::Named(graph.clone()), &[source])
+                    .unwrap(),
+                1
+            );
+            assert!(store.head_commit().bulk);
+            let after = store.snapshot();
+            assert!(state_change_keys(&before, &after, 100, 4096).is_none());
+            if persistent {
+                // Recovery can only compare the retained states.
+                assert!(store.bulk_change_keys(1, 2, 100).is_none());
+            }
+        });
+        if persistent {
+            assert_eq!(store.bulk_change_keys(1, 2, 100).unwrap().len(), 1);
+        }
+        store.flush_change_log().unwrap();
+        let history = store.history_changes(&HistoryQuery::default()).unwrap();
+        assert!(history.unrecorded.is_empty());
+        let added: Vec<_> = history
+            .changes
+            .iter()
+            .filter(|c| c.commit.seq == 2)
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].quad.graph_name, GraphName::NamedNode(graph));
+    }
+}
+
+fn check_duplicate_history(copies: usize, staged: bool) {
+    const MAX: u64 = 200;
+    const BYTES: usize = 8192;
+    let expected = Quad::new(
+        named("urn:second"),
+        named("urn:p"),
+        named("urn:o"),
+        GraphName::DefaultGraph,
+    );
+    let check_log = |store: &Store| {
+        store.flush_change_log().unwrap();
+        let history = store.history_changes(&HistoryQuery::default()).unwrap();
+        assert!(
+            history.unrecorded.is_empty(),
+            "{copies} copies: {history:?}"
+        );
+        assert_eq!(history.changes.len(), 2);
+        let mut added = history.changes.iter().filter(|c| c.commit.seq == 2);
+        let change = added.next().unwrap();
+        assert_eq!(change.op, DiffOp::Add);
+        assert_eq!(change.quad, expected);
+        assert!(added.next().is_none());
+    };
+    for persistent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            bulk_threshold: 1,
+            change_log_bulk_max_quads: MAX,
+            ..Default::default()
+        };
+        let store = if persistent {
+            Store::open(dir.path(), opts.clone()).unwrap()
+        } else {
+            Store::in_memory(opts.clone())
+        };
+        let seed = "<urn:first> <urn:p> <urn:o> .\n".repeat(100);
+        assert_eq!(store.load(&[history_source(&seed)]).unwrap(), 1);
+        let before = store.snapshot();
+        let body = "<urn:second> <urn:p> <urn:o> .\n".repeat(copies);
+        let input = if staged {
+            history_source(&body)
+        } else {
+            Source::from_reader(
+                std::io::Cursor::new(body.into_bytes()),
+                crate::io::RdfFormat::NTriples,
+                None,
+            )
+        };
+        let _ = staged_load::LAST_STAGED_FOR_TEST.with(|last| last.borrow_mut().take());
+        with_change_bytes(BYTES, || assert_eq!(store.load(&[input]).unwrap(), 1));
+        assert_eq!(
+            staged_load::LAST_STAGED_FOR_TEST
+                .with(|last| last.borrow_mut().take())
+                .is_some(),
+            staged
+        );
+        assert!(store.head_commit().bulk);
+        assert_eq!(store.head_commit().seq, 2);
+        let after = store.snapshot();
+        assert_eq!((before.len(), after.len()), (1, 2));
+        let keys = state_change_keys(&before, &after, MAX, BYTES).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].1);
+        assert_eq!(super::super::diff::key_quad(&keys[0].0).unwrap(), expected);
+        drop((before, after));
+        check_log(&store);
+        if persistent {
+            drop(store);
+            check_log(&Store::open(dir.path(), opts).unwrap());
+        }
+    }
+}
+
+#[test]
+fn bulk_history_distinct_states_survive_duplicate_source_capture() {
+    // On 64-bit targets 29 copies leave only 233 bytes after a complete tap.
+    check_duplicate_history(29, false);
+}
+
+#[test]
+fn bulk_history_distinct_states_survive_duplicate_source_overflow() {
+    // The very next row overflows the tap, as does a larger batch.
+    for copies in [30, 100] {
+        check_duplicate_history(copies, false);
+    }
+}
+
+#[test]
+fn bulk_history_distinct_states_survive_duplicate_staged_rows() {
+    // The staged vector grows to 256 slots, consuming the entire 8 KiB.
+    check_duplicate_history(129, true);
+}
+
 #[test]
 fn change_log_quota_charges_records_even_when_they_fit_in_an_open_segment() {
     let root = tempfile::tempdir().unwrap();
