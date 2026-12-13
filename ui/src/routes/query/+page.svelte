@@ -19,6 +19,7 @@
     compareResults,
     filterDiff,
     isTooLarge,
+    serverDiffReasoning,
     serverRows,
     serverSummary,
     supportsServerDiff,
@@ -170,8 +171,8 @@
     base?: api.SparklesResult;
     /** Each completed pair owns its server comparison, even while another read is pending. */
     baseFrom?: { ds: string; at: string; against?: string; serverDiff?: ServerDiffState };
-    /** Whether the diff endpoint can repeat both reads' reasoning settings. */
-    diffReasoningSupported?: boolean;
+    /** The boolean for both reads, absent when the diff endpoint cannot repeat them. */
+    diffReasoning?: boolean;
     /** Explain can use a different target and settings from the rows that stay in this tab. */
     explain?: api.ExplainResult &
       Pick<api.QueryOptions, 'reasoning' | 'reasoningProfile'> & {
@@ -434,7 +435,7 @@
   let hideLiterals = $state(false);
   let collapseSameAs = $state(false);
   let whyTarget = $state<WhyDrawerTarget | null>(null);
-  let queryReasoningConfig = $state<api.QueryReasoningConfig | null>(null);
+  let reasoningStatus = $state<{ target: string; config: api.QueryReasoningConfig | null }>();
   /** Per-tab snapshots keyed by (tabId, dataset, branch, revision, queryText) for live comparison. */
   let reasoningSnapshots = $state<Record<string, ReasoningSnapshotEntry>>({});
   type ComparisonJob = { controller: AbortController; progress?: Progress };
@@ -454,6 +455,13 @@
   const active = $derived(tabs.find((t) => t.id === activeId) ?? tabs[0]);
   const outcome = $derived(outcomes[activeId]);
   const ds = $derived(app.current);
+  /** The `branch` field: the branch to read and write, or empty for `main`. */
+  const branch = $derived(branchParam(app.queryBranch));
+  /** The dataset on that branch, as the API client takes it. */
+  const target = $derived(ds ? onBranch(ds, branch) : null);
+  const queryReasoningConfig = $derived(
+    reasoningStatus?.target === target ? reasoningStatus.config : null,
+  );
   const prefixes = $derived(app.prefixes(outcome?.ds ?? ds));
   const kind = $derived(queryKind(active.query));
   const reasoningInfo = $derived(app.datasets.find((d) => d.name === ds)?.reasoning ?? null);
@@ -461,17 +469,15 @@
   // Load dataset query-time reasoning configuration (including OWL 2 QL profile compatibility).
   $effect(() => {
     const t = target;
-    queryReasoningConfig = null;
+    reasoningStatus = undefined;
     if (!t) return;
     const ctl = new AbortController();
     void api
       .queryReasoningStatus(t, ctl.signal)
       .then((cfg) => {
-        if (!ctl.signal.aborted) queryReasoningConfig = cfg;
+        if (!ctl.signal.aborted) reasoningStatus = { target: t, config: cfg };
       })
-      .catch(() => {
-        if (!ctl.signal.aborted) queryReasoningConfig = null;
-      });
+      .catch(() => {});
     return () => ctl.abort();
   });
 
@@ -625,10 +631,6 @@
   /** Focus is in the results, so Play waits. */
   let resultsFocused = $state(false);
 
-  /** The `branch` field: the branch to read and write, or empty for `main`. */
-  const branch = $derived(branchParam(app.queryBranch));
-  /** The dataset on that branch, as the API client takes it. */
-  const target = $derived(ds ? onBranch(ds, branch) : null);
   /** The schema reads of the Pattern pane's pickers, under the caller's view. */
   const patternSchemaApi: SchemaApi = {
     summary: (name, opts) => api.schemaSummary(name, opts),
@@ -1933,7 +1935,6 @@
     const draft = captureDraft();
     const reasoning = reasoningFor(dsName);
     const reasoningProfile = profileFor(reasoning);
-    const effectiveMode = reasoning ?? queryReasoningConfig?.default;
     const runLimit = limit;
     const answer = tab.ask;
     const edited = answer && draft.text !== answer.original;
@@ -2084,6 +2085,8 @@
               : `${dsTarget} in ${fmtMs(ms)}`,
         );
       } else {
+        // Only settings known before these reads can describe the completed pair.
+        const diffReasoning = serverDiffReasoning(reasoning, queryReasoningConfig);
         const opts = {
           send: runLimit,
           reasoning,
@@ -2148,12 +2151,9 @@
           ...(base && base.queryType === result.queryType
             ? {
                 base,
-                diffReasoningSupported: supportsServerDiff(
-                  effectiveMode,
-                  reasoningProfile,
-                  base,
-                  result,
-                ),
+                diffReasoning: supportsServerDiff(diffReasoning, reasoningProfile, base, result)
+                  ? diffReasoning
+                  : undefined,
                 baseFrom: against
                   ? { ds: onBranch(dsName, against), at: '', against }
                   : {
@@ -2698,7 +2698,7 @@
     const o = outcome;
     if (
       !needsServer ||
-      !o?.diffReasoningSupported ||
+      o?.diffReasoning === undefined ||
       o.status !== 'done' ||
       o.view === 'explain' ||
       !o.query ||
@@ -2719,7 +2719,7 @@
         limit: ROW_DIFF_LIMIT,
         from: pair.at,
         to: resultState(o.result) ?? o.at,
-        reasoning: inferencesOf(o.reasoning),
+        reasoning: o.diffReasoning,
       });
       pair.serverDiff = { status: 'done', data };
     } catch (e) {
@@ -4498,7 +4498,7 @@
               >
             {/if}
             {#if needsServer}
-              {#if outcome.diffReasoningSupported}
+              {#if outcome.diffReasoning !== undefined}
                 {@render serverCompare()}
               {:else}
                 <span

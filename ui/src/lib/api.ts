@@ -2010,7 +2010,7 @@ export type OwlQlStatus = {
 
 /** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning configuration and cache stats. */
 export type QueryReasoningConfig = {
-  default?: ReasoningMode | 'off' | boolean;
+  default?: ReasoningMode | 'false' | 'off' | boolean;
   profile?: string;
   rules?: string;
   maxDerived?: number;

@@ -6,6 +6,7 @@ import {
   resultLength,
   type QueryReasoningConfig,
   type QueryTimeProfile,
+  type Reasoning,
   type SparklesResult,
   type SparqlDiff,
   type Term,
@@ -22,15 +23,28 @@ export type Mark = 'added' | 'removed' | 'kept';
 /** The most rows per side that the browser compares; beyond it only counts are shown. */
 export const ROW_DIFF_LIMIT = 10_000;
 
-/** The diff endpoint takes a boolean only. Either read can have derived facts
- * under the dataset default even when no mode was sent. */
+/**
+ * Capture the diff endpoint's boolean at dispatch. A successful settings lookup
+ * with no override means Materialized. An unresolved lookup leaves the mode unknown.
+ */
+export function serverDiffReasoning(
+  reasoning: Reasoning | undefined,
+  config: QueryReasoningConfig | null,
+): boolean | undefined {
+  const mode = reasoning ?? (config ? (config.default ?? 'materialized') : undefined);
+  if (mode === false || mode === 'false' || mode === 'off') return false;
+  if (mode === true || mode === 'materialized') return true;
+  return undefined;
+}
+
+/** A missing derivation header alone cannot rule out an Auto rewrite. */
 export function supportsServerDiff(
-  mode: QueryReasoningConfig['default'],
+  reasoning: boolean | undefined,
   profile: QueryTimeProfile | undefined,
   left: Pick<SparklesResult, 'derivation'>,
   right: Pick<SparklesResult, 'derivation'>,
 ): boolean {
-  return mode !== 'demand' && mode !== 'auto' && !profile && !left.derivation && !right.derivation;
+  return typeof reasoning === 'boolean' && !profile && !left.derivation && !right.derivation;
 }
 
 const UNBOUND = '\u0001';

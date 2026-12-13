@@ -9,6 +9,7 @@ import {
   isTooLarge,
   rowAnnouncement,
   rowKey,
+  serverDiffReasoning,
   serverRows,
   serverSummary,
   supportsServerDiff,
@@ -191,14 +192,32 @@ describe('compareResults', () => {
   });
 });
 
-it('only offers server diffs for reasoning policies the endpoint can repeat', () => {
-  for (const mode of [false, true, 'off', 'materialized', undefined] as const)
-    expect(supportsServerDiff(mode, undefined, {}, {})).toBe(true);
+it('pins the server diff to the boolean policy known at dispatch', () => {
+  expect(serverDiffReasoning(undefined, {})).toBe(true);
+  for (const mode of [true, 'materialized'] as const)
+    expect(serverDiffReasoning(undefined, { default: mode })).toBe(true);
+  for (const mode of [false, 'false', 'off'] as const)
+    expect(serverDiffReasoning(undefined, { default: mode })).toBe(false);
+  expect(serverDiffReasoning(false, { default: 'auto' })).toBe(false);
+  expect(serverDiffReasoning('materialized', null)).toBe(true);
+  for (const flag of [true, false]) expect(supportsServerDiff(flag, undefined, {}, {})).toBe(true);
+});
+
+it('rejects query-time modes, profiles and derivations on either side', () => {
   for (const mode of ['demand', 'auto'] as const) {
     const derived = { derivation: { mode, derived: 1, tables: 1, cached: 0 } };
-    expect(supportsServerDiff(mode, undefined, {}, {})).toBe(false);
-    expect(supportsServerDiff(undefined, undefined, derived, {})).toBe(false);
-    expect(supportsServerDiff(undefined, undefined, {}, derived)).toBe(false);
+    expect(serverDiffReasoning(mode, {})).toBeUndefined();
+    expect(serverDiffReasoning(undefined, { default: mode })).toBeUndefined();
+    expect(supportsServerDiff(true, undefined, derived, {})).toBe(false);
+    expect(supportsServerDiff(true, undefined, {}, derived)).toBe(false);
   }
-  expect(supportsServerDiff(undefined, 'rdfs', {}, {})).toBe(false);
+  expect(supportsServerDiff(true, 'rdfs', {}, {})).toBe(false);
+});
+
+it('blocks a headerless comparison started before the Auto default resolves', () => {
+  // Auto can rewrite both queries without deriving any tables.
+  const pending = serverDiffReasoning(undefined, null);
+  const resolved = serverDiffReasoning(undefined, { default: 'auto' });
+  expect(supportsServerDiff(pending, undefined, {}, {})).toBe(false);
+  expect(supportsServerDiff(resolved, undefined, {}, {})).toBe(false);
 });
