@@ -313,12 +313,12 @@ async fn post_and_upload_distinguish_input_from_net_insertions() {
             for added in [1, 0] {
                 let req = Request::post(route)
                     .header(header::CONTENT_TYPE, "application/n-triples")
-                    .body(Body::from("<urn:s> <urn:p> <urn:o> .\n".repeat(2)))
+                    .body(Body::from("<urn:s> <urn:p> <urn:o> .\n".repeat(10)))
                     .unwrap();
                 let r = send(&s.app, req).await;
                 assert!(r.status.is_success(), "{route}: {}", r.text());
                 let body = r.json();
-                assert_eq!(body["inputCount"], 2, "{route}: {body}");
+                assert_eq!(body["inputCount"], 10, "{route}: {body}");
                 for field in ["count", "tripleCount", "quadCount"] {
                     assert_eq!(body[field], added, "{route}: {body}");
                 }

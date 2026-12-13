@@ -652,6 +652,7 @@ fn load_validates_remote_compression_before_dispatch_without_check() {
 fn load_sends_explicit_brotli_without_a_compression_extension() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    std::fs::write(dir.join("people.csv"), "id,name\n7,Ann\n").unwrap();
     let file = std::fs::File::create(dir.join("data.ttl")).unwrap();
     let mut writer = sparkles::codec::Codec::Brotli
         .writer(file, None, 1)
@@ -677,7 +678,13 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
             "ds",
             "--compression",
             "brotli",
+            "--check",
+            "--base",
+            "http://e/",
+            "--key",
+            "id",
             "data.ttl",
+            "people.csv",
         ],
     );
     assert!(o.status.success(), "{}", err(&o));
@@ -686,6 +693,8 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
         "{}",
         out(&o)
     );
+    assert_eq!(out(&o).matches("input quads").count(), 2, "{}", out(&o));
+    assert!(out(&o).contains("people.csv"), "{}", out(&o));
 }
 
 #[test]
