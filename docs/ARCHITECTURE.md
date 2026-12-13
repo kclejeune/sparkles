@@ -244,6 +244,8 @@ Stored RDF quads and durable commits remain the system of record. Each derived i
 | Schema | Exact observed class and predicate counts, graph scope, declarations and SHACL constraints. | Updates incrementally from commit changes and diffs across commits; drafted shapes stay descriptive until installed as a write guard. |
 | Inference | Semi-naive forward chaining (RDFS, OWL 2 RL, Jena rules, Datalog, SHACL-AF) with default-on Union-Find `owl:sameAs` compression, RDFS on read, OWL 2 QL rewriting and concurrent OWL 2 EL, Horn-SHIQ and bounded disjunctive DL classification. | Publishes via guarded writes, reports staleness explicitly and falls back to full runs when rules or history prevent incremental updates. |
 
+[OWL 2 reasoning architecture and optimizations](reasoning/optimizations.md) explains how rule evaluation, query rewriting and classification reduce work, with examples of their effects on execution time and plan size.
+
 ### Recovery and generation binding
 
 Because full-text documents key on term keys rather than generation-local IDs, compaction preserves the text index without rebuilding it. Vector and spatial indexes instead bind to a specific generation and verify persisted files against build and configuration identity. During startup recovery, full-text search can refuse queries while ordinary RDF reads proceed; spatial and vector queries instead retain unindexed scan and exact fallbacks.

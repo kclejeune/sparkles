@@ -571,3 +571,56 @@
   text-decoration: none;
   margin-inline-start: 0.0625rem;
 }
+
+/* Keep each reasoning comparison together when the article shares a narrow
+   viewport with the sidebar. The three columns read as topic, result and scope. */
+.docs-content[data-doc-id="internals/reasoning"] {
+  container-type: inline-size;
+  container-name: reasoning;
+}
+
+@container reasoning (max-width: 38rem) {
+  .docs-content .nb-table-scroll table {
+    display: block;
+    border: 0;
+    background: transparent;
+  }
+
+  .docs-content .nb-table-scroll thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .docs-content .nb-table-scroll tbody {
+    display: grid;
+    gap: 0.875rem;
+  }
+
+  .docs-content .nb-table-scroll tbody tr {
+    display: grid;
+    gap: 0.5rem;
+    padding: 1rem;
+    border: 1px solid var(--nb-border);
+    border-radius: var(--nb-radius);
+    background: var(--nb-card);
+  }
+
+  .docs-content .nb-table-scroll tbody td {
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .docs-content .nb-table-scroll tbody td:first-child {
+    font-size: 1rem;
+    font-weight: 600;
+  }
+
+  .docs-content .nb-table-scroll tbody td:last-child {
+    color: var(--nb-muted-foreground);
+  }
+}

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 504" width="720" height="504" role="img" aria-labelledby="title description">
+  <title id="title">Elapsed time saved on selected OWL reasoning workloads</title>
+  <desc id="description">Each filled bar represents the percentage of the earlier Sparkles time saved. The same workload ran on the same host for each pair. Bars use a common zero to 100 percent scale.</desc>
+  <style>
+    text { font-family: Inter, system-ui, sans-serif; fill: #20201e; font-size: 16px; font-variant-numeric: tabular-nums }
+    .paper { fill: #faf9f6 }
+    .label { font-weight: 650 }
+    .note { font-size: 14px; fill: #565651 }
+    .amount { font-size: 19px; font-weight: 700; fill: #885000 }
+    .bar { fill: #a96304 }
+    .track { fill: #e4e1da }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f3f2ee }
+      .paper { fill: #171715 }
+      .note { fill: #bdbdb5 }
+      .amount, .bar { fill: #f5c761 }
+      .track { fill: #393935 }
+    }
+  </style>
+  <rect class="paper" width="720" height="504" rx="14"/>
+  <text x="24" y="34" class="label">Elapsed time saved</text>
+  <text x="696" y="34" class="note" text-anchor="end">Earlier → optimized</text>
+  <g transform="translate(24 68)">
+    <text class="label">RL closure operators</text>
+    <text x="672" text-anchor="end">117.4 → 8.39 s</text>
+    <rect class="track" y="13" width="582" height="13" rx="4"/>
+    <rect class="bar" y="13" width="540.4" height="13" rx="4"/>
+    <text class="amount" x="672" y="26" text-anchor="end">92.9%</text>
+    <text class="note" y="47">OWL2Bench U1, query 7 · Forge</text>
+  </g>
+  <g transform="translate(24 156)">
+    <text class="label">EL classifier redesign</text>
+    <text x="672" text-anchor="end">8,099 → 781 ms</text>
+    <rect class="track" y="13" width="582" height="13" rx="4"/>
+    <rect class="bar" y="13" width="525.9" height="13" rx="4"/>
+    <text class="amount" x="672" y="26" text-anchor="end">90.4%</text>
+    <text class="note" y="47">ORE 1559, 8 threads · Atlas</text>
+  </g>
+  <g transform="translate(24 244)">
+    <text class="label">Horn automata reduction</text>
+    <text x="672" text-anchor="end">3,088 → 762 ms</text>
+    <rect class="track" y="13" width="582" height="13" rx="4"/>
+    <rect class="bar" y="13" width="438.4" height="13" rx="4"/>
+    <text class="amount" x="672" y="26" text-anchor="end">75.3%</text>
+    <text class="note" y="47">ORE 9654, 1 thread · Forge</text>
+  </g>
+  <g transform="translate(24 332)">
+    <text class="label">Parallel EL processing</text>
+    <text x="672" text-anchor="end">912 → 393 ms</text>
+    <rect class="track" y="13" width="582" height="13" rx="4"/>
+    <rect class="bar" y="13" width="331.2" height="13" rx="4"/>
+    <text class="amount" x="672" y="26" text-anchor="end">56.9%</text>
+    <text class="note" y="47">ChEBI lite, 8 threads · Forge</text>
+  </g>
+  <g transform="translate(24 420)">
+    <text class="label">Batched Horn links</text>
+    <text x="672" text-anchor="end">25.2 → 13.5 s</text>
+    <rect class="track" y="13" width="582" height="13" rx="4"/>
+    <rect class="bar" y="13" width="270.2" height="13" rx="4"/>
+    <text class="amount" x="672" y="26" text-anchor="end">46.4%</text>
+    <text class="note" y="47">ORE 8737, 4 threads · Atlas</text>
+  </g>
+</svg>

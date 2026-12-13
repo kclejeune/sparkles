@@ -10,6 +10,7 @@ Sparkles derives inferred facts through incremental RDFS, OWL 2 RL, Jena, Datalo
 |---|---|
 | This page | Incremental RDFS, OWL 2 RL, Jena, and Datalog materialization, RDFS on read, OWL 2 QL rewriting, demand derivation, explanations, and entailment diffs. |
 | [OWL 2 ontologies, classification, and ROBOT](owl-classification.md) | OWL 2 axiom API, functional and Manchester syntax, native EL / Horn-SHIQ / bounded DL classification, kept reads, DL Query, ROBOT commands, and openCAESAR/OML. |
+| [OWL 2 reasoning architecture and optimizations](optimizations.md) | How the rule engine, query rewriter and classifier reduce work, with measured effects on time, memory and coverage. |
 | [SHACL, ShEx, write guards, and schema discovery](validation.md) | SHACL Core/SPARQL/1.2, SHACLC, SHACL-AF and SPIN rules, ShEx 2.2, incremental write guards, gate suites, and drafted shapes. |
 
 ![Reasoning and validation overview spanning RDFS-on-read, demand derivation and OWL 2 QL, incremental materialization, OWL 2 classification, and SHACL 1.2 and ShEx 2.2 validation](../images/reasoning-overview.svg)

@@ -165,7 +165,7 @@ const showToc = headings !== false && (hasToc || headings.length > 0);
                   </Fragment>
                 )}
                 <slot name="above-content" />
-                <article class="docs-content max-w-none">
+                <article class="docs-content max-w-none" data-doc-id={entryId}>
                   <slot />
                 </article>
                 {hasContentFooter ? (

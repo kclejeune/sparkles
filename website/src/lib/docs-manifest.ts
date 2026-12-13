@@ -183,6 +183,7 @@ export const DOC_SECTIONS: readonly DocSection[] = [
       page("concepts", "Core Concepts", "CONCEPTS.md"),
       page("architecture", "System Design", "ARCHITECTURE.md"),
       page("internals/optimizations", "Query Optimizations", "internals/OPTIMIZATIONS.md"),
+      page("internals/reasoning", "Reasoning Optimizations", "reasoning/optimizations.md"),
     ],
   },
 ];
