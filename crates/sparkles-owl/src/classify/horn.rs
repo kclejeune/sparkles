@@ -113,6 +113,11 @@ pub struct HornIx {
     /// whether the rules pass over a successor that another dominates, which a run
     /// without individuals, universal roles or functional data roles does (item 710)
     pub dominate: bool,
+    /// Enough recursive existential inclusions to justify a proof table.
+    pub recursive_existentials: bool,
+    /// The normalized index admits sharing between recursive existential
+    /// witnesses. Nominals may occur only as assertion roots.
+    pub share_successors: bool,
     /// the roles whose transitions the automata lost because no link or loop of the run
     /// can meet a universal on them ([`EpsFree::prune`]), sorted. The rules check in
     /// debug builds that no link or loop does.
@@ -1885,6 +1890,10 @@ pub fn defer_retries() -> bool {
 /// individuals").
 pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
     if !ix.individuals_are_roots_only(stop) {
+        ix.horn
+            .as_mut()
+            .expect("a run with the Horn rules")
+            .share_successors = false;
         return;
     }
     let n = ix
@@ -1991,11 +2000,16 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
         }
     }
     let hi = ix.horn.as_mut().expect("a run with the Horn rules");
+    hi.share_successors =
+        hi.recursive_existentials && ix.universal.is_empty() && !ix.roles.any_functional;
     for (e, c) in cand.into_iter().enumerate() {
         if c {
             hi.flags[e] |= HornIx::ABSORBED;
         }
     }
+    // The flush computes its own antichain from the original links.
+    // Keeping another live list and dominance table would duplicate it.
+    hi.dominate &= !hi.share_successors;
     hi.blocks.apply_absorbed(&hi.flags);
 }
 

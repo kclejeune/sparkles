@@ -1034,3 +1034,68 @@ fn the_fixture_suites_answer_the_same_with_the_states_deferred() {
         cases.len()
     );
 }
+
+#[test]
+fn recursive_witnesses_keep_chain_inverse_and_late_update_consequences() {
+    use std::fmt::Write;
+    // An extract of the shape of ORE 1194. The two predecessors share
+    // their filler but only one gets the inverse and chain consequences.
+    let mut body = String::from(
+        "
+        InverseObjectProperties(:part :has)
+        TransitiveObjectProperty(:part)
+        SubObjectPropertyOf(ObjectPropertyChain(:part :to) :via)
+        ObjectPropertyRange(:part :R)
+        SubClassOf(:Y :Base)
+        SubClassOf(:Y ObjectSomeValuesFrom(:to :End))
+        SubClassOf(:X ObjectSomeValuesFrom(:part :Base))
+        SubClassOf(:Other ObjectSomeValuesFrom(:part :Y))
+        SubClassOf(:X ObjectAllValuesFrom(:via :Mark))
+        SubClassOf(:X ObjectAllValuesFrom(:part :OnlyX))
+        SubClassOf(ObjectSomeValuesFrom(:to ObjectIntersectionOf(:End :Mark)) :Hit)
+        SubClassOf(ObjectSomeValuesFrom(:has :X) :Inverse)
+        SubClassOf(ObjectSomeValuesFrom(:part ObjectIntersectionOf(:Hit :Inverse :OnlyX :R)) :Goal)
+        ClassAssertion(:X :x)
+        ClassAssertion(:Other :o)
+    ",
+    );
+    for i in 0..40 {
+        writeln!(body, "SubClassOf(:A{i} ObjectSomeValuesFrom(:part :A{i}))").unwrap();
+        writeln!(body, "SubClassOf(:Y :A{i})").unwrap();
+    }
+    let base = doc(&body);
+    let late = doc("SubClassOf(:X ObjectSomeValuesFrom(:part :Y))");
+    let mut both = base.clone();
+    both.extend_from_slice(&late);
+    let limits = Limits::default();
+    let (before, _) = same_answers("before", &base, &limits);
+    let (after, _) = same_answers("after", &both, &limits);
+    let old = super::saturate::R3S.replace(false);
+    let (unshared, _, _) = run(&both, &limits, DeferStates::Never);
+    super::saturate::R3S.set(old);
+    assert!(unshared.complete && after.taxonomy == unshared.taxonomy);
+    assert!(!before.taxonomy.is_subclass(&ex("X"), &ex("Goal")));
+    assert!(after.complete && after.consistent);
+    assert!(after.taxonomy.is_subclass(&ex("X"), &ex("Goal")));
+    assert!(!after.taxonomy.is_subclass(&ex("Other"), &ex("Goal")));
+    for mode in [DeferStates::Never, DeferStates::Always] {
+        with_defer_states(mode, || {
+            let mut k = Classifier::of(&base);
+            assert!(k.classify(&limits).unwrap().taxonomy == before.taxonomy);
+            assert!(
+                k.sat
+                    .index
+                    .as_ref()
+                    .unwrap()
+                    .horn
+                    .as_ref()
+                    .unwrap()
+                    .share_successors
+            );
+            k.add(&late);
+            assert!(k.classify(&limits).unwrap().taxonomy == after.taxonomy);
+            k.remove(&late);
+            assert!(k.classify(&limits).unwrap().taxonomy == before.taxonomy);
+        });
+    }
+}

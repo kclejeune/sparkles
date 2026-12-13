@@ -6663,7 +6663,17 @@ impl Index {
             }
         }
         tick(ax.subs.len())?;
+        // Count recursive existentials during the existing normalization
+        // walk, without another pass through all named subsumptions.
+        let mut recursive = 0;
         for &(a, c) in &ax.subs {
+            if ax.horn.is_some()
+                && recursive < 32
+                && matches!(it.nodes[c as usize],Node::Exist(_,f) if f==a)
+                && matches!(it.nodes[a as usize], Node::Class(_))
+            {
+                recursive += 1;
+            }
             b.positive(c, it, &mut ix);
             if a != c {
                 let lhs = body_exist.as_ref().map_or(a, |rw| rw.get(a));
@@ -6864,7 +6874,7 @@ impl Index {
                 }
                 tick(6 * it.nodes.len() + 5 * it.roles.len() + 3 * b.exist.len())?;
             }
-            let hi = horn_index(
+            let mut hi = horn_index(
                 ax,
                 h,
                 it,
@@ -6887,6 +6897,7 @@ impl Index {
                     .iter()
                     .any(|n| matches!(n, Node::Forall(..) | Node::AtMost1(..) | Node::SelfLoop(_)));
             if fires {
+                hi.recursive_existentials = recursive >= 32;
                 ix.horn = Some(Box::new(hi));
             }
         }
@@ -9439,6 +9450,8 @@ fn horn_index(
         flags,
         base: it.nodes.len() as Ex,
         dominate: false,
+        recursive_existentials: false,
+        share_successors: false,
         dead,
         uncounted,
         top_atmost: Vec::new(),

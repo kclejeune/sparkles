@@ -1788,7 +1788,7 @@ enum Activation {
 
 #[cfg(test)]
 thread_local! {
-    static R3S: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static R3S: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn r3s_enabled() -> bool {
@@ -1798,6 +1798,106 @@ fn r3s_enabled() -> bool {
     #[cfg(not(test))]
     {
         !horn_trace() || std::env::var_os("R3S").is_none_or(|v| v != "0")
+    }
+}
+
+/// A subsumption established before the first R3 stratum remains true as more
+/// links arrive. Freeze these proofs once, while the last worker owns the only
+/// busy credit. No activation reads another context's mutable state.
+#[derive(Default)]
+struct SuccessorProofs {
+    at: Vec<usize>,
+    labels: Vec<Ex>,
+}
+
+impl SuccessorProofs {
+    fn row(&self, e: Ex) -> &[Ex] {
+        let i = e as usize;
+        if i < self.at.len().saturating_sub(1) {
+            &self.labels[self.at[i]..self.at[i + 1]]
+        } else {
+            &[]
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.at.capacity() * size_of::<usize>() + self.labels.capacity() * size_of::<Ex>()
+    }
+}
+
+impl Run<'_> {
+    fn proof_poll(&self) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        if self.bounds.dl.is_some_and(|d| d.over_work()) {
+            self.halt(STOP_WORK);
+            return false;
+        }
+        if self.bounds.deadline.is_some_and(super::deadline_passed) {
+            self.halt(STOP_TIMEOUT);
+            return false;
+        }
+        if self.bounds.cancelled.is_some_and(|f| f()) {
+            self.halt(STOP_CANCEL);
+            return false;
+        }
+        true
+    }
+
+    fn freeze_proofs(&self) -> Option<SuccessorProofs> {
+        let mut steps = 0usize;
+        let mut tick = |_: usize| {
+            steps = steps.wrapping_add(1);
+            if steps.is_multiple_of(32) && !self.proof_poll() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        };
+        let mut len = 0usize;
+        for (i, slot) in self.ctx.iter().enumerate() {
+            tick(1).ok()?;
+            if !matches!(self.ix.head(i as Ex).node, Node::Nominal(_))
+                && let Some(c) = slot.get()
+            {
+                len = len.saturating_add(c.st.lock().subs.len());
+            }
+        }
+        let slots = self.ctx.len() + 1;
+        let bytes = slots
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(len.saturating_mul(size_of::<Ex>()));
+        let (debited, ok) = self.check_debit(0, bytes, 0);
+        let mut held = ReservationDebit {
+            run: self,
+            bytes: if debited { bytes } else { 0 },
+        };
+        if !ok {
+            return None;
+        }
+        let mut proofs = SuccessorProofs {
+            at: Vec::with_capacity(slots),
+            labels: Vec::with_capacity(len),
+        };
+        for (i, slot) in self.ctx.iter().enumerate() {
+            tick(1).ok()?;
+            let start = proofs.labels.len();
+            proofs.at.push(start);
+            if !matches!(self.ix.head(i as Ex).node, Node::Nominal(_))
+                && let Some(c) = slot.get()
+            {
+                let st = c.st.lock();
+                for &e in st.subs.iter() {
+                    tick(1).ok()?;
+                    proofs.labels.push(e);
+                }
+                drop(st);
+                super::dl_rules::sort_polled(&mut proofs.labels[start..], &mut tick).ok()?;
+            }
+        }
+        proofs.at.push(proofs.labels.len());
+        held.bytes = 0;
+        Some(proofs)
     }
 }
 
@@ -1822,6 +1922,7 @@ struct Run<'a> {
     r3s: bool,
     // A context can be active while it waits on a flush list. Keep the links
     // independent of its state lock and allocate segments only on the first hold.
+    proofs: OnceLock<SuccessorProofs>,
     r3_links: [OnceLock<Box<[AtomicU64]>>; 32],
     held_head: AtomicU64,
     released_head: AtomicU64,
@@ -3017,6 +3118,7 @@ pub fn saturate_counted_tracked(
             && ix.dl.is_none()
             && !bounds.steps
             && r3s_enabled(),
+        proofs: Default::default(),
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -3122,7 +3224,7 @@ pub fn saturate_counted_tracked(
     drop(flush_lists);
     drop(pending_tags);
     if run.r3s {
-        let mut bytes = 0;
+        let mut bytes = run.proofs.take().map_or(0, |p| p.bytes());
         for segment in &mut run.r3_links {
             if let Some(links) = segment.take() {
                 bytes += std::mem::size_of_val(&*links);
@@ -3794,6 +3896,13 @@ pub trait Sink {
     fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
         false
     }
+    /// Positive proofs from the first settled stratum, if this run froze one.
+    fn proven(&self, _e: Ex) -> Option<&[Ex]> {
+        None
+    }
+    fn proof_poll(&self) -> bool {
+        self.go_on()
+    }
     /// The immutable dynamic payload, when the sink can lend it. Other sinks
     /// resolve the same key into caller-owned scratch via `core`.
     fn borrowed_core(&self, _e: Ex) -> Option<&[Ex]> {
@@ -4303,6 +4412,13 @@ impl Sink for Out<'_, '_> {
                 flag.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    fn proven(&self, e: Ex) -> Option<&[Ex]> {
+        self.run.proofs.get().map(|p| p.row(e))
+    }
+    fn proof_poll(&self) -> bool {
+        self.run.proof_poll()
     }
 
     fn borrowed_core(&self, e: Ex) -> Option<&[Ex]> {
@@ -5258,6 +5374,15 @@ impl<'a> Run<'a> {
             }
             if !self.check(0, 0, 0) {
                 return None;
+            }
+            if self.proofs.get().is_none()
+                && self.held_n.load(Ordering::SeqCst) != 0
+                && self.assembly_work.is_none()
+                && !self.bounds.partial
+                && self.ix.horn.as_ref().is_some_and(|h| h.share_successors)
+            {
+                let proofs = self.freeze_proofs()?;
+                assert!(self.proofs.set(proofs).is_ok());
             }
             let q = self.queue.lock();
             if self.stopped() {
@@ -7147,8 +7272,13 @@ impl<'a> Run<'a> {
         // at the first conclusion after a stop of the run, where another activation ends at
         // its next check of the bounds, so that a rooted run neither derives nor allocates
         // past a refused bound (roadmap item 1260).
-        let end_at_stop =
-            top_chain || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
+        let shared = R::HORN
+            && !R::DISJ
+            && !top_chain
+            && self.ix.horn.as_ref().is_some_and(|hi| hi.share_successors);
+        let end_at_stop = shared
+            || top_chain
+            || (R::DISJ && self.ix.dl.as_deref().is_some_and(|d| d.root.is_some()));
         let mut taken = Taken {
             batch: Vec::new(),
             at: 0,
@@ -7179,6 +7309,8 @@ impl<'a> Run<'a> {
                     }
                     let (stored, prepaid) = if top_chain && matches!(c, Concl::TopChainSub(_)) {
                         self.apply_top_chain::<R>(me, &mut st, c, &mut out)
+                    } else if shared && let Concl::Sub(d) = c {
+                        self.apply_shared_sub::<R>(me, &mut st, d, &mut out)
                     } else {
                         (
                             apply_rules::<_, R>(self.ix, me, &mut st, c, &mut out),
@@ -7417,6 +7549,95 @@ impl<'a> Run<'a> {
         reads
     }
 
+    /// In a shared run the same labels can be present in hundreds of
+    /// thousands of contexts. Reserve their actual tables and propagation
+    /// lists, including rehash overlap, before publishing the new label.
+    /// Rules with other retained effects still get the ordinary charge.
+    fn apply_shared_sub<R: Rules>(
+        &self,
+        me: Ex,
+        st: &mut State,
+        d: Ex,
+        out: &mut Out<'_, '_>,
+    ) -> (bool, bool) {
+        if st.bottom {
+            return (false, false);
+        }
+        let grows = match &st.subs {
+            Subs::List(v) => v.len() == v.capacity() || v.len() == SUBS_LIST,
+            Subs::Set(t) => t.len() == t.capacity(),
+        };
+        let head = self.ix.head(d);
+        let inverse = matches!(head.node, Node::Forall(r,_) if self.ix.roles.inv(r).is_some()
+            && !self.ix.horn.as_ref().is_some_and(|hi|hi.is(d,HornIx::UNFOLDED|HornIx::GLOBAL)));
+        let extra = self.ix.exist_of(head).len() + usize::from(inverse);
+        let extend = st.props.capacity() - st.props.len() < extra;
+        if (grows || extend) && st.subs.contains(&d) {
+            return (false, false);
+        }
+        if extend {
+            let old = st.props.capacity();
+            let cap = old
+                .saturating_mul(2)
+                .max(4)
+                .max(st.props.len().saturating_add(extra));
+            let Some(mut debit) =
+                out.reserve_debit(cap.saturating_mul(size_of::<(Role, Ex)>()), false)
+            else {
+                return (false, false);
+            };
+            st.props.reserve_exact(cap - st.props.len());
+            debit.bytes = old * size_of::<(Role, Ex)>();
+        }
+        let mut debit = if grows {
+            let (growth, overlap) = st.subs.projected_growth_bytes(1);
+            let Some(debit) = out.reserve_debit(growth.saturating_add(overlap), false) else {
+                return (false, false);
+            };
+            Some((debit, overlap))
+        } else {
+            None
+        };
+        // Retain the label and all its triggers. Only the existential
+        // action can be redundant. The covering link is already live,
+        // on precisely the same role, and proves the whole range-adjusted
+        // filler. Its ordinary backward link and pending R3 extension
+        // deliver both present and future consequences.
+        let covered = if let Node::Exist(r, _) = head.node
+            && head.pos
+            && let Some(x) = &st.extra
+            && head.succ != me
+        {
+            let links = &x.horn.succ;
+            (st.subs.contains(&head.succ) && links.contains(&(r, me)))
+                || (self.proofs.get().is_some()
+                    && links.list.iter().take(16).any(|&(s, a)| {
+                        r == s
+                            && out
+                                .proven(a)
+                                .is_some_and(|v| v.binary_search(&head.succ).is_ok())
+                    }))
+        } else {
+            false
+        };
+        let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, None, covered);
+        if stored && let Some((debit, overlap)) = &mut debit {
+            debit.bytes = *overlap;
+        }
+        let label_only = (matches!(
+            head.node,
+            Node::Class(_) | Node::Conj(..) | Node::Fresh(_) | Node::Top | Node::Bottom
+        ) || matches!(head.node,Node::Exist(..) if !head.pos || covered)
+            || matches!(head.node,Node::Forall(..) if self.ix.horn.as_ref().is_some_and(|hi|hi.is(d,HornIx::UNFOLDED|HornIx::GLOBAL))))
+            && self.ix.disjoint_of(head).is_empty()
+            && !self
+                .ix
+                .horn
+                .as_ref()
+                .is_some_and(|hi| hi.is(d, HornIx::FILLER));
+        (stored, label_only)
+    }
+
     #[cold]
     #[inline(never)]
     fn apply_top_chain<R: Rules>(
@@ -7433,7 +7654,7 @@ impl<'a> Run<'a> {
             run: self,
             bytes: CONCLUSION_BYTES,
         });
-        let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, debit);
+        let stored = apply_rules_owned::<_, R>(self.ix, me, st, Concl::Sub(d), out, debit, false);
         (stored, true)
     }
 }
@@ -7619,7 +7840,7 @@ fn apply_rules<S: Sink, R: Rules>(
     c: Concl,
     out: &mut S,
 ) -> bool {
-    apply_rules_owned::<S, R>(ix, me, st, c, out, None)
+    apply_rules_owned::<S, R>(ix, me, st, c, out, None, false)
 }
 
 #[inline(always)]
@@ -7630,6 +7851,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
     c: Concl,
     out: &mut S,
     mut debit: Option<ReservationDebit<'_, '_>>,
+    covered: bool,
 ) -> bool {
     let roles = &ix.roles;
     match c {
@@ -7670,7 +7892,7 @@ fn apply_rules_owned<S: Sink, R: Rules>(
                     out.me(Concl::Sub(a));
                     out.me(Concl::Sub(b));
                 }
-                Node::Exist(r, _) if !R::HORN || h.pos => {
+                Node::Exist(r, _) if !R::HORN || (h.pos && !covered) => {
                     let succ = h.succ;
                     out.send(succ, Concl::Back(me, r));
                     if roles.keeps_forward(r) {
@@ -8368,6 +8590,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         ready: Condvar::new(),
         pending: AtomicUsize::new(0),
         r3s: false,
+        proofs: Default::default(),
         r3_links: Default::default(),
         held_head: AtomicU64::new(END),
         released_head: AtomicU64::new(END),
@@ -9228,6 +9451,7 @@ mod horn_accounting_tests {
             ready: Condvar::new(),
             pending: AtomicUsize::new(1),
             r3s: false,
+            proofs: Default::default(),
             r3_links: Default::default(),
             held_head: AtomicU64::new(END),
             released_head: AtomicU64::new(END),
@@ -11098,6 +11322,8 @@ mod horn_accounting_tests {
                 base: f.size as Ex,
                 flags: Vec::new(),
                 dominate: true,
+                recursive_existentials: false,
+                share_successors: false,
                 dead: Vec::new(),
                 uncounted: Vec::new(),
                 top_atmost: Vec::new(),
@@ -11232,6 +11458,83 @@ mod horn_accounting_tests {
             assert_eq!(r.r3_link(e).load(Ordering::SeqCst), 0);
         }
         assert_eq!(r.stop.load(Ordering::SeqCst), STOP_WORK);
+    }
+
+    #[test]
+    fn shared_witness_admits_label_rehash_before_insert() {
+        let f = fixture();
+        for refused in [false, true] {
+            let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+            let mut st = State::default();
+            for &x in f.targets.iter().take(SUBS_LIST) {
+                st.subs.insert(x);
+            }
+            assert_eq!(st.subs.len(), SUBS_LIST);
+            let initial = st.subs.bytes();
+            let (net, overlap) = st.subs.projected_growth_bytes(1);
+            assert!(overlap > 0);
+            let b = Bounds {
+                base_memory: initial,
+                max_memory: Some(initial + net + overlap - usize::from(refused)),
+                ..bounds(false)
+            };
+            let run = run(&f.ix, &ctx, &b);
+            run.set_queued(0);
+            let mut out = Out {
+                run: &run,
+                me: f.root,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut Outbox::default(),
+                marks: &mut Marks::default(),
+                pending: true,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: false,
+                meter: Default::default(),
+            };
+            let (stored, _) = run.apply_shared_sub::<Horn>(f.root, &mut st, TOP, &mut out);
+            assert_eq!(stored, !refused);
+            assert_eq!(st.subs.contains(&TOP), !refused);
+            assert_eq!(run.memory.load(Ordering::Relaxed), st.subs.bytes());
+            assert_eq!(run.stopped(), refused);
+        }
+    }
+
+    #[test]
+    fn r3_proof_table_charges_before_copy_and_unwinds_on_cancellation() {
+        let f = fixture();
+        for mode in 0..3 {
+            let ctx: Contexts = (0..f.size).map(|_| OnceLock::new()).collect();
+            let calls = AtomicUsize::new(0);
+            let cancel = || calls.fetch_add(1, Ordering::Relaxed) > 0;
+            let b = Bounds {
+                max_memory: (mode == 0).then_some(1),
+                cancelled: (mode == 1).then_some(&cancel),
+                ..bounds(false)
+            };
+            let r = run(&f.ix, &ctx, &b);
+            for x in 0..1024 {
+                r.get(f.root).st.lock().subs.insert(x);
+            }
+            let initial = r.memory.load(Ordering::Relaxed);
+            let proofs = r.freeze_proofs();
+            if mode == 2 {
+                let p = proofs.unwrap();
+                assert_eq!(p.row(f.root), &(0..1024).collect::<Vec<_>>());
+                assert_eq!(r.memory.load(Ordering::Relaxed), initial + p.bytes());
+                r.credit(p.bytes());
+            } else {
+                assert!(proofs.is_none());
+                assert_eq!(
+                    r.stop.load(Ordering::SeqCst),
+                    if mode == 0 { STOP_MEMORY } else { STOP_CANCEL }
+                );
+            }
+            assert_eq!(r.memory.load(Ordering::Relaxed), initial);
+        }
     }
 
     #[test]

@@ -631,9 +631,7 @@ impl Core {
                 _ => {}
             }
         }
-        self.flat.sort_unstable();
-        self.flat.dedup();
-        true
+        sort_core(&mut self.flat, &mut work, scratch.out)
     }
 
     fn get<'a>(&'a self, out: &'a impl Sink) -> &'a [Ex] {
@@ -991,12 +989,36 @@ fn extend<S: Sink, const DEFER: bool>(
     let out = &mut *scratch.out;
     let before = target.get(out);
     let mut core = Vec::with_capacity(len);
-    core.extend_from_slice(before);
-    core.extend_from_slice(fs);
-    core.retain(|&e| e != TOP);
-    core.sort_unstable();
-    core.dedup();
-    if core == before {
+    let mut work = 0;
+    for &e in before {
+        if proof_step(&mut work, out).is_err() {
+            return false;
+        }
+        core.push(e);
+    }
+    'new: for &v in fs {
+        if !scan_step(&mut work, out) {
+            return false;
+        }
+        if out.proven(n).is_some() {
+            if proves(out, n, v) {
+                continue;
+            }
+            for &b in before {
+                if proof_step(&mut work, out).is_err() {
+                    return false;
+                }
+                if proves(out, b, v) {
+                    continue 'new;
+                }
+            }
+        }
+        core.push(v);
+    }
+    if !sort_core(&mut core, &mut work, out) {
+        return false;
+    }
+    if core.len() == before.len() {
         return DEFER && gave;
     }
     let m = match named(ix, real, &core) {
@@ -1823,6 +1845,226 @@ fn flush_body<S: Sink, const DEFER: bool>(ix: &Index, me: Ex, st: &mut State, ou
     flush_r3::<_, DEFER>(ix, st, &pending.pairs, sends, pending.out)
 }
 
+/// A batch of R3 extensions for one role. All its witnesses acquire the
+/// same universal fillers. If A entails B, extending A therefore suffices
+/// for both. Keep the original links for R4, counting, and later arrivals.
+/// A new universal invalidates the entire selection at the next flush.
+struct Witnesses<'a> {
+    ix: &'a Index,
+    subs: &'a super::saturate::Subs,
+    links: &'a Small<(Role, Ex)>,
+    prefix: &'a [(Role, Ex)],
+    tail: &'a [(Role, Ex)],
+}
+
+fn proof_step(work: &mut usize, out: &impl Sink) -> Result<(), ()> {
+    *work = work.wrapping_add(1);
+    if work.is_multiple_of(POLL) && !out.proof_poll() {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+fn sort_core(core: &mut Vec<Ex>, work: &mut usize, out: &impl Sink) -> bool {
+    if super::dl_rules::sort_polled(core, &mut |_| proof_step(work, out)).is_err() {
+        return false;
+    }
+    let mut end = 0;
+    for i in 0..core.len() {
+        if proof_step(work, out).is_err() {
+            return false;
+        }
+        if core[i] != TOP && (end == 0 || core[i] != core[end - 1]) {
+            core[end] = core[i];
+            end += 1;
+        }
+    }
+    core.truncate(end);
+    true
+}
+
+fn proves(out: &impl Sink, a: Ex, b: Ex) -> bool {
+    a == b
+        || b == TOP
+        || out
+            .proven(a)
+            .is_some_and(|row| row.binary_search(&b).is_ok())
+}
+
+impl Witnesses<'_> {
+    fn holds(&self, n: Ex, has: impl Fn(Ex) -> bool) -> bool {
+        has(n) || matches!(self.ix.head(n).node, Node::Conj(a,b) if has(a)&&has(b))
+    }
+
+    /// An existential back to M is not a loop. It needs a *single*
+    /// witness for every conjunct of M left after the common fillers.
+    fn recursive(
+        &self,
+        me: Ex,
+        r: Role,
+        fs: &[Ex],
+        work: &mut usize,
+        out: &impl Sink,
+    ) -> Result<bool, ()> {
+        for &f in fs {
+            proof_step(work, out)?;
+            if !self.subs.contains(&f) {
+                return Ok(false);
+            }
+        }
+        if self.links.contains(&(r, me)) {
+            return Ok(true);
+        }
+        let Some(core) = out.borrowed_core(me) else {
+            return Ok(false);
+        };
+        let mut left = None;
+        for &e in core {
+            proof_step(work, out)?;
+            if fs.binary_search(&e).is_err() && !proves(out, TOP, e) && left.replace(e).is_some() {
+                return Ok(false);
+            }
+        }
+        let Some(b) = left else { return Ok(true) };
+        for &(s, a) in &self.links.list {
+            proof_step(work, out)?;
+            if r == s && proves(out, a, b) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn select<S: Sink>(
+        &self,
+        r: Role,
+        fs: &[Ex],
+        flags: &mut [u8],
+        sends: &mut Sends,
+        work: &mut usize,
+        out: &mut S,
+    ) -> Result<bool, ()> {
+        let me = sends.me;
+        let recursive = self.recursive(me, r, fs, work, out)?;
+        let own = self.links.contains(&(r, me));
+        let sent = recursive && !own;
+        if sent && !sends.me(Concl::Succ(r, me), out) {
+            return Err(());
+        }
+        let mut scratch = Scratch::new(out);
+        let count = self.prefix.len() + self.tail.len();
+        if !scratch.admit(count.saturating_mul(size_of::<(usize, Ex, usize)>() + size_of::<Ex>())) {
+            return Err(());
+        }
+        let mut ranked = Vec::with_capacity(count);
+        for (i, &(s, n)) in self.prefix.iter().chain(self.tail).enumerate() {
+            proof_step(work, scratch.out)?;
+            if r != s {
+                continue;
+            }
+            flags[i] = 1;
+            let covered = if n == me {
+                recursive
+            } else {
+                (recursive || own) && self.holds(n, |x| self.subs.contains(&x))
+            };
+            if covered {
+                continue;
+            }
+            let rank = if n == me {
+                usize::MAX
+            } else {
+                scratch.out.proven(n).map_or(0, <[Ex]>::len)
+            };
+            ranked.push((rank, n, i));
+        }
+        // A retained witness can cover later entries, never the converse.
+        // This also breaks cycles between equivalent fillers.
+        super::dl_rules::sort_polled(&mut ranked, &mut |_| proof_step(work, scratch.out))?;
+        // The eager extension also proves every told consequence of
+        // the common fillers. Deferred states may be absent until a
+        // late profile change, so only use this closure in eager runs.
+        let mut common = FxHashSet::default();
+        if ranked.len() > 1 && defer(self.ix).is_none() {
+            let mut todo = Vec::new();
+            for &f in fs {
+                proof_step(work, scratch.out)?;
+                if !scratch.push(&mut todo, f) {
+                    return Err(());
+                }
+            }
+            while let Some(e) = todo.pop() {
+                proof_step(work, scratch.out)?;
+                if common.contains(&e) {
+                    continue;
+                }
+                if common.len() == common.capacity() {
+                    use super::dl_clause::{hash_table_bytes, next_hash_table_bytes};
+                    let old = hash_table_bytes(common.capacity(), size_of::<Ex>());
+                    let Some(next) = next_hash_table_bytes(common.capacity(), size_of::<Ex>())
+                    else {
+                        scratch.out.speculative_overflow();
+                        return Err(());
+                    };
+                    if !scratch.admit(next) {
+                        return Err(());
+                    }
+                    common.reserve(1);
+                    scratch.out.release_data(old);
+                    scratch.bytes -= old;
+                }
+                common.insert(e);
+                for &t in self.ix.told_of(self.ix.head(e)) {
+                    proof_step(work, scratch.out)?;
+                    if !scratch.push(&mut todo, t) {
+                        return Err(());
+                    }
+                }
+                if let Node::Conj(a, b) = self.ix.head(e).node
+                    && !(scratch.push(&mut todo, a) && scratch.push(&mut todo, b))
+                {
+                    return Err(());
+                }
+            }
+        }
+        let mut kept = Vec::with_capacity(count);
+        'next: for (_, n, i) in ranked.into_iter().rev() {
+            proof_step(work, scratch.out)?;
+            if !kept.is_empty()
+                && self.holds(n, |x| common.contains(&x) || proves(scratch.out, TOP, x))
+            {
+                continue;
+            }
+            for &a in &kept {
+                proof_step(work, scratch.out)?;
+                if self.holds(n, |x| {
+                    if a == me {
+                        self.subs.contains(&x)
+                    } else {
+                        proves(scratch.out, a, x)
+                    }
+                }) {
+                    continue 'next;
+                }
+            }
+            kept.push(n);
+            for &f in fs {
+                proof_step(work, scratch.out)?;
+                if !(if n == me {
+                    self.subs.contains(&f)
+                } else {
+                    proves(scratch.out, n, f)
+                }) {
+                    flags[i] = 2;
+                    break;
+                }
+            }
+        }
+        Ok(sent)
+    }
+}
+
 fn flush_r3<S: Sink, const DEFER: bool>(
     ix: &Index,
     st: &mut State,
@@ -1916,13 +2158,23 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                     }
                 }
             }
-            if fs.len() > 1 {
-                fs.sort_unstable();
-                fs.dedup();
+        }
+        if fs.len() > 1 && (scratch.out.proven(TOP).is_some() || !h.holders.is_empty()) {
+            super::dl_rules::sort_polled(&mut fs, &mut |_| proof_step(scan_work, scratch.out))
+                .ok()?;
+            let mut end = 1;
+            for i in 1..fs.len() {
+                proof_step(scan_work, scratch.out).ok()?;
+                if fs[i] != fs[end - 1] {
+                    fs[end] = fs[i];
+                    end += 1;
+                }
             }
+            fs.truncate(end);
         }
         Some(fs)
     };
+    let mut selected = Vec::new();
     for (idx, &(r, n)) in prefix.iter().chain(tail).enumerate() {
         if idx != 0 && idx.is_multiple_of(POLL) && !scratch.out.go_on() {
             return false;
@@ -2038,6 +2290,31 @@ fn flush_r3<S: Sink, const DEFER: bool>(
             }
             &many[&r]
         };
+        if !fs.is_empty() && scratch.out.proven(TOP).is_some() {
+            if selected.is_empty() {
+                let count = prefix.len() + tail.len();
+                if !scratch.admit(count) {
+                    return false;
+                }
+                selected = vec![0u8; count];
+            }
+            if selected[idx] == 0 {
+                let batch = Witnesses {
+                    ix,
+                    subs: &st.subs,
+                    links: &h.succ,
+                    prefix,
+                    tail,
+                };
+                match batch.select(r, fs, &mut selected, sends, &mut scan_work, scratch.out) {
+                    Ok(gave) => sent |= gave,
+                    Err(()) => return false,
+                }
+            }
+            if selected[idx] == 1 {
+                continue;
+            }
+        }
         sent |= extend::<_, DEFER>(ix, real, fs, n, r, sends, scratch.out);
         // a run that stopped keeps nothing of the flush
         if sends.stop || scratch.out.stopped() {
@@ -3271,6 +3548,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: true,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -3325,6 +3604,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -3394,6 +3675,8 @@ mod tests {
             flags: Vec::new(),
             base: ix.horn.as_ref().unwrap().base,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -3423,6 +3706,8 @@ mod tests {
                 flags: Vec::new(),
                 base: ix.horn.as_ref().unwrap().base,
                 dominate: false,
+                recursive_existentials: false,
+                share_successors: false,
                 dead: Vec::new(),
                 uncounted: Vec::new(),
                 top_atmost: Vec::new(),
@@ -3935,6 +4220,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -3995,6 +4282,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4052,6 +4341,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4117,6 +4408,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4323,6 +4616,74 @@ mod tests {
     }
 
     #[test]
+    fn witness_selection_stops_at_the_first_32_links_and_releases_its_batch() {
+        let (ix, cs) = index(300);
+        let mut links = Small::default();
+        let subs = super::super::saturate::Subs::default();
+        for &c in &cs {
+            links.insert((0, c));
+        }
+        let batch = Witnesses {
+            ix: &ix,
+            subs: &subs,
+            links: &links,
+            prefix: &links.list,
+            tail: &[],
+        };
+        let mut flags = vec![0; cs.len()];
+        let mut out = Checks::new(0);
+        let mut work = 0;
+        let mut flush = FlushSends::new(TOP, &mut out);
+        assert!(
+            batch
+                .select(
+                    0,
+                    &[cs[0]],
+                    &mut flags,
+                    &mut flush.sends,
+                    &mut work,
+                    flush.out
+                )
+                .is_err()
+        );
+        drop(flush);
+        assert_eq!(work, 32);
+        assert!(out.reserved > 0);
+        assert_eq!(out.reserved, out.released);
+    }
+
+    #[test]
+    fn recursive_witness_needs_one_link_covering_the_whole_residual_core() {
+        struct ProofSink(Vec<Ex>);
+        impl Sink for ProofSink {
+            fn me(&mut self, _: Concl) {}
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn borrowed_core(&self, _: Ex) -> Option<&[Ex]> {
+                Some(&self.0)
+            }
+        }
+        let (ix, cs) = index(4);
+        let mut links = Small::default();
+        links.insert((0, cs[0]));
+        links.insert((0, cs[1]));
+        let mut subs = super::super::saturate::Subs::default();
+        for &e in &cs {
+            subs.insert(e);
+        }
+        let batch = Witnesses {
+            ix: &ix,
+            subs: &subs,
+            links: &links,
+            prefix: &links.list,
+            tail: &[],
+        };
+        let out = ProofSink(cs.clone());
+        assert!(!batch.recursive(100, 0, &cs[2..], &mut 0, &out).unwrap());
+        assert!(batch.recursive(100, 0, &cs[1..], &mut 0, &out).unwrap());
+        assert!(!batch.recursive(100, 1, &cs[1..], &mut 0, &out).unwrap());
+    }
+
+    #[test]
     fn dominance_keeps_one_signature_per_live_target_across_the_cutoff() {
         let (ix, cs) = index(LIVE_MOST + 1);
         let mut st = State::default();
@@ -4379,6 +4740,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: true,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4455,6 +4818,8 @@ mod tests {
             flags: Vec::new(),
             base: it.nodes.len() as Ex,
             dominate: true,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4508,6 +4873,8 @@ mod tests {
             flags: vec![0; it.nodes.len()],
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: vec![(0, TOP)],
@@ -4558,6 +4925,8 @@ mod tests {
             flags: vec![0; it.nodes.len()],
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -4686,6 +5055,8 @@ mod tests {
             flags: vec![0; it.nodes.len()],
             base: it.nodes.len() as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -5236,6 +5607,8 @@ Ontology(
             flags: vec![0; n],
             base: n as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -5352,6 +5725,8 @@ Ontology(
             flags: vec![0; n],
             base: n as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
@@ -5579,6 +5954,8 @@ Ontology(
             flags: vec![0; n],
             base: n as Ex,
             dominate: false,
+            recursive_existentials: false,
+            share_successors: false,
             dead: Vec::new(),
             uncounted: Vec::new(),
             top_atmost: Vec::new(),
