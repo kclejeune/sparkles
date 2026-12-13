@@ -28,6 +28,8 @@
   } from '$lib/rowdiff';
   import { timeFailure } from '$lib/timeline';
   import {
+    coverage,
+    coverageLabel,
     downloadFormats,
     graphName,
     graphRows as statementRows,
@@ -36,7 +38,8 @@
     type Quad,
   } from '$lib/query-result';
   import { EXAMPLES } from '$lib/examples';
-  import { fmtCompact, fmtInt, fmtMs, formatSse } from '$lib/format';
+  import { RESULT_BYTES, DOWNLOAD_BYTES, type Progress } from '$lib/query-stream';
+  import { fmtBytes, fmtCompact, fmtInt, fmtMs, formatSse } from '$lib/format';
   import { geoColumns } from '$lib/geo';
   import { locateEntities } from '$lib/locate';
   import { entityColumns, readAt } from '$lib/result-arcs';
@@ -54,6 +57,7 @@
   import { lintCounts, lintSummary } from '$lib/lint-view';
   import { lintRunner } from '$lib/lint-runner';
   import { LatestRun } from '$lib/supersede';
+  import { closeDraft, draftKey, readDrafts, type QTab } from '$lib/query-drafts';
   import { load, save } from '$lib/storage';
   import { rejectionReport } from '$lib/write-validation';
   import GuardReportView from '$components/GuardReportView.svelte';
@@ -142,11 +146,6 @@
   import { describe as lensDescribe, entryIds, OTHER } from '$lib/lens';
   import { Lenses, resultState } from '$lib/lenses.svelte';
 
-  /**
-   * A query tab; `stored` names the saved query it was opened from, and `ask` holds the
-   * question it answers when it came from a handoff link or the Asked history.
-   */
-  type QTab = { id: string; title: string; query: string; stored?: string; ask?: TabQuestion };
   /** The diagnosis of an empty result, fetched after the result is shown. */
   type EmptyDiagnosis =
     | { state: 'loading' }
@@ -161,6 +160,10 @@
     kind: string;
     result?: api.SparklesResult;
     replay?: api.QueryReplay;
+    execution?: api.QueryOptions['execution'];
+    progress?: Progress;
+    storedName?: string;
+    explainError?: { message: string; query: string };
     graphFilter?: string;
     /** In compare mode: the same query read at the left handle's commit. */
     base?: api.SparklesResult;
@@ -237,29 +240,39 @@
   ];
 
   const DEFAULT_QUERY = EXAMPLES[0].query;
-  const STORE_KEY = 'sparkles.queryTabs';
-  const FORMAT_ON_RUN_KEY = 'sparkles.formatOnRun';
-  const LINT_KEY = 'sparkles.lint';
-  const LIMITS = [1_000, 10_000, 100_000, 1_000_000];
+  const previousDataset = app.current;
+  const urlParams = page.url.searchParams;
+  const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
+  if (fromUrl || urlParams.has('ds') || urlParams.has('branch')) {
+    const urlDs = urlParams.get('ds');
+    if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
+    const urlBranch = urlParams.get('branch');
+    // a link without `branch` is on main, whatever branch the page was left on
+    app.queryBranch = !urlBranch || urlBranch === MAIN ? '' : urlBranch;
+    app.queryAt = urlParams.get('at') ?? '';
+  }
 
-  const saved = load<{
-    tabs: QTab[];
-    active: string;
+  let scopeKey = $state(draftKey(app.current, app.queryBranch));
+  type QuerySettings = {
     limit?: number;
     editorH?: number;
     inferences?: boolean;
     reasoningMode?: ReasoningChoice;
     reasoningProfile?: ProfileChoice;
-  }>(STORE_KEY, {
-    tabs: [],
-    active: '',
-  });
+  };
+  const legacyOptions = load<QuerySettings>('sparkles.queryTabs', {});
+  const initial = untrack(() => readDrafts(scopeKey, previousDataset === app.current));
+  let closed = $state(initial.closed);
+  const STORE_KEY = 'sparkles.querySettings';
+  const FORMAT_ON_RUN_KEY = 'sparkles.formatOnRun';
+  const LINT_KEY = 'sparkles.lint';
+  const LIMITS = [1_000, 10_000, 100_000, 1_000_000];
+
+  const saved = load<QuerySettings>(STORE_KEY, legacyOptions);
   let tabs = $state<QTab[]>(
-    Array.isArray(saved.tabs) && saved.tabs.length
-      ? saved.tabs
-      : [{ id: newId(), title: 'Query 1', query: DEFAULT_QUERY }],
+    initial.tabs.length ? initial.tabs : [{ id: newId(), title: 'Query 1', query: DEFAULT_QUERY }],
   );
-  let activeId = $state(tabs.some((t) => t.id === saved.active) ? saved.active : tabs[0].id);
+  let activeId = $state(initial.active || untrack(() => tabs[0].id));
   let limit = $state(LIMITS.includes(saved.limit ?? 0) ? saved.limit! : 10_000);
   let editorH = $state(Math.min(Math.max(saved.editorH ?? 260, 120), 900));
   /**
@@ -285,10 +298,10 @@
    * is superseded or refused puts it back, whichever reads were in flight in between.
    */
   const lastShown: Record<string, Outcome> = {};
-  let examplesOpen = $state(false);
+
   let savedOpen = $state(false);
   let formatMenuOpen = $state(false);
-  /** On a phone: the branch, state, history and row limit, behind one button. */
+  /** Branch, revision, reasoning and row limit share one options editor. */
   let optionsOpen = $state(false);
   let formatting = $state(false);
   /** Format the query before each Run (per viewer, off by default). */
@@ -421,7 +434,10 @@
   let queryReasoningConfig = $state<api.QueryReasoningConfig | null>(null);
   /** Per-tab snapshots keyed by (tabId, dataset, branch, revision, queryText) for live comparison. */
   let reasoningSnapshots = $state<Record<string, ReasoningSnapshotEntry>>({});
-  let comparingReasoning = $state(false);
+  type ComparisonJob = { controller: AbortController; progress?: Progress };
+  let comparisons = $state<Record<string, ComparisonJob>>({});
+  const comparingReasoning = $derived(comparisons[activeId]);
+  let explaining = $state<Record<string, AbortController>>({});
   let maxNodes = $state(400);
   /** The renderer the toolbar switch chose; `null` follows the node count (spec U06 §2.1). */
   let rendererOverride = $state<Renderer | null>(null);
@@ -477,84 +493,88 @@
     result: api.SparklesResult,
     elapsedMs: number,
   ) {
-    const rows = result.queryType === 'ASK' ? (result.boolean ? 1 : 0) : api.resultLength(result);
     const snap: ReasoningRunSnapshot = {
       mode: r === undefined ? '' : String(r),
       profile: p ?? '',
       label: snapshotLabel(r, p),
-      rows,
+      ...coverage(result),
       elapsedMs,
     };
     reasoningSnapshots = upsertReasoningSnapshot(reasoningSnapshots, scope, r === false, snap);
   }
 
+  function comparisonScope(tabId: string, o: Outcome): ReasoningSnapshotScope | null {
+    if (!o.result || !resultState(o.result) || o.limit == null || (!o.query && !o.replay))
+      return null;
+    return {
+      tabId,
+      dataset: o.ds,
+      branch: o.branch,
+      revision: snapshotRevisionOf(o.result),
+      // Parameter values stay inside the replay closure. Never reuse a stored run's baseline.
+      queryText: o.query ?? JSON.stringify([o.storedName, o.startedAt]),
+      limit: o.limit,
+      execution: o.execution,
+      graphScope: o.result.meta.graphScope,
+      datasetId: o.result.meta.datasetId,
+    };
+  }
+
   async function compareAgainstOff() {
     const o = outcome;
-    if (
-      o?.status !== 'done' ||
-      !o.result ||
-      !o.query ||
-      o.limit == null ||
-      o.view === 'explain' ||
-      o.reasoning === false ||
-      kind === 'UPDATE' ||
-      comparingReasoning
-    )
+    const tabId = activeId;
+    const scope = o && comparisonScope(tabId, o);
+    if (!scope || o.status !== 'done' || !o.result || o.reasoning === false || comparingReasoning)
       return;
-    const tabId = active.id;
-    const compareTarget = onBranch(o.ds, o.branch);
-    const text = o.query;
-    const pinnedLimit = o.limit;
-    const pinnedAt =
-      o.result.meta?.commit != null
-        ? `commit:${o.result.meta.commit}`
-        : o.result.at?.commit != null
-          ? `commit:${o.result.at.commit}`
-          : (o.result.at?.selector ?? o.at);
-    comparingReasoning = true;
+    const controller = new AbortController();
+    comparisons[tabId] = { controller };
+    const job = comparisons[tabId];
+    const preview = {
+      rows: scope.limit,
+      bytes: RESULT_BYTES,
+      progress: (p: Progress) => {
+        job.progress = p;
+      },
+    };
     const t0 = performance.now();
     try {
-      const res = await api.query(compareTarget, text, {
-        send: pinnedLimit,
-        reasoning: false,
-        at: pinnedAt,
-      });
-      const elapsed = res.meta?.timing?.totalMs ?? performance.now() - t0;
-      if (outcomes[tabId]?.result === o.result) {
-        recordReasoningSnapshot(
-          {
-            tabId,
-            dataset: o.ds,
-            branch: o.branch,
-            revision: snapshotRevisionOf(res, pinnedAt),
-            queryText: text,
-            limit: pinnedLimit,
-          },
-          false,
-          undefined,
-          res,
-          elapsed,
-        );
-      }
+      const res = o.replay
+        ? await o.replay.compareOff(preview, controller.signal)
+        : await api.query(onBranch(o.ds, o.branch), o.query!, {
+            send: scope.limit,
+            reasoning: false,
+            at: scope.revision,
+            execution: o.execution,
+            preview,
+            signal: controller.signal,
+          });
+      if (controller.signal.aborted || outcomes[tabId]?.result !== o.result) return;
+      if (
+        snapshotRevisionOf(res) !== scope.revision ||
+        res.queryType !== o.result.queryType ||
+        (scope.datasetId && res.meta.datasetId !== scope.datasetId && !o.replay) ||
+        (!o.replay && scope.graphScope !== res.meta.graphScope)
+      )
+        throw new Error('The server did not confirm the same revision and graph scope.');
+      recordReasoningSnapshot(
+        scope,
+        false,
+        undefined,
+        res,
+        res.meta.timing?.totalMs ?? performance.now() - t0,
+      );
     } catch (e) {
-      toasts.error('Could not compare against Off reasoning', e);
+      if (!controller.signal.aborted) toasts.error('Could not compare against Off reasoning', e);
     } finally {
-      comparingReasoning = false;
+      if (comparisons[tabId] === job) delete comparisons[tabId];
     }
   }
 
   const activeComparison = $derived.by(() => {
     const o = outcome;
-    if (!o?.result || o.view === 'explain' || !o.query || o.limit == null || o.reasoning === false)
-      return null;
-    return lookupReasoningComparison(reasoningSnapshots, {
-      tabId: activeId,
-      dataset: o.ds,
-      branch: o.branch,
-      revision: snapshotRevisionOf(o.result, o.at),
-      queryText: o.query,
-      limit: o.limit,
-    });
+    if (!o || o.view === 'explain' || o.reasoning === false) return null;
+    const scope = comparisonScope(activeId, o);
+    return scope && lookupReasoningComparison(reasoningSnapshots, scope);
   });
 
   const qlSummary = $derived.by(() => {
@@ -590,16 +610,6 @@
   const atOk = $derived(validAt(app.queryAt));
   // --- the time slider (docs/specs/U01-time-slider.md) ---------------------------------
 
-  const urlParams = page.url.searchParams;
-  const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
-  if (fromUrl) {
-    const urlDs = urlParams.get('ds');
-    if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
-    const urlBranch = urlParams.get('branch');
-    // a link without `branch` is on main, whatever branch the page was left on
-    app.queryBranch = !urlBranch || urlBranch === MAIN ? '' : urlBranch;
-    app.queryAt = urlParams.get('at') ?? '';
-  }
   /** The slider bar under the toolbar, opened by History (`H`). */
   let timeOpen = $state(fromUrl);
   /** Compare mode: the left handle's commit (`from`), with the right handle's marked against it. */
@@ -704,10 +714,41 @@
   const inferencesOf = (r: api.Reasoning | null | undefined): boolean | undefined =>
     r === false ? false : r === true || r === 'materialized' ? true : undefined;
 
+  let lastBranch = app.queryBranch;
+  $effect(() => {
+    const next = draftKey(ds, app.queryBranch);
+    if (next !== scopeKey) {
+      untrack(() => {
+        const restored = readDrafts(next);
+        const sameDataset = scopeKey === draftKey(ds, lastBranch);
+        if (!sameDataset) {
+          for (const id of Object.keys(outcomes)) {
+            claim(id);
+            outcomes[id]?.controller?.abort();
+            outcomes[id]?.baseFrom?.serverDiff?.controller?.abort();
+            comparisons[id]?.controller.abort();
+            delete lastShown[id];
+          }
+          outcomes = {};
+          forms = {};
+          reasoningSnapshots = {};
+          compare = false;
+          timeFrom = timeAgainst = '';
+        }
+        const id = sameDataset ? activeId : newId();
+        tabs = restored.tabs.length
+          ? restored.tabs
+          : [{ id, title: 'Query 1', query: DEFAULT_QUERY }];
+        activeId = restored.active || tabs[0].id;
+        closed = restored.closed;
+        scopeKey = next;
+        lastBranch = app.queryBranch;
+      });
+    }
+    save(next, { tabs, active: activeId, closed });
+  });
   $effect(() => {
     save(STORE_KEY, {
-      tabs,
-      active: activeId,
       limit,
       editorH,
       reasoningMode,
@@ -724,17 +765,19 @@
   let storedDefs = $state<Record<string, api.StoredQuery>>({});
   /** The parameter form of each tab opened from a stored query. */
   let forms = $state<Record<string, Record<string, FormValue>>>({});
-  const canAdmin = $derived(!!ds && auth.can(ds, 'admin'));
+  const canAdmin = $derived(!!auth.who && !auth.error && !!ds && auth.can(ds, 'admin'));
 
+  let listRequest = 0;
   async function loadSaved(name: string) {
+    const request = ++listRequest;
     try {
       const list = await api.storedQueries(name);
-      if (ds === name) {
+      if (request === listRequest && ds === name) {
         savedList = list;
         savedError = null;
       }
     } catch (e) {
-      if (ds === name) {
+      if (request === listRequest && ds === name) {
         savedList = [];
         // servers without stored queries answer 404
         savedError = e instanceof api.ApiError && e.status === 404 ? null : api.errorMessage(e);
@@ -743,6 +786,7 @@
   }
   $effect(() => {
     const name = ds;
+    void app.libraryVersion;
     savedList = [];
     if (name) void loadSaved(name);
   });
@@ -775,7 +819,11 @@
     savedOpen = false;
     if (!ds) return;
     try {
-      const d = await api.storedQuery(ds, item.name);
+      const name = ds,
+        key = scopeKey,
+        current = active;
+      const d = await api.storedQuery(name, item.name);
+      if (ds !== name || key !== scopeKey || active !== current) return;
       storedDefs[`${ds}/${item.name}`] = d;
       const cur = active;
       if (!cur.query.trim() || cur.query === DEFAULT_QUERY) {
@@ -800,7 +848,6 @@
   const mayWrite = (name: string) => auth.can(name, 'write');
 
   function canRun(source: RunSource) {
-    // Explain has no controller or Cancel button. An explicit Run may supersede it.
     if (!ds || (outcome?.status === 'running' && outcome.controller)) return false;
     if (preparingCurrent) return false;
     return source === 'saved'
@@ -842,7 +889,7 @@
       toasts.push('error', 'Fill in the required parameters', missing.join(', '));
       return;
     }
-    void run({ name: d.name, kind: savedKind, values });
+    void run({ name: d.name, version: d.version.version, kind: savedKind, values });
   }
 
   async function deleteSaved() {
@@ -851,11 +898,13 @@
     if (!confirm(`Delete the saved query ${d.name} from /${ds}? This also deletes its versions.`))
       return;
     try {
-      await api.deleteStoredQuery(ds, d.name);
+      const name = ds;
+      await api.deleteStoredQuery(name, d.name);
+      app.libraryVersion++;
+      if (ds !== name) return;
       delete storedDefs[`${ds}/${d.name}`];
       for (const t of tabs) if (t.stored === d.name) t.stored = undefined;
       toasts.push('success', `Deleted ${d.name}`);
-      void loadSaved(ds);
     } catch (e) {
       toasts.error('Could not delete the saved query', e);
     }
@@ -972,11 +1021,16 @@
       : active.query;
     const def = buildDefinition(text, saveDescription, rows, ex ? [ex.question] : []);
     try {
-      const r = await api.putStoredQuery(ds, saveName, def);
-      storedDefs[`${ds}/${saveName}`] = r;
+      const name = ds,
+        title = saveName,
+        owner = active;
+      const r = await api.putStoredQuery(name, title, def);
+      app.libraryVersion++;
+      if (ds !== name) return;
+      storedDefs[`${name}/${title}`] = r;
       if (!ex) {
-        active.stored = saveName;
-        forms[activeId] = formDefaults(r.parameters);
+        owner.stored = title;
+        forms[owner.id] = formDefaults(r.parameters);
       }
       saveOpen = false;
       toasts.push(
@@ -992,7 +1046,6 @@
         void loadSuggestions(ds);
       }
       example = null;
-      void loadSaved(ds);
     } catch (e) {
       if (e instanceof api.ApiError && e.status === 403)
         toasts.push('error', 'Saving a query needs admin access', e.message);
@@ -1190,6 +1243,7 @@
   function beginTab(o: AskOpts & { run: boolean; controller: AbortController }) {
     const name = ds;
     if (!name) return null;
+    const submittedBranch = branch;
     const at = (() => {
       try {
         return normalizeAt(app.queryAt) ?? undefined;
@@ -1264,7 +1318,9 @@
             outcomes[id] = {
               status: 'done',
               ds: name,
-              branch,
+              branch: submittedBranch,
+              query: r.query,
+              at,
               kind: res.queryType,
               result: res,
               view: cols ? 'graph' : defaultView(res),
@@ -1277,7 +1333,14 @@
             if (isEmptyResult(res)) {
               if (diagnosis) outcomes[id].diagnosis = { state: 'done', d: diagnosis };
               else if (r.query)
-                void diagnose(id, started, onBranch(name, branch), r.query, at, reasoning);
+                void diagnose(
+                  id,
+                  started,
+                  onBranch(name, submittedBranch),
+                  r.query,
+                  resultState(res) ?? at,
+                  reasoning,
+                );
             }
           }
           break;
@@ -1678,6 +1741,12 @@
   function closeTab(id: string) {
     const i = tabs.findIndex((t) => t.id === id);
     if (i < 0) return;
+    closed = closeDraft(closed, tabs[i]);
+    delete forms[id];
+    claim(id);
+    delete reasoningSnapshots[id];
+    comparisons[id]?.controller.abort();
+    outcomes[id]?.baseFrom?.serverDiff?.controller?.abort();
     outcomes[id]?.controller?.abort();
     delete outcomes[id];
     delete lastShown[id];
@@ -1741,7 +1810,7 @@
   }
 
   function openExample(i: number) {
-    examplesOpen = false;
+    savedOpen = false;
     const ex = EXAMPLES[i];
     const cur = active;
     if (!cur.query.trim() || cur.query === DEFAULT_QUERY) {
@@ -1820,6 +1889,8 @@
   function claim(tabId: string) {
     if (preparing?.context.tab.id === tabId) preparing = undefined;
     if (outcomes[tabId]?.notice) delete outcomes[tabId].notice;
+    explaining[tabId]?.abort();
+    delete explaining[tabId];
     return runs.claim(tabId);
   }
 
@@ -1828,7 +1899,12 @@
   const withPrefixes = (tab: QTab, text: string, dsName: string) =>
     applyMissingPrefixes(tab, text, app.prefixes(dsName));
 
-  type StoredRun = { name: string; kind: api.QueryType; values: Record<string, string> };
+  type StoredRun = {
+    name: string;
+    version: number;
+    kind: api.QueryType;
+    values: Record<string, string>;
+  };
 
   async function run(source: 'editor' | 'history' | StoredRun) {
     const stored = typeof source === 'object' ? source : undefined;
@@ -1843,17 +1919,24 @@
     const dsTarget = onBranch(dsName, dsBranch);
     const tab = active;
     const draft = captureDraft();
+    const reasoning = reasoningFor(dsName);
+    const reasoningProfile = profileFor(reasoning);
+    const runLimit = limit;
     const answer = tab.ask;
     const edited = answer && draft.text !== answer.original;
+    const superseded = () =>
+      preparing !== draft ||
+      draft.context !== runContext ||
+      ((write || kind === 'UPDATE') && !isCurrentDraft(draft));
     if (!stored) {
       // A cancelled preparation must not claim or abort an in-flight result.
       preparing = draft;
       try {
         if (formatOnRun) await formatQuery(draft);
-        if (preparing !== draft || !isCurrentDraft(draft)) return;
+        if (superseded()) return;
         await app.loadPrefixes(dsName);
         if (write) await auth.ensure();
-        if (preparing !== draft || !isCurrentDraft(draft)) return;
+        if (superseded()) return;
       } finally {
         if (preparing === draft) preparing = undefined;
       }
@@ -1886,6 +1969,7 @@
       }
     }
     const owns = claim(tabId);
+    comparisons[tabId]?.controller.abort();
     outcomes[tabId]?.controller?.abort();
     editor?.showError(undefined);
     // Running an edited answer tells the server the answer was edited (§5.5).
@@ -1935,11 +2019,6 @@
     const prevView = outcomes[tabId]?.view;
     const prevKind = outcomes[tabId]?.result?.queryType;
     const started = performance.now();
-    // the mode, profile and row limit are read once, so a choice changed while the query runs does
-    // not change what its result says it ran with
-    const reasoning = reasoningFor(dsName);
-    const reasoningProfile = profileFor(reasoning);
-    const runLimit = limit;
     // Keep the completed read intact, including main's null branch and omitted
     // reasoning settings. Only the pending request owns the timer and Cancel.
     outcomes[tabId] = {
@@ -1997,8 +2076,25 @@
           at,
           signal: controller.signal,
         };
-        const read = (o: api.QueryOptions, target = dsTarget) =>
-          api.queryWithReplay(target, stored ?? text, o);
+        const progress: Progress[] = [];
+        const read = (o: api.QueryOptions, target = dsTarget) => {
+          const i = progress.push({ rows: 0, bytes: 0 }) - 1;
+          return api.queryWithReplay(target, stored ?? text, {
+            ...o,
+            preview: {
+              rows: runLimit,
+              bytes: RESULT_BYTES,
+              progress(p) {
+                if (!owns() || controller.signal.aborted) return;
+                progress[i] = p;
+                outcomes[tabId].progress = progress.reduce((a, b) => ({
+                  rows: a.rows + b.rows,
+                  bytes: a.bytes + b.bytes,
+                }));
+              },
+            },
+          });
+        };
         // the left side is an earlier commit, or the head of another branch
         // The table takes the server's default, which streams the plans that are faster
         // as cursors, so a streamed answer cut at the row limit has no total. A
@@ -2032,6 +2128,8 @@
           kind: result.queryType,
           result,
           replay,
+          execution,
+          storedName: stored?.name,
           ...(base && base.queryType === result.queryType
             ? {
                 base,
@@ -2054,28 +2152,22 @@
           limit: runLimit,
         };
         lastShown[tabId] = outcomes[tabId];
-        if (!stored) {
+        const scope = comparisonScope(tabId, outcomes[tabId]);
+        if (scope)
           recordReasoningSnapshot(
-            {
-              tabId,
-              dataset: dsName,
-              branch: dsBranch,
-              revision: snapshotRevisionOf(result, at),
-              queryText: text,
-              limit: runLimit,
-            },
+            scope,
             reasoning,
             reasoningProfile,
             result,
-            result.meta?.timing?.totalMs ?? elapsed,
+            result.meta.timing?.totalMs ?? elapsed,
           );
-        }
         autoPickColumns(result);
         // an empty result gets a diagnosis, after the result is on screen
-        if (!stored && isEmptyResult(result))
-          void diagnose(tabId, started, dsTarget, text, at, reasoning);
+        if (!stored && !result.meta.truncated && isEmptyResult(result))
+          void diagnose(tabId, started, dsTarget, text, resultState(result) ?? at, reasoning);
       }
     } catch (e) {
+      controller.abort();
       if (!canFinish()) return;
       const current = tabId === activeId;
       const previewing = current && slider?.previewing();
@@ -2123,7 +2215,13 @@
         startedAt: started,
         query: stored ? undefined : text,
       };
-      if (e instanceof api.ApiError && e.line && tabId === activeId)
+      if (
+        !stored &&
+        e instanceof api.ApiError &&
+        e.line &&
+        tabId === activeId &&
+        active.query === text
+      )
         editor?.showError(e.line, e.column);
     }
   }
@@ -2154,68 +2252,73 @@
   }
 
   async function runExplain() {
-    const tabId = activeId;
-    const dsName = ds;
-    if (!dsName) return;
-    const dsBranch = branch;
-    const tab = active;
-    const original = tab.query;
+    const tabId = activeId,
+      dsName = ds,
+      dsBranch = branch;
+    if (!dsName || kind === 'UPDATE') return;
+    const tab = active,
+      original = tab.query;
+    const reasoning = reasoningFor(dsName);
+    const settings = { reasoning, reasoningProfile: profileFor(reasoning) };
     const owns = claim(tabId);
-    const interrupted = outcomes[tabId];
-    if (interrupted?.controller) {
-      interrupted.controller.abort();
-      // Explain retains the rows, but the interrupted read no longer owns Cancel.
-      interrupted.controller = undefined;
-      interrupted.pendingRead = undefined;
-    }
-    await app.loadPrefixes(dsName);
-    if (!owns()) return;
-    const text = withPrefixes(tab, original, dsName);
-    if (queryKind(text) === 'UPDATE') {
-      toasts.push('info', 'Explain works for queries only', 'Updates have no query plan.');
-      return;
-    }
-    if (tabId === activeId) editor?.showError(undefined);
-    const started = performance.now();
-    // Keep a previous query result (its Table/Plan tabs stay usable), but not an update
-    // confirmation or an error, which would otherwise take precedence over the plan.
-    const prev = outcomes[tabId]?.result ? outcomes[tabId] : undefined;
+    const controller = new AbortController();
+    explaining[tabId] = controller;
+    const previous = outcomes[tabId];
+    previous?.controller?.abort();
+    const prev = previous?.status === 'running' ? lastShown[tabId] : previous;
+    const startedAt = performance.now();
     const base: Outcome = {
-      ...(prev ?? { ds: dsName, branch: dsBranch, kind: 'EXPLAIN', startedAt: started }),
+      ...(prev?.result ? prev : { ds: dsName, branch: dsBranch, kind: 'EXPLAIN', startedAt }),
       status: 'running',
-      runningSince: started,
+      runningSince: startedAt,
       view: 'explain',
-      controller: undefined,
-      updated: undefined,
-      error: undefined,
       explain: undefined,
-      explainQuery: text,
+      explainQuery: original,
+      explainError: undefined,
     };
     outcomes[tabId] = base;
+    const restore = () => {
+      if (prev) outcomes[tabId] = prev;
+      else delete outcomes[tabId];
+    };
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        if (owns()) {
+          restore();
+          delete explaining[tabId];
+        }
+      },
+      { once: true },
+    );
+    let text = original;
     try {
-      const reasoning = reasoningFor(dsName);
-      const settings = { reasoning, reasoningProfile: profileFor(reasoning) };
-      const ex = await api.explain(onBranch(dsName, dsBranch), text, settings);
-      if (!owns()) return;
+      await app.loadPrefixes(dsName);
+      if (!owns() || controller.signal.aborted) return;
+      text = withPrefixes(tab, original, dsName);
+      const ex = await api.explain(onBranch(dsName, dsBranch), text, {
+        ...settings,
+        signal: controller.signal,
+      });
+      if (!owns() || controller.signal.aborted) return;
       outcomes[tabId] = {
-        ...base,
+        ...outcomes[tabId],
         status: 'done',
         runningSince: undefined,
+        explainQuery: text,
         explain: { ...ex, ...settings, ds: dsName, branch: dsBranch },
       };
     } catch (e) {
-      if (!owns()) return;
-      outcomes[tabId] = {
-        status: 'error',
-        ds: dsName,
-        branch: dsBranch,
-        kind: 'EXPLAIN',
-        error: e as Error,
-        view: 'explain',
-        startedAt: started,
-      };
-      if (e instanceof api.ApiError && e.line && tabId === activeId)
+      if (!owns() || controller.signal.aborted) return;
+      outcomes[tabId] = prev?.result
+        ? { ...prev, explainError: { message: api.errorMessage(e), query: text } }
+        : { ...base, status: 'error', error: e as Error, query: text };
+      if (e instanceof api.ApiError && e.line && tabId === activeId && active.query === text)
         editor?.showError(e.line, e.column);
+    } finally {
+      if (owns()) {
+        delete explaining[tabId];
+      }
     }
   }
 
@@ -2402,19 +2505,35 @@
   /** Use in query: the selected IRIs as `VALUES ?v { … }`, 1,000 at most. */
   function useSelection(ids: string[], v: string) {
     if (!v) return;
+    const owner = activeId;
     const list = ids.slice(0, VALUES_CAP);
-    const left = ids.length - list.length;
+    const left = selection.size + selection.dropped - list.length;
+    if (
+      left > 0 &&
+      !confirm(
+        `Use only ${fmtInt(list.length)} IRIs? ${fmtInt(left)} selected entities will be left out. Undo reverses this edit.`,
+      )
+    )
+      return;
     void editQuery(
       () => [{ kind: 'values-add', var: v, terms: list }],
       left
         ? `Added VALUES ?${v} with the first ${fmtInt(list.length)} entities, ${fmtInt(left)} left out`
         : `Added VALUES ?${v} with ${fmtInt(list.length)} ${list.length === 1 ? 'entity' : 'entities'}`,
-    );
+    ).then((ok) => {
+      if (ok && owner === activeId) selectionEdit = { tab: owner, text: active.query };
+    });
   }
+  let selectionEdit = $state<{ tab: string; text: string }>();
 
   function openIri(iri: string) {
     const dsName = outcome?.ds ?? ds ?? '';
-    goto(`${resolve('/explore')}?ds=${encodeURIComponent(dsName)}&iri=${encodeURIComponent(iri)}`);
+    const params = new URLSearchParams({ ds: dsName, iri });
+    const br = outcome ? outcome.branch : branch;
+    const at = outcome?.result ? (resultState(outcome.result) ?? outcome.at) : patternAt;
+    if (br) params.set('branch', br);
+    if (at) params.set('at', at);
+    goto(`${resolve('/explore')}?${params}`);
   }
 
   // --- graph --------------------------------------------------------------
@@ -2526,6 +2645,7 @@
 
   type ServerDiffState = {
     status: 'running' | 'done' | 'error';
+    controller?: AbortController;
     data?: api.SparqlDiff;
     error?: string;
   };
@@ -2546,6 +2666,7 @@
     return !!diffView && isTooLarge(diffView);
   });
 
+  const pendingDiffs = new Set<AbortController>();
   async function compareOnServer() {
     const o = outcome;
     if (
@@ -2560,24 +2681,34 @@
       return;
     // Never read the live handles here. Explain may have interrupted their read.
     const pair = o.baseFrom;
-    pair.serverDiff = { status: 'running' };
+    const controller = new AbortController();
+    pendingDiffs.add(controller);
+    pair.serverDiff = { status: 'running', controller };
     try {
       const data = await api.sparqlDiff(onBranch(o.ds, o.branch), {
         query: o.query,
+        signal: controller.signal,
+        limit: ROW_DIFF_LIMIT,
         from: pair.at,
         to: resultState(o.result) ?? o.at,
         reasoning: inferencesOf(o.reasoning),
       });
       pair.serverDiff = { status: 'done', data };
     } catch (e) {
+      if (controller.signal.aborted) {
+        delete pair.serverDiff;
+        return;
+      }
       pair.serverDiff = { status: 'error', error: api.errorMessage(e) };
+    } finally {
+      pendingDiffs.delete(controller);
     }
   }
 
   function onTimeChange(c: TimeChange) {
     void c;
     if (!ds || !active.query.trim() || kind === 'UPDATE') return;
-    if (activeStored) runSaved();
+    if (active.stored) runSaved();
     else void run('history');
   }
 
@@ -2603,15 +2734,8 @@
     }
   }
 
-  /** The bar's close button and Escape: back to the head. */
   function closeTime() {
-    const moved = !!app.queryAt || compare;
-    timeOpen = false;
-    compare = false;
-    timeFrom = '';
-    timeAgainst = '';
-    app.queryAt = '';
-    if (moved && outcome?.result) onTimeChange({ at: '', from: '', compare: false, against: '' });
+    if (timeOpen) toggleTime();
   }
 
   // the slider's state is in the address while the bar is open, so that a link reproduces it
@@ -2630,7 +2754,7 @@
     untrack(() => {
       const url = new URL(location.href);
       for (const k of ['ds', 'at', 'from', 'against', 'branch']) url.searchParams.delete(k);
-      if (open) {
+      if (name || open) {
         if (name) url.searchParams.set('ds', name);
         if (at) url.searchParams.set('at', at);
         if (comparing && from) url.searchParams.set('from', from);
@@ -3019,6 +3143,19 @@
   });
 
   let downloading = $state<string | null>(null);
+  let downloadController = $state<AbortController>();
+  let downloaded = $state(0);
+  onDestroy(() => {
+    runs.abortAll();
+    for (const ctl of pendingDiffs) ctl.abort();
+    downloadController?.abort();
+    for (const job of Object.values(comparisons)) job.controller.abort();
+    for (const ctl of Object.values(explaining)) ctl.abort();
+    for (const o of Object.values(outcomes)) {
+      o.controller?.abort();
+      o.baseFrom?.serverDiff?.controller?.abort();
+    }
+  });
 
   async function download(fmt?: { label: string; accept: string; ext: string }) {
     const run = outcome;
@@ -3026,10 +3163,14 @@
     const title = active.title || 'results';
     const label = fmt?.label ?? 'received JSON';
     downloading = label;
+    downloaded = 0;
+    const ctl = (downloadController = new AbortController());
     try {
       const blob = fmt
-        ? await run.replay!.download(fmt.accept)
+        ? await run.replay!.download(fmt.accept, ctl.signal, (n) => (downloaded = n))
         : new Blob([JSON.stringify(run.result)], { type: 'application/json' });
+      if (ctl.signal.aborted) return;
+      if (blob.size > DOWNLOAD_BYTES) throw new Error('The result exceeds the download limit.');
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -3039,7 +3180,7 @@
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) {
-      toasts.error(`Download as ${label} failed`, e);
+      if (!ctl.signal.aborted) toasts.error(`Download as ${label} failed`, e);
     } finally {
       downloading = null;
     }
@@ -3209,6 +3350,12 @@
     }
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
+      if (e.defaultPrevented || el?.closest?.('dialog')) return;
+      if (e.key === 'Escape' && (savedOpen || optionsOpen || formatMenuOpen)) {
+        e.preventDefault();
+        savedOpen = optionsOpen = formatMenuOpen = false;
+        return;
+      }
       // Alt+P outside the editor (whose own keymap has it): the pane, or back to the editor
       if (
         e.altKey &&
@@ -3234,7 +3381,6 @@
       }
     };
     const onDoc = (e: MouseEvent) => {
-      if (examplesOpen && !(e.target as HTMLElement).closest('.examples')) examplesOpen = false;
       if (savedOpen && !(e.target as HTMLElement).closest('.saved')) savedOpen = false;
       if (formatMenuOpen && !(e.target as HTMLElement).closest('.format-group'))
         formatMenuOpen = false;
@@ -3243,7 +3389,14 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (fromUrl && kind !== 'UPDATE' && active.query.trim()) void run('history');
+    if (
+      fromUrl &&
+      !urlParams.has('saved') &&
+      !active.stored &&
+      kind !== 'UPDATE' &&
+      active.query.trim()
+    )
+      void run('history');
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);
@@ -3257,7 +3410,11 @@
   };
 </script>
 
-<svelte:head><title>Query | Sparkles</title></svelte:head>
+<svelte:head
+  ><title
+    >{active.title} · {target ?? 'Query'}{app.queryAt ? ' · ' + app.queryAt : ''} | Sparkles</title
+  ></svelte:head
+>
 
 <h1 class="sr-only">Query</h1>
 <div class="page" style:--editor-h="{editorH}px">
@@ -3400,38 +3557,34 @@
       </div>
       <span class="toolbar-sep"></span>
       <div class="toolbar-group">
-        <div class="examples">
-          <button
-            class="btn sm"
-            aria-haspopup="menu"
-            aria-expanded={examplesOpen}
-            onclick={() => (examplesOpen = !examplesOpen)}
-          >
-            Examples <Icon name="chevronDown" size={13} />
-          </button>
-          {#if examplesOpen}
-            <div class="dropdown-menu menu" role="menu">
-              {#each EXAMPLES as ex, i (ex.title)}
-                <button role="menuitem" class="dropdown-item" onclick={() => openExample(i)}>
-                  <span>{ex.title}</span>
-                  <span class="faint">{ex.description}</span>
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
         <div class="saved">
           <button
             class="btn sm"
             aria-haspopup="menu"
             aria-expanded={savedOpen}
-            disabled={!ds}
             onclick={() => (savedOpen = !savedOpen)}
           >
-            Saved <Icon name="chevronDown" size={13} />
+            Library <Icon name="chevronDown" size={13} />
           </button>
           {#if savedOpen}
             <div class="dropdown-menu menu" role="menu">
+              {#if closed.length}
+                <div class="menu-head faint small" role="presentation">Recently closed</div>
+                {#each closed as tab (tab.id)}
+                  <button
+                    role="menuitem"
+                    class="dropdown-item"
+                    title={tab.query}
+                    onclick={() => {
+                      closed = closed.filter((t) => t.id !== tab.id);
+                      tabs.push(tab);
+                      selectTab(tab.id);
+                      savedOpen = false;
+                    }}>Reopen {tab.title}</button
+                  >
+                {/each}
+              {/if}
+              <div class="menu-head faint small" role="presentation">Saved queries</div>
               {#each savedList as q (q.name)}
                 <button role="menuitem" class="dropdown-item" onclick={() => openSaved(q)}>
                   <span
@@ -3463,6 +3616,12 @@
                   >A named query with typed parameters, for HTTP, MCP and the CLI</span
                 >
               </button>
+              <div class="menu-head faint small" role="presentation">Examples</div>
+              {#each EXAMPLES as ex, i (ex.title)}
+                <button role="menuitem" class="dropdown-item" onclick={() => openExample(i)}>
+                  <span>{ex.title}</span><span class="faint">{ex.description}</span>
+                </button>
+              {/each}
               {#if serverAsked?.length || askedList.length}
                 <div class="menu-head faint small" role="presentation">Asked</div>
                 <div class="menu-scroll" role="group" aria-label="Asked">
@@ -3655,6 +3814,9 @@
             class="btn sm"
             aria-pressed={askThread.open}
             title="Ask a question beside the editor (Shift+A)"
+            onmousedown={(e) => {
+              if (!askThread.open) e.preventDefault();
+            }}
             onclick={() => (askThread.open ? askThread.close() : askThread.show())}
           >
             <Icon name="sparkle" size={13} /><span class="lbl">Ask</span>
@@ -3718,40 +3880,6 @@
             {lintSummary(lintDiagnostics)}
           </span>
         {/if}
-        {#if kind !== 'UPDATE'}
-          <div
-            class="reasoning-switcher"
-            role="group"
-            aria-label="Query reasoning mode"
-            data-testid="sparql-reasoning-switcher"
-          >
-            <Icon name="wand" size={12} />
-            <select
-              class="select sm"
-              bind:value={reasoningMode}
-              aria-label="Reasoning mode"
-              title={reasoningInfo
-                ? `Materialized: ${reasoningInfo.profile} (${fmtInt(reasoningInfo.inferred)} inferred). ${REASONING_CHOICES.find((c) => c.value === reasoningMode)?.title ?? ''}`
-                : (REASONING_CHOICES.find((c) => c.value === reasoningMode)?.title ?? '')}
-            >
-              {#each REASONING_CHOICES as c (c.value)}
-                <option value={c.value} title={c.title}>{c.label}</option>
-              {/each}
-            </select>
-            {#if queryTime}
-              <select
-                class="select sm"
-                bind:value={reasoningProfile}
-                aria-label="Query reasoning profile"
-                title="Query-time reasoning profile (reasoningProfile=)"
-              >
-                {#each PROFILE_CHOICES as c (c.value)}
-                  <option value={c.value}>{c.label}</option>
-                {/each}
-              </select>
-            {/if}
-          </div>
-        {/if}
         <button
           class="btn sm"
           onclick={runExplain}
@@ -3760,6 +3888,11 @@
         >
           <Icon name="plan" size={14} /> Explain
         </button>
+        {#if explaining[activeId]}
+          <button class="btn sm danger" onclick={() => explaining[activeId]?.abort()}
+            >Cancel Explain</button
+          >
+        {/if}
         {#if outcome?.status === 'running' && outcome.controller}
           <button class="btn sm danger" onclick={cancel}><Icon name="x" size={14} /> Cancel</button>
         {:else}
@@ -3909,11 +4042,22 @@
       />
     </div>
     {#if patternOpen && !isPhone}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (A focusable ARIA separator is a keyboard-operated splitter.) -->
       <div
         class="vsplit"
         role="separator"
         aria-orientation="vertical"
         aria-label="Resize the Pattern pane"
+        tabindex="0"
+        aria-valuenow={patternW}
+        onkeydown={(e) => {
+          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+          e.preventDefault();
+          patternW = Math.max(
+            240,
+            Math.min(window.innerWidth - 240, patternW + (e.key === 'ArrowLeft' ? 20 : -20)),
+          );
+        }}
         onpointerdown={startPatternSplit}
       ></div>
     {/if}
@@ -3951,11 +4095,22 @@
     {/if}
   </div>
 
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (A focusable ARIA separator is a keyboard-operated splitter.) -->
   <div
     class="splitter"
     role="separator"
     aria-orientation="horizontal"
     aria-label="Resize editor"
+    tabindex="0"
+    aria-valuenow={editorH}
+    onkeydown={(e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      editorH = Math.max(
+        100,
+        Math.min(window.innerHeight - 200, editorH + (e.key === 'ArrowUp' ? -20 : 20)),
+      );
+    }}
     onpointerdown={startSplit}
   ></div>
 
@@ -3987,7 +4142,35 @@
     {:else if !outcome}
       <div class="empty">
         <Icon name="query" size={22} />
-        <p>Run a query to see results here.</p>
+        {#if auth.error}
+          <p role="alert">Could not check access. {auth.error}</p>
+          <button class="btn" disabled={auth.rechecking} onclick={() => auth.load()}
+            >Retry access check</button
+          >
+        {:else if app.datasetsError}
+          <p role="alert">{app.datasetsError}</p>
+          <button class="btn" onclick={() => app.refreshDatasets()}>Retry loading datasets</button>
+        {:else if app.datasetsLoaded && !ds && auth.who}
+          {#if auth.hasServer('server-admin')}
+            <a class="btn" href={resolve('/datasets') + '?new=1'}>Create your first dataset</a>
+          {:else}
+            <p>No datasets are available. Ask a dataset administrator for read access.</p>
+          {/if}
+        {:else}
+          <p>Run a query to see results here.</p>
+          {#if ds && auth.who}
+            <div class="row">
+              <button class="btn sm" onclick={() => (savedOpen = true)}>Choose a query</button>
+              <a class="btn sm" href={resolve('/browse') + '?ds=' + encodeURIComponent(ds)}
+                >Browse data</a
+              >
+              {#if auth.can(ds, 'admin')}<a
+                  class="btn sm"
+                  href={resolve('/datasets/[name]', { name: ds })}>Manage dataset</a
+                >{/if}
+            </div>
+          {/if}
+        {/if}
         <p class="faint">
           {isMac ? '⌘' : 'Ctrl'}+Enter in the editor runs its text. Type a prefix like
           <span class="mono">foaf:</span> for completions; missing PREFIX lines are added for you.
@@ -4005,13 +4188,20 @@
                 onclick={() => setView('table')}
               >
                 <Icon name="table" size={14} /> Table
-                {#if outcome.result?.meta}{@const m =
-                    outcome.result.meta}{#if api.totalUnknown(m)}<span
-                      class="count"
-                      title="The server streamed this answer and stopped after {fmtInt(
-                        m.sentRows,
-                      )} rows, so the total is unknown">{fmtInt(m.sentRows)}+</span
-                    >{:else}<span class="count">{fmtInt(m.totalRows)}</span>{/if}{/if}
+                {#if outcome.result}
+                  {@const c = coverage(outcome.result)}
+                  <span class="count" title={coverageLabel(c)}>
+                    {#if c.truth !== undefined}
+                      {coverageLabel(c)}
+                    {:else if c.prefixTotal === null}
+                      {fmtInt(c.rows)}+
+                    {:else if c.prefixTotal !== undefined}
+                      {fmtInt(c.rows)} of {fmtInt(c.prefixTotal)}
+                    {:else}
+                      {fmtInt(c.rows)}
+                    {/if}
+                  </span>
+                {/if}
               </button>
               {#if outcome.result?.queryType !== 'ASK'}
                 <button
@@ -4100,36 +4290,35 @@
             >
           {/if}
           {#if activeComparison}
+            {@const c = activeComparison}
             <span
               class="badge comparison mono"
-              class:pos={activeComparison.rowDelta > 0}
+              class:pos={(c.rowDelta ?? 0) > 0}
               data-testid="reasoning-comparison"
-              title="Compared {activeComparison.current.label} ({fmtInt(
-                activeComparison.current.rows,
-              )} rows, {fmtMs(activeComparison.current.elapsedMs)}) vs Off ({fmtInt(
-                activeComparison.baseline.rows,
-              )} rows, {fmtMs(activeComparison.baseline.elapsedMs)})"
+              title="{c.current.label} {coverageLabel(c.current)} vs Off {coverageLabel(
+                c.baseline,
+              )}"
             >
-              {activeComparison.rowDelta >= 0 ? '+' : ''}{fmtInt(activeComparison.rowDelta)} rows{#if activeComparison.rowDeltaPct != null}
-                ({activeComparison.rowDeltaPct >= 0 ? '+' : ''}{Math.round(
-                  activeComparison.rowDeltaPct,
-                )}%){/if}
-              · {fmtMs(activeComparison.current.elapsedMs)} vs {fmtMs(
-                activeComparison.baseline.elapsedMs,
-              )} (Off)
+              {c.current.label}
+              {coverageLabel(c.current)} · {fmtMs(c.current.elapsedMs)}
+              vs Off {coverageLabel(c.baseline)} · {fmtMs(c.baseline.elapsedMs)}
+              {#if c.rowDelta != null}
+                · {c.rowDelta >= 0 ? '+' : ''}{fmtInt(c.rowDelta)} rows{/if}
             </span>
-          {:else if outcome.result && outcome.query && outcome.reasoning !== false && outcome.view !== 'explain' && kind !== 'UPDATE'}
+          {:else if comparingReasoning}
+            <button class="btn xs" onclick={() => comparingReasoning.controller.abort()}>
+              Cancel comparison {#if comparingReasoning.progress}· {fmtInt(
+                  comparingReasoning.progress.rows,
+                )} rows · {fmtBytes(comparingReasoning.progress.bytes)}{/if}
+            </button>
+          {:else if outcome.result && comparisonScope(activeId, outcome) && outcome.reasoning !== false && outcome.view !== 'explain'}
             <button
               type="button"
               class="btn xs ghost"
-              disabled={outcome.status !== 'done' || comparingReasoning}
+              disabled={outcome.status !== 'done'}
               onclick={() => void compareAgainstOff()}
-              title="Run this query with reasoning=false to compare row count and latency"
-              data-testid="compare-off-btn"
+              data-testid="compare-off-btn">Compare vs Off</button
             >
-              {#if comparingReasoning}<span class="spinner"></span>{/if}
-              Compare vs Off
-            </button>
           {/if}
           <span class="spacer"></span>
           {#if outcome.result?.at?.historical && outcome.view !== 'explain'}
@@ -4161,7 +4350,10 @@
             <span class="row faint"
               ><span class="spinner"></span> Running {fmtMs(
                 now - (outcome.runningSince ?? outcome.startedAt),
-              )}</span
+              )}{#if outcome.progress}
+                · {fmtInt(outcome.progress.rows)} rows · {fmtBytes(
+                  outcome.progress.bytes,
+                )}{/if}</span
             >
           {:else if timing && outcome.view !== 'explain'}
             <div class="timing" title="Server-side timing">
@@ -4185,6 +4377,15 @@
         </div>
       {/if}
 
+      {#if outcome.explainError}<div class="notice warn" role="alert">
+          Explain failed. {outcome.explainError.message}
+          {#if outcome.explainError.query !== active.query}
+            <details>
+              <summary>Submitted Explain query</summary>
+              <pre>{outcome.explainError.query}</pre>
+            </details>
+          {/if}
+        </div>{/if}
       {#if qlSummary.hasReasoningOps}
         <QlRewriteInspector
           summary={qlSummary}
@@ -4195,6 +4396,15 @@
       {/if}
 
       {#if outcome.result && ['table', 'graph', 'map', 'facets'].includes(outcome.view)}
+        {#if selectionEdit?.tab === activeId && selectionEdit.text === active.query}
+          <button
+            class="btn sm"
+            onclick={() => {
+              editor?.undo();
+              selectionEdit = undefined;
+            }}>Undo selection edit</button
+          >
+        {/if}
         <SelectionBar
           onuse={resultVars.length ? useSelection : undefined}
           vars={resultVars}
@@ -4204,7 +4414,15 @@
       {/if}
       {#if outcome.result && outcome.view !== 'explain'}
         {@const m = outcome.result.meta}
-        {#if api.totalUnknown(m)}
+        {#if m.truncated || m.describeTruncated}
+          <div class="notice warn" role="status">
+            Partial result. {coverageLabel(coverage(outcome.result))}.
+            {m.truncated === 'bytes'
+              ? 'The browser reached its ' + fmtBytes(RESULT_BYTES) + ' preview limit.'
+              : 'The row limit was reached.'}
+            Narrow the query or download the original run.
+          </div>
+        {:else if api.totalUnknown(m)}
           <div class="notice">
             <Icon name="info" size={14} />
             Showing the first {fmtInt(m.sentRows)} results. The server streamed the answer and stopped
@@ -4308,13 +4526,21 @@
                 <span class="muted"
                   >at line {err.line}{#if err.column}, column {err.column}{/if}</span
                 >
-                <button
-                  class="btn sm ghost"
-                  onclick={() =>
-                    editor?.showError((err as api.ApiError).line, (err as api.ApiError).column)}
-                >
-                  Show in editor
-                </button>
+                {#if outcome.query === active.query}
+                  <button
+                    class="btn sm ghost"
+                    onclick={() =>
+                      editor?.showError((err as api.ApiError).line, (err as api.ApiError).column)}
+                    >Show in editor</button
+                  >
+                {:else if outcome.query}
+                  <details open>
+                    <summary>The draft changed. This error belongs to the submitted query.</summary>
+                    <pre>{outcome.query}</pre>
+                  </details>
+                {:else}
+                  <span>The error belongs to the saved query on the server.</span>
+                {/if}
               {/if}
               {#if rejection}<GuardReportView
                   report={rejection}
@@ -4421,8 +4647,29 @@
           {/if}
         {:else if outcome.result}
           {@const r = outcome.result}
+          {#if !comparing && !r.meta.truncated && !r.meta.describeTruncated && (isEmptyResult(r) || (statements && !statements.length))}
+            <div class="notice" role="status">
+              <span>{r.queryType === 'ASK' ? 'ASK returned false.' : 'No matches.'}</span>
+              {#if outcome.storedName}
+                <button
+                  class="btn sm"
+                  onclick={() => void openSaved({ name: outcome.storedName! } as api.StoredQuery)}
+                  >Review saved parameters</button
+                >
+              {:else if outcome.query && outcome.query !== active.query}
+                <button class="btn sm" onclick={() => addTab(outcome.query, 'Submitted query')}
+                  >Open submitted query</button
+                >
+              {:else}
+                <button class="btn sm" onclick={() => editor?.focus()}>Edit query</button>
+              {/if}
+              <button class="btn sm" onclick={() => (savedOpen = true)}>Try an example</button>
+            </div>
+          {/if}
           {#if outcome.view === 'table'}
-            {#if r.queryType === 'ASK'}
+            {#if r.meta.truncated && !api.resultLength(r)}
+              <div class="empty">No complete row fit in the preview.</div>
+            {:else if r.queryType === 'ASK'}
               <div class="ask">
                 <span class="ask-val" class:yes={r.boolean}>{r.boolean ? 'true' : 'false'}</span>
                 <span class="faint">ASK result</span>
@@ -4858,8 +5105,15 @@
                   <Icon name="download" size={13} /> Save received JSON
                 </button>
                 {#if outcome.replay}
+                  {#if downloading}<button
+                      class="btn sm"
+                      onclick={() => downloadController?.abort()}
+                      >Cancel download · {fmtBytes(downloaded)}</button
+                    >{/if}
                   <span class="faint"
-                    >Rerun at commit {outcome.replay.commit} without the display limit</span
+                    >Rerun at commit {outcome.replay.commit} without the display limit, up to {fmtBytes(
+                      DOWNLOAD_BYTES,
+                    )}</span
                   >
                   {#each downloadFormats(r) as f (f.label)}
                     <button
@@ -4971,6 +5225,9 @@
     {#if serverNow?.status === 'running'}<span class="spinner"></span>{/if}
     Compare on the server
   </button>
+  {#if serverNow?.controller}<button class="btn sm" onclick={() => serverNow?.controller?.abort()}
+      >Cancel comparison</button
+    >{/if}
   {#if serverNow?.status === 'error'}
     <span class="error-text small">{serverNow.error}</span>
   {/if}
@@ -5264,7 +5521,6 @@
     background: color-mix(in srgb, var(--warn) 14%, transparent);
     color: var(--warn);
   }
-  .examples,
   .saved {
     position: relative;
   }
@@ -5847,7 +6103,6 @@
     .page:has(.phone-pattern) {
       --editor-row: max(420px, 65vh);
     }
-    .examples,
     .saved,
     .options,
     .format-group {
@@ -5875,21 +6130,6 @@
       clip: rect(0 0 0 0);
       white-space: nowrap;
     }
-  }
-  .reasoning-switcher {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0 4px 0 6px;
-    border: 1px solid var(--border);
-    border-radius: var(--r);
-    background: var(--surface-2);
-    color: var(--text-2);
-  }
-  .reasoning-switcher .select {
-    border: 0;
-    background: transparent;
-    padding-left: 2px;
   }
   .badge.comparison {
     background: var(--surface-2);

@@ -118,7 +118,11 @@ export function compareResults(
   if (!rows && !graphs) return null;
   // a streamed read that stopped at the row limit has no total and may have more rows
   const cut = (r: Pick<SparklesResult, 'meta'>) =>
-    r.meta.totalRows == null || r.meta.status === 'stopped' || r.meta.sentRows < r.meta.totalRows;
+    r.meta.truncated ||
+    r.meta.describeTruncated ||
+    r.meta.totalRows == null ||
+    r.meta.status === 'stopped' ||
+    r.meta.sentRows < r.meta.totalRows;
   if (cut(base) || cut(result))
     return {
       tooLarge: true,

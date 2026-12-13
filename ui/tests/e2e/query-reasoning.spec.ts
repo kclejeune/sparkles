@@ -49,10 +49,9 @@ open.beforeEach(async ({ page }) => {
 
 const grid = (page: Page) => page.getByRole('grid');
 const options = (page: Page) => page.getByRole('button', { name: /^Options\b/ });
-const toolbarMode = (page: Page) =>
-  page.getByRole('combobox', { name: 'Reasoning mode', exact: true });
+const toolbarMode = (page: Page) => page.getByRole('combobox', { name: 'Reasoning', exact: true });
 const toolbarProfile = (page: Page) =>
-  page.getByRole('combobox', { name: 'Query reasoning profile', exact: true });
+  page.getByRole('combobox', { name: 'Reasoning profile', exact: true });
 
 /** Runs the query and returns the URL of the request it sent. */
 async function run(page: Page) {
@@ -81,12 +80,10 @@ open('the selector derives on demand with the profile it names', async ({ page }
   await expect(mode).toHaveValue('');
   // the profile applies only to the query-time modes
   await expect(profile).toHaveCount(0);
-  await expect(toolbarProfile(page)).toHaveCount(0);
+
   await mode.selectOption('demand');
   await profile.selectOption('rdfs-simple');
-  await expect(toolbarMode(page)).toHaveValue('demand');
-  await expect(toolbarProfile(page)).toHaveValue('rdfs-simple');
-  await options(page).click();
+  await expect(profile).toHaveValue('rdfs-simple');
   await toolbarProfile(page).selectOption('rdfs');
   await expect(options(page)).toContainText('demand rdfs');
 
@@ -100,8 +97,7 @@ open('the selector derives on demand with the profile it names', async ({ page }
 
   // the choice outlives a reload
   await page.reload();
-  await expect(toolbarMode(page)).toHaveValue('demand');
-  await expect(toolbarProfile(page)).toHaveValue('rdfs');
+
   await options(page).click();
   await expect(mode).toHaveValue('demand');
   await expect(profile).toHaveValue('rdfs');
@@ -116,6 +112,7 @@ open('the selector derives on demand with the profile it names', async ({ page }
   await expect(badge).toContainText(/^auto · /);
 
   // The demand plan has no execution counters from the previous auto run.
+  await options(page).click();
   await toolbarMode(page).selectOption('demand');
   url = await explain(page);
   expect(url.searchParams.get('reasoning')).toBe('demand');
@@ -125,11 +122,13 @@ open('the selector derives on demand with the profile it names', async ({ page }
 
 open('Explain with Off keeps the demand result and its RDFS download', async ({ page }) => {
   await page.goto('/ui/query');
+  await options(page).click();
   await toolbarMode(page).selectOption('demand');
   await toolbarProfile(page).selectOption('rdfs');
   await run(page);
   await expect(grid(page)).toContainText('ex:ann');
 
+  await options(page).click();
   await toolbarMode(page).selectOption('false');
   const url = await explain(page);
   expect(url.searchParams.get('reasoning')).toBe('false');
@@ -159,6 +158,7 @@ open(
   'Explain during a History read keeps the Off result separate from the demand plan',
   async ({ page }) => {
     await page.goto('/ui/query');
+    await options(page).click();
     await toolbarMode(page).selectOption('false');
     await run(page);
     const off = page
@@ -168,6 +168,7 @@ open(
     await expect(off).toBeVisible();
 
     await page.getByRole('button', { name: 'History', exact: true }).click();
+    await options(page).click();
     await toolbarMode(page).selectOption('demand');
     await toolbarProfile(page).selectOption('rdfs');
     let hold!: (route: Route) => void;
@@ -180,6 +181,7 @@ open(
     await read.abort();
     const inspector = page.getByTestId('ql-rewrite-inspector');
     await expect(inspector).toContainText('Query-Time Reasoning Inspector');
+    await options(page).click();
     await toolbarProfile(page).selectOption('owl-ql');
     await expect(inspector).toContainText('Query-Time Reasoning Inspector');
     await page.getByRole('tab', { name: /^Table/ }).click();
@@ -224,12 +226,12 @@ open(
       await expect(grid(page)).toContainText('ex:ann');
       await expect(page.locator('.badge.derivation')).toContainText(/^demand · /);
       // An omitted profile used the dataset's RDFS default, even after a new selection.
+      await options(page).click();
       await toolbarMode(page).selectOption('demand');
       await toolbarProfile(page).selectOption('owl-ql');
       await expect(page.getByTestId('ql-rewrite-inspector')).toContainText(
         'Query-Time Reasoning Inspector',
       );
-      await options(page).click();
       await page.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('false');
       await page.keyboard.press('Escape');
       url = await run(page);

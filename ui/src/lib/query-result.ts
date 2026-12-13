@@ -1,4 +1,5 @@
 import type { SparklesResult, Term } from './api';
+import { fmtInt } from './format';
 import { termKey } from './rdf';
 
 export type Quad = [Term, Term, Term, Term | null];
@@ -49,9 +50,31 @@ export function downloadFormats(r: SparklesResult) {
   // An unseen suffix might contain named graphs even when the preview has none.
   const m = r.meta;
   return m.status === 'stopped' ||
+    m.truncated ||
+    m.describeTruncated ||
     m.totalRows == null ||
     m.sentRows < m.totalRows ||
     r.quads?.some((q) => q[3] != null)
     ? DATASET_FORMATS
     : GRAPH_FORMATS;
+}
+
+export function coverage(result: SparklesResult): {
+  rows: number;
+  truth?: boolean;
+  prefixTotal?: number | null;
+} {
+  const { meta, rows, triples, quads } = result;
+  const count = rows?.length ?? (triples?.length ?? 0) + (quads?.length ?? 0);
+  if (result.queryType === 'ASK') return { rows: 0, truth: result.boolean };
+  const total = meta.status === 'stopped' || meta.describeTruncated ? null : meta.totalRows;
+  return total === count && !meta.truncated
+    ? { rows: count }
+    : { rows: count, prefixTotal: total ?? null };
+}
+
+export function coverageLabel(c: ReturnType<typeof coverage>) {
+  if (c.truth !== undefined) return `ASK ${c.truth}`;
+  if (c.prefixTotal === undefined) return `${fmtInt(c.rows)} rows`;
+  return `${fmtInt(c.rows)} shown of ${c.prefixTotal == null ? 'unknown total' : fmtInt(c.prefixTotal)}`;
 }

@@ -260,7 +260,8 @@ test('Compare vs Off keeps main after Explain interrupts a dev read', async ({ p
   const query = `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } ORDER BY ?o`;
   await prepare(page, 'forked', query);
   await page.goto('/ui/query');
-  const mode = page.getByRole('combobox', { name: 'Reasoning mode', exact: true });
+  const mode = page.getByRole('combobox', { name: 'Reasoning', exact: true });
+  await page.getByRole('button', { name: /^Options/ }).click();
   await mode.selectOption('materialized');
   await run(page);
   await expect(grid(page)).toContainText('/m');
@@ -272,6 +273,7 @@ test('Compare vs Off keeps main after Explain interrupts a dev read', async ({ p
   await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('dev');
   await options.click();
   await setEditorText(page, `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } LIMIT 5`);
+  await options.click();
   await mode.selectOption('false');
   const dev = await holdNext(page, /\/forked@dev\/sparql\?/);
   await run(page);

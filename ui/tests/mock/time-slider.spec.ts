@@ -724,16 +724,17 @@ test('U2: cancelling a timed-out retry restores the last successful selector and
   await expectHead();
 });
 
-test('the bar closes with Escape and the view reads the head again', async ({ page }) => {
+test('Escape closes History without moving the revision or reading head', async ({ page }) => {
   await openSlider(page);
   await right(page).focus();
   await page.keyboard.press('ArrowLeft');
   await expect(grid(page)).toContainText('/bob');
   await page.keyboard.press('Escape');
   await expect(slider(page)).toBeHidden();
-  await expect(grid(page)).toContainText('/carol');
-  await expect(page.locator('input[list="at-options"]')).toHaveValue('');
-  expect(new URL(page.url()).searchParams.get('at')).toBeNull();
+  await expect(grid(page)).toContainText('/bob');
+  const at = new URL(page.url()).searchParams.get('at');
+  expect(at).toBeTruthy();
+  await expect(page.locator('input[list="at-options"]')).toHaveValue(at!);
 });
 
 test.describe('Memory', () => {

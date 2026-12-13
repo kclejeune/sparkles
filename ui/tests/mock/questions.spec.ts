@@ -73,7 +73,7 @@ test('a handoff link opens a tab with the question and does not run it (A1)', as
   await expect(questionHeader(page)).toContainText('Who is on the payments team?', {
     timeout: 20_000,
   });
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   const asked = page.getByRole('group', { name: 'Asked' });
   await expect(
     asked.getByRole('menuitem', { name: /Who is on the payments team\?/ }),
@@ -158,7 +158,7 @@ test('Suggest as example, then an admin promotes or dismisses (A6)', async ({ pa
   await header.getByRole('button', { name: 'Suggest as example' }).click();
   await expect(page.getByText('Suggested as an example')).toBeVisible();
   // ana does not see the list, and the server refuses it to her
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await expect(page.getByRole('group', { name: 'Suggestions' })).toHaveCount(0);
   expect((await page.request.get('/$/queries/org/suggestions')).status()).toBe(403);
   await page.keyboard.press('Escape');
@@ -176,7 +176,7 @@ test('Suggest as example, then an admin promotes or dismisses (A6)', async ({ pa
 
   await principal(page, null);
   await page.goto('/ui/query');
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   const list = page.getByRole('group', { name: 'Suggestions' });
   await expect(list).toContainText('Who works in payments?');
   await expect(list).toContainText('by ana');

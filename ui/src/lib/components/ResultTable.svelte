@@ -1,6 +1,6 @@
 <script lang="ts">
   import { select } from '$lib/api';
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { iriForm } from '$lib/iri-form.svelte';
   import { LabelBatch } from '$lib/label-batch';
   import { labelsOfBindings, type Lit } from '$lib/ontology';
@@ -16,7 +16,7 @@
     type PrefixMap,
   } from '$lib/rdf';
   import { MARK_SIGN, MARK_WORD, type Mark } from '$lib/rowdiff';
-  import { sortedOrder, type SortSpec } from '$lib/table';
+  import { moveCell, sortedOrder, type SortSpec } from '$lib/table';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
 
@@ -90,6 +90,8 @@
   const OVERSCAN = 12;
 
   let scroller: HTMLDivElement | undefined = $state();
+  const id = $props.id();
+  let cursor = $state({ row: 0, col: 0 });
   let scrollTop = $state(0);
   let viewportH = $state(400);
   let sort = $state<SortSpec | null>(null);
@@ -101,6 +103,7 @@
   $effect(() => {
     void rows;
     sort = null;
+    cursor = { row: 0, col: 0 };
     scrollTop = 0;
     if (scroller) scroller.scrollTop = 0;
   });
@@ -126,7 +129,13 @@
     });
   });
 
-  const order = $derived(sortedOrder(rows, sort, prefixes, entityName));
+  // Sort on the labels available at the time of the gesture. A late label batch
+  // must not move another term under the keyboard cursor.
+  const order = $derived.by(() => {
+    const input = rows,
+      spec = sort;
+    return untrack(() => sortedOrder(input, spec, prefixes, entityName));
+  });
 
   // scroll a highlighted row into the middle of the view
   $effect(() => {
@@ -167,7 +176,7 @@
 
   async function copy(t: Term | null) {
     if (!t) return;
-    const text = t.type === 'literal' ? t.value : t.type === 'uri' ? t.value : toSparql(t);
+    const text = toSparql(t);
     try {
       await navigator.clipboard.writeText(text);
       toasts.push(
@@ -179,6 +188,44 @@
     } catch (e) {
       toasts.error('Could not copy', e);
     }
+  }
+
+  const cellId = (r: number, c: number) => `${id}-cell-${r}-${c}`;
+  async function navigate(e: KeyboardEvent) {
+    if (e.target !== scroller || !scroller || !rows.length || !vars.length) return;
+    const term = rows[order[cursor.row]]?.[cursor.col];
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      if (window.getSelection()?.toString()) return;
+      e.preventDefault();
+      await copy(term);
+      return;
+    }
+    if (e.key === 'Enter' && term?.type === 'uri') {
+      e.preventDefault();
+      onopen?.(term.value);
+      return;
+    }
+    const next = moveCell(
+      cursor.row,
+      cursor.col,
+      rows.length,
+      vars.length,
+      e.key,
+      Math.max(1, Math.floor((viewportH - 30) / ROW_H)),
+      e.ctrlKey || e.metaKey,
+    );
+    if (!next) return;
+    e.preventDefault();
+    cursor = next;
+    const top = next.row * ROW_H;
+    scrollTop = scroller.scrollTop = Math.max(
+      0,
+      Math.min(top, Math.max(scrollTop, top + ROW_H + 30 - viewportH)),
+    );
+    await tick();
+    document
+      .getElementById(cellId(next.row, next.col))
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
   /** Reports the row under the pointer to `onhover`. */
@@ -222,6 +269,12 @@
   bind:clientHeight={viewportH}
   onscroll={(e) => (scrollTop = (e.currentTarget as HTMLDivElement).scrollTop)}
   role="grid"
+  tabindex="0"
+  onkeydown={navigate}
+  aria-label="Results. Arrow keys move, Enter opens an IRI and Control+C copies an RDF term."
+  aria-activedescendant={cursor.row >= start && cursor.row < end && vars.length
+    ? cellId(cursor.row, cursor.col)
+    : undefined}
   aria-rowcount={rows.length + 1}
   aria-colcount={vars.length}
 >
@@ -246,10 +299,20 @@
           <span class="t-var">?{v}</span>
           {#if sort?.col === c}<span class="arrow">{sort.dir === 1 ? '↑' : '↓'}</span>{/if}
         </button>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (ARIA splitters are focusable with arrow-key resizing.) -->
         <span
           class="resize"
           role="separator"
           aria-orientation="vertical"
+          tabindex="0"
+          aria-label="Resize {v}"
+          aria-valuenow={widths[c] ?? 90}
+          aria-valuemin="60"
+          onkeydown={(e) => {
+            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+            e.preventDefault();
+            widths[c] = Math.max(60, widths[c] + (e.key === 'ArrowRight' ? 16 : -16));
+          }}
           onpointerdown={(e) => startResize(e, c)}
         ></span>
       </div>
@@ -274,6 +337,7 @@
           style:grid-template-columns={template}
           role="row"
           aria-selected={highlight?.row === ri ? true : undefined}
+          aria-rowindex={start + k + 2}
           data-ri={ri}
         >
           <div class="cell rn" class:cited={cited?.has(ri)} role="rowheader">
@@ -291,7 +355,14 @@
             </div>
           {/if}
           {#each row as term, c (c)}
-            <div class="cell td" role="gridcell">
+            <div
+              class="cell td"
+              role="gridcell"
+              tabindex="-1"
+              id={cellId(start + k, c)}
+              class:current={cursor.row === start + k && cursor.col === c}
+              onpointerdown={() => (cursor = { row: start + k, col: c })}
+            >
               <span class="val">
                 {#if graphColumn && c === 3 && !term}Default graph{:else}<TermView
                     {labels}
@@ -303,8 +374,9 @@
               {#if term}
                 <button
                   class="copy"
-                  title="Copy value"
-                  aria-label="Copy value"
+                  title="Copy RDF term"
+                  tabindex="-1"
+                  aria-label="Copy RDF term"
                   onclick={() => copy(term)}
                 >
                   <Icon name="copy" size={12} />
@@ -320,6 +392,10 @@
 </div>
 
 <style>
+  .grid:focus .current {
+    outline: 2px solid var(--spark);
+    outline-offset: -2px;
+  }
   .grid {
     position: relative;
     height: 100%;

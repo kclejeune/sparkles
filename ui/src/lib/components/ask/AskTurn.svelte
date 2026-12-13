@@ -8,7 +8,7 @@
   import { routingLines, summaryParts, graphColumns } from '$lib/ask';
   import { chipText, foldLines, type ThreadTurn } from '$lib/ask-thread';
   import { triplesToGraph } from '$lib/graph';
-  import { graphRows } from '$lib/query-result';
+  import { coverage, coverageLabel, graphRows } from '$lib/query-result';
   import { fmtInt } from '$lib/format';
   import Icon from '../Icon.svelte';
   import ResultTable from '../ResultTable.svelte';
@@ -245,6 +245,18 @@
             </div>
           {/if}
         </div>
+      {/if}
+      {#if res}
+        {@const c = coverage(res)}
+        {#if c.prefixTotal !== undefined}
+          <p class="notice">Partial result. {coverageLabel(c)}.</p>
+        {:else if !c.rows && !c.truth && turn.result?.query}
+          <p>
+            No matches. <button type="button" class="btn sm" onclick={() => onquery(turn)}
+              >Review query and filters</button
+            >
+          </p>
+        {/if}
       {/if}
       {#if lines.rows}
         <div class="fold">

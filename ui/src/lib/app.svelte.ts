@@ -10,9 +10,11 @@ type Theme = 'system' | 'light' | 'dark';
 class AppState {
   datasets = $state<api.DatasetInfo[]>([]);
   datasetsError = $state<string | null>(null);
+  libraryVersion = $state(0);
   datasetsLoaded = $state(false);
   current = $state<string | null>(loadRaw('sparkles.dataset'));
   online = $state<boolean | null>(null);
+  checkedAt = $state<number | null>(null);
   lastPingMs = $state<number | null>(null);
   theme = $state<Theme>((loadRaw('sparkles.theme') as Theme) ?? 'system');
   /** Prefix maps per dataset (well-known ∪ server-provided). */
@@ -40,7 +42,7 @@ class AppState {
   queryBranch = $state('');
 
   setDataset(name: string | null) {
-    if (name !== this.current) this.queryBranch = '';
+    if (name !== this.current) this.queryAt = this.queryBranch = '';
     this.current = name;
     saveRaw('sparkles.dataset', name);
     if (name) void this.loadPrefixes(name);
@@ -122,6 +124,7 @@ class AppState {
       this.online = false;
       this.lastPingMs = null;
     } finally {
+      this.checkedAt = Date.now();
       clearTimeout(timer);
     }
   }

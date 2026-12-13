@@ -1271,6 +1271,9 @@ export function extractQlRewriteInfo(input: {
 // --- Live SPARQL Reasoning Mode Comparison --------------------------------------------
 
 export type ReasoningRunSnapshot = {
+  truth?: boolean;
+  /** Present only for a prefix. Null denotes an unknown total. */
+  prefixTotal?: number | null;
   mode: string;
   profile: string;
   label: string;
@@ -1281,7 +1284,7 @@ export type ReasoningRunSnapshot = {
 export type ReasoningComparison = {
   baseline: ReasoningRunSnapshot;
   current: ReasoningRunSnapshot;
-  rowDelta: number;
+  rowDelta: number | null;
   rowDeltaPct: number | null;
   latencyDeltaMs: number;
   latencyRatio: number | null;
@@ -1296,6 +1299,9 @@ export type ReasoningSnapshotScope = {
   queryText: string;
   /** Row limit (`send`) used for the query so different caps are never compared. */
   limit: number;
+  execution?: string;
+  graphScope?: string;
+  datasetId?: string;
 };
 
 export type ReasoningSnapshotEntry = {
@@ -1312,6 +1318,9 @@ export function reasoningSnapshotKey(scope: ReasoningSnapshotScope): string {
     scope.revision,
     scope.queryText,
     scope.limit,
+    scope.execution,
+    scope.graphScope,
+    scope.datasetId,
   ]);
 }
 
@@ -1357,8 +1366,10 @@ export function compareReasoningRuns(
   baseline: ReasoningRunSnapshot,
   current: ReasoningRunSnapshot,
 ): ReasoningComparison {
-  const rowDelta = current.rows - baseline.rows;
-  const rowDeltaPct = baseline.rows > 0 ? (rowDelta / baseline.rows) * 100 : null;
+  const exact = (s: ReasoningRunSnapshot) => s.truth === undefined && s.prefixTotal === undefined;
+  const rowDelta = exact(current) && exact(baseline) ? current.rows - baseline.rows : null;
+  const rowDeltaPct =
+    rowDelta !== null && baseline.rows > 0 ? (rowDelta / baseline.rows) * 100 : null;
   const latencyDeltaMs = current.elapsedMs - baseline.elapsedMs;
   const latencyRatio = baseline.elapsedMs > 0 ? current.elapsedMs / baseline.elapsedMs : null;
   return {

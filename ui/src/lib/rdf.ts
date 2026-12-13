@@ -116,7 +116,7 @@ export function toSparql(t: Term): string {
       return `_:${t.value}`;
     case 'literal': {
       const v = JSON.stringify(t.value);
-      if (t['xml:lang']) return `${v}@${t['xml:lang']}`;
+      if (t['xml:lang']) return `${v}@${t['xml:lang']}${t['its:dir'] ? '--' + t['its:dir'] : ''}`;
       if (t.datatype && t.datatype !== XSD_STRING) return `${v}^^<${t.datatype}>`;
       return v;
     }

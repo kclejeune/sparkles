@@ -132,13 +132,20 @@
       let cx = x;
       n.children.forEach((c, i) => {
         const cw = (w * metric(c) * scale) / total;
-        place(c, `${id}.${i}`, cx, cw, depth + 1);
+        place(c, c.id ?? `${id}.${i}`, cx, cw, depth + 1);
         cx += cw;
       });
     };
-    place(plan, '0', 0, 1, 0);
+    place(plan, plan.id ?? '0', 0, 1, 0);
     return out;
   });
+  async function drill(id: string) {
+    collapsed = new Set();
+    mode = 'tree';
+    onselect?.(id);
+    await tick();
+    tree?.querySelector<HTMLButtonElement>(`[data-node="${CSS.escape(id)}"] .name`)?.focus();
+  }
   const depth = $derived(Math.max(...boxes.map((b) => b.depth)) + 1);
 
   /** Counts that a failure cut short. */
@@ -320,7 +327,9 @@
               class:hot={h != null}
               class:thin={b.w < 0.04}
               style:left="{b.x * 100}%"
-              style:width="calc({b.w * 100}% - 2px)"
+              style:width="{b.w * 100}%"
+              aria-label="Inspect {b.node.operator}, {b.node.description}"
+              onclick={() => void drill(b.id)}
               style:top="{b.depth * 26}px"
               onmouseenter={() => (hovered = b.id)}
               onmouseleave={() => (hovered = null)}
@@ -350,7 +359,7 @@
               >{/if}
           {:else}
             <span class="faint"
-              >Hover a box for details. Width is proportional to {executed
+              >Focus a box for details or press Enter to inspect it. Width is proportional to {executed
                 ? 'wall time'
                 : 'estimated cost'}.</span
             >
@@ -588,7 +597,11 @@
     color: var(--text);
     background: color-mix(in srgb, var(--iri) 20%, var(--surface));
     border: 1px solid color-mix(in srgb, var(--iri) 35%, transparent);
-    cursor: default;
+    cursor: pointer;
+  }
+  .box.thin {
+    padding: 0;
+    border: 0;
   }
   .box .d {
     font-family: var(--font-mono);

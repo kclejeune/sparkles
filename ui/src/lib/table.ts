@@ -48,3 +48,46 @@ export function sortedOrder(
   });
   return idx;
 }
+
+export function moveCell(
+  row: number,
+  col: number,
+  rows: number,
+  cols: number,
+  key: string,
+  page: number,
+  ctrl: boolean,
+) {
+  if (!rows || !cols) return null;
+  switch (key) {
+    case 'ArrowUp':
+      row--;
+      break;
+    case 'ArrowDown':
+      row++;
+      break;
+    case 'ArrowLeft':
+      col--;
+      break;
+    case 'ArrowRight':
+      col++;
+      break;
+    case 'PageUp':
+      row -= page;
+      break;
+    case 'PageDown':
+      row += page;
+      break;
+    case 'Home':
+      col = 0;
+      if (ctrl) row = 0;
+      break;
+    case 'End':
+      col = cols - 1;
+      if (ctrl) row = rows - 1;
+      break;
+    default:
+      return null;
+  }
+  return { row: Math.max(0, Math.min(rows - 1, row)), col: Math.max(0, Math.min(cols - 1, col)) };
+}

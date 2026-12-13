@@ -595,8 +595,8 @@ describe('workbench downloads', () => {
   });
 
   it('keeps stored bindings in the POST body and pins the version actually executed', async () => {
-    const stored = { name: 'people', values: { person: 'private & value' } };
-    let current = '7';
+    const stored = { name: 'people', version: 7, values: { person: 'private & value' } };
+    let current = '8';
     const calls = stubFetch((url) => {
       const version = new URL(url, 'https://example.org').searchParams.get('version') ?? current;
       return native({
@@ -608,13 +608,22 @@ describe('workbench downloads', () => {
     const pending = api.queryWithReplay('ds@review', stored, { send: 1, execution: 'server' });
     stored.values.person = 'edited';
     const run = await pending;
-    current = '8';
+    expect(calls[0].url).toBe('/ds@review/queries/people?send=1&version=7');
+    current = '9';
     await run.replay!.download('text/csv');
     expect(calls[1].url).toBe('/ds@review/queries/people?at=commit%3A41&version=7');
     expect(calls[1].init.method).toBe('POST');
     expect(calls[1].init.body).toBe('person=private+%26+value');
     expect(calls[1].init.body).toBe(calls[0].init.body);
     expect(new Headers(calls[1].init.headers).get('Accept')).toBe('text/csv');
+    const ctl = new AbortController();
+    const off = await run.replay!.compareOff({ rows: 1, bytes: 1024 }, ctl.signal);
+    expect(off.meta.commit).toBe(41);
+    expect(calls[2].init.body).toBe(calls[0].init.body);
+    expect(calls[2].url).toBe(
+      '/ds@review/queries/people?at=commit%3A41&version=7&send=1&reasoning=false',
+    );
+    expect(calls[2].init.signal).toBe(ctl.signal);
     expect(JSON.stringify(run)).not.toContain('private');
   });
 

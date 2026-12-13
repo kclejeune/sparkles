@@ -181,7 +181,7 @@ test('the Asked list comes from the server history (A34)', async ({ page }) => {
   await openQuery(page, 'run');
   await ask(page, 'Who belongs to payments, for the history?');
   await expect(page.getByRole('group', { name: 'Answer feedback' })).toBeVisible();
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   const asked = page.getByRole('group', { name: 'Asked' });
   await expect(asked.getByRole('menuitem', { name: /for the history\?/ })).toBeVisible();
   await asked.getByRole('button', { name: 'Forget this question' }).first().click();

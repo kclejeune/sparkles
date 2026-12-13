@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Term } from './api';
-import { WELL_KNOWN } from './rdf';
-import { sortedOrder, sortKey } from './table';
+import { toSparql, WELL_KNOWN } from './rdf';
+import { moveCell, sortedOrder, sortKey } from './table';
 
 const int = (v: string): Term => ({
   type: 'literal',
@@ -51,4 +51,20 @@ describe('sortedOrder', () => {
       2, 0, 1,
     ]);
   });
+});
+
+it('moves by visible pages and clamps keyboard focus at table edges', () => {
+  expect(moveCell(2, 1, 10000, 4, 'PageDown', 20, false)).toEqual({ row: 22, col: 1 });
+  expect(moveCell(2, 1, 10000, 4, 'End', 20, true)).toEqual({ row: 9999, col: 3 });
+  expect(moveCell(2, 1, 10000, 4, 'Home', 20, false)).toEqual({ row: 2, col: 0 });
+  expect(moveCell(0, 0, 10000, 4, 'ArrowLeft', 20, false)).toEqual({ row: 0, col: 0 });
+  expect(moveCell(0, 0, 0, 4, 'ArrowRight', 20, false)).toBeNull();
+});
+
+it('keeps lexical, datatype, language and direction in RDF clipboard syntax', () => {
+  expect(toSparql(int('001'))).toBe('"001"^^<http://www.w3.org/2001/XMLSchema#integer>');
+  expect(toSparql({ type: 'literal', value: 'a\nb', 'xml:lang': 'ar', 'its:dir': 'rtl' })).toBe(
+    '"a\\nb"@ar--rtl',
+  );
+  expect(toSparql(iri('urn:a'))).toBe('<urn:a>');
 });

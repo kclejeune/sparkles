@@ -1,6 +1,7 @@
 // Typed client for the Sparkles HTTP API (see docs/API.md — the source of truth).
 // All paths are absolute from the server root; the UI itself lives under /ui/.
 
+import { boundedDownload, readPreview, RESULT_BYTES, type Preview } from './query-stream';
 import type { PollRetry } from './poll';
 import { parsePoints, type Projection } from './embedding';
 import { CSRF_HEADER, needsCsrf, type Level } from './auth';
@@ -466,6 +467,9 @@ export type SparklesResult = {
      */
     totalRows: number | null;
     sentRows: number;
+    /** The browser retained only complete rows up to its own limit. */
+    truncated?: 'rows' | 'bytes';
+    describeTruncated?: boolean;
     /** Present on a streamed answer: whether the server produced every row. */
     status?: 'complete' | 'stopped';
     timing: Timing;
@@ -1224,6 +1228,7 @@ export async function schema(
 // --- SPARQL -------------------------------------------------------------------
 
 export type QueryOptions = {
+  preview?: Preview;
   /** Repeated SPARQL protocol dataset selectors, in request order. */
   defaultGraphUris?: readonly string[];
   namedGraphUris?: readonly string[];
@@ -1315,13 +1320,18 @@ export async function query(
 
 export type QueryReplay = {
   commit: string;
-  download: (accept: string) => Promise<Blob>;
+  download: (
+    accept: string,
+    signal?: AbortSignal,
+    progress?: (bytes: number) => void,
+  ) => Promise<Blob>;
+  compareOff: (preview: Preview, signal: AbortSignal) => Promise<SparklesResult>;
 };
 
 /** Keep the actual POST body private to the run, outside the result, history and URLs. */
 export async function queryWithReplay(
   ds: string,
-  input: string | { name: string; values: Record<string, string> },
+  input: string | { name: string; version?: number; values: Record<string, string> },
   opts: QueryOptions = {},
 ): Promise<{ result: SparklesResult; replay?: QueryReplay }> {
   const stored = typeof input !== 'string';
@@ -1340,11 +1350,25 @@ export async function queryWithReplay(
       },
       maxBytes,
     );
-  const res = await post(params, SPARKLES_JSON, opts.signal, opts.maxResponseBytes);
+  const suffix =
+    stored && input.version != null
+      ? params + (params ? '&' : '?') + 'version=' + input.version
+      : params;
+  const res = await post(
+    suffix,
+    SPARKLES_JSON,
+    opts.signal,
+    opts.maxResponseBytes ?? opts.preview?.bytes,
+  );
   const body = (
-    opts.maxResponseBytes == null
-      ? await res.json()
-      : JSON.parse(await boundedText(res, opts.maxResponseBytes))
+    opts.preview
+      ? await readPreview(res, {
+          ...opts.preview,
+          bytes: Math.min(opts.preview.bytes, opts.maxResponseBytes ?? Infinity),
+        })
+      : opts.maxResponseBytes == null
+        ? await res.json()
+        : JSON.parse(await boundedText(res, opts.maxResponseBytes))
   ) as SparklesResult;
   const inferences = parseInferencesHeader(res.headers.get('Sparkles-Inferences'));
   if (inferences) body.inferences = inferences;
@@ -1360,6 +1384,8 @@ export async function queryWithReplay(
   const branch = res.headers.get('Sparkles-Branch-Id');
   const version = res.headers.get('Sparkles-Query-Version');
   const digest = res.headers.get('Sparkles-Query-Digest');
+  if (stored && input.version != null && version != null && String(input.version) !== version)
+    throw new Error('The saved query version changed. Reopen it before running again.');
   if (
     !commit ||
     !/^\d+$/.test(commit) ||
@@ -1376,8 +1402,8 @@ export async function queryWithReplay(
   pinned.delete('send');
   pinned.set('at', `commit:${commit}`);
   if (stored && version) pinned.set('version', version);
-  const download = async (accept: string) => {
-    const response = await post(`?${pinned}`, accept);
+  const replay = async (params: URLSearchParams, accept: string, signal?: AbortSignal) => {
+    const response = await post(`?${params}`, accept, signal, RESULT_BYTES);
     const headers = response.headers;
     if (
       headers.get('Sparkles-Commit') !== commit ||
@@ -1393,9 +1419,27 @@ export async function queryWithReplay(
         'The server did not confirm the original dataset, branch, commit, graph scope and query version.',
       );
     }
-    return response.blob();
+    return response;
   };
-  return { result, replay: { commit, download } };
+  const download: QueryReplay['download'] = async (accept, signal, progress) =>
+    boundedDownload(await replay(pinned, accept, signal), undefined, progress);
+  const compareOff: QueryReplay['compareOff'] = async (preview, signal) => {
+    const off = new URLSearchParams(pinned);
+    off.set('send', String(preview.rows));
+    off.set('reasoning', 'false');
+    off.delete('reasoningProfile');
+    const other = normalizeResult(
+      await readPreview(await replay(off, SPARKLES_JSON, signal), preview),
+    );
+    if (other.meta.commit != null && other.meta.commit !== Number(commit))
+      throw new Error('The comparison returned a different commit.');
+    if (other.meta.datasetId != null && other.meta.datasetId !== (branch ?? dataset))
+      throw new Error('The comparison returned a different dataset.');
+    other.meta.commit = Number(commit);
+    return other;
+  };
+  result.meta.commit ??= Number(commit);
+  return { result, replay: { commit, download, compareOff } };
 }
 
 /** Run a query with an arbitrary Accept header and return the raw response body. */
@@ -3311,17 +3355,22 @@ export type SparqlDiffOptions = {
 };
 
 /** Compare a SELECT query between two states on the server. */
-export function sparqlDiff(ds: string, opts: SparqlDiffOptions): Promise<SparqlDiff> {
+export async function sparqlDiff(ds: string, opts: SparqlDiffOptions): Promise<SparqlDiff> {
   const p = new URLSearchParams({ from: opts.from });
   if (opts.to) p.set('to', opts.to);
   if (opts.limit != null) p.set('limit', String(opts.limit));
   if (opts.reasoning != null) p.set('reasoning', String(opts.reasoning));
-  return json<SparqlDiff>(`/${enc(ds)}/sparql/diff?${p}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/sparql-query' },
-    body: opts.query,
-    signal: opts.signal,
-  });
+  const response = await request(
+    `/${enc(ds)}/sparql/diff?${p}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/json' },
+      body: opts.query,
+      signal: opts.signal,
+    },
+    RESULT_BYTES,
+  );
+  return JSON.parse(await boundedText(response, RESULT_BYTES)) as SparqlDiff;
 }
 
 /** One recorded change of `GET /{ds}/history`. */

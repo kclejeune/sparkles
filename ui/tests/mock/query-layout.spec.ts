@@ -30,13 +30,17 @@ for (const viewport of [VIEWPORTS.PHONE, VIEWPORTS.LARGE]) {
     await expect(editor(page)).toBeAttached({ timeout: 15_000 });
     await expectNoSidewaysScroll(page, 'Query before running');
 
-    const reasoning = page.getByRole('combobox', { name: 'Reasoning mode' });
+    const options = page.getByRole('button', { name: /^Options/ });
+    await options.click();
+    const reasoning = page.getByRole('combobox', { name: 'Reasoning', exact: true });
     await reasoning.selectOption('auto');
-    const profile = page.getByRole('combobox', { name: 'Query reasoning profile' });
+    const profile = page.getByRole('combobox', { name: 'Reasoning profile' });
     const explain = page.getByRole('button', { name: 'Explain', exact: true });
     const run = runQueryButton(page);
-    const examples = page.getByRole('button', { name: 'Examples', exact: true });
-    for (const control of [profile, explain, run, examples]) {
+    const examples = page.getByRole('button', { name: 'Library', exact: true });
+    await expect(profile).toBeInViewport();
+    await options.click();
+    for (const control of [explain, run, examples]) {
       await expect(control).toBeInViewport({ ratio: 1 });
     }
     await expectNoSidewaysScroll(page, 'Query with the reasoning profile visible');

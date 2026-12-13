@@ -2,6 +2,7 @@
 // the memory settings, the suggested examples of stored queries, and from Phase 2 asking
 // the server a question, the assistant settings and the history of asked questions.
 
+import { RESULT_BYTES } from './query-stream';
 import { json, normalizeResult, request, type SparklesResult } from './api';
 
 const enc = encodeURIComponent;
@@ -511,7 +512,17 @@ export async function askStream(
       }
       if (event === 'result') {
         const r = parsed as AskResult;
-        if (r.results) r.results = normalizeResult(r.results);
+        if (r.results) {
+          const { rows, triples, quads } = r.results;
+          if (
+            body.maxRows != null &&
+            (rows?.length ?? 0) + (triples?.length ?? 0) + (quads?.length ?? 0) > body.maxRows
+          )
+            throw new Error(
+              'The answer exceeds the requested row limit. Narrow the question and try again.',
+            );
+          r.results = normalizeResult(r.results);
+        }
       }
       on({ event, data: parsed } as AskEvent);
     }
@@ -522,12 +533,23 @@ export async function askStream(
     return;
   }
   const dec = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    deliver(dec.decode(value, { stream: true }));
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > RESULT_BYTES)
+        throw new Error(
+          'The answer exceeds the preview byte limit. Narrow the question and try again.',
+        );
+      deliver(dec.decode(value, { stream: true }));
+    }
+    deliver(dec.decode() + '\n\n');
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  deliver(dec.decode() + '\n\n');
 }
 
 /** One entry of the caller's server-side history. */

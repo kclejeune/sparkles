@@ -248,7 +248,8 @@ for (const action of ['button', 'shortcut', 'shortcut after interrupting a read'
     }
     const explain = await holdRequest(page, /\/org\/explain(\?|$)/);
     await page.getByRole('button', { name: 'Explain', exact: true }).click();
-    await explain.pending;
+    const heldExplain = await explain.pending;
+    const cancelled = page.waitForEvent('requestfailed', (r) => r === heldExplain.request());
     if (interrupted) {
       await interrupted.abort();
       await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeHidden();
@@ -266,7 +267,8 @@ for (const action of ['button', 'shortcut', 'shortcut after interrupting a read'
     await editor(page).press('ControlOrMeta+Enter');
     await query.release();
     await expect(table).toHaveAttribute('aria-selected', 'true');
-    await explain.release();
+    await heldExplain.fallback();
+    await cancelled;
     await expect(table).toHaveAttribute('aria-selected', 'true');
     expect(runs).toEqual([
       ...(interrupted ? [`/org/sparql ${read}`] : []),

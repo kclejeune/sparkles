@@ -11,7 +11,7 @@ test('save a query with a parameter and open it again', async ({ page }) => {
   await page.locator('.cm-content').click();
   await selectAll(page);
   await page.keyboard.insertText('SELECT ?s WHERE { ?s ?p ?o FILTER(?o = ?wanted) } LIMIT 10');
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await page.getByRole('menuitem', { name: /Save this query/ }).click();
   const dialog = page.getByRole('dialog');
   await dialog.getByRole('textbox').first().fill('by-value');
@@ -25,7 +25,7 @@ test('save a query with a parameter and open it again', async ({ page }) => {
 
   // a fresh tab opens it from the menu
   await page.getByRole('button', { name: 'New query tab' }).click();
-  await page.getByRole('button', { name: 'Saved' }).click();
+  await page.getByRole('button', { name: 'Library' }).click();
   await page.getByRole('menuitem', { name: /by-value/ }).click();
   await expect(page.getByLabel('Saved query parameters')).toContainText('by-value');
   await expect(page.locator('.cm-content')).toContainText('?wanted');

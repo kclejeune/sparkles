@@ -53,9 +53,7 @@ test('the query page, each result view and its menus', async ({ page }, info) =>
     await expectNoSidewaysScroll(page, `the query page's ${view.source} view`);
   }
   await open(page, /^Explain\b/);
-  await open(page, 'Examples');
-  await page.getByRole('button', { name: 'Examples' }).click();
-  await open(page, 'Saved');
+  await open(page, 'Library');
   await page.getByRole('menuitem', { name: /Save this query/ }).click();
   await expectNoSidewaysScroll(page, 'the save dialog');
   await page.keyboard.press('Escape');
