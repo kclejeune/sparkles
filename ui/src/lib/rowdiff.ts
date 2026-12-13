@@ -2,7 +2,14 @@
 // §4.2). Two results are compared as bags of rows, as C18 §6.7.5 compares them: a row is
 // its terms in column order, and a row that occurs twice on one side and once on the other
 // is one added or removed row.
-import { resultLength, type SparklesResult, type SparqlDiff, type Term } from './api';
+import {
+  resultLength,
+  type QueryReasoningConfig,
+  type QueryTimeProfile,
+  type SparklesResult,
+  type SparqlDiff,
+  type Term,
+} from './api';
 import { termKey } from './rdf';
 import { graphRows } from './query-result';
 
@@ -14,6 +21,17 @@ export type Mark = 'added' | 'removed' | 'kept';
 
 /** The most rows per side that the browser compares; beyond it only counts are shown. */
 export const ROW_DIFF_LIMIT = 10_000;
+
+/** The diff endpoint takes a boolean only. Either read can have derived facts
+ * under the dataset default even when no mode was sent. */
+export function supportsServerDiff(
+  mode: QueryReasoningConfig['default'],
+  profile: QueryTimeProfile | undefined,
+  left: Pick<SparklesResult, 'derivation'>,
+  right: Pick<SparklesResult, 'derivation'>,
+): boolean {
+  return mode !== 'demand' && mode !== 'auto' && !profile && !left.derivation && !right.derivation;
+}
 
 const UNBOUND = '\u0001';
 const SEP = '\u0000';

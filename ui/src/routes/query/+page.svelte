@@ -21,6 +21,7 @@
     isTooLarge,
     serverRows,
     serverSummary,
+    supportsServerDiff,
     ROW_DIFF_LIMIT,
     rowAnnouncement,
     type ChangeFilter,
@@ -169,6 +170,8 @@
     base?: api.SparklesResult;
     /** Each completed pair owns its server comparison, even while another read is pending. */
     baseFrom?: { ds: string; at: string; against?: string; serverDiff?: ServerDiffState };
+    /** Whether the diff endpoint can repeat both reads' reasoning settings. */
+    diffReasoningSupported?: boolean;
     /** Explain can use a different target and settings from the rows that stay in this tab. */
     explain?: api.ExplainResult &
       Pick<api.QueryOptions, 'reasoning' | 'reasoningProfile'> & {
@@ -458,10 +461,8 @@
   // Load dataset query-time reasoning configuration (including OWL 2 QL profile compatibility).
   $effect(() => {
     const t = target;
-    if (!t) {
-      queryReasoningConfig = null;
-      return;
-    }
+    queryReasoningConfig = null;
+    if (!t) return;
     const ctl = new AbortController();
     void api
       .queryReasoningStatus(t, ctl.signal)
@@ -721,7 +722,18 @@
       untrack(() => {
         const restored = readDrafts(next);
         const sameDataset = scopeKey === draftKey(ds, lastBranch);
-        if (!sameDataset) {
+        if (sameDataset) {
+          // Reloading drafts replaces the tab objects. Retire their pending reads
+          // before a restored tab can reuse an id, keeping the last completed rows.
+          for (const { id } of tabs) {
+            const pending = outcomes[id];
+            if (!pending?.pendingRead) continue;
+            claim(id);
+            pending.controller?.abort();
+            if (lastShown[id]) outcomes[id] = lastShown[id];
+            else delete outcomes[id];
+          }
+        } else {
           for (const id of Object.keys(outcomes)) {
             claim(id);
             outcomes[id]?.controller?.abort();
@@ -1921,6 +1933,7 @@
     const draft = captureDraft();
     const reasoning = reasoningFor(dsName);
     const reasoningProfile = profileFor(reasoning);
+    const effectiveMode = reasoning ?? queryReasoningConfig?.default;
     const runLimit = limit;
     const answer = tab.ask;
     const edited = answer && draft.text !== answer.original;
@@ -1999,7 +2012,9 @@
     // A newer handle can still be formatting or loading prefixes. Until it dispatches,
     // the old read owns this tab, but must neither publish rows nor move the new handle.
     function canFinish() {
-      if (!owns() || !tabs.includes(tab)) return false;
+      // A dispatched update still owns its receipt across a branch switch.
+      // Closing a tab or changing datasets revokes ownership through claim().
+      if (!owns()) return false;
       const selected = draft.context;
       if (
         k !== 'UPDATE' &&
@@ -2133,6 +2148,12 @@
           ...(base && base.queryType === result.queryType
             ? {
                 base,
+                diffReasoningSupported: supportsServerDiff(
+                  effectiveMode,
+                  reasoningProfile,
+                  base,
+                  result,
+                ),
                 baseFrom: against
                   ? { ds: onBranch(dsName, against), at: '', against }
                   : {
@@ -2526,11 +2547,17 @@
   }
   let selectionEdit = $state<{ tab: string; text: string }>();
 
-  function openIri(iri: string) {
-    const dsName = outcome?.ds ?? ds ?? '';
-    const params = new URLSearchParams({ ds: dsName, iri });
-    const br = outcome ? outcome.branch : branch;
-    const at = outcome?.result ? (resultState(outcome.result) ?? outcome.at) : patternAt;
+  function openIri(iri: string, mark?: Mark) {
+    const o = outcome;
+    const params = new URLSearchParams({ ds: o?.ds ?? ds ?? '', iri });
+    const earlier = mark === 'removed' && o?.baseFrom;
+    const br = earlier ? (earlier.against ?? o.branch) : o ? o.branch : branch;
+    const at =
+      earlier && o.base
+        ? (resultState(o.base) ?? earlier.at)
+        : o?.result
+          ? (resultState(o.result) ?? o.at)
+          : patternAt;
     if (br) params.set('branch', br);
     if (at) params.set('at', at);
     goto(`${resolve('/explore')}?${params}`);
@@ -2671,7 +2698,8 @@
     const o = outcome;
     if (
       !needsServer ||
-      o?.status !== 'done' ||
+      !o?.diffReasoningSupported ||
+      o.status !== 'done' ||
       o.view === 'explain' ||
       !o.query ||
       !o.result ||
@@ -4469,7 +4497,16 @@
                 is shown.</span
               >
             {/if}
-            {#if needsServer}{@render serverCompare()}{/if}
+            {#if needsServer}
+              {#if outcome.diffReasoningSupported}
+                {@render serverCompare()}
+              {:else}
+                <span
+                  >Server comparison cannot reproduce the reasoning settings for these results.
+                  Narrow the query or rerun with reasoning Off or Materialized.</span
+                >
+              {/if}
+            {/if}
           {:else}
             {#if outcome.view !== 'table'}
               <span

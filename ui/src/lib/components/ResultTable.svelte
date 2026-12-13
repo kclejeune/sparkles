@@ -40,7 +40,7 @@
     rows: (Term | null)[][];
     graphColumn?: boolean;
     prefixes: PrefixMap;
-    onopen?: (iri: string) => void;
+    onopen?: (iri: string, mark?: Mark) => void;
     /** Rows a summary cites (0-based), marked in the number column. */
     cited?: ReadonlySet<number>;
     /** A row to scroll to and highlight (0-based). */
@@ -193,7 +193,8 @@
   const cellId = (r: number, c: number) => `${id}-cell-${r}-${c}`;
   async function navigate(e: KeyboardEvent) {
     if (e.target !== scroller || !scroller || !rows.length || !vars.length) return;
-    const term = rows[order[cursor.row]]?.[cursor.col];
+    const ri = order[cursor.row];
+    const term = rows[ri]?.[cursor.col];
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
       if (window.getSelection()?.toString()) return;
       e.preventDefault();
@@ -202,7 +203,7 @@
     }
     if (e.key === 'Enter' && term?.type === 'uri') {
       e.preventDefault();
-      onopen?.(term.value);
+      onopen?.(term.value, marks?.[ri]);
       return;
     }
     const next = moveCell(
@@ -368,7 +369,7 @@
                     {labels}
                     {term}
                     {prefixes}
-                    {onopen}
+                    onopen={onopen ? (iri) => onopen?.(iri, marks?.[ri]) : undefined}
                   />{/if}
               </span>
               {#if term}

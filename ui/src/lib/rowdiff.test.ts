@@ -11,6 +11,7 @@ import {
   rowKey,
   serverRows,
   serverSummary,
+  supportsServerDiff,
 } from './rowdiff';
 
 const u = (v: string): Term => ({ type: 'uri', value: v });
@@ -188,4 +189,16 @@ describe('compareResults', () => {
   it('says nothing about a table against a graph', () => {
     expect(compareResults({ rows: [a], meta: meta(1) }, { triples: [], meta: meta(0) })).toBeNull();
   });
+});
+
+it('only offers server diffs for reasoning policies the endpoint can repeat', () => {
+  for (const mode of [false, true, 'off', 'materialized', undefined] as const)
+    expect(supportsServerDiff(mode, undefined, {}, {})).toBe(true);
+  for (const mode of ['demand', 'auto'] as const) {
+    const derived = { derivation: { mode, derived: 1, tables: 1, cached: 0 } };
+    expect(supportsServerDiff(mode, undefined, {}, {})).toBe(false);
+    expect(supportsServerDiff(undefined, undefined, derived, {})).toBe(false);
+    expect(supportsServerDiff(undefined, undefined, {}, derived)).toBe(false);
+  }
+  expect(supportsServerDiff(undefined, 'rdfs', {}, {})).toBe(false);
 });

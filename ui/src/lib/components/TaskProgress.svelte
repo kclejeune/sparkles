@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { cancelTask, followTask, isActive } from '$lib/backups';
@@ -19,15 +20,24 @@
   const t = $derived(current ?? task);
   const pct = $derived(t.progress != null ? Math.round(t.progress * 100) : null);
 
+  // The initial response can already be terminal. A parent can also write
+  // the finished task back into this prop after polling completes.
+  let finishedId: string | undefined;
+  function finish(task: api.Task) {
+    if (finishedId === task.id) return;
+    finishedId = task.id;
+    untrack(() => onfinish?.(task));
+  }
+
   let retry = $state(0);
   $effect(() => {
     void retry;
-    if (!isActive(task)) return;
+    if (!isActive(task)) return finish(task);
     error = null;
     const ctl = new AbortController();
     followTask(task.id, (x) => (current = x), { signal: ctl.signal }).then(
       (x) => {
-        if (!ctl.signal.aborted) onfinish?.(x);
+        if (!ctl.signal.aborted) finish(x);
       },
       (e) => {
         if (!ctl.signal.aborted && !(e instanceof DOMException && e.name === 'AbortError'))

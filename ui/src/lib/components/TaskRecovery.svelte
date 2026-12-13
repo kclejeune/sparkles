@@ -26,6 +26,8 @@
     <TaskProgress
       task={job.task}
       onfinish={(t) => {
+        // The original dialog already reported tasks dismissed after completion.
+        if (!isActive(job.task)) return;
         job.task = t;
         onfinish?.(t);
       }}

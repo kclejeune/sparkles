@@ -290,3 +290,47 @@ test('a dismissed GC dry run keeps its report on the repository page', async ({ 
   await operation.getByRole('button', { name: 'Dismiss outcome' }).click();
   await expect(operation).toBeHidden();
 });
+
+test('a GC dry run already complete at submission enables deletion without polling', async ({
+  page,
+}) => {
+  let polls = 0;
+  await page.route('**/$/tasks/fast-gc', (route) => {
+    polls++;
+    return route.abort();
+  });
+  await page.route('**/$/repositories/local/gc', (route) =>
+    route.fulfill({
+      status: 202,
+      json: {
+        id: 'fast-gc',
+        kind: 'backup-gc',
+        state: 'done',
+        dataset: '',
+        target: 'local',
+        detail: {
+          dryRun: true,
+          deleted: 3,
+          deletedBytes: 123,
+          keptYoung: 1,
+          storedBytesAfter: 64,
+          manifests: 1,
+          referencedBlobs: 2,
+          listedBlobs: 6,
+          millis: 1,
+          lockWaitMillis: 0,
+        },
+      },
+    }),
+  );
+  await page.goto('/ui/admin/backups?tab=repositories');
+  await page
+    .getByRole('article', { name: 'local' })
+    .getByRole('button', { name: 'Run GC' })
+    .click();
+  const dialog = page.getByRole('dialog', { name: 'Garbage collection: local' });
+  await dialog.getByRole('button', { name: 'Dry run' }).click();
+  await expect(dialog.getByRole('button', { name: /Delete 3 blobs/ })).toBeEnabled();
+  await expect(dialog.getByText('Would delete')).toHaveCount(1);
+  expect(polls).toBe(0);
+});

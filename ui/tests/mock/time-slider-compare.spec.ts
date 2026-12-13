@@ -426,3 +426,82 @@ test('a history link without a branch reads main after one that named a branch',
   await expect(grid(page)).toContainText('/base');
   expect(reads.at(-1)).toBe('/forked/sparql');
 });
+
+test('switching branches cancels a pending read and leaves both drafts runnable', async ({
+  page,
+}) => {
+  const query = `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } ORDER BY ?o`;
+  await prepare(page, 'forked', query);
+  await page.goto('/ui/query');
+  const options = page.getByRole('button', { name: /^Options\b/ });
+  const branch = page.getByRole('combobox', { name: 'Branch', exact: true });
+  const held = await holdNext(page, /\/forked\/sparql\?.*send=/);
+  await run(page);
+  const read = await held.pending;
+  const cancelled = page.waitForEvent('requestfailed', (r) => r === read.request());
+  await options.click();
+  await branch.selectOption('dev');
+  const runButton = page.getByRole('button', { name: /^Run\b/ });
+  await expect(runButton).toBeEnabled();
+  await read.fallback();
+  await cancelled;
+  await branch.selectOption('');
+  await options.click();
+  await expect(runButton).toBeEnabled();
+  await runButton.click();
+  await expect(grid(page)).toContainText('/m');
+});
+
+test('a capped Demand comparison cannot fall back to a different reasoning policy', async ({
+  page,
+}) => {
+  await prepare(page, 'bulk', `${PREFIXES}\nSELECT ?s ?v WHERE { ?s ex:v ?v } ORDER BY ?v`, 1_000);
+  await page.goto('/ui/query');
+  const options = page.getByRole('button', { name: /^Options\b/ });
+  const mode = page.getByRole('combobox', { name: 'Reasoning', exact: true });
+  await options.click();
+  await mode.selectOption('demand');
+  await page.getByRole('combobox', { name: 'Reasoning profile' }).selectOption('rdfs');
+  await run(page);
+  await expect(grid(page)).toBeVisible();
+  await page.getByRole('button', { name: 'History', exact: true }).click();
+  await expect(right(page)).toHaveAttribute('aria-valuemax', '2');
+  await right(page).press('c');
+  await expect(page.getByText('The results were truncated')).toBeVisible();
+  await options.click();
+  await mode.selectOption('false');
+  await expect(page.getByText(/Server comparison cannot reproduce/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Compare on the server' })).toHaveCount(0);
+});
+
+test('keyboard inspection of a removed row uses the other branch at its read commit', async ({
+  page,
+}) => {
+  await prepare(page, 'forked', `${PREFIXES}\nSELECT ?o WHERE { ex:root ex:link ?o } ORDER BY ?o`);
+  await page.goto('/ui/query?ds=forked&against=dev');
+  await expect(grid(page).getByRole('gridcell', { name: 'removed' })).toBeVisible();
+  await grid(page).press('Control+End');
+  await grid(page).press('Enter');
+  await expect(page).toHaveURL(
+    (url) =>
+      url.pathname.endsWith('/explore') &&
+      url.searchParams.get('iri') === 'http://example.org/d' &&
+      url.searchParams.get('branch') === 'dev' &&
+      url.searchParams.get('at') === 'commit:2',
+  );
+});
+
+test('clicking a removed IRI uses the earlier commit', async ({ page }) => {
+  await prepare(page, 'geochrono', `${PREFIXES}\nSELECT ?g WHERE { ?g geo:asWKT ?w }`);
+  await page.goto('/ui/query?ds=geochrono&from=commit:1&at=commit:2');
+  const removed = grid(page).getByRole('row').filter({ hasText: '/gc' });
+  await expect(removed.getByRole('gridcell', { name: 'removed' })).toBeVisible();
+  await removed.getByRole('button', { name: /\/gc/ }).click();
+  await expect(page).toHaveURL(
+    (url) =>
+      url.pathname.endsWith('/explore') &&
+      url.searchParams.get('iri') === 'http://example.org/gc' &&
+      !url.searchParams.has('branch') &&
+      url.searchParams.get('at') === 'commit:1',
+  );
+});
