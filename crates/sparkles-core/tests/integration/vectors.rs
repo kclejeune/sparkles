@@ -343,7 +343,7 @@ fn vector_rejoin_admits_sparse_hits_in_both_directions() {
         assert_eq!(
             query(s.snapshot(), &q, &opts)
                 .unwrap()
-                .application_rows()
+                .test_application_rows()
                 .len(),
             5
         );
@@ -389,7 +389,7 @@ fn vector_rejoin_charges_every_vector_of_one_subject() {
     assert_eq!(
         query(s.snapshot(), &q, &opts(129))
             .unwrap()
-            .application_rows()
+            .test_application_rows()
             .len(),
         129
     );
