@@ -336,3 +336,55 @@ fn admitted_parse_can_refuse_the_first_facet_copy_before_memoization() {
     assert!(refused.get());
     assert!(result.is_none());
 }
+
+#[test]
+fn functional_terminology_uses_only_reachable_evidence() {
+    for (extra, value, full_data, schema_data) in [
+        ("", ":o", false, false),
+        ("", "1", true, false),
+        (":p rdfs:range xsd:string .", "1", true, true),
+        (":p a owl:DatatypeProperty .", "1", true, true),
+    ] {
+        let schema = format!(
+            ":p a owl:NamedIndividual, owl:FunctionalProperty .
+                              :s a owl:Class, owl:NamedIndividual . {extra}"
+        );
+        let assertion = ttl(&format!(":s :p {value} .")).pop().unwrap();
+        let mut triples = ttl(&schema);
+        triples.push(assertion.clone());
+        let streamed = lenient(&schema).map_assertion(&assertion);
+        for _ in 0..2 {
+            let full = read::read_graph(triples.clone(), ReadOptions::default());
+            let scoped = read::read_graph_scoped(
+                triples.clone(),
+                ReadOptions::default(),
+                read::Scope::Terminology,
+            );
+            for (o, data) in [(&full, full_data), (&scoped, schema_data)] {
+                assert_eq!(o.error_count, 0);
+                assert_eq!(o.typing.is(&ex("p"), EntityKind::DataProperty), data);
+                assert_eq!(o.typing.is(&ex("p"), EntityKind::ObjectProperty), !data);
+                assert!(o.axiom_set().any(|a| match a.kind {
+                    AxiomKind::FunctionalDataProperty(_) => data,
+                    AxiomKind::FunctionalObjectProperty(_) => !data,
+                    _ => false,
+                }));
+            }
+            assert!(full.unmapped.is_empty());
+            assert!(
+                !scoped
+                    .axiom_set()
+                    .any(|a| a.kind.axiom_type().is_assertion())
+            );
+            if schema_data == full_data {
+                assert!(full.contains(streamed.as_ref().unwrap()));
+            } else {
+                assert!(streamed.is_none());
+            }
+            triples.reverse();
+        }
+    }
+    let conflict = terminology(":p a owl:AnnotationProperty, owl:FunctionalProperty .");
+    assert_eq!(conflict.error_count, 1);
+    assert!(conflict.diagnostics.iter().any(|d| d.code == "unmapped"));
+}

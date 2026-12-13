@@ -502,3 +502,763 @@ fn single_axiom_read_polls_completion_admission() {
     );
     assert_eq!(zero_polls.get(), 2);
 }
+
+fn property_chain(n: usize) -> Vec<Triple> {
+    let mut body = String::from(":p0 a owl:ObjectProperty .\n");
+    for i in 1..=n {
+        body.push_str(&format!(":p{i} rdfs:subPropertyOf :p{} .\n", i - 1));
+    }
+    parse_ttl(&body)
+}
+
+#[test]
+fn lenient_property_chain_converges_in_both_orders() {
+    let mut triples = property_chain(100);
+    let forward = read_graph(triples.clone(), ReadOptions::default());
+    triples.reverse();
+    let reverse = read_graph(triples.clone(), ReadOptions::default());
+    assert_eq!(reverse.typing.inferred.len(), 100);
+    assert_eq!(reverse.typing.inferred, forward.typing.inferred);
+    assert_eq!(reverse.axioms.len(), forward.axioms.len());
+    assert!(
+        reverse
+            .axioms
+            .keys()
+            .all(|ax| forward.axioms.contains_key(ax))
+    );
+    assert!(reverse.unmapped.is_empty());
+    let strict = read_graph(
+        triples,
+        ReadOptions {
+            mode: Mode::Strict,
+            ..Default::default()
+        },
+    );
+    assert!(strict.typing.inferred.is_empty());
+}
+
+#[test]
+fn lenient_predicate_evidence_reaches_cycles_and_conflicts_are_stable() {
+    let mut triples = parse_ttl(
+        "
+        :a :p 1 . :p rdfs:subPropertyOf :q . :q owl:equivalentProperty :r .
+        :r rdfs:subPropertyOf :p .
+        :x a owl:ObjectProperty . :y a owl:DatatypeProperty .
+        :c rdfs:subPropertyOf :x, :y .
+    ",
+    );
+    for _ in 0..2 {
+        let result = read_graph(triples.clone(), ReadOptions::default());
+        assert!(
+            result
+                .typing
+                .is("http://example.org/c", EntityKind::ObjectProperty)
+        );
+        assert!(
+            result
+                .typing
+                .is("http://example.org/r", EntityKind::DataProperty)
+        );
+        triples.reverse();
+    }
+}
+
+#[test]
+fn lenient_inference_admits_and_polls_linear_chain_work() {
+    let mut triples = property_chain(512);
+    triples.reverse();
+    let graphs = vec![0; triples.len()];
+    let calls = Cell::new(0);
+    let bytes = Cell::new(0);
+    let result = read_admitted(
+        triples.clone(),
+        graphs.clone(),
+        &[0],
+        ReadOptions::default(),
+        &|n| {
+            calls.set(calls.get() + 1);
+            bytes.set(bytes.get() + n);
+            true
+        },
+    )
+    .unwrap();
+    assert_eq!(result.typing.inferred.len(), 512);
+    assert!(calls.get() < 32 * triples.len(), "{}", calls.get());
+    assert!(bytes.get() < 8192 * triples.len(), "{}", bytes.get());
+    let flat = triples
+        .iter()
+        .map(|t| 1024 + 8 * super::triple_payload(t))
+        .sum::<usize>();
+    let used = Cell::new(0);
+    assert!(
+        read_admitted(
+            triples.clone(),
+            graphs.clone(),
+            &[0],
+            ReadOptions::default(),
+            &|n| {
+                used.set(used.get() + n);
+                used.get() <= flat
+            }
+        )
+        .is_none()
+    );
+    let polls = Cell::new(0);
+    assert!(
+        read_admitted(triples, graphs, &[0], ReadOptions::default(), &|n| {
+            if n == 0 {
+                polls.set(polls.get() + 1);
+            }
+            polls.get() < 100
+        })
+        .is_none()
+    );
+    assert_eq!(polls.get(), 100);
+}
+
+#[test]
+fn undeclared_samples_keep_input_order_and_count_repeated_positions_once() {
+    for n in 7..=9 {
+        let mut triples = parse_ttl(":z :z :z . :a :a :a .");
+        let pair = triples.clone();
+        for _ in 1..n {
+            triples.extend(pair.clone());
+        }
+        let graphs = (0..n).flat_map(|i| [i, i]).collect();
+        let o = read(triples, graphs, &[0], ReadOptions::default());
+        let warnings: Vec<_> = o
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "undeclared")
+            .collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].message.contains("/a>"));
+        for (warning, offset) in warnings.iter().zip([1, 0]) {
+            assert_eq!(
+                warning.triples,
+                (0..n.min(8) as usize)
+                    .map(|i| 2 * i + offset)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn terminology_inference_does_not_follow_assertion_evidence() {
+    let mut triples = property_chain(20);
+    triples.extend(parse_ttl(":a :x 1 . :x rdfs:subPropertyOf :y ."));
+    triples.reverse();
+    let o = super::read_graph_scoped(triples, ReadOptions::default(), super::Scope::Terminology);
+    assert!(
+        o.typing
+            .is("http://example.org/p20", EntityKind::ObjectProperty)
+    );
+    assert!(o.typing.kinds("http://example.org/y").is_empty());
+}
+
+#[test]
+fn functional_properties_use_literal_evidence_before_object_fallback() {
+    let mut triples = parse_ttl(
+        "
+        :child rdfs:subPropertyOf :p .
+        :p a owl:FunctionalProperty . :a :p 1 .
+        :q a owl:FunctionalProperty . :other rdfs:subPropertyOf :q .
+        :D owl:equivalentClass :E . :E owl:equivalentClass xsd:string .
+    ",
+    );
+    for _ in 0..2 {
+        let o = read_graph(triples.clone(), ReadOptions::default());
+        assert!(
+            o.typing
+                .is("http://example.org/child", EntityKind::DataProperty)
+        );
+        assert!(
+            o.typing
+                .is("http://example.org/other", EntityKind::ObjectProperty)
+        );
+        assert!(o.typing.is("http://example.org/D", EntityKind::Datatype));
+        triples.reverse();
+    }
+}
+
+#[test]
+fn class_and_property_roles_survive_later_inference_waves() {
+    let mut triples = parse_ttl(
+        ":p a rdfs:Class . :p rdfs:subPropertyOf :q .
+         :q rdfs:subPropertyOf :r . :r a owl:ObjectProperty .",
+    );
+    for _ in 0..2 {
+        let o = read_graph(triples.clone(), ReadOptions::default());
+        let p = o.typing.kinds("http://example.org/p");
+        assert!(p.has(EntityKind::Class) && p.has(EntityKind::ObjectProperty));
+        assert_eq!(
+            o.axiom_set()
+                .filter(|ax| matches!(ax.kind, AxiomKind::SubObjectPropertyOf(..)))
+                .count(),
+            2
+        );
+        assert!(o.unmapped.is_empty());
+        triples.reverse();
+    }
+}
+
+#[test]
+fn predicate_evidence_fills_only_a_missing_property_role() {
+    let schema = parse_ttl(":p a rdfs:Class .");
+    let terminology = read_graph(schema.clone(), ReadOptions::default());
+    for (body, role) in [
+        (":s :p 1 .", EntityKind::DataProperty),
+        (":s :p :o .", EntityKind::ObjectProperty),
+    ] {
+        let assertion = parse_ttl(body).pop().unwrap();
+        let mapped = terminology.map_assertion(&assertion).unwrap();
+        let mut triples = schema.clone();
+        triples.push(assertion);
+        for _ in 0..2 {
+            let o = read_graph(triples.clone(), ReadOptions::default());
+            let p = o.typing.kinds("http://example.org/p");
+            assert!(p.has(EntityKind::Class) && p.has(role));
+            assert!(o.contains(&mapped));
+            assert!(o.unmapped.is_empty());
+            triples.reverse();
+        }
+    }
+    let reserved = parse_ttl(":s owl:Thing :o .").pop().unwrap();
+    assert!(terminology.map_assertion(&reserved).is_none());
+    let assertion = parse_ttl(":s :p 1 .").pop().unwrap();
+    for (declaration, mode) in [
+        (":p a owl:Class, owl:ObjectProperty .", Mode::Lenient),
+        (":p a owl:Class .", Mode::Strict),
+    ] {
+        let mut triples = parse_ttl(declaration);
+        triples.push(assertion.clone());
+        let o = read_graph(
+            triples,
+            ReadOptions {
+                mode,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !o.typing
+                .is("http://example.org/p", EntityKind::DataProperty)
+        );
+        assert!(o.map_assertion(&assertion).is_none());
+        assert_eq!(o.unmapped.len(), 1);
+    }
+}
+
+#[test]
+fn declared_individuals_warn_once_for_each_repaired_name() {
+    let mut triples = parse_ttl(
+        ":z a owl:NamedIndividual, owl:FunctionalProperty .
+         :a a owl:NamedIndividual, rdfs:Class .
+         :p a owl:NamedIndividual, owl:ObjectProperty, owl:FunctionalProperty .",
+    );
+    for _ in 0..2 {
+        let o = read_graph(triples.clone(), ReadOptions::default());
+        assert!(o.unmapped.is_empty());
+        assert_eq!(o.diagnostics.len(), 2, "{:?}", o.diagnostics);
+        for (warning, name, kind) in [
+            (&o.diagnostics[0], "a", "Class"),
+            (&o.diagnostics[1], "z", "ObjectProperty"),
+        ] {
+            let iri = format!("http://example.org/{name}");
+            assert_eq!(warning.code, "undeclared");
+            assert!(warning.message.contains(&iri) && warning.message.contains(kind));
+            let subject = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked(iri));
+            let samples: Vec<_> = triples
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.subject == subject)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(warning.triples, samples);
+        }
+        let limited = read_graph(
+            triples.clone(),
+            ReadOptions {
+                max_diagnostics: 1,
+                ..Default::default()
+            },
+        );
+        assert_eq!(limited.diagnostics, o.diagnostics[..1]);
+        assert_eq!(limited.diagnostics_dropped, 1);
+        triples.reverse();
+    }
+}
+
+mod characteristics {
+    use super::*;
+    use crate::Ontology;
+    use AxiomType::*;
+    use EntityKind::{AnnotationProperty, DataProperty, ObjectProperty};
+    use Mode::{Lenient, Strict};
+
+    fn check_repairs(o: &Ontology, body: &str) {
+        let repairs: Vec<_> = o
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "undeclared")
+            .collect();
+        assert_eq!(repairs.len(), o.typing.inferred.len(), "{body}");
+        for (iri, kinds) in &o.typing.inferred {
+            let warning = repairs
+                .iter()
+                .find(|d| d.message.contains(&format!("<{iri}>")))
+                .unwrap();
+            for k in kinds.kinds() {
+                assert!(warning.message.contains(k.name()), "{body}");
+            }
+            let samples: Vec<_> = o
+                .triples
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    matches!(&t.subject, NamedOrBlankNode::NamedNode(n) if n.as_str() == iri)
+                        || t.predicate.as_str() == iri
+                        || matches!(&t.object, Term::NamedNode(n) if n.as_str() == iri)
+                })
+                .map(|(i, _)| i)
+                .take(8)
+                .collect();
+            assert_eq!(warning.triples, samples, "{body}");
+        }
+    }
+
+    // Compare the exact logical inventory and leftover triples in both orders.
+    // The repair ordinals belong to the input order of each individual read.
+    fn check(
+        body: &str,
+        mode: Mode,
+        roles: &[(&str, EntityKind)],
+        axioms: &[AxiomType],
+        leftover: &str,
+    ) -> Ontology {
+        let triples = parse_ttl(body);
+        let missing = parse_ttl(leftover);
+        let mut want = axioms.to_vec();
+        want.sort_unstable();
+        let read = |ts| {
+            let o = read_graph(
+                ts,
+                ReadOptions {
+                    mode,
+                    ..Default::default()
+                },
+            );
+            for &(name, role) in roles {
+                let kinds = o.typing.kinds(&format!("http://example.org/{name}"));
+                for k in [ObjectProperty, DataProperty, AnnotationProperty] {
+                    assert_eq!(kinds.has(k), k == role, "{name} {k:?} in {body}");
+                }
+            }
+            let mut actual: Vec<_> = o
+                .axiom_set()
+                .map(|ax| ax.kind.axiom_type())
+                .filter(|&ty| ty != Declaration)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, want, "{body}");
+            assert_eq!(o.unmapped.len(), missing.len(), "{body} {:?}", o.unmapped);
+            for &i in &o.unmapped {
+                assert!(missing.contains(&o.triples[i]), "{body} {:?}", o.triples[i]);
+            }
+            assert_eq!(
+                o.error_count,
+                if mode == Strict { missing.len() } else { 0 },
+                "{body}"
+            );
+            check_repairs(&o, body);
+            o
+        };
+        let mut reversed = triples.clone();
+        reversed.reverse();
+        let o = read(triples);
+        let reverse = read(reversed);
+        assert_eq!(o.typing.inferred, reverse.typing.inferred, "{body}");
+        assert!(o.axiom_set().eq(reverse.axiom_set()), "{body}");
+        o
+    }
+
+    #[test]
+    fn functional_uses_ignore_annotation_like_subjects() {
+        for declaration in [
+            "",
+            ":p a owl:Class .",
+            ":p a rdfs:Class .",
+            ":p a owl:NamedIndividual .",
+        ] {
+            for subject in [
+                "",
+                ":s a owl:Class .",
+                ":s a owl:Class, owl:NamedIndividual .",
+            ] {
+                for (value, data) in [
+                    (":o", false),
+                    ("_:o", false),
+                    ("1", true),
+                    ("\"text\"^^xsd:string", true),
+                    ("\"text\"@en", true),
+                ] {
+                    let body = format!(
+                        "{declaration} :p a owl:FunctionalProperty . {subject} :s :p {value} ."
+                    );
+                    let (role, characteristic, assertion) = if data {
+                        (DataProperty, FunctionalDataProperty, DataPropertyAssertion)
+                    } else {
+                        (
+                            ObjectProperty,
+                            FunctionalObjectProperty,
+                            ObjectPropertyAssertion,
+                        )
+                    };
+                    let o = check(
+                        &body,
+                        Lenient,
+                        &[("p", role)],
+                        &[characteristic, assertion],
+                        "",
+                    );
+                    assert_eq!(o.diagnostics.len(), 1);
+                    let p = o.typing.kinds("http://example.org/p");
+                    assert_eq!(p.has(EntityKind::Class), declaration.contains("Class"));
+                    assert_eq!(
+                        p.has(EntityKind::NamedIndividual),
+                        declaration.contains("Individual")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn functional_components_combine_distant_uses_before_defaulting() {
+        let schema = ":p a owl:FunctionalProperty . :r a owl:FunctionalProperty .
+            :s a owl:Class . :q rdfs:subPropertyOf :p .
+            :r owl:equivalentProperty :q . :p owl:propertyDisjointWith :r .";
+        for (uses, role, leftover, count) in [
+            ("", ObjectProperty, "", 0),
+            (":s :q :o .", ObjectProperty, "", 1),
+            (":s :q 1 .", DataProperty, "", 1),
+            (":s :q 1 . :a :r 2 .", DataProperty, "", 2),
+            (":s :q :o . :a :r :b .", ObjectProperty, "", 2),
+            (":s :q 1 . :a :r :b .", ObjectProperty, ":s :q 1 .", 1),
+            (":s :q 1 . :a :q :b .", ObjectProperty, ":s :q 1 .", 1),
+        ] {
+            let (mut expected, assertion) = if role == DataProperty {
+                (
+                    vec![
+                        FunctionalDataProperty,
+                        FunctionalDataProperty,
+                        SubDataPropertyOf,
+                        EquivalentDataProperties,
+                        DisjointDataProperties,
+                    ],
+                    DataPropertyAssertion,
+                )
+            } else {
+                (
+                    vec![
+                        FunctionalObjectProperty,
+                        FunctionalObjectProperty,
+                        SubObjectPropertyOf,
+                        EquivalentObjectProperties,
+                        DisjointObjectProperties,
+                    ],
+                    ObjectPropertyAssertion,
+                )
+            };
+            expected.extend(std::iter::repeat_n(assertion, count));
+            check(
+                &format!("{schema} {uses}"),
+                Lenient,
+                &[("p", role), ("q", role), ("r", role)],
+                &expected,
+                leftover,
+            );
+        }
+        for edges in [
+            ":p rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :r .",
+            ":r rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :p .",
+        ] {
+            check(
+                &format!(":p a owl:FunctionalProperty . {edges} :s a owl:Class . :s :r 1 ."),
+                Lenient,
+                &[
+                    ("p", DataProperty),
+                    ("q", DataProperty),
+                    ("r", DataProperty),
+                ],
+                &[
+                    FunctionalDataProperty,
+                    SubDataPropertyOf,
+                    SubDataPropertyOf,
+                    DataPropertyAssertion,
+                ],
+                "",
+            );
+        }
+    }
+
+    #[test]
+    fn functional_component_work_is_bounded_and_local() {
+        let mut triples = property_chain(512);
+        triples.remove(0);
+        for i in 0..=512 {
+            triples.extend(parse_ttl(&format!(":p{i} a owl:FunctionalProperty .")));
+        }
+        triples.extend(parse_ttl(
+            ":s a owl:Class . :s :p512 1 . :other a owl:FunctionalProperty . :a :other :b .",
+        ));
+        let n = triples.len();
+        for _ in 0..2 {
+            let calls = Cell::new(0);
+            let bytes = Cell::new(0);
+            let o = read_admitted(
+                triples.clone(),
+                vec![0; n],
+                &[0],
+                ReadOptions::default(),
+                &|size| {
+                    calls.set(calls.get() + 1);
+                    bytes.set(bytes.get() + size);
+                    calls.get() < 32 * n && bytes.get() < 8192 * n
+                },
+            )
+            .unwrap();
+            assert!(o.unmapped.is_empty());
+            assert!(o.typing.is("http://example.org/p0", DataProperty));
+            assert!(o.typing.is("http://example.org/other", ObjectProperty));
+            triples.reverse();
+        }
+    }
+
+    #[test]
+    fn object_characteristics_and_table_six_declarations() {
+        for (name, axiom, implied) in [
+            ("Reflexive", ReflexiveObjectProperty, false),
+            ("Irreflexive", IrreflexiveObjectProperty, false),
+            ("Asymmetric", AsymmetricObjectProperty, false),
+            ("Symmetric", SymmetricObjectProperty, true),
+            ("Transitive", TransitiveObjectProperty, true),
+            ("InverseFunctional", InverseFunctionalObjectProperty, true),
+        ] {
+            let characteristic = format!(":p a owl:{name}Property .");
+            let body = format!(
+                ":p a owl:NamedIndividual . {characteristic} :s a owl:Class . :s :p :o . :a :p 1 ."
+            );
+            for mode in [Lenient, Strict] {
+                if !implied && mode == Strict {
+                    let o = check(
+                        &body,
+                        mode,
+                        &[],
+                        &[],
+                        &format!("{characteristic} :s :p :o . :a :p 1 ."),
+                    );
+                    assert!(o.typing.inferred.is_empty());
+                    continue;
+                }
+                for extra in [
+                    "",
+                    ":p a owl:FunctionalProperty .",
+                    ":p a owl:ObjectProperty .",
+                ] {
+                    let mut expected = vec![axiom, ObjectPropertyAssertion];
+                    if extra.contains("Functional") {
+                        expected.push(FunctionalObjectProperty);
+                    }
+                    let o = check(
+                        &format!("{body} {extra}"),
+                        mode,
+                        &[("p", ObjectProperty)],
+                        &expected,
+                        ":a :p 1 .",
+                    );
+                    let declared = implied || extra.contains("ObjectProperty");
+                    assert_eq!(o.typing.inferred.is_empty(), declared);
+                    assert_eq!(o.len(), expected.len() + 2 + usize::from(declared));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn declared_and_structural_roles_precede_uses() {
+        for (body, role, expected, leftover) in [
+            (
+                ":p a owl:ObjectProperty, owl:FunctionalProperty . :a :p 1 .",
+                ObjectProperty,
+                vec![FunctionalObjectProperty],
+                ":a :p 1 .",
+            ),
+            (
+                ":p a owl:DatatypeProperty, owl:FunctionalProperty . :a :p :o .",
+                DataProperty,
+                vec![FunctionalDataProperty],
+                ":a :p :o .",
+            ),
+            (
+                ":p a owl:DatatypeProperty, owl:FunctionalProperty . :a :p 1 .",
+                DataProperty,
+                vec![FunctionalDataProperty, DataPropertyAssertion],
+                "",
+            ),
+            (
+                ":p a owl:AnnotationProperty, owl:FunctionalProperty . :a :p 1 .",
+                AnnotationProperty,
+                vec![AnnotationAssertion],
+                ":p a owl:FunctionalProperty .",
+            ),
+            (
+                ":p a owl:DatatypeProperty, owl:AsymmetricProperty .",
+                DataProperty,
+                vec![],
+                ":p a owl:AsymmetricProperty .",
+            ),
+        ] {
+            for mode in [Lenient, Strict] {
+                let o = check(body, mode, &[("p", role)], &expected, leftover);
+                assert!(o.typing.inferred.is_empty());
+            }
+        }
+        check(
+            ":p a owl:FunctionalProperty . :p rdfs:range xsd:string . :a :p :o .",
+            Lenient,
+            &[("p", DataProperty)],
+            &[FunctionalDataProperty, DataPropertyRange],
+            ":a :p :o .",
+        );
+        check(
+            ":p a owl:AsymmetricProperty . :p rdfs:range xsd:string .",
+            Lenient,
+            &[("p", ObjectProperty)],
+            &[AsymmetricObjectProperty],
+            ":p rdfs:range xsd:string .",
+        );
+        check(
+            ":p a owl:FunctionalProperty . :p rdfs:subPropertyOf :q . :q a owl:AnnotationProperty .",
+            Lenient,
+            &[("p", ObjectProperty), ("q", AnnotationProperty)],
+            &[FunctionalObjectProperty],
+            ":p rdfs:subPropertyOf :q .",
+        );
+        check(
+            ":p a owl:FunctionalProperty . :p rdfs:subPropertyOf :q .
+             :q rdfs:subPropertyOf :r . :r a owl:AnnotationProperty . :s a owl:Class . :s :q 1 .",
+            Lenient,
+            &[
+                ("p", DataProperty),
+                ("q", DataProperty),
+                ("r", AnnotationProperty),
+            ],
+            &[
+                FunctionalDataProperty,
+                SubDataPropertyOf,
+                DataPropertyAssertion,
+            ],
+            ":q rdfs:subPropertyOf :r .",
+        );
+        let chain =
+            ":p a owl:FunctionalProperty . :p rdfs:subPropertyOf :q . :q rdfs:subPropertyOf :r .";
+        check(
+            &format!("{chain} :r a owl:DatatypeProperty . :a :p :o ."),
+            Lenient,
+            &[("p", DataProperty), ("q", DataProperty)],
+            &[FunctionalDataProperty, SubDataPropertyOf, SubDataPropertyOf],
+            ":a :p :o .",
+        );
+        check(
+            &format!("{chain} :r a owl:ObjectProperty . :a :p 1 ."),
+            Lenient,
+            &[("p", ObjectProperty), ("q", ObjectProperty)],
+            &[
+                FunctionalObjectProperty,
+                SubObjectPropertyOf,
+                SubObjectPropertyOf,
+            ],
+            ":a :p 1 .",
+        );
+    }
+
+    #[test]
+    fn ambiguous_restrictions_wait_for_functional_evidence() {
+        for (filler, data) in [
+            ("owl:cardinality 1", true),
+            ("owl:hasValue 2", true),
+            ("owl:someValuesFrom xsd:string", true),
+            ("owl:hasValue :o", false),
+            ("owl:hasSelf true", false),
+            ("owl:someValuesFrom owl:Thing", false),
+            ("owl:qualifiedCardinality 1 ; owl:onClass owl:Thing", false),
+        ] {
+            let body = format!(":p a owl:FunctionalProperty . :a :p 1 .
+                :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; {filler} ] .");
+            if data {
+                check(
+                    &body,
+                    Lenient,
+                    &[("p", DataProperty)],
+                    &[FunctionalDataProperty, DataPropertyAssertion, SubClassOf],
+                    "",
+                );
+            } else {
+                check(
+                    &body,
+                    Lenient,
+                    &[("p", ObjectProperty)],
+                    &[FunctionalObjectProperty, SubClassOf],
+                    ":a :p 1 .",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_annotations_and_reserved_predicates_keep_their_roles() {
+        check(
+            ":p a owl:FunctionalProperty . :p :note \"text\" . :C a owl:Class . :C :label 1 .
+               :a :mixed 1 . :a :mixed :o .",
+            Lenient,
+            &[
+                ("p", ObjectProperty),
+                ("note", AnnotationProperty),
+                ("label", AnnotationProperty),
+                ("mixed", AnnotationProperty),
+            ],
+            &[
+                FunctionalObjectProperty,
+                AnnotationAssertion,
+                AnnotationAssertion,
+                AnnotationAssertion,
+                AnnotationAssertion,
+            ],
+            "",
+        );
+        let reserved = "owl:Thing a owl:FunctionalProperty .";
+        let o = check(reserved, Lenient, &[], &[], reserved);
+        assert!(o.typing.inferred.is_empty());
+        let swrl = "<http://www.w3.org/2003/11/swrl#unknown>";
+        let use_ = format!(":s {swrl} :o .");
+        let o = check(&use_, Lenient, &[], &[], &use_);
+        assert!(o.map_assertion(&o.triples[0]).is_none());
+        for schema in [format!("{swrl} a owl:ObjectProperty ."), String::new()] {
+            let assertion = if schema.is_empty() {
+                ":s owl:topObjectProperty :o ."
+            } else {
+                &use_
+            };
+            let o = check(
+                &format!("{schema} {assertion}"),
+                Lenient,
+                &[],
+                &[ObjectPropertyAssertion],
+                "",
+            );
+            let schema = read_graph(parse_ttl(&schema), ReadOptions::default());
+            assert!(o.contains(&schema.map_assertion(&parse_ttl(assertion)[0]).unwrap()));
+        }
+    }
+}

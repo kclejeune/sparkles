@@ -1030,21 +1030,16 @@
         },
         {
           "code": "undeclared",
+          "message": "<http://ex.org/fp> is not declared and was read as ObjectProperty from its use",
+          "severity": "warning"
+        },
+        {
+          "code": "undeclared",
           "message": "<http://ex.org/u> is not declared and was read as Class from its use",
-          "severity": "warning"
-        },
-        {
-          "code": "undeclared",
-          "message": "<http://ex.org/fp> is not declared and was read as ObjectProperty from its characteristic",
-          "severity": "warning"
-        },
-        {
-          "code": "undeclared",
-          "message": "<http://ex.org/X> is typed rdfs:Class and was read as a class declaration",
           "severity": "warning"
         }
       ],
-      "warnings": 4
+      "warnings": 3
     },
     "entities": {
       "AnnotationProperty": 1,

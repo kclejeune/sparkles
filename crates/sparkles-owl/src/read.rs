@@ -18,8 +18,7 @@
 use crate::model::*;
 use crate::vocab as v;
 use oxrdf::{
-    BlankNode, BlankNodeRef, NamedNode, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef,
-    Triple,
+    BlankNode, BlankNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, Term, TermRef, Triple,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
@@ -371,6 +370,10 @@ impl Typing {
         out
     }
 
+    fn can_infer_property(&self, iri: &str) -> bool {
+        !v::is_reserved(iri) && self.kinds(iri).property().is_none()
+    }
+
     /// Infer `k` for `iri` unless it already has a conflicting kind; true if it changed.
     fn infer(&mut self, iri: &str, k: EntityKind) -> bool {
         if self.mode == Mode::Strict || v::is_reserved(iri) && builtin_kind(iri).is_none() {
@@ -653,9 +656,11 @@ impl Ontology {
             p if v::is_reserved(p) && builtin_kind(p).is_none() => return None,
             p => {
                 let kinds = self.typing.kinds(p);
-                let lenient = self.mode == Mode::Lenient;
+                let infer_property = self.mode == Mode::Lenient
+                    && inferable_predicate(p)
+                    && kinds.property().is_none();
                 if kinds.has(EntityKind::AnnotationProperty)
-                    || lenient && kinds.is_empty() && self.annotation_like(&t.subject)
+                    || infer_property && self.annotation_like(&t.subject)
                 {
                     let s = match &t.subject {
                         NamedOrBlankNode::NamedNode(n) => AnnotationSubject::Iri(n.clone()),
@@ -669,7 +674,7 @@ impl Ontology {
                         annotation_value(t.object.as_ref())?,
                     )
                 } else if matches!(&t.object, Term::Literal(_))
-                    && (kinds.has(EntityKind::DataProperty) || lenient && kinds.is_empty())
+                    && (kinds.has(EntityKind::DataProperty) || infer_property)
                 {
                     let Term::Literal(l) = &t.object else {
                         unreachable!()
@@ -680,7 +685,7 @@ impl Ontology {
                         Literal(l.clone()),
                     )
                 } else if !matches!(&t.object, Term::Literal(_))
-                    && (kinds.has(EntityKind::ObjectProperty) || lenient && kinds.is_empty())
+                    && (kinds.has(EntityKind::ObjectProperty) || infer_property)
                 {
                     AxiomKind::ObjectPropertyAssertion(
                         ObjectPropertyExpression::Property(ObjectProperty(iri(p))),
@@ -1637,31 +1642,145 @@ impl<'a> Parser<'a> {
 
     /// Lenient typing of undeclared IRIs from their use.
     fn infer(&mut self) {
-        let mut changed = true;
-        let mut rounds = 0;
-        while changed && rounds < 8 {
-            changed = false;
-            rounds += 1;
-            for i in 0..self.idx.t.len() {
-                if self.terms && !self.reach[i] {
-                    continue;
+        let mut incident: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        let mut pending = FxHashMap::default();
+        let mut defaults = Vec::new();
+        let mut annotations = FxHashSet::default();
+        for (i, tr) in self.idx.t.iter().enumerate() {
+            if i % 256 == 0 && !self.admit(0) {
+                return;
+            }
+            if self.terms && !self.reach[i] {
+                continue;
+            }
+            // Avoid scanning every outgoing edge for each predicate use on
+            // a high-degree annotation subject.
+            if tr.predicate.as_str() == v::RDF_TYPE
+                && let Term::NamedNode(ty) = &tr.object
+                && (ty.as_str() == v::OWL_ONTOLOGY
+                    || matches!(tr.subject, NamedOrBlankNode::BlankNode(_))
+                        && matches!(
+                            ty.as_str(),
+                            v::OWL_AXIOM
+                                | v::OWL_ANNOTATION
+                                | v::OWL_ALL_DISJOINT_CLASSES
+                                | v::OWL_ALL_DISJOINT_PROPERTIES
+                                | v::OWL_ALL_DIFFERENT
+                                | v::OWL_NEGATIVE_PROPERTY_ASSERTION
+                                | v::SWRL_IMP
+                        ))
+            {
+                if !self.admit(192) {
+                    return;
                 }
-                changed |= self.infer_from(i);
+                annotations.insert(tr.subject.as_ref());
+            }
+            // Only these rules depend on inferred kinds. Each accepted kind
+            // wakes its incident rules once, including on cyclic graphs.
+            let p = tr.predicate.as_str();
+            let o = tr.object.as_ref();
+            let mut watch = |term: TermRef<'a>| {
+                if let TermRef::NamedNode(n) = term
+                    && self.admit(256)
+                {
+                    incident.entry(n.as_str()).or_default().push(i);
+                }
+            };
+            match p {
+                v::RDFS_SUB_PROPERTY_OF
+                | v::OWL_EQUIVALENT_PROPERTY
+                | v::OWL_PROPERTY_DISJOINT_WITH
+                | v::RDFS_RANGE
+                | v::OWL_EQUIVALENT_CLASS => {
+                    watch(term_ref_of(tr.subject.as_ref()));
+                    watch(o);
+                }
+                v::OWL_ON_PROPERTY => {
+                    watch(o);
+                    for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
+                        if let Some((_, filler)) = self.idx.one(tr.subject.as_ref(), f) {
+                            watch(filler.as_ref());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if self.refused.get() {
+                return;
+            }
+            if matches!(
+                p,
+                v::OWL_EQUIVALENT_CLASS | v::OWL_ON_PROPERTY | v::RDFS_DOMAIN
+            ) {
+                if !self.admit(32) {
+                    return;
+                }
+                defaults.push(i);
+            }
+            self.infer_from(i, &mut pending, false);
+            if self.refused.get() {
+                return;
             }
         }
-        // undeclared predicates of the remaining triples
-        let mut stats: BTreeMap<&'a str, (usize, usize, usize)> = BTreeMap::new();
+        // A functional property can be either object or data, but never an
+        // annotation. Protect its component before the first structural wave.
+        let Some(functional) = self.functional_roles(&incident) else {
+            return;
+        };
+        self.propagate(&incident, &mut pending, &functional);
+        // Use defaults only after structural evidence has reached a fixed point.
+        for (j, i) in defaults.into_iter().enumerate() {
+            if j % 256 == 0 && !self.admit(0) {
+                return;
+            }
+            // An ambiguous restriction (e.g. unqualified cardinality) must
+            // not choose object before a functional property's literal uses.
+            let tr = &self.idx.t[i];
+            if tr.predicate.as_str() == v::OWL_ON_PROPERTY
+                && let Term::NamedNode(p) = &tr.object
+                && functional.contains_key(p.as_str())
+            {
+                continue;
+            }
+            self.infer_from(i, &mut pending, true);
+            if self.refused.get() {
+                return;
+            }
+        }
+        self.propagate(&incident, &mut pending, &functional);
+        for (&p, &kind) in &functional {
+            if !self.admit(160) {
+                return;
+            }
+            if self.typing.kinds(p).property().is_none() {
+                pending.entry(p).or_default().add(kind);
+            }
+        }
+        self.propagate(&incident, &mut pending, &functional);
+        // Ordinary predicates see the resolved roles of their subjects.
+        let mut stats: FxHashMap<&'a str, (usize, usize, usize)> = FxHashMap::default();
         for i in 0..self.idx.t.len() {
+            if i % 256 == 0 && !self.admit(0) {
+                return;
+            }
             if self.terms && !self.reach[i] {
                 continue;
             }
             let tr = &self.idx.t[i];
             let p = tr.predicate.as_str();
-            if v::is_reserved(p) || p.starts_with(v::SWRL) || !self.typing.kinds(p).is_empty() {
+            if !inferable_predicate(p) || self.typing.kinds(p).property().is_some() {
                 continue;
             }
+            if !stats.contains_key(p) && !self.admit(256) {
+                return;
+            }
             let e = stats.entry(p).or_default();
-            if self.annotation_subject(tr.subject.as_ref()) {
+            let annotation = annotations.contains(&tr.subject.as_ref())
+                || matches!(&tr.subject, NamedOrBlankNode::NamedNode(n) if {
+                    let k = self.typing.kinds(n.as_str());
+                    k.has(EntityKind::Class) || k.has(EntityKind::Datatype) || k.property().is_some()
+                });
+            if annotation {
                 e.0 += 1;
             } else if matches!(tr.object, Term::Literal(_)) {
                 e.1 += 1;
@@ -1679,70 +1798,218 @@ impl<'a> Parser<'a> {
             } else {
                 EntityKind::AnnotationProperty
             };
-            self.typing.infer(p, k);
-        }
-        let mut inferred: Vec<(String, Kinds)> = self
-            .typing
-            .inferred
-            .iter()
-            .filter(|(k, _)| !self.typing.declared.contains_key(*k))
-            .map(|(k, v)| (k.clone(), *v))
-            .collect();
-        inferred.sort_by(|a, b| a.0.cmp(&b.0));
-        for (iri, kinds) in inferred {
-            let names: Vec<&str> = kinds.kinds().map(EntityKind::name).collect();
-            let triples: Vec<usize> = self
-                .idx
-                .t
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| mentions(t, &iri))
-                .map(|(i, _)| i)
-                .take(8)
-                .collect();
-            self.warn(
-                "undeclared",
-                format!(
-                    "<{iri}> is not declared and was read as {} from its use",
-                    names.join(" and ")
-                ),
-                triples,
-            );
-        }
-    }
-
-    fn annotation_subject(&self, s: KeyRef<'_>) -> bool {
-        match s {
-            NamedOrBlankNodeRef::NamedNode(n) => {
-                let k = self.typing.kinds(n.as_str());
-                k.has(EntityKind::Class)
-                    || k.has(EntityKind::Datatype)
-                    || k.property().is_some()
-                    || self.idx.has_type(s, v::OWL_ONTOLOGY).is_some()
+            if !self.admit(160) {
+                return;
             }
-            NamedOrBlankNodeRef::BlankNode(_) => [
-                v::OWL_AXIOM,
-                v::OWL_ANNOTATION,
-                v::OWL_ONTOLOGY,
-                v::OWL_ALL_DISJOINT_CLASSES,
-                v::OWL_ALL_DISJOINT_PROPERTIES,
-                v::OWL_ALL_DIFFERENT,
-                v::OWL_NEGATIVE_PROPERTY_ASSERTION,
-                v::SWRL_IMP,
-            ]
-            .iter()
-            .any(|t| self.idx.has_type(s, t).is_some()),
+            pending.entry(p).or_default().add(k);
+        }
+        self.propagate(&incident, &mut pending, &functional);
+        if !self.refused.get() {
+            self.warn_inferred();
         }
     }
 
-    fn infer_iri(&mut self, t: TermRef<'_>, k: EntityKind) -> bool {
-        match t {
-            TermRef::NamedNode(n)
-                if self.typing.kinds(n.as_str()).is_empty() || k == EntityKind::Class =>
+    /// Gather weak evidence for each connected set of unresolved functional
+    /// properties. Read each member's predicate postings once, independently
+    /// of whether its subjects also look like annotation subjects.
+    fn functional_roles(
+        &self,
+        incident: &FxHashMap<&'a str, Vec<usize>>,
+    ) -> Option<FxHashMap<&'a str, EntityKind>> {
+        let mut roles = FxHashMap::default();
+        let mut component = Vec::new();
+        for (j, &i) in self.idx.pred(v::RDF_TYPE).iter().enumerate() {
+            if j % 256 == 0 && !self.admit(0) {
+                return None;
+            }
+            if self.terms && !self.reach[i] {
+                continue;
+            }
+            let tr = &self.idx.t[i];
+            let (NamedOrBlankNode::NamedNode(s), Term::NamedNode(ty)) = (&tr.subject, &tr.object)
+            else {
+                continue;
+            };
+            let root = s.as_str();
+            if ty.as_str() != v::OWL_FUNCTIONAL_PROPERTY
+                || roles.contains_key(root)
+                || !self.typing.can_infer_property(root)
             {
-                self.typing.infer(n.as_str(), k)
+                continue;
             }
-            _ => false,
+            if !self.admit(256) {
+                return None;
+            }
+            component.clear();
+            component.push(root);
+            roles.insert(root, EntityKind::ObjectProperty);
+            let mut literal = false;
+            let mut resource = false;
+            let mut cursor = 0;
+            while cursor < component.len() {
+                let p = component[cursor];
+                cursor += 1;
+                if inferable_predicate(p) {
+                    for (j, &use_i) in self.idx.pred(p).iter().enumerate() {
+                        if j % 256 == 0 && !self.admit(0) {
+                            return None;
+                        }
+                        if self.terms && !self.reach[use_i] {
+                            continue;
+                        }
+                        match &self.idx.t[use_i].object {
+                            Term::Literal(_) => literal = true,
+                            Term::NamedNode(_) | Term::BlankNode(_) => resource = true,
+                            _ => {}
+                        }
+                    }
+                }
+                let Some(edges) = incident.get(p) else {
+                    continue;
+                };
+                for (j, &edge) in edges.iter().enumerate() {
+                    if j % 256 == 0 && !self.admit(0) {
+                        return None;
+                    }
+                    let tr = &self.idx.t[edge];
+                    if !matches!(
+                        tr.predicate.as_str(),
+                        v::RDFS_SUB_PROPERTY_OF
+                            | v::OWL_EQUIVALENT_PROPERTY
+                            | v::OWL_PROPERTY_DISJOINT_WITH
+                    ) {
+                        continue;
+                    }
+                    let (NamedOrBlankNode::NamedNode(a), Term::NamedNode(b)) =
+                        (&tr.subject, &tr.object)
+                    else {
+                        continue;
+                    };
+                    let next = if a.as_str() == p {
+                        b.as_str()
+                    } else {
+                        a.as_str()
+                    };
+                    if !roles.contains_key(next) && self.typing.can_infer_property(next) {
+                        if !self.admit(256) {
+                            return None;
+                        }
+                        roles.insert(next, EntityKind::ObjectProperty);
+                        component.push(next);
+                    }
+                }
+            }
+            // Mixed uses follow the simultaneous object-before-data rule.
+            if literal && !resource {
+                for (j, &p) in component.iter().enumerate() {
+                    if j % 256 == 0 && !self.admit(0) {
+                        return None;
+                    }
+                    roles.insert(p, EntityKind::DataProperty);
+                }
+            }
+        }
+        Some(roles)
+    }
+
+    /// Each wave reads one typing snapshot. Earlier evidence stands, and
+    /// simultaneous conflicts use EntityKind::ALL order (class before datatype,
+    /// object before data before annotation). Declarations always stand.
+    fn propagate(
+        &mut self,
+        incident: &FxHashMap<&'a str, Vec<usize>>,
+        pending: &mut FxHashMap<&'a str, Kinds>,
+        functional: &FxHashMap<&'a str, EntityKind>,
+    ) {
+        while !pending.is_empty() {
+            let mut changed = Vec::new();
+            for (iri, kinds) in std::mem::take(pending) {
+                if !self.admit(64) {
+                    return;
+                }
+                let mut added = false;
+                for kind in kinds.kinds() {
+                    if kind != EntityKind::AnnotationProperty || !functional.contains_key(iri) {
+                        added |= self.typing.infer(iri, kind);
+                    }
+                }
+                if added {
+                    changed.push(iri);
+                }
+            }
+            for iri in changed {
+                if let Some(rules) = incident.get(iri) {
+                    for (j, &i) in rules.iter().enumerate() {
+                        if j % 256 == 0 && !self.admit(0) {
+                            return;
+                        }
+                        self.infer_from(i, pending, false);
+                        if self.refused.get() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sample all positions in input order, once per name and triple. Only
+    /// warnings retained by the diagnostic limit need sample storage.
+    fn warn_inferred(&mut self) {
+        let mut warnings = BTreeMap::new();
+        let limit = if self.opts.max_diagnostics == 0 {
+            1000
+        } else {
+            self.opts.max_diagnostics
+        };
+        let room = limit.saturating_sub(self.diags.len());
+        for (iri, &kinds) in &self.typing.inferred {
+            // Typing::infer already excludes declared kinds. A declaration
+            // for a different role does not cover this repair.
+            if !self.admit(if warnings.is_empty() { 1024 } else { 256 } + iri.len()) {
+                return;
+            }
+            warnings.insert(iri.clone(), (kinds, Vec::new()));
+            if warnings.len() > room {
+                warnings.pop_last();
+                self.dropped += 1;
+            }
+        }
+        if warnings.is_empty() {
+            return;
+        }
+        for (i, tr) in self.idx.t.iter().enumerate() {
+            if i % 256 == 0 && !self.admit(0) {
+                return;
+            }
+            for term in [
+                term_ref_of(tr.subject.as_ref()),
+                TermRef::NamedNode(tr.predicate.as_ref()),
+                tr.object.as_ref(),
+            ] {
+                if let TermRef::NamedNode(n) = term
+                    && let Some((_, samples)) = warnings.get_mut(n.as_str())
+                    && samples.len() < 8
+                    && samples.last() != Some(&i)
+                {
+                    samples.push(i);
+                }
+            }
+        }
+        for (iri, (kinds, triples)) in warnings {
+            if !self.admit(0) {
+                return;
+            }
+            let names: Vec<&str> = kinds.kinds().map(EntityKind::name).collect();
+            let roles = names.join(" and ");
+            let message = if self.typing.declared.contains_key(&iri) {
+                format!(
+                    "<{iri}> was read as {roles} from its use without a declaration for that role"
+                )
+            } else {
+                format!("<{iri}> is not declared and was read as {roles} from its use")
+            };
+            self.warn("undeclared", message, triples);
         }
     }
 
@@ -1798,44 +2065,71 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn infer_from(&mut self, i: usize) -> bool {
+    fn infer_from(&self, i: usize, pending: &mut FxHashMap<&'a str, Kinds>, defaults: bool) {
         let tr = &self.idx.t[i];
         let s = term_ref_of(tr.subject.as_ref());
         let o = tr.object.as_ref();
-        let mut c = false;
+        let mut offer = |term: TermRef<'a>, kind| {
+            let TermRef::NamedNode(n) = term else {
+                return;
+            };
+            // A class or individual can also be a property, even when
+            // the property evidence arrives in a later wave.
+            let iri = n.as_str();
+            let eligible = match kind {
+                EntityKind::ObjectProperty
+                | EntityKind::DataProperty
+                | EntityKind::AnnotationProperty => self.typing.can_infer_property(iri),
+                EntityKind::Class => {
+                    let have = self.typing.kinds(iri);
+                    !have.has(EntityKind::Class) && !have.has(EntityKind::Datatype)
+                }
+                _ => self.typing.kinds(iri).is_empty(),
+            };
+            if eligible && self.admit(160) {
+                pending.entry(iri).or_default().add(kind);
+            }
+        };
         match tr.predicate.as_str() {
             v::RDFS_SUB_CLASS_OF | v::OWL_DISJOINT_WITH => {
-                c |= self.infer_iri(s, EntityKind::Class);
-                c |= self.infer_iri(o, EntityKind::Class);
+                offer(s, EntityKind::Class);
+                offer(o, EntityKind::Class);
             }
             v::OWL_EQUIVALENT_CLASS => {
                 if self.is_datatype_term(s) || self.is_datatype_term(o) {
-                    c |= self.infer_iri(s, EntityKind::Datatype);
-                    c |= self.infer_iri(o, EntityKind::Datatype);
-                } else {
-                    c |= self.infer_iri(s, EntityKind::Class);
-                    c |= self.infer_iri(o, EntityKind::Class);
+                    offer(s, EntityKind::Datatype);
+                    offer(o, EntityKind::Datatype);
+                } else if defaults {
+                    offer(s, EntityKind::Class);
+                    offer(o, EntityKind::Class);
                 }
             }
             v::OWL_DISJOINT_UNION_OF => {
-                c |= self.infer_iri(s, EntityKind::Class);
+                offer(s, EntityKind::Class);
                 for item in self.list_items_loose(o) {
-                    c |= self.infer_iri(item, EntityKind::Class);
+                    offer(item, EntityKind::Class);
                 }
             }
             v::RDF_TYPE => {
-                if let TermRef::NamedNode(n) = o
-                    && !v::is_reserved(n.as_str())
-                    && !n.as_str().starts_with(v::SWRL)
-                {
-                    c |= self.infer_iri(o, EntityKind::Class);
+                let TermRef::NamedNode(ty) = o else {
+                    return;
+                };
+                match ty.as_str() {
+                    v::OWL_REFLEXIVE_PROPERTY
+                    | v::OWL_IRREFLEXIVE_PROPERTY
+                    | v::OWL_ASYMMETRIC_PROPERTY => offer(s, EntityKind::ObjectProperty),
+                    v::RDFS_CLASS if !self.used[i] => offer(s, EntityKind::Class),
+                    t if !v::is_reserved(t) && !t.starts_with(v::SWRL) => {
+                        offer(o, EntityKind::Class)
+                    }
+                    _ => {}
                 }
             }
             v::SWRL_CLASS_PREDICATE => {
-                c |= self.infer_iri(o, EntityKind::Class);
+                offer(o, EntityKind::Class);
             }
             v::SWRL_DATA_RANGE => {
-                c |= self.infer_iri(o, EntityKind::Datatype);
+                offer(o, EntityKind::Datatype);
             }
             v::SWRL_PROPERTY_PREDICATE => {
                 let k = tr.subject.as_ref();
@@ -1844,13 +2138,13 @@ impl<'a> Parser<'a> {
                     .has_type(k, v::SWRL_INDIVIDUAL_PROPERTY_ATOM)
                     .is_some()
                 {
-                    c |= self.infer_iri(o, EntityKind::ObjectProperty);
+                    offer(o, EntityKind::ObjectProperty);
                 } else if self
                     .idx
                     .has_type(k, v::SWRL_DATAVALUED_PROPERTY_ATOM)
                     .is_some()
                 {
-                    c |= self.infer_iri(o, EntityKind::DataProperty);
+                    offer(o, EntityKind::DataProperty);
                 }
             }
             v::OWL_INTERSECTION_OF | v::OWL_UNION_OF => {
@@ -1863,37 +2157,42 @@ impl<'a> Parser<'a> {
                     EntityKind::Class
                 };
                 if let NamedOrBlankNode::NamedNode(_) = tr.subject {
-                    c |= self.infer_iri(s, kind);
+                    offer(s, kind);
                 }
                 for item in self.list_items_loose(o) {
-                    c |= self.infer_iri(item, kind);
+                    offer(item, kind);
                 }
             }
             v::OWL_COMPLEMENT_OF => {
-                c |= self.infer_iri(o, EntityKind::Class);
+                offer(o, EntityKind::Class);
                 if let NamedOrBlankNode::NamedNode(_) = tr.subject {
-                    c |= self.infer_iri(s, EntityKind::Class);
+                    offer(s, EntityKind::Class);
                 }
             }
             v::OWL_DATATYPE_COMPLEMENT_OF | v::OWL_ON_DATA_RANGE => {
-                c |= self.infer_iri(o, EntityKind::Datatype);
+                offer(o, EntityKind::Datatype);
             }
             v::OWL_ON_CLASS => {
-                c |= self.infer_iri(o, EntityKind::Class);
+                offer(o, EntityKind::Class);
             }
             v::OWL_ON_PROPERTY => {
                 let r = tr.subject.as_ref();
                 if let TermRef::NamedNode(p) = o
                     && self.typing.kinds(p.as_str()).property().is_none()
                 {
-                    let k = self.restriction_kind(r);
-                    c |= self.typing.infer(p.as_str(), k);
+                    if let Some(kind) = self.restriction_kind(r) {
+                        offer(o, kind);
+                    } else if defaults {
+                        offer(o, EntityKind::ObjectProperty);
+                    }
+                    // Wait for resolution before typing the filler.
+                    return;
                 }
                 // the filler's kind follows the property's
                 let data = self.is_property_kind(o, EntityKind::DataProperty);
                 for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
                     if let Some((_, fv)) = self.idx.one(r, f) {
-                        c |= self.infer_iri(
+                        offer(
                             fv.as_ref(),
                             if data {
                                 EntityKind::Datatype
@@ -1906,17 +2205,17 @@ impl<'a> Parser<'a> {
             }
             v::OWL_ON_PROPERTIES => {
                 for item in self.list_items_loose(o) {
-                    c |= self.infer_iri(item, EntityKind::DataProperty);
+                    offer(item, EntityKind::DataProperty);
                 }
             }
             v::OWL_INVERSE_OF => {
-                c |= self.infer_iri(s, EntityKind::ObjectProperty);
-                c |= self.infer_iri(o, EntityKind::ObjectProperty);
+                offer(s, EntityKind::ObjectProperty);
+                offer(o, EntityKind::ObjectProperty);
             }
             v::OWL_PROPERTY_CHAIN_AXIOM => {
-                c |= self.infer_iri(s, EntityKind::ObjectProperty);
+                offer(s, EntityKind::ObjectProperty);
                 for item in self.list_items_loose(o) {
-                    c |= self.infer_iri(item, EntityKind::ObjectProperty);
+                    offer(item, EntityKind::ObjectProperty);
                 }
             }
             v::RDFS_SUB_PROPERTY_OF
@@ -1926,27 +2225,27 @@ impl<'a> Parser<'a> {
                     if let (TermRef::NamedNode(an), TermRef::NamedNode(_)) = (a, b)
                         && let Some(k) = self.typing.kinds(an.as_str()).property()
                     {
-                        c |= self.infer_iri(b, k);
+                        offer(b, k);
                     }
                 }
             }
             v::RDFS_DOMAIN => {
-                if !self.is_property_kind(s, EntityKind::AnnotationProperty) {
-                    c |= self.infer_iri(o, EntityKind::Class);
+                if defaults && !self.is_property_kind(s, EntityKind::AnnotationProperty) {
+                    offer(o, EntityKind::Class);
                 }
             }
             v::RDFS_RANGE => {
                 if self.is_property_kind(s, EntityKind::AnnotationProperty) {
                 } else if self.is_datatype_term(o) {
-                    c |= self.infer_iri(s, EntityKind::DataProperty);
+                    offer(s, EntityKind::DataProperty);
                 } else if self.is_property_kind(s, EntityKind::ObjectProperty) {
-                    c |= self.infer_iri(o, EntityKind::Class);
+                    offer(o, EntityKind::Class);
                 } else if self.is_property_kind(s, EntityKind::DataProperty) {
-                    c |= self.infer_iri(o, EntityKind::Datatype);
+                    offer(o, EntityKind::Datatype);
                 } else if let TermRef::NamedNode(n) = o
                     && self.typing.is(n.as_str(), EntityKind::Class)
                 {
-                    c |= self.infer_iri(s, EntityKind::ObjectProperty);
+                    offer(s, EntityKind::ObjectProperty);
                 }
             }
             v::OWL_HAS_VALUE | v::OWL_SOME_VALUES_FROM | v::OWL_ALL_VALUES_FROM => {}
@@ -1954,32 +2253,44 @@ impl<'a> Parser<'a> {
             v::OWL_ASSERTION_PROPERTY => {
                 let x = tr.subject.as_ref();
                 if self.idx.one(x, v::OWL_TARGET_VALUE).is_some() {
-                    c |= self.infer_iri(o, EntityKind::DataProperty);
+                    offer(o, EntityKind::DataProperty);
                 } else if self.idx.one(x, v::OWL_TARGET_INDIVIDUAL).is_some() {
-                    c |= self.infer_iri(o, EntityKind::ObjectProperty);
+                    offer(o, EntityKind::ObjectProperty);
                 }
             }
             _ => {}
         }
-        c
     }
 
-    /// Whether a restriction node is on a data property, from its filler.
-    fn restriction_kind(&self, r: KeyRef<'_>) -> EntityKind {
+    /// A restriction with no distinguishing filler can use either role.
+    fn restriction_kind(&self, r: KeyRef<'_>) -> Option<EntityKind> {
         if self.idx.one(r, v::OWL_ON_DATA_RANGE).is_some() {
-            return EntityKind::DataProperty;
+            return Some(EntityKind::DataProperty);
         }
-        if let Some((_, Term::Literal(_))) = self.idx.one(r, v::OWL_HAS_VALUE) {
-            return EntityKind::DataProperty;
+        if self.idx.one(r, v::OWL_ON_CLASS).is_some() || self.idx.one(r, v::OWL_HAS_SELF).is_some()
+        {
+            return Some(EntityKind::ObjectProperty);
+        }
+        if let Some((_, value)) = self.idx.one(r, v::OWL_HAS_VALUE) {
+            return match value {
+                Term::Literal(_) => Some(EntityKind::DataProperty),
+                Term::NamedNode(_) | Term::BlankNode(_) => Some(EntityKind::ObjectProperty),
+                _ => None,
+            };
         }
         for f in [v::OWL_SOME_VALUES_FROM, v::OWL_ALL_VALUES_FROM] {
-            if let Some((_, fv)) = self.idx.one(r, f)
-                && self.is_datatype_term(fv.as_ref())
-            {
-                return EntityKind::DataProperty;
+            if let Some((_, fv)) = self.idx.one(r, f) {
+                if self.is_datatype_term(fv.as_ref()) {
+                    return Some(EntityKind::DataProperty);
+                }
+                if matches!(fv, Term::BlankNode(_))
+                    || matches!(fv, Term::NamedNode(n) if self.typing.is(n.as_str(), EntityKind::Class))
+                {
+                    return Some(EntityKind::ObjectProperty);
+                }
             }
         }
-        EntityKind::ObjectProperty
+        None
     }
 
     /// Table 8: the reification blank nodes.
@@ -3180,23 +3491,6 @@ impl<'a> Parser<'a> {
                     {
                         return Some((AxiomKind::FunctionalDataProperty(d), ts));
                     }
-                    // an undeclared property: lenient mode reads it as an object property
-                    if let TermRef::NamedNode(sn) = s
-                        && !self.strict
-                        && self.typing.kinds(sn.as_str()).property().is_none()
-                        && self.typing.infer(sn.as_str(), EntityKind::ObjectProperty)
-                    {
-                        self.warn(
-                            "undeclared",
-                            format!(
-                                "<{}> is not declared and was read as ObjectProperty from its characteristic",
-                                sn.as_str()
-                            ),
-                            vec![i],
-                        );
-                        let e = ObjectPropertyExpression::Property(ObjectProperty(sn.into_owned()));
-                        return ope_axiom(e).map(|k| (k, ts));
-                    }
                     return None;
                 }
                 v::OWL_DEPRECATED_CLASS | v::OWL_DEPRECATED_PROPERTY => {
@@ -3220,15 +3514,18 @@ impl<'a> Parser<'a> {
                     if self.strict {
                         return None;
                     }
-                    self.typing.infer(sn.as_str(), EntityKind::Class);
-                    self.warn(
-                        "undeclared",
-                        format!(
-                            "<{}> is typed rdfs:Class and was read as a class declaration",
-                            sn.as_str()
-                        ),
-                        vec![i],
-                    );
+                    // The inference pass reports accepted repairs, including
+                    // those on names declared in another role.
+                    if !self.typing.is(sn.as_str(), EntityKind::Class) {
+                        self.warn(
+                            "undeclared",
+                            format!(
+                                "<{}> is typed rdfs:Class and was read as a class declaration",
+                                sn.as_str()
+                            ),
+                            vec![i],
+                        );
+                    }
                     return Some((
                         AxiomKind::Declaration(Entity::Class(Class(sn.into_owned()))),
                         ts,
@@ -3814,11 +4111,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn mentions(t: &Triple, iri: &str) -> bool {
-    let n = |x: &NamedNode| x.as_str() == iri;
-    matches!(&t.subject, NamedOrBlankNode::NamedNode(s) if n(s))
-        || n(&t.predicate)
-        || matches!(&t.object, Term::NamedNode(o) if n(o))
+fn inferable_predicate(p: &str) -> bool {
+    !v::is_reserved(p) && !p.starts_with(v::SWRL)
 }
 
 #[cfg(test)]
