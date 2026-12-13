@@ -66,7 +66,7 @@
 
   async function submit(e: Event) {
     e.preventDefault();
-    if (!validName || exists || noGraphs) return;
+    if (busy || !validName || exists || noGraphs) return;
     busy = true;
     error = null;
     try {
@@ -88,7 +88,7 @@
   }
 </script>
 
-<Modal bind:open title="Clone {source}" onclose={() => (error = null)}>
+<Modal closeDisabled={busy} bind:open title="Clone {source}" onclose={() => (error = null)}>
   <form id="clone-ds" onsubmit={submit} class="form">
     <p class="faint intro">
       Copies the current data into a new, independent dataset. Changes to the copy never affect
@@ -188,7 +188,7 @@
     </details>
   </form>
   {#snippet actions()}
-    <button class="btn" type="button" onclick={() => (open = false)}>Cancel</button>
+    <button class="btn" disabled={busy} type="button" onclick={() => (open = false)}>Cancel</button>
     <button
       class="btn primary"
       type="submit"

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { cancelTask, followTask, isActive } from '$lib/backups';
@@ -20,12 +19,19 @@
   const t = $derived(current ?? task);
   const pct = $derived(t.progress != null ? Math.round(t.progress * 100) : null);
 
-  onMount(() => {
+  let retry = $state(0);
+  $effect(() => {
+    void retry;
+    if (!isActive(task)) return;
+    error = null;
     const ctl = new AbortController();
     followTask(task.id, (x) => (current = x), { signal: ctl.signal }).then(
-      (x) => onfinish?.(x),
+      (x) => {
+        if (!ctl.signal.aborted) onfinish?.(x);
+      },
       (e) => {
-        if (!(e instanceof DOMException && e.name === 'AbortError')) error = api.errorMessage(e);
+        if (!ctl.signal.aborted && !(e instanceof DOMException && e.name === 'AbortError'))
+          error = api.errorMessage(e);
       },
     );
     return () => ctl.abort();
@@ -76,7 +82,8 @@
     </div>
   {/if}
   {#if t.message}<p class="msg">{t.message}</p>{/if}
-  {#if error}<p class="msg bad">Could not follow the task: {error}</p>{/if}
+  {#if error}<p class="msg bad">Could not follow the task. {error}</p>
+    <button class="btn sm" onclick={() => retry++}>Retry status</button>{/if}
 </div>
 
 <style>

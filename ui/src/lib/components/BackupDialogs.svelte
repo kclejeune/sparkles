@@ -93,7 +93,12 @@
 />
 <VerifyDialog bind:target={verify} onfinished={() => onchanged?.()} />
 
-<Modal open={del != null} title="Delete backup?" onclose={() => (del = null)}>
+<Modal
+  closeDisabled={deleting}
+  open={del != null}
+  title="Delete backup?"
+  onclose={() => (del = null)}
+>
   {#if del}
     <p>
       This deletes the manifest of <strong class="mono">{del.name}</strong> (commit {del.commit.seq} of
@@ -113,7 +118,7 @@
     {#if error}<div class="error-box">{error}</div>{/if}
   {/if}
   {#snippet actions()}
-    <button class="btn" onclick={() => (del = null)}>Cancel</button>
+    <button class="btn" disabled={deleting} onclick={() => (del = null)}>Cancel</button>
     <button
       class="btn danger solid"
       onclick={remove}

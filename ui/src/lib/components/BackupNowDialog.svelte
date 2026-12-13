@@ -42,7 +42,7 @@
 
   async function submit(e: Event) {
     e.preventDefault();
-    if (!dataset || !repository || !nameOk) return;
+    if (busy || !dataset || !repository || !nameOk) return;
     busy = true;
     error = null;
     try {
@@ -62,7 +62,12 @@
   }
 </script>
 
-<Modal open={dataset != null} title="Back up {dataset ?? ''}" onclose={() => (dataset = null)}>
+<Modal
+  closeDisabled={busy}
+  open={dataset != null}
+  title="Back up {dataset ?? ''}"
+  onclose={() => (dataset = null)}
+>
   <form id="backup-now" class="form" onsubmit={submit}>
     <p class="faint intro">
       Copies the dataset at its current commit into a repository. Writes can continue during the
@@ -106,7 +111,9 @@
     {#if error}<div class="error-box">{error}</div>{/if}
   </form>
   {#snippet actions()}
-    <button class="btn" type="button" onclick={() => (dataset = null)}>Cancel</button>
+    <button class="btn" disabled={busy} type="button" onclick={() => (dataset = null)}
+      >Cancel</button
+    >
     <button
       class="btn primary"
       type="submit"

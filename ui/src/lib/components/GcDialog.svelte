@@ -3,6 +3,7 @@
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs, fmtRelative } from '$lib/format';
   import Modal from './Modal.svelte';
+  import TaskRecovery from './TaskRecovery.svelte';
   import TaskProgress from './TaskProgress.svelte';
 
   let {
@@ -46,7 +47,16 @@
 
   const reportOf = (t: api.Task) =>
     t.state === 'done' && t.detail ? (t.detail as b.GcReport) : null;
+  let recovery: TaskRecovery | undefined = $state();
+  function dismiss() {
+    if (busy) return;
+    const pending = real?.task ?? dry?.task;
+    if (pending) recovery?.follow(`Garbage collection for ${repository?.name}`, pending);
+    repository = null;
+  }
 </script>
+
+<TaskRecovery bind:this={recovery} onfinish={() => onfinished?.()} />
 
 {#snippet summary(r: b.GcReport)}
   <dl class="figures">
@@ -74,10 +84,11 @@
 {/snippet}
 
 <Modal
+  closeDisabled={busy}
   open={repository != null}
   title="Garbage collection: {repository?.name ?? ''}"
   width={540}
-  onclose={() => (repository = null)}
+  onclose={dismiss}
 >
   <p class="small muted">
     Deletes blobs that no backup references. Start with a dry run to see what would be deleted.
@@ -103,7 +114,7 @@
       <TaskProgress
         task={dry.task}
         onfinish={(t) => {
-          if (dry) dry.report = reportOf(t);
+          if (dry) dry = { task: t, report: reportOf(t) };
         }}
       />
     {/key}
@@ -115,7 +126,7 @@
       <TaskProgress
         task={real.task}
         onfinish={(t) => {
-          if (real) real.report = reportOf(t);
+          if (real) real = { task: t, report: reportOf(t) };
           onfinished?.();
         }}
       />
@@ -124,7 +135,7 @@
   {/if}
   {#if error}<div class="error-box">{error}</div>{/if}
   {#snippet actions()}
-    <button class="btn" onclick={() => (repository = null)}>{real ? 'Close' : 'Cancel'}</button>
+    <button class="btn" disabled={busy} onclick={dismiss}>{real ? 'Close' : 'Cancel'}</button>
     {#if !dry}
       <button class="btn primary" onclick={() => start(true)} disabled={busy || !(graceHours >= 0)}>
         {#if busy}<span class="spinner"></span>{/if} Dry run

@@ -50,6 +50,10 @@
     if (closeDisabled) dialog?.showModal();
     else close();
   }}
+  onkeydown={(e) => {
+    // Leave the native close request to the top dialog only.
+    if (e.key === 'Escape') e.stopPropagation();
+  }}
   oncancel={(e) => {
     if (closeDisabled) e.preventDefault();
   }}

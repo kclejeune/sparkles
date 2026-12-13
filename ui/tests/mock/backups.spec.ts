@@ -271,3 +271,22 @@ test('a running backup task can be cancelled from Activity', async ({ page, requ
   const after = await (await request.get(`/$/tasks/${task.id}`)).json();
   expect(after.state).toBe('cancelled');
 });
+
+test('a dismissed GC dry run keeps its report on the repository page', async ({ page }) => {
+  await page.goto('/ui/admin/backups?tab=repositories');
+  await page
+    .getByRole('article', { name: 'local' })
+    .getByRole('button', { name: 'Run GC' })
+    .click();
+  const dialog = page.getByRole('dialog', { name: 'Garbage collection: local' });
+  await dialog.getByRole('button', { name: 'Dry run' }).click();
+  await expect(dialog.locator('.task')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  const operation = page.getByRole('region', { name: 'Garbage collection for local' });
+  await expect(operation).toContainText('Done', { timeout: 15000 });
+  await operation.getByText('Task report').click();
+  await expect(operation.locator('pre')).toContainText('"dryRun": true');
+  await operation.getByRole('button', { name: 'Dismiss outcome' }).click();
+  await expect(operation).toBeHidden();
+});

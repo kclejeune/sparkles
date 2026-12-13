@@ -1,0 +1,47 @@
+<script lang="ts">
+  import type { Task } from '$lib/api';
+  import { isActive } from '$lib/backups';
+  import TaskProgress from './TaskProgress.svelte';
+
+  let { onfinish }: { onfinish?: (task: Task) => void } = $props();
+  type Job = { title: string; task: Task };
+  let jobs = $state<Job[]>([]);
+
+  /** Keep each dismissed operation in the owning view even if a new dialog opens. */
+  export function follow(title: string, task: Task) {
+    if (!jobs.some((j) => j.task.id === task.id)) jobs.unshift({ title, task });
+  }
+</script>
+
+{#each jobs as job (job.task.id)}
+  <section class="panel" aria-label={job.title}>
+    <div class="panel-head">
+      <strong>{job.title}</strong>
+      {#if !isActive(job.task)}
+        <button class="btn sm" onclick={() => (jobs = jobs.filter((j) => j !== job))}
+          >Dismiss outcome</button
+        >
+      {/if}
+    </div>
+    <TaskProgress
+      task={job.task}
+      onfinish={(t) => {
+        job.task = t;
+        onfinish?.(t);
+      }}
+    />
+    {#if job.task.detail != null}
+      <details>
+        <summary>Task report</summary>
+        <pre>{JSON.stringify(job.task.detail, null, 2)}</pre>
+      </details>
+    {/if}
+  </section>
+{/each}
+
+<style>
+  pre {
+    overflow: auto;
+    max-height: 16rem;
+  }
+</style>

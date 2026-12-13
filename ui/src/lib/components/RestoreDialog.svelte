@@ -9,6 +9,7 @@
   import { fmtBytes, fmtInt, fmtTime } from '$lib/format';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import TaskRecovery from './TaskRecovery.svelte';
   import TaskProgress from './TaskProgress.svelte';
 
   let {
@@ -148,6 +149,7 @@
   }
 
   function finished(t: api.Task) {
+    task = t;
     result = t;
     if (t.state === 'done') {
       toasts.push(
@@ -162,14 +164,30 @@
   const pick = (key: string) => {
     chosen = options.find((o) => `${o.repository}/${o.name}` === key) ?? chosen;
   };
+  let recovery: TaskRecovery | undefined = $state();
+  function dismiss() {
+    if (busy) return;
+    const pending = task;
+    if (pending)
+      recovery?.follow(`Restore ${submitted?.backup.name} into /${submitted?.target}`, pending);
+    backup = null;
+  }
 </script>
+
+<TaskRecovery
+  bind:this={recovery}
+  onfinish={(t) => {
+    if (t.state === 'done') void app.refreshDatasets();
+    onfinished?.(t);
+  }}
+/>
 
 <Modal
   open={backup != null}
   title="Restore {cur?.dataset.name ?? ''}"
   width={600}
   closeDisabled={busy}
-  onclose={() => (backup = null)}
+  onclose={dismiss}
 >
   {#if cur}
     {#if !task || !submitted}
@@ -368,7 +386,7 @@
           <a
             class="btn sm"
             href={resolve('/datasets/[name]', { name: result.target ?? sub.target })}
-            onclick={() => (backup = null)}>Open</a
+            onclick={dismiss}>Open</a
           >
         </p>
       {/if}
@@ -377,9 +395,9 @@
 
   {#snippet actions()}
     {#if task}
-      <button class="btn primary" onclick={() => (backup = null)}>Close</button>
+      <button class="btn primary" onclick={dismiss}>Close</button>
     {:else}
-      <button class="btn" disabled={busy} onclick={() => (backup = null)}>Cancel</button>
+      <button class="btn" disabled={busy} onclick={dismiss}>Cancel</button>
       <button
         class="btn primary"
         class:danger={mode === 'replace'}

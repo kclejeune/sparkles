@@ -3,6 +3,7 @@
   import * as b from '$lib/backups';
   import { fmtBytes, fmtInt, fmtMs } from '$lib/format';
   import Modal from './Modal.svelte';
+  import TaskRecovery from './TaskRecovery.svelte';
   import TaskProgress from './TaskProgress.svelte';
 
   let {
@@ -73,14 +74,24 @@
   }
 
   function finished(t: api.Task) {
+    task = t;
     if (t.state === 'done' && t.detail) report = t.detail as b.VerifyReport;
     onfinished?.();
   }
 
   const failed = $derived(report?.backups.filter((x) => x.status !== 'ok') ?? []);
+  let recovery: TaskRecovery | undefined = $state();
+  function dismiss() {
+    if (busy) return;
+    const pending = task;
+    if (pending) recovery?.follow(title, pending);
+    target = null;
+  }
 </script>
 
-<Modal open={target != null} {title} width={520} onclose={() => (target = null)}>
+<TaskRecovery bind:this={recovery} onfinish={() => onfinished?.()} />
+
+<Modal closeDisabled={busy} open={target != null} {title} width={520} onclose={dismiss}>
   {#if !task}
     <fieldset class="levels">
       <legend>Depth</legend>
@@ -149,7 +160,7 @@
     {/if}
   {/if}
   {#snippet actions()}
-    <button class="btn" onclick={() => (target = null)}>{task ? 'Close' : 'Cancel'}</button>
+    <button class="btn" disabled={busy} onclick={dismiss}>{task ? 'Close' : 'Cancel'}</button>
     {#if !task}
       <button class="btn primary" onclick={start} disabled={busy}>
         {#if busy}<span class="spinner"></span>{/if} Verify
