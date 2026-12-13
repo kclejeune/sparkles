@@ -33,6 +33,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use sparkles_core::id::{Id, Tag};
+use std::cell::Cell;
 use std::cmp::Ordering as CmpOrdering;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,57 @@ use std::sync::{Arc, Mutex};
 type FrontierTuple = SmallVec<[u64; 4]>;
 
 const BASE_BATCH: usize = 8;
+
+/// Count work across a whole phase, including the inside of a single comparison.
+fn frontier_poll(limits: &Limits) -> impl Fn() -> anyhow::Result<()> {
+    let ticks = Cell::new(0u8);
+    move || {
+        let n = ticks.get().wrapping_add(1);
+        ticks.set(n);
+        if n == 0 && limits.stopped() {
+            return Err(limits.stop_error());
+        }
+        Ok(())
+    }
+}
+
+/// Compact in place, preserving the order that determines fresh null identities.
+/// Drop discarded spills as we go so a long run of duplicates stays interruptible.
+fn compact_frontiers(
+    rows: &mut Vec<FrontierTuple>,
+    poll: &impl Fn() -> anyhow::Result<()>,
+    mut keep: impl FnMut(usize, &FrontierTuple, Option<&FrontierTuple>) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let mut written = 0usize;
+    for read in 0..rows.len() {
+        poll()?;
+        if keep(read, &rows[read], rows[..written].last())? {
+            rows.swap(written, read);
+            written += 1;
+        } else {
+            rows[read] = FrontierTuple::new();
+        }
+    }
+    rows.truncate(written);
+    Ok(())
+}
+
+fn different_frontier(
+    a: &FrontierTuple,
+    b: &FrontierTuple,
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    if a.len() != b.len() {
+        return Ok(true);
+    }
+    for (x, y) in a.iter().zip(b) {
+        poll()?;
+        if x != y {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 #[cfg(test)]
 type BaseMeterHook = Box<dyn FnMut(u64) + Send>;
@@ -349,7 +401,6 @@ fn collect_frontiers(
         0
     };
 
-    type WorkerResult = (Vec<FrontierTuple>, Held, Option<anyhow::Error>);
     let eval_item = |item: &Item<'_>| -> WorkerResult {
         if abort.load(Ordering::Relaxed)
             || limits.stopped()
@@ -472,7 +523,14 @@ fn collect_frontiers(
             }
             let set_bytes = table_bytes(local_seen.capacity(), size_of::<FrontierTuple>());
             local_out = Vec::with_capacity(n);
-            local_out.extend(local_seen.drain());
+            let poll = frontier_poll(limits);
+            for row in local_seen.drain() {
+                if let Err(e) = poll() {
+                    abort.store(true, Ordering::Relaxed);
+                    return (Vec::new(), Held::new(&limits.budget), Some(e));
+                }
+                local_out.push(row);
+            }
             drop(local_seen);
             local_held.shrink(set_bytes.min(local_held.bytes()));
         }
@@ -495,69 +553,85 @@ fn collect_frontiers(
     drop(work_held);
     drop(split_held);
 
+    consolidate_frontiers(
+        parts,
+        parts_held,
+        cr.frontier.len(),
+        terms,
+        limits,
+        &frontier_poll(limits),
+    )
+    .map_err(|e| match BudgetFailure::from_anyhow(&e) {
+        Some(m) => memory(m),
+        None => e,
+    })
+}
+
+type WorkerResult = (Vec<FrontierTuple>, Held, Option<anyhow::Error>);
+
+/// Workers have joined. Keep their charges until the rows move into the global
+/// buffer and carry each spilled tuple's charge through sorting and deduplication.
+fn consolidate_frontiers(
+    mut parts: Vec<WorkerResult>,
+    parts_held: Held,
+    width: usize,
+    terms: &Terms,
+    limits: &Limits,
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<FrontierTuple>, Held)> {
     if limits.stopped() {
         return Err(limits.stop_error());
     }
-
-    let part_vecs_held = Held::try_new_exact(
-        &limits.budget,
-        parts
-            .len()
-            .saturating_mul(size_of::<(Vec<FrontierTuple>, Held)>()),
-    )
-    .map_err(memory)?;
     let mut total = 0usize;
-    let mut part_vecs: Vec<(Vec<FrontierTuple>, Held)> = Vec::with_capacity(parts.len());
-    for (v, h, err) in parts {
-        if let Some(e) = err {
-            return Err(match BudgetFailure::from_anyhow(&e) {
-                Some(m) => memory(m),
-                None => e,
-            });
+    for (rows, _, err) in &mut parts {
+        poll()?;
+        if let Some(e) = err.take() {
+            return Err(e);
         }
-        total = total.saturating_add(v.len());
-        part_vecs.push((v, h));
+        total = total.saturating_add(rows.len());
+    }
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
+    if total == 0 {
+        return Ok((Vec::new(), Held::new(&limits.budget)));
+    }
+    if width == 0 {
+        drop(parts);
+        drop(parts_held);
+        let h = Held::try_new_exact(&limits.budget, size_of::<FrontierTuple>())?;
+        return Ok((vec![FrontierTuple::new()], h));
+    }
+
+    let spilled_bytes = if width > 4 {
+        width * size_of::<u64>()
+    } else {
+        0
+    };
+    let mut held = Held::new(&limits.budget);
+    held.try_grow(total.saturating_mul(size_of::<FrontierTuple>()))?;
+    let mut frontiers = Vec::with_capacity(total);
+    for (rows, mut h, _) in parts {
+        poll()?;
+        let spill = rows.len().saturating_mul(spilled_bytes);
+        held.absorb(h.split(spill.min(h.bytes())));
+        for row in rows {
+            poll()?;
+            frontiers.push(row);
+        }
     }
     drop(parts_held);
 
-    if empty_frontier {
-        drop(part_vecs);
-        drop(part_vecs_held);
-        return if total > 0 {
-            let h =
-                Held::try_new_exact(&limits.budget, size_of::<FrontierTuple>()).map_err(memory)?;
-            Ok((vec![FrontierTuple::new()], h))
-        } else {
-            Ok((Vec::new(), Held::new(&limits.budget)))
-        };
-    }
-
-    if total == 0 {
-        drop(part_vecs);
-        drop(part_vecs_held);
-        return Ok((Vec::new(), Held::new(&limits.budget)));
-    }
-
-    let mut held = Held::new(&limits.budget);
-    held.try_grow(total.saturating_mul(size_of::<FrontierTuple>()))
-        .map_err(memory)?;
-    let mut frontiers: Vec<FrontierTuple> = Vec::with_capacity(total);
-    for (mut v, mut h) in part_vecs {
-        let vec_cap_bytes = v.capacity().saturating_mul(size_of::<FrontierTuple>());
-        let spilled_kept = v.len().saturating_mul(spilled_bytes);
-        let spilled_credit = h.split(spilled_kept.min(h.bytes()));
-        held.absorb(spilled_credit);
-        frontiers.append(&mut v);
-        drop(v);
-        h.shrink(vec_cap_bytes.min(h.bytes()));
-        drop(h);
-    }
-    drop(part_vecs_held);
-
-    // Sort deterministically across 1, 4, and 16 threads, then deduplicate.
-    sort_frontiers(&mut frontiers, terms, &limits.budget).map_err(memory)?;
+    // Sort deterministically across workers, then deduplicate by raw identity.
+    sort_frontiers(&mut frontiers, terms, &limits.budget, poll)?;
     let before_dedup = frontiers.len();
-    frontiers.dedup();
+    compact_frontiers(&mut frontiers, poll, |_, row, prev| match prev {
+        Some(prev) => different_frontier(row, prev, poll),
+        None => Ok(true),
+    })?;
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
     let dropped = before_dedup - frontiers.len();
     if dropped > 0 && spilled_bytes > 0 {
         held.shrink((dropped * spilled_bytes).min(held.bytes()));
@@ -610,6 +684,22 @@ fn local_rank(t: Option<&LocalTerm>) -> u8 {
     }
 }
 
+/// A literal or rule label can have an arbitrarily long common prefix.
+fn cmp_bytes(
+    a: &[u8],
+    b: &[u8],
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<CmpOrdering> {
+    for (x, y) in a.chunks(256).zip(b.chunks(256)) {
+        poll()?;
+        let ord = x.cmp(y);
+        if ord != CmpOrdering::Equal {
+            return Ok(ord);
+        }
+    }
+    Ok(a.len().cmp(&b.len()))
+}
+
 /// Canonical, thread-count-independent comparator over term IDs using an explicit
 /// iterative continuation stack charged to `Budget` via `scratch` (no arbitrary
 /// recursion depth cutoff and no unbudgeted heap spills). Terms form an append-only
@@ -620,7 +710,8 @@ fn cmp_term_id<'t>(
     a: u64,
     b: u64,
     scratch: &mut CmpScratch<'t>,
-) -> Result<CmpOrdering, BudgetFailure> {
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<CmpOrdering> {
     if a == b {
         return Ok(CmpOrdering::Equal);
     }
@@ -647,6 +738,7 @@ fn cmp_term_id<'t>(
     let mut current = CmpTask::Term(a, b);
 
     'outer: loop {
+        poll()?;
         match current {
             CmpTask::Term(x, y) => {
                 if x != y {
@@ -667,7 +759,7 @@ fn cmp_term_id<'t>(
                     match (tx, ty) {
                         (Some(LocalTerm::Key(kx)), Some(LocalTerm::Key(ky)))
                         | (Some(LocalTerm::RuleBNode(kx)), Some(LocalTerm::RuleBNode(ky))) => {
-                            let ord = kx.cmp(ky);
+                            let ord = cmp_bytes(kx, ky, poll)?;
                             if ord != CmpOrdering::Equal {
                                 return Ok(ord);
                             }
@@ -709,13 +801,13 @@ fn cmp_term_id<'t>(
                                         });
                                         continue 'outer;
                                     }
-                                    let ord = kx.cmp(ky);
+                                    let ord = cmp_bytes(kx, ky, poll)?;
                                     if ord != CmpOrdering::Equal {
                                         return Ok(ord);
                                     }
                                 }
                                 _ => {
-                                    let ord = kx.cmp(ky);
+                                    let ord = cmp_bytes(kx, ky, poll)?;
                                     if ord != CmpOrdering::Equal {
                                         return Ok(ord);
                                     }
@@ -735,7 +827,7 @@ fn cmp_term_id<'t>(
                                 });
                                 continue 'outer;
                             }
-                            let ord = kx.cmp(ky);
+                            let ord = cmp_bytes(kx, ky, poll)?;
                             if ord != CmpOrdering::Equal {
                                 return Ok(ord);
                             }
@@ -753,6 +845,7 @@ fn cmp_term_id<'t>(
                 let (wb, tb) = sb.as_chunks::<8>();
                 let min_len = wa.len().min(wb.len());
                 while pos < min_len {
+                    poll()?;
                     let xa = u64::from_le_bytes(wa[pos]);
                     let xb = u64::from_le_bytes(wb[pos]);
                     pos += 1;
@@ -783,9 +876,11 @@ fn cmp_frontier<'t>(
     a: &[u64],
     b: &[u64],
     scratch: &mut CmpScratch<'t>,
-) -> Result<CmpOrdering, BudgetFailure> {
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<CmpOrdering> {
     for (&x, &y) in a.iter().zip(b.iter()) {
-        let ord = cmp_term_id(terms, x, y, scratch)?;
+        poll()?;
+        let ord = cmp_term_id(terms, x, y, scratch, poll)?;
         if ord != CmpOrdering::Equal {
             return Ok(ord);
         }
@@ -800,50 +895,12 @@ fn sort_frontiers(
     frontiers: &mut [FrontierTuple],
     terms: &Terms,
     budget: &Arc<Budget>,
-) -> Result<(), BudgetFailure> {
-    let n = frontiers.len();
-    if n <= 1 {
-        return Ok(());
-    }
+    poll: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut scratch = CmpScratch::new(budget);
-    for start in (0..n / 2).rev() {
-        sift_down(frontiers, start, n, terms, &mut scratch)?;
-    }
-    for end in (1..n).rev() {
-        frontiers.swap(0, end);
-        sift_down(frontiers, 0, end, terms, &mut scratch)?;
-    }
-    drop(scratch);
-    Ok(())
-}
-
-fn sift_down<'t>(
-    frontiers: &mut [FrontierTuple],
-    mut root: usize,
-    end: usize,
-    terms: &'t Terms,
-    scratch: &mut CmpScratch<'t>,
-) -> Result<(), BudgetFailure> {
-    loop {
-        let left = root * 2 + 1;
-        if left >= end {
-            return Ok(());
-        }
-        let mut child = left;
-        let right = left + 1;
-        if right < end
-            && cmp_frontier(terms, &frontiers[child], &frontiers[right], scratch)?
-                == CmpOrdering::Less
-        {
-            child = right;
-        }
-        if cmp_frontier(terms, &frontiers[root], &frontiers[child], scratch)? == CmpOrdering::Less {
-            frontiers.swap(root, child);
-            root = child;
-        } else {
-            return Ok(());
-        }
-    }
+    sparkles_budget::sort_checked_by(frontiers, poll, |a, b| {
+        cmp_frontier(terms, a, b, &mut scratch, poll)
+    })
 }
 
 /// Filter `frontiers` to those for which NO single assignment to `cr.exists`
@@ -942,12 +999,12 @@ fn filter_unsatisfied_frontiers(
     } else {
         0
     };
-    let mut idx = 0usize;
-    frontiers.retain(|_| {
-        let keep = satisfied[idx] == 0;
-        idx += 1;
-        keep
-    });
+    compact_frontiers(&mut frontiers, &frontier_poll(limits), |i, _, _| {
+        Ok(satisfied[i] == 0)
+    })?;
+    if limits.stopped() {
+        return Err(limits.stop_error());
+    }
     let dropped = satisfied.len() - frontiers.len();
     drop(satisfied);
     drop(flags_held);
@@ -2694,6 +2751,100 @@ mod tests {
         terms.set_budget(&setup_budget).unwrap();
     }
 
+    #[test]
+    fn after_workers_join_cancellation_interrupts_a_single_large_part() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let limits = crate::witness_limits(
+            &budget,
+            &crate::ReasonOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+        );
+        let rows: Vec<FrontierTuple> = (0..4096).rev().map(|i| smallvec::smallvec![i]).collect();
+        let charge =
+            Held::try_new_exact(&budget, rows.capacity() * size_of::<FrontierTuple>()).unwrap();
+        let parts = vec![(rows, charge, None)];
+        let parts_held = Held::try_new_exact(&budget, size_of::<WorkerResult>()).unwrap();
+        let tick = frontier_poll(&limits);
+        let calls = Cell::new(0);
+        let result = consolidate_frontiers(parts, parts_held, 1, &terms, &limits, &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 300 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            tick()
+        });
+        assert!(result.unwrap_err().to_string().contains("cancelled"));
+        assert_eq!(calls.get(), 512);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn chase_polls_inside_the_sort_nested_terms_and_duplicate_prefixes() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let budget = Budget::unlimited();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let limits = crate::witness_limits(
+            &budget,
+            &crate::ReasonOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+        );
+        let mut a = 1;
+        let mut b = 2;
+        for _ in 0..512 {
+            a = terms.try_skolem(&[a, 3]).unwrap();
+            b = terms.try_skolem(&[b, 3]).unwrap();
+        }
+        let mut rows = [smallvec::smallvec![b], smallvec::smallvec![a]];
+        let tick = frontier_poll(&limits);
+        let calls = Cell::new(0);
+        let err = sort_frontiers(&mut rows, &terms, &budget, &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 100 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            tick()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(calls.get(), 256);
+        assert!(budget.peak() > 0);
+        assert_eq!(budget.used(), 0);
+
+        let long = smallvec::smallvec![1; 1024];
+        let mut duplicates = vec![long; 2];
+        let poll = frontier_poll(&limits);
+        let err = compact_frontiers(&mut duplicates, &poll, |_, row, prev| match prev {
+            None => Ok(true),
+            Some(prev) => different_frontier(row, prev, &poll),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        let bytes = vec![0; 1 << 17];
+        assert!(
+            cmp_bytes(&bytes, &bytes, &poll)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+
+        cancel.store(false, Ordering::Relaxed);
+        let limits = Limits {
+            deadline: Some(std::time::Instant::now()),
+            ..crate::witness_limits(&budget, &Default::default())
+        };
+        let mut rows: Vec<_> = (0..2048).rev().map(|i| smallvec::smallvec![i]).collect();
+        let err = sort_frontiers(&mut rows, &terms, &budget, &frontier_poll(&limits)).unwrap_err();
+        assert!(err.to_string().contains("deadline"));
+    }
+
     /// P1-3 regression: `cmp_term_id` must compare nested `makeSkolem` chains beyond depth
     /// 32 without falling back to raw worker-arrival local IDs.
     #[test]
@@ -2742,11 +2893,11 @@ mod tests {
         );
         let mut scratch = CmpScratch::new(&budget);
         assert_eq!(
-            cmp_term_id(&terms, lo_unary, hi_unary, &mut scratch).unwrap(),
+            cmp_term_id(&terms, lo_unary, hi_unary, &mut scratch, &|| Ok(())).unwrap(),
             CmpOrdering::Less
         );
         assert_eq!(
-            cmp_term_id(&terms, hi_unary, lo_unary, &mut scratch).unwrap(),
+            cmp_term_id(&terms, hi_unary, lo_unary, &mut scratch, &|| Ok(())).unwrap(),
             CmpOrdering::Greater
         );
         assert_eq!(
@@ -2766,11 +2917,11 @@ mod tests {
         }
         assert!(lo_bin > hi_bin);
         assert_eq!(
-            cmp_term_id(&terms, lo_bin, hi_bin, &mut scratch).unwrap(),
+            cmp_term_id(&terms, lo_bin, hi_bin, &mut scratch, &|| Ok(())).unwrap(),
             CmpOrdering::Less
         );
         assert_eq!(
-            cmp_term_id(&terms, hi_bin, lo_bin, &mut scratch).unwrap(),
+            cmp_term_id(&terms, hi_bin, lo_bin, &mut scratch, &|| Ok(())).unwrap(),
             CmpOrdering::Greater
         );
         drop(scratch);
@@ -2842,13 +2993,12 @@ mod tests {
             smallvec::smallvec![mid_bin],
         ];
         let (res, peak_heap) = crate::alloc_probe::peak_of(|| {
-            sort_frontiers(&mut tight_frontiers, &terms, &tight_budget)
+            sort_frontiers(&mut tight_frontiers, &terms, &tight_budget, &|| Ok(()))
         });
         let err = res.expect_err("35-stage binary chain comparator stack must exceed tight budget");
-        let err_any: anyhow::Error = err.into();
         assert!(
-            BudgetFailure::from_anyhow(&err_any).is_some(),
-            "expected BudgetFailure, got {err_any:#}"
+            BudgetFailure::from_anyhow(&err).is_some(),
+            "expected BudgetFailure, got {err:#}"
         );
         assert_eq!(
             tight_budget.used(),
@@ -2871,7 +3021,7 @@ mod tests {
             smallvec::smallvec![mid_bin],
             smallvec::smallvec![hi_bin],
         ];
-        sort_frontiers(&mut frontiers, &terms, &ample_budget)
+        sort_frontiers(&mut frontiers, &terms, &ample_budget, &|| Ok(()))
             .expect("ample budget must sort 35-stage binary makeSkolem frontiers");
         let expected: Vec<FrontierTuple> = vec![
             smallvec::smallvec![lo_bin],

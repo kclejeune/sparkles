@@ -881,17 +881,14 @@ fn drop_charged_vec<T>(v: Vec<T>, held: &mut Held) {
     }
 }
 
-/// Sort `v` in ascending order and remove duplicate elements in place, polling
-/// `poll.tick()?` on every heapsort sift step and dedup step so large retained
-/// buckets cannot delay cancellation or deadline handling.
-fn sort_and_dedup_polled(v: &mut Vec<u64>, poll: &mut Poll<'_>) -> anyhow::Result<()> {
-    let n = v.len();
-    if n <= 1 {
+/// Sort and compact fixed-size keys without allocating a second buffer.
+fn sort_and_dedup_polled<T: Copy + Ord>(v: &mut Vec<T>, poll: &mut Poll<'_>) -> anyhow::Result<()> {
+    if v.len() < 2 {
         return Ok(());
     }
-    sort_polled_by_key(v, poll, |v| v)?;
+    sparkles_budget::sort_checked(v, || poll.tick())?;
     let mut write = 1usize;
-    for read in 1..n {
+    for read in 1..v.len() {
         poll.tick()?;
         if v[read] != v[write - 1] {
             v[write] = v[read];
@@ -902,49 +899,16 @@ fn sort_and_dedup_polled(v: &mut Vec<u64>, poll: &mut Poll<'_>) -> anyhow::Resul
     Ok(())
 }
 
-fn sort_polled_by_key<K: Ord>(
-    slice: &mut [u64],
-    poll: &mut Poll<'_>,
-    key: impl Fn(u64) -> K,
-) -> anyhow::Result<()> {
-    let n = slice.len();
-    for start in (0..n / 2).rev() {
-        sift_down_polled(slice, start, n, poll, &key)?;
-    }
-    for end in (1..n).rev() {
-        slice.swap(0, end);
-        sift_down_polled(slice, 0, end, poll, &key)?;
-    }
-    Ok(())
-}
-
-fn sift_down_polled<K: Ord>(
-    slice: &mut [u64],
-    mut root: usize,
-    end: usize,
-    poll: &mut Poll<'_>,
-    key: &impl Fn(u64) -> K,
-) -> anyhow::Result<()> {
-    loop {
+/// Both schema and delta tuple ordering can compare arbitrarily long common
+/// prefixes. Charge a tick even for a comparison that ends at the first word.
+fn compare_key(a: &[u64], b: &[u64], poll: &mut Poll<'_>) -> anyhow::Result<std::cmp::Ordering> {
+    for (x, y) in a.iter().zip(b) {
         poll.tick()?;
-        let left = 2 * root + 1;
-        if left >= end {
-            break;
-        }
-        let right = left + 1;
-        let largest = if right < end && key(slice[right]) > key(slice[left]) {
-            right
-        } else {
-            left
-        };
-        if key(slice[largest]) > key(slice[root]) {
-            slice.swap(root, largest);
-            root = largest;
-        } else {
-            break;
+        if x != y {
+            return Ok(x.cmp(y));
         }
     }
-    Ok(())
+    Ok(a.len().cmp(&b.len()))
 }
 
 fn set_insert_charged<T: Eq + std::hash::Hash>(
@@ -1923,8 +1887,7 @@ fn collect_has_key_schemas(
             Ok(true)
         },
     )?;
-    heads.sort_unstable();
-    heads.dedup();
+    sort_and_dedup_polled(&mut heads, poll)?;
 
     let max_len = if want_multi {
         usize::MAX
@@ -1998,8 +1961,26 @@ fn collect_has_key_schemas(
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
+    // Every comparison polls, including the final scan for duplicates.
+    let mut compare = |a: &KeySchema, b: &KeySchema| -> anyhow::Result<std::cmp::Ordering> {
+        poll.tick()?;
+        if a.0 != b.0 {
+            return Ok(a.0.cmp(&b.0));
+        }
+        Ok(compare_key(&a.1, &b.1, poll)?.then_with(|| a.2.cmp(&b.2)))
+    };
+    sparkles_budget::sort_checked_by(&mut out, || Ok(()), &mut compare)?;
+    let mut write = 0;
+    for read in 0..out.len() {
+        if write == 0 || !compare(&out[write - 1], &out[read])?.is_eq() {
+            out.swap(write, read);
+            write += 1;
+        } else if out[read].1.spilled() {
+            let duplicate = std::mem::take(&mut out[read].1);
+            drop_charged_vec(duplicate.into_vec(), held);
+        }
+    }
+    out.truncate(write);
     Ok(out)
 }
 
@@ -2493,7 +2474,12 @@ fn eval_has_key(
         emitter.work_held.try_grow(std::mem::size_of_val(props))?;
     }
     let mut ordered: SmallVec<[u64; 4]> = SmallVec::from_slice(props);
-    sort_polled_by_key(&mut ordered, poll, |p| (g.count_p(p, 0, de), p))?;
+    let rank = |p| (g.count_p(p, 0, de), p);
+    sparkles_budget::sort_checked_by(
+        &mut ordered,
+        || poll.tick(),
+        |&a, &b| Ok(rank(a).cmp(&rank(b))),
+    )?;
     if g.count_p(ordered[0], 0, de) == 0 {
         return Ok(());
     }
@@ -2545,8 +2531,7 @@ fn eval_has_key(
         if touched_x.is_empty() {
             return Ok(());
         }
-        touched_x.sort_unstable();
-        touched_x.dedup();
+        sort_and_dedup_polled(&mut touched_x, poll)?;
         // If few individuals were touched compared to the smallest key property, probe
         // only their key tuples; otherwise fall through to the linear full-bucket pass.
         if touched_x.len().saturating_mul(4) < g.count_p(ordered[0], 0, de) {
@@ -2652,8 +2637,7 @@ fn eval_has_key_1(
         if touched_z.is_empty() {
             return Ok(());
         }
-        touched_z.sort_unstable();
-        touched_z.dedup();
+        sort_and_dedup_polled(&mut touched_z, poll)?;
         if touched_z.len().saturating_mul(4) < g.count_p(prop, 0, de) {
             for z in touched_z {
                 poll.tick()?;
@@ -3033,7 +3017,11 @@ fn eval_has_key_multi_delta(
     }
     drop(scan);
     drop(tuples);
-    ordered_tuples.sort_unstable();
+    sparkles_budget::sort_checked_by(
+        &mut ordered_tuples,
+        || Ok(()),
+        |a, b| compare_key(a, b, poll),
+    )?;
     let mut memo0 = BaseMemo::new(g);
     let mut check_memo = BaseMemo::new(g);
     for tuple in ordered_tuples {
@@ -4561,6 +4549,51 @@ mod tests {
                 (vec![102], 1)
             ]
         );
+    }
+
+    #[test]
+    fn key_list_preserves_shared_tails_and_original_length_after_deduplication() {
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = Terms::new(store.snapshot());
+        let v = Vocab::new(&terms).unwrap();
+        let mut g = Graph::default();
+        g.add_batch([
+            [10, v.owl_has_key, 20],
+            [20, v.rdf_first, 101],
+            [20, v.rdf_rest, 21],
+            [20, v.rdf_rest, 22],
+            [21, v.rdf_first, 102],
+            [22, v.rdf_first, 103],
+            [21, v.rdf_rest, 23],
+            [22, v.rdf_rest, 23],
+            [23, v.rdf_first, 101],
+            [23, v.rdf_rest, 20],
+            [23, v.rdf_rest, 24],
+            [24, v.rdf_first, 101],
+            [24, v.rdf_rest, 25],
+            [25, v.rdf_first, 101],
+            [25, v.rdf_rest, v.rdf_nil],
+        ]);
+        let mut held = Held::new(&Budget::unlimited());
+        let mut poll = Poll::new(None, None, None);
+        let keys =
+            collect_has_key_schemas(&g, &v, false, false, true, g.len(), &mut held, &mut poll)
+                .unwrap();
+        let expected: [KeySchema; 2] = [
+            (10, smallvec::smallvec![101, 102], 5),
+            (10, smallvec::smallvec![101, 103], 5),
+        ];
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn key_order_polls_inside_a_single_common_prefix() {
+        let cancel = AtomicBool::new(true);
+        let mut poll = Poll::new(None, Some(&cancel), None);
+        let prefix = vec![7; 4096];
+        let err = compare_key(&prefix, &prefix, &mut poll).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(poll.ticks, 1024);
     }
 
     #[test]
