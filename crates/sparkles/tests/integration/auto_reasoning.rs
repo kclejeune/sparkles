@@ -633,6 +633,47 @@ fn the_time_budget_bounds_the_owl_ql_rewriting() {
     assert_eq!(e.code(), "reasoning-budget", "{e}");
 }
 
+#[test]
+fn materialized_probe_obeys_the_time_budget_without_a_session() {
+    use sparkles::reasoning::auto::Limited;
+    let (_dir, ds) = open();
+    materialize(&ds, Profile::Rdfs);
+    let mut opts = auto(&ds, Some(Profile::Rdfs));
+    let inner = opts.reasoning.take().unwrap();
+    assert!(!inner.rewrites());
+    opts.reasoning = Some(std::sync::Arc::new(Limited::new(inner, 0)));
+    let err = ds.query_with(Q, &opts).err().expect("probe exceeded 0 ms");
+    assert_eq!(err.code(), "reasoning-budget", "{err}");
+}
+
+#[test]
+fn materialized_probe_routes_under_the_query_parent() {
+    use sparkles::reasoning::auto::AutoProfileProvider;
+    use sparkles::sparql::pool::QueryPool;
+    let (_dir, ds) = open();
+    materialize(&ds, Profile::RdfsSimple);
+    let mut opts = auto(&ds, None);
+    // Force both rewrite and probe to route. Only the query parent can admit the work.
+    opts.no_cache = true;
+    opts.pool = Some(QueryPool::new(64 << 20));
+    opts.reasoning = Some(std::sync::Arc::new(AutoProfileProvider::new(
+        ds.clone(),
+        Default::default(),
+        Default::default(),
+        true,
+        false,
+        None,
+        None,
+        Some(QueryPool::new(1)),
+    )));
+    let result = ds.query_with(Q, &opts).unwrap();
+    let applied = result.reasoning().unwrap();
+    assert!(
+        applied.reads_inferred() && applied.nodes.is_empty(),
+        "{applied:?}"
+    );
+}
+
 mod named_freshness {
     use super::*;
     use sparkles::history::{At, Retention};
@@ -1345,6 +1386,30 @@ mod named_freshness {
             ),
             "{before_release:?}"
         );
+    }
+
+    #[test]
+    fn materialized_probe_cancellation_precedes_graph_rejection() {
+        use sparkles::store::{ChangeLogReadEvent, set_changelog_read_observer};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let ds = Dataset::memory();
+        seed(&ds);
+        ds.update(ADD).unwrap();
+        ds.store().flush_change_log().unwrap();
+        let mut opts = auto(&ds, None);
+        let cancel = Arc::new(AtomicBool::new(false));
+        opts.cancel = Some(cancel.clone());
+        set_changelog_read_observer(Some(Arc::new(move |event| {
+            if event == ChangeLogReadEvent::CandidateCheck {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })));
+        let result = ds.query_with("ASK FROM <urn:onto> { ?s ?p ?o }", &opts);
+        set_changelog_read_observer(None);
+        assert!(matches!(result, Err(sparkles::Error::Cancelled)));
     }
 
     #[test]

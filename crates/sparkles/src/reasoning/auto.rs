@@ -130,11 +130,15 @@ impl ReasoningProvider for AutoReasoner {
     }
 
     fn materialized_read(&self, req: &SessionRequest) -> Option<MaterializedRead> {
+        self.checked_materialized_read(req).ok().flatten()
+    }
+
+    fn checked_materialized_read(&self, req: &SessionRequest) -> Result<Option<MaterializedRead>> {
         if self.inner.has_backward_rules() {
-            return None;
+            return Ok(None);
         }
-        let (m, warning) = self.materialization(&SessionRead::from(req)).ok()?;
-        matches!(
+        let (m, warning) = self.materialization(&SessionRead::from(req))?;
+        Ok(matches!(
             m,
             Materialization::Fresh | Materialization::StaleRead { .. }
         )
@@ -142,7 +146,7 @@ impl ReasoningProvider for AutoReasoner {
             decision: m,
             warnings: Vec::new(),
             warning,
-        })
+        }))
     }
 
     fn rewrites(&self) -> bool {
@@ -230,8 +234,8 @@ impl ReasoningSession for AutoSession {
 
 /// A provider under the dataset setting's `budget.maxMillis` (spec F17 §2.2): a
 /// derivation that runs longer fails with `422` and the code `reasoning-budget`, as a
-/// derivation past the other limits does (§8). The clock starts when the query's
-/// session starts.
+/// derivation past the other limits does (§8). Rewriting, checking a materialized
+/// read and running the session each have their own allowance.
 pub struct Limited {
     inner: Arc<dyn ReasoningProvider>,
     max: Duration,
@@ -270,6 +274,25 @@ impl Limited {
             Ok(())
         })
     }
+
+    fn probe<T>(
+        &self,
+        req: &SessionRequest,
+        read: impl FnOnce(&SessionRequest) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let req = SessionRequest {
+            snap: req.snap.clone(),
+            readable: req.readable.clone(),
+            stop: self.limit(req.stop.clone()),
+            max_memory: req.max_memory,
+            memory_parent: req.memory_parent.clone(),
+            no_cache: req.no_cache,
+        };
+        (req.stop)()?;
+        let result = read(&req)?;
+        (req.stop)()?;
+        Ok(result)
+    }
 }
 
 impl ReasoningProvider for Limited {
@@ -281,19 +304,31 @@ impl ReasoningProvider for Limited {
         self.inner.auto()
     }
 
+    fn materialized_read_needs_parent(&self) -> bool {
+        self.inner.materialized_read_needs_parent()
+    }
+
+    fn checked_materialized_read(&self, req: &SessionRequest) -> Result<Option<MaterializedRead>> {
+        self.probe(req, |req| self.inner.checked_materialized_read(req))
+    }
+
     fn materialized_read(&self, req: &SessionRequest) -> Option<MaterializedRead> {
-        self.inner.materialized_read(req)
+        self.checked_materialized_read(req).ok().flatten()
     }
 
     fn reads_all(&self, req: &SessionRequest) -> Option<Materialization> {
-        self.inner.reads_all(req)
+        self.probe(req, |req| Ok(self.inner.reads_all(req)))
+            .ok()
+            .flatten()
     }
 
     fn reads_all_with_warnings(
         &self,
         req: &SessionRequest,
     ) -> Option<(Materialization, Vec<String>)> {
-        self.inner.reads_all_with_warnings(req)
+        self.probe(req, |req| Ok(self.inner.reads_all_with_warnings(req)))
+            .ok()
+            .flatten()
     }
 
     fn rewrites(&self) -> bool {
@@ -615,32 +650,39 @@ impl ReasoningProvider for AutoProfileProvider {
     }
 
     fn materialized_read(&self, req: &SessionRequest) -> Option<MaterializedRead> {
+        self.checked_materialized_read(req).ok().flatten()
+    }
+
+    fn materialized_read_needs_parent(&self) -> bool {
+        self.allow_materialized
+    }
+
+    fn checked_materialized_read(&self, req: &SessionRequest) -> Result<Option<MaterializedRead>> {
         if !self.allow_materialized {
-            return None;
+            return Ok(None);
         }
-        let req = self.prepare(req).ok()?;
-        let decision = self.resolve_prepared(&req).ok()?;
+        let req = self.prepare(req)?;
+        let decision = self.resolve_prepared(&req)?;
         if decision.resolved_profile == Profile::OwlQl {
-            return None;
+            return Ok(None);
         }
-        let qr = self.reasoner_for(&decision.resolved_profile).ok()?;
+        let qr = self.reasoner_for(&decision.resolved_profile)?;
         if qr.has_backward_rules() {
-            return None;
+            return Ok(None);
         }
-        let (mat, warning) = AutoReasoner::new(qr, self.dataset.clone(), self.stale_allow)
-            .materialization(&req)
-            .ok()?;
+        let (mat, warning) =
+            AutoReasoner::new(qr, self.dataset.clone(), self.stale_allow).materialization(&req)?;
         if !matches!(
             mat,
             Materialization::Fresh | Materialization::StaleRead { .. }
         ) {
-            return None;
+            return Ok(None);
         }
-        Some(MaterializedRead {
+        Ok(Some(MaterializedRead {
             decision: mat,
             warnings: decision.warnings,
             warning,
-        })
+        }))
     }
 
     fn rewrites(&self) -> bool {

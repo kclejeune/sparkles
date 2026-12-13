@@ -780,11 +780,11 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | POST   | `/$/backups/{ds}`            | Fuseki's alias of `/$/backup/{ds}` when the request has no JSON body. A JSON body (an `application/json` content type, or a body that is a JSON object) makes it a backup into a repository instead; see [Backup routes](#backup-routes). |
 | GET/POST | `/$/backups-list`          | Fuseki's list of the N-Quads backups in `<data>/backups`: `{ "backups": [string] }`, file names sorted. A caller without `server-admin` sees the files of the datasets it administers. |
 | GET/POST | `/$/validate/query`, `/$/validate/update`, `/$/validate/iri`, `/$/validate/data`, `/$/validate/langtag` | Fuseki's validators. See [Validators](#validators). |
-| POST   | `/$/reason/{ds}`             | Materializes inferences. The JSON body is `{ "profile": "rdfs" \| "owl-rl" \| "rules", "rules"?: string, "vocabularies"?: ["geosparql"], "geoDefaultGeometry"?: boolean, "threads"?: number, "maxInferred"?: number }`. `threads`, also a form field or a query parameter, caps the threads the run evaluates rules on below the server's reasoning pool (`serve --reason-threads`). The run waits until that many of the pool's threads are free. `maxInferred`, also a form field or a query parameter, lowers the number of derived triples the run may produce below the server's limit (`serve --reason-max-inferred`, 50 million by default). A value above the server's limit is refused with `400`, and a run that passes its limit fails its task and commits nothing. The failed task's `detail` is then `{ "code": "inferred-limit", "maxInferred": number }`, and its message names the rule that produced the most candidates. A form takes `vocabulary` (repeated) and `geoDefaultGeometry`. See [Query rewrite and RDFS entailment](#query-rewrite-spatialequals-and-rdfs-entailment). The body can also name the input graphs with `dataGraphs`, `ontologyGraphs`, `imports`, `locationMapping` and `refreshImports`, and a form with `dataGraph`, `ontologyGraph` and `imports` ([input graphs and imports](#input-graphs-and-imports)). `{ "rerun": true }` or `?rerun=true` re-runs the recorded profile, rules, extras and input graphs, and returns `409` when nothing is recorded. A run updates the previous materialization incrementally when it can, and `{ "full": true }` or `?full=true` asks for a full one ([incremental runs](#reasoning-status-and-diagnostics)). `400` for an unknown profile or vocabulary, a malformed input graph, or the inferred graph as an input. Returns a cancellable `Task` whose `detail` says how the run went. |
+| POST   | `/$/reason/{ds}`             | Materializes inferences. The JSON body is `{ "profile": "auto" \| "rdfs" \| "rdfs-simple" \| "owl-rl" \| "rules", "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded", "rules"?: string, "vocabularies"?: ["geosparql"], "geoDefaultGeometry"?: boolean, "threads"?: number, "maxInferred"?: number }`. `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs` or `owl-rl`, and `promotionCeiling` (also a form field) caps upward profile promotion without blocking demotion. `threads`, also a form field or a query parameter, caps the threads the run evaluates rules on below the server's reasoning pool (`serve --reason-threads`). The run waits until that many of the pool's threads are free. `maxInferred`, also a form field or a query parameter, lowers the number of derived triples the run may produce below the server's limit (`serve --reason-max-inferred`, 50 million by default). A value above the server's limit is refused with `400`, and a run that passes its limit fails its task and commits nothing. The failed task's `detail` is then `{ "code": "inferred-limit", "maxInferred": number }`, and its message names the rule that produced the most candidates. A form takes `vocabulary` (repeated) and `geoDefaultGeometry`. See [Query rewrite and RDFS entailment](#query-rewrite-spatialequals-and-rdfs-entailment). The body can also name the input graphs with `dataGraphs`, `ontologyGraphs`, `imports`, `locationMapping` and `refreshImports`, and a form with `dataGraph`, `ontologyGraph` and `imports` ([input graphs and imports](#input-graphs-and-imports)). `{ "rerun": true }` or `?rerun=true` re-runs the recorded profile selector (`auto` or explicit), promotion ceiling, rules, extras and input graphs, and returns `409` when nothing is recorded. A run updates the previous materialization incrementally when it can, and `{ "full": true }` or `?full=true` asks for a full one ([incremental runs](#reasoning-status-and-diagnostics)). `400` for an unknown profile, promotion ceiling or vocabulary, a malformed input graph, or the inferred graph as an input. Returns a cancellable `Task` whose `detail` says how the run went. |
 | GET    | `/$/reason/{ds}`             | `ReasoningStatus`, or `{ "reasoning": null, "head": number }`. See [Reasoning status and diagnostics](#reasoning-status-and-diagnostics). |
-| PUT    | `/$/reason/{ds}/auto`        | *Extension.* Sets the dataset's own automatic re-runs with `{ "enabled": boolean, "debounceSeconds"?: number, "maxDelaySeconds"?: number }`. Returns the `ReasoningStatus`. `409` when nothing is recorded, `403` on a read-only server. |
+| PUT    | `/$/reason/{ds}/auto`        | *Extension.* Sets the dataset's own automatic re-runs with `{ "enabled": boolean, "debounceSeconds"?: number, "maxDelaySeconds"?: number, "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded" }`. `promotionCeiling` caps upward profile promotion on scheduled re-runs when the recorded profile is `auto`. Returns the `ReasoningStatus`. `409` when nothing is recorded, `403` on a read-only server. |
 | DELETE | `/$/reason/{ds}/auto`        | *Extension.* Removes the dataset's own setting, so the server's `--auto-reason` applies again. Returns the `ReasoningStatus`. |
-| GET    | `/$/reason/{ds}/query`       | *Extension.* The dataset's query-time reasoning setting ([Automatic choice](#automatic-choice)), with the status of the cache of derived tables for callers with the metrics permission. |
+| GET    | `/$/reason/{ds}/query`       | *Extension.* The dataset's query-time reasoning setting ([Automatic choice](#automatic-choice)), with live `routing` status for `profile: "auto"`, `owlQl` status for `owl-ql`, and the status of the cache of derived tables for callers with the metrics permission. |
 | PUT    | `/$/reason/{ds}/query`       | *Extension.* Sets the query-time reasoning setting: the default mode, the profile and rules, the input graphs, the budget and the stale policy. `400` with the code `reasoning-setting` for a value outside its range, `403` on a read-only server. Returns the setting. |
 | DELETE | `/$/reason/{ds}/query`       | *Extension.* Removes the setting, so queries read the materialized inferences by default again. |
 | GET    | `/$/reason/{ds}/diagnostics` | `DiagnosticsReport`: OWL 2 RL inconsistency checks. |
@@ -3183,13 +3183,15 @@ Query parameters beyond the standard protocol:
   `auto`, the query stops after the first n rows. `meta.status` is then `stopped`, and
   `meta.totalRows` is `null` unless the cursor had already reached the end. A SPARQL
   LIMIT ends the query normally.
-* `reasoning=true|false` includes or excludes materialized inferences. The default is
-  `true` if the dataset has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read)
-  off for the request, so that it reads the asserted data alone. `reasoning=demand`
-  derives the facts the query needs from the rules instead, with `reasoningProfile` and
-  `maxDerived` ([Query-time reasoning](#query-time-reasoning)). `materialized` is the
-  same as `true`. The UI's inferred-edge
-  lens compares a read with and without reasoning this way.
+* `reasoning=true|false|materialized|demand|auto` controls inference for the query.
+  `true` and `materialized` include materialized inferences, the default when the dataset
+  has any. `reasoning=false` also turns [RDFS on read](#rdfs-on-read) off for the request,
+  so that it reads the asserted data alone. `reasoning=demand` derives the facts the query
+  needs from the rules instead, and `reasoning=auto` reads a fresh matching
+  materialization or derives as needed ([Query-time reasoning](#query-time-reasoning)).
+  Both accept `reasoningProfile=auto|rdfs|rdfs-simple|owl-rl|owl-ql` and `maxDerived`.
+  Setting `reasoningProfile=auto` selects the profile from the caller's visible schema at query
+  time. The UI's inferred-edge lens compares a read with and without reasoning this way.
 * `nocache=true` bypasses the query result cache, so nothing is read from it or stored in
   it. It is meant for benchmarking, and `explain` accepts it too. `sparkles serve
   --result-cache-mb N` sets the server-wide cache budget (default 256, `0` disables the
@@ -9780,7 +9782,15 @@ by an older version, or recorded for another dataset id, has unknown freshness
 
 ```ts
 type ReasoningStatus = {
-  profile: string;             // "rdfs" | "rdfs-simple" | "owl-rl" | "rules"
+  profile: string;             // resolved profile: "rdfs" | "rdfs-simple" | "owl-rl" | "rules"
+  requestedProfile?: string;   // "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "rules"
+  resolvedProfile?: string;    // "rdfs" | "rdfs-simple" | "owl-rl" | "rules"
+  routerVersion?: number;      // automatic profile router version, when profile was "auto"
+  routeReasons?: string[];     // sorted reasons from automatic profile resolution
+  sourceCommit?: number;       // base snapshot commit inspected and read before committing
+  programDigest?: string;      // hex digest of the effective resolved program, extras and input policy
+  outsideRlAxioms?: number;    // exact count of validated OWL axioms outside OWL 2 RL (omitted when zero)
+  promotionCeiling?: string;   // recorded upward promotion cap ("rdfs-simple" | "rdfs" | "owl-rl")
   inferred: number;
   at: string;                  // when the run finished
   commit: number | null;       // commit the inferences were materialized at; null = unknown
@@ -9791,6 +9801,7 @@ type ReasoningStatus = {
   auto: { enabled: boolean;
           source: "server" | "dataset"; // --auto-reason, or the dataset's own setting
           debounceSeconds?: number; maxDelaySeconds?: number;
+          promotionCeiling?: string;    // upward promotion cap for scheduled automatic re-runs
           scheduledAt?: string /* next planned run */ };
   warnings: string[];          // the last run's warnings
   vocabularies?: string[];     // built-in vocabularies added to the profile ("geosparql")
@@ -9825,6 +9836,13 @@ type ReasoningRun = {
   peakBytes?: number;          // the largest estimated heap the run used at any time
   baseScans?: number;          // index scans of the input graphs the run issued
   threads?: number;            // threads the rules were evaluated on
+  requestedProfile?: string;   // requested profile selector ("auto" or explicit)
+  resolvedProfile?: string;    // resolved executable profile name
+  routerVersion?: number;      // automatic profile router version, when profile was "auto"
+  routeReasons?: string[];     // sorted reasons from automatic profile resolution
+  sourceCommit?: number;       // base snapshot commit inspected and read before committing
+  programDigest?: string;      // hex digest of the effective resolved program, extras and input policy
+  previousProfile?: string;    // previous resolved profile when a profile change forced a full run
 };
 ```
 
@@ -9893,7 +9911,11 @@ A dataset can have its own setting, which takes precedence over the server's.
 `PUT /$/reason/{ds}/auto` with `{"enabled": true}` turns automatic runs on for that
 dataset even without `--auto-reason`, and `{"enabled": false}` turns them off. Without
 `debounceSeconds`, the dataset uses the server's debounce, or 5 seconds when the server
-has none. The maximum delay defaults to 12 × the debounce. The setting is stored in the
+has none. The maximum delay defaults to 12 × the debounce. When the recorded profile is
+`auto`, scheduled re-runs cap upward profile promotion at `promotionCeiling`
+(`rdfs-simple`, `rdfs`, `owl-rl` or `unbounded`), falling back to the recorded
+`promotionCeiling` or the previous resolved profile when unset, while demotion is never
+blocked. The setting is stored in the
 dataset's `reasoning.json`, survives re-runs and restarts, and goes away with
 `DELETE /$/reason/{ds}`. `sparkles infer` keeps it too.
 
@@ -10441,7 +10463,11 @@ The design is in [F17](specs/F17-query-time-reasoning.md), and its
 rules of a profile, and the query does not read the inferred graph. A materialization is
 not needed. The rules are those of `rdfs`, `rdfs-simple` or `owl-rl`, chosen with
 `reasoningProfile`, or the profile of the dataset's last materialization when the request
-names none. `owl-ql` rewrites the query instead ([OWL 2 QL rewriting](#owl-2-ql-rewriting)). Its Jena rules come from the rules of that materialization, and Jena backward
+names none. `owl-ql` rewrites the query instead ([OWL 2 QL rewriting](#owl-2-ql-rewriting)).
+`reasoningProfile=auto` inspects the caller's visible schema over the input graphs and
+selects `rdfs-simple`, `rdfs`, `owl-rl` or `owl-ql`, preferring a fresh `owl-rl`
+materialization under `reasoning=auto` when the schema fits both OWL 2 QL and OWL 2 RL.
+For Jena rules, demand reasoning uses the last materialization’s rules. Backward
 rules (`head <- body`), which materialization skips, answer this way.
 
 ```sh
@@ -10680,17 +10706,27 @@ the input graphs, a budget and the policy for a stale materialization:
 Every member is optional. Without `default`, queries read the materialized inferences as
 before. HTTP queries and `sparkles query` follow `default`, and library callers apply it
 with `Dataset::inference_view(Dataset::default_reasoning_mode())`, since
-`Dataset::query` reads the materialized inferences. Without `profile`, derivation uses the profile, rules and inputs of the last
-materialization, so `auto` compares like with like. `profile: "rules"` takes the Jena
+`Dataset::query` reads the materialized inferences. `profile` accepts `auto`, `rdfs`,
+`rdfs-simple`, `owl-rl`, `owl-ql` or `rules`, and an optional `requestedProfile` must
+match `profile` when both are sent. Without `profile`, derivation uses the profile, rules
+and inputs of the last materialization, so `auto` compares like with like. `profile: "auto"`
+routes each query snapshot across `rdfs-simple`, `rdfs`, `owl-rl` and `owl-ql` from the
+caller's visible schema. `profile: "rules"` takes the Jena
 rule text in `rules`. `budget.maxDerived` applies when a query names no `maxDerived`,
-under the server's `--reason-max-derived`, and a derivation or an OWL 2 QL rewriting that
-runs longer than `budget.maxMillis` fails with `422` and the code `reasoning-budget`. The
-rewriting and the derivation of one query each have that allowance. `budget.maxUnion`
+under the server's `--reason-max-derived`, and a derivation, an OWL 2 QL rewriting or an
+automatic materialization check that runs longer than `budget.maxMillis` fails with `422`
+and the code `reasoning-budget`. The rewriting, the derivation and the automatic
+materialization check of one query each have their own
+`budget.maxMillis` allowance. `budget.maxUnion`
 bounds the OWL 2 QL rewriting of one pattern under `owl-ql`. `stale: "allow"`
 lets `auto` read a stale materialization, and the response then carries
-`Sparkles-Inferences`. `GET` returns the setting, with `tables`, the status of the
-process-wide cache of derived tables, for callers with the metrics permission. `DELETE`
-removes it. A persistent dataset keeps the setting in `query-reasoning.json`, with the
+`Sparkles-Inferences`. `GET` and `PUT` return the setting, adding `tables`, the status of
+the process-wide cache of derived tables, for callers with the metrics permission.
+Responses also include `owlQl` under `owl-ql` and, when the profile is `auto`, `routing`
+with `requestedProfile`, `resolvedProfile`, `routerVersion`, `routeReasons`,
+`sourceCommit`, `accessScope` (`"all"` or `"restricted"` for the caller's view),
+`programDigest` and optional `outsideRlAxioms`, or `{ "error": string }` when resolution
+fails. `DELETE` removes the setting. A persistent dataset keeps the setting in `query-reasoning.json`, with the
 version member `queryReasoningFormat`. `serve --query-reasoning NAME=PROFILE` sets a
 dataset's profile at startup, with `rules:FILE` for a Jena rules file, and
 `sparkles infer --loc DB --query-default auto` sets the default mode of a database.

@@ -400,6 +400,18 @@ pub trait ReasoningProvider: Send + Sync {
                 warning: None,
             })
     }
+    /// Only probes that reserve query memory need a parent. Simple freshness
+    /// checks and legacy providers keep the session-free path off the ledger.
+    #[doc(hidden)]
+    fn materialized_read_needs_parent(&self) -> bool {
+        false
+    }
+    /// A miss permits derivation. An error must stop the query before checking
+    /// graph eligibility or starting a session.
+    #[doc(hidden)]
+    fn checked_materialized_read(&self, req: &SessionRequest) -> Result<Option<MaterializedRead>> {
+        Ok(self.materialized_read(req))
+    }
     /// Whether [`rewrite`](Self::rewrite) can rewrite a query. Defaults to `true` so
     /// custom providers that override `rewrite` keep working without opting in.
     /// Providers that never rewrite can return `false` so callers avoid creating a child
@@ -971,9 +983,12 @@ pub(crate) fn apply(
             return Ok(());
         }
     }
-    let req = request(ctx, opts);
+    let mut req = request(ctx, opts);
     let reads_all = if auto && rewritten.is_none() {
-        provider.materialized_read(&req)
+        if provider.materialized_read_needs_parent() {
+            req.memory_parent = Some(ctx.memory_parent()?);
+        }
+        provider.checked_materialized_read(&req)?
     } else {
         None
     };
@@ -1098,7 +1113,9 @@ fn apply_derive(
         ));
     }
     let mut req = req;
-    req.memory_parent = Some(ctx.memory_parent()?);
+    if req.memory_parent.is_none() {
+        req.memory_parent = Some(ctx.memory_parent()?);
+    }
     let mut session = provider.start(req)?;
     // ---- under `auto`, whether the materialized inferences answer (spec F17 §4.1, §4.2)
     let materialization = if auto {
