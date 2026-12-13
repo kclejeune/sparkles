@@ -53,6 +53,10 @@ pub(super) enum Point {
         peak: usize,
         scratch: usize,
     },
+    SyntheticRootMeasure,
+    DisjointBytes,
+    SyntheticRootStart,
+    SyntheticRootInserted,
     DataSelectionCount(usize),
     DataSelectionFill(usize),
     DataSelectionReserve {

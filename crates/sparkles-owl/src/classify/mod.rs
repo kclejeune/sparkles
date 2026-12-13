@@ -4474,6 +4474,7 @@ impl ElDeps {
 /// Summary extracted from `old_ix` before dropping it for incremental EL invalidation.
 #[derive(Default)]
 struct ElOldDiff {
+    horn_top_changed: bool,
     dead_nominals: Vec<Ex>,
     universal_rules_changed: bool,
     added_universal_fillers: Vec<Ex>,
@@ -12740,7 +12741,9 @@ impl Saturation {
         // then depends on the order of the list, which an edit need not change, so such
         // a run neither patches nor keeps its normalized axioms (roadmap item 1254).
         let mut superseded = false;
+        let mut declared = false;
         for (i, &k) in axioms.iter().enumerate() {
+            declared |= matches!(k, AxiomKind::Declaration(Entity::NamedIndividual(_)));
             if let AxiomKind::DatatypeDefinition(d, r) = k
                 && !is_outside[i]
                 && let Some(was) = self
@@ -12840,6 +12843,28 @@ impl Saturation {
                 }
             }
         }
+        // A bare declaration supplies a name for realization without rooting Tier D.
+        // If the rooted rules are disabled, individuals only in axioms outside EL
+        // cannot decide the tier either. The normalizer still interns a nominal for
+        // every actual use it takes, including member assertions split into EL.
+        let mut names_only = declared && !outside.is_empty() && !limits.el_only;
+        if names_only {
+            let allow_rooted = limits.rooted() && !self.no_rooted;
+            let mut tick = dt_probe_tick(limits);
+            for (i, &k) in axioms.iter().enumerate() {
+                tick()?;
+                if matches!(k, AxiomKind::Declaration(_)) {
+                    continue;
+                }
+                if matches!(k, AxiomKind::HasKey(..) | AxiomKind::DlSafeRule(_))
+                    || ((allow_rooted || !is_outside[i])
+                        && index::holds_individual_poll(k, &mut tick)?)
+                {
+                    names_only = false;
+                    break;
+                }
+            }
+        }
         let dt_mark = self.interner.nodes.len();
         // Chunks of the axioms normalize on the run's threads into interners of their
         // own, which merge in order into the run's, so that every id is the one a
@@ -12927,7 +12952,10 @@ impl Saturation {
                 if let Some(b) = &numeric {
                     it.ranges.begin(b.clone());
                 }
-                let mut out = Normalized::default();
+                let mut out = Normalized {
+                    names_only,
+                    ..Normalized::default()
+                };
                 let r = normalize_axioms(
                     chunk,
                     at,
@@ -12984,6 +13012,7 @@ impl Saturation {
         }
         if !merged {
             let mut out = Normalized {
+                names_only,
                 ax,
                 ..Normalized::default()
             };
@@ -13275,7 +13304,7 @@ impl Saturation {
         let has_ind =
             horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
         let needs_synthetic_root = !has_ind
-            && self.interner.individuals.is_empty()
+            && !self.interner.has_nominals()
             && (!ax.reflexive.is_empty()
                 || self
                     .interner
@@ -13411,11 +13440,61 @@ impl Saturation {
         // runs rooted through one synthetic anonymous individual in `owl:Thing`, which is
         // conservative (every OWL 2 interpretation has a non-empty domain) and omitted
         // from all realization queries (roadmap item 1751).
-        if data_attempt && rooted && needs_synthetic_root && self.interner.individuals.is_empty() {
-            let synth = NamedIndividual::new("_:sparkles:root");
-            let n = self.interner.nominal(&synth);
+        if data_attempt && rooted && needs_synthetic_root && !self.interner.has_nominals() {
+            // The synthetic name can grow the tables of declared names. Admit
+            // it, the nominal and both axiom pushes before insertion.
+            const ROOT: &str = "_:sparkles:root";
+            let overflow = || Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            };
+            let budget = self
+                .interner
+                .ranges
+                .budget
+                .clone()
+                .expect("build installs a numeric budget");
+            let extra = chain_ranges_bytes
+                .checked_add(vec_bytes(&candidates))
+                .ok_or_else(overflow)?;
+            let mut work = 0usize;
+            let mut tick = |n| -> Result<(), Error> {
+                work += n;
+                if work >= index::POLL_CHANGED {
+                    work = 0;
+                    budget.poll()?;
+                }
+                Ok(())
+            };
+            let mut refresh = |it: &Interner, ax: &Axioms| -> Result<(), Error> {
+                let axioms = ax.bytes_poll(&mut tick)?;
+                let live = it
+                    .bytes_poll(&mut tick)?
+                    .checked_add(axioms)
+                    .and_then(|n| n.checked_add(extra))
+                    .ok_or_else(overflow)?;
+                budget.refresh_base(live)
+            };
+            #[cfg(test)]
+            admission_test::hit(admission_test::Point::SyntheticRootMeasure);
+            refresh(&self.interner, &ax)?;
+            let _name = budget.reserve(ROOT.len() + 16)?;
+            let synth = Individual::Named(NamedIndividual::new(ROOT));
+            let growth = self
+                .interner
+                .individual_growth(&synth)
+                .and_then(|n| n.checked_add(dl_clause::vec_grow_bound(&ax.individuals)?))
+                .and_then(|n| n.checked_add(dl_clause::vec_grow_bound(&ax.subs)?))
+                .ok_or_else(overflow)?;
+            #[cfg(test)]
+            admission_test::hit(admission_test::Point::SyntheticRootStart);
+            budget.grow_base(growth)?;
+            let n = self.interner.individual(&synth);
+            #[cfg(test)]
+            admission_test::hit(admission_test::Point::SyntheticRootInserted);
             ax.individuals.push(n);
             ax.subs.push((n, index::TOP));
+            refresh(&self.interner, &ax)?;
             self.dl_synthetic_root = true;
         }
         // An attempt that starts without a probe, to keep the last attempt's contexts,
@@ -14347,7 +14426,7 @@ impl Saturation {
     /// whose rules they do not share. The Horn rules take all three (roadmap item 692).
     fn disj_allowed(&self, ax: &Axioms) -> bool {
         let it = &self.interner;
-        it.individuals.is_empty()
+        !it.has_nominals()
             && ax.functional.is_empty()
             && it
                 .role_id(&index::RoleName::Object(ObjectProperty::top()))
@@ -14361,7 +14440,7 @@ impl Saturation {
     /// checker's: its functional properties may be data properties (roadmap item 768).
     fn disj_allowed_data(&self, ax: &Axioms) -> bool {
         let it = &self.interner;
-        it.individuals.is_empty()
+        !it.has_nominals()
             && ax
                 .functional
                 .iter()
@@ -16476,6 +16555,8 @@ impl Saturation {
                         push_capped(&mut el_old_diff.dead_nominals, n, old.nominals.len());
                     }
                 }
+                el_old_diff.horn_top_changed =
+                    ix.horn.is_some() && old.has_individuals() != ix.has_individuals();
                 el_old_diff.universal_rules_changed = old.universal != ix.universal;
                 if el_old_diff.universal_rules_changed {
                     for pair in &ix.universal {
@@ -21887,14 +21968,18 @@ impl Saturation {
         // every model (`∃x. N_k(x)` holds unconditionally), so any empty-body ground unit
         // clause `→ B(u)` or `→ u ≈ v` derived in the root or in a named nominal context
         // is soundly entailed by the ontology.
-        let sources = std::iter::once(root_ex).chain((0..n_inds).filter_map(|k| {
+        // Poll every id, even when a declaration has no nominal expression.
+        let sources = std::iter::once(Some(root_ex)).chain((0..n_inds).map(|k| {
             (!index::is_anonymous(&self.interner.individuals[k]))
                 .then(|| self.interner.get(&Node::Nominal(k as u32)))
                 .flatten()
         }));
         let inv = |r| dx.inv(ix, r);
-        for src_ex in sources {
+        for source in sources {
             tick(1)?;
+            let Some(src_ex) = source else {
+                continue;
+            };
             let Some(src_ctx) = self.ctx.get(src_ex as usize).and_then(|c| c.get()) else {
                 continue;
             };
@@ -22821,7 +22906,10 @@ impl Saturation {
                 if !st.init {
                     continue;
                 }
-                let mut hit = false;
+                // Horn initializes owl:Thing as real exactly when the index has
+                // individuals. Replay that root and its dependents on a transition,
+                // even when the rules of owl:Thing itself have not changed.
+                let mut hit = e == TOP && el_old_diff.horn_top_changed;
                 for &s in &st.subs {
                     tick(1)?;
                     if changed.get(s as usize).copied().unwrap_or(true) {
@@ -24687,6 +24775,8 @@ struct PatchedNorm {
 /// in part, and the chains, which the range restriction checks once every axiom is read.
 #[derive(Default)]
 struct Normalized<'k> {
+    /// Individual declarations contribute names without forcing nominal contexts.
+    names_only: bool,
     ax: Axioms,
     partial: BTreeMap<&'k AxiomKind, &'static str>,
     chains: Vec<&'k AxiomKind>,
@@ -24795,7 +24885,11 @@ fn normalize_axioms<'k>(
         {
             b.refresh_base(it.bytes() + out.ax.rough_bytes())?;
         }
-        if let Some(why) = index::normalize(k, it, &mut out.ax) {
+        if out.names_only
+            && let AxiomKind::Declaration(Entity::NamedIndividual(n)) = k
+        {
+            it.individual_id(n);
+        } else if let Some(why) = index::normalize(k, it, &mut out.ax) {
             out.partial.insert(k, why);
         }
         it.ranges.check()?;

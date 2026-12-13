@@ -107,7 +107,7 @@ pub(super) fn has_individual(
     it: &Interner,
     stop: &dyn Fn() -> bool,
 ) -> Result<bool, Halt> {
-    if !it.individuals.is_empty() {
+    if it.has_nominals() {
         return Ok(true);
     }
     let mut scan = Scan::new(candidates, None, it, stop);
@@ -163,7 +163,7 @@ fn refusing(
         }
         if takes {
             // the run is rooted, as the normalization reads it, only with an individual
-            if !require_individual || !it.individuals.is_empty() {
+            if !require_individual || it.has_nominals() {
                 return Ok(Some(i));
             }
             for k in candidates {

@@ -765,6 +765,71 @@ fn declared_rows(sat: &Saturation, consistent: bool, rows: &[(&str, &[Class])]) 
 }
 
 #[test]
+fn declared_individual_in_an_excluded_assertion_does_not_block_unrooted_dl() {
+    let input = ontology(
+        "Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
+         SubClassOf(owl:Thing :Every) SubClassOf(:A ObjectUnionOf(:L :R))
+         SubClassOf(:L :U) SubClassOf(:R :U)
+         ClassAssertion(ObjectUnionOf(:L :R) :ghost)",
+    );
+    let rows: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    for rooted in [false, true] {
+        let (out, sat) = classify(
+            &rows,
+            &Limits {
+                rooted,
+                counting: false,
+                bounds: false,
+                ..Limits::default()
+            },
+        );
+        assert!(out.stats.dl_work > 0 && out.complete_for_taken);
+        assert!(out.taxonomy.is_subclass(&class("A"), &class("U")));
+        assert_eq!(out.complete, rooted);
+        assert_eq!(sat.excluded().len(), usize::from(!rooted));
+        let mut types = vec![Class::thing(), class("Every")];
+        if rooted {
+            types.push(class("U"));
+        }
+        declared_rows(&sat, true, &[("ghost", &types)]);
+    }
+}
+
+#[test]
+fn declared_individual_preserves_unrooted_counting_and_universal_types() {
+    let input = ontology(
+        "Declaration(NamedIndividual(:ghost)) Declaration(Class(:Unmet))
+         SubClassOf(owl:Thing :Every) DisjointUnion(:U :L :R)
+         SubClassOf(:X ObjectExactCardinality(2 :r :F))",
+    );
+    let rows: Vec<_> = input.iter().map(|a| &a.kind).collect();
+    let bare: Vec<_> = rows
+        .iter()
+        .copied()
+        .filter(|k| !matches!(k, K::Declaration(Entity::NamedIndividual(_))))
+        .collect();
+    for rooted in [false, true] {
+        let limits = Limits {
+            rooted,
+            counting: true,
+            bounds: false,
+            threads: 1,
+            ..Limits::default()
+        };
+        let (reference, _) = classify(&bare, &limits);
+        let (out, sat) = classify(&rows, &limits);
+        assert!(reference.complete && reference.stats.dl_work > 0);
+        assert!(out.complete && sat.excluded().is_empty());
+        assert_eq!(out.consistency, Consistency::Consistent);
+        assert_eq!(out.taxonomy, reference.taxonomy);
+        assert!(!sat.dl_rooted);
+        assert_eq!(out.stats.dl_work, reference.stats.dl_work);
+        assert_eq!(out.stats.dl_stored, reference.stats.dl_stored);
+        declared_rows(&sat, true, &[("ghost", &[Class::thing(), class("Every")])]);
+    }
+}
+
+#[test]
 fn declared_individual_has_universal_types_with_and_without_bounds() {
     for extra in [
         "",

@@ -311,12 +311,15 @@ pub enum RoleName {
 #[derive(Default)]
 pub struct Interner {
     pub nodes: Vec<Node>,
-    /// the compound expressions; a class's and an individual's are in
-    /// [`Interner::class_nodes`] and [`Interner::individual_nodes`]
+    /// The compound expressions and any nominals outside the dense prefix.
     map: FxHashMap<Node, Ex>,
-    /// the expression of each class and individual by id, [`NO_EX`] before it has one
+    /// The expression of each class by id, [`NO_EX`] before it has one.
     class_nodes: Vec<Ex>,
+    /// Consecutive individual ids with expressions, starting at zero. The first
+    /// gap freezes this prefix so that filling the gap later cannot give a
+    /// nominal already in `map` a second expression.
     individual_nodes: Vec<Ex>,
+    has_mapped_nominals: bool,
     pub classes: Names<Class>,
     /// for each class, whether the run's normalization met it, which makes it a class of
     /// the signature
@@ -869,7 +872,7 @@ impl Interner {
         self.met_individuals[id as usize] = true;
     }
 
-    fn individual_id(&mut self, i: &NamedIndividual) -> u32 {
+    pub(super) fn individual_id(&mut self, i: &NamedIndividual) -> u32 {
         let i = self.canon.as_ref().and_then(|m| m.get(i)).unwrap_or(i);
         let id = self.individuals.id(i);
         self.mark_met_individual(id);
@@ -932,6 +935,12 @@ impl Interner {
         self.new_node_growth()
     }
 
+    /// A nominal has a direct slot or can append one without skipping ids.
+    fn direct_nominal(&self, id: usize) -> bool {
+        id < self.individual_nodes.len()
+            || (!self.has_mapped_nominals && id == self.individual_nodes.len())
+    }
+
     /// Peak additional storage for [`Interner::individual`] on `i`, 0 when the interner
     /// holds its nominal: the growth of the individuals' names, of the two tables by
     /// individual id and of the node table. An anonymous individual's name is made for
@@ -966,17 +975,22 @@ impl Interner {
             .unwrap_or(named);
         let (id, names) = match self.individuals.get(named) {
             Some(id) => {
-                let id = id as usize;
-                if self.individual_nodes.get(id).is_some_and(|&e| e != NO_EX) {
+                if self.get(&Node::Nominal(id)).is_some() {
                     return Some(transient);
                 }
-                (id, 0)
+                (id as usize, 0)
             }
             None => (self.individuals.len(), self.individuals.push_growth(named)?),
         };
+        // new_node_growth already covers an insertion in the node map.
+        let direct = if self.direct_nominal(id) {
+            by_id_growth(&self.individual_nodes, id)?
+        } else {
+            0
+        };
         names
             .checked_add(by_id_growth(&self.met_individuals, id)?)?
-            .checked_add(by_id_growth(&self.individual_nodes, id)?)?
+            .checked_add(direct)?
             .checked_add(self.new_node_growth()?)?
             .checked_add(transient)
     }
@@ -1140,7 +1154,13 @@ impl Interner {
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
             Node::Class(id) => Some((&mut self.class_nodes, id)),
-            Node::Nominal(id) => Some((&mut self.individual_nodes, id)),
+            Node::Nominal(id) if self.direct_nominal(id as usize) => {
+                Some((&mut self.individual_nodes, id))
+            }
+            Node::Nominal(_) => {
+                self.has_mapped_nominals = true;
+                None
+            }
             _ => None,
         };
         if let Some((by_id, id)) = slot {
@@ -1195,7 +1215,11 @@ impl Interner {
     pub fn get(&self, n: &Node) -> Option<Ex> {
         let by_id = match *n {
             Node::Class(id) => Some((&self.class_nodes, id)),
-            Node::Nominal(id) => Some((&self.individual_nodes, id)),
+            Node::Nominal(id)
+                if !self.has_mapped_nominals || (id as usize) < self.individual_nodes.len() =>
+            {
+                Some((&self.individual_nodes, id))
+            }
             _ => None,
         };
         match by_id {
@@ -1390,6 +1414,16 @@ impl Interner {
             self.ranges.check_halt()?;
         }
         Ok(self.vals.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_nominal_slots(&self) -> usize {
+        self.individual_nodes.len()
+    }
+
+    /// A name retained solely for realization has no nominal expression.
+    pub(super) fn has_nominals(&self) -> bool {
+        self.has_mapped_nominals || !self.individual_nodes.is_empty()
     }
 
     /// The expressions of the individuals.
@@ -4036,6 +4070,8 @@ impl Axioms {
             + self.individuals.capacity() * 4
             + self.classes.capacity() * 4;
         for d in &self.disjoint {
+            #[cfg(test)]
+            super::admission_test::hit(super::admission_test::Point::DisjointBytes);
             tick(1)?;
             total += 24 + d.capacity() * 4;
         }
@@ -7340,8 +7376,14 @@ impl Index {
             ix.nominals = nominals;
             ix.anonymous = anonymous;
         } else {
-            ix.nominal_selfs = !ix.selfs.is_empty() && !it.individuals.is_empty();
+            ix.nominal_selfs = !ix.selfs.is_empty() && it.has_nominals();
             ix.nominals = it.nominals().collect();
+            // A Horn fallback can meet previously declared names in a different
+            // order. Incremental invalidation searches by expression id, while
+            // rooted Tier D searches its own list by individual id.
+            if ax.horn.is_some() {
+                ix.nominals.sort_unstable();
+            }
             ix.anonymous = it.anonymous_nominals();
         }
         ix.vals = it.copy_values()?;

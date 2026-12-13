@@ -5096,12 +5096,139 @@ fn data_attempts_leave_out_the_check_for_checker_components() {
     );
 }
 
-/// Roadmap item 1751: an ontology without individuals that holds a reflexive property or
-/// a self restriction alongside a functional data property enters a rooted data attempt
-/// through an anonymous synthetic root that never appears in realization output and resets
-/// cleanly when the ontology is cleared.
 #[test]
-fn synthetic_root_runs_rooted_data_attempt_without_individuals() {
+fn promoting_a_declared_horn_individual_keeps_nominals_in_expression_order() {
+    let base = axioms(
+        "Declaration(NamedIndividual(:z)) FunctionalDataProperty(:d)
+         SubClassOf(:A ObjectAllValuesFrom(:r :B))",
+    );
+    let edits = axioms("ClassAssertion(:A :a) SubClassOf(:X :Y)");
+    let lim = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut rows: Vec<_> = base.iter().collect();
+    let mut sat = Saturation::new();
+    let first = sat.classify(&rows, None, &lim).unwrap();
+    assert_eq!(first.stats.tier, Tier::Horn);
+    assert!(sat.index.as_ref().unwrap().nominals.is_empty());
+    for (i, edit) in edits.iter().enumerate() {
+        rows.insert(0, edit);
+        let change = Changes {
+            added: &[edit],
+            removed: &[],
+        };
+        let out = sat.classify(&rows, Some(change), &lim).unwrap();
+        assert!(out.complete && out.stats.incremental);
+        let noms = &sat.index.as_ref().unwrap().nominals;
+        assert_eq!(noms.len(), 2);
+        assert!(noms.is_sorted());
+        if i == 1 {
+            assert_eq!(out.stats.cleared, 0);
+        } else {
+            assert_eq!(out.stats.cleared, 1, "only owl:Thing needs replay");
+        }
+        assert_horn_top_real(&sat);
+        let mut fresh = Saturation::new();
+        let expected = fresh.classify(&rows, None, &lim).unwrap();
+        assert_eq!(out.taxonomy, expected.taxonomy);
+        assert_eq!(out.consistency, expected.consistency);
+        assert_eq!(sat.realization(), fresh.realization());
+    }
+}
+
+fn assert_horn_top_real(sat: &Saturation) {
+    let top = sat.ctx[TOP as usize].get().unwrap().st.lock();
+    assert!(top.init && top.real);
+    assert_eq!(
+        top.extra.as_ref().unwrap().horn.real_parent,
+        saturate::REAL_ROOT
+    );
+}
+
+#[test]
+fn promoting_a_declared_horn_individual_propagates_real_to_an_old_successor() {
+    for threads in [1, 2] {
+        for functional in [false, true] {
+            let mut base = axioms(
+                "Declaration(NamedIndividual(:z))
+                 SubClassOf(:A ObjectAllValuesFrom(:r :B))
+                 SubClassOf(owl:Thing ObjectSomeValuesFrom(:s :S))
+                 SubClassOf(:U :V)",
+            );
+            if functional {
+                base.extend(axioms("FunctionalDataProperty(:d)"));
+            }
+            let edits = axioms("ClassAssertion(:A :z) SubClassOf(:X :Y)");
+            let lim = Limits {
+                threads,
+                ..Limits::default()
+            };
+            let mut rows: Vec<_> = base.iter().collect();
+            let mut sat = Saturation::new();
+            let first = sat.classify(&rows, None, &lim).unwrap();
+            assert_eq!(first.stats.tier, Tier::Horn);
+            let successor = |sat: &Saturation| {
+                let e = sat.interner.class_ex(&Class::new("urn:dt:S")).unwrap();
+                let st = sat.ctx[e as usize].get().unwrap().st.lock();
+                assert!(st.init);
+                st.real
+            };
+            assert!(!successor(&sat));
+            for (i, &(edit, add)) in [(0, true), (1, true), (0, false), (0, true)]
+                .iter()
+                .enumerate()
+            {
+                let delta = [&edits[edit]];
+                let change = if add {
+                    rows.insert(0, delta[0]);
+                    Changes {
+                        added: &delta,
+                        removed: &[],
+                    }
+                } else {
+                    rows.retain(|&k| k != delta[0]);
+                    Changes {
+                        added: &[],
+                        removed: &delta,
+                    }
+                };
+                let out = sat.classify(&rows, Some(change), &lim).unwrap();
+                assert!(out.complete && sat.excluded().is_empty());
+                assert_eq!(out.stats.tier, Tier::Horn);
+                if i == 0 {
+                    // Only the plain run changes its dominated-successor rules.
+                    assert_eq!(out.stats.incremental, functional);
+                    if functional {
+                        assert_eq!(out.stats.cleared, 1);
+                    }
+                }
+                if i == 1 {
+                    assert!(out.stats.incremental);
+                    assert_eq!(out.stats.cleared, 0);
+                }
+                if sat.index.as_ref().unwrap().has_individuals() {
+                    assert_horn_top_real(&sat);
+                    assert!(successor(&sat));
+                } else {
+                    assert!(!add);
+                }
+                let mut fresh = Saturation::new();
+                let expected = fresh.classify(&rows, None, &lim).unwrap();
+                assert_eq!(out.taxonomy, expected.taxonomy);
+                assert_eq!(out.consistency, expected.consistency);
+                assert_eq!(out.incomplete, expected.incomplete);
+                assert_eq!(sat.realization(), fresh.realization());
+                let a = Class::new("urn:dt:A");
+                let description = fresh.describe(&a);
+                assert_eq!(sat.describe(&a), description);
+                assert_eq!(sat.describe(&a), description);
+            }
+        }
+    }
+}
+
+fn synthetic_root_axioms() -> Vec<AxiomKind> {
     let body = "ReflexiveObjectProperty(:self_rel)\n\
          FunctionalDataProperty(:d)\n\
          SubClassOf(:SelfThing ObjectHasSelf(:self_rel))\n\
@@ -5109,7 +5236,277 @@ fn synthetic_root_runs_rooted_data_attempt_without_individuals() {
          SubClassOf(:B :D)\n\
          SubClassOf(:C :D)\n\
          SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))";
-    let ax = axioms(body);
+    axioms(body)
+}
+
+const DECLARATIONS: usize = 65_536;
+
+fn declarations() -> impl Iterator<Item = AxiomKind> {
+    (0..DECLARATIONS).map(|i| {
+        AxiomKind::Declaration(Entity::NamedIndividual(NamedIndividual::new(format!(
+            "urn:dt:g{i}"
+        ))))
+    })
+}
+
+fn synthetic_root_with_declarations() -> Vec<AxiomKind> {
+    let mut rows = synthetic_root_axioms();
+    rows.extend(declarations());
+    rows
+}
+
+#[test]
+fn declared_individual_promoted_by_horn_fallback_does_not_fill_a_gap() {
+    let mut ax: Vec<_> = declarations().collect();
+    ax.extend(axioms("ClassAssertion(ObjectUnionOf(:L :R) :g65535)"));
+    let rows: Vec<_> = ax.iter().collect();
+    let outside = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| el_break(k).map(|why| (i, (why.rule.to_owned(), why.message))))
+        .collect();
+    let lim = Limits {
+        threads: 1,
+        charge: Some(std::sync::Arc::new(|_| true)),
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    sat.no_rooted = true;
+    sat.build(
+        &rows,
+        &outside,
+        None,
+        1,
+        0,
+        0,
+        &lim,
+        AttemptProvenance::Ineligible,
+    )
+    .unwrap();
+    assert!(sat.horn_tried && sat.interner.has_nominals());
+    assert!(sat.interner.get(&Node::Nominal(65_535)).is_some());
+    assert_eq!(sat.interner.direct_nominal_slots(), 0);
+}
+
+#[test]
+fn declared_individual_promoted_in_a_kept_horn_interner_has_bounded_growth() {
+    let mut ax: Vec<_> = declarations().collect();
+    ax.extend(axioms(
+        "FunctionalDataProperty(:d) SubClassOf(:A ObjectAllValuesFrom(:r :B))",
+    ));
+    let lim = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    let first = sat
+        .classify(&ax.iter().collect::<Vec<_>>(), None, &lim)
+        .unwrap();
+    assert_eq!(first.stats.tier, Tier::Horn);
+    let it = &mut sat.interner;
+    assert!(!it.has_nominals());
+    it.reserve_nodes(1);
+    let last = Individual::Named(NamedIndividual::new("urn:dt:g65535"));
+    assert_eq!(it.individual_growth(&last), Some(0));
+    // Observe the kept normalization itself, before any outer retry.
+    let edit = axioms("ClassAssertion(:A :g65535)");
+    let mut out = Normalized::default();
+    normalize_axioms(&[&edit[0]], 0, &[false], it, &mut out, &lim, None).unwrap();
+    assert!(it.has_nominals());
+    assert_eq!(it.direct_nominal_slots(), 0);
+    assert_eq!(it.get(&Node::Nominal(65_535)), Some(out.ax.individuals[0]));
+    assert_eq!(it.individual(&last), out.ax.individuals[0]);
+    assert_eq!(it.individual_growth(&last), Some(0));
+}
+
+#[test]
+fn declared_individual_promotions_keep_one_expression_across_a_gap() {
+    let names = ["a", "b", "c", "d"].map(NamedIndividual::new);
+    let mut it = Interner::new();
+    for n in &names {
+        it.individual_id(n);
+    }
+    let a = it.nominal(&names[0]);
+    let mut chunk = Interner::new();
+    chunk.nominal(&names[3]);
+    it.merge(vec![chunk], &mut |_| Ok::<(), Error>(())).unwrap();
+    let d = it.get(&Node::Nominal(3)).unwrap();
+    it.clear_met();
+    let b = it.nominal(&names[1]);
+    let c = it.nominal(&names[2]);
+    assert_eq!(it.nominal(&names[3]), d);
+    assert_eq!(it.nominal(&names[0]), a);
+    assert_eq!(it.direct_nominal_slots(), 1);
+    assert_eq!(it.nominals().collect::<Vec<_>>(), [a, b, c, d]);
+    assert_eq!(it.met_nominals(), [a, d, b, c]);
+}
+
+#[test]
+fn synthetic_root_polls_both_live_byte_walks_and_retries() {
+    use admission_test::{Point, TestDeadline};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let mut ax = synthetic_root_axioms();
+    ax.extend((0..2 * index::POLL_CHANGED).map(|i| {
+        let pair = ["X", "Y"].map(|p| ClassExpression::Class(Class::new(format!("urn:dt:{p}{i}"))));
+        AxiomKind::DisjointClasses(pair.into_iter().collect())
+    }));
+    let rows: Vec<_> = ax.iter().collect();
+    let lim = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    for start in [Point::SyntheticRootMeasure, Point::SyntheticRootInserted] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let signal = armed.clone();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let seen = visits.clone();
+        let timeout = start == Point::SyntheticRootInserted;
+        let deadline = Arc::new(TestDeadline::future());
+        let expire = deadline.clone();
+        let stop = Limits {
+            cancelled: Some(Arc::new(move || !timeout && signal.load(Ordering::Relaxed))),
+            deadline: Some(deadline.instant()),
+            ..lim.clone()
+        };
+        let result = admission_test::with_hook(
+            move |point| {
+                if point == start {
+                    armed.store(true, Ordering::Relaxed);
+                    if timeout {
+                        expire.expire();
+                    }
+                } else if point == Point::DisjointBytes && armed.load(Ordering::Relaxed) {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || build_data_attempt(&mut sat, &rows, &stop),
+        );
+        let expected = if timeout {
+            Error::Timeout
+        } else {
+            Error::Cancelled
+        };
+        assert_eq!(result.err(), Some(expected));
+        assert!(
+            visits.load(Ordering::Relaxed) <= index::POLL_CHANGED,
+            "{start:?}: {visits:?}"
+        );
+        sat.reset();
+    }
+    build_data_attempt(&mut sat, &rows, &lim).unwrap();
+    assert!(sat.dl_synthetic_root);
+}
+
+#[test]
+fn synthetic_root_admits_name_table_growth_before_insertion() {
+    use admission_test::Point;
+    use std::mem::size_of;
+    use std::sync::Arc;
+    let ax = synthetic_root_with_declarations();
+    let rows: Vec<_> = ax.iter().collect();
+    let stage = Arc::new(AtomicUsize::new(0));
+    let observed = stage.clone();
+    let pool = stage.clone();
+    let lim = Limits {
+        threads: 1,
+        charge: Some(Arc::new(move |bytes| {
+            if pool.load(Ordering::Relaxed) == 1 {
+                // The names and hashes grow even with no direct nominal slots.
+                assert!(bytes >= DECLARATIONS * size_of::<u64>());
+                return false;
+            }
+            true
+        })),
+        ..Limits::default()
+    };
+    let mut sat = Saturation::new();
+    let result = admission_test::with_hook(
+        move |point| match point {
+            Point::SyntheticRootStart => observed.store(1, Ordering::Relaxed),
+            Point::SyntheticRootInserted => observed.store(2, Ordering::Relaxed),
+            _ => {}
+        },
+        || build_data_attempt(&mut sat, &rows, &lim),
+    );
+    assert!(matches!(result, Err(Error::Memory { .. })));
+    assert_eq!(stage.load(Ordering::Relaxed), 1);
+    assert_eq!(sat.interner.individuals.len(), DECLARATIONS);
+    assert!(!sat.interner.has_nominals());
+    assert!(!sat.dl_synthetic_root);
+}
+
+#[test]
+fn synthetic_root_polls_declared_names_before_filtering_and_retries() {
+    use publish_root_test_hooks::{Event, with_hook};
+    use std::sync::Arc;
+    let ax = synthetic_root_with_declarations();
+    let rows: Vec<_> = ax.iter().collect();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let signal = polls.clone();
+    let seen = polls.clone();
+    let lim = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let cancel = Limits {
+        cancelled: Some(Arc::new(move || signal.load(Ordering::Relaxed) != 0)),
+        ..lim.clone()
+    };
+    let mut sat = Saturation::new();
+    let stopped = with_hook(
+        Some(Arc::new(move |event| match event {
+            Event::PeriodicPoll => {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Completed => panic!("publication completed despite cancellation"),
+            _ => {}
+        })),
+        || sat.classify(&rows, None, &cancel),
+    );
+    assert!(matches!(stopped, Err(Error::Cancelled)));
+    assert!(sat.realization().is_none());
+    polls.store(0, Ordering::Relaxed);
+    let seen = polls.clone();
+    let out = with_hook(
+        Some(Arc::new(move |event| {
+            if event == Event::PeriodicPoll {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+        })),
+        || sat.classify(&rows, None, &lim).unwrap(),
+    );
+    assert!(out.complete && sat.dl_synthetic_root);
+    assert_eq!(out.consistency, Consistency::Consistent);
+    assert!(polls.load(Ordering::Relaxed) >= DECLARATIONS / POLL_INVALIDATE);
+    assert!(
+        out.taxonomy
+            .is_subclass(&Class::new("urn:dt:A"), &Class::new("urn:dt:D"))
+    );
+    let mut names = 0;
+    assert_eq!(
+        sat.visit_realization(&mut |name, types| {
+            assert!(name.starts_with("urn:dt:g"));
+            let mut top = false;
+            for t in types {
+                top |= t == crate::vocab::OWL_THING;
+            }
+            assert!(top);
+            names += 1;
+            true
+        }),
+        Some(Some(true))
+    );
+    assert_eq!(names, DECLARATIONS);
+}
+
+/// Roadmap item 1751: an ontology without individuals that holds a reflexive property or
+/// a self restriction alongside a functional data property enters a rooted data attempt
+/// through an anonymous synthetic root that never appears in realization output and resets
+/// cleanly when the ontology is cleared.
+#[test]
+fn synthetic_root_runs_rooted_data_attempt_without_individuals() {
+    let ax = synthetic_root_axioms();
     let all: Vec<&AxiomKind> = ax.iter().collect();
     let lim = Limits {
         threads: 1,

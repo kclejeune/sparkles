@@ -322,7 +322,7 @@ pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
 /// on the checker, so the lattice's data restrictions, ranges and values are allowed too.
 pub fn eligible_data(it: &Interner, ax: &Axioms, rooted: bool, probe: bool) -> bool {
     let checker = |d: &DataProperty| probe || it.dt_checker(d);
-    (rooted || it.individuals.is_empty())
+    (rooted || !it.has_nominals())
         && (!rooted || ax.keys.is_empty())
         && ax
             .functional
@@ -356,7 +356,7 @@ pub fn eligible_data(it: &Interner, ax: &Axioms, rooted: bool, probe: bool) -> b
 /// this phase does not have, and no individuals or nominals unless `rooted` lets the run
 /// take them through its root.
 pub fn eligible(it: &Interner, ax: &Axioms, rooted: bool) -> bool {
-    (rooted || it.individuals.is_empty())
+    (rooted || !it.has_nominals())
         && ax.functional.is_empty()
         && ax.data_ranges.is_empty()
         && it.vals.is_empty()
@@ -4512,7 +4512,7 @@ fn normalize_core(
     // individuals make the run rooted: those the EL part interned before the
     // normalization, and those the axioms outside it hold, anonymous ones among them
     let rooted = if allowed.rooted {
-        if !it.individuals.is_empty() {
+        if it.has_nominals() {
             true
         } else {
             let mut found = false;

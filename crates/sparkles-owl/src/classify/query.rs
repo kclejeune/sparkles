@@ -1081,7 +1081,14 @@ impl Saturation {
         out
     }
 
-    /// Visits each met named individual with a saturated context and its nominal, the
+    /// An individual met only by declaration inherits exactly the universal types.
+    /// An actual nominal still needs its own saturated context.
+    fn individual_context(&self, id: u32) -> Option<Ex> {
+        let e = self.interner.get(&Node::Nominal(id)).unwrap_or(TOP);
+        self.has_context(e).then_some(e)
+    }
+
+    /// Visits each met named individual with its context, the
     /// certified twins and canonical individual aliases included, as [`met_individual_pairs`] lists them
     /// (`Self::met_individual_pairs`), without copying names. False when `f` stopped it.
     fn visit_met_individuals(&self, f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool) -> bool {
@@ -1094,8 +1101,7 @@ impl Saturation {
             if !*m {
                 continue;
             }
-            if let Some(e) = self.interner.get(&Node::Nominal(i as u32))
-                && self.has_context(e)
+            if let Some(e) = self.individual_context(i as u32)
                 && !f(e, &self.interner.individuals[i])
             {
                 return false;
@@ -1114,8 +1120,7 @@ impl Saturation {
                         .get(id as usize)
                         .copied()
                         .unwrap_or(false)
-                    && let Some(e) = self.interner.get(&Node::Nominal(id))
-                    && self.has_context(e)
+                    && let Some(e) = self.individual_context(id)
                     && !f(e, alias)
                 {
                     return false;
@@ -1603,11 +1608,7 @@ impl Saturation {
         let mut alias_count = 0usize;
         let mut alias_str_bytes = 0usize;
         for (i, &m) in self.interner.met_individuals.iter().enumerate() {
-            if m && self
-                .interner
-                .get(&Node::Nominal(i as u32))
-                .is_some_and(|e| self.has_context(e))
-            {
+            if m && self.individual_context(i as u32).is_some() {
                 raw_count += 1;
             }
         }
@@ -1624,8 +1625,7 @@ impl Saturation {
                         .get(id as usize)
                         .copied()
                         .unwrap_or(false)
-                    && let Some(e) = self.interner.get(&Node::Nominal(id))
-                    && self.has_context(e)
+                    && self.individual_context(id).is_some()
                 {
                     raw_count += 1;
                     if self.interner.individuals.get(alias).is_none() {
@@ -1644,9 +1644,7 @@ impl Saturation {
             raw_pairs.push((ex, IndRef::Twin(u32::try_from(i).ok()?)));
         }
         for (i, &m) in self.interner.met_individuals.iter().enumerate() {
-            if m && let Some(e) = self.interner.get(&Node::Nominal(i as u32))
-                && self.has_context(e)
-            {
+            if m && let Some(e) = self.individual_context(i as u32) {
                 raw_pairs.push((e, IndRef::Interned(i as u32)));
             }
         }
@@ -1663,8 +1661,7 @@ impl Saturation {
                         .get(id as usize)
                         .copied()
                         .unwrap_or(false)
-                    && let Some(e) = self.interner.get(&Node::Nominal(id))
-                    && self.has_context(e)
+                    && let Some(e) = self.individual_context(id)
                 {
                     let iref = match self.interner.individuals.get(alias) {
                         Some(aid) => IndRef::Interned(aid),

@@ -131,8 +131,8 @@ fn individual_types_are_direct_and_members_read_back() {
         .unwrap();
     let meta = read.result.unwrap();
     assert_eq!(meta.entailments.individuals, "available");
-    // z, declared only, is met or not by the run; x and y always are
-    assert!(meta.entailments.individual_count >= 2);
+    // declared-only z is realized alongside asserted x and y
+    assert_eq!(meta.entailments.individual_count, 3);
     assert!(meta.capabilities.contains(&"namedIndividualTypes"));
 }
 
@@ -243,6 +243,18 @@ fn declared_properties_without_axioms_are_roots() {
 
 #[test]
 fn a_class_equivalent_to_owl_thing_is_a_direct_type() {
+    // without a named class equivalent to owl:Thing, an individual typed by owl:Thing
+    // alone (whether declared-only or asserted as owl:Thing) has no named direct type
+    let plain = ds();
+    plain
+        .update(&format!(
+            "{BASE} INSERT DATA {{ :u a owl:NamedIndividual , owl:Thing . }}"
+        ))
+        .unwrap();
+    classify(&plain, true);
+    assert!(page(&plain, Part::Types, Some("z"), true).is_empty());
+    assert!(page(&plain, Part::Types, Some("u"), true).is_empty());
+
     let ds = ds();
     ds.update(&format!(
         "{BASE} INSERT DATA {{ :Everything a owl:Class ; owl:equivalentClass owl:Thing . :w a owl:NamedIndividual , :Everything . }}"
@@ -250,12 +262,16 @@ fn a_class_equivalent_to_owl_thing_is_a_direct_type() {
     .unwrap();
     classify(&ds, true);
     assert_eq!(page(&ds, Part::Types, Some("w"), true), ["Everything"]);
+    // declared-only z is also directly typed by a named class equivalent to owl:Thing
+    assert_eq!(page(&ds, Part::Types, Some("z"), true), ["Everything"]);
     // a more specific type still hides it
     assert_eq!(page(&ds, Part::Types, Some("x"), true), ["A"]);
-    let members = page(&ds, Part::Members, Some("Everything"), true);
-    assert!(members.contains(&"w".to_string()), "{members:?}");
-    // an individual typed by owl:Thing alone has no named type
-    assert!(page(&ds, Part::Types, Some("z"), true).is_empty());
+    assert_eq!(page(&ds, Part::Types, Some("y"), true), ["C"]);
+    let mut members = page(&ds, Part::Members, Some("Everything"), true);
+    members.sort();
+    assert_eq!(members, ["w", "z"]);
+    // an undeclared individual still has no kept types
+    assert!(page(&ds, Part::Types, Some("missing"), true).is_empty());
 }
 
 #[test]
