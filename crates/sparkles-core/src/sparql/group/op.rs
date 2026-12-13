@@ -540,7 +540,7 @@ impl Grouping {
 
     /// Add a group with these keys and return its number.
     fn insert(&mut self, ctx: &Ctx, key: &[Id]) -> Result<u32> {
-        let at = self.groups as u32;
+        let at = crate::sparql::table::row_slot(self.groups)?;
         let next = self.groups.saturating_add(1);
         match self.eager {
             EagerCheck::Off => ctx.check_rows(next)?,
@@ -666,6 +666,9 @@ impl Grouping {
     /// groups. A grouping over whole groups takes one call that holds every row of each
     /// of its groups.
     pub(crate) fn add(&mut self, ctx: &Ctx, table: &Table, report: &mut ExprReport) -> Result<()> {
+        if self.whole {
+            crate::sparql::table::row_end(table.len)?;
+        }
         // The group of every row of the batch, then each aggregate over the whole
         // batch, so that the kind of an aggregate is matched once per batch.
         let _slots = ctx.charge(table.len as u64 * 4 + 64)?;

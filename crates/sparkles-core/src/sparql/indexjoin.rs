@@ -2506,6 +2506,11 @@ fn combine(
     rs: &[Table],
 ) -> Result<Table> {
     let m = rs.len();
+    // The odometer increments the last valid row to its exclusive end.
+    crate::sparql::table::row_end(left.len)?;
+    for right in rs {
+        crate::sparql::table::row_end(right.len)?;
+    }
     // the patterns' other variables: shared with the input (checked, filled where the
     // input leaves them unbound), shared between patterns (checked), or new
     let mut shared: Vec<(usize, usize, usize)> = Vec::new();

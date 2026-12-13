@@ -70,6 +70,8 @@ pub(crate) fn expand(
     lrows: &mut Vec<u32>,
     rrows: &mut Vec<u32>,
 ) -> Result<usize> {
+    crate::sparql::table::row_end(lk.len())?;
+    crate::sparql::table::row_end(rk.len())?;
     let limit = lrows.len().saturating_add(room);
     let mut run = (usize::MAX, 0usize);
     let mut done = 0;
@@ -308,6 +310,8 @@ pub(crate) fn zip(
     lrows: &mut Vec<u32>,
     rrows: &mut Vec<u32>,
 ) -> Result<()> {
+    crate::sparql::table::row_end(a.len())?;
+    crate::sparql::table::row_end(b.len())?;
     let (mut i, mut j) = (0usize, 0usize);
     let mut steps = 0usize;
     while i < a.len() && j < b.len() {
@@ -367,6 +371,8 @@ pub(crate) fn expand_run(
     rrows: &mut Vec<u32>,
 ) -> Result<usize> {
     let end = rows.end.min(rows.start.saturating_add(room.max(1)));
+    crate::sparql::table::row_slot(left)?;
+    crate::sparql::table::row_end(end)?;
     for right in rows.start..end {
         if (right - rows.start).is_multiple_of(POLL) {
             ctx.check()?;

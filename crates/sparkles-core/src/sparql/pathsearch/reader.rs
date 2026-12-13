@@ -210,6 +210,7 @@ impl Reader {
         let mut forward_target_bytes = 0u64;
         let mut backward: Vec<u64> = Vec::new();
         let input_state = if let Some((table, table_charge)) = input {
+            crate::sparql::table::row_end(table.len)?;
             let col = |e: &PathEnd| match e {
                 PathEnd::Var(v) => table.col_of(*v),
                 PathEnd::Const(_) => None,

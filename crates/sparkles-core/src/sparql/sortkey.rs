@@ -2738,21 +2738,26 @@ impl RowSlots {
     }
 
     #[inline]
-    pub(super) fn reserve_slots(&mut self, extra: usize) {
-        self.ids.reserve(extra * self.width);
+    pub(super) fn reserve_slots(&mut self, extra: usize) -> Result<()> {
+        let rows = self.used_slots().saturating_add(extra);
+        super::table::row_end(rows)?;
+        self.ids
+            .try_reserve(extra.saturating_mul(self.width))
+            .map_err(|_| crate::Error::invalid("top-k row storage exceeds allocation limits"))
     }
 
     #[inline]
-    fn alloc_slot(&mut self) -> u32 {
-        match self.free.pop() {
-            Some(slot) => slot,
-            None => {
-                let slot = (self.ids.len() / self.width.max(1)) as u32;
-                self.ids
-                    .resize(self.ids.len() + self.width, crate::id::Id::UNDEF);
-                slot
-            }
+    fn alloc_slot(&mut self) -> Result<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot);
         }
+        let slot = super::table::row_slot(self.used_slots())?;
+        if self.ids.capacity() - self.ids.len() < self.width {
+            self.reserve_slots(1)?;
+        }
+        self.ids
+            .resize(self.ids.len() + self.width, crate::id::Id::UNDEF);
+        Ok(slot)
     }
 
     #[inline]
@@ -2761,14 +2766,14 @@ impl RowSlots {
         table: &super::table::Table,
         row: usize,
         added_key_bytes: u64,
-    ) -> u32 {
-        let slot = self.alloc_slot();
+    ) -> Result<u32> {
+        let slot = self.alloc_slot()?;
         let at = slot as usize * self.width;
         for (j, col) in table.cols.iter().enumerate() {
             self.ids[at + j] = col[row];
         }
         self.key_bytes = self.key_bytes.saturating_add(added_key_bytes);
-        slot
+        Ok(slot)
     }
 
     #[inline]
@@ -2778,14 +2783,14 @@ impl RowSlots {
         row: usize,
         cols: &[Option<usize>],
         added_key_bytes: u64,
-    ) -> u32 {
-        let slot = self.alloc_slot();
+    ) -> Result<u32> {
+        let slot = self.alloc_slot()?;
         let at = slot as usize * self.width;
         for (j, col) in cols.iter().enumerate() {
             self.ids[at + j] = col.map_or(crate::id::Id::UNDEF, |c| table.cols[c][row]);
         }
         self.key_bytes = self.key_bytes.saturating_add(added_key_bytes);
-        slot
+        Ok(slot)
     }
 
     #[inline]

@@ -891,6 +891,9 @@ fn distinct(
         report.push(ctx, exprs, n, Err(why));
         Ok(None)
     };
+    if u32::try_from(n).is_err() {
+        return reject(report, "too many expression slots".into());
+    }
     let est = if runs { 0 } else { estimate_distinct(col) };
     if !always && est > n / 2 {
         return reject(report, format!("about {est} distinct of {n} rows"));

@@ -99,7 +99,7 @@ impl HeapRows<u32> for Offer<'_> {
         let slot = self
             .slots
             .rows
-            .insert_mapped(self.table, i, &self.slots.batch, added);
+            .insert_mapped(self.table, i, &self.slots.batch, added)?;
         self.remaining_entries = self.remaining_entries.saturating_sub(1);
         Ok(slot)
     }
@@ -158,7 +158,7 @@ impl TopK {
         // only for a row that passes screening.
         let used = slots.rows.used_slots();
         let room = (heap.k().saturating_add(1).saturating_sub(used)).min(table.len);
-        slots.rows.reserve_slots(room);
+        slots.rows.reserve_slots(room)?;
         let remaining_entries = (heap.k() - heap.kept()).min(table.len);
         let base_entries = heap.kept() + remaining_entries;
         let key_slots = self.keys.len() as u64 * std::mem::size_of::<SortKey>() as u64;

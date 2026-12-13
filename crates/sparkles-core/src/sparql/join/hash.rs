@@ -109,10 +109,7 @@ impl HashIndex {
     }
 
     fn build(ctx: &Ctx, keys: &[Id], probe: usize, bound_keys: bool) -> Result<Self> {
-        let rows = u32::try_from(keys.len())
-            .ok()
-            .filter(|&n| n < NO_ROW)
-            .ok_or_else(|| Error::invalid("a hash join build input has too many rows"))?;
+        let rows = crate::sparql::table::row_end(keys.len())?;
         let n = rows as usize;
         // The slot of every row and the grouped rows coexist with a key table that may
         // hold a key per row, and with its old buckets while it grows.
@@ -295,6 +292,7 @@ impl EqualityIndex {
     /// compared with.
     pub(crate) fn new(ctx: &Ctx, build: &Table, column: usize, probe: usize) -> Result<Self> {
         let values = &build.cols[column];
+        crate::sparql::table::row_end(values.len())?;
         // The key of each row, unbound for a loose or unbound value, and the loose rows.
         let mut charge = ctx.retained_charge(values.len() as u64 * 12 + 1024)?;
         let mut keys = Vec::with_capacity(values.len());
@@ -444,6 +442,12 @@ pub(crate) struct Join<'a> {
 }
 
 impl Join<'_> {
+    fn check_addresses(&self, at: &Probe) -> Result<()> {
+        crate::sparql::table::row_end(at.end)?;
+        crate::sparql::table::row_end(self.build.len)?;
+        Ok(())
+    }
+
     /// Whether a probe row's candidates need a test of the shared variables: when
     /// another shared variable than the key may disagree, or when there is no key.
     #[inline]
@@ -508,6 +512,7 @@ impl Join<'_> {
         rp: &mut Vec<u32>,
     ) -> Result<()> {
         let probe = self.probe;
+        self.check_addresses(at)?;
         let optional = self.mode == Mode::Optional;
         let checks = self.checks();
         let limit = lp.len().saturating_add(room);
@@ -636,13 +641,11 @@ impl Join<'_> {
         rp: &mut Vec<u32>,
         warmup: Option<&mut Warmup>,
     ) -> Result<usize> {
-        u32::try_from(self.probe.len)
-            .ok()
-            .filter(|&n| n < NO_ROW)
-            .ok_or_else(|| Error::invalid("a join probe batch has too many rows"))?;
+        self.check_addresses(at)?;
         let checks = self.checks();
         let max_rows = (at.end - at.row).min(room);
         let max_pairs = (at.end - at.row).saturating_mul(self.build.len).min(room);
+        crate::sparql::table::row_end(max_pairs)?;
         let width = vars.len();
         let rows_bytes =
             (max_rows as u64).saturating_mul(std::mem::size_of::<(u32, u32, bool)>() as u64);
@@ -757,6 +760,7 @@ impl Join<'_> {
         lp: &mut Vec<u32>,
     ) -> Result<()> {
         let keep_matched = self.mode == Mode::Semi || deferred;
+        self.check_addresses(at)?;
         let tests = self.checks() || self.mode == Mode::Minus;
         let simple = !tests
             || (self.mode == Mode::Minus

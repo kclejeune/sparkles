@@ -669,3 +669,44 @@ fn a_join_condition_decodes_no_terms() {
         );
     }
 }
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn checked_row_addresses_are_local_and_exclude_the_absent_slot() {
+    use super::table::{row_end, row_slot};
+    let limit = u32::MAX as usize;
+    assert_eq!(row_slot(limit - 1).unwrap(), u32::MAX - 1);
+    assert_eq!(row_end(limit).unwrap(), u32::MAX);
+    assert!(row_slot(limit).is_err());
+    assert!(row_end(limit + 1).is_err());
+    assert!(row_slot(usize::MAX).is_err());
+    let mut slots = super::sortkey::RowSlots::new(1);
+    assert!(slots.reserve_slots(limit + 1).is_err());
+    assert_eq!(slots.ids.capacity(), 0);
+
+    let ctx = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
+    let huge = Table {
+        len: limit + 1,
+        ..Table::default()
+    };
+    let unit = Table::unit();
+    for (left, right) in [(&huge, &unit), (&unit, &huge)] {
+        assert!(super::exec::join_noted(&ctx, left, right, false, &mut None).is_err());
+    }
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for (row, start) in [(limit, 0), (0, limit)] {
+        assert!(
+            super::join::merge::expand_run(
+                &ctx,
+                row,
+                start..start + 1,
+                1,
+                |_, _| true,
+                &mut left,
+                &mut right
+            )
+            .is_err()
+        );
+    }
+    assert!(left.is_empty() && right.is_empty());
+}

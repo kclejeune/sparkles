@@ -5031,7 +5031,7 @@ impl HeapRows<u32> for RestOffer<'_> {
         _credit: &mut Option<super::ctx::Charge<'_>>,
     ) -> Result<u32> {
         let added = keys.iter().map(SortKey::payload_bytes).sum::<u64>();
-        Ok(self.slots.insert_direct(self.table, i, added))
+        self.slots.insert_direct(self.table, i, added)
     }
 
     fn release(&mut self, entry: Entry<u32>) -> Result<()> {
@@ -5776,6 +5776,7 @@ fn probe_pieces<T: Send>(
 /// table of `join`, as (probe rows, build rows), found in parallel pieces. The pairs of
 /// all pieces are checked against the output limits of `w` columns as they grow.
 fn hash_pairs(ctx: &Ctx, join: &Join, w: usize) -> Result<(Vec<u32>, Vec<u32>)> {
+    super::table::row_end(join.probe.len)?;
     let total = AtomicUsize::new(0);
     let pieces = probe_pieces(join.probe.len(), |s, e| {
         let mut at = Probe::new(s..e);
@@ -5908,6 +5909,7 @@ fn append_join_pairs(
 /// Which probe rows of `join`, a semi, anti or MINUS join, pass, found in parallel
 /// pieces.
 fn hash_filter(ctx: &Ctx, join: &Join) -> Result<Vec<bool>> {
+    super::table::row_end(join.probe.len)?;
     let n = join.probe.len();
     let pieces = probe_pieces(n, |s, e| {
         let mut at = Probe::new(s..e);
@@ -5973,6 +5975,7 @@ fn hash_index<'a>(
     shared: &[(usize, usize)],
     note: &mut Option<String>,
 ) -> Result<EagerIndex<'a>> {
+    super::table::row_end(build.len)?;
     if build.is_empty() {
         // nothing to find: every probe row visits the no rows there are
         return Ok(EagerIndex {
@@ -6036,6 +6039,8 @@ fn join_pairs(
     merge: bool,
     note: &mut Option<String>,
 ) -> Result<(Vec<u32>, Vec<u32>)> {
+    super::table::row_end(l.len)?;
+    super::table::row_end(r.len)?;
     // a pair per output row now, the materialized row later
     let w = lay.vars.len() + 1;
     if lay.shared.is_empty() {
@@ -6801,6 +6806,8 @@ fn string_cross(
     r: &Table,
     (lv, rv): (VarId, VarId),
 ) -> Result<Option<Table>> {
+    super::table::row_end(l.len)?;
+    super::table::row_end(r.len)?;
     let product = l.len().saturating_mul(r.len());
     if product <= ctx.max_rows
         && (product as u64) <= ctx.max_rows_produced.saturating_sub(ctx.rows_produced())

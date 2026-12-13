@@ -1220,7 +1220,7 @@ impl JoinSpill {
                 let at = pass.base + binary.row as u64;
                 let matched = pass.matched[(at / 64) as usize] >> (at % 64) & 1 == 1;
                 if matched == keep_matched {
-                    lp.push(binary.row as u32);
+                    lp.push(crate::sparql::table::row_slot(binary.row)?);
                 }
                 binary.row += 1;
             }

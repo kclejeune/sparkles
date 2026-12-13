@@ -4,6 +4,20 @@ use crate::id::Id;
 
 pub type VarId = u32;
 
+/// A compact index stores exclusive ends in u32 and reserves u32::MAX
+/// for an absent row. Only the indexed batch is bounded, never the stream.
+pub(super) fn row_end(len: usize) -> crate::error::Result<u32> {
+    u32::try_from(len).map_err(|_| crate::Error::invalid("too many rows for a compact query index"))
+}
+
+/// A real row or group must be distinguishable from the absent slot.
+pub(super) fn row_slot(row: usize) -> crate::error::Result<u32> {
+    u32::try_from(row)
+        .ok()
+        .filter(|&slot| slot != u32::MAX)
+        .ok_or_else(|| crate::Error::invalid("query row collides with the absent slot"))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Table {
     pub vars: Vec<VarId>,

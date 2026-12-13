@@ -27,7 +27,8 @@ const ZIP_LANES_MIN_ROWS: usize = 4096;
 /// row of `a`, which bounds every lower bound inside the part. The inner loops stop for a
 /// cancellation check every [`ZIP_CHECK_STEPS`] steps and make no calls.
 pub(crate) fn lower_bounds(ctx: &Ctx, a: &[Id], b: &[Id]) -> Result<Vec<u32>> {
-    let mut first = vec![b.len() as u32; a.len()];
+    let end = crate::sparql::table::row_end(b.len())?;
+    let mut first = vec![end; a.len()];
     if b.len() > 8 * a.len() {
         let mut j = 0;
         for (i, &x) in a.iter().enumerate() {
@@ -137,7 +138,7 @@ fn zip_lower_bounds(
             j += (x > y) as usize;
         }
     }
-    first[i..a.len()].fill(b.len() as u32);
+    first[i..a.len()].fill(crate::sparql::table::row_end(b.len())?);
     Ok(())
 }
 

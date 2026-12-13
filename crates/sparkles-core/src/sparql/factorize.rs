@@ -1870,7 +1870,7 @@ pub(crate) fn exec_weighted_group(
     };
 
     let mut states: Vec<Vec<WeightedAcc>> = (0..aggs.len()).map(|_| Vec::new()).collect();
-    let mut distinct_sets: Vec<Option<FxHashSet<(u32, Id)>>> = aggs
+    let mut distinct_sets: Vec<Option<FxHashSet<(usize, Id)>>> = aggs
         .iter()
         .map(|(_, agg)| agg.distinct.then(FxHashSet::default))
         .collect();
@@ -1970,7 +1970,7 @@ pub(crate) fn exec_weighted_group(
                 if let Some(id) = arg_id
                     && !id.is_undef()
                 {
-                    let key = (slot as u32, id);
+                    let key = (slot, id);
                     if seen.contains(&key) {
                         continue;
                     }

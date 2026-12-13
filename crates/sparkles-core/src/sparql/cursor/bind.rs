@@ -1090,6 +1090,7 @@ impl Reuse {
         distinct: &mut Vec<Id>,
     ) -> Result<bool> {
         let cap = keys.len();
+        crate::sparql::table::row_end(cap)?;
         let mut slots: Option<FxHashMap<Id, Id>> =
             (self.values.len() >= self.max_entries).then(FxHashMap::default);
         for (row, key) in keys.iter().enumerate() {

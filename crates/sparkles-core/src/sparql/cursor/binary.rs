@@ -341,6 +341,7 @@ impl Binary {
     /// buffer against `ctx`.
     pub(super) fn build_index(&mut self, ctx: &Ctx, table: &Table, key: JoinKey) -> Result<()> {
         self.clear_index();
+        crate::sparql::table::row_end(table.len)?;
         let index = match &key {
             JoinKey::Single(p, b) => {
                 let certain = self

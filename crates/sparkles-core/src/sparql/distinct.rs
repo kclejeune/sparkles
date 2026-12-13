@@ -735,7 +735,7 @@ fn distinct_rows_in_memory<'a>(ctx: &'a Ctx, t: &Table) -> Result<Kept<'a>> {
     if n <= 1 {
         return Ok(Kept::All);
     }
-    if u32::try_from(n - 1).is_err() {
+    if u32::try_from(n).is_err() {
         return Err(Error::invalid("too many DISTINCT rows"));
     }
     // Fast path 1: input is sorted on every column -> equal rows are adjacent.

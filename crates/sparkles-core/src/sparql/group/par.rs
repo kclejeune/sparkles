@@ -764,6 +764,7 @@ fn whole_parallel_inner(
     report: &mut ExprReport,
 ) -> Result<(Table, bool, DispatchPath)> {
     ctx.check()?;
+    crate::sparql::table::row_end(table.len)?;
     let mut vars = keys.to_vec();
     vars.extend(aggs.iter().map(|(v, _)| *v));
     let agg_list: Vec<Agg> = aggs.iter().map(|(_, a)| a.clone()).collect();

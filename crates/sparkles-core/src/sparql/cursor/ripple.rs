@@ -186,6 +186,7 @@ impl Ripple {
             }
             let side = &mut self.sides[s];
             let start = side.rows();
+            crate::sparql::table::row_end(start.saturating_add(n))?;
             match &mut side.held {
                 Some(held) => merge::append(ctx, held, &batch.table, 0..n)?,
                 None => side.held = Some(batch),
