@@ -1044,24 +1044,27 @@ fn extend<S: Sink, const DEFER: bool>(
     true
 }
 
+/// Scratch for one activation of the deferred Horn rules.
+#[derive(Default)]
+struct ActivationProfile {
+    /// Tokens of the watched expressions derived by this activation.
+    local: Vec<u64>,
+    /// New links whose target profiles [`publish`] reads.
+    new_succ: Vec<Ex>,
+    /// Successors that published a profile. [`flush_defer`] extends their links again.
+    succ: Vec<Ex>,
+    /// New backward links whose source profiles [`publish`] reads.
+    new_pred: Vec<Ex>,
+    /// Predecessors that published a profile.
+    pred: Vec<Ex>,
+    /// Entries of `succ` that a flush of this activation has read.
+    done: usize,
+}
+
 thread_local! {
-    /// The tokens of the watched expressions that the activation on this thread derived,
-    /// which [`publish`] takes.
-    static PROFILE_LOCAL: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The successors that the activation on this thread linked to, whose profiles
-    /// [`publish`] reads.
-    static PROFILE_NEW: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The successors that told the activation on this thread of a new profile, whose
-    /// profiles [`publish`] reads and whose links [`flush_defer`] extends again.
-    static PROFILE_SUCC: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The predecessors that linked to this context in this activation, whose profiles
-    /// [`publish`] reads.
-    static PROFILE_NEW_PRED: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The predecessors that told the activation on this thread of a new profile, whose
-    /// profiles [`publish`] reads.
-    static PROFILE_PRED: std::cell::RefCell<Vec<Ex>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The entries of `PROFILE_SUCC` that a flush of the activation has read.
-    static PROFILE_DONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Keep the five vector headers out of the native addon's bounded TLS segment.
+    // Only threads running deferred rules allocate the scratch, once per thread.
+    static PROFILE: std::cell::RefCell<Box<ActivationProfile>> = std::cell::RefCell::default();
     /// Whether the flush on this thread left a state out of a successor's conjunction.
     static DEFER_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1075,12 +1078,14 @@ fn defer(ix: &Index) -> Option<&Defer> {
 /// Starts an activation of a run that defers the states of the automata: what the last
 /// activation on this thread left unread is another context's.
 pub fn profile_begin() {
-    PROFILE_LOCAL.with(|v| v.borrow_mut().clear());
-    PROFILE_NEW.with(|v| v.borrow_mut().clear());
-    PROFILE_SUCC.with(|v| v.borrow_mut().clear());
-    PROFILE_NEW_PRED.with(|v| v.borrow_mut().clear());
-    PROFILE_PRED.with(|v| v.borrow_mut().clear());
-    PROFILE_DONE.with(|c| c.set(0));
+    PROFILE.with_borrow_mut(|p| {
+        p.local.clear();
+        p.new_succ.clear();
+        p.succ.clear();
+        p.new_pred.clear();
+        p.pred.clear();
+        p.done = 0;
+    });
 }
 
 /// The context derived `d`: the tokens of the states that wait for it join the profile.
@@ -1088,7 +1093,7 @@ pub fn profile_sub(ix: &Index, d: Ex) {
     let Some(df) = defer(ix) else { return };
     let watch = df.watch(d);
     if !watch.is_empty() {
-        PROFILE_LOCAL.with(|v| v.borrow_mut().extend_from_slice(watch));
+        PROFILE.with_borrow_mut(|p| p.local.extend_from_slice(watch));
     }
 }
 
@@ -1097,15 +1102,14 @@ pub fn profile_sub(ix: &Index, d: Ex) {
 /// which a state can go to `n` and come back as a different state marks this context with
 /// `zig_token(k)` (not `token(k, TOP)`).
 pub fn profile_succ(ix: &Index, r: Role, n: Ex) {
-    PROFILE_NEW.with(|v| v.borrow_mut().push(n));
+    PROFILE.with_borrow_mut(|p| p.new_succ.push(n));
     let Some(d) = defer(ix) else { return };
     let turns = d.turns(r);
     let ex = d.succ_exist(r);
     if !turns.is_empty() || !ex.is_empty() {
-        PROFILE_LOCAL.with(|v| {
-            let mut v = v.borrow_mut();
-            v.extend(turns.iter().map(|&k| zig_token(k)));
-            v.extend_from_slice(ex);
+        PROFILE.with_borrow_mut(|p| {
+            p.local.extend(turns.iter().map(|&k| zig_token(k)));
+            p.local.extend_from_slice(ex);
         });
     }
 }
@@ -1118,10 +1122,9 @@ pub fn profile_loop(ix: &Index, r: Role) {
     let turns = d.loop_turns(r);
     let ex = d.loop_exist(r);
     if !turns.is_empty() || !ex.is_empty() {
-        PROFILE_LOCAL.with(|v| {
-            let mut v = v.borrow_mut();
-            v.extend(turns.iter().map(|&k| zig_token(k)));
-            v.extend_from_slice(ex);
+        PROFILE.with_borrow_mut(|p| {
+            p.local.extend(turns.iter().map(|&k| zig_token(k)));
+            p.local.extend_from_slice(ex);
         });
     }
 }
@@ -1129,14 +1132,14 @@ pub fn profile_loop(ix: &Index, r: Role) {
 /// The successor `n` published a profile, which this context reads at the end of its
 /// activation. The message stores nothing.
 pub fn profile_changed(n: Ex) -> bool {
-    PROFILE_SUCC.with(|v| v.borrow_mut().push(n));
+    PROFILE.with_borrow_mut(|p| p.succ.push(n));
     false
 }
 
 /// The predecessor `m` published a profile, which this context reads at the end of its
 /// activation. The message stores nothing.
 pub fn pred_profile_changed(m: Ex) -> bool {
-    PROFILE_PRED.with(|v| v.borrow_mut().push(m));
+    PROFILE.with_borrow_mut(|p| p.pred.push(m));
     false
 }
 
@@ -1147,13 +1150,13 @@ pub fn profile_back<S: Sink>(ix: &Index, me: Ex, e: Ex, r: Role, out: &mut S) {
     let Some(d) = defer(ix) else { return };
     let bex = d.back_exist(r);
     if !bex.is_empty() {
-        PROFILE_LOCAL.with(|v| v.borrow_mut().extend_from_slice(bex));
+        PROFILE.with_borrow_mut(|p| p.local.extend_from_slice(bex));
     }
     if e != me && d.reads_succ(r) && !out.profile(me).is_empty() {
         out.send(e, Concl::SuccIn(me, TOP));
     }
     if e != me && d.reads_pred(r) {
-        PROFILE_NEW_PRED.with(|v| v.borrow_mut().push(e));
+        PROFILE.with_borrow_mut(|p| p.new_pred.push(e));
     }
 }
 
@@ -1161,11 +1164,10 @@ pub fn profile_back<S: Sink>(ix: &Index, me: Ex, e: Ex, r: Role, out: &mut S) {
 /// extend them again with the states they need now.
 pub(super) fn record_profile_pending<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     let Some(d) = defer(ix) else { return };
-    let done = PROFILE_DONE.with(|c| c.get());
-    let mut changed: Vec<Ex> = PROFILE_SUCC.with(|v| {
-        let v = v.borrow();
-        PROFILE_DONE.with(|c| c.set(v.len()));
-        v.get(done..).map_or(Vec::new(), <[Ex]>::to_vec)
+    let mut changed = PROFILE.with_borrow_mut(|p| {
+        let done = p.done;
+        p.done = p.succ.len();
+        p.succ.get(done..).map_or(Vec::new(), <[Ex]>::to_vec)
     });
     if changed.is_empty() {
         return;
@@ -1224,18 +1226,21 @@ fn shares_element(ix: &Index, me: Ex, st: &State) -> bool {
 /// tokens forward along R4, reachability tokens forward along R3). A new reachability
 /// token also adds the need tokens of its conflicting deferred partners. A profile only
 /// grows. The neighbours that read it are told when it changed. A link from the context
-/// to itself makes it its own predecessor, which hears of the new profile through
-/// `PROFILE_SUCC` and extends the link again: the call then returns true, and the
-/// activation goes on to flush.
+/// to itself makes it its own predecessor. It records the new profile in
+/// [`ActivationProfile::succ`] and extends the link again. The call then returns true
+/// and the activation goes on to flush.
 #[inline(never)]
 pub fn publish<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) -> bool {
     let Some(d) = defer(ix) else { return false };
-    let mut add = PROFILE_LOCAL.with(|v| std::mem::take(&mut *v.borrow_mut()));
-    let mut changed = PROFILE_SUCC.with(|v| std::mem::take(&mut *v.borrow_mut()));
-    PROFILE_NEW.with(|v| changed.append(&mut v.borrow_mut()));
-    let mut pred_changed = PROFILE_PRED.with(|v| std::mem::take(&mut *v.borrow_mut()));
-    PROFILE_NEW_PRED.with(|v| pred_changed.append(&mut v.borrow_mut()));
-    PROFILE_DONE.with(|c| c.set(0));
+    // Release the borrow before a self-link can queue another profile change.
+    let (mut add, mut changed, mut pred_changed) = PROFILE.with_borrow_mut(|p| {
+        let mut changed = std::mem::take(&mut p.succ);
+        changed.append(&mut p.new_succ);
+        let mut pred_changed = std::mem::take(&mut p.pred);
+        pred_changed.append(&mut p.new_pred);
+        p.done = 0;
+        (std::mem::take(&mut p.local), changed, pred_changed)
+    });
     let roles = &ix.roles;
     if !changed.is_empty()
         && let Some(x) = &st.extra
