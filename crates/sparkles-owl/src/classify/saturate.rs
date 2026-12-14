@@ -4246,7 +4246,16 @@ impl<'r, 'a> Out<'r, 'a> {
         if bytes == 0 {
             return;
         }
+        // A local refund stays committed and is unavailable to peers.
+        // Apply the same headroom rule as a new slab reservation.
         if self.outbox.use_credit_slab
+            && self.run.bounds.max_memory.is_none_or(|limit| {
+                self.run
+                    .memory
+                    .load(Ordering::Relaxed)
+                    .checked_add(WORKER_CREDIT_HEADROOM)
+                    .is_some_and(|used| used <= limit)
+            })
             && let Some(next) = self.outbox.local_credit.checked_add(bytes)
         {
             if next <= WORKER_CREDIT_MAX {
@@ -11719,6 +11728,43 @@ mod horn_accounting_tests {
         );
         assert!(r.r3_links[0].get().unwrap().is_empty());
         assert_eq!(r.held_head.load(Ordering::SeqCst), END);
+    }
+
+    #[test]
+    fn local_refunds_respect_the_slab_headroom_boundary() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        for (headroom, cached) in [
+            (WORKER_CREDIT_HEADROOM - 1, 0),
+            (WORKER_CREDIT_HEADROOM, 32),
+        ] {
+            let b = Bounds {
+                base_memory: 1024,
+                max_memory: Some(1024 + headroom),
+                ..bounds(false)
+            };
+            let run = &run(&f.ix, &ctx, &b);
+            let root = f.root;
+            let mut out = Out {
+                run,
+                me: root,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut Outbox::default(),
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: std::thread::panicking(),
+                meter: Default::default(),
+            };
+            out.outbox.use_credit_slab = true;
+            out.refund_local(32);
+            assert_eq!(out.outbox.local_credit, cached);
+            assert_eq!(run.memory.load(Ordering::Relaxed), 1024 - 32 + cached);
+        }
     }
 
     fn horn_fixture() -> Fixture {
