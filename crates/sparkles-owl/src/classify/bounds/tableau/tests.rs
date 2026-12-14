@@ -2970,13 +2970,13 @@ fn worker_candidate_and_model_buffers_release_partial_admission() {
 #[test]
 fn sat_without_summary_leaves_negative_candidate_for_exact_testing() {
     scratch(|s| {
-        let mut cache = PseudoCache::new();
+        let mut cache = PseudoCache::new(s.meter);
         cache.insert_neg(1, true, None, s).unwrap();
         assert!(!cache.neg.contains_key(&1));
         assert_eq!(s.meter.live(), 0);
         cache.insert_neg(1, false, None, s).unwrap();
         assert!(matches!(cache.neg.get(&1), Some(None)));
-        cache.free(s.meter);
+        drop(cache);
         assert_eq!(s.meter.live(), 0);
     });
 }
@@ -3020,4 +3020,238 @@ fn mrv_and_snapshot_poll_inside_a_single_node() {
         Err(ScanStop::Caller(Error::Cancelled))
     ));
     assert_eq!(s.work.get(), 64);
+}
+
+#[test]
+fn shard_regression_inherited_pairs_require_table_admission() {
+    let (low, rows, nodes) = batch_test_taxonomy();
+    let axioms = ontology("Declaration(Class(:C0)) Declaration(Class(:C1))");
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut extras = vec![None; low.nodes().len()];
+    extras[nodes[0] as usize] = Some(vec![nodes[1]]);
+    let prior = [(nodes[0], nodes[1])].into_iter().collect();
+    // Allow the node map, label index, three u32 buffers and one output.
+    // The worker must also hold its own set of inherited pairs.
+    let ax = K::SubClassOf(C::Class(class("C0")), C::Class(class("C1")));
+    let cap = 2 * (size_of::<u32>() + size_of::<Vec<u32>>())
+        + 3 * 4 * size_of::<u32>()
+        + 4 * size_of::<K>()
+        + dl_reduce::axiom_retained_heap_bytes(&ax);
+    scratch(|setup| {
+        let mut kb = Kb::read(&module, setup).unwrap().unwrap();
+        let admit = |n| n <= cap;
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: setup.limits,
+            work: Cell::new(0),
+        };
+        let result = rows_of_shard(
+            &mut kb,
+            &[&class("C0")],
+            false,
+            None,
+            &low,
+            &rows,
+            Some(&extras),
+            &[],
+            false,
+            &FxHashSet::default(),
+            &prior,
+            &mut 0,
+            false,
+            &s,
+        );
+        assert!(matches!(result, Err(Error::Memory { .. })));
+        assert_eq!(meter.live(), 0);
+    });
+}
+
+#[test]
+fn shard_regression_ancestor_checks_share_the_scan_counter() {
+    let (low, mut rows, nodes) = batch_test_taxonomy();
+    rows.above[nodes[0] as usize] = nodes[2..].into();
+    rows.above[nodes[0] as usize].sort_unstable();
+    let axioms = ontology("Declaration(Class(:C0)) Declaration(Class(:C1))");
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut extras = vec![None; low.nodes().len()];
+    extras[nodes[0] as usize] = Some(vec![nodes[1]]);
+    for check_unsat in [true, false] {
+        let prior_unsat = check_unsat.then_some(rows.bottom).into_iter().collect();
+        let prior_sub = (!check_unsat)
+            .then_some((rows.bottom, nodes[1]))
+            .into_iter()
+            .collect();
+        scratch(|setup| {
+            let mut kb = Kb::read(&module, setup).unwrap().unwrap();
+            let before = setup.meter.mark();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let limits = Limits {
+                cancelled: Some(Arc::new(move || polls.fetch_add(1, Ordering::Relaxed) > 0)),
+                ..Limits::default()
+            };
+            let s = Scratch {
+                meter: setup.meter,
+                limits: &limits,
+                work: Cell::new(7),
+            };
+            let result = rows_of_shard(
+                &mut kb,
+                &[&class("C0")],
+                false,
+                None,
+                &low,
+                &rows,
+                Some(&extras),
+                &[],
+                false,
+                &prior_unsat,
+                &prior_sub,
+                &mut 0,
+                false,
+                &s,
+            );
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(s.work.get(), 32);
+            assert_eq!(setup.meter.mark(), before);
+        });
+    }
+}
+
+#[test]
+fn shard_regression_summary_refusal_releases_partial_buffers() {
+    let cap = Cell::new(usize::MAX);
+    let admit = |n| n <= cap.get();
+    let meter = Meter::new(Some(&admit));
+    let s = Scratch {
+        meter: &meter,
+        limits: &Limits::default(),
+        work: Cell::new(0),
+    };
+    let axioms = ontology("Declaration(Class(:A))");
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut kb = Kb::read(&module, &s).unwrap().unwrap();
+    let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s).unwrap();
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    let root = search.node(u32::MAX).unwrap();
+    Rc::get_mut(&mut search.st.nodes[root as usize])
+        .unwrap()
+        .label
+        .extend([(a, 0); 80]);
+    let before = meter.live();
+    cap.set(meter.peak() + 32);
+    assert!(matches!(
+        search.extract_pseudo_model(root),
+        Err(ScanStop::Caller(Error::Memory { .. }))
+    ));
+    assert_eq!(meter.live(), before);
+    cap.set(usize::MAX);
+    let pm = search.extract_pseudo_model(root).unwrap().unwrap();
+    assert!(meter.live() > before);
+    let mut cache = PseudoCache::new(&meter);
+    cap.set(meter.peak());
+    assert!(matches!(
+        cache.insert_pos(a, pm, &s),
+        Err(Error::Memory { .. })
+    ));
+    assert!(cache.pos.is_empty());
+    assert_eq!(meter.live(), before);
+    cap.set(usize::MAX);
+    for _ in 0..2 {
+        let pm = search.extract_pseudo_model(root).unwrap().unwrap();
+        cache.insert_pos(a, pm, &s).unwrap();
+    }
+    assert!(meter.live() > before);
+    drop(cache);
+    assert_eq!(meter.live(), before);
+}
+
+#[test]
+fn shard_regression_summary_comparison_polls_inside_sorted_lists() {
+    scratch(|s| {
+        let mut kb = Kb::read(&[], s).unwrap().unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        let mut a = search.extract_pseudo_model(root).unwrap().unwrap();
+        let mut b = search.extract_pseudo_model(root).unwrap().unwrap();
+        a.atoms = (0..64).collect();
+        b.nots = (64..128).collect();
+        let limits = Limits {
+            cancelled: Some(Arc::new(|| true)),
+            ..Limits::default()
+        };
+        let scan = Scratch {
+            meter: s.meter,
+            limits: &limits,
+            work: Cell::new(9),
+        };
+        assert!(matches!(
+            pseudo_mergeable(&a, &b, search.kb, &scan),
+            Err(ScanStop::Caller(Error::Cancelled))
+        ));
+        assert_eq!(scan.work.get(), 32);
+        let scan = Scratch {
+            limits: s.limits,
+            work: Cell::new(ROW_WORK - 12),
+            ..scan
+        };
+        assert!(matches!(
+            pseudo_mergeable(&a, &b, search.kb, &scan),
+            Err(ScanStop::Over)
+        ));
+        assert!(pseudo_mergeable(&a, &b, search.kb, s).unwrap());
+        b.nots[0] = 63;
+        assert!(!pseudo_mergeable(&a, &b, search.kb, s).unwrap());
+    });
+}
+
+#[test]
+fn shard_regression_step_three_polls_inside_proved_rows() {
+    let (low, closed, nodes) = batch_test_taxonomy();
+    let body = (1..=64)
+        .map(|i| format!("SubClassOf(:C0 :C{i}) "))
+        .collect::<String>();
+    let axioms = ontology(&body);
+    let module: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut extras = vec![Some(Vec::new()); low.nodes().len()];
+    let mut candidates = nodes[1..].to_vec();
+    candidates.sort_unstable();
+    extras[nodes[0] as usize] = Some(candidates);
+    for worker in [true, false] {
+        check_scan_stops("implication", |s| {
+            let Some(mut kb) = Kb::read(&module, s)? else {
+                return Ok(false);
+            };
+            let result = if worker {
+                full_of_classes(
+                    &mut kb,
+                    &low,
+                    &closed,
+                    Some(&extras),
+                    &[],
+                    &AtomicUsize::new(0),
+                    &mut { WORK },
+                    s,
+                )
+            } else {
+                full_of(
+                    &mut kb,
+                    &module,
+                    &low,
+                    &closed,
+                    &[],
+                    &[],
+                    Some(&extras),
+                    None,
+                    &mut { WORK },
+                    None,
+                    s,
+                )
+            };
+            kb.mem.free(s);
+            Ok(result?.is_some())
+        });
+    }
 }

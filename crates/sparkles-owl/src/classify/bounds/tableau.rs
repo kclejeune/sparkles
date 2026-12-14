@@ -4938,7 +4938,7 @@ impl<'k, 's, 'a> Search<'k, 's, 'a> {
     }
 }
 
-impl Search<'_, '_, '_> {
+impl<'m> Search<'_, '_, 'm> {
     fn tick(&mut self) -> Result<(), Stop> {
         if *self.work == 0 {
             return Err(Stop::Over);
@@ -11722,12 +11722,13 @@ impl Search<'_, '_, '_> {
 
     /// Extracts a sound pseudo-model summary for root node `root` of a complete,
     /// clash-free, nominal-free, non-counted tree completion graph.
-    fn extract_pseudo_model(&self, root: u32) -> Result<Option<PseudoModel>, ScanStop> {
+    fn extract_pseudo_model(&self, root: u32) -> Result<Option<PseudoModel<'m>>, ScanStop> {
         let r = self.rep(root);
         let rnode = &self.st.nodes[r as usize];
         if rnode.pruned || !rnode.links.is_empty() || rnode.is_nominal {
             return Ok(None);
         }
+        let mut held = Held::new(self.s.meter);
         let mut atoms: Vec<u32> = Vec::new();
         let mut nots: Vec<u32> = Vec::new();
         let mut if_cons: Vec<(u32, u32)> = Vec::new();
@@ -11743,46 +11744,49 @@ impl Search<'_, '_, '_> {
         for &(c, _) in &rnode.label {
             self.s.scan_step()?;
             match self.kb.cons[c as usize] {
-                Con::Atom(a) => atoms.push(a),
-                Con::Not(a) => nots.push(a),
+                Con::Atom(a) => held.push_vec(&mut atoms, a, self.s)?,
+                Con::Not(a) => held.push_vec(&mut nots, a, self.s)?,
                 Con::Nom(_) | Con::NotNom(_) => return Ok(None),
-                Con::All(role, _) => all_cons.push((role, c)),
+                Con::All(role, _) => held.push_vec(&mut all_cons, (role, c), self.s)?,
                 Con::AllNfa(q, _) => {
                     for &(role, _) in self.kb.nfa_trans[q as usize].iter() {
                         self.s.scan_step()?;
-                        all_cons.push((role, c));
+                        held.push_vec(&mut all_cons, (role, c), self.s)?;
                     }
                 }
-                Con::IfAtom(a, rest) => if_cons.push((a, rest)),
-                Con::IfSome(role, atom_b, rest) => some_guard_keys.push((role, atom_b, rest)),
-                Con::Most(_, role, _) => most_cons.push((role, c)),
-                Con::SelfRole(role) => {
-                    self_roles.push(role);
-                    out_roles.push(role);
+                Con::IfAtom(a, rest) => held.push_vec(&mut if_cons, (a, rest), self.s)?,
+                Con::IfSome(role, atom_b, rest) => {
+                    held.push_vec(&mut some_guard_keys, (role, atom_b, rest), self.s)?
                 }
-                Con::NotSelfRole(role) => not_self_roles.push(role),
+                Con::Most(_, role, _) => held.push_vec(&mut most_cons, (role, c), self.s)?,
+                Con::SelfRole(role) => {
+                    held.push_vec(&mut self_roles, role, self.s)?;
+                    held.push_vec(&mut out_roles, role, self.s)?;
+                }
+                Con::NotSelfRole(role) => held.push_vec(&mut not_self_roles, role, self.s)?,
                 Con::Data(_) => has_data = true,
                 Con::Top | Con::Bot | Con::And(_) | Con::Or(_) | Con::Least(..) => {}
             }
         }
         for &(role, _) in &rnode.self_roles {
             self.s.scan_step()?;
-            self_roles.push(role);
-            out_roles.push(role);
+            held.push_vec(&mut self_roles, role, self.s)?;
+            held.push_vec(&mut out_roles, role, self.s)?;
         }
         for (role, &is_refl) in self.kb.reflexive.iter().enumerate() {
+            self.s.scan_step()?;
             if is_refl {
-                self_roles.push(role as u32);
-                out_roles.push(role as u32);
+                held.push_vec(&mut self_roles, role as u32, self.s)?;
+                held.push_vec(&mut out_roles, role as u32, self.s)?;
             }
         }
         for &(a, rest, _) in &rnode.guards {
             self.s.scan_step()?;
-            if_cons.push((a, rest));
+            held.push_vec(&mut if_cons, (a, rest), self.s)?;
         }
         for &(role, atom_b, rest, _) in &rnode.some_guards {
             self.s.scan_step()?;
-            some_guard_keys.push((role, atom_b, rest));
+            held.push_vec(&mut some_guard_keys, (role, atom_b, rest), self.s)?;
         }
         for &child_raw in &rnode.children {
             self.s.scan_step()?;
@@ -11793,7 +11797,7 @@ impl Search<'_, '_, '_> {
             }
             for &(up_r, _) in &cnode.up {
                 self.s.scan_step()?;
-                out_roles.push(up_r);
+                held.push_vec(&mut out_roles, up_r, self.s)?;
             }
             if !child_sensitive {
                 if !cnode.some_guards.is_empty() {
@@ -11820,12 +11824,18 @@ impl Search<'_, '_, '_> {
                 }
             }
         }
-        let mut disj_hit: Vec<(u32, u32)> = Vec::with_capacity(rnode.disj_hit.len());
+        let mut disj_hit = Vec::new();
+        held.reserve_vec(&mut disj_hit, rnode.disj_hit.len(), self.s)?;
         for &(g, a, _) in &rnode.disj_hit {
             self.s.scan_step()?;
             disj_hit.push((g, a));
         }
 
+        fn sort_unique<T: Copy + Ord>(v: &mut Vec<T>, s: &Scratch<'_>) -> Result<(), ScanStop> {
+            dl_rules::sort_polled(v, &mut |_| s.scan_step())?;
+            let mut previous = None;
+            retain_scanned(v, 0, |&x| Ok(previous.replace(x) != Some(x)), s)
+        }
         for v in [
             &mut atoms,
             &mut nots,
@@ -11833,29 +11843,27 @@ impl Search<'_, '_, '_> {
             &mut self_roles,
             &mut not_self_roles,
         ] {
-            dl_rules::sort_polled(v, &mut |_| self.s.scan_step())?;
-            v.dedup();
+            sort_unique(v, self.s)?;
         }
         for v in [&mut if_cons, &mut all_cons, &mut most_cons] {
-            dl_rules::sort_polled(v, &mut |_| self.s.scan_step())?;
-            v.dedup();
+            sort_unique(v, self.s)?;
         }
-        dl_rules::sort_polled(&mut some_guard_keys, &mut |_| self.s.scan_step())?;
-        some_guard_keys.dedup();
+        sort_unique(&mut some_guard_keys, self.s)?;
 
         Ok(Some(PseudoModel {
-            atoms: atoms.into_boxed_slice(),
-            nots: nots.into_boxed_slice(),
-            disj_hit: disj_hit.into_boxed_slice(),
-            if_cons: if_cons.into_boxed_slice(),
-            all_cons: all_cons.into_boxed_slice(),
-            some_guard_keys: some_guard_keys.into_boxed_slice(),
-            most_cons: most_cons.into_boxed_slice(),
-            out_roles: out_roles.into_boxed_slice(),
-            self_roles: self_roles.into_boxed_slice(),
-            not_self_roles: not_self_roles.into_boxed_slice(),
+            atoms,
+            nots,
+            disj_hit,
+            if_cons,
+            all_cons,
+            some_guard_keys,
+            most_cons,
+            out_roles,
+            self_roles,
+            not_self_roles,
             has_data,
             child_sensitive,
+            _held: held,
         }))
     }
 
@@ -12084,177 +12092,134 @@ impl Kb {
 
 /// Compact root pseudo-model summary for sound O(label) non-subsumption merging
 /// (Horrocks & Patel-Schneider 1999) on nominal-free, non-counted tree models.
-struct PseudoModel {
-    atoms: Box<[u32]>,
-    nots: Box<[u32]>,
-    disj_hit: Box<[(u32, u32)]>,
-    if_cons: Box<[(u32, u32)]>,
-    all_cons: Box<[(u32, u32)]>,
-    some_guard_keys: Box<[(u32, u32, u32)]>,
-    most_cons: Box<[(u32, u32)]>,
-    out_roles: Box<[u32]>,
-    self_roles: Box<[u32]>,
-    not_self_roles: Box<[u32]>,
+struct PseudoModel<'m> {
+    atoms: Vec<u32>,
+    nots: Vec<u32>,
+    disj_hit: Vec<(u32, u32)>,
+    if_cons: Vec<(u32, u32)>,
+    all_cons: Vec<(u32, u32)>,
+    some_guard_keys: Vec<(u32, u32, u32)>,
+    most_cons: Vec<(u32, u32)>,
+    out_roles: Vec<u32>,
+    self_roles: Vec<u32>,
+    not_self_roles: Vec<u32>,
     has_data: bool,
     child_sensitive: bool,
+    // Keep capacity charged across search teardown, cache insertion and use.
+    _held: Held<'m>,
 }
 
-impl PseudoModel {
-    fn bytes(&self) -> usize {
-        size_of::<Self>()
-            + (self.atoms.len()
-                + self.nots.len()
-                + self.out_roles.len()
-                + self.self_roles.len()
-                + self.not_self_roles.len())
-                * size_of::<u32>()
-            + (self.disj_hit.len()
-                + self.if_cons.len()
-                + self.all_cons.len()
-                + self.most_cons.len())
-                * size_of::<(u32, u32)>()
-            + self.some_guard_keys.len() * size_of::<(u32, u32, u32)>()
-    }
-}
-
-fn sorted_disjoint(a: &[u32], b: &[u32]) -> bool {
+fn disj_groups_compatible(
+    a: &[(u32, u32)],
+    b: &[(u32, u32)],
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => return false,
-        }
-    }
-    true
-}
-
-fn disj_groups_compatible(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
+        s.scan_step()?;
         match a[i].0.cmp(&b[j].0) {
             std::cmp::Ordering::Less => i += 1,
             std::cmp::Ordering::Greater => j += 1,
             std::cmp::Ordering::Equal => {
                 if a[i].1 != b[j].1 {
-                    return false;
+                    return Ok(false);
                 }
                 i += 1;
                 j += 1;
             }
         }
     }
-    true
+    Ok(true)
 }
 
-fn pseudo_mergeable(a: &PseudoModel, b: &PseudoModel, kb: &Kb) -> bool {
-    if a.child_sensitive || b.child_sensitive || (a.has_data && b.has_data) {
-        return false;
-    }
-    if !sorted_disjoint(&a.atoms, &b.nots) || !sorted_disjoint(&b.atoms, &a.nots) {
-        return false;
-    }
-    if !disj_groups_compatible(&a.disj_hit, &b.disj_hit) {
-        return false;
-    }
-    for &(atom, rest) in &b.if_cons {
-        if a.atoms.binary_search(&atom).is_ok() && a.if_cons.binary_search(&(atom, rest)).is_err() {
-            return false;
-        }
-    }
-    for &(atom, rest) in &a.if_cons {
-        if b.atoms.binary_search(&atom).is_ok() && b.if_cons.binary_search(&(atom, rest)).is_err() {
-            return false;
-        }
-    }
-    for &(role, con) in &b.all_cons {
-        if a.out_roles.binary_search(&role).is_ok()
-            && a.all_cons.binary_search(&(role, con)).is_err()
-        {
-            return false;
-        }
-    }
-    for &(role, con) in &a.all_cons {
-        if b.out_roles.binary_search(&role).is_ok()
-            && b.all_cons.binary_search(&(role, con)).is_err()
-        {
-            return false;
-        }
-    }
-    for &(role, atom_b, rest) in &b.some_guard_keys {
-        if a.out_roles.binary_search(&role).is_ok()
-            && a.some_guard_keys
-                .binary_search(&(role, atom_b, rest))
-                .is_err()
-        {
-            return false;
-        }
-    }
-    for &(role, atom_b, rest) in &a.some_guard_keys {
-        if b.out_roles.binary_search(&role).is_ok()
-            && b.some_guard_keys
-                .binary_search(&(role, atom_b, rest))
-                .is_err()
-        {
-            return false;
-        }
-    }
-    for &(role, con) in &b.most_cons {
-        if a.out_roles.binary_search(&role).is_ok()
-            && (a.most_cons.binary_search(&(role, con)).is_err()
-                || b.out_roles.binary_search(&role).is_ok())
-        {
-            return false;
-        }
-    }
-    for &(role, con) in &a.most_cons {
-        if b.out_roles.binary_search(&role).is_ok()
-            && (b.most_cons.binary_search(&(role, con)).is_err()
-                || a.out_roles.binary_search(&role).is_ok())
-        {
-            return false;
-        }
-    }
-    if !sorted_disjoint(&a.self_roles, &b.not_self_roles)
-        || !sorted_disjoint(&b.self_roles, &a.not_self_roles)
+fn pseudo_mergeable(
+    a: &PseudoModel<'_>,
+    b: &PseudoModel<'_>,
+    kb: &Kb,
+    s: &Scratch<'_>,
+) -> Result<bool, ScanStop> {
+    if a.child_sensitive
+        || b.child_sensitive
+        || (a.has_data && b.has_data)
+        || !disj_groups_compatible(&a.disj_hit, &b.disj_hit, s)?
     {
-        return false;
+        return Ok(false);
     }
-    for &r1 in &a.self_roles {
-        let disj = &kb.disjoint_roles[r1 as usize];
-        if !disj.is_empty() && !sorted_disjoint(disj, &b.self_roles) {
-            return false;
+    // Check each root's constraints against the other root's labels and roles.
+    for (left, right) in [(a, b), (b, a)] {
+        if shares_sorted_polled(&left.atoms, &right.nots, s)?
+            || shares_sorted_polled(&left.self_roles, &right.not_self_roles, s)?
+        {
+            return Ok(false);
+        }
+        for &(atom, rest) in &right.if_cons {
+            s.scan_step()?;
+            if left.atoms.binary_search(&atom).is_ok()
+                && left.if_cons.binary_search(&(atom, rest)).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        for &(role, con) in &right.all_cons {
+            s.scan_step()?;
+            if left.out_roles.binary_search(&role).is_ok()
+                && left.all_cons.binary_search(&(role, con)).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        for &key in &right.some_guard_keys {
+            s.scan_step()?;
+            if left.out_roles.binary_search(&key.0).is_ok()
+                && left.some_guard_keys.binary_search(&key).is_err()
+            {
+                return Ok(false);
+            }
+        }
+        for &(role, con) in &right.most_cons {
+            s.scan_step()?;
+            if left.out_roles.binary_search(&role).is_ok()
+                && (left.most_cons.binary_search(&(role, con)).is_err()
+                    || right.out_roles.binary_search(&role).is_ok())
+            {
+                return Ok(false);
+            }
         }
     }
-    true
+    for &role in &a.self_roles {
+        s.scan_step()?;
+        if shares_sorted_polled(&kb.disjoint_roles[role as usize], &b.self_roles, s)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 const MAX_PSEUDO_MODELS: usize = 4096;
 
-struct PseudoCache {
-    pos: FxHashMap<u32, PseudoModel>,
+struct PseudoCache<'m> {
+    pos: FxHashMap<u32, PseudoModel<'m>>,
     /// `Some(pm)` when `¬D` is satisfiable with pseudo-model `pm`; `None` when `¬D` is UNSAT (`⊤ ⊑ D`).
-    neg: FxHashMap<u32, Option<PseudoModel>>,
-    bytes: usize,
+    neg: FxHashMap<u32, Option<PseudoModel<'m>>>,
+    tables: Held<'m>,
 }
 
-impl PseudoCache {
-    fn new() -> Self {
+impl<'m> PseudoCache<'m> {
+    fn new(meter: &'m Meter<'m>) -> Self {
         Self {
             pos: FxHashMap::default(),
             neg: FxHashMap::default(),
-            bytes: 0,
+            tables: Held::new(meter),
         }
     }
 
-    fn insert_pos(&mut self, a: u32, pm: PseudoModel, s: &Scratch<'_>) -> Result<(), Error> {
+    fn insert_pos(&mut self, a: u32, pm: PseudoModel<'m>, s: &Scratch<'_>) -> Result<(), Error> {
         if self.pos.len() >= MAX_PSEUDO_MODELS || self.pos.contains_key(&a) {
             return Ok(());
         }
-        let add = pm.bytes().saturating_add(64);
-        s.grow(add)?;
-        self.bytes = self.bytes.saturating_add(add);
-        self.pos.insert(a, pm);
+        let before = self.tables.meter.mark();
+        s.hash_map_insert(&mut self.pos, a, pm)?;
+        self.tables.bytes += self.tables.meter.mark() - before;
         Ok(())
     }
 
@@ -12262,7 +12227,7 @@ impl PseudoCache {
         &mut self,
         d: u32,
         sat: bool,
-        pm: Option<PseudoModel>,
+        pm: Option<PseudoModel<'m>>,
         s: &Scratch<'_>,
     ) -> Result<(), Error> {
         // A model without an extractable summary gives no reusable decision.
@@ -12274,28 +12239,8 @@ impl PseudoCache {
         if self.neg.len() >= MAX_PSEUDO_MODELS || self.neg.contains_key(&d) {
             return Ok(());
         }
-        let add = pm.as_ref().map_or(0, PseudoModel::bytes).saturating_add(64);
-        s.grow(add)?;
-        self.bytes = self.bytes.saturating_add(add);
-        self.neg.insert(d, pm);
+        *self.tables.map_entry(&mut self.neg, d, s)? = pm;
         Ok(())
-    }
-
-    fn free(&mut self, meter: &Meter<'_>) {
-        self.pos.clear();
-        self.neg.clear();
-        meter.free(self.bytes);
-        self.bytes = 0;
-    }
-}
-
-struct PseudoGuard<'a> {
-    meter: &'a Meter<'a>,
-    cache: PseudoCache,
-}
-impl Drop for PseudoGuard<'_> {
-    fn drop(&mut self) {
-        self.cache.free(self.meter);
     }
 }
 
@@ -12456,7 +12401,7 @@ fn run_test(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_test_ex(
+fn run_test_ex<'m>(
     kb: &mut Kb,
     root: &[u32],
     with_root: bool,
@@ -12465,10 +12410,10 @@ fn run_test_ex(
     atoms: &mut Vec<u32>,
     mut harvest: Option<&mut ModelCache>,
     mut ind_models: Option<&mut [Vec<u32>]>,
-    pseudo_out: Option<&mut Option<PseudoModel>>,
+    pseudo_out: Option<&mut Option<PseudoModel<'m>>>,
     work: &mut usize,
     tests: &mut usize,
-    s: &Scratch<'_>,
+    s: &Scratch<'m>,
 ) -> Result<Option<bool>, Error> {
     *tests += 1;
     let use_abox = !skip_abox && !kb.individuals.is_empty();
@@ -13205,10 +13150,7 @@ fn rows_of_shard(
     if !seed_labels.is_empty() {
         cache_guard.cache.seed_from(seed_labels, s)?;
     }
-    let mut pseudo_guard = PseudoGuard {
-        meter: s.meter,
-        cache: PseudoCache::new(),
-    };
+    let mut pseudo = PseudoCache::new(s.meter);
     let mut held = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
     held.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
@@ -13281,26 +13223,27 @@ fn rows_of_shard(
         };
         // If an ancestor of `mine` was already proved unsatisfiable in an earlier wave or
         // earlier in this shard, `mine ⊑ ⊥` is already entailed — emit directly without testing.
-        if me.is_some()
-            && (!prior_unsat.is_empty() || !local_unsat.is_empty())
-            && (prior_unsat.contains(&mine)
-                || local_unsat.contains(&mine)
-                || rows.above[mine as usize]
-                    .iter()
-                    .any(|anc| prior_unsat.contains(anc) || local_unsat.contains(anc)))
-        {
-            out.push(K::SubClassOf(below, nothing()), s)?;
-            continue;
-        }
-        let inherited_sup = |dn: u32, local_sub: &FxHashSet<(u32, u32)>| -> bool {
-            if prior_sub.is_empty() && local_sub.is_empty() {
-                return false;
+        if me.is_some() && (!prior_unsat.is_empty() || !local_unsat.is_empty()) {
+            let Some(inherited) = ScanStop::finish(s.scan_any(
+                std::iter::once(&mine).chain(rows.above[mine as usize].iter()),
+                |x| Ok(prior_unsat.contains(x) || local_unsat.contains(x)),
+            ))?
+            else {
+                return Ok(None);
+            };
+            if inherited {
+                out.push(K::SubClassOf(below, nothing()), s)?;
+                continue;
             }
-            prior_sub.contains(&(mine, dn))
-                || local_sub.contains(&(mine, dn))
-                || rows.above[mine as usize]
-                    .iter()
-                    .any(|&anc| prior_sub.contains(&(anc, dn)) || local_sub.contains(&(anc, dn)))
+        }
+        let inherited_sup = |dn: u32, local_sub: &FxHashSet<(u32, u32)>| {
+            if dn == u32::MAX || (prior_sub.is_empty() && local_sub.is_empty()) {
+                return Ok(Some(false));
+            }
+            ScanStop::finish(s.scan_any(
+                std::iter::once(&mine).chain(rows.above[mine as usize].iter()),
+                |&anc| Ok(prior_sub.contains(&(anc, dn)) || local_sub.contains(&(anc, dn))),
+            ))
         };
         let known = |d: u32| {
             let n = node_of[d as usize];
@@ -13326,8 +13269,11 @@ fn rows_of_shard(
                 let d = d as u32;
                 if Some(d) != me && dn != u32::MAX && !known(d) && extras.binary_search(&dn).is_ok()
                 {
-                    if inherited_sup(dn, &local_sub) {
-                        local_sub.insert((mine, dn));
+                    let Some(inherited) = inherited_sup(dn, &local_sub)? else {
+                        return Ok(None);
+                    };
+                    if inherited {
+                        held.insert_set(&mut local_sub, (mine, dn), s)?;
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                             s,
@@ -13392,12 +13338,12 @@ fn rows_of_shard(
                     if me.is_none() {
                         return Ok(None);
                     }
-                    local_unsat.insert(mine);
+                    held.insert_set(&mut local_unsat, mine, s)?;
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
                 if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
                     return Ok(None);
@@ -13485,12 +13431,12 @@ fn rows_of_shard(
                     if me.is_none() {
                         return Ok(None);
                     }
-                    local_unsat.insert(mine);
+                    held.insert_set(&mut local_unsat, mine, s)?;
                     out.push(K::SubClassOf(below.clone(), nothing()), s)?;
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
                 if !seed_from(&atoms, &mut open)? {
                     return Ok(None);
@@ -13514,7 +13460,10 @@ fn rows_of_shard(
                 }
             }
             let dn = node_of[d as usize];
-            if dn != u32::MAX && inherited_sup(dn, &local_sub) {
+            let Some(inherited) = inherited_sup(dn, &local_sub)? else {
+                return Ok(None);
+            };
+            if inherited {
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
                     s,
@@ -13525,10 +13474,10 @@ fn rows_of_shard(
             let not_d = kb.intern(Con::Not(d), s)?;
             if use_pseudo
                 && let Some(a) = me
-                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo_guard.cache.neg.contains_key(&d) {
+                if !pseudo.neg.contains_key(&d) {
                     let mut neg_pm = None;
                     let Some(neg_sat) = run_test_ex(
                         kb,
@@ -13547,7 +13496,7 @@ fn rows_of_shard(
                     else {
                         return Ok(None);
                     };
-                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    pseudo.insert_neg(d, neg_sat, neg_pm, s)?;
                     if !neg_sat {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -13557,7 +13506,7 @@ fn rows_of_shard(
                         continue 'candidate;
                     }
                 }
-                match pseudo_guard.cache.neg.get(&d) {
+                match pseudo.neg.get(&d) {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -13567,9 +13516,12 @@ fn rows_of_shard(
                         continue 'candidate;
                     }
                     Some(Some(pm_neg)) => {
-                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
-                            && pseudo_mergeable(pm_pos, pm_neg, kb)
-                        {
+                        let Some(mergeable) =
+                            ScanStop::finish(pseudo_mergeable(&pseudo.pos[&a], pm_neg, kb, s))?
+                        else {
+                            return Ok(None);
+                        };
+                        if mergeable {
                             continue 'candidate;
                         }
                     }
@@ -13605,7 +13557,7 @@ fn rows_of_shard(
                 }
             } else {
                 if dn != u32::MAX {
-                    local_sub.insert((mine, dn));
+                    held.insert_set(&mut local_sub, (mine, dn), s)?;
                 }
                 out.push(
                     K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -13621,6 +13573,28 @@ fn rows_of_shard(
         Vec::new()
     };
     Ok(Some((out.into_vec(), tests, harvested)))
+}
+
+fn follows_from_proved(
+    proved: &[u32],
+    d: u32,
+    node_of: &[u32],
+    rows: &Closure,
+    s: &Scratch<'_>,
+) -> Result<Option<bool>, Error> {
+    #[cfg(test)]
+    if proved.len() >= 40 {
+        tests::SCAN_PHASE.set(Some(("implication", s.work.get())));
+    }
+    let result = ScanStop::finish(s.scan_any(proved, |&p| {
+        let (n, m) = (node_of[p as usize], node_of[d as usize]);
+        Ok(n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m))
+    }))?;
+    #[cfg(test)]
+    if result.is_some() {
+        tests::SCAN_PHASE.set(None);
+    }
+    Ok(result)
 }
 
 fn clone_candidates<'m>(
@@ -13682,10 +13656,7 @@ fn full_of(
         meter: s.meter,
         cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
     };
-    let mut pseudo_guard = PseudoGuard {
-        meter: s.meter,
-        cache: PseudoCache::new(),
-    };
+    let mut pseudo = PseudoCache::new(s.meter);
     // Step 1: consistency check + initial model harvesting (for both classes and individuals)
     let mut buffers = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
@@ -13809,10 +13780,7 @@ fn full_of(
                 w_proved.clear();
                 let ind = Individual::Named(individuals[low_idx].clone());
                 while let Some(&d) = w_ind_open[ind_id as usize].first() {
-                    let Some(follows) = ScanStop::finish(ws.scan_any(&w_proved, |&p| {
-                        let (n, m) = (node_of_ref[p as usize], node_of_ref[d as usize]);
-                        Ok(n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m))
-                    }))?
+                    let Some(follows) = follows_from_proved(&w_proved, d, node_of_ref, rows, ws)?
                     else {
                         return Ok(None);
                     };
@@ -13875,10 +13843,9 @@ fn full_of(
             proved.clear();
             let ind = Individual::Named(individuals[low_idx].clone());
             while let Some(&d) = ind_open[ind_id as usize].first() {
-                let follows = proved.iter().any(|&p| {
-                    let (n, m) = (node_of[p as usize], node_of[d as usize]);
-                    n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
-                });
+                let Some(follows) = follows_from_proved(&proved, d, &node_of, rows, s)? else {
+                    return Ok(None);
+                };
                 if follows {
                     ind_open[ind_id as usize].remove(0);
                     continue;
@@ -13900,7 +13867,9 @@ fn full_of(
                     return Ok(None);
                 };
                 if sat {
-                    ind_open[ind_id as usize].retain(|&c| c != d);
+                    if !filter_candidates(&mut ind_open[ind_id as usize], 0, |c| c != d, s)? {
+                        return Ok(None);
+                    }
                 } else {
                     out.push(
                         K::ClassAssertion(C::Class(kb.atoms[d as usize].clone()), ind.clone()),
@@ -14069,9 +14038,11 @@ fn full_of(
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
-                open.retain(|d| atoms.binary_search(d).is_ok());
+                if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
+                    return Ok(None);
+                }
             }
         } else {
             let mut seen_sat = false;
@@ -14162,14 +14133,16 @@ fn full_of(
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
-                open.extend(
-                    atoms
-                        .iter()
-                        .copied()
-                        .filter(|&d| Some(d) != me && !known(d)),
-                );
+                for &d in &atoms {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
+                    if Some(d) != me && !known(d) {
+                        open.push(d);
+                    }
+                }
             }
         }
         proved.clear();
@@ -14179,20 +14152,19 @@ fn full_of(
             if !s.spend_with_poll_interval(1, 32)? {
                 return Ok(None);
             }
-            let follows = proved.iter().any(|&p| {
-                let (n, m) = (node_of[p as usize], node_of[d as usize]);
-                n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
-            });
+            let Some(follows) = follows_from_proved(&proved, d, &node_of, rows, s)? else {
+                return Ok(None);
+            };
             if follows {
                 continue;
             }
             let not_d = kb.intern(Con::Not(d), s)?;
             if use_pseudo
                 && let Some(a) = me
-                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo_guard.cache.neg.contains_key(&d) {
+                if !pseudo.neg.contains_key(&d) {
                     let mut neg_pm = None;
                     let Some(neg_sat) = run_test_ex(
                         kb,
@@ -14211,7 +14183,7 @@ fn full_of(
                     else {
                         return Ok(None);
                     };
-                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    pseudo.insert_neg(d, neg_sat, neg_pm, s)?;
                     if !neg_sat {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -14221,7 +14193,7 @@ fn full_of(
                         continue 'cand_full;
                     }
                 }
-                match pseudo_guard.cache.neg.get(&d) {
+                match pseudo.neg.get(&d) {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -14231,9 +14203,12 @@ fn full_of(
                         continue 'cand_full;
                     }
                     Some(Some(pm_neg)) => {
-                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
-                            && pseudo_mergeable(pm_pos, pm_neg, kb)
-                        {
+                        let Some(mergeable) =
+                            ScanStop::finish(pseudo_mergeable(&pseudo.pos[&a], pm_neg, kb, s))?
+                        else {
+                            return Ok(None);
+                        };
+                        if mergeable {
                             continue 'cand_full;
                         }
                     }
@@ -14316,10 +14291,7 @@ fn full_of_classes(
     if !seed_labels.is_empty() {
         cache_guard.cache.seed_from(seed_labels, s)?;
     }
-    let mut pseudo_guard = PseudoGuard {
-        meter: s.meter,
-        cache: PseudoCache::new(),
-    };
+    let mut pseudo = PseudoCache::new(s.meter);
     let mut buffers = Held::new(s.meter);
     let mut atoms: Vec<u32> = Vec::new();
     buffers.reserve_vec(&mut atoms, kb.atoms.len(), s)?;
@@ -14434,9 +14406,11 @@ fn full_of_classes(
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
-                open.retain(|d| atoms.binary_search(d).is_ok());
+                if !filter_candidates(&mut open, 0, |d| atoms.binary_search(&d).is_ok(), s)? {
+                    return Ok(None);
+                }
             }
         } else {
             let mut seen_sat = false;
@@ -14523,9 +14497,12 @@ fn full_of_classes(
                     continue;
                 }
                 if let (Some(a), Some(pm)) = (me, pm_slot) {
-                    pseudo_guard.cache.insert_pos(a, pm, s)?;
+                    pseudo.insert_pos(a, pm, s)?;
                 }
                 for &d in &atoms {
+                    if !s.spend_with_poll_interval(1, 32)? {
+                        return Ok(None);
+                    }
                     if Some(d) != me && !known(d) {
                         open.push(d);
                     }
@@ -14539,20 +14516,19 @@ fn full_of_classes(
                 return Ok(None);
             }
             cursor += 1;
-            let follows = proved.iter().any(|&p| {
-                let (n, m) = (node_of[p as usize], node_of[d as usize]);
-                n != u32::MAX && m != u32::MAX && n != rows.bottom && rows.has(n, m)
-            });
+            let Some(follows) = follows_from_proved(&proved, d, &node_of, rows, s)? else {
+                return Ok(None);
+            };
             if follows {
                 continue;
             }
             let not_d = kb.intern(Con::Not(d), s)?;
             if use_pseudo
                 && let Some(a) = me
-                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo_guard.cache.neg.contains_key(&d) {
+                if !pseudo.neg.contains_key(&d) {
                     let mut neg_pm = None;
                     let Some(neg_sat) = run_test_ex(
                         kb,
@@ -14571,7 +14547,7 @@ fn full_of_classes(
                     else {
                         return Ok(None);
                     };
-                    pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                    pseudo.insert_neg(d, neg_sat, neg_pm, s)?;
                     if !neg_sat {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -14581,7 +14557,7 @@ fn full_of_classes(
                         continue 'cand_full;
                     }
                 }
-                match pseudo_guard.cache.neg.get(&d) {
+                match pseudo.neg.get(&d) {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -14591,9 +14567,12 @@ fn full_of_classes(
                         continue 'cand_full;
                     }
                     Some(Some(pm_neg)) => {
-                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
-                            && pseudo_mergeable(pm_pos, pm_neg, kb)
-                        {
+                        let Some(mergeable) =
+                            ScanStop::finish(pseudo_mergeable(&pseudo.pos[&a], pm_neg, kb, s))?
+                        else {
+                            return Ok(None);
+                        };
+                        if mergeable {
                             continue 'cand_full;
                         }
                     }
@@ -15425,10 +15404,7 @@ fn batch_of<'m>(
         meter: s.meter,
         cache: ModelCache::with_atoms(kb.atoms.len(), s)?,
     };
-    let mut pseudo_guard = PseudoGuard {
-        meter: s.meter,
-        cache: PseudoCache::new(),
-    };
+    let mut pseudo = PseudoCache::new(s.meter);
     let skip_abox = !kb.has_nominals;
     let use_pseudo = !kb.has_nominals && !kb.counted.active;
     let mut atoms: Vec<u32> = Vec::new();
@@ -15666,7 +15642,7 @@ fn batch_of<'m>(
                 continue;
             }
             if let Some(pm) = pm_slot {
-                pseudo_guard.cache.insert_pos(a, pm, s)?;
+                pseudo.insert_pos(a, pm, s)?;
             }
             if queries.is_bottom_module {
                 for &d in atoms.iter() {
@@ -15707,10 +15683,10 @@ fn batch_of<'m>(
             }
             let not_d = kb.intern(Con::Not(d), s)?;
             if use_pseudo
-                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo_guard.cache.neg.contains_key(&d) {
+                if !pseudo.neg.contains_key(&d) {
                     let cap = per_test_limit.map_or(*work, |l| (*work).min(l));
                     let mut sub_work = cap;
                     let mut neg_pm = None;
@@ -15731,10 +15707,10 @@ fn batch_of<'m>(
                     *work = work.saturating_sub(cap - sub_work);
                     let ans = ans?;
                     if let Some(neg_sat) = ans {
-                        pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                        pseudo.insert_neg(d, neg_sat, neg_pm, s)?;
                     }
                 }
-                match pseudo_guard.cache.neg.get(&d) {
+                match pseudo.neg.get(&d) {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -15743,14 +15719,10 @@ fn batch_of<'m>(
                         s.push(&mut proved, d)?;
                         continue;
                     }
-                    Some(Some(pm_neg)) => {
-                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
-                            && pseudo_mergeable(pm_pos, pm_neg, kb)
-                        {
-                            continue;
-                        }
+                    Some(Some(pm_neg)) if pseudo_mergeable(&pseudo.pos[&a], pm_neg, kb, s)? => {
+                        continue;
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             root[1] = not_d;
@@ -16151,7 +16123,7 @@ fn batch_of<'m>(
                 }
                 Some(true) => {
                     if let (Some(a), Some(pm)) = (me, pm_slot) {
-                        pseudo_guard.cache.insert_pos(a, pm, s)?;
+                        pseudo.insert_pos(a, pm, s)?;
                     }
                     if allow_partial && let Some(x) = subj_opt {
                         if !seen_subj_sat {
@@ -16220,10 +16192,10 @@ fn batch_of<'m>(
             let not_d = kb.intern(Con::Not(d), s)?;
             if use_pseudo
                 && let Some(a) = me
-                && let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
+                && let Some(pm_pos) = pseudo.pos.get(&a)
                 && !pm_pos.child_sensitive
             {
-                if !pseudo_guard.cache.neg.contains_key(&d) {
+                if !pseudo.neg.contains_key(&d) {
                     let mut neg_pm = None;
                     if let Some(neg_sat) = run_test_ex(
                         kb,
@@ -16239,10 +16211,10 @@ fn batch_of<'m>(
                         &mut tests,
                         s,
                     )? {
-                        pseudo_guard.cache.insert_neg(d, neg_sat, neg_pm, s)?;
+                        pseudo.insert_neg(d, neg_sat, neg_pm, s)?;
                     }
                 }
-                match pseudo_guard.cache.neg.get(&d) {
+                match pseudo.neg.get(&d) {
                     Some(None) => {
                         out.push(
                             K::SubClassOf(below.clone(), C::Class(kb.atoms[d as usize].clone())),
@@ -16257,20 +16229,16 @@ fn batch_of<'m>(
                         }
                         continue;
                     }
-                    Some(Some(pm_neg)) => {
-                        if let Some(pm_pos) = pseudo_guard.cache.pos.get(&a)
-                            && pseudo_mergeable(pm_pos, pm_neg, kb)
+                    Some(Some(pm_neg)) if pseudo_mergeable(&pseudo.pos[&a], pm_neg, kb, s)? => {
+                        if allow_partial
+                            && let Some(x) = subj_opt
+                            && dn != u32::MAX
                         {
-                            if allow_partial
-                                && let Some(x) = subj_opt
-                                && dn != u32::MAX
-                            {
-                                decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
-                            }
-                            continue;
+                            decisions.push_vec(&mut settled_class_pairs, (x, dn), s)?;
                         }
+                        continue;
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             root[base_len] = not_d;
