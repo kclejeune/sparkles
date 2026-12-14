@@ -56,6 +56,7 @@ mod gsp_csv;
 pub mod lint;
 mod live;
 mod mappings;
+mod negotiation;
 #[cfg(feature = "ontology")]
 pub mod ontology;
 #[cfg(not(feature = "ontology"))]
@@ -189,8 +190,7 @@ pub(crate) use gsp::{lookup_param, tabular_lookup};
 #[cfg(test)]
 pub use params::query_options_for_test;
 use params::{
-    CancelBody, content_type, format_param, query_options, query_reasoning, rdf_format,
-    results_thrift, solutions_format, truthy, update_timeout,
+    CancelBody, content_type, format_param, query_options, query_reasoning, truthy, update_timeout,
 };
 pub use params::{
     OutFormat, Params, SPARKLES_REASONING, WriteDeadline, aggregate_errors_param, author,

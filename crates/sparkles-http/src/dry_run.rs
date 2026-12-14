@@ -365,6 +365,8 @@ pub fn preview_json(
         "dryRun": true,
         "dataset": dataset,
         "datasetId": dataset_id,
+        "branch": store.branch_name(),
+        "branchId": p.branch_id,
         "committed": false,
         "wouldCommit": would,
         "outcome": outcome.name(),

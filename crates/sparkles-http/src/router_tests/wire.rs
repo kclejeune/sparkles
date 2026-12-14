@@ -1,0 +1,129 @@
+use super::*;
+use crate::{RdfFormat, SolutionsFormat, jena_formats};
+
+#[tokio::test]
+async fn negotiation_respects_exclusions_and_form_across_execution_modes() {
+    let s = server();
+    for mode in ["eager", "auto", "streaming"] {
+        let query = |text: &str, accept: &str, extra: &str| {
+            Request::post(format!("/ds/sparql?execution={mode}{extra}"))
+                .header(header::CONTENT_TYPE, "application/sparql-query")
+                .header(header::ACCEPT, accept)
+                .body(Body::from(text.to_owned()))
+                .unwrap()
+        };
+        const GRAPH: &str = "CONSTRUCT { <urn:s> <urn:p> <urn:o> } WHERE {}";
+        let r = send(
+            &s.app,
+            query(
+                GRAPH,
+                "text/turtle;q=0, text/*;q=0.4, application/n-triples;q=0.7, */*;q=0.5",
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{mode} {}", r.text());
+        assert_eq!(r.content_type, "application/n-triples");
+        let quads = oxrdfio::RdfParser::from_format(RdfFormat::NTriples)
+            .for_reader(r.body.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(quads.len(), 1);
+        let r = send(
+            &s.app,
+            query(GRAPH, "application/x-sparkles+json", "&format=nt"),
+        )
+        .await;
+        assert_eq!(r.content_type, "application/n-triples");
+        let r = send(&s.app, query(GRAPH, "text/turtle", "&format=sparkles")).await;
+        assert_eq!(r.content_type, SolutionsFormat::Sparkles.media_type());
+        assert!(r.json().is_object());
+        let r = send(
+            &s.app,
+            query("ASK {}", "application/sparql-results+json;q=0, */*", ""),
+        )
+        .await;
+        assert_ne!(r.content_type, SolutionsFormat::Json.media_type());
+        assert_eq!(r.status, StatusCode::OK);
+        let r = send(
+            &s.app,
+            query(
+                "ASK {}",
+                &format!(
+                    "{}, application/sparql-results+json;q=.5",
+                    jena_formats::RESULTS_THRIFT
+                ),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(r.content_type, SolutionsFormat::Json.media_type());
+        assert_eq!(r.json()["boolean"], true);
+        for (text, media, extra) in [
+            ("ASK {}", jena_formats::RESULTS_THRIFT, ""),
+            ("SELECT * {}", "text/turtle", ""),
+            (GRAPH, "application/sparql-results+json", ""),
+            (GRAPH, "*/*;q=0", ""),
+            (GRAPH, "application/rdf+protobuf", "&force-accept"),
+            ("SELECT * {}", jena_formats::RESULTS_THRIFT, "&force-accept"),
+        ] {
+            let r = send(&s.app, query(text, media, extra)).await;
+            assert_eq!(
+                r.status,
+                StatusCode::NOT_ACCEPTABLE,
+                "{mode} {media} {}",
+                r.text()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dataset_exports_require_scope_for_triples() {
+    let s = server();
+    for uri in ["/ds/data", "/ds/data?format=ttl"] {
+        let r = get_accept(&s.app, uri, Some("text/turtle")).await;
+        assert_eq!(r.status, StatusCode::NOT_ACCEPTABLE);
+    }
+    let r = get_accept(&s.app, "/ds/data?default", Some("text/turtle")).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = get_accept(&s.app, "/ds/data?default&graph=urn:g", None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn atomic_documents_have_separate_blank_nodes_and_one_commit() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    let head = ds.store.head_commit().seq;
+    let upload = |second| {
+        multipart(
+            "/ds/upload?graph=urn:g&receipt=true",
+            &[
+                ("file", Some("a.nt"), "_:x <urn:p> <urn:y> .\n"),
+                ("file", Some("b.nt"), second),
+            ],
+        )
+    };
+    let bad = send(&s.app, upload("bad .")).await;
+    assert!(!bad.status.is_success());
+    assert_eq!(ds.store.head_commit().seq, head);
+    let reply = send(&s.app, upload("_:x <urn:p> <urn:y> .\n")).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let doc = reply.json();
+    assert_eq!(doc["commit"]["seq"], head + 1);
+    assert_eq!(doc["branch"], "main");
+    assert_eq!(doc["count"], 2);
+    assert_eq!(doc["inputCount"], 2);
+    let graph = get_accept(
+        &s.app,
+        "/ds/data?graph=urn:g",
+        Some("application/n-triples"),
+    )
+    .await;
+    let nodes = oxrdfio::RdfParser::from_format(RdfFormat::NTriples)
+        .for_reader(graph.body.as_slice())
+        .map(|q| q.unwrap().subject)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(nodes.len(), 2);
+}

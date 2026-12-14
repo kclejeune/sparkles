@@ -233,6 +233,9 @@ pub(super) async fn gsp_on(
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
+    if params.all("graph").len() + params.all("default").len() + usize::from(direct.is_some()) > 1 {
+        return Err(err(StatusCode::BAD_REQUEST, "choose one graph target"));
+    }
     let target = match direct {
         Some(iri) => Target::Named(iri),
         None => gsp_target(&params),
@@ -279,7 +282,7 @@ pub(super) async fn gsp_on(
         Method::GET | Method::HEAD => {
             use sparkles_runtime::resources::export::{self, DatasetCut, Versions};
             let quads = matches!(target, Target::Dataset);
-            let fmt = rdf_format(&params, &headers, quads);
+            let fmt = negotiation::export(&params, &headers, quads)?;
             let head = method == Method::HEAD;
             // resolve the graph (or 404) before the response starts
             let at = history::at_param(&params)?;

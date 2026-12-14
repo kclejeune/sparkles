@@ -11,6 +11,7 @@
 //!    streaming producer otherwise. Explicit `execution=streaming` always stays on the
 //!    blocking pool so client disconnect cancels it immediately.
 
+use super::negotiation::Formats;
 use super::sparql::QueryInferences;
 use super::*;
 use axum::body::{Body, BodyDataStream};
@@ -121,7 +122,7 @@ impl ResolvedFormat {
         let graph = matches!(kind, QueryKind::Construct | QueryKind::Describe);
         // SPARQL Results Thrift holds SELECT results; ASK and the Sparkles document keep
         // the negotiated format.
-        let thrift = thrift && kind == QueryKind::Select && format != SolutionsFormat::Sparkles;
+        let thrift = thrift && kind == QueryKind::Select;
         let solutions_format = if thrift {
             results::Format::ResultsThrift
         } else {
@@ -129,12 +130,18 @@ impl ResolvedFormat {
         };
         let content_type = if thrift {
             jena_formats::RESULTS_THRIFT
-        } else if graph && !native_graph {
+        } else if graph && native_graph {
+            SolutionsFormat::Sparkles.media_type()
+        } else if graph {
             rdf_format.media_type()
         } else {
             format.media_type()
         };
-        let sparkles_error_plan = format == SolutionsFormat::Sparkles || native_graph;
+        let sparkles_error_plan = if graph {
+            native_graph
+        } else {
+            !thrift && format == SolutionsFormat::Sparkles
+        };
         Self {
             kind,
             graph,
@@ -234,7 +241,7 @@ fn write_cursor_execution(
             let written = serialize_result(
                 result.result(),
                 writer,
-                (!fmt.graph && format == SolutionsFormat::Sparkles) || native_graph,
+                fmt.sparkles_error_plan,
                 fmt.graph,
                 fmt.solutions_format,
                 rdf_format,
@@ -500,7 +507,7 @@ fn names_describe(query: &str) -> bool {
 
 /// Explicit `execution=streaming`: opens and writes the cursor in one blocking-pool task
 /// so client disconnect cancels it while avoiding the two middle thread hops (item 534).
-pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
+pub(super) async fn run(ds: Arc<Dataset>, request: Request, formats: Formats) -> ApiResult {
     #[cfg(test)]
     route_stats::note_pool_streaming();
     let Request {
@@ -570,6 +577,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
             crate::router_tests::reasoning::change_on_read(&open_ds, true);
             let algorithmic = cursor.uses_algorithms();
             let kind = cursor.kind();
+            formats.check(kind)?;
             let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
             let control = stream::StreamControl::new(
                 cursor.cancellation_token(),
@@ -666,6 +674,7 @@ pub(super) async fn run(ds: Arc<Dataset>, request: Request) -> ApiResult {
 pub(super) async fn run_auto_pool(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
+    formats: Formats,
 ) -> ApiResult<AutoOutcome> {
     let AutoRequest {
         timeouts,
@@ -742,6 +751,7 @@ pub(super) async fn run_auto_pool(
                     let warning = cursor.read_warning();
                     let algorithmic = cursor.uses_algorithms();
                     let kind = cursor.kind();
+                    formats.check(kind)?;
                     let fmt =
                         ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
                     let control = stream::StreamControl::new(
@@ -910,8 +920,12 @@ enum InPlaceWork {
 /// returning a whole response with zero thread hops when it finishes under the threshold,
 /// or handing off the cursor and buffered bytes to a blocking streaming task otherwise
 /// (item 534).
-pub(super) async fn run_in_place(ds: Arc<Dataset>, req: AutoRequest<'_>) -> ApiResult<AutoOutcome> {
-    run_in_place_mode(ds, req, ExecutionMode::Auto).await
+pub(super) async fn run_in_place(
+    ds: Arc<Dataset>,
+    req: AutoRequest<'_>,
+    formats: Formats,
+) -> ApiResult<AutoOutcome> {
+    run_in_place_mode(ds, req, ExecutionMode::Auto, Some(formats)).await
 }
 
 #[cfg(test)]
@@ -920,13 +934,14 @@ pub async fn run_in_place_with_mode(
     req: AutoRequest<'_>,
     mode: ExecutionMode,
 ) -> ApiResult<AutoOutcome> {
-    run_in_place_mode(ds, req, mode).await
+    run_in_place_mode(ds, req, mode, None).await
 }
 
 async fn run_in_place_mode(
     ds: Arc<Dataset>,
     req: AutoRequest<'_>,
     mode: ExecutionMode,
+    formats: Option<Formats>,
 ) -> ApiResult<AutoOutcome> {
     let AutoRequest {
         timeouts,
@@ -996,6 +1011,11 @@ async fn run_in_place_mode(
         let warning = execution.read_warning();
         let algorithmic = execution.uses_algorithms();
         let kind = execution.kind();
+        if let Some(formats) = formats
+            && let Err(e) = formats.check(kind)
+        {
+            return InPlaceWork::OpenErr(e);
+        }
         let fmt = ResolvedFormat::resolve(kind, format, thrift, rdf_format, native_graph);
         let control = stream::StreamControl::new(
             execution.cancellation_token(),

@@ -343,12 +343,16 @@ pub async fn run_query(
     }
     opts.cancel = Some(cancel);
     let limit = asked.result_limit(st.limits.max_result_bytes);
-    let sfmt = solutions_format(&params, &headers);
-    let thrift = results_thrift(&params, &headers);
+    let formats = negotiation::Formats::new(&params, &headers);
+    let sfmt = formats.solutions.unwrap_or(SolutionsFormat::Json);
+    let thrift = formats.thrift;
+    let (rfmt, native_graph) = formats
+        .graph
+        .unwrap_or((OutFormat::Rdf(RdfFormat::Turtle), false));
     // Only the Sparkles formats carry the plan, in the answer or in the body of an error.
     // Any other answer leaves out the plan's patterns, which a plain query would
     // otherwise name for nobody (item 180).
-    opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !params_wants_sparkles(&headers);
+    opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !native_graph;
     // Automatic execution streams every query from its cursor and commits the response
     // once the body is known or outgrows the response buffer. The policy runs a request
     // with initial bindings eagerly, as it did when they ruled out every automatic plan.
@@ -361,8 +365,6 @@ pub async fn run_query(
     .map_err(|e| err(StatusCode::BAD_REQUEST, e.message()))?;
     let auto = execution == sparkles::sparql::ExecutionMode::Auto;
     if execution == sparkles::sparql::ExecutionMode::Streaming {
-        let rdf_format = rdf_format(&params, &headers, false);
-        let native_graph = params_wants_sparkles(&headers);
         opts.initial_bindings = bindings.initial;
         opts.list_bindings = bindings.lists;
         let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
@@ -378,16 +380,16 @@ pub async fn run_query(
                 limit,
                 format: sfmt,
                 thrift,
-                rdf_format,
+                rdf_format: rfmt,
                 native_graph,
                 prefixes,
                 io,
             },
+            formats,
         )
         .await
         .map(with_scope);
     }
-    let rfmt = rdf_format(&params, &headers, false);
     let send = params.get("send").and_then(|s| s.parse::<usize>().ok());
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
     let inferences = QueryInferences::new(&ds, &opts);
@@ -450,7 +452,6 @@ pub async fn run_query(
     #[cfg(not(test))]
     let force_pool = false;
     let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto {
-        let native_graph = params_wants_sparkles(&headers);
         let auto_req = cursor::AutoRequest {
             timeouts: stream_timeouts(&st),
             query,
@@ -470,9 +471,9 @@ pub async fn run_query(
         };
         let outcome = if in_place && !force_pool {
             inline::note_in_place(quick_key);
-            cursor::run_in_place(ds.clone(), auto_req).await?
+            cursor::run_in_place(ds.clone(), auto_req, formats).await?
         } else {
-            cursor::run_auto_pool(ds.clone(), auto_req).await?
+            cursor::run_auto_pool(ds.clone(), auto_req, formats).await?
         };
         match outcome {
             cursor::AutoOutcome::Responded(resp) => return Ok(with_scope(resp)),
@@ -542,8 +543,12 @@ pub async fn run_query(
     let cells = r.len().saturating_mul(r.variables().len().max(3));
     let is_graph = !matches!(r.kind, QueryKind::Select | QueryKind::Ask);
     let truncated = r.describe_truncated;
-    let sparkles_doc =
-        sfmt == SolutionsFormat::Sparkles && (!is_graph || params_wants_sparkles(&headers));
+    formats.check(r.kind)?;
+    let sparkles_doc = if is_graph {
+        native_graph
+    } else {
+        sfmt == SolutionsFormat::Sparkles && !(thrift && r.kind == QueryKind::Select)
+    };
     if let Some(l) = limit
         && r.kind == QueryKind::Select
     {
@@ -807,9 +812,7 @@ pub(super) fn stream_end_log(what: &str, end: &stream::StreamEnd) {
 }
 
 pub(super) fn params_wants_sparkles(h: &HeaderMap) -> bool {
-    h.get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|a| a.contains("application/x-sparkles+json"))
+    negotiation::native_requested(h)
 }
 
 pub(super) async fn update_endpoint(

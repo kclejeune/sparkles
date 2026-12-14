@@ -48,6 +48,7 @@ mod startup;
 mod tabular;
 mod tasks;
 mod views;
+mod wire;
 
 const DATA: &str = r#"
 @prefix ex: <http://example.org/> .

@@ -73,6 +73,7 @@ pub(super) fn write_response_with_receipt_map(
                 m.insert("dataset".into(), ds.name.clone().into());
                 m.extend(rm);
             }
+            m.insert("branch".into(), ds.store.branch_name().into());
         }
         let status = if status == StatusCode::NO_CONTENT {
             StatusCode::OK
