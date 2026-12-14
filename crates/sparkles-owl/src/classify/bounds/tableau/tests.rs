@@ -2756,3 +2756,44 @@ fn nonempty_polarity_scans_charge_and_poll() {
         });
     }
 }
+
+#[test]
+fn lazy_blocking_preserves_a_dirty_suffix_and_removes_stale_blockers() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let rows: Vec<&K> = axioms.iter().map(|a| &a.kind).collect();
+    scratch(|s| {
+        let mut kb = Kb::read(&rows, s).unwrap().unwrap();
+        let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), s).unwrap();
+        let b = kb.intern(Con::Atom(kb.atom_of[&class("B")]), s).unwrap();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        let first = search.node(root).unwrap();
+        let second = search.node(root).unwrap();
+        let third = search.node(root).unwrap();
+        let child = search.node(third).unwrap();
+        search.add(first, a, 0).unwrap();
+        search.add(second, b, 0).unwrap();
+        search.add(third, b, 0).unwrap();
+        assert!(!search.is_blocked(first).unwrap());
+        assert_eq!(search.blocked_valid_len, first as usize + 1);
+        assert!(search.is_blocked(child).unwrap());
+        search.add(second, a, 0).unwrap();
+        assert!(!search.is_blocked(first).unwrap());
+        assert_eq!(search.blocked_dirty_from, second as usize);
+        assert!(!search.is_blocked(second).unwrap());
+        assert_eq!(search.blocked_valid_len, second as usize + 1);
+        assert!(!search.is_blocked(third).unwrap());
+        assert!(!search.is_blocked(child).unwrap());
+        search.add(third, a, 0).unwrap();
+        let full = search.blocking_map().unwrap();
+        assert_eq!(full[third as usize], BlockState::Direct(second));
+        assert_eq!(full[child as usize], BlockState::Indirect(second));
+        assert_eq!(
+            search.blocking().unwrap(),
+            full.iter()
+                .map(|b| *b != BlockState::Unblocked)
+                .collect::<Vec<_>>()
+        );
+    });
+}

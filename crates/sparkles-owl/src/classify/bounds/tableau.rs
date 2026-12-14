@@ -4793,8 +4793,8 @@ struct Search<'k, 's, 'a> {
     blocked_cache: Vec<bool>,
     blocked_keys: Vec<Option<(u64, u64)>>,
     blocked_atom_keys: Vec<Option<u64>>,
-    blocked_seen: HashMap<(u64, u64), Vec<u32>>,
-    blocked_by_atoms: HashMap<u64, Vec<u32>>,
+    blocked_seen: FxHashMap<(u64, u64), Vec<u32>>,
+    blocked_by_atoms: FxHashMap<u64, Vec<u32>>,
     blocked_valid_len: usize,
     blocked_dirty_from: usize,
     leasts_scan: usize,
@@ -4824,8 +4824,8 @@ impl<'k, 's, 'a> Search<'k, 's, 'a> {
             blocked_cache: Vec::new(),
             blocked_keys: Vec::new(),
             blocked_atom_keys: Vec::new(),
-            blocked_seen: HashMap::new(),
-            blocked_by_atoms: HashMap::new(),
+            blocked_seen: FxHashMap::default(),
+            blocked_by_atoms: FxHashMap::default(),
             blocked_valid_len: 0,
             blocked_dirty_from: usize::MAX,
             leasts_scan: 0,
@@ -7126,8 +7126,7 @@ impl Search<'_, '_, '_> {
                 && !self.st.nodes[y as usize].is_nominal
                 && self.has(y, q)
             {
-                self.ensure_blocking()?;
-                if self.blocked_cache[y as usize] {
+                if self.is_blocked(y)? {
                     continue;
                 }
                 blockable_pred = Some((y, ey));
@@ -7414,9 +7413,6 @@ impl Search<'_, '_, '_> {
             let ok = self.has_distinct_clique(&with, n_usize)?;
             return Ok((ok, ok));
         }
-        if check_blocked && !self.st.nodes[x as usize].links.is_empty() {
-            self.ensure_blocking()?;
-        }
         let mut perm: Vec<u32> = Vec::new();
         let mut safe: Vec<u32> = Vec::new();
         for (y, _) in self.neighbours(x, r) {
@@ -7428,7 +7424,7 @@ impl Search<'_, '_, '_> {
             if is_perm {
                 perm.push(y);
                 safe.push(y);
-            } else if !check_blocked || !self.blocked_cache[y as usize] {
+            } else if !check_blocked || !self.is_blocked(y)? {
                 safe.push(y);
             }
         }
@@ -7846,13 +7842,25 @@ impl Search<'_, '_, '_> {
         Ok(true)
     }
 
-    /// Ensures `self.blocked_cache` is up to date for all nodes `0..self.st.nodes.len()`.
-    /// Because `parent < child` holds for every blockable node and blocking checks only
-    /// earlier nodes `t < x` (and their parents `< t < x`), mutating node `k` only
-    /// invalidates suffix `k..blocked_valid_len`.
+    /// A witness can only be blocked by an earlier node. When the FIFO queue
+    /// expands a shallow node, leave later witnesses out of both indexes until
+    /// a rule asks about one of them. Propagation towards the root can otherwise
+    /// rebuild the same unexamined suffix after every expansion.
+    fn is_blocked(&mut self, x: u32) -> Result<bool, Stop> {
+        self.ensure_blocking_prefix(x as usize + 1)?;
+        Ok(self.blocked_cache[x as usize])
+    }
+
     fn ensure_blocking(&mut self) -> Result<(), Stop> {
-        let n = self.st.nodes.len();
-        if self.blocked_valid_len == n && self.blocked_dirty_from >= n {
+        self.ensure_blocking_prefix(self.st.nodes.len())
+    }
+
+    /// Parents and potential blockers precede the node they affect. A valid
+    /// prefix therefore agrees with a full scan. Reading before a dirty suffix
+    /// must preserve its invalidation for subsequent reads and model harvest.
+    fn ensure_blocking_prefix(&mut self, n: usize) -> Result<(), Stop> {
+        debug_assert!(n <= self.st.nodes.len());
+        if self.blocked_valid_len >= n && self.blocked_dirty_from >= n {
             return Ok(());
         }
         let start = self.st.nom_node.len().min(n);
@@ -7871,7 +7879,7 @@ impl Search<'_, '_, '_> {
         }
         let dirty = self.blocked_dirty_from.min(self.blocked_valid_len).min(n);
         self.blocked_dirty_from = usize::MAX;
-        let from = if dirty <= start || self.blocked_valid_len == 0 || self.blocked_valid_len > n {
+        let from = if dirty <= start {
             self.blocked_seen.clear();
             self.blocked_by_atoms.clear();
             self.blocked_cache.clear();
@@ -7884,6 +7892,9 @@ impl Search<'_, '_, '_> {
         } else {
             // Roll back only the suffix `dirty..blocked_valid_len` from blocking indexes.
             for i in (dirty..self.blocked_valid_len).rev() {
+                if i.is_multiple_of(32) {
+                    poll(self.s.limits)?;
+                }
                 if let Some(key) = self.blocked_keys[i].take()
                     && let Some(bucket) = self.blocked_seen.get_mut(&key)
                 {
@@ -7926,6 +7937,7 @@ impl Search<'_, '_, '_> {
         for x in from as u32..n as u32 {
             if (x - from as u32).is_multiple_of(32) {
                 self.tick()?;
+                poll(self.s.limits)?;
             }
             let node = &self.st.nodes[x as usize];
             if node.pruned || node.is_nominal || node.parent == u32::MAX {
@@ -10975,13 +10987,10 @@ impl Search<'_, '_, '_> {
                     }
                     let is_nom = self.st.nodes[x as usize].is_nominal;
                     let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
-                    if can_be_blocked {
-                        self.ensure_blocking()?;
-                        if self.blocked_cache[x as usize] {
-                            self.st.count.used_blocking = true;
-                            i += 1;
-                            continue;
-                        }
+                    if can_be_blocked && self.is_blocked(x)? {
+                        self.st.count.used_blocking = true;
+                        i += 1;
+                        continue;
                     }
                     let key = (!is_nom, x, comp);
                     if key < best_key {
@@ -11033,19 +11042,16 @@ impl Search<'_, '_, '_> {
                 }
                 let is_nom = self.st.nodes[x as usize].is_nominal;
                 let can_be_blocked = !is_nom && self.st.nodes[x as usize].parent != u32::MAX;
-                if can_be_blocked {
-                    self.ensure_blocking()?;
-                    if self.blocked_cache[x as usize] {
-                        if self.kb.counted.active {
-                            self.st.count.used_blocking = true;
-                        }
-                        self.first_blocked_least = self.first_blocked_least.min(i);
-                        if can_advance {
-                            self.leasts_scan = i + 1;
-                        }
-                        i += 1;
-                        continue;
+                if can_be_blocked && self.is_blocked(x)? {
+                    if self.kb.counted.active {
+                        self.st.count.used_blocking = true;
                     }
+                    self.first_blocked_least = self.first_blocked_least.min(i);
+                    if can_advance {
+                        self.leasts_scan = i + 1;
+                    }
+                    i += 1;
+                    continue;
                 }
                 let (sat, perm) = self.satisfied_status(x, n, r, q, true)?;
                 if sat {
