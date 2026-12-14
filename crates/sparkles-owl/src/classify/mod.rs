@@ -938,10 +938,11 @@ pub struct Limits {
     /// again with its own, and a run that passes the bound starts again in full, whose
     /// answer is the one the caller gets. A run that starts again over the same axioms
     /// can derive more than that sum, so a kept run can answer in full where such a run
-    /// falls back (F24, "Incremental native DL classification"). The run keeps the
-    /// driver without steps, so on several threads an
-    /// ontology whose run derives about the bound can answer in full on one schedule and
-    /// fall back on another.
+    /// falls back (F24, "Incremental native DL classification"). Bounded eager
+    /// attempts saturate on one thread so that scheduling cannot decide whether a
+    /// shared successor triggers a replay before the work limit. Cautious attempts
+    /// retain the parallel driver and can fall back on one schedule near the limit
+    /// while answering in full on another.
     pub dl_attempt_work: Option<usize>,
     /// the most choices of one product, the premises it combines, that a run of Tier D
     /// on one thread without counting and without the rooted rules makes before it ends
@@ -17459,15 +17460,13 @@ impl Saturation {
         // run's literals and of the eager strategy's contexts follow the order in which
         // the threads make them, so those runs take one thread instead, whose order is
         // fixed. The worlds and the taxonomy keep the caller's threads.
-        // The bound of a run that neither counts nor is rooted (roadmap item 990) keeps the
-        // driver without steps, with which the attempts that finish on eight threads took
-        // 1.3 to 1.9 times less time than in steps on the laptop. Such an attempt either finishes well within its
-        // bound or runs on far past it, so a schedule decides its outcome only for an
-        // ontology near the bound, as it does for the memory budget.
+        // In a bounded eager attempt, the order of edge registration and
+        // predecessor replay affects the charged work even without counting.
+        // Only cautious attempts keep the parallel driver without steps.
         let fixed = limits.dl_steps()
             && disj
             && dl_run.as_ref().is_some_and(|d| d.bounded())
-            && !self.dl_attempt;
+            && (!self.dl_attempt || limits.expansion == Expansion::Eager);
         let steps = fixed && rooted.is_none() && limits.expansion == Expansion::Cautious;
         let saturation_threads = if fixed && !steps { 1 } else { threads };
         // Admit the pending `Box<AdaptiveState>` overlap before allocating it, reusing any

@@ -1685,6 +1685,43 @@ fn eager_change_keeps_unreachable_contexts_and_tracks_held_tests() {
 }
 
 #[test]
+fn bounded_eager_attempts_have_repeatable_replay_work() {
+    let held = axioms(
+        "SubClassOf(:C0 :C1)
+         EquivalentClasses(:C0 ObjectUnionOf(:C1 ObjectAllValuesFrom(:r2 :C6)))
+         SubClassOf(:C2 ObjectSomeValuesFrom(ObjectInverseOf(:r2) :C6))
+         SubClassOf(:C6 ObjectComplementOf(:C1))
+         EquivalentClasses(:C6 ObjectUnionOf(:C0 ObjectAllValuesFrom(:r1 :C6)))
+         EquivalentClasses(:C6 ObjectUnionOf(:C4 ObjectAllValuesFrom(:r2 :C0)))
+         SubClassOf(:C6 ObjectUnionOf(:C2 ObjectSomeValuesFrom(:r1 :C0)))
+         EquivalentClasses(:C1 ObjectUnionOf(:C5 ObjectAllValuesFrom(:r1 :C6)))
+         SubClassOf(ObjectIntersectionOf(:C4 :C6) :C5)
+         SubClassOf(:C0 :C5)
+         SubClassOf(:C2 ObjectSomeValuesFrom(ObjectInverseOf(:r1) :C5))
+         SubClassOf(:C0 ObjectAllValuesFrom(:r0 :C2))
+         SubClassOf(:C4 ObjectAllValuesFrom(:r2 :C5))
+         SubClassOf(:C3 ObjectComplementOf(:C1))
+         SubClassOf(:C1 ObjectAllValuesFrom(ObjectInverseOf(:r0) :C0))
+         SubClassOf(:C4 ObjectAllValuesFrom(ObjectInverseOf(:r0) :C3))",
+    );
+    let one = Classifier::of(&held).classify(&eager_limits(1)).unwrap();
+    assert!(one.complete && one.stats.dl_work > 1);
+    // An attempt just at its work limit must give the same answer even
+    // when the caller requests eight threads.
+    let limits = Limits {
+        dl_attempt_work: Some(one.stats.dl_work),
+        ..eager_limits(8)
+    };
+    for _ in 0..8 {
+        let mut k = Classifier::of(&held);
+        let out = k.classify(&limits).unwrap();
+        assert!(!out.stats.dl_over_budget, "{:?}", k.excluded());
+        assert_eq!(out.stats.dl_work, one.stats.dl_work);
+        assert_eq!(out.taxonomy, one.taxonomy);
+    }
+}
+
+#[test]
 fn eager_conjunction_and_shared_successor_incremental_parity() {
     // Exercises eager conjunction successors `[B, C]` and `[B, C2]`, a conditional
     // existential restriction, and two distinct roles (`:r` and `:s`) in `:S` targeting the
