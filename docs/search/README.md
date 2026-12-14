@@ -4,41 +4,33 @@ description: BM25 full-text search, HNSW vector search, hybrid ranking, ontology
 
 # Search and graph analysis
 
-Sparkles runs BM25 full-text search, HNSW vector search, hybrid reciprocal rank fusion, typo-tolerant ontology entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 queries inside SPARQL or dedicated HTTP endpoints. SPARQL operators use the query's snapshot and access grants. Full-text queries can read retained commits and snapshots pinned with text. Entity typeahead uses the current branch head.
+Sparkles runs BM25 full-text search, HNSW vector search, hybrid rank fusion, typo-tolerant entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 inside SPARQL or HTTP. SPARQL operators honor the query snapshot and grants; text queries read retained commits and `text: true` snapshots, while entity typeahead reads the branch head.
 
-![Text and vector ranks feed hybrid search. Spatial and graph queries run separately, and entity typeahead reads a branch head.](../images/search-graph-overview.svg)
+![Search and graph analysis overview across text, vector, hybrid, spatial, graph, and entity search](../images/search-graph-overview.svg)
 
 ## Search
 
-Full-text, vector, hybrid, path, and graph-algorithm operators execute inside SPARQL queries and join with surrounding patterns. Entity search provides typeahead lookup for ontology browsers and editors.
+Sparkles runs text, vector, hybrid, path, and graph-algorithm operators inside SPARQL so scores and traversals join with triple patterns.
 
 ### Full-text search
 
-Full-text search implements a BM25 subset of Jena's `text:query` backed by Tantivy under the default `text` feature ([API.md](../API.md#full-text-search)).
+The default `text` feature implements a Tantivy-backed BM25 subset of Jena `text:query` ([API.md](../API.md#full-text-search)).
 
-| Area | Behavior |
-|---|---|
-| Indexing and commits | Indexes each quad as one document, staging writes immediately and committing on the next search or a 1-second timer while bulk commits update only changed documents. |
-| Querying and analyzers | Supports bound query variables, join-pushed candidate subjects, Snowball stemmers, 29 optional Lucene-compatible analyzers (28 languages plus CJK), and Kuromoji, Nori, and SmartChinese dictionary segmenters with `.user.txt` user dictionaries. |
-| Online config and history | `PUT /$/text/{ds}` and `/rebuild` run online while writes continue; searches see in-transaction writes, retained commits, and `text: true` snapshots ([API.md](../API.md#named-snapshots-and-retention)). |
-
-Across 1,590 stemmed queries in nine languages, 1,576 match Fuseki exactly while the remaining 14 consist solely of stop words.
+- Indexing stores one document per quad, stages writes immediately, commits on the next search or a 1 s timer, and updates changed documents only during bulk commits.
+- Query execution supports bound variables, join-pushed candidate subjects, Snowball stemmers, 29 Lucene-compatible analyzers (28 languages plus CJK), and Kuromoji, Nori, and SmartChinese segmenters with `.user.txt` dictionaries, matching Fuseki on 1,576 of 1,590 stemmed queries across 9 languages (with 14 stop-word-only differences).
+- `PUT /$/text/{ds}` and `/rebuild` run online, and searches read in-transaction writes, retained commits, and `text: true` snapshots ([API.md](../API.md#named-snapshots-and-retention)).
 
 ### Entity search
 
-`GET /$/ontology/{ds}/search` and the Python, Node.js, and JVM ontology handles provide typo-tolerant typeahead over OWL/RDFS classes, properties, individuals, datatypes, and SKOS concepts, schemes, and collections ([API.md](../API.md#ontology)). The lazy per-branch index folds case, diacritics, and punctuation across labels, synonyms, short forms, and definitions, tolerates 1–2 Levenshtein edits via prefix-pruning automata, ranks hits deterministically, updates incrementally from commits, and enforces caller grants. On ChEBI lite the [index build](../benchmarks/entity-search/RESULTS.md#index-build-and-memory) took 1.3 s. With the index built, [typeahead latency](../benchmarks/entity-search/RESULTS.md#typeahead-latency) across 7,800 searches was 8.34 ms at p99, or 8.92 ms for the two-typo subset.
+`GET /$/ontology/{ds}/search` and Python, Node.js, and JVM ontology handles serve typo-tolerant typeahead over OWL/RDFS classes, properties, individuals, datatypes, and SKOS concepts, schemes, and collections ([API.md](../API.md#ontology)). The lazy per-branch index folds case/diacritics/punctuation across labels, synonyms, short forms, and definitions, tolerates 1–2 Levenshtein edits via prefix-pruning automata, updates incrementally, and enforces grants. On ChEBI lite: 1.3 s [index build](../benchmarks/entity-search/RESULTS.md#index-build-and-memory) and 8.34 ms p99 [typeahead](../benchmarks/entity-search/RESULTS.md#typeahead-latency) across 7,800 searches (8.92 ms for 2-typo).
 
 ### Vector search and embeddings
 
-| Capability | Behavior and reference |
-|---|---|
-| Literals and SPARQL search | Stores `spk:vector` or `spk:vectorB64` literals with `spk:cosine`, `spk:dot`, and `spk:euclidean`. `spk:vectorSearch` returns top-`k` matches; `ORDER BY DESC(spk:cosine(?v, C)) LIMIT k` runs exact search. |
-| Quantized filtered HNSW | Packs one predicate into memory-mapped `.spkv` v2 files (`PUT /$/vector/{ds}/{name}`, `sparkles index vector`) supporting `sq8` (default), `f32`, `f16`, `bq`, and `pq` with exact `f32` rescoring, graph-filtered traversal, and a 32 MiB per-generation result cache ([API.md](../API.md#vector-indexes)). |
-| Embeddings and hybrid search | Background workers embed changed literals via OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, Qwen3) ([API.md](../API.md#embeddings-on-write)). `spk:hybridSearch` fuses `text:query` and `spk:vectorSearch` via reciprocal rank fusion ([API.md](../API.md#hybrid-text-and-vector-search)). |
+- `spk:vector` and `spk:vectorB64` literals work with `spk:cosine`, `spk:dot`, and `spk:euclidean`. `spk:vectorSearch` returns top-`k` matches, and `ORDER BY DESC(spk:cosine(?v, C)) LIMIT k` runs exact search.
+- Filtered HNSW uses memory-mapped `.spkv` v2 files per predicate (`PUT /$/vector/{ds}/{name}`, `sparkles index vector`) with `sq8` (default), `f32`, `f16`, `bq`, and `pq` quantization, exact `f32` rescoring, graph-filtered traversal, and a 32 MiB per-generation cache ([API.md](../API.md#vector-indexes)).
+- Background workers embed changed literals via OpenAI-compatible endpoints or local `embed-local` Candle models (BERT, XLM-RoBERTa, NomicBERT, and Qwen3; [API.md](../API.md#embeddings-on-write)), and `spk:hybridSearch` fuses `text:query` and `spk:vectorSearch` with reciprocal rank fusion ([API.md](../API.md#hybrid-text-and-vector-search)).
 
-This example needs the default text feature and a fresh directory. It builds a
-text index and a three-dimensional vector index from one document. The vectors
-are literals, so the example needs no embedding model.
+Build local text and 3D vector indexes without an embedding model:
 
 ```sh
 cat > freight.ttl <<'EOF'
@@ -53,8 +45,7 @@ sparkles index text build --loc ./freight --predicate http://example.org/title
 sparkles index vector create --loc ./freight --name emb --predicate http://example.org/emb --dim 3
 ```
 
-Save the query as `hybrid.rq` and run `sparkles query --loc ./freight --query hybrid.rq`.
-The shipment ranks first in both lists.
+Run `sparkles query --loc ./freight --query hybrid.rq`:
 
 ```sparql
 PREFIX ex: <http://example.org/>
@@ -68,17 +59,13 @@ SELECT ?doc ?score ?textRank ?vecRank WHERE {
 }
 ```
 
-In the web UI, the [embedding map](../visualization/explore-and-query.md#embedding-map) projects stored vectors to 2D so clusters can be selected into queries or graphs.
+The UI [embedding map](../visualization/explore-and-query.md#embedding-map) projects vectors to 2D for lasso selection into queries or graphs.
 
-![Embedding map projecting 6,000 64-dimensional freight shipment vectors to 2D by cargo class, with a lasso selecting 1,171 shipments for Use in query or Open as graph](../images/embedding-map.png)
+![Embedding map projecting 6,000 freight vectors to 2D with a lasso selection](../images/embedding-map.png)
 
 ### Path search
 
-`SERVICE path:search` finds one shortest path, all shortest paths, `k` shortest paths (Yen's algorithm), or length-bounded paths over selected predicates, all triples, or nested patterns ([API.md](../API.md#path-search), [path finder](../specs/U09-path-finder.md#outcome)). Unweighted single pairs run bidirectional BFS; weighted RDF 1.2 reifier paths run Dijkstra or Pareto-pruned `(node, length)` search under `path:maxLength` (exact sums within a 2²⁸ weight ratio), with `path:excludePredicate`, `path:maxDegree`, and caller grant enforcement.
-
-Save this query as `path.rq` and run `sparkles query --loc ./freight --query path.rq`
-against the same dataset. The two rows describe the edges from Alice to Bob and
-from Bob to Dave, in that order.
+`SERVICE path:search` finds one, all, `k` shortest (Yen), or length-bounded paths over predicates, all triples, or nested patterns ([API.md](../API.md#path-search), [spec](../specs/U09-path-finder.md#outcome)). Unweighted pairs use bidirectional BFS; weighted RDF 1.2 reifier paths use Dijkstra or Pareto-pruned `(node, length)` search under `path:maxLength` (exact sums within 2²⁸ weight ratio), with `path:excludePredicate`, `path:maxDegree`, and grants.
 
 ```sparql
 PREFIX path: <urn:x-sparkles:path#>
@@ -98,75 +85,56 @@ SELECT ?path ?i ?s ?o WHERE {
 ORDER BY ?path ?i
 ```
 
-![Resource explorer with the Paths panel listing three shortest foaf:knows paths from Freya Lindqvist to Lukáš Novák across ten people, drawn with numbered edge overlays](../images/path-finder.png)
+![Explore Paths panel showing three shortest foaf:knows paths](../images/path-finder.png)
 
 ### Graph algorithms
 
-`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js bindings run PageRank, personalized PageRank, betweenness centrality, WCC, SCC, label propagation, Louvain and Leiden communities, node similarity, triangle counting, local clustering coefficient, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [algorithm details](../specs/F14-graph-algorithms.md#outcome)). Runs execute over CSR projections cached per view in `algo.json` under caller grants and memory admission, with batched cancellable write-back and UI algorithm lenses ([USAGE.md](../USAGE.md#algorithm-lenses)).
+`SERVICE algo:<name>`, `sparkles algo`, `POST /$/algo/{ds}/run`, MCP `graph_algorithm`, and Python/Node.js run PageRank, personalized PageRank, betweenness, WCC, SCC, label propagation, Louvain, Leiden, node similarity, triangle counting, local clustering, k-core, BFS, SSSP, FastRP, and node2vec ([API.md](../API.md#graph-algorithms), [spec](../specs/F14-graph-algorithms.md#outcome)) over CSR projections cached in `algo.json` under grants and memory admission, with batched cancellable write-back and UI lenses ([USAGE.md](../USAGE.md#algorithm-lenses)).
 
-![The resource explorer with algorithm lenses sizing nodes by PageRank and colouring them by Leiden communities beside a score and community-size legend](../images/explore-algo-lenses.png)
+![Explore algorithm lenses sizing nodes by PageRank and colouring by Leiden communities](../images/explore-algo-lenses.png)
 
 ## GeoSPARQL
 
-GeoSPARQL 1.1 and Apache Jena spatial functions run over an exact per-dataset spatial index under the default `geo` feature.
+Sparkles runs GeoSPARQL 1.1 and Jena spatial functions over a Hilbert R-tree under the default `geo` feature.
 
 ### Geometry literals and functions
 
-| Area | Support |
-|---|---|
-| Serializations and CRSs | `geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral` (GML 3.2; arcs densified within 0.1 m), and `geo:kmlLiteral` (KML 2.2) across CRS84, CRS84h, EPSG:4326/4979, Web Mercator, 120 UTM zones, `--geo-crs` proj4, `geo-epsg`, and NTv2/NADCON shift grids ([API.md](../API.md#geosparql)). |
-| Functions and aggregates | All 24 DE-9IM relations, `relate`, hulls, overlays, accessors, `boundingCircle`, `isSimple`, six `geof:agg…` aggregates, geodesic WGS 84 `distance`/`area`/`length`/`perimeter`, and local-projection `buffer` ([API.md](../API.md#hulls-aggregates-jena-filter-functions-utm-and-conversion)). |
+- Geometry literals support `geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral` (GML 3.2, with arcs densified within 0.1 m), and `geo:kmlLiteral` (KML 2.2) across CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, `--geo-crs` proj4 definitions, `geo-epsg`, and NTv2 or NADCON shift grids ([API.md](../API.md#geosparql)).
+- Functions and aggregates cover all 24 DE-9IM relations, `relate`, hulls, overlays, accessors, `boundingCircle`, `isSimple`, 6 `geof:agg…` aggregates, geodesic WGS 84 `distance`, `area`, `length`, and `perimeter`, and local-projection `buffer` ([API.md](../API.md#hulls-aggregates-jena-filter-functions-utm-and-conversion)).
 
 ### Spatial index and queries
 
-| Mechanism | Behavior |
-|---|---|
-| Packed Hilbert R-tree | Configured via `geo.json`, `/$/geo/{ds}`, `sparkles index geo`, or `serve --geo`. Stores checksummed v4 R-tree and metric columns in `gen-NNNN/geo/` plus a `--geo-mb` overlay, indexing W3C `wgs84_pos:lat`/`long` pairs by default. |
-| Indexed queries and rewrite | Accelerates Jena `spatial:`/`spatialF:`, `spatial:equals`, spatial `FILTER`s, spatial joins, constant and `LATERAL` per-row k-NN `ORDER BY`, QLever `SERVICE spatialSearch:`, opt-in `queryRewrite`, and `GET /{ds}/geo?bbox=…` tiles ([API.md](../API.md#spatial-joins-and-nearest-neighbours)). |
+- The Hilbert R-tree is configured via `geo.json`, `/$/geo/{ds}`, `sparkles index geo`, or `serve --geo`, storing checksummed v4 R-tree and metric columns in `gen-NNNN/geo/` plus a `--geo-mb` overlay and indexing `wgs84_pos:lat` and `long` by default.
+- Spatial queries accelerate Jena `spatial:` and `spatialF:`, `spatial:equals`, spatial `FILTER`s, spatial joins, constant and `LATERAL` k-NN `ORDER BY`, QLever `SERVICE spatialSearch:`, opt-in `queryRewrite`, and `GET /{ds}/geo?bbox=…` ([API.md](../API.md#spatial-joins-and-nearest-neighbours)).
 
-Regions with 32+ vertices persist polygon approximations to skip exact tests ([optimizations](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations)). Spatial files map directly on open, rebuild automatically if damaged, and are excluded from backups and clones. `EXPLAIN` reports `SpatialScan`, `SpatialPf`, `SpatialJoin`, and `SpatialKnn` plans. For example, this query uses `SpatialKnn` to return the ten nearest places to Dubai.
+Regions ≥32 vertices persist polygon approximations ([optimizations](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations)). Files mmap on open, auto-rebuild if damaged, and skip backups/clones. `EXPLAIN` emits `SpatialScan`, `SpatialPf`, `SpatialJoin`, and `SpatialKnn`:
 
 ```sparql
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>
 PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 SELECT ?place ?wkt
-WHERE {
-  ?place geo:hasGeometry/geo:asWKT ?wkt .
-}
+WHERE { ?place geo:hasGeometry/geo:asWKT ?wkt . }
 ORDER BY geof:metricDistance(?wkt, "POINT(55.2708 25.2048)"^^geo:wktLiteral)
 LIMIT 10
 ```
 
-![The resource explorer showing a freight company's graph as a world map, with arcs from its head office in Dubai to its offices, partners and employees on six continents, coloured by predicate](../images/map-arcs.png)
+![World map showing predicate-coloured great-circle arcs from Dubai across six continents](../images/map-arcs.png)
 
 ## Configuration and usage
 
-Index CLI tools live in [USAGE.md](../USAGE.md#command-line-tools), environment switches in [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), HTTP schemas in [API.md](../API.md#full-text-search), and engine optimizations in [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations) and [ARCHITECTURE.md](../ARCHITECTURE.md#derived-data-search-schema-and-inference).
+See [USAGE.md](../USAGE.md#command-line-tools), [ENVIRONMENT.md](../ENVIRONMENT.md#storage-query-execution-search-and-reasoning), [API.md](../API.md#full-text-search), [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#spatial-and-full-text-optimizations), and [ARCHITECTURE.md](../ARCHITECTURE.md#derived-data-search-schema-and-inference).
 
 ## Known gaps
 
 ### Search and graph algorithms
 
-| Area | Current limitation |
-|---|---|
-| Entity search | The in-memory index builds on demand per branch and accepts neither `at` nor `inferences`. Token boundaries include spaces, punctuation, camel case and digits. |
-| Full-text search | Sparkles lacks `ThaiAnalyzer` and recognizes only a subset of Fuseki language tags. The `zh-dict` option in `sparkles index dict` uses jieba. |
-| Text indexing | The store scores individual quads with BM25 and cannot combine fields into a BM25F document. Writes commit individually during configuration builds. |
-| Vector search | The CLI lacks `--quantization`. HNSW catch-up can scan previously indexed rows. Half-precision recall is unmeasured for Euclidean and offset dot-product data. |
-| Weighted paths | Unbounded searches with multiple targets and cycle-closing Yen spurs run from one end. If weights differ by more than a factor of about 2²⁸, rounding can hide tied paths. |
-| Graph algorithms | Weighted betweenness requires finite positive weights. Write-back lacks deadline and queue ordering guarantees. The UI lacks algorithm-name completion and Sparkles has no openCypher procedures. |
-| Graphalytics | Coverage is limited to small breadth-first search, weakly connected components and PageRank examples. |
+- Entity search builds lazily in memory per branch without `at` or `inferences` support (splitting on spaces, punctuation, camel case, and digits). Full-text search omits `ThaiAnalyzer`, recognizes a subset of Fuseki language tags, uses jieba for `zh-dict`, scores quads with BM25 rather than BM25F, and commits config builds per write.
+- The CLI lacks `--quantization`, HNSW catch-up can rescan rows, and `f16` recall is unmeasured for Euclidean or offset dot-product metrics. Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties. Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and Graphalytics covers small BFS, WCC, and PageRank only.
 
 ### GeoSPARQL
 
-EPSG lookup uses the `geo-epsg` proj4 table, which covers part of the EPSG
-database. The server CLI lacks `--geo-grids DIR`. Sparkles does not support
-GML solids, 3D constructions, exact curve arithmetic, line unions that split
-at intersections or a [Jena-compatible geometry mode](../COMPARISON.md#geosparql).
+`geo-epsg` covers part of EPSG; server CLI lacks `--geo-grids DIR`. GML solids, 3D constructions, exact curves, intersection-splitting line unions, and [Jena-compatible geometry mode](../COMPARISON.md#geosparql) are unsupported.
 
 ## Roadmap
 
-The [roadmap](../ROADMAP.md) covers search, graph analysis and spatial queries.
-See the designs for [text indexing](../specs/F03-full-text-search/SPEC.md),
-[vector search](../specs/F04-vector-search.md), [path search](../specs/F07-path-search.md)
-and [GeoSPARQL](../specs/G01-geosparql/SPEC.md) for algorithm details.
+The [roadmap](../ROADMAP.md) tracks [text](../specs/F03-full-text-search/SPEC.md), [vector](../specs/F04-vector-search.md), [path](../specs/F07-path-search.md), and [GeoSPARQL](../specs/G01-geosparql/SPEC.md).

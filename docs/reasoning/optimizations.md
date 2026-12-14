@@ -4,232 +4,87 @@ description: How Sparkles reduces the work of OWL 2 RL materialization, QL query
 
 # OWL 2 reasoning architecture and optimizations
 
-Suppose the ontology says `Bicycle ⊑ Vehicle` and the data says `Bicycle(b)`.
-In first-order logic, applying `∀x (Bicycle(x) → Vehicle(x))` to `b` gives
-`Vehicle(b)`. Where should a reasoner do that work?
+Given `Bicycle ⊑ Vehicle` and `Bicycle(b)`, a reasoner can materialize `Vehicle(b)` ahead of time, rewrite vehicle queries to also scan bicycles, or classify `Bicycle ⊑ Vehicle` from axioms alone.
 
-For a query asking for all vehicles, Sparkles can store the consequence in
-advance or expand the query to look for bicycles too. A different task,
-*classification*, asks which subclass relationships follow from the axioms.
-It can establish `Bicycle ⊑ Vehicle` even in a dataset with no bicycles.
-
-| Task | Question | What Sparkles can reuse |
+| Task | Question | Reused artifact |
 |---|---|---|
-| OWL 2 RL materialization | Which facts follow from the rules? | Later queries can read `Vehicle(b)` from the inferred graph while it is fresh. |
-| OWL 2 QL rewriting | Which stored facts would answer this query? | The rewritten query uses existing indexes to find both explicit vehicle types and bicycle types. |
-| EL, Horn and bounded DL classification | Which classes are subclasses, equivalent or necessarily empty? | The resulting hierarchy, or *taxonomy*, answers subclass queries. The classifier can retain intermediate deductions across supported edits. |
+| OWL 2 RL materialization | Which facts follow from rules? | Fresh inferred graph read by later queries |
+| OWL 2 QL rewriting | Which stored facts answer this query? | Rewritten query scanning existing indexes |
+| EL, Horn, and DL classification | Which classes are subclasses, equivalent, or empty? | Taxonomy and retained deductions across edits |
 
-The first five examples rank [measured time savings](#where-execution-time-falls).
-The next four explain [what fits within a fixed budget](#what-fits-within-a-fixed-budget),
-including how Sparkles handles edits and checks completeness.
+The [execution time reductions](#execution-time-reductions) rank five measured speedups; [budget-bounded reasoning and edits](#budget-bounded-reasoning-and-edits) cover query plans, incremental updates, and completeness checks. See [system architecture](../ARCHITECTURE.md#derived-data-search-schema-and-inference), [reasoning](README.md), and [classification](owl-classification.md).
 
-The [system architecture](../ARCHITECTURE.md#derived-data-search-schema-and-inference)
-describes how these results relate to stored RDF. The [reasoning guide](README.md)
-covers query modes and freshness. The [classifier guide](owl-classification.md)
-covers supported axioms, coverage reports and ontology commands.
+## Work selection across engines
 
-## How the engine chooses the work
+Sparkles splits reasoning between `sparkles-reasoner` (RDF rules and query rewriting) and `sparkles-owl` (consequence-based classification) so each workload avoids unnecessary derivation work.
 
-Several proofs can lead to the same conclusion. Consider two more axioms, `Bicycle ⊑ Cycle` and `Cycle ⊑ Vehicle`.
-There are now two proofs that `b` is a vehicle. Either proof suffices to
-derive the fact. If an edit removes the direct subclass axiom, the second
-proof still matters.
+Multiple proofs can derive the same fact (e.g., `Bicycle ⊑ Vehicle` directly or via `Cycle`), so deletions must check alternative proofs. `sparkles-reasoner` computes a rule *closure* (materialization stores derived facts; demand derivation restricts work to the query; QL rewriting folds implications into the query). `sparkles-owl` computes *saturation*: EL and Horn rules add definite consequences immediately, while disjunctions such as `Cycle ⊑ Bicycle ⊔ Tricycle` require case analysis across [classifier tiers](owl-classification.md).
 
-The RDF rule engine in `sparkles-reasoner` can apply rules until no new facts
-follow. This fixed point is the *closure*. Materialization stores the derived
-facts. Demand reasoning starts from a query and restricts the derivation to
-relevant facts. QL rewriting moves the implications into the query itself.
+## Execution time reductions
 
-The classifier in `sparkles-owl` also computes a fixed point, called
-*saturation*. In EL and Horn reasoning, rules can add definite consequences
-as soon as their premises hold. Disjunction introduces a different problem.
-From `Cycle ⊑ Bicycle ⊔ Tricycle` alone, neither subclass choice follows.
-If both alternatives imply `Vehicle`, the classifier can still conclude
-`Cycle ⊑ Vehicle`. The [classifier tiers](owl-classification.md) describe
-how Sparkles handles increasingly expressive axioms.
-
-## Where execution time falls
-
-The largest measured reductions in these examples come from avoiding intermediate
-results. A rule can compute reachability directly, a classifier can keep deductions
-local to a worker, and a property chain can use fewer states.
+Sparkles achieves its largest reasoning speedups by replacing redundant intermediate derivations with direct reachability, worker-local contexts, reduced automata, parallel preparation, and batched link delivery.
 
 ![Time saved in five Sparkles comparisons. RL closure operators saved 92.9%, EL classification changes 90.4%, Horn automata reduction 75.3%, parallel EL processing 56.9% and batched Horn links 46.4%.](../images/owl-reasoning-impact.svg)
 
-Each bar compares two Sparkles builds on one workload and host. The examples
-are ordered by the fraction of elapsed time saved. They measure different stages
-and some changes build on earlier ones, so the percentages cannot be added.
-The linked reports give the other workloads, including cases that got slower.
+Each bar compares two Sparkles builds on one workload and host; percentages measure different stages and are not additive. Linked reports include workloads that slowed down.
 
-### 1. Compute reachability directly in RL
+### 1. Direct reachability in RL
 
-Suppose `partOf` is transitive. A bolt belongs to two assemblies, each of
-which belongs to the same machine. Both paths imply the same pair
-`partOf(bolt, machine)`. In a graph with many overlapping paths, finding
-all the ways to reach a destination can cost much more than recording the
-destination once.
+Overlapping paths through transitive properties such as `partOf` cause semi-naive joins to re-derive the same reachable pair repeatedly. Sparkles condenses mutually reachable nodes into strongly connected components and computes reachability per component once. For `owl:sameAs`, union-find stores equivalence classes in linear space (enumerating ordered pairs remains quadratic).
 
-A standard *semi-naive* evaluator joins newly derived facts with known facts
-at each step. Several joins can still produce the same pair. Sparkles groups
-mutually reachable nodes into strongly connected components. The graph of
-components is acyclic, so the engine can compute reachable destinations for
-a whole component together.
+On [OWL2Bench Q7](../benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench), both plans returned 1,685 rows while peak RSS dropped from 2,323 to 1,226 MiB. For [5-university materialization](../benchmarks/reasoning/RESULTS.md#owl2bench), joins exhausted 14 GiB whereas closure operators derived 52,966,139 triples in under 45 s. LUBM's short paths showed little change.
 
-Equality has a related shortcut. For `owl:sameAs`, union-find stores one
-equivalence class for a group of names. Tracking a group of `n` names takes
-linear space, though listing every implied ordered pair can still take
-quadratic space.
+### 2. Worker-local EL contexts
 
-On [OWL2Bench query 7](../benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench),
-both plans returned 1,685 rows. Peak resident memory fell from 2,323 to
-1,226 MiB. For [full materialization](../benchmarks/reasoning/RESULTS.md#owl2bench)
-with five universities, joins exhausted the 14 GiB allowance. The operators
-derived 52,966,139 triples in under 45 seconds. LUBM has shorter transitive
-paths and showed little change.
+Sparkles groups deductions for one class or expression into a *context* so a worker applies local chains (`Bicycle ⊑ Cycle ⊑ Vehicle ⊑ Artifact`) before queueing cross-context messages. On ORE 1559 ([EL scaling](../specs/F24-owl-classification/SPEC.md#the-owl-2-el-classifier)), local contexts, fewer axiom copies, and parallel taxonomy construction cut classification from 8,099 to 781 ms and peak RSS from 3,593 to 1,773 MiB.
 
-### 2. Keep EL deductions close to their premises
+### 3. Reduced Horn property-chain automata
 
-Suppose `Bicycle ⊑ Cycle`, `Cycle ⊑ Vehicle` and `Vehicle ⊑ Artifact`.
-Once a worker derives `Bicycle ⊑ Vehicle`, it has the premise needed to
-derive `Bicycle ⊑ Artifact`. Sending the first conclusion through a shared
-queue would make a second worker retrieve information already at hand.
+Finite automata track partial property-chain matches such as `hasParent ∘ hasParent ⊑ hasGrandparent`. Sparkles merges equivalent suffix states and prunes superproperty-covered or unreachable transitions. On [ORE 9654](../benchmarks/el-classification/RESULTS.md#reduced-automata-of-the-horn-rules), conclusions dropped from 45.9M to 9.6M and peak RSS from 1,359 to 665 MiB (ORE 14817 was slightly slower on 1 thread despite fewer conclusions).
 
-Sparkles groups deductions about one class or expression in a *context*.
-A worker applies several rules locally before sending consequences to other
-contexts. On ORE 1559, the [EL scaling comparison](../specs/F24-owl-classification/SPEC.md#the-owl-2-el-classifier)
-measured this change together with fewer axiom copies and parallel taxonomy
-construction. Classification fell from 8,099 to 781 ms and peak resident
-memory fell from 3,593 to 1,773 MiB.
+### 4. Parallel EL normalization and buffered delivery
 
-### 3. Reduce the automata for Horn property chains
+Workers normalize separate axiom chunks in parallel, reconcile shared names, and buffer outgoing saturation messages. On ChEBI lite ([8-thread comparison](../specs/F24-owl-classification/SPEC.md#the-owl-2-el-classifier)), saturation fell from 737 to 273 ms while peak RSS rose from 911 to 988 MiB. Normalization falls back to 1 thread if chunks exceed budget.
 
-Suppose `hasParent ∘ hasParent ⊑ hasGrandparent` and every grandparent of
-`a` is a physician. After following one parent link from `a`, the reasoner
-needs to remember that one more parent link will imply `Physician` at the
-destination.
+### 5. Destination-batched Horn links
 
-A finite automaton records how much of a path has matched. If two states
-accept exactly the same remaining paths, a single state suffices for both.
-Sparkles also removes transitions covered by a superproperty and transitions
-that no link can use. Fewer states mean fewer intermediate facts of the form
-“this restriction still has to travel along these paths.”
+Combining `m` incoming and `n` outgoing transitive links yields `m × n` pairs initially and `n` per new link. Sparkles groups cross-context link messages by destination with sorted headers so receivers discard duplicates early. On [ORE 8737](../benchmarks/el-classification/RESULTS.md#link-products-in-runs), 4-thread conclusions dropped from 2.12B to 1.26B with identical taxonomies.
 
-On [ORE 9654](../benchmarks/el-classification/RESULTS.md#reduced-automata-of-the-horn-rules),
-the number of conclusions fell from 45.9 million to 9.6 million. Peak resident
-memory fell from 1,359 to 665 MiB. On ORE 14817 fewer conclusions still took
-slightly longer on one thread.
+## Budget-bounded reasoning and edits
 
-### 4. Parallelize EL preparation and delivery
+Sparkles bounds query expansion, incremental maintenance, and disjunctive fallback so reasoning stays within fixed memory and latency budgets.
 
-The axioms `A ⊑ B ⊓ C` and the pair `A ⊑ B`, `A ⊑ C` have the same
-meaning. Converting varied input forms into a common set of simple rules is
-called *normalization*. Workers can prepare separate chunks of axioms in
-parallel, then reconcile names shared across chunks.
+### Factored OWL 2 QL choices
 
-During saturation, workers also buffer outgoing deductions and deliver
-several together. On ChEBI lite, the [eight-thread comparison](../specs/F24-owl-classification/SPEC.md#the-owl-2-el-classifier)
-reduced saturation from 737 to 273 ms. The chart includes preparation and
-taxonomy construction too. Holding names and messages in memory raised peak
-resident memory from 911 to 988 MiB. Normalization runs on one thread if
-the chunks would exceed the budget.
+Expanding `A(x) ∧ B(y) ∧ C(z)` across 22 subclasses per type naively produces `22³ = 10,648` union branches. The [QL rewriter](../specs/F17-query-time-reasoning.md#owl-2-ql-rewriting) (PerfectRef) factors independent choices into SPARQL `VALUES` lists inside one branch, fitting the 32-branch limit in [rewrite tests](../../crates/sparkles-reasoner/src/qlrewrite/tests.rs) even with reflexive properties, `owl:Thing` left-hand inclusions, or datatype existentials. Rewrites past `budget.maxUnion` fall back to demand reasoning.
 
-### 5. Batch Horn link combinations by destination
+### Incremental RL closure updates
 
-For a transitive property `r`, each incoming link `r(x, y)` can combine
-with each outgoing link `r(y, z)` to imply `r(x, z)`. With `m` incoming and
-`n` outgoing links, there are `m × n` candidate pairs. Once those pairs have
-been processed, one new incoming link adds only `n` combinations.
+Sparkles retains derived facts, reads explicit facts from storage, updates only affected deductions on supported edits, and checks alternative proofs on deletion. On a [13.1M-triple dataset](../benchmarks/reasoning/RESULTS.md#small-incremental-runs), initial materialization took 20.8 s, editing 1,000 triples took 40.5 ms, and reverting took 44.5 ms.
 
-Sparkles applies this idea to links between classifier contexts. It groups
-the resulting messages by destination and sorts the group headers. The
-receiving worker can discard conclusions it already holds. On [ORE 8737](../benchmarks/el-classification/RESULTS.md#link-products-in-runs)
-the four-thread run processed 1.26 billion conclusions instead of 2.12 billion
-and produced the same taxonomy.
+### Incremental EL context reuse
 
-## What fits within a fixed budget
+The classifier tracks inter-context dependencies and clears only affected contexts on supported edits. Across 600 edits and restores in the [EL edit suite](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk), every run reused prior work with a median of 1 cleared context (broad hierarchy edits still cost more).
 
-Some changes affect which questions the engine can answer or how much state it
-retains. A smaller query plan, a cheaper edit and a more complete classification
-have different measures of success.
+### Horn bounds and module fallback for DL
 
-### Keep independent QL choices separate
+Weakening disjunctions gives a lower Horn bound; picking one disjunct gives an upper Horn bound.
 
-Suppose a query asks for triples of individuals satisfying `A(x) ∧ B(y) ∧ C(z)`.
-Each type can match any of 22 named classes after accounting for subclasses.
-Writing a separate query branch for every combination takes `22³ = 10,648` branches.
-The same condition can be written as three membership tests, one per
-variable, each with a list of 22 allowed classes.
-
-The [QL rewriter](../specs/F17-query-time-reasoning.md#owl-2-ql-rewriting)
-uses the PerfectRef algorithm to find alternative patterns that imply the
-query. When the choices are independent, SPARQL `VALUES` tables hold the
-lists inside one branch. This fits the 32-branch limit in the
-[rewrite tests](../../crates/sparkles-reasoner/src/qlrewrite/tests.rs).
-The database may still find many matching combinations at execution time.
-
-The rewriter can still factor independent choices when the ontology contains
-reflexive properties, inclusions with `owl:Thing` on the left or datatype
-existentials. If the rewrite exceeds `budget.maxUnion`, the engine falls
-back to demand reasoning for that pattern.
-
-### Update an RL closure after an edit
-
-Removing `Bicycle ⊑ Vehicle` leaves the proof through `Cycle` intact.
-Deleting every fact that used the removed axiom would lose valid answers.
-Recomputing the entire closure would repeat work on unrelated facts.
-
-Sparkles keeps derived facts and reads explicit facts from the store. For
-supported edits it updates affected deductions and checks for other proofs
-on deletion. On a [13.1-million-triple dataset](../benchmarks/reasoning/RESULTS.md#small-incremental-runs),
-initial materialization took 20.8 s. Changing 1,000 triples took 40.5 ms and
-undoing the change took 44.5 ms.
-
-### Reuse class deductions across edits
-
-An edit to the definition of `Vehicle` can affect deductions about
-`Bicycle` through the subclass chain. A class with no dependency on that
-definition can keep its deductions. The classifier tracks these dependencies
-between contexts and clears affected contexts for supported edits.
-
-In the [EL edit suite](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk),
-all 600 edits and restores reused previous work. The median edit cleared one
-context. Edits affecting a large part of the hierarchy can cost much more.
-
-### Reserve exact DL reasoning for unresolved questions
-
-Consider again `Cycle ⊑ Bicycle ⊔ Tricycle`. Requiring every cycle to be
-a bicycle gives a stronger theory. Dropping the disjunction gives a weaker
-one. A consequence proved in the weaker theory holds in the original.
-A consequence absent even from the stronger theory cannot follow from the
-original.
-If the stronger theory proves it and the weaker one does not, the original
-question remains open.
-
-Sparkles constructs Horn approximations that bound the set of consequences.
-For a candidate subclass relation, the two bounds give three cases.
-
-| Result | What follows | Next step |
+| Bound outcome | Implication | Action |
 |---|---|---|
-| The lower bound proves it. | The relation holds in every model of the original ontology. | Keep the relation. |
-| The upper bound rules it out. | A model of the stronger theory is also a counterexample for the original. | Remove the candidate. |
-| The bounds disagree. | The approximations leave the relation undecided. | Where possible, check a smaller set of axioms that preserves the answer to this question. |
+| Lower bound proves relation | Holds in every model | Keep relation |
+| Upper bound rules it out | Counterexample exists | Drop candidate |
+| Bounds disagree | Undecided | Check preserving axiom *module* |
 
-Such a set of axioms is called a *module*. If the remaining checks exceed a
-limit, Sparkles reports incomplete coverage. The [module comparisons](../benchmarks/el-classification/RESULTS.md#split-upper-bounds-and-the-sriqd-module-tableau)
-check consistency, the class hierarchy and individual types separately.
-The [ORE DL sweeps](../benchmarks/el-classification/RESULTS.md#classification-coverage)
-report coverage by build. Check `complete` before comparing taxonomies.
-A successful process exit alone gives no guarantee of a complete taxonomy.
+If module checks exceed limits, Sparkles reports incomplete coverage ([module comparisons](../benchmarks/el-classification/RESULTS.md#split-upper-bounds-and-the-sriqd-module-tableau), [ORE DL sweeps](../benchmarks/el-classification/RESULTS.md#classification-coverage)). Always verify `complete` rather than relying on process exit code.
 
 ## Comparisons with other reasoners
 
-These results measure the combined implementation on specific inputs. Each
-comparison uses its own timing boundary. The reports link to the inputs,
-revisions, thread counts and answer checks.
+Sparkles benchmarks each engine against established reasoners under documented timing boundaries and answer checks.
 
 | Workload | Measured result | Scope |
 |---|---|---|
-| [Horn classification with individuals](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) | One-thread geometric means were 9.61 ms for Sparkles, 119.5 ms for Konclude and 390.6 ms for HermiT. | All three completed these 44 files. Konclude's time includes writing the hierarchy. Three further files lacked a completed HermiT result. |
-| [EL classification](../benchmarks/el-classification/RESULTS.md#against-elk) | On eight threads, Gene Ontology took 77 ms with Sparkles and 579 ms with ELK. ChEBI lite took 393 and 2,591 ms. | Both timers exclude parsing. The taxonomies agreed. [Incremental edits](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk) favor ELK on some large removals. |
-| [RL materialization](../benchmarks/reasoning/RESULTS.md#against-nemo) | LUBM with 100 universities took 32.8 s with Sparkles on one thread. Nemo took 304.3 s overall and 202.4 s for reasoning. | The derived graphs matched. Sparkles started from a loaded store and wrote the graph. Nemo read encoded triples and wrote its output. |
-| [Ontology release workflows](../benchmarks/el-classification/RESULTS.md#robot-workflows) | On Gene Ontology, Sparkles completed `reason` in 3.45 s and ROBOT took 14.04 s. | Both commands wrote equivalent ontologies. The comparison includes reading and writing the files. |
+| [Horn with individuals](../benchmarks/el-classification/RESULTS.md#the-horn-rules-with-individuals-against-konclude) | 1-thread geomean: Sparkles 9.61 ms, Konclude 119.5 ms, HermiT 390.6 ms | 44 ORE files completed by all three (Konclude includes hierarchy write; 3 more lacked HermiT) |
+| [EL classification](../benchmarks/el-classification/RESULTS.md#against-elk) | 8 threads: GO 77 vs 579 ms; ChEBI lite 393 vs 2,591 ms (ELK) | Excludes parsing; identical taxonomies; [large removals](../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk) favor ELK |
+| [RL materialization](../benchmarks/reasoning/RESULTS.md#against-nemo) | LUBM(100), 1 thread: Sparkles 32.8 s vs Nemo 304.3 s total (202.4 s reasoning) | Identical derived graphs; Sparkles reads loaded store, Nemo reads encoded triples |
+| [ROBOT release workflow](../benchmarks/el-classification/RESULTS.md#robot-workflows) | GO `reason`: Sparkles 3.45 s vs ROBOT 14.04 s | Equivalent output ontologies including file I/O |
