@@ -600,8 +600,9 @@ public class DatasetGraphSparkles internal constructor(
                     do {
                         checkOpen()
                         val batch = ffi { cursor.nextChunk(65536u, operation.native) }
-                        output.write(batch.batch)
+                        // The stream can consume a prefix before throwing.
                         if (batch.batch.isNotEmpty()) written = true
+                        output.write(batch.batch)
                         ffi { operation.native.check() }
                     } while (!batch.done)
                 } catch (e: QueryCancelledException) {

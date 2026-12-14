@@ -72,6 +72,24 @@ def test_stream_stop_after_first_write(deadline):
     assert sink.getvalue() == b"{"
 
 
+def test_stream_cancels_and_raises_during_first_write():
+    ds = Dataset()
+    ds.load("<urn:s> <urn:p> 1 .", "ttl")
+    token = CancelToken()
+
+    class Sink(io.BytesIO):
+        def write(self, data):
+            super().write(data[:1])
+            token.cancel()
+            raise OSError("first write failed")
+
+    sink = Sink()
+    with pytest.raises(CancelledError, match="partial output") as caught:
+        ds.dump(sink, "rj", cancel=token)
+    assert caught.value.code == "cancelled"
+    assert sink.getvalue() == b"{"
+
+
 def test_rdf_json_stream_groups_and_bounds():
     ds = Dataset(union_default_graph=True)
     ds.load("""

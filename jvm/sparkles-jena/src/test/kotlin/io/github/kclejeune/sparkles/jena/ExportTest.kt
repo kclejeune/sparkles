@@ -50,6 +50,24 @@ class ExportTest {
     }
 
     @Test
+    fun cancellationDuringFirstWriteWarnsAboutPartialOutput() {
+        SparklesDatasets.memory().use { ds ->
+            ds.load("<urn:s> <urn:p> 1 .".byteInputStream(), Lang.TURTLE)
+            val cancelled = QueryCancelledException()
+            val sink = object : ByteArrayOutputStream() {
+                override fun write(bytes: ByteArray) {
+                    super.write(bytes, 0, 1)
+                    throw cancelled
+                }
+            }
+            val error = assertThrows(QueryCancelledException::class.java) { ds.dump(sink, Lang.NQUADS) }
+            assertEquals(1, sink.size())
+            assertTrue(error.message.orEmpty().contains("partial output"))
+            assertSame(cancelled, error.cause)
+        }
+    }
+
+    @Test
     fun rdfJsonGroupsObjectsWithinSelectedGraph(@TempDir dir: Path) {
         SparklesDatasets.memory().use { ds ->
             ds.load("<urn:g> { <urn:a> <urn:p> 1, 2 ; <urn:q> 3 . } <urn:b> <urn:p> 4 .".byteInputStream(), Lang.TRIG)

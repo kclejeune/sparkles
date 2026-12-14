@@ -2,7 +2,7 @@
 
 from typing import Any, Literal, TypedDict
 
-_Profile = Literal["auto", "rdfs", "rdfs-simple", "owl-rl", "owl-ql", "rules"]
+_Profile = Literal["auto"] | Literal["rdfs", "rdfs-simple", "owl-rl", "owl-ql", "rules"]
 
 
 class InferenceBudget(TypedDict, total=False):

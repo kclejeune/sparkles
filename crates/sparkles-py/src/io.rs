@@ -1041,6 +1041,8 @@ impl Write for PyFileWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // A short write retries within write_all, before the next encoder poll.
         (self.check)().map_err(std::io::Error::other)?;
+        // A caller can consume a prefix and raise before returning a count.
+        self.written |= !buf.is_empty();
         Python::attach(|py| {
             let n = self
                 .stream
@@ -1051,7 +1053,6 @@ impl Write for PyFileWriter<'_> {
             if n > buf.len() {
                 return Err(std::io::Error::other("invalid stream write count"));
             }
-            self.written |= n != 0;
             Ok(n)
         })
     }
