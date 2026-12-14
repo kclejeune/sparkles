@@ -54,14 +54,50 @@ pub(crate) struct Args {
     outbound: crate::outbound::OutboundArgs,
 }
 
-// The algebra expands MOVE and COPY and erases identity transfers. Count
-// separators in the validated source instead. Property lists and GROUP_CONCAT
-// separators are inside braces. IRI references, literals and comments can
-// contain braces or semicolons of their own.
-fn single_statement(text: &str) -> Option<&str> {
+// Every braced operation lowers to one algebra operation and ends at a '}'.
+// The only operations that can disappear after it are identity transfers.
+// These have no braces, so any later '}' must be in a comment.
+fn braced_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
-    let mut depth = 0usize;
+    let mut lo = start;
+    let mut hi = bytes.len();
+    let mut end = None;
+    // A prefix just before the closing brace still needs that brace. A
+    // prefix ending inside a trailing comment already parses. Bisect so a
+    // comment full of braces cannot force a parse per brace.
+    while lo < hi {
+        // Normally the last brace is the end. Only bisect on a trailing comment.
+        let mid = if hi == bytes.len() {
+            hi
+        } else {
+            lo + (hi - lo).div_ceil(2)
+        };
+        if let Some(offset) = bytes[lo..mid].iter().rposition(|&c| c == b'}') {
+            let i = lo + offset;
+            let prefix = &text[..i];
+            if prefix.rsplit(['\r', '\n']).next()?.contains('#')
+                && sparkles::sparql::update::parse_update(prefix, &QueryOptions::default()).is_ok()
+            {
+                hi = i;
+                continue;
+            }
+            end = Some(i + 1);
+        }
+        lo = mid;
+    }
+    end
+}
+
+// MOVE and COPY expand and identity transfers disappear in the algebra.
+// Scan only the prologue and graph commands of an already valid update.
+// Leave everything inside templates, data and WHERE groups to the parser.
+fn single_statement(text: &str, operations: usize) -> Option<&str> {
+    if !text.contains(';') {
+        return Some(text);
+    }
+    let bytes = text.as_bytes();
     let mut i = 0;
+    let mut complete = false;
     while let Some(&b) = bytes.get(i) {
         match b {
             b'#' => {
@@ -70,57 +106,32 @@ fn single_statement(text: &str) -> Option<&str> {
                 }
                 continue;
             }
-            b'\\' => i += 1,
-            b'\'' | b'"' => {
-                let width = if bytes[i..].starts_with(&[b; 3]) {
-                    3
-                } else {
-                    1
-                };
-                let delimiter = &bytes[i..i + width];
-                i += width;
-                while !bytes.get(i..)?.starts_with(delimiter) {
-                    i += if *bytes.get(i)? == b'\\' { 2 } else { 1 };
-                }
-                i += width;
-                continue;
-            }
-            b'<' => {
-                // A comparison operator has no matching IRIREF terminator.
-                for (j, &c) in bytes.iter().enumerate().skip(i + 1) {
-                    if c == b'>' {
-                        i = j;
-                        break;
-                    }
-                    // Match spargebra's IRIREF_token. Only UCHAR escapes
-                    // belong to an IRI. A string to the right of a comparison
-                    // can contain other escapes followed by '>' and '#'.
-                    if c == b'\\' {
-                        let digits = match bytes.get(j + 1) {
-                            Some(b'u') => 4,
-                            Some(b'U') => 8,
-                            _ => break,
-                        };
-                        if !bytes
-                            .get(j + 2..j + 2 + digits)
-                            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-                        {
-                            break;
-                        }
-                    }
-                    if c <= b' ' || b"<>\"{}|^\x60".contains(&c) {
-                        break;
-                    }
-                }
-            }
-            b'{' => depth += 1,
-            b'}' => depth = depth.checked_sub(1)?,
-            b';' if depth == 0 => {
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            b';' => {
                 let trailing = text[i + 1..].split(['\n', '\r']).all(|line| {
                     let line = line.trim_start();
                     line.is_empty() || line.starts_with('#')
                 });
                 return trailing.then_some(&text[..i]);
+            }
+            _ if complete => return None,
+            b'\\' => i += 1,
+            // VERSION takes a short string.
+            b'\'' | b'"' => {
+                i += 1;
+                while *bytes.get(i)? != b {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            // Comparisons and triple terms only occur inside groups.
+            b'<' => i += text[i..].find('>')?,
+            b'{' => {
+                if operations != 1 {
+                    return None;
+                }
+                i = braced_end(text, i)?;
+                complete = true;
+                continue;
             }
             _ => {}
         }
@@ -143,7 +154,7 @@ fn batch(statements: &[String]) -> Result<String> {
         }
         let statement = statement.trim();
         let parsed = sparkles::sparql::update::parse_update(statement, &QueryOptions::default())?;
-        let statement = single_statement(statement).ok_or_else(|| {
+        let statement = single_statement(statement, parsed.operations.len()).ok_or_else(|| {
             anyhow::anyhow!(
                 "--statement {} must contain exactly one operation",
                 index + 1
@@ -451,6 +462,34 @@ mod tests {
             r"ADD <urn:\u0061#b> TO <urn:a#b>; CLEAR ALL",
         ] {
             assert!(batch(&[bad.into()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn batch_counts_statements_around_triple_terms_and_reifiers() {
+        for operation in [
+            "INSERT DATA { <urn:s> <urn:p> <<(#> {\n<urn:a> <urn:b> <urn:c> )>> }",
+            "INSERT {} WHERE { <urn:s> <urn:p> <<#> {\n<urn:a> <urn:b> <urn:c> >> }",
+            "INSERT {} WHERE { FILTER(?x<<urn:a#b>) }",
+        ] {
+            assert_eq!(batch(&[operation.into()]).unwrap(), operation);
+            let terminated = format!("{operation} # }}\r\n; # }}; CLEAR ALL");
+            assert_eq!(
+                batch(&[terminated]).unwrap(),
+                format!("{operation} # }}\r\n")
+            );
+            for extra in [
+                "CLEAR ALL",
+                "ADD DEFAULT TO DEFAULT # }",
+                "COPY # }\nDEFAULT TO DEFAULT",
+            ] {
+                let multiple = format!("{operation}; {extra}");
+                let error = batch(std::slice::from_ref(&multiple)).unwrap_err();
+                assert!(
+                    error.to_string().contains("exactly one operation"),
+                    "{multiple}: {error}"
+                );
+            }
         }
     }
 
