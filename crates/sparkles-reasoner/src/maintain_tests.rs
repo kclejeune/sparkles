@@ -182,6 +182,105 @@ fn corrupt_saved_files_are_refused() {
 }
 
 #[test]
+fn rollback_refusal_preserves_the_admitted_cache_and_returns_work_credit() {
+    use sparkles_core::sparql::pool::QueryPool;
+
+    let store = delta_store();
+    let literal = "x".repeat(256 << 10);
+    run(
+        &store,
+        &format!(r#"INSERT DATA {{ <urn:s> <urn:p> "{literal}" }}"#),
+    );
+    let profile = crate::Profile::Rules("[g: (?x <urn:p> ?v) -> (?v <urn:mark> <urn:yes>)]".into());
+    let extras = crate::Extras::default();
+    let pool = QueryPool::with_retained_capacity(8 << 20, 2 << 20).unwrap();
+    let cache = Cache::default().with_retained_parent(Some(pool.retained_parent()));
+    let since = crate::materialize_incremental(
+        &store,
+        &profile,
+        &extras,
+        crate::Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &crate::ReasonOptions::default(),
+    )
+    .unwrap()
+    .receipt
+    .unwrap()
+    .commit
+    .seq;
+    let epoch = cache.epoch().unwrap();
+    let retained = pool.domain_stats().retained_reserved;
+    assert!(retained > 0);
+    let limit = {
+        let slot = cache.kept.lock();
+        let k = slot.kept.as_ref().unwrap();
+        assert_eq!(k.generalized.len(), 1);
+        k.closure.heap_bytes() + set_bytes(&k.generalized)
+    };
+    let snap = store.snapshot();
+    let inputs = [GraphRef::Default];
+    let ids = input_ids(&snap, None, &inputs);
+    // With no space beyond the admitted entry, refuse the working copy.
+    // With room to copy it, exhaust all remaining credit before rollback.
+    // Neither path should allocate a lexical copy of the stored literal.
+    for room in [0, 0, 1 << 20, 1 << 20] {
+        let work = Budget::with_parent(Some(limit + room), Some(pool.work_parent()));
+        let raw = Staging::new(&work, None).finish(RawChangeData::Ids {
+            changes: Changes::default(),
+            generation_uid: Some(snap.generation.uid),
+            source: crate::contract::DeltaSource::SnapshotDeltas,
+        });
+        let (result, _, largest) = crate::alloc_probe::peak_and_largest_of(|| {
+            previous(
+                &store,
+                &snap,
+                since,
+                crate::rules_digest(&profile, &extras),
+                &inputs,
+                &ids,
+                Some(&cache),
+                Ok(raw),
+                &work,
+                None,
+                true,
+                &crate::ReasonOptions::default(),
+            )
+        });
+        assert!(largest < literal.len(), "copied a {largest}-byte key");
+        if room == 0 {
+            let Err(err) = result else {
+                panic!("unadmitted rollback state")
+            };
+            assert!(BudgetFailure::from_anyhow(&err).is_some(), "{err:#}");
+            assert_eq!(work.peak(), limit);
+        } else {
+            let mut prev = result.unwrap();
+            assert!(work.used() > limit);
+            let receipt = prev.prior_receipt.take().unwrap();
+            let fill = Held::try_new_exact(&work, work.available()).unwrap();
+            let (_, _, largest) = crate::alloc_probe::peak_and_largest_of(|| {
+                restore_prior(Some(&cache), receipt);
+            });
+            assert!(
+                largest < literal.len(),
+                "decoded a {largest}-byte key on rollback"
+            );
+            drop((prev, fill));
+        }
+        assert!(work.peak() <= limit + room);
+        assert_eq!(work.used(), 0);
+        drop(work);
+        assert_eq!(pool.granted(), 0);
+        assert_eq!(pool.domain_stats().retained_reserved, retained);
+        assert_eq!(cache.epoch().as_ref(), Some(&epoch));
+    }
+    cache.clear();
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+}
+
+#[test]
 fn r4_p2_rollback_respects_slot_generation_and_preserves_contended_retained_credit() {
     use sparkles_core::sparql::pool::QueryPool;
     use sparkles_core::store::StoreOptions;
@@ -248,6 +347,7 @@ fn r4_p2_rollback_respects_slot_generation_and_preserves_contended_retained_cred
         &work_budget,
         None,
         true,
+        &opts,
     );
     assert!(err_res.is_err());
     assert_eq!(
@@ -332,6 +432,7 @@ fn r4_p2_rollback_respects_slot_generation_and_preserves_contended_retained_cred
         &work_budget,
         None,
         true,
+        &opts,
     )
     .unwrap();
     let receipt_c1 = prev.prior_receipt.take().expect("prior receipt");

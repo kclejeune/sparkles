@@ -3552,6 +3552,9 @@ fn materialize_admitted(
             }
         }
     }
+    // Return the detached entry to its retained budget before a full
+    // fallback starts with a fresh work budget.
+    drop(cache_guard);
     let d = derive(
         exec,
         snap.clone(),
@@ -3633,22 +3636,8 @@ fn materialize_admitted(
         }
     };
     let mut finished = finish(
-        exec,
-        store,
-        txn,
-        &snap,
-        profile,
-        extras,
-        digest,
-        &resolved,
-        inc,
-        opts,
-        controls,
-        t0,
-        done,
-        laps,
-        Some(&mut cache_guard),
-        prepare,
+        exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0, done,
+        laps, None, prepare,
     )?;
     route_meta.apply(&mut finished.report);
     Ok(contract::MaterializeOutcome {
@@ -4215,7 +4204,7 @@ struct Done {
     /// budget guard for `generalized`
     generalized_held: Option<Held>,
     /// the saved generalized facts the run started from, and its changes to them
-    generalized_saved: Option<(maintain::SavedMeta, maintain::GeneralizedChanges)>,
+    generalized_saved: Option<(Arc<maintain::SavedMeta>, maintain::GeneralizedChanges)>,
     written: Written,
     rules: usize,
     iterations: usize,
@@ -4734,7 +4723,9 @@ fn finish(
             &graphs,
             state.terms(),
             &done.generalized,
-            done.generalized_saved.as_ref().map(|(m, c)| (m, c)),
+            done.generalized_saved
+                .as_ref()
+                .map(|(m, c)| (m.as_ref(), c)),
         )
         .unwrap_or_else(|e| {
             tracing::warn!("saving the closure state for incremental runs: {e:#}");
@@ -5623,6 +5614,7 @@ fn update_closure(
             &budget,
             wanted,
             preserve_cache,
+            opts,
         )
     })?;
     *prior_receipt_out = prev.prior_receipt.take();
@@ -5643,11 +5635,8 @@ fn update_closure(
     };
     let mut warnings = WorkingWarnings::new(&budget);
     let compiled = RunRules::new(&rules, &closure.terms, &mut warnings)?;
-    // a closure read back from the dataset or restored from RDF triples after an abort
-    // lacks internal relation facts, which the update rebuilds first (item 839's plan, §12.2)
-    let rebuild = (prev.source != "memory" || prev.needs_relation_rebuild)
-        .then(|| compiled.part())
-        .flatten();
+    // Only the persistent representation omits internal relation facts.
+    let rebuild = (prev.source != "memory").then(|| compiled.part()).flatten();
     let limits = engine::Limits {
         max_iterations: opts.max_iterations,
         max_inferred: opts.max_inferred,

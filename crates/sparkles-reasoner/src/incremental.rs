@@ -361,6 +361,64 @@ impl Closure {
         })
     }
 
+    /// Copy the live rows of a detached closure for an update that can
+    /// roll back. Share the base only until set_inputs installs the new
+    /// snapshot. The prior entry retains its own lookup cache.
+    pub(crate) fn try_copy_for_update(
+        &mut self,
+        budget: &Arc<Budget>,
+        opts: &crate::ReasonOptions,
+    ) -> anyhow::Result<Self> {
+        crate::check_run_controls(opts)?;
+        let terms = self.terms.try_copy_for_update(budget, opts)?;
+        let mut graph = self.graph.try_like(self.graph.live(), budget, true)?;
+        let mut stopped = None;
+        let rows = (self.graph.offset()..self.graph.len()).take_while(|r| {
+            if r.is_multiple_of(32) {
+                stopped = crate::check_run_controls(opts).err();
+            }
+            stopped.is_none()
+        });
+        graph.try_add_batch(
+            rows.filter(|&r| self.graph.alive(r))
+                .map(|r| self.graph.triple(r)),
+        )?;
+        if let Some(err) = stopped {
+            return Err(err);
+        }
+        let mut next = graph.offset();
+        for r in self.graph.offset()..self.graph.len() {
+            if r.is_multiple_of(32) {
+                crate::check_run_controls(opts)?;
+            }
+            if self.graph.alive(r) {
+                if self.flagged(r) {
+                    graph.set_flag_with(next, true, true)?;
+                }
+                next += 1;
+            }
+        }
+        let flags_held = Held::try_new_exact(budget, self.own_bytes())?;
+        let defaults = if let Some(old) = &self.defaults {
+            let mut of = FxHashMap::with_capacity_and_hasher(old.phys_cap(), Default::default());
+            for (i, (&f, &g)) in old.of.iter().enumerate() {
+                if i.is_multiple_of(32) {
+                    crate::check_run_controls(opts)?;
+                }
+                of.insert(f, g);
+            }
+            Some(Defaults::new(old.pred, of))
+        } else {
+            None
+        };
+        Ok(Self {
+            graph,
+            terms,
+            defaults,
+            flags_held,
+        })
+    }
+
     /// The heap of the closure: its derived tier, its local terms, the flags, the default
     /// geometries and the remembered lookups. The base tier is the store's.
     pub fn heap_bytes(&self) -> usize {
@@ -594,6 +652,7 @@ impl Closure {
     }
 
     /// Replace local ids by store ids (`moved`) in every live row.
+    #[cfg(test)]
     pub fn remap(&mut self, moved: &FxHashMap<u64, u64>) -> Result<(), BudgetFailure> {
         self.remap_with(moved, false)
     }

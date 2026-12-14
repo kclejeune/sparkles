@@ -669,11 +669,7 @@ pub(crate) struct Kept {
     witnesses: Option<Witnesses>,
     generalized: FxHashSet<Triple>,
     /// the generalized facts as saved with the dataset for `commit`
-    saved: Option<SavedMeta>,
-    /// `true` when this entry was reconstructed from RDF triples after an abort and
-    /// therefore lacks internal relation facts; the next incremental pass must rebuild
-    /// relation facts from the program's relation part before deletion.
-    needs_relation_rebuild: bool,
+    saved: Option<Arc<SavedMeta>>,
     /// retained charge for `generalized`, declared after it so payload drops first
     generalized_held: Held,
 }
@@ -740,126 +736,12 @@ impl Kept {
     }
 }
 
-/// Receipt allowing [`Cache`] restoration on a pre-commit abort or strict refusal after
-/// a kept closure was taken out for in-place update.
-pub(crate) struct PriorCacheReceipt {
-    dataset_id: uuid::Uuid,
-    branch_id: uuid::Uuid,
-    commit: u64,
-    digest: u64,
-    inputs: Vec<GraphRef>,
-    snap: Arc<Snapshot>,
-    generalized_keys: Vec<[Vec<u8>; 3]>,
-    witnesses: Option<Witnesses>,
-    saved: Option<SavedMeta>,
-    /// Slot generation observed when the prior entry was detached from `Cache`.
-    slot_generation: u64,
-    /// Already-reserved retained credit held on the prior entry's retained budget so
-    /// rollback succeeds even when a shared retained parent is contended.
-    retained_credit: Option<Held>,
-}
+/// The original entry stays admitted beside the working copy until commit.
+/// Rollback returns its exact dictionary, rows and witnesses without a scan.
+pub(crate) struct PriorCacheReceipt(Box<TakenKept>);
 
-/// Restore a prior in-memory cache entry at `receipt.snap` after an aborted update or
-/// pre-commit verification failure so a subsequent strict retry stays usable, preserving
-/// witnesses, marking internal relation facts for rebuild, leaving `closure.defaults`
-/// as `None` so `default_geometry_changes` reconstructs both synthetic GeoSPARQL defaults
-/// and their explicit flags on the next incremental run, reusing the reserved retained
-/// credit, and respecting `receipt.slot_generation`.
-pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceipt) {
-    let Some(cache) = cache else {
-        return;
-    };
-    if !cache.slot_matches_empty(receipt.slot_generation) {
-        return;
-    }
-    let unlimited = Budget::unlimited();
-    let Ok(terms) = Terms::new_in(receipt.snap.clone(), &unlimited) else {
-        return;
-    };
-    let mut generalized = FxHashSet::default();
-    for k in &receipt.generalized_keys {
-        let Ok(s) = terms.try_id_for_key(&k[0]) else {
-            return;
-        };
-        let Ok(p) = terms.try_id_for_key(&k[1]) else {
-            return;
-        };
-        let Ok(o) = terms.try_id_for_key(&k[2]) else {
-            return;
-        };
-        generalized.insert([s, p, o]);
-    }
-    let ids = input_ids(&receipt.snap, None, &receipt.inputs);
-    let Ok(mut closure) = reconstruct(
-        &receipt.snap,
-        terms,
-        &Changes::default(),
-        &generalized,
-        &ids,
-        &unlimited,
-    ) else {
-        return;
-    };
-    if closure.settle().is_err() {
-        return;
-    }
-    let _ = closure.graph.ensure_index(true, true);
-    let _ = closure.graph.ensure_index(false, true);
-    let (kept_budget, mut prepared) = match receipt.retained_credit.take() {
-        Some(credit) => (credit.budget().clone(), credit),
-        None => {
-            let b = Budget::retained(None, cache.retained_parent());
-            let h = Held::new(&b);
-            (b, h)
-        }
-    };
-    let Ok(closure_plan) = closure.plan_budget_transfer(&kept_budget) else {
-        return;
-    };
-    let witness_plan = match &receipt.witnesses {
-        Some(w) => match w.plan_budget_transfer(&kept_budget) {
-            Ok(plan) => plan,
-            Err(_) => return,
-        },
-        None => None,
-    };
-    let gen_bytes = set_bytes(&generalized);
-    let Some(total) = closure_plan
-        .total
-        .checked_add(witness_plan.unwrap_or(0))
-        .and_then(|n| n.checked_add(gen_bytes))
-    else {
-        return;
-    };
-    if total > prepared.bytes() {
-        let Ok(extra) = Held::try_new_exact(&kept_budget, total - prepared.bytes()) else {
-            return;
-        };
-        prepared.absorb(extra);
-    }
-    closure.apply_budget_transfer(closure_plan, &kept_budget, &mut prepared);
-    if let Some(w) = receipt.witnesses.as_mut() {
-        w.apply_budget_transfer(witness_plan, &mut prepared);
-    }
-    let generalized_held = prepared.split(gen_bytes);
-    drop(prepared);
-    let _ = cache.restore_at_generation(
-        Kept {
-            dataset_id: receipt.dataset_id,
-            branch_id: receipt.branch_id,
-            commit: receipt.commit,
-            digest: receipt.digest,
-            inputs: receipt.inputs,
-            snap: receipt.snap,
-            closure,
-            witnesses: receipt.witnesses,
-            generalized,
-            saved: receipt.saved,
-            needs_relation_rebuild: true,
-            generalized_held,
-        },
-        receipt.slot_generation,
-    );
+pub(crate) fn restore_prior(cache: Option<&Cache>, receipt: PriorCacheReceipt) {
+    return_unmutated(cache, *receipt.0);
 }
 
 /// Park an unmutated [`TakenKept`] back into `cache` after migrating its budget charges
@@ -916,13 +798,11 @@ pub(crate) struct Previous {
     /// `memory` or `store`
     pub source: &'static str,
     /// the generalized facts as the dataset keeps them, when read from it
-    pub saved: Option<SavedMeta>,
+    pub saved: Option<Arc<SavedMeta>>,
     /// the charge of the changes and the generalized facts
     pub held: Held,
     /// rollback receipt when the closure was taken from an in-memory [`Cache`]
     pub prior_receipt: Option<PriorCacheReceipt>,
-    /// `true` when internal relation facts must be rebuilt before deletion
-    pub needs_relation_rebuild: bool,
 }
 
 /// Find the closure of the materialization at commit `since`, and the changes from
@@ -1123,6 +1003,7 @@ pub(crate) fn previous(
     budget: &Arc<Budget>,
     witnesses: Option<usize>,
     preserve_cache_on_mismatch: bool,
+    opts: &crate::ReasonOptions,
 ) -> anyhow::Result<Previous> {
     let dataset_id = store.dataset_id();
     let branch_id = store.branch_id();
@@ -1145,128 +1026,66 @@ pub(crate) fn previous(
         Taken::RulesChanged => return Err(rules_changed().into()),
         Taken::InputsChanged => return Err(inputs_changed().into()),
         Taken::Refused(e) => return Err(e),
-        Taken::Kept(k) => Some(*k),
+        Taken::Kept(k) => Some(k),
     };
     if let Some(taken) = kept {
         let raw = match raw {
             Ok(r) => r,
             Err(reason) => {
                 if preserve_cache_on_mismatch {
-                    return_unmutated(cache, taken);
+                    return_unmutated(cache, *taken);
                 }
                 return Err(
                     Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }).into(),
                 );
             }
         };
-        let cloned_witnesses = if preserve_cache_on_mismatch && taken.excluded_witnesses.is_none() {
-            match taken.kept.witnesses.as_ref() {
-                Some(w) => match w.try_clone_with_budget(budget) {
-                    Ok(copy) => Some(copy),
-                    Err(e) => {
-                        return_unmutated(cache, taken);
-                        return Err(e.into());
+        // The working copy drops before this guard on every error, including
+        // any temporary reference it holds to the original base tier.
+        let mut guard = crate::CacheRestoreGuard::new(cache);
+        let (mut closure, mut witnesses, mut generalized, mut held, saved) =
+            if preserve_cache_on_mismatch {
+                let k = &mut guard.receipt.insert(PriorCacheReceipt(taken)).0.kept;
+                let closure = k.closure.try_copy_for_update(budget, opts)?;
+                let held = Held::try_new_exact(
+                    budget,
+                    table_bytes(table_capacity(k.generalized.len()), size_of::<Triple>()),
+                )?;
+                let mut generalized =
+                    FxHashSet::with_capacity_and_hasher(k.generalized.len(), Default::default());
+                for (i, &t) in k.generalized.iter().enumerate() {
+                    if i.is_multiple_of(32) {
+                        crate::check_run_controls(opts)?;
                     }
-                },
-                None => None,
-            }
-        } else {
-            None
-        };
-        let TakenKept {
-            kept: k,
-            slot_generation,
-            retained_credit,
-            excluded_witnesses,
-        } = taken;
-        let Kept {
-            dataset_id: kept_ds,
-            branch_id: kept_branch,
-            commit: kept_commit,
-            digest: kept_digest,
-            inputs: kept_inputs,
-            snap: kept_snap,
-            mut closure,
-            mut witnesses,
-            mut generalized,
-            saved,
-            needs_relation_rebuild,
-            generalized_held,
-        } = k;
-        let mut held = generalized_held;
-        let prior_receipt = preserve_cache_on_mismatch.then(|| {
-            let generalized_keys: Vec<[Vec<u8>; 3]> = generalized
-                .iter()
-                .filter_map(|t| {
-                    Some([
-                        closure.terms.key_of(t[0])?,
-                        closure.terms.key_of(t[1])?,
-                        closure.terms.key_of(t[2])?,
-                    ])
-                })
-                .collect();
-            PriorCacheReceipt {
-                dataset_id: kept_ds,
-                branch_id: kept_branch,
-                commit: kept_commit,
-                digest: kept_digest,
-                inputs: kept_inputs,
-                snap: kept_snap,
-                generalized_keys,
-                witnesses: excluded_witnesses.or(cloned_witnesses),
-                saved: saved.clone(),
-                slot_generation,
-                retained_credit,
-            }
-        });
-        let moved = match closure.terms.rebase(snap.clone()) {
-            Ok(m) => m,
-            Err(e) => {
-                if let Some(r) = prior_receipt {
-                    restore_prior(cache, r);
+                    generalized.insert(t);
                 }
-                return Err(e.into());
-            }
-        };
-        if let Err(e) = closure.remap(&moved) {
-            if let Some(r) = prior_receipt {
-                restore_prior(cache, r);
-            }
-            return Err(e.into());
-        }
+                crate::check_run_controls(opts)?;
+                let witnesses = k
+                    .witnesses
+                    .as_ref()
+                    .map(|w| w.try_clone_with_budget(budget))
+                    .transpose()?;
+                (closure, witnesses, generalized, held, k.saved.clone())
+            } else {
+                let k = taken.kept;
+                (
+                    k.closure,
+                    k.witnesses,
+                    k.generalized,
+                    k.generalized_held,
+                    k.saved,
+                )
+            };
+        crate::check_run_controls(opts)?;
+        let moved = closure.terms.rebase(snap.clone())?;
+        closure.try_remap(&moved)?;
         if let Some(w) = witnesses.as_mut() {
             w.remap(&moved);
         }
-        let old_lookups = match closure.set_inputs(snap.clone(), run_ids) {
-            Ok(l) => l,
-            Err(e) => {
-                if let Some(r) = prior_receipt {
-                    restore_prior(cache, r);
-                }
-                return Err(e);
-            }
-        };
-        if let Err(e) = remap_set(&mut generalized, &moved, None) {
-            if let Some(r) = prior_receipt {
-                restore_prior(cache, r);
-            }
-            return Err(e.into());
-        }
-        if let Err(e) = held.set(set_bytes(&generalized)) {
-            if let Some(r) = prior_receipt {
-                restore_prior(cache, r);
-            }
-            return Err(e.into());
-        }
-        let changes = match raw.resolve(&closure.terms, snap, &ids, &mut held) {
-            Ok(c) => c,
-            Err(e) => {
-                if let Some(r) = prior_receipt {
-                    restore_prior(cache, r);
-                }
-                return Err(e);
-            }
-        };
+        let old_lookups = closure.set_inputs(snap.clone(), run_ids)?;
+        remap_set(&mut generalized, &moved, &mut held)?;
+        held.try_set(set_bytes(&generalized))?;
+        let changes = raw.resolve(&closure.terms, snap, &ids, &mut held)?;
         // the remembered lookups follow the changes: with one input graph they take them
         // in, and with several the answers they touch are dropped
         if let Some(mut l) = old_lookups {
@@ -1288,12 +1107,8 @@ pub(crate) fn previous(
             }
             closure.put_lookups(l);
         }
-        if let Err(e) = closure.settle().and_then(|()| budget.check()) {
-            if let Some(r) = prior_receipt {
-                restore_prior(cache, r);
-            }
-            return Err(e.into());
-        }
+        closure.try_settle()?;
+        budget.check()?;
         return Ok(Previous {
             closure,
             witnesses,
@@ -1302,8 +1117,7 @@ pub(crate) fn previous(
             source: "memory",
             saved,
             held,
-            prior_receipt,
-            needs_relation_rebuild,
+            prior_receipt: guard.receipt.take(),
         });
     }
     let Some(root) = store.root() else {
@@ -1349,10 +1163,9 @@ pub(crate) fn previous(
         generalized,
         changes,
         source: "store",
-        saved: Some(meta),
+        saved: Some(Arc::new(meta)),
         held,
         prior_receipt: None,
-        needs_relation_rebuild: true,
     })
 }
 
@@ -1361,24 +1174,16 @@ pub(crate) fn previous(
 fn remap_set(
     s: &mut FxHashSet<Triple>,
     moved: &FxHashMap<u64, u64>,
-    held: Option<&mut Held>,
+    held: &mut Held,
 ) -> Result<(), BudgetFailure> {
     if moved.is_empty() || !s.iter().flatten().any(|x| moved.contains_key(x)) {
         return Ok(());
     }
     let bytes = table_bytes(table_capacity(s.len()), size_of::<Triple>());
-    let held = match held {
-        Some(h) => {
-            h.try_grow(bytes)?;
-            Some(h)
-        }
-        None => None,
-    };
+    held.try_grow(bytes)?;
     let m = |x: u64| moved.get(&x).copied().unwrap_or(x);
     *s = s.iter().map(|t| [m(t[0]), m(t[1]), m(t[2])]).collect();
-    if let Some(h) = held {
-        h.shrink(bytes);
-    }
+    held.shrink(bytes);
     Ok(())
 }
 
@@ -2027,7 +1832,7 @@ pub(crate) fn keep(
         closure.put_lookups(l);
     }
     let mut held = Held::new(&budget);
-    remap_set(&mut generalized, &moved, Some(&mut held))?;
+    remap_set(&mut generalized, &moved, &mut held)?;
     drop(held);
     closure.try_settle()?;
     budget.check_peak()?;
@@ -2102,8 +1907,7 @@ pub(crate) fn keep(
         closure,
         witnesses,
         generalized,
-        saved,
-        needs_relation_rebuild: false,
+        saved: saved.map(Arc::new),
         generalized_held,
     });
     Ok(true)

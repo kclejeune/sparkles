@@ -436,6 +436,75 @@ fn compaction_restarts_and_bulk_loads() {
 }
 
 #[test]
+fn rollback_retry_joins_inline_integer_against_generalized_fact() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let store = Store::in_memory(StoreOptions::default());
+    let profile = Profile::Rules(
+        "@prefix ex: <http://ex.org/>.
+         [mark: (?x ex:value ?v) -> (?v ex:hasMark ex:mark)]
+         [join: (?x ex:key ?v) (?v ex:hasMark ex:mark) -> (?x ex:matched ex:yes)]"
+            .into(),
+    );
+    ttl(&store, "ex:seed ex:value 42 .");
+    let cache = Cache::default();
+    let since = run(&store, &profile, None, Some(&cache))
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    let epoch = cache.epoch().unwrap();
+    assert_eq!(cache.kept(), Some((1, since)));
+    assert!(inferred(&store).is_empty());
+
+    let key = Triple::new(
+        iri(format!("{EX}item")),
+        iri(format!("{EX}key")),
+        oxrdf::Literal::from(42_i64),
+    );
+    assert!(sparkles_core::id::inline_id(&key.object).is_some());
+    change(&store, &[key], &[]);
+    let commit = store.snapshot().commit;
+    let want = BTreeSet::from([t("ex:item", "ex:matched", "ex:yes").to_string()]);
+    assert_eq!(expected(&store, &profile), want);
+
+    for _ in 0..2 {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let options = ReasonOptions {
+            cancel: Some(cancel.clone()),
+            progress: Some(Arc::new(move |_, msg| {
+                if msg == "writing inferred graph (incremental)" {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })),
+            ..Default::default()
+        };
+        let err = materialize_incremental(
+            &store,
+            &profile,
+            &Extras::default(),
+            Incremental {
+                since: Some(since),
+                cache: Some(&cache),
+            },
+            &options,
+        )
+        .unwrap_err();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(format!("{err:#}").contains("cancel"), "{err:#}");
+        assert_eq!(store.snapshot().commit, commit);
+        assert_eq!(cache.epoch(), Some(epoch));
+        assert!(inferred(&store).is_empty());
+    }
+    let report = run(&store, &profile, Some(since), Some(&cache));
+    assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
+    assert_eq!(report.changes.as_ref().unwrap().source, "memory");
+    assert_eq!(inferred(&store), want);
+}
+
+#[test]
 fn wide_deletion_cancels_before_publication_and_retries_against_full_closure() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

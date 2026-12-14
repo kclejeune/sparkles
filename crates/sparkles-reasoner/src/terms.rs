@@ -489,6 +489,53 @@ impl Terms {
         Some(context.witness(key))
     }
 
+    /// Preserve every slot, including old slots whose lookup keys moved to
+    /// the store. The source charge covers both copies of the remaining keys,
+    /// all allocated segments and a map at least as large as the copy.
+    pub(crate) fn try_copy_for_update(
+        &mut self,
+        budget: &Arc<Budget>,
+        opts: &crate::ReasonOptions,
+    ) -> anyhow::Result<Self> {
+        let held = Held::try_new_exact(budget, self.heap_bytes())?;
+        let old = self.locals.get_mut().unwrap();
+        let table = LocalTable::new();
+        for i in 0..old.len {
+            if i.is_multiple_of(32) {
+                crate::check_run_controls(opts)?;
+            }
+            table.set(i, self.table.get(i).expect("allocated local slot").clone());
+        }
+        let mut map = FxHashMap::with_capacity_and_hasher(old.map.capacity(), Default::default());
+        for (i, (key, id)) in old.map.iter().enumerate() {
+            if i.is_multiple_of(32) {
+                crate::check_run_controls(opts)?;
+            }
+            map.insert(key.clone(), *id);
+        }
+        Ok(Self {
+            snap: self.snap.clone(),
+            analysis: None,
+            analysis_round: AtomicUsize::new(0),
+            lit_range: self.lit_range,
+            locals: RwLock::new(Locals {
+                map,
+                len: old.len,
+                has_bnode: old.has_bnode,
+            }),
+            table,
+            regex_cache: Mutex::new(RegexCache::default()),
+            rdf_first: self.rdf_first,
+            rdf_rest: self.rdf_rest,
+            rdf_nil: self.rdf_nil,
+            now: self.now,
+            credit: TermCredit {
+                budget: RwLock::new(budget.clone()),
+                charged: AtomicUsize::new(held.into_bytes()),
+            },
+        })
+    }
+
     /// Charge the local terms to `budget` from now on, or fail when they do not fit.
     #[cfg(test)]
     pub fn set_budget(&self, budget: &Arc<Budget>) -> Result<(), BudgetFailure> {
