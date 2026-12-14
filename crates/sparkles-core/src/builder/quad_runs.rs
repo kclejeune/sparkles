@@ -520,6 +520,7 @@ impl SortedQuadSpooler {
         }
         // Release the in-memory sort buffer before any final compaction or merge.
         self.buf = Vec::new();
+        let poll = RunPoll::new(&check);
         while self.runs.len() > self.max_merge_fan_in {
             check()?;
             self.runs.sort_unstable_by_key(|r| r.bytes);
@@ -532,7 +533,7 @@ impl SortedQuadSpooler {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            let merged = match self.merge_batch_to_run(&batch, next_level, &check) {
+            let merged = match self.merge_batch_to_run(&batch, next_level, &poll) {
                 Ok(m) => m,
                 Err(e) => {
                     self.runs.extend(batch);
@@ -648,6 +649,8 @@ impl SortedQuadSpooler {
     }
 
     fn compact_full_levels(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        // A spill can cascade through several levels before returning to the caller.
+        let poll = RunPoll::new(check);
         let mut level = 0u8;
         loop {
             let count = self.runs.iter().filter(|r| r.level == level).count();
@@ -664,7 +667,7 @@ impl SortedQuadSpooler {
                 }
             }
             self.runs = remaining;
-            let merged = match self.merge_batch_to_run(&batch, level.saturating_add(1), check) {
+            let merged = match self.merge_batch_to_run(&batch, level.saturating_add(1), &poll) {
                 Ok(m) => m,
                 Err(e) => {
                     self.runs.extend(batch);
@@ -686,7 +689,7 @@ impl SortedQuadSpooler {
         &mut self,
         batch: &[RunFile],
         level: u8,
-        check: &dyn Fn() -> Result<()>,
+        poll: &RunPoll<'_>,
     ) -> Result<RunFile> {
         let out_path = self.next_run_path()?;
         let disk_budget = Some((
@@ -703,15 +706,14 @@ impl SortedQuadSpooler {
                     Some(r.len),
                 )?);
             }
-            let poll = RunPoll::new(check);
-            let mut merge = DedupMerge::new(cursors, Some(&poll))?;
+            let mut merge = DedupMerge::new(cursors, Some(poll))?;
             let mut writer = RunWriter::create(
                 &out_path,
                 self.merge_io_buf_bytes,
                 self.max_block_rows,
                 disk_budget,
             )?;
-            while let Some(k) = merge.next_key(Some(&poll))? {
+            while let Some(k) = merge.next_key(Some(poll))? {
                 writer.push(k)?;
             }
             writer.finish()
@@ -1544,6 +1546,32 @@ mod tests {
         assert!(spooler.is_poisoned());
         drop(spooler);
         assert_eq!(parent.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn cascading_compaction_polls_after_32_inputs_across_levels() {
+        let mut spooler = SortedQuadSpooler::new(QuadRunOptions {
+            max_run_quads: 8,
+            max_merge_fan_in: 2,
+            ..Default::default()
+        });
+        let batch: Vec<_> = (0..8).map(|i| make_quad(1, i, 2, 3)).collect();
+        for _ in 0..3 {
+            spooler.push_slice(&batch).unwrap();
+        }
+        assert_eq!(spooler.spilled_runs(), 2);
+        // Allow the fourth spill. Each level reads 16 rows and emits eight,
+        // so the 32nd input is the last read of the second merge.
+        let spilled = std::cell::Cell::new(false);
+        let result = spooler.push_slice_checked(&batch, || {
+            if spilled.replace(true) {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(spooler.is_poisoned());
     }
 
     #[test]
