@@ -5728,3 +5728,76 @@ fn unavailable_guard_retries_the_ordinary_upper_bounds() {
         );
     }
 }
+
+thread_local! {
+    pub(super) static EXHAUST_ASSIGNED: Cell<bool> = const { Cell::new(false) };
+    pub(super) static TERMINOLOGY_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[test]
+fn guard_retry_shares_exhausted_row_work() {
+    use std::fmt::Write;
+
+    let mut body = String::new();
+    for i in 0..64 {
+        write!(
+            body,
+            " EquivalentClasses(:D{i} ObjectAllValuesFrom(:r :F{i})) SubClassOf(owl:Thing :D{i})"
+        )
+        .unwrap();
+    }
+    let axioms = ontology(&body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let mut sat = Saturation::new();
+    EXHAUST_ASSIGNED.set(true);
+    let (answer, _) = bounds_after(&mut sat, &rows, &tight(), true);
+    assert!(!EXHAUST_ASSIGNED.get());
+    assert!(answer.is_none(), "plain retry received a second row budget");
+    assert!(bounds_after(&mut sat, &rows, &tight(), true).0.is_some());
+}
+
+fn cancel_terminology_scan(body: &str) {
+    let axioms = ontology(body);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    TERMINOLOGY_VISITS.set(0);
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(|| TERMINOLOGY_VISITS.get() > 0)),
+        ..tight()
+    };
+    let admitted = std::sync::Arc::new(AtomicUsize::new(0));
+    let session = Session {
+        limits: &limits,
+        admitted: &admitted,
+        held: 0,
+        peak: Cell::new(0),
+        defer: Cell::new(false),
+    };
+    let result = super::classify(
+        &mut Saturation::new(),
+        &rows,
+        &session,
+        0,
+        true,
+        &mut Effort::default(),
+    );
+    let visits = TERMINOLOGY_VISITS.replace(0);
+    assert!(
+        (1..=32).contains(&visits),
+        "visited {visits} entities before cancellation"
+    );
+    assert!(matches!(result, Err(Error::Cancelled)));
+}
+
+#[test]
+fn terminology_polls_within_one_wide_axiom() {
+    let names = (0..96).map(|i| format!(" :i{i}")).collect::<String>();
+    cancel_terminology_scan(&format!("DifferentIndividuals({names})"));
+}
+
+#[test]
+fn terminology_polls_across_declarations() {
+    let body = (0..96)
+        .map(|i| format!(" Declaration(Class(:D{i}))"))
+        .collect::<String>();
+    cancel_terminology_scan(&body);
+}

@@ -2797,3 +2797,132 @@ fn lazy_blocking_preserves_a_dirty_suffix_and_removes_stale_blockers() {
         );
     });
 }
+
+#[test]
+fn lazy_blocking_admits_each_retained_index_before_growth() {
+    let axioms = ontology("Declaration(Class(:A)) Declaration(Class(:B))");
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    for refuse_at in 1..=5 {
+        let room = Cell::new(usize::MAX);
+        let admit = |n| n <= room.get();
+        let meter = Meter::new(Some(&admit));
+        let s = Scratch {
+            meter: &meter,
+            limits: &Limits::default(),
+            work: Cell::new(0),
+        };
+        let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+        let a = kb.intern(Con::Atom(kb.atom_of[&class("A")]), &s).unwrap();
+        let b = kb.intern(Con::Atom(kb.atom_of[&class("B")]), &s).unwrap();
+        let baseline = meter.live();
+        let mut work = WORK;
+        let mut search = Search::new(&mut kb, &s, &mut work);
+        let root = search.node(u32::MAX).unwrap();
+        let children = [
+            search.node(root).unwrap(),
+            search.node(root).unwrap(),
+            search.node(root).unwrap(),
+            search.node(root).unwrap(),
+        ];
+        search.add(children[1], a, 0).unwrap();
+        search.add(children[2], b, 0).unwrap();
+        search.add(children[3], a, 0).unwrap();
+        search.add(children[3], b, 0).unwrap();
+        assert!(!search.is_blocked(root).unwrap());
+        let before_indexes = meter.live();
+        for &x in &children[..refuse_at - 1] {
+            assert!(!search.is_blocked(x).unwrap());
+        }
+        if refuse_at <= children.len() {
+            room.set(meter.live());
+            let result = search.is_blocked(children[refuse_at - 1]);
+            assert!(
+                matches!(result, Err(Stop::Fail(Error::Memory { .. }))),
+                "extension {refuse_at} got {result:?}"
+            );
+        } else {
+            let tables = search.blocked_seen.buckets.table_bytes()
+                + search.blocked_by_atoms.buckets.table_bytes();
+            let vectors: usize = search
+                .blocked_seen
+                .buckets
+                .values()
+                .chain(search.blocked_by_atoms.buckets.values())
+                .map(vec_bytes)
+                .sum();
+            assert_eq!(meter.live(), before_indexes + tables + vectors);
+            search.reset_blockers();
+            assert_eq!(meter.live(), before_indexes);
+        }
+        drop(search);
+        assert_eq!(meter.live(), baseline);
+    }
+}
+
+#[test]
+fn lazy_inverse_blocker_bucket_polls_with_counted_nominals() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let names = (0..32)
+        .map(|i| format!(" Declaration(Class(:C{i}))"))
+        .collect::<String>();
+    let axioms = ontology(&format!("{names}
+        InverseObjectProperties(:u :v)
+        SubClassOf(:Sat ObjectIntersectionOf(ObjectMinCardinality(1000 :card :Atom) ObjectHasValue(:unit :a)))"));
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let remaining = Arc::new(AtomicUsize::new(usize::MAX));
+    let polls = Arc::clone(&remaining);
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || polls.fetch_sub(1, Ordering::Relaxed) == 1)),
+        ..Limits::default()
+    };
+    let meter = Meter::new(None);
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut kb = Kb::read(&rows, &s).unwrap().unwrap();
+    assert!(kb.counted.active && kb.counted.safe_forward_nominals);
+    let role = kb
+        .role(&ObjectPropertyExpression::Property(ObjectProperty::new(
+            "urn:t:u",
+        )))
+        .unwrap();
+    let back = kb.intern(Con::Most(1, inv(role), TOP), &s).unwrap();
+    let mut work = WORK;
+    let mut search = Search::new(&mut kb, &s, &mut work);
+    search.start(&[], false, None).unwrap();
+    let nominal = search.st.nom_node[0];
+    let mut last = 0;
+    for i in 0..=32 {
+        let atom = search.kb.atom_of[&class(&format!("C{}", i.min(31)))];
+        let c = search.kb.intern(Con::Atom(atom), &s).unwrap();
+        let parent = search.node(nominal).unwrap();
+        search.add(parent, c, 0).unwrap();
+        last = search.node(parent).unwrap();
+        search.link(last, role, 0).unwrap();
+        search.add(last, back, 0).unwrap();
+        if i < 32 {
+            assert!(!search.is_blocked(last).unwrap());
+        }
+    }
+    // The inverse maximum forces exact parent matching. All candidates have
+    // the same label. Only the final candidate has the matching parent.
+    let key = (
+        search.st.nodes[last as usize].sig,
+        search.st.nodes[last as usize].links_sig,
+    );
+    assert_eq!(search.blocked_seen.get(&key).unwrap().len(), 32);
+    assert_eq!(
+        search.blocking_map().unwrap()[last as usize],
+        BlockState::Direct(last - 2)
+    );
+    *search.work = WORK;
+    remaining.store(2, Ordering::Relaxed);
+    assert!(matches!(
+        search.is_blocked(last),
+        Err(Stop::Fail(Error::Cancelled))
+    ));
+    remaining.store(usize::MAX, Ordering::Relaxed);
+    assert!(search.is_blocked(last).unwrap());
+}

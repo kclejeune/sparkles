@@ -4772,6 +4772,55 @@ struct Choice {
 /// to twice its length and moves when it grows.
 const ENTRY: usize = 3 * size_of::<(u32, u32, u32)>();
 
+/// A blocking index retains both its table and the vectors of earlier nodes.
+/// Removing suffixes can leave tombstones, so use the physical table size
+/// when admitting a rehash. A full reset drops the table and its charge.
+struct Blockers<'a, K> {
+    buckets: PhysHashMap<K, Vec<u32>>,
+    held: Held<'a>,
+}
+
+impl<'a, K: Copy + Eq + Hash> Blockers<'a, K> {
+    fn new(meter: &'a Meter<'a>) -> Self {
+        Self {
+            buckets: PhysHashMap::default(),
+            held: Held::new(meter),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<&[u32]> {
+        self.buckets.get(key).map(Vec::as_slice)
+    }
+
+    fn push(&mut self, key: K, x: u32, s: &Scratch<'_>) -> Result<(), Stop> {
+        if !self.buckets.contains_key(&key) {
+            let before = self.buckets.table_bytes();
+            let peak = self.buckets.grow_bound(1).ok_or(Stop::Over)?;
+            s.grow(peak)?;
+            self.buckets.insert(key, Vec::new());
+            let added = self.buckets.table_bytes() - before;
+            self.held.bytes += added;
+            s.meter.free(peak - added);
+        }
+        let bucket = self.buckets.get_mut(&key).expect("inserted blocker bucket");
+        self.held.push_vec(bucket, x, s)?;
+        Ok(())
+    }
+
+    fn pop(&mut self, key: K, x: u32) {
+        // Insertions are in node order and rollback is in reverse order.
+        let bucket = self.buckets.get_mut(&key).expect("indexed blocker");
+        let removed = bucket.pop();
+        debug_assert_eq!(removed, Some(x));
+        if bucket.is_empty() {
+            let bytes = vec_bytes(bucket);
+            self.buckets.remove(&key);
+            self.held.bytes -= bytes;
+            self.held.meter.free(bytes);
+        }
+    }
+}
+
 struct Search<'k, 's, 'a> {
     kb: &'k mut Kb,
     s: &'s Scratch<'a>,
@@ -4793,8 +4842,8 @@ struct Search<'k, 's, 'a> {
     blocked_cache: Vec<bool>,
     blocked_keys: Vec<Option<(u64, u64)>>,
     blocked_atom_keys: Vec<Option<u64>>,
-    blocked_seen: FxHashMap<(u64, u64), Vec<u32>>,
-    blocked_by_atoms: FxHashMap<u64, Vec<u32>>,
+    blocked_seen: Blockers<'a, (u64, u64)>,
+    blocked_by_atoms: Blockers<'a, u64>,
     blocked_valid_len: usize,
     blocked_dirty_from: usize,
     leasts_scan: usize,
@@ -4824,8 +4873,8 @@ impl<'k, 's, 'a> Search<'k, 's, 'a> {
             blocked_cache: Vec::new(),
             blocked_keys: Vec::new(),
             blocked_atom_keys: Vec::new(),
-            blocked_seen: FxHashMap::default(),
-            blocked_by_atoms: FxHashMap::default(),
+            blocked_seen: Blockers::new(s.meter),
+            blocked_by_atoms: Blockers::new(s.meter),
             blocked_valid_len: 0,
             blocked_dirty_from: usize::MAX,
             leasts_scan: 0,
@@ -6720,8 +6769,14 @@ impl Search<'_, '_, '_> {
         self.apply(first, dep)
     }
 
-    fn undo_to(&mut self, choice: &Choice) {
+    fn reset_blockers(&mut self) {
+        self.blocked_seen = Blockers::new(self.s.meter);
+        self.blocked_by_atoms = Blockers::new(self.s.meter);
         self.blocked_valid_len = 0;
+    }
+
+    fn undo_to(&mut self, choice: &Choice) {
+        self.reset_blockers();
         self.blocked_dirty_from = 0;
         self.leasts_scan = 0;
         self.first_blocked_least = usize::MAX;
@@ -7498,6 +7553,34 @@ impl Search<'_, '_, '_> {
         }
     }
 
+    /// The same exact blocker must be chosen for a lazy prefix and a full map.
+    /// A single signature can have many incompatible parent interfaces.
+    fn exact_blocker(
+        &self,
+        earlier: &[u32],
+        x: u32,
+        steps: &mut usize,
+    ) -> Result<Option<u32>, Stop> {
+        let node = &self.st.nodes[x as usize];
+        for &t in earlier {
+            *steps += 1;
+            if steps.is_multiple_of(32) {
+                poll(self.s.limits)?;
+            }
+            let other = &self.st.nodes[t as usize];
+            if self.can_block(t, x)
+                && (!self.kb.counted.active
+                    || (self.same_proxy_region(x, t)
+                        && node.proxy.as_ref().is_none_or(|pe| {
+                            self.same_parent_anchors(node.parent, other.parent, pe.comp)
+                        })))
+            {
+                return Ok(Some(t));
+            }
+        }
+        Ok(None)
+    }
+
     /// Computes pairwise anywhere blocking with actual blocker IDs.
     ///
     /// In counted-proxy mode, blocking also matches semantic region/interface obligations
@@ -7515,9 +7598,13 @@ impl Search<'_, '_, '_> {
         let mut blocked = vec![BlockState::Unblocked; n];
         let mut seen: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
         let mut by_atoms: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut blocker_steps = 0;
         for x in 0..n as u32 {
             if x % 32 == 0 {
                 self.tick()?;
+            }
+            if (x + 1).is_multiple_of(32) {
+                poll(self.s.limits)?;
             }
             let (is_skip, parent, sig, links_sig, akey, is_proxy, x_len) = {
                 let node = &self.st.nodes[x as usize];
@@ -7545,18 +7632,11 @@ impl Search<'_, '_, '_> {
                 continue;
             }
             let key = (sig, links_sig);
-            let mut blocker = seen.get(&key).and_then(|earlier| {
-                earlier.iter().copied().find(|&t| {
-                    let node = &self.st.nodes[x as usize];
-                    let other = &self.st.nodes[t as usize];
-                    self.can_block(t, x)
-                        && (!self.kb.counted.active
-                            || (self.same_proxy_region(x, t)
-                                && node.proxy.as_ref().is_none_or(|pe| {
-                                    self.same_parent_anchors(parent, other.parent, pe.comp)
-                                })))
-                })
-            });
+            let mut blocker = self.exact_blocker(
+                seen.get(&key).map_or(&[], Vec::as_slice),
+                x,
+                &mut blocker_steps,
+            )?;
             if blocker.is_none() && use_subset && !is_proxy {
                 let mut cands = [0u32; 8];
                 let mut n_cands = 0usize;
@@ -7880,8 +7960,7 @@ impl Search<'_, '_, '_> {
         let dirty = self.blocked_dirty_from.min(self.blocked_valid_len).min(n);
         self.blocked_dirty_from = usize::MAX;
         let from = if dirty <= start {
-            self.blocked_seen.clear();
-            self.blocked_by_atoms.clear();
+            self.reset_blockers();
             self.blocked_cache.clear();
             self.blocked_cache.resize(n, false);
             self.blocked_keys.clear();
@@ -7895,29 +7974,11 @@ impl Search<'_, '_, '_> {
                 if i.is_multiple_of(32) {
                     poll(self.s.limits)?;
                 }
-                if let Some(key) = self.blocked_keys[i].take()
-                    && let Some(bucket) = self.blocked_seen.get_mut(&key)
-                {
-                    if bucket.last().copied() == Some(i as u32) {
-                        bucket.pop();
-                    } else if let Some(pos) = bucket.iter().rposition(|&v| v == i as u32) {
-                        bucket.swap_remove(pos);
-                    }
-                    if bucket.is_empty() {
-                        self.blocked_seen.remove(&key);
-                    }
+                if let Some(key) = self.blocked_keys[i].take() {
+                    self.blocked_seen.pop(key, i as u32);
                 }
-                if let Some(akey) = self.blocked_atom_keys[i].take()
-                    && let Some(bucket) = self.blocked_by_atoms.get_mut(&akey)
-                {
-                    if bucket.last().copied() == Some(i as u32) {
-                        bucket.pop();
-                    } else if let Some(pos) = bucket.iter().rposition(|&v| v == i as u32) {
-                        bucket.swap_remove(pos);
-                    }
-                    if bucket.is_empty() {
-                        self.blocked_by_atoms.remove(&akey);
-                    }
+                if let Some(key) = self.blocked_atom_keys[i].take() {
+                    self.blocked_by_atoms.pop(key, i as u32);
                 }
                 self.blocked_cache[i] = false;
             }
@@ -7930,10 +7991,8 @@ impl Search<'_, '_, '_> {
             self.blocked_valid_len = n;
             return Ok(());
         }
-        let active = n - from;
-        let bytes = active * (6 * size_of::<(u64, u64)>() + 4 * size_of::<Vec<u32>>());
-        self.mem.room(bytes, self.s)?;
         let use_subset = self.st.nom_node.is_empty() || self.kb.counted.safe_forward_nominals;
+        let mut blocker_steps = 0;
         for x in from as u32..n as u32 {
             if (x - from as u32).is_multiple_of(32) {
                 self.tick()?;
@@ -7954,17 +8013,13 @@ impl Search<'_, '_, '_> {
             }
             let is_proxy = self.kb.counted.active && node.proxy.is_some();
             let key = (node.sig, node.links_sig);
-            let mut found = self.blocked_seen.get(&key).is_some_and(|earlier| {
-                earlier.iter().any(|&t| {
-                    let other = &self.st.nodes[t as usize];
-                    self.can_block(t, x)
-                        && (!self.kb.counted.active
-                            || (self.same_proxy_region(x, t)
-                                && node.proxy.as_ref().is_none_or(|pe| {
-                                    self.same_parent_anchors(parent, other.parent, pe.comp)
-                                })))
-                })
-            });
+            let mut found = self
+                .exact_blocker(
+                    self.blocked_seen.get(&key).unwrap_or_default(),
+                    x,
+                    &mut blocker_steps,
+                )?
+                .is_some();
             let akey = node.atoms_sig;
             if !found && use_subset && !is_proxy {
                 let mut cands = [0u32; 8];
@@ -8002,10 +8057,10 @@ impl Search<'_, '_, '_> {
             if found {
                 self.blocked_cache[x as usize] = true;
             } else {
-                self.blocked_seen.entry(key).or_default().push(x);
+                self.blocked_seen.push(key, x, self.s)?;
                 self.blocked_keys[x as usize] = Some(key);
                 if use_subset && !is_proxy {
-                    self.blocked_by_atoms.entry(akey).or_default().push(x);
+                    self.blocked_by_atoms.push(akey, x, self.s)?;
                     self.blocked_atom_keys[x as usize] = Some(akey);
                 }
             }

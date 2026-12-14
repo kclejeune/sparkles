@@ -2653,6 +2653,8 @@ fn enumerated(ax: &K) -> Option<(&C, &C)> {
 /// What a call spent, for the statistics of the run that keeps or drops its answer.
 #[derive(Default)]
 pub(super) struct Effort {
+    /// Row work spent across the assigned attempt and its ordinary retry.
+    row_work: usize,
     /// the complete runs of components that the call started
     pub(super) runs: usize,
     /// the classes whose rows the module's run of Tier D settled
@@ -3530,6 +3532,19 @@ fn prefers_assigned(rows: &[&K], limits: &Limits) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// Carry the charge through every exit from an attempt, including a refusal
+/// inside a nested scan. Its allocations drop before the next attempt.
+struct SaveRowWork<'a> {
+    spent: &'a Cell<usize>,
+    total: &'a mut usize,
+}
+
+impl Drop for SaveRowWork<'_> {
+    fn drop(&mut self) {
+        *self.total = self.spent.get();
+    }
+}
+
 fn classify_inner(
     sat: &mut Saturation,
     rows: &[&K],
@@ -3550,13 +3565,22 @@ fn classify_inner(
     let s = Scratch {
         meter: &meter,
         limits,
-        work: Cell::new(0),
+        work: Cell::new(effort.row_work),
+    };
+    let _save = SaveRowWork {
+        spent: &s.work,
+        total: &mut effort.row_work,
     };
     let beside = |meter: &Meter<'_>| {
         retained
             .saturating_sub(session.held)
             .saturating_add(meter.mark())
     };
+
+    #[cfg(test)]
+    if assigned_only && tests::EXHAUST_ASSIGNED.replace(false) {
+        s.work.set(ROW_WORK);
+    }
 
     // Soundly eliminate fresh, singly-defined, unused datatypes before splitting into
     // Horn base and non-Horn triggers: every model of the remaining ontology extends to
@@ -3587,8 +3611,9 @@ fn classify_inner(
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut nameless: Vec<&Individual> = Vec::new();
+    let mut entity_steps = 0usize;
     for (i, &ax) in rows.iter().enumerate() {
-        if i.is_multiple_of(128) {
+        if i.is_multiple_of(32) {
             poll(limits)?;
         }
         if !logical(ax) || eliminated_datatypes.contains(&i) {
@@ -3600,6 +3625,12 @@ fn classify_inner(
         let mut unnamed = 0usize;
         let mut tops = false;
         visit_axiom_entities(ax, &mut |e| {
+            entity_steps += 1;
+            if entity_steps.is_multiple_of(32) {
+                poll(limits)?;
+            }
+            #[cfg(test)]
+            tests::TERMINOLOGY_VISITS.set(tests::TERMINOLOGY_VISITS.get() + 1);
             match e {
                 EntityRef::Class(c) => {
                     if c.as_str().starts_with(dl_reduce::PREFIX) {
