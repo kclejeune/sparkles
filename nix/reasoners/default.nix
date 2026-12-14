@@ -16,6 +16,8 @@
   stdenv,
   fetchurl,
   runCommand,
+  makeWrapper,
+  coreutils,
   writeShellScript,
   autoPatchelfHook,
   jdk17_headless,
@@ -216,6 +218,65 @@ in
       ];
     };
   };
+
+  # The CLI archive leaves jdbc/ empty. Include H2 for the QL comparator and
+  # compile the SPARQL JSON driver against the CLI's own Ontop and RDF4J jars.
+  ontop-cli =
+    let
+      version = "5.5.0";
+      archive = fetchurl {
+        url = "https://github.com/ontop/ontop/releases/download/ontop-${version}/ontop-cli-${version}.zip";
+        hash = "sha256-Qw3/MS5o6K1B0m5hExYMojZcKMT+kRkmGTAAozKZRY8=";
+      };
+      h2 = fetchurl {
+        url = "${central}/com/h2database/h2/2.3.232/h2-2.3.232.jar";
+        hash = "sha256-ja5i0i24mCw9yzgm7bnHJ8XTAgY6Z+731j2C3kAfB9M=";
+      };
+    in
+    runCommand "ontop-cli-${version}"
+      {
+        pname = "ontop-cli";
+        inherit version;
+        nativeBuildInputs = [
+          jdk
+          makeWrapper
+          unzip
+        ];
+        passthru = { inherit jdk; };
+        meta = {
+          description = "Ontop OWL 2 QL virtual graph engine and CLI with embedded H2";
+          homepage = "https://ontop-vkg.org/";
+          changelog = "https://github.com/ontop/ontop/releases/tag/ontop-${version}";
+          license = with lib.licenses; [
+            asl20
+            mpl20
+          ];
+          sourceProvenance = [ lib.sourceTypes.binaryBytecode ];
+          platforms = jdk.meta.platforms;
+          mainProgram = "ontop";
+        };
+      }
+      ''
+        home=$out/share/java/ontop
+        mkdir -p "$home/classes" "$out/share/licenses"
+        unzip -q ${archive} -d "$home"
+        mv "$home/copyright" "$out/share/licenses/ontop"
+        ln -s ${h2} "$home/jdbc/h2.jar"
+        ln -s ${jdk} "$home/jdk"
+        sha256sum ${archive} ${h2} > "$home/sources.sha256"
+        makeWrapper ${stdenv.shell} "$out/bin/ontop" \
+          --add-flags "$home/ontop" --set JAVA_HOME ${jdk} --prefix PATH : ${coreutils}/bin
+        cp ${../../scripts/ql-compare/OntopQL.java} OntopQL.java
+        cp="$home/classes:$home/lib/*:$home/jdbc/*"
+        javac -proc:none -cp "$cp" -d "$home/classes" OntopQL.java
+        cat > "$out/bin/ontop-ql" <<EOF
+        #!${stdenv.shell}
+        exec ${jdk}/bin/java -Xmx6g -Dfile.encoding=UTF-8 -Dlogback.configurationFile=$home/log/logback.xml \\
+          -cp "$cp" OntopQL "\$@"
+        EOF
+        chmod +x "$out/bin/ontop-ql"
+        "$out/bin/ontop" --version | grep -Fx 'ontop version ${version}'
+      '';
 
   # ROBOT's release jar, which bundles OWL API 4.5.29, ELK 0.6.0, HermiT and Whelk.
   robot =

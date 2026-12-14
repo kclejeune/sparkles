@@ -1,0 +1,3 @@
+# name	url	sha256	license
+# NPD Benchmark 1.10.1. See README.md in the archive for the FactPages credits.
+npd.tar.gz	https://codeload.github.com/ontop/npd-benchmark/tar.gz/5b1eeb39c36c0dd5c69c835fd93d204d19be30dd	0c3c2dd84f4b303ea7f2034d2d9a6217c98e920ebef39538c8e83d27070c630c	Apache-2.0
