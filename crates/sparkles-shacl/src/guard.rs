@@ -631,10 +631,22 @@ impl ShaclEngine {
         let mut post = self.state(&c.view, shapes, c.opts)?;
         let mut pre = self.state_reusing(&base, shapes, c.opts, post.as_ref())?;
         let tuning = *self.tuning.read();
+        let controls = ValidateOptions {
+            deadline: Some(deadline),
+            cancel: c.opts.cancel.clone(),
+            cancellation: c.opts.cancellation.clone(),
+            ..Default::default()
+        };
         let mut extra;
         let mut changes = changes;
         if model.uses_classes() {
-            match class_changes(&c.view, [post.as_ref(), pre.as_ref()], changes, &tuning)? {
+            match class_changes(
+                &c.view,
+                [post.as_ref(), pre.as_ref()],
+                changes,
+                &tuning,
+                &controls,
+            )? {
                 Some(more) if !more.is_empty() => {
                     extra = changes.to_vec();
                     extra.extend(more);
@@ -654,7 +666,7 @@ impl ShaclEngine {
                 changes,
                 &tuning,
                 &exact.focus,
-                Some(deadline),
+                Some(&controls),
             )
             .map_err(engine_error)?;
         let affected = match affected {
@@ -775,6 +787,7 @@ impl ShaclEngine {
         let mut seen: FxHashSet<[Id; 3]> = FxHashSet::default();
         let mut changes: Vec<[Id; 3]> = Vec::new();
         for (_, q) in log.iter() {
+            c.opts.check()?;
             let data = *graphs
                 .entry(q[3].0)
                 .or_insert_with(|| self.cfg.touches(&c.view, q[3].0).0);
@@ -789,21 +802,21 @@ impl ShaclEngine {
     }
 
     /// Whether the changed data triples of a write touch a predicate some shape reads.
-    fn reads_changes(&self, c: &Candidate<'_>, loaded: &Loaded) -> bool {
+    fn reads_changes(&self, c: &Candidate<'_>, loaded: &Loaded) -> sparkles_core::Result<bool> {
         let Changes::Log(log) = c.changes else {
-            return true;
+            return Ok(true);
         };
-        let mut graphs: FxHashMap<u64, bool> = FxHashMap::default();
-        let preds: FxHashSet<Id> = log
-            .iter()
-            .filter(|(_, q)| {
-                *graphs
-                    .entry(q[3].0)
-                    .or_insert_with(|| self.cfg.touches(&c.view, q[3].0).0)
-            })
-            .map(|(_, q)| q[1])
-            .collect();
-        loaded.model.reads_any(&c.view, &preds)
+        let mut graph = None;
+        for (_, q) in log.iter() {
+            c.opts.check()?;
+            if graph.is_none_or(|(id, _)| id != q[3]) {
+                graph = Some((q[3], self.cfg.touches(&c.view, q[3].0).0));
+            }
+            if matches!(graph, Some((_, true))) && loaded.model.reads_predicate(&c.view, q[1])? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -927,7 +940,7 @@ impl GuardEngine for ShaclEngine {
             (checked, Some(new))
         } else {
             // a write no shape can read: with the state of the head known, it carries over
-            if base_exact.is_some() && !self.reads_changes(c, loaded) {
+            if base_exact.is_some() && !self.reads_changes(c, loaded)? {
                 return Ok(CheckAction::Skipped);
             }
             (self.check_data(c, loaded, base_exact, ctx)?, None)
@@ -948,14 +961,13 @@ impl GuardEngine for ShaclEngine {
 /// shapes that read their types validate them. An instance of several changed classes
 /// gets an edge for each: the dispatch reaches the class targets above `s` alone, so an
 /// edge for one changed class does not stand for another. The tuning's `max_visit`
-/// triggers fallback once too many distinct `(instance, changed class)` pairs have been
-/// emitted (returning `None`); it caps the emitted pairs rather than bounding
-/// `DataGraph::instances()` enumeration.
+/// limits emitted pairs and bounds the work of both instance traversals.
 fn class_changes(
     view: &Snapshot,
     states: [Option<&State>; 2],
     changes: &[[Id; 3]],
     tuning: &Tuning,
+    controls: &ValidateOptions,
 ) -> sparkles_core::Result<Option<Vec<[Id; 3]>>> {
     let Some(sub) = view.lookup_iri(crate::vocab::rdfs::SUB_CLASS_OF.as_str()) else {
         return Ok(Some(Vec::new()));
@@ -965,18 +977,35 @@ fn class_changes(
         .unwrap_or(Id::UNDEF);
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
+    use crate::incremental::bounded::{Work, instances_visit};
+    use sparkles_core::error::{Budget, BudgetKind, Error};
+    let mut work = Work::reverse(controls, tuning.max_visit);
     for &[s, p, _] in changes {
+        work.check()?;
         if p != sub {
             continue;
         }
         for st in states.iter().flatten() {
-            for x in st.data.instances(s).map_err(engine_error)? {
-                if seen.insert((x, s)) {
-                    out.push([x, ty, s]);
-                    if out.len() > tuning.max_visit {
-                        return Ok(None);
+            let result = instances_visit(&st.data, s, &mut work, &mut |x, work| {
+                if !seen.contains(&(x, s)) {
+                    if out.len() == tuning.max_visit {
+                        return Err(Error::BudgetExceeded(Budget {
+                            kind: BudgetKind::ValidationWork,
+                            limit: tuning.max_visit as u64,
+                            requested: (out.len() as u64).saturating_add(1),
+                        }));
                     }
+                    work.charge()?;
+                    seen.insert((x, s));
+                    out.push([x, ty, s]);
                 }
+                Ok(())
+            });
+            match result {
+                Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ValidationWork => {
+                    return Ok(None);
+                }
+                other => other?,
             }
         }
     }

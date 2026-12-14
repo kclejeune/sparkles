@@ -268,6 +268,23 @@ struct Changed<'a> {
     overflow: Vec<Id>,
 }
 
+fn sort_dedup(
+    ids: &mut Vec<Id>,
+    check: &impl Fn() -> sparkles_core::Result<()>,
+) -> sparkles_core::Result<()> {
+    sparkles_budget::sort_checked(ids, check)?;
+    let mut count = 0;
+    for i in 0..ids.len() {
+        check()?;
+        if count == 0 || ids[i] != ids[count - 1] {
+            ids[count] = ids[i];
+            count += 1;
+        }
+    }
+    ids.truncate(count);
+    Ok(())
+}
+
 /// The buckets of one changed predicate that some group reads.
 struct Bucket {
     name: NamedNode,
@@ -282,8 +299,11 @@ impl<'a> Changed<'a> {
         dispatch: Option<&Dispatch>,
         states: [Option<&DataGraph>; 2],
         max_visit: usize,
-        deadline: Option<std::time::Instant>,
+        opts: Option<&crate::ValidateOptions>,
     ) -> anyhow::Result<Result<Changed<'a>, Fallback>> {
+        let defaults = crate::ValidateOptions::default();
+        let check =
+            || bounded::check_controls(opts.unwrap_or(&defaults), opts.and_then(|o| o.deadline));
         // per distinct predicate: the sides some group reads, decided once. Without a
         // dispatch index every group is visited, so every side is kept.
         let mut buckets: FxHashMap<Id, Option<Bucket>> = FxHashMap::default();
@@ -291,20 +311,27 @@ impl<'a> Changed<'a> {
         let classes = dispatch.filter(|d| !d.class_groups.is_empty());
         let ty = classes.and_then(|_| view.lookup_iri(rdf::TYPE.as_str()));
         for &[s, p, o] in changes {
-            let bucket = buckets.entry(p).or_insert_with(|| {
-                let Some(Term::NamedNode(name)) = view.term(p) else {
-                    return None;
-                };
-                let (out, inn) = match dispatch {
-                    Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
-                    None => (true, true),
-                };
-                (out || inn).then(|| Bucket {
-                    name,
-                    subjects: out.then(Vec::new),
-                    objects: inn.then(Vec::new),
-                })
-            });
+            check()?;
+            let bucket = match buckets.entry(p) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(Term::NamedNode(name)) = view.term(p) else {
+                        return Err(sparkles_core::Error::invalid(
+                            "invalid SHACL change predicate",
+                        )
+                        .into());
+                    };
+                    let (out, inn) = match dispatch {
+                        Some(d) => (d.out.contains_key(&name), d.inn.contains_key(&name)),
+                        None => (true, true),
+                    };
+                    e.insert((out || inn).then(|| Bucket {
+                        name,
+                        subjects: out.then(Vec::new),
+                        objects: inn.then(Vec::new),
+                    }))
+                }
+            };
             if let Some(b) = bucket {
                 if let Some(v) = &mut b.subjects {
                     v.push(s);
@@ -319,7 +346,9 @@ impl<'a> Changed<'a> {
         }
         let mut subjects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
         let mut objects: FxHashMap<NamedNode, Vec<Id>> = FxHashMap::default();
-        for b in buckets.into_values().flatten() {
+        for bucket in buckets.into_values() {
+            check()?;
+            let Some(b) = bucket else { continue };
             match (b.subjects, b.objects) {
                 (Some(xs), Some(ys)) => {
                     objects.insert(b.name.clone(), ys);
@@ -339,8 +368,7 @@ impl<'a> Changed<'a> {
             .chain(objects.values_mut())
             .chain(types.values_mut())
         {
-            v.sort_unstable();
-            v.dedup();
+            sort_dedup(v, &check)?;
         }
         let mut class_types: FxHashMap<usize, Vec<Id>> = FxHashMap::default();
         let mut overflow = Vec::new();
@@ -351,18 +379,25 @@ impl<'a> Changed<'a> {
             let mut entries = 0usize;
             let mut scan_budget = max_visit.saturating_mul(8);
             for (&o, xs) in &types {
-                match superclasses(states, o, max_visit, &mut scan_budget, deadline)? {
+                check()?;
+                match superclasses(states, o, max_visit, &mut scan_budget, opts)? {
                     SuperScan::Found(cs) => {
-                        let cis: Vec<usize> = cs
-                            .into_iter()
-                            .filter_map(|c| match view.term(c) {
-                                Some(Term::NamedNode(n)) => d.class_index.get(&n).copied(),
-                                _ => None,
-                            })
-                            .collect();
+                        let mut cis = Vec::new();
+                        for c in cs {
+                            check()?;
+                            let term = view.term(c).ok_or_else(|| {
+                                sparkles_core::Error::invalid("missing SHACL class term")
+                            })?;
+                            if let Term::NamedNode(n) = term
+                                && let Some(&ci) = d.class_index.get(&n)
+                            {
+                                cis.push(ci);
+                            }
+                        }
                         if entries + cis.len() <= max_visit {
                             entries += cis.len();
                             for ci in cis {
+                                check()?;
                                 class_types.entry(ci).or_default().push(o);
                             }
                         } else {
@@ -373,8 +408,7 @@ impl<'a> Changed<'a> {
                     SuperScan::Budget => return Ok(Err(Fallback::Budget)),
                 }
             }
-            overflow.sort_unstable();
-            overflow.dedup();
+            sort_dedup(&mut overflow, &check)?;
         }
         Ok(Ok(Changed {
             changes,
@@ -388,25 +422,43 @@ impl<'a> Changed<'a> {
 
     /// The groups of `d` some change reaches, in shape and group order. Their number is
     /// bounded by the size of the index, not by the number of changes.
-    fn reached(&self, d: &Dispatch) -> std::collections::BTreeSet<GroupRef> {
+    fn reached(
+        &self,
+        d: &Dispatch,
+        check: &impl Fn() -> sparkles_core::Result<()>,
+    ) -> sparkles_core::Result<std::collections::BTreeSet<GroupRef>> {
         let mut out = std::collections::BTreeSet::new();
-        for n in self.subjects.keys() {
-            out.extend(d.out.get(n).into_iter().flatten().copied());
-        }
-        for n in self.objects.keys() {
-            out.extend(d.inn.get(n).into_iter().flatten().copied());
+        let mut add = |groups: &[GroupRef]| -> sparkles_core::Result<()> {
+            for &group in groups {
+                check()?;
+                out.insert(group);
+            }
+            Ok(())
+        };
+        for (buckets, index) in [(&self.subjects, &d.out), (&self.objects, &d.inn)] {
+            for n in buckets.keys() {
+                check()?;
+                if let Some(groups) = index.get(n) {
+                    add(groups)?;
+                }
+            }
         }
         if !self.changes.is_empty() {
-            out.extend(d.any_out.iter().chain(&d.any_in).copied());
+            add(&d.any_out)?;
+            add(&d.any_in)?;
         }
         if self.overflow.is_empty() {
             for &ci in self.class_types.keys() {
-                out.extend(d.class_groups[ci].iter().copied());
+                check()?;
+                add(&d.class_groups[ci])?;
             }
         } else {
-            out.extend(d.class_groups.iter().flatten().copied());
+            for groups in &d.class_groups {
+                check()?;
+                add(groups)?;
+            }
         }
-        out
+        Ok(out)
     }
 
     /// Visit the changed nodes group `g` reads (with repeats), `classes` being the
@@ -416,6 +468,7 @@ impl<'a> Changed<'a> {
         &self,
         g: &Group,
         classes: Option<&[usize]>,
+        check: &impl Fn() -> sparkles_core::Result<()>,
         f: &mut dyn FnMut(Id) -> anyhow::Result<bool>,
     ) -> anyhow::Result<bool> {
         let all = |ids: &[Id], f: &mut dyn FnMut(Id) -> anyhow::Result<bool>| {
@@ -434,6 +487,7 @@ impl<'a> Changed<'a> {
             }
         } else {
             for p in &g.out.set {
+                check()?;
                 if classes.is_some() && p.as_ref() == rdf::TYPE {
                     continue;
                 }
@@ -452,6 +506,7 @@ impl<'a> Changed<'a> {
             }
         } else {
             for p in &g.inn.set {
+                check()?;
                 if let Some(v) = self.objects.get(p)
                     && !all(v, f)?
                 {
@@ -461,7 +516,9 @@ impl<'a> Changed<'a> {
         }
         if let Some(cs) = classes {
             for ci in cs {
+                check()?;
                 for o in self.class_types.get(ci).into_iter().flatten() {
+                    check()?;
                     if let Some(v) = self.types.get(o)
                         && !all(v, f)?
                     {
@@ -1265,6 +1322,18 @@ impl Model {
         self.uses_classes
     }
 
+    pub(crate) fn reads_predicate(&self, view: &Snapshot, p: Id) -> sparkles_core::Result<bool> {
+        let Some(Term::NamedNode(name)) = view.term(p) else {
+            return Err(sparkles_core::Error::invalid(
+                "invalid SHACL change predicate",
+            ));
+        };
+        Ok(self
+            .reads
+            .as_ref()
+            .is_none_or(|reads| reads.contains(&name)))
+    }
+
     /// Whether a change with one of these predicates can change a validation.
     pub fn reads_any(&self, view: &Snapshot, preds: &FxHashSet<Id>) -> bool {
         match &self.reads {
@@ -1296,16 +1365,21 @@ impl Model {
         changes: &[[Id; 3]],
         tuning: &Tuning,
         last_focus: &[Option<usize>],
-        deadline: Option<std::time::Instant>,
+        opts: Option<&crate::ValidateOptions>,
     ) -> anyhow::Result<Result<Vec<Option<Vec<Id>>>, Fallback>> {
+        let defaults = crate::ValidateOptions::default();
+        let controls = opts.unwrap_or(&defaults);
+        let check = || bounded::check_controls(controls, controls.deadline);
+        let mut work = bounded::Work::reverse(controls, tuning.max_visit);
+        check()?;
         let d = self.dispatch.as_ref();
-        let changed = match Changed::new(view, changes, d, states, tuning.max_visit, deadline)? {
+        let changed = match Changed::new(view, changes, d, states, tuning.max_visit, opts)? {
             Ok(c) => c,
             Err(f) => return Ok(Err(f)),
         };
         // the groups to visit: those the index reaches, or every group
         let reached: Box<dyn Iterator<Item = GroupRef>> = match d {
-            Some(d) => Box::new(changed.reached(d).into_iter()),
+            Some(d) => Box::new(changed.reached(d, &check)?.into_iter()),
             None => Box::new(self.plans.iter().enumerate().flat_map(|(si, p)| {
                 let n = match p {
                     Some(Plan::Local(groups)) => groups.len(),
@@ -1318,11 +1392,11 @@ impl Model {
         let mut total = 0usize;
         let mut cache: FxHashMap<&[PropertyPath], CPath> = FxHashMap::default();
         // the shapes no change reaches are validated on no node
-        let mut out: Vec<Option<Vec<Id>>> = self
-            .plans
-            .iter()
-            .map(|p| matches!(p, Some(Plan::Local(_))).then(Vec::new))
-            .collect();
+        let mut out = Vec::new();
+        for plan in &self.plans {
+            check()?;
+            out.push(matches!(plan, Some(Plan::Local(_))).then(Vec::new));
+        }
         let mut reached = reached.peekable();
         while let Some(&(si, _)) = reached.peek() {
             let Some(Plan::Local(groups)) = &self.plans[si] else {
@@ -1342,8 +1416,18 @@ impl Model {
                     || (n > tuning.share_floor && share_limit.is_some_and(|l| n > l))
             };
             let mut nodes: FxHashSet<Id> = FxHashSet::default();
-            let mut budget = None;
+            let mut admit = |id| {
+                if nodes.contains(&id) {
+                    return true;
+                }
+                if over(nodes.len() + 1) {
+                    return false;
+                }
+                nodes.insert(id);
+                true
+            };
             while let Some((_, gi)) = reached.next_if(|&(s, _)| s == si) {
+                check()?;
                 let g = &groups[gi];
                 let classes = if g.prefix.is_empty() { classes } else { None };
                 let mut first = true;
@@ -1351,15 +1435,22 @@ impl Model {
                 let rev = if g.prefix.is_empty() {
                     None
                 } else {
-                    Some(&*cache.entry(&g.prefix).or_insert_with(|| {
-                        let seq = PropertyPath::Sequence(g.prefix.clone());
-                        CPath::Inverse(Box::new(CPath::compile(&seq, &mut |n| {
-                            view.lookup_iri(n.as_str())
-                                .unwrap_or(Id::local(u64::MAX >> 8))
-                        })))
-                    }))
+                    if !cache.contains_key(g.prefix.as_slice()) {
+                        let mut seq = Vec::new();
+                        for path in &g.prefix {
+                            check()?;
+                            seq.push(CPath::compile_checked(
+                                path,
+                                &mut |n| view.lookup_iri(n.as_str()).unwrap_or(Id::UNDEF),
+                                &check,
+                            )?);
+                        }
+                        cache.insert(&g.prefix, CPath::Inverse(Box::new(CPath::Seq(seq))));
+                    }
+                    Some(&cache[g.prefix.as_slice()])
                 };
-                let done = changed.each_node(g, classes, &mut |x| {
+                let done = changed.each_node(g, classes, &check, &mut |x| {
+                    check()?;
                     if first {
                         first = false;
                         #[cfg(test)]
@@ -1368,7 +1459,7 @@ impl Model {
                     #[cfg(test)]
                     observe_node();
                     let Some(rev) = rev else {
-                        return Ok(!(nodes.insert(x) && over(nodes.len())));
+                        return Ok(admit(x));
                     };
                     if !seen.insert(x) {
                         return Ok(true);
@@ -1379,9 +1470,7 @@ impl Model {
                         // or at the first focus node past the focus budget, before the
                         // rest of its readers are read
                         let left = tuning.max_visit.saturating_sub(visited);
-                        let Some(n) = rev.stream_bounded(data, x, left, &mut |f| {
-                            !(nodes.insert(f) && over(nodes.len()))
-                        })?
+                        let Some(n) = rev.stream_bounded(data, x, left, &mut work, &mut admit)?
                         else {
                             return Ok(false);
                         };
@@ -1390,17 +1479,17 @@ impl Model {
                     Ok(true)
                 })?;
                 if !done {
-                    budget = Some(Fallback::Budget);
-                    break;
+                    return Ok(Err(Fallback::Budget));
                 }
             }
-            if let Some(f) = budget {
-                return Ok(Err(f));
-            }
             total += nodes.len();
-            let mut nodes: Vec<Id> = nodes.into_iter().collect();
-            nodes.sort_unstable();
-            out[si] = Some(nodes);
+            let mut ordered = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                check()?;
+                ordered.push(node);
+            }
+            sparkles_budget::sort_checked(&mut ordered, check)?;
+            out[si] = Some(ordered);
         }
         Ok(Ok(out))
     }
@@ -1419,7 +1508,7 @@ enum SuperScan {
 /// Look up `class` and its transitive `rdfs:subClassOf` superclasses across `states`.
 ///
 /// The scan streams raw index rows before graph filtering and deduplication so every row
-/// read counts against `scan_budget` and polls `deadline`. A class whose distinct
+/// read counts against `scan_budget` and polls the caller controls. A class whose distinct
 /// superclass closure exceeds `max` returns `SuperScan::Overflow`, and exhausting
 /// `scan_budget` across the write returns `SuperScan::Budget`.
 fn superclasses(
@@ -1427,11 +1516,13 @@ fn superclasses(
     class: Id,
     max: usize,
     scan_budget: &mut usize,
-    deadline: Option<std::time::Instant>,
+    opts: Option<&crate::ValidateOptions>,
 ) -> anyhow::Result<SuperScan> {
     let mut all = FxHashSet::default();
     all.insert(class);
-    let check = || crate::data::check_deadline(deadline);
+    let defaults = crate::ValidateOptions::default();
+    let check =
+        || bounded::check_controls(opts.unwrap_or(&defaults), opts.and_then(|o| o.deadline));
     for data in states.iter().flatten() {
         let mut seen = FxHashSet::default();
         seen.insert(class);

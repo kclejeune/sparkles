@@ -120,7 +120,7 @@ impl DataGraph {
         let mut ids = Vec::with_capacity(shapes.terms.len());
         let known = d.snap.dvocab_len;
         for (i, term) in shapes.terms.iter().enumerate() {
-            if i % 256 == 0 {
+            if i % 32 == 0 {
                 check()?;
             }
             if let Some(prior) = reuse {
@@ -253,10 +253,6 @@ impl DataGraph {
     }
 
     /// All SHACL instances of `class`.
-    pub fn instances(&self, class: Id) -> Result<Vec<Id>> {
-        self.instances_checked(class, || Ok(()))
-    }
-
     pub fn instances_checked(
         &self,
         class: Id,
@@ -326,21 +322,6 @@ impl DataGraph {
         Ok(found)
     }
 
-    /// Stream the distinct objects of `(s, p, ?)` from the index scan; `f` returns
-    /// `false` to stop the scan, so the rows after it are not read.
-    pub(crate) fn stream_objects(
-        &self,
-        s: Id,
-        p: Id,
-        mut f: impl FnMut(Id) -> bool,
-    ) -> sparkles_core::Result<()> {
-        self.graph.scan_objects(s, p, |v| {
-            #[cfg(test)]
-            observe_row();
-            f(v)
-        })
-    }
-
     /// Stream distinct objects of `(s, p, ?)` while charging every raw index row against
     /// `budget` and polling `check` before graph filtering and deduplication. Returns
     /// `Ok(true)` if the scan completed or `f` stopped it, or `Ok(false)` if `budget` ran out.
@@ -368,7 +349,7 @@ impl DataGraph {
                         let graphs = &b.cols[3][st..en];
                         for i in 0..objs.len() {
                             rows += 1;
-                            if rows.is_multiple_of(256) {
+                            if rows.is_multiple_of(32) {
                                 check()?;
                             }
                             if *budget == 0 {
@@ -391,7 +372,7 @@ impl DataGraph {
                     }
                     Chunk::Row(k) => {
                         rows += 1;
-                        if rows.is_multiple_of(256) {
+                        if rows.is_multiple_of(32) {
                             check()?;
                         }
                         if *budget == 0 {
@@ -415,21 +396,6 @@ impl DataGraph {
                 Ok(true)
             })?;
         Ok(!budget_hit)
-    }
-
-    /// Stream the distinct subjects of `(?, p, o)` from the index scan; `f` returns
-    /// `false` to stop the scan, so the rows after it are not read.
-    pub(crate) fn stream_subjects(
-        &self,
-        p: Id,
-        o: Id,
-        mut f: impl FnMut(Id) -> bool,
-    ) -> sparkles_core::Result<()> {
-        self.graph.scan_subjects(p, o, |v| {
-            #[cfg(test)]
-            observe_row();
-            f(v)
-        })
     }
 
     /// Collect distinct objects of `(s, p, ?)` into a caller-reused buffer, polling `check`.
@@ -627,7 +593,7 @@ pub(crate) fn read_graph_by_id(snap: &Snapshot, g: Id, deadline: Option<Instant>
             match c {
                 Chunk::Block(b, s, e) => {
                     for i in s..e {
-                        if i % 256 == 0 {
+                        if i % 32 == 0 {
                             check_deadline(deadline)?;
                         }
                         add(b.key(i))?;
@@ -771,12 +737,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn observe_row() {
+pub(crate) fn observe_row() {
     ROWS.with(|r| r.set(r.get() + 1));
 }
 
-/// The rows [`DataGraph::stream_objects`] and [`DataGraph::stream_subjects`] have read
-/// on this thread since the last call.
+/// Rows read by streaming dependency scans on this thread since the last call.
 #[cfg(test)]
 pub(crate) fn take_rows_streamed() -> usize {
     ROWS.with(|r| r.replace(0))

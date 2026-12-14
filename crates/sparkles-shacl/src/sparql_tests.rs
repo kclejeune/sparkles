@@ -736,3 +736,21 @@ fn volatile_and_property_function_queries_fall_back_to_per_focus_plans() {
     .unwrap();
     assert!(super::prepare_batched_ask(&ask_apf).is_none());
 }
+
+#[test]
+fn bound_query_ids_must_decode_before_validation() {
+    use crate::validate::Engine;
+    use sparkles_core::id::Id;
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let shapes = crate::Shapes::default();
+    let (data, ids) =
+        crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+    let engine = Engine::new(&shapes, &data, ids, &Default::default()).unwrap();
+    let query = sparkles_core::sparql::parse_query("SELECT ?x WHERE {}", None, &[]).unwrap();
+    let (_, ctx) = engine.run_query(&query, &[]).unwrap();
+    assert_eq!(Engine::result_term(&ctx, Id::UNDEF).unwrap(), None);
+    for missing in [Id::delta(999), Id::local(999), Id::vocab(999)] {
+        assert!(Engine::result_term(&ctx, missing).is_err());
+        assert!(Engine::fresh_result_term(&ctx, missing, "q").is_err());
+    }
+}

@@ -1462,7 +1462,9 @@ impl Engine<'_> {
         }
         match id.tag() {
             Tag::Undef | Tag::Special => Ok(None),
-            _ => Ok(ctx.term_checked(id)?),
+            _ => Ok(Some(ctx.term_checked(id)?.ok_or_else(|| {
+                sparkles_core::Error::invalid("missing SHACL query result term")
+            })?)),
         }
     }
 

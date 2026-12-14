@@ -305,7 +305,9 @@ impl CPath {
         limit: usize,
     ) -> anyhow::Result<Option<Vec<Id>>> {
         let mut out = Vec::new();
-        let n = self.stream_bounded(data, node, limit, &mut |v| {
+        let opts = Default::default();
+        let mut work = crate::incremental::bounded::Work::new(&opts, u64::MAX);
+        let n = self.stream_bounded(data, node, limit, &mut work, &mut |v| {
             out.push(v);
             true
         })?;
@@ -323,102 +325,30 @@ impl CPath {
         data: &DataGraph,
         node: Id,
         limit: usize,
+        work: &mut crate::incremental::bounded::Work<'_>,
         f: &mut dyn FnMut(Id) -> bool,
     ) -> anyhow::Result<Option<usize>> {
+        use sparkles_core::error::{Budget, BudgetKind, Error};
         let mut seen = FxHashSet::default();
-        let done = self.walk(data, node, false, &mut |v| {
-            !seen.insert(v) || (seen.len() <= limit && f(v))
-        })?;
-        Ok(done.then_some(seen.len()))
-    }
-
-    /// Stream the value nodes reachable from `node` to `emit`, which returns `false` to
-    /// stop the walk. Returns `false` when stopped. Values may repeat.
-    fn walk(
-        &self,
-        data: &DataGraph,
-        node: Id,
-        inverse: bool,
-        emit: &mut dyn FnMut(Id) -> bool,
-    ) -> anyhow::Result<bool> {
-        match self {
-            CPath::Pred(p) => {
-                let mut go = true;
-                let f = |v| {
-                    go = emit(v);
-                    go
-                };
-                if inverse {
-                    data.stream_subjects(*p, node, f)?;
-                } else {
-                    data.stream_objects(node, *p, f)?;
-                }
-                Ok(go)
-            }
-            CPath::Inverse(x) => x.walk(data, node, !inverse, emit),
-            CPath::Alt(xs) => {
-                for x in xs {
-                    if !x.walk(data, node, inverse, emit)? {
-                        return Ok(false);
+        let result =
+            crate::incremental::bounded::visit(self, data, node, false, work, &mut |v, work| {
+                if !seen.contains(&v) {
+                    work.charge()?;
+                    if seen.len() == limit || !f(v) {
+                        return Err(Error::BudgetExceeded(Budget {
+                            kind: BudgetKind::ValidationWork,
+                            limit: limit as u64,
+                            requested: (limit as u64).saturating_add(1),
+                        }));
                     }
+                    seen.insert(v);
                 }
-                Ok(true)
-            }
-            CPath::Seq(xs) => {
-                let order: Vec<&CPath> = if inverse {
-                    xs.iter().rev().collect()
-                } else {
-                    xs.iter().collect()
-                };
-                let Some((last, init)) = order.split_last() else {
-                    return Ok(emit(node));
-                };
-                let mut cur = vec![node];
-                for x in init {
-                    let mut next = Vec::new();
-                    let mut seen = FxHashSet::default();
-                    for n in cur {
-                        x.walk(data, n, inverse, &mut |v| {
-                            if seen.insert(v) {
-                                next.push(v);
-                            }
-                            true
-                        })?;
-                    }
-                    cur = next;
-                }
-                for n in cur {
-                    if !last.walk(data, n, inverse, emit)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            CPath::ZeroOrOne(x) => Ok(emit(node) && x.walk(data, node, inverse, emit)?),
-            CPath::ZeroOrMore(x) | CPath::OneOrMore(x) => {
-                let zero = matches!(self, CPath::ZeroOrMore(_));
-                let mut seen = FxHashSet::default();
-                if zero {
-                    seen.insert(node);
-                    if !emit(node) {
-                        return Ok(false);
-                    }
-                }
-                let mut frontier = vec![node];
-                while let Some(n) = frontier.pop() {
-                    let go = x.walk(data, n, inverse, &mut |v| {
-                        if seen.insert(v) {
-                            frontier.push(v);
-                            return emit(v);
-                        }
-                        true
-                    })?;
-                    if !go {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+                Ok(())
+            });
+        match result {
+            Ok(()) => Ok(Some(seen.len())),
+            Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ValidationWork => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -3176,13 +3106,15 @@ mod bounded_walk_tests {
         );
         crate::data::take_rows_streamed();
         let mut seen = 0usize;
+        let opts = Default::default();
+        let mut work = crate::incremental::bounded::Work::new(&opts, u64::MAX);
         let done = star
-            .walk(&data, hub, false, &mut |_| {
+            .stream_bounded(&data, hub, n, &mut work, &mut |_| {
                 seen += 1;
                 seen <= 10
             })
             .unwrap();
-        assert!(!done);
+        assert!(done.is_none());
         assert_eq!(seen, 11, "the walk stops at the first value past the limit");
         // the rows the index scan read, not the values the walk passed on: a walk that
         // collected the hub's edges before emitting would read all of them

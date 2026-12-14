@@ -345,3 +345,61 @@ fn a_strict_write_guard_rejects_a_property_function_downstream_violation() {
             .conforms
     );
 }
+
+#[test]
+fn touched_inverse_readers_keep_prior_violations_and_refuse_partial_reports() {
+    use oxrdf::{GraphName, Literal, Quad};
+    use sparkles_core::error::{BudgetKind, Error};
+    use sparkles_core::sparql::{QueryOptions, update};
+    let store = Store::in_memory(Default::default());
+    update::update(
+        &store,
+        "INSERT DATA { <urn:k> <urn:owner> <urn:root> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let before = store.snapshot();
+    let shapes = Shapes::parse(r#"
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        <urn:S> a sh:NodeShape ; sh:targetNode <urn:root> ;
+          sh:property [ sh:path ( [ sh:inversePath <urn:owner> ] <urn:required> ) ; sh:minCount 1 ] .
+    "#, RdfFormat::Turtle, None).unwrap();
+    update::update(
+        &store,
+        "INSERT DATA { <urn:k> <urn:note> 1 }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let after = store.snapshot();
+    let k = NamedNode::new("urn:k").unwrap();
+    let changes = [Quad::new(
+        k.clone(),
+        NamedNode::new("urn:note").unwrap(),
+        Literal::from(1),
+        GraphName::DefaultGraph,
+    )];
+    let opts = ValidateOptions::default();
+    let full = sparkles_shacl::validate(&after, &shapes, &opts).unwrap();
+    assert_eq!(full.results.len(), 1);
+    let touched = [k.into()];
+    let check = |nodes: &[Term], additional_focus| {
+        validate_affected(
+            &before,
+            &after,
+            &shapes,
+            &changes,
+            nodes,
+            &opts,
+            AffectedLimits {
+                additional_focus,
+                ..Default::default()
+            },
+        )
+    };
+    assert!(check(&[], 0).unwrap().conforms);
+    assert_eq!(rows(&check(&touched, 1).unwrap()), rows(&full));
+    let err = check(&touched, 0).unwrap_err();
+    assert!(
+        matches!(err.downcast_ref::<Error>(), Some(Error::BudgetExceeded(b)) if b.kind == BudgetKind::ValidationWork)
+    );
+}

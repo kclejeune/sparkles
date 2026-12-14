@@ -539,3 +539,45 @@ ex:Pinned a sh:NodeShape ; sh:targetNode ex:pinned ;
     ];
     check("terms", shapes, &data, &writes, None);
 }
+
+#[test]
+fn switching_inverse_branches_preserves_prior_violations() {
+    let shapes = r#"
+ex:S a sh:NodeShape ; sh:targetNode ex:a, ex:b, ex:prior ;
+  sh:property [ sh:path ( [ sh:inversePath ex:owner ] ex:ok ) ; sh:minCount 1 ] .
+"#;
+    let owner = |who| format!("{} {} {}", ex("child"), ex("owner"), ex(who));
+    let ok = format!("{} {} {}", ex("child"), ex("ok"), ex("yes"));
+    let data = [owner("a"), ok.clone()];
+    let writes = [
+        write(&[owner("a")], &[owner("b")]).incremental(2),
+        write(std::slice::from_ref(&ok), &[]).incremental(1),
+        write(&[], &[ok]).incremental(1),
+    ];
+    check("inverse branches", shapes, &data, &writes, None);
+}
+
+#[test]
+fn dead_end_reverse_frontiers_exhaust_the_guard_budget() {
+    let shapes = r#"
+ex:S a sh:NodeShape ; sh:targetNode ex:prior ;
+  sh:property [ sh:path ( ex:absent ex:link ex:value ) ; sh:minCount 1 ] .
+"#;
+    let data: Vec<_> = (0..128)
+        .map(|i| format!("{} {} {}", ex(&format!("n{i}")), ex("link"), ex("hub")))
+        .collect();
+    let edge = format!("{} {} {}", ex("hub"), ex("value"), ex("x"));
+    check(
+        "dead ends",
+        shapes,
+        &data,
+        &[
+            write(&[], std::slice::from_ref(&edge)).expect(Strategy::Full, Some("budget")),
+            write(&[edge], &[]).expect(Strategy::Full, Some("budget")),
+        ],
+        Some(Tuning {
+            max_visit: 4,
+            ..Default::default()
+        }),
+    );
+}

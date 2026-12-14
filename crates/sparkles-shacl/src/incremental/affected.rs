@@ -119,22 +119,23 @@ pub fn validate_affected(
         )
         .into());
     }
-    let (mut post, ids) = DataGraph::new(
+    let (mut post, ids) = DataGraph::new_checked(
         after.clone(),
         opts.data_graph.as_deref(),
         &opts.extra_graphs,
         &opts.exclude_graphs,
         shapes,
+        || work.check(),
     )?;
-    let (pre, _) = DataGraph::new(
+    let (pre, _) = DataGraph::new_checked(
         before.clone(),
         opts.data_graph.as_deref(),
         &opts.extra_graphs,
         &opts.exclude_graphs,
         shapes,
+        || work.check(),
     )?;
-    let mut triples = Vec::new();
-    let mut triple_seen = FxHashSet::default();
+    let mut triples = bounded::Delta::default();
     for quad in changes {
         work.charge()?;
         let graph = match &quad.graph_name {
@@ -154,11 +155,7 @@ pub fn validate_affected(
         let [Some(s), Some(p), Some(o)] = resolved else {
             continue;
         };
-        if !triple_seen.contains(&[s, p, o]) {
-            work.charge()?;
-            triple_seen.insert([s, p, o]);
-            triples.push([s, p, o]);
-        }
+        triples.push([s, p, o], &mut work)?;
     }
     let mut direct = Vec::new();
     let mut direct_seen = FxHashSet::default();
@@ -171,7 +168,7 @@ pub fn validate_affected(
             direct.push(id);
         }
     }
-    let candidates = bounded::candidates(&model, [&post, &pre], &triples, &direct, &mut work)?;
+    let candidates = bounded::candidates(&model, [&post, &pre], triples, &direct, &mut work)?;
     let engine = Engine::new(shapes, &post, ids.clone(), opts)?;
     let targets = Targets::new(&post, &engine);
     let mut extra_seen = FxHashSet::default();

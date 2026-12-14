@@ -8,6 +8,7 @@ use sparkles_core::error::{Budget, BudgetKind, Error, Result};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::store::Chunk;
+use sparkles_core::view_contract::budget::budget_error;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -35,21 +36,13 @@ impl<'a> Work<'a> {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        if self
-            .opts
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            return Err(Error::Cancelled);
-        }
-        if let Some(c) = &self.opts.cancellation {
-            c.check()?;
-        }
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(Error::Timeout);
-        }
-        Ok(())
+        check_controls(self.opts, self.deadline)
+    }
+
+    /// F7 also limits intermediate frontiers and scan rows. One logical visit
+    /// can require several structural and retention steps.
+    pub(crate) fn reverse(opts: &'a ValidateOptions, visits: usize) -> Self {
+        Self::new(opts, (visits as u64).saturating_mul(8))
     }
 
     pub(crate) fn charge(&mut self) -> Result<()> {
@@ -65,6 +58,20 @@ impl<'a> Work<'a> {
         self.used = requested;
         Ok(())
     }
+}
+
+pub(super) fn check_controls(opts: &ValidateOptions, deadline: Option<Instant>) -> Result<()> {
+    if opts
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(Error::Cancelled);
+    }
+    if let Some(c) = &opts.cancellation {
+        c.check()?;
+    }
+    crate::data::check_deadline(deadline)
 }
 
 fn push(out: &mut Vec<Id>, seen: &mut FxHashSet<Id>, n: Id, work: &mut Work<'_>) -> Result<()> {
@@ -196,27 +203,36 @@ pub(crate) fn project_visit<'w>(
     {
         return Ok(());
     }
-    data.snap.scan(perm, prefix, |chunk| {
-        work.check()?;
-        let mut row = |k: &[u64; 4]| -> Result<()> {
-            work.charge()?;
-            if data.sel.accepts(k[3]) {
-                for &column in columns {
-                    emit(Id(k[column]), work)?;
+    let opts = work.opts;
+    let deadline = work.deadline;
+    data.snap.scan_checked(
+        perm,
+        prefix,
+        || check_controls(opts, deadline),
+        |chunk| {
+            work.check()?;
+            let mut row = |k: &[u64; 4]| -> Result<()> {
+                work.charge()?;
+                #[cfg(test)]
+                crate::data::observe_row();
+                if data.sel.accepts(k[3]) {
+                    for &column in columns {
+                        emit(Id(k[column]), work)?;
+                    }
                 }
-            }
-            Ok(())
-        };
-        match chunk {
-            Chunk::Block(b, s, e) => {
-                for i in s..e {
-                    row(&b.key(i))?;
+                Ok(())
+            };
+            match chunk {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        row(&b.key(i))?;
+                    }
                 }
+                Chunk::Row(k) => row(&k)?,
             }
-            Chunk::Row(k) => row(&k)?,
-        }
-        Ok(true)
-    })
+            Ok(true)
+        },
+    )
 }
 
 pub(crate) fn exists(
@@ -232,29 +248,36 @@ pub(crate) fn exists(
         return Ok(false);
     }
     let mut found = false;
-    data.snap.scan(perm, prefix, |chunk| {
-        work.check()?;
-        let mut row = |k: &[u64; 4]| -> Result<bool> {
-            work.charge()?;
-            found = data.sel.accepts(k[3]);
-            Ok(!found)
-        };
-        match chunk {
-            Chunk::Block(b, s, e) => {
-                for i in s..e {
-                    if !row(&b.key(i))? {
+    let opts = work.opts;
+    let deadline = work.deadline;
+    data.snap.scan_checked(
+        perm,
+        prefix,
+        || check_controls(opts, deadline),
+        |chunk| {
+            work.check()?;
+            let mut row = |k: &[u64; 4]| -> Result<bool> {
+                work.charge()?;
+                found = data.sel.accepts(k[3]);
+                Ok(!found)
+            };
+            match chunk {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        if !row(&b.key(i))? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Chunk::Row(k) => {
+                    if !row(&k)? {
                         return Ok(false);
                     }
                 }
             }
-            Chunk::Row(k) => {
-                if !row(&k)? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    })?;
+            Ok(true)
+        },
+    )?;
     Ok(found)
 }
 
@@ -323,19 +346,92 @@ fn compile(path: &super::PropertyPath, data: &DataGraph, work: &mut Work<'_>) ->
     })
 }
 
+/// Keep the admitted delta itself in predicate order. Both directions use the
+/// same range, so a group never has to scan unrelated changes or copy a bucket.
+#[derive(Default)]
+pub(super) struct Delta {
+    rows: Vec<[Id; 3]>,
+    // Keep the reservation until after the buffer drops, including on errors.
+    lease: Option<sparkles_budget::MemoryLease>,
+}
+
+impl Delta {
+    pub(super) fn push(&mut self, row: [Id; 3], work: &mut Work<'_>) -> Result<()> {
+        work.charge()?;
+        if self.rows.len() == self.rows.capacity() {
+            let additional = self.rows.len().max(4);
+            let bytes = (additional + self.rows.len()).saturating_mul(size_of::<[Id; 3]>()) as u64;
+            let peak = bytes.saturating_add(size_of_val(self.rows.as_slice()) as u64);
+            if let Some(limit) = work.opts.query_memory
+                && peak > limit
+            {
+                return Err(Error::BudgetExceeded(Budget {
+                    kind: BudgetKind::Memory,
+                    limit,
+                    requested: peak,
+                }));
+            }
+            // Cover the peak while reallocating, then release the old buffer.
+            let next = work
+                .opts
+                .query_memory_parent
+                .as_ref()
+                .map(|parent| parent.reserve(bytes))
+                .transpose()
+                .map_err(budget_error)?;
+            self.rows.reserve_exact(additional);
+            self.lease = next;
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn starts(
+        &self,
+        preds: &super::Preds,
+        side: usize,
+        data: &DataGraph,
+        work: &mut Work<'_>,
+        mut emit: impl FnMut(Id, &mut Work<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if preds.any {
+            for row in &self.rows {
+                work.charge()?;
+                emit(row[side], work)?;
+            }
+        } else {
+            for name in &preds.set {
+                work.charge()?;
+                let Some(p) = data.snap.lookup_iri(name.as_str()) else {
+                    continue;
+                };
+                let start = self.rows.partition_point(|row| row[1] < p);
+                for row in &self.rows[start..] {
+                    work.charge()?;
+                    if row[1] != p {
+                        break;
+                    }
+                    emit(row[side], work)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Conservative candidate roots per localized shape. Global shapes are marked
 /// separately and require complete bounded actual-target admission by the caller.
 /// Both data states use the vocabulary of one writer's before/after snapshots.
 pub(super) fn candidates(
     model: &super::Model,
     states: [&DataGraph; 2],
-    changes: &[[Id; 3]],
+    mut changes: Delta,
     touched: &[Id],
     work: &mut Work<'_>,
 ) -> Result<Vec<Option<Vec<Id>>>> {
     use super::{FxHashMap, Plan};
     let post = states[0];
-    let mut extra = Vec::new();
+
     if model.uses_classes() {
         let sub = post.snap.lookup_iri(super::rdfs::SUB_CLASS_OF.as_str());
         if let Some(sub) = sub {
@@ -348,23 +444,36 @@ pub(super) fn candidates(
                 CPath::Inverse(Box::new(CPath::Pred(ty))),
             ]);
             let mut seen = FxHashSet::default();
-            for &[class, p, _] in changes {
+            for i in 0..changes.rows.len() {
+                let [class, p, _] = changes.rows[i];
                 work.charge()?;
                 if p != sub {
                     continue;
                 }
                 for data in states {
-                    for instance in eval(&class_instances, data, class, false, work)? {
-                        if !seen.contains(&instance) {
-                            work.charge()?;
-                            seen.insert(instance);
-                            extra.push([instance, ty, class]);
-                        }
-                    }
+                    visit(
+                        &class_instances,
+                        data,
+                        class,
+                        false,
+                        work,
+                        &mut |instance, work| {
+                            if !seen.contains(&instance) {
+                                changes.push([instance, ty, class], work)?;
+                                seen.insert(instance);
+                            }
+                            Ok(())
+                        },
+                    )?;
                 }
             }
         }
     }
+    sparkles_budget::sort_checked_by(
+        &mut changes.rows,
+        || work.check(),
+        |a, b| Ok(a[1].cmp(&b[1])),
+    )?;
     let mut cache = FxHashMap::default();
     let mut selections = Vec::new();
     for plan in &model.plans {
@@ -377,35 +486,26 @@ pub(super) fn candidates(
         let mut seen = FxHashSet::default();
         for group in groups {
             work.charge()?;
-            let matches = |preds: &super::Preds, p: Id| {
-                preds.any
-                    || preds
-                        .set
-                        .iter()
-                        .any(|name| post.snap.lookup_iri(name.as_str()) == Some(p))
-            };
             let mut starts = Vec::new();
             let mut starts_seen = FxHashSet::default();
             // Forms validate every constraint on resources whose shape reads a
             // directly touched node, including pre-existing failures on another
             // property of that node. Exact predicate deltas alone are insufficient.
             for &n in touched {
+                work.charge()?;
                 push(&mut starts, &mut starts_seen, n, work)?;
             }
-            for &[s, p, o] in changes.iter().chain(extra.iter()) {
-                work.charge()?;
-                if matches(&group.out, p) {
-                    push(&mut starts, &mut starts_seen, s, work)?;
-                }
-                if matches(&group.inn, p) {
-                    push(&mut starts, &mut starts_seen, o, work)?;
-                }
+            for (preds, side) in [(&group.out, 0), (&group.inn, 2)] {
+                changes.starts(preds, side, post, work, |n, work| {
+                    push(&mut starts, &mut starts_seen, n, work)
+                })?;
             }
             if starts.is_empty() {
                 continue;
             }
             if group.prefix.is_empty() {
                 for n in starts {
+                    work.charge()?;
                     push(&mut nodes, &mut seen, n, work)?;
                 }
                 continue;
@@ -425,13 +525,13 @@ pub(super) fn candidates(
             let path = &cache[group.prefix.as_slice()];
             for start in starts {
                 for data in states {
-                    for n in eval(path, data, start, false, work)? {
-                        push(&mut nodes, &mut seen, n, work)?;
-                    }
+                    visit(path, data, start, false, work, &mut |n, work| {
+                        push(&mut nodes, &mut seen, n, work)
+                    })?;
                 }
             }
         }
-        nodes.sort_unstable();
+        sparkles_budget::sort_checked(&mut nodes, || work.check())?;
         selections.push(Some(nodes));
     }
     Ok(selections)
@@ -476,6 +576,94 @@ mod tests {
     }
 
     #[test]
+    fn predicate_ranges_skip_unrelated_changes_and_poll_duplicate_starts() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let opts = ValidateOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let graph = data("<urn:a> <urn:p> <urn:b> . <urn:c> <urn:q> <urn:d> .", &opts);
+        let p = graph.snap.lookup_iri("urn:p").unwrap();
+        let q = graph.snap.lookup_iri("urn:q").unwrap();
+        let preds = super::super::Preds {
+            any: false,
+            set: vec![NamedNode::new("urn:p").unwrap()],
+        };
+        let mut delta = Delta::default();
+        let mut work = Work::new(&opts, 2000);
+        for _ in 0..1000 {
+            delta.push([p, q, p], &mut work).unwrap();
+        }
+        for _ in 0..100 {
+            delta.push([p, p, q], &mut work).unwrap();
+        }
+        delta.rows.sort_unstable_by_key(|r| r[1]);
+        let mut work = Work::new(&opts, 102);
+        delta
+            .starts(&preds, 2, &graph, &mut work, |n, _| {
+                assert_eq!(n, q);
+                Ok(())
+            })
+            .unwrap();
+        let mut work = Work::new(&opts, 102);
+        let mut visited = 0;
+        let result = delta.starts(&preds, 0, &graph, &mut work, |n, _| {
+            assert_eq!(n, p);
+            visited += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(visited, 1);
+    }
+
+    #[test]
+    fn delta_refuses_growth_before_allocation_and_releases_on_error() {
+        use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+        use std::sync::atomic::AtomicU64;
+        let live = Arc::new(AtomicU64::new(0));
+        let reserve = live.clone();
+        let release = live.clone();
+        let limit = 4 * size_of::<[Id; 3]>() as u64;
+        let parent = MemoryDomain::new().parent(
+            move |bytes| {
+                if bytes + reserve.load(Ordering::Relaxed) > limit {
+                    return Err(ParentRefused::Limit {
+                        limit,
+                        requested: bytes,
+                        scope: Scope::Work,
+                    });
+                }
+                reserve.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            },
+            move |bytes| {
+                release.fetch_sub(bytes, Ordering::Relaxed);
+            },
+        );
+        let opts = ValidateOptions {
+            query_memory_parent: Some(parent),
+            ..Default::default()
+        };
+        let mut work = Work::new(&opts, 100);
+        let mut delta = Delta::default();
+        for _ in 0..4 {
+            delta.push([Id::UNDEF; 3], &mut work).unwrap();
+        }
+        assert_eq!(live.load(Ordering::Relaxed), limit);
+        assert!(matches!(
+            delta.push([Id::UNDEF; 3], &mut work),
+            Err(Error::BudgetExceeded(Budget {
+                kind: BudgetKind::ServerMemory,
+                ..
+            }))
+        ));
+        assert_eq!(delta.rows.capacity(), 4);
+        drop(delta);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn localized_candidates_find_far_targets_and_deleted_connecting_paths() {
         use crate::incremental::Model;
         use oxrdf::{Literal, Term};
@@ -502,7 +690,10 @@ mod tests {
         let selected = candidates(
             &model,
             [&post, &pre],
-            &changes,
+            Delta {
+                rows: changes.into(),
+                lease: None,
+            },
             &[],
             &mut Work::new(&opts, 10_000),
         )
