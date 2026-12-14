@@ -48,6 +48,8 @@ Press `Ctrl+K`, `Cmd+K`, or `/` outside inputs to search: `@` entity, `#` datase
 
 ## Known gaps
 
+Browser workbench features inherit server-side access control and dataset limits, with detailed constraints documented in the editing and query guides.
+
 ### Web UI
 
 Actions depend on branch, grants, and graph size ([editing](ontology-workbench.md#known-gaps), [query](explore-and-query.md#known-gaps) limits).

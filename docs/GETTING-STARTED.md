@@ -175,6 +175,8 @@ Backup and spill encryption are optional; use host volume encryption for live in
 
 ## Deep-dive guides by track
 
+Topic guides cover the ontology workbench, MCP and GraphRAG workflows, SPARQL and reasoning engines, hybrid search, and versioned storage in depth.
+
 | Track | Focus | Guide |
 |---|---|---|
 | Ontology workbench | OWL 2, SKOS, SHACL editing in `/ui/` with classification, DL Query, and branches. | [Ontology workbench](visualization/ontology-workbench.md) |

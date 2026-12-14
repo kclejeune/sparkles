@@ -56,7 +56,7 @@ sparkles map apply org-import --loc ./data/org --dry-run
 
 ## Transactions and durability
 
-The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes between transactional delta staging and bulk generation rebuilds. Multi-operation updates, open write transactions, per-quad graph checks, and patches containing any delete row stay transactional.
+The [load planner](../../crates/sparkles-core/src/store/load_plan.rs) routes between transactional delta staging and bulk generation rebuilds. Multi-operation updates, open write transactions, source loads restricted to particular graphs, and patches containing any delete row stay transactional.
 
 ```mermaid
 flowchart TD
@@ -75,8 +75,10 @@ flowchart TD
 | Input | Rebuild condition |
 |---|---|
 | Empty store load | Rebuilds unless all sources are streams totaling ≤ 8 MiB decompressed. |
-| Populated store, replacement, standalone `LOAD` | File estimate > 250,000 quads or streams > 20,000,000 decompressed bytes. |
-| Staged bulk insert or patch | Batch > 250,000 quads with no triple protections, managed-graph edits, control records, or deletes. |
+| Populated store, replacement, standalone `LOAD` | File estimate exceeds 250,000 quads or streams exceed 20,000,000 decompressed bytes at the default configurable threshold. |
+| Staged bulk insert or patch | Batch exceeds 250,000 quads at the default threshold with no triple protections, permission to change managed graphs, control records, or delete rows. |
+
+A source load restricted to particular graphs requires per-quad checks in a transaction, whereas a staged batch has already checked graph membership. Permission to change managed graphs prevents bulk rebuilding even when the batch contains no managed-graph edits, and a patch stays transactional once it encounters any delete row, even if the triple was absent.
 
 Write guards inspect either candidate before publication; rejections keep the prior head. Rebuilds swap `CURRENT` atomically; ordinary commits sync WAL and new terms before publishing ([commit sequence](../ARCHITECTURE.md#the-commit-boundary-durability-validation-and-previews)). Readers and the writer share [persistent delta and control maps](../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome).
 

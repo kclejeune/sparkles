@@ -87,7 +87,7 @@ Each permutation overlays structurally shared ordered sets for inserts and delet
 
 Sources: [IDs](../crates/sparkles-core/src/id.rs), [vocabularies](../crates/sparkles-core/src/vocab.rs), [indexes](../crates/sparkles-core/src/index.rs), [builder](../crates/sparkles-core/src/builder.rs), [store](../crates/sparkles-core/src/store.rs).
 
-## Query execution and where optimizations live
+## Query execution and optimizations
 
 `spargebra` parses SPARQL into algebra, which Sparkles plans using statistics, pruned dynamic programming (bounded by greedy/round fallbacks on large groups), characteristic sets, and sampled filter selectivity. Operators exchange 64-bit ID columns via merge, galloping, hash, or index joins, guarding every fast path with applicability checks and generic fallbacks.
 
@@ -238,7 +238,7 @@ Schema discovery, reasoning, and validation stay decoupled. Read-only GraphQL co
 
 Sources: [text.rs](../crates/sparkles-core/src/text.rs), [vector.rs](../crates/sparkles-core/src/store/vector.rs), [geo.rs](../crates/sparkles-core/src/store/geo.rs), [reasoning](../crates/sparkles/src/reasoning/mod.rs), [freshness](specs/C08-inference-freshness.md).
 
-## Server policy, agents and tooling reuse the engine
+## Server policy, agents and shared tooling
 
 HTTP endpoints, MCP tools, Ask, and ingestion share engine-enforced access views, write guards, and review branches.
 
@@ -248,7 +248,7 @@ HTTP endpoints, MCP tools, Ask, and ingestion share engine-enforced access views
 
 Authentication establishes a principal; authorization derives dataset, branch, endpoint, graph, and triple views. All reads, update `WHERE` clauses, schema reports, search candidates, and diffs execute against that view. Triple protections mask hidden quads as removals and isolate caches. Writes check both pre-state and post-state (including no-ops).
 
-Enforcing visibility below HTTP prevents GraphQL, MCP, and optimized scans from bypassing grants. Whole-dataset operations (full validation, data-dependent protected feeds) reject restricted callers. Inferred graphs carry separate protection so entailments cannot leak hidden triples; visibility hides triples, not IRIs inside visible triples.
+Enforcing visibility below HTTP prevents GraphQL, MCP, and optimized scans from bypassing grants. Whole-dataset operations, including full validation and data-dependent protected feeds, reject restricted callers. The inferred graph carries separate protection because materialized inferences can disclose hidden asserted facts when inference visibility is granted or `hide_inferences` is disabled. Visibility hides triples rather than IRIs referenced inside visible triples.
 
 ### Agent memory, MCP and model workflows
 

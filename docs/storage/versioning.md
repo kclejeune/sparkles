@@ -17,7 +17,7 @@ Sparkles assigns each dataset a durable UUID and monotonic commit numbers:
 
 ## Time travel and snapshots
 
-Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery accept `?at=commit:N`, `time:…`, or `snapshot:NAME`, plus Memento headers and `Accept-Datetime`. CLI supports `--at` on `query`, `dump`, and `clone`.
+Query, explain, Graph Store `GET`, SHACL validation, stats, and schema discovery accept `?at=commit:N`, `time:…`, or `snapshot:NAME` selectors alongside Memento headers. Only Graph Store Protocol routes implement `Accept-Datetime`. The CLI supports `--at` on `query`, `dump`, and `clone`.
 
 Pin commit 1 before inserting a second triple (`--at snapshot:first` returns `1`, head returns `2`):
 
@@ -79,6 +79,8 @@ Serialization preserves cross-graph blank nodes (including `cdt:List`/`cdt:Map`;
 See [USAGE.md](../USAGE.md#branches-and-merges) and [API.md](../API.md#branches-and-merges).
 
 ## Known gaps
+
+The current versioning, replication, and Git sync implementations carry the following operational and format boundaries.
 
 - **Historical reads:** Need retained generations; historical full-text needs `text: true` snapshots. Backups/clones omit snapshot text; pins do not auto-rebase.
 - **Change log:** Bulk commits > 1,000,000 quads into populated stores log counts only; immediate post-load crashes can omit entries.
