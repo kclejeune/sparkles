@@ -539,6 +539,10 @@ pub const SPILL: FileKind = FileKind {
     reads: &[2],
 };
 
+/// A repository holds versioned manifests and blobs. Standalone compressed
+/// RDF archives have no repository marker.
+pub const BACKUP_REPOSITORY_MARKER: &str = "sparkles-repo.json";
+
 /// The layout marker of a backup repository.
 pub const BACKUP_LAYOUT: FileKind = FileKind {
     id: "backup-layout",

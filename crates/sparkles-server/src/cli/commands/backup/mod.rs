@@ -82,7 +82,13 @@ pub fn run(args: BackupArgs, opts: StoreOptions) -> Result<()> {
     } = args;
     // clap requires --loc without a subcommand
     let loc = loc.context("--loc is required")?;
-    let store = Store::open(&loc, opts)?;
+    if out
+        .join(sparkles::formats::BACKUP_REPOSITORY_MARKER)
+        .exists()
+    {
+        bail!("--out is a backup repository. Use backup create --repo for repository backups");
+    }
+    let store = Store::open_existing(&loc, opts, None)?;
     let (resources, catalog_name) = license.catalog(&loc)?;
     let catalog = resources::export::read(&resources);
     let snap = store.snapshot();
@@ -111,7 +117,7 @@ pub fn run(args: BackupArgs, opts: StoreOptions) -> Result<()> {
     let p = store.backup_with(&out, &name, codec, compress.level(), compress.threads())?;
     let size = std::fs::metadata(&p).map_or(0, |m| m.len());
     eprintln!(
-        "backup written to {} ({}, {:.1}s)",
+        "N-Quads archive written to {} ({}, {:.1}s)",
         p.display(),
         sparkles::error::human_bytes(size),
         t.elapsed().as_secs_f64()
