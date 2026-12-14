@@ -203,23 +203,31 @@ fn plain(p: &ObjectPropertyExpression) -> bool {
 }
 
 /// Visits the individuals without a name that an assertion is about.
-pub(super) fn nameless<'a>(ax: &'a K, f: &mut impl FnMut(&'a Individual)) {
+pub(super) fn nameless<'a>(
+    ax: &'a K,
+    scan: &mut TerminologyScan<'_>,
+    f: &mut impl FnMut(&'a Individual) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mut one = |i: &'a Individual| {
+        scan.step()?;
+        #[cfg(test)]
+        tests::SECONDARY_VISITS.set(tests::SECONDARY_VISITS.get() + 1);
         if matches!(i, Individual::Anonymous(_)) {
-            f(i)
+            f(i)?;
         }
+        Ok(())
     };
     match ax {
         K::ClassAssertion(_, i)
         | K::DataPropertyAssertion(_, i, _)
         | K::NegativeDataPropertyAssertion(_, i, _) => one(i),
         K::ObjectPropertyAssertion(_, a, b) | K::NegativeObjectPropertyAssertion(_, a, b) => {
-            one(a);
-            one(b);
+            one(a)?;
+            one(b)
         }
-        K::SameIndividual(is) => is.iter().for_each(one),
-        K::DifferentIndividuals(is) => is.iter().for_each(one),
-        _ => {}
+        K::SameIndividual(is) => is.iter().try_for_each(one),
+        K::DifferentIndividuals(is) => is.iter().try_for_each(one),
+        _ => Ok(()),
     }
 }
 

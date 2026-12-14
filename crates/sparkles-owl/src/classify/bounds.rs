@@ -2509,6 +2509,23 @@ fn top(p: &ObjectPropertyExpression) -> bool {
     p.named().as_str() == crate::vocab::OWL_TOP_OBJECT_PROPERTY
 }
 
+/// Keep one cancellation interval across rows, entities and any second pass
+/// over class expressions or individuals, including short lists.
+struct TerminologyScan<'a> {
+    limits: &'a Limits,
+    steps: usize,
+}
+
+impl TerminologyScan<'_> {
+    fn step(&mut self) -> Result<(), Error> {
+        if self.steps.is_multiple_of(32) {
+            poll(self.limits)?;
+        }
+        self.steps += 1;
+        Ok(())
+    }
+}
+
 /// Whether a disjoint union of two interpretations moves the extension of `e` on each
 /// part only as the position allows, for its restrictions over the top object property:
 /// in a positive position an element of a part that has `e` in the part has it in the
@@ -2516,53 +2533,77 @@ fn top(p: &ObjectPropertyExpression) -> bool {
 /// The top object property relates every two elements of the union, so an existential or
 /// an at-least restriction over it only gains elements and a universal or an at-most
 /// restriction over it only loses them. `false` past the bound on nodes.
-fn top_kept(e: &C, pos: bool, left: &mut usize) -> bool {
+fn top_kept(
+    e: &C,
+    pos: bool,
+    left: &mut usize,
+    scan: &mut TerminologyScan<'_>,
+) -> Result<bool, Error> {
+    scan.step()?;
+    #[cfg(test)]
+    tests::SECONDARY_VISITS.set(tests::SECONDARY_VISITS.get() + 1);
     let Some(rest) = left.checked_sub(1) else {
-        return false;
+        return Ok(false);
     };
     *left = rest;
-    let filler = |f: &Option<Box<C>>, pos: bool, left: &mut usize| {
-        f.as_ref().is_none_or(|f| top_kept(f, pos, left))
+    let mut filler = |f: &Option<Box<C>>, pos| {
+        f.as_ref()
+            .map_or(Ok(true), |f| top_kept(f, pos, left, scan))
     };
-    match e {
+    Ok(match e {
         C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-            cs.iter().all(|c| top_kept(c, pos, left))
+            for c in cs {
+                if !top_kept(c, pos, left, scan)? {
+                    return Ok(false);
+                }
+            }
+            true
         }
-        C::ObjectComplementOf(c) => top_kept(c, !pos, left),
-        C::ObjectSomeValuesFrom(p, f) => (pos || !top(p)) && top_kept(f, pos, left),
-        C::ObjectAllValuesFrom(p, f) => (!pos || !top(p)) && top_kept(f, pos, left),
+        C::ObjectComplementOf(c) => top_kept(c, !pos, left, scan)?,
+        C::ObjectSomeValuesFrom(p, f) => (pos || !top(p)) && top_kept(f, pos, left, scan)?,
+        C::ObjectAllValuesFrom(p, f) => (!pos || !top(p)) && top_kept(f, pos, left, scan)?,
         C::ObjectHasValue(p, _) => pos || !top(p),
         C::ObjectHasSelf(p) => !top(p),
-        C::ObjectMinCardinality(_, p, f) => (pos || !top(p)) && filler(f, pos, left),
-        C::ObjectMaxCardinality(_, p, f) => (!pos || !top(p)) && filler(f, !pos, left),
-        C::ObjectExactCardinality(_, p, f) => {
-            !top(p) && filler(f, true, left) && filler(f, false, left)
-        }
+        C::ObjectMinCardinality(_, p, f) => (pos || !top(p)) && filler(f, pos)?,
+        C::ObjectMaxCardinality(_, p, f) => (!pos || !top(p)) && filler(f, !pos)?,
+        C::ObjectExactCardinality(_, p, f) => !top(p) && filler(f, true)? && filler(f, false)?,
         _ => true,
-    }
+    })
 }
 
 /// Whether an axiom that holds the top object property holds in a disjoint union of two
 /// interpretations whenever it holds in both: each of its restrictions over that property
 /// stands where [`top_kept`] allows it. An inclusion of a property in the top object
 /// property and a declaration hold everywhere. An axiom of another form does not pass.
-fn union_keeps(ax: &K) -> bool {
+fn union_keeps(ax: &K, scan: &mut TerminologyScan<'_>) -> Result<bool, Error> {
+    scan.step()?;
     let mut left = EXPR_NODES;
-    match ax {
-        K::SubClassOf(l, r) => top_kept(l, false, &mut left) && top_kept(r, true, &mut left),
-        K::EquivalentClasses(cs) => cs
-            .iter()
-            .all(|c| top_kept(c, false, &mut left) && top_kept(c, true, &mut left)),
-        K::DisjointClasses(cs) => cs.iter().all(|c| top_kept(c, false, &mut left)),
-        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
-            !top(p) && top_kept(c, true, &mut left)
+    let mut kept = |c: &C, pos| top_kept(c, pos, &mut left, scan);
+    Ok(match ax {
+        K::SubClassOf(l, r) => kept(l, false)? && kept(r, true)?,
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                if !kept(c, false)? || !kept(c, true)? {
+                    return Ok(false);
+                }
+            }
+            true
         }
-        K::DataPropertyDomain(_, c) | K::ClassAssertion(c, _) => top_kept(c, true, &mut left),
+        K::DisjointClasses(cs) => {
+            for c in cs {
+                if !kept(c, false)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => !top(p) && kept(c, true)?,
+        K::DataPropertyDomain(_, c) | K::ClassAssertion(c, _) => kept(c, true)?,
         K::SubObjectPropertyOf(_, sup) => top(sup),
         // a declaration states nothing of an interpretation
         K::Declaration(_) => true,
         _ => false,
-    }
+    })
 }
 
 /// Whether an expression holds a self restriction. `true` past the bound on nodes.
@@ -3611,11 +3652,9 @@ fn classify_inner(
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut nameless: Vec<&Individual> = Vec::new();
-    let mut entity_steps = 0usize;
+    let mut scan = TerminologyScan { limits, steps: 0 };
     for (i, &ax) in rows.iter().enumerate() {
-        if i.is_multiple_of(32) {
-            poll(limits)?;
-        }
+        scan.step()?;
         if !logical(ax) || eliminated_datatypes.contains(&i) {
             continue;
         }
@@ -3625,10 +3664,7 @@ fn classify_inner(
         let mut unnamed = 0usize;
         let mut tops = false;
         visit_axiom_entities(ax, &mut |e| {
-            entity_steps += 1;
-            if entity_steps.is_multiple_of(32) {
-                poll(limits)?;
-            }
+            scan.step()?;
             #[cfg(test)]
             tests::TERMINOLOGY_VISITS.set(tests::TERMINOLOGY_VISITS.get() + 1);
             match e {
@@ -3665,7 +3701,7 @@ fn classify_inner(
         if !ours {
             return Ok(None);
         }
-        if tops && !union_keeps(ax) {
+        if tops && !union_keeps(ax, &mut scan)? {
             plain_roles = false;
         }
         if (unnamed != 0 || individuals.len() != named_before) && !assertion(ax) {
@@ -3674,15 +3710,7 @@ fn classify_inner(
         if unnamed > 0 {
             // an individual without a name outside an assertion has no profile
             let before = nameless.len();
-            let mut failed = None;
-            guarded::nameless(ax, &mut |i| {
-                if let Err(e) = s.push(&mut nameless, i) {
-                    failed.get_or_insert(e);
-                }
-            });
-            if let Some(e) = failed {
-                return Err(e);
-            }
+            guarded::nameless(ax, &mut scan, &mut |i| s.push(&mut nameless, i))?;
             if nameless.len() - before != unnamed {
                 guardable = false;
             }

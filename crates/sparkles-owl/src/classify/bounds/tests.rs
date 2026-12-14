@@ -1029,7 +1029,11 @@ fn an_individual_without_a_name_takes_the_exemptions_of_its_classes() {
 fn the_top_object_property_passes_where_a_union_keeps_it() {
     let keeps = |axiom: &str| {
         let axioms = ontology(axiom);
-        union_keeps(&axioms[0].kind)
+        let mut scan = TerminologyScan {
+            limits: &Limits::default(),
+            steps: 0,
+        };
+        union_keeps(&axioms[0].kind, &mut scan).unwrap()
     };
     let top = "owl:topObjectProperty";
     assert!(keeps(&format!(
@@ -5732,6 +5736,7 @@ fn unavailable_guard_retries_the_ordinary_upper_bounds() {
 thread_local! {
     pub(super) static EXHAUST_ASSIGNED: Cell<bool> = const { Cell::new(false) };
     pub(super) static TERMINOLOGY_VISITS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static SECONDARY_VISITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[test]
@@ -5756,12 +5761,12 @@ fn guard_retry_shares_exhausted_row_work() {
     assert!(bounds_after(&mut sat, &rows, &tight(), true).0.is_some());
 }
 
-fn cancel_terminology_scan(body: &str) {
+fn cancel_terminology_scan(body: &str, visits: &'static std::thread::LocalKey<Cell<usize>>) {
     let axioms = ontology(body);
     let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
-    TERMINOLOGY_VISITS.set(0);
+    visits.set(0);
     let limits = Limits {
-        cancelled: Some(std::sync::Arc::new(|| TERMINOLOGY_VISITS.get() > 0)),
+        cancelled: Some(std::sync::Arc::new(move || visits.get() > 0)),
         ..tight()
     };
     let admitted = std::sync::Arc::new(AtomicUsize::new(0));
@@ -5780,10 +5785,10 @@ fn cancel_terminology_scan(body: &str) {
         true,
         &mut Effort::default(),
     );
-    let visits = TERMINOLOGY_VISITS.replace(0);
+    let visits = visits.replace(0);
     assert!(
         (1..=32).contains(&visits),
-        "visited {visits} entities before cancellation"
+        "completed {visits} visits before cancellation"
     );
     assert!(matches!(result, Err(Error::Cancelled)));
 }
@@ -5791,7 +5796,10 @@ fn cancel_terminology_scan(body: &str) {
 #[test]
 fn terminology_polls_within_one_wide_axiom() {
     let names = (0..96).map(|i| format!(" :i{i}")).collect::<String>();
-    cancel_terminology_scan(&format!("DifferentIndividuals({names})"));
+    cancel_terminology_scan(
+        &format!("DifferentIndividuals({names})"),
+        &TERMINOLOGY_VISITS,
+    );
 }
 
 #[test]
@@ -5799,5 +5807,47 @@ fn terminology_polls_across_declarations() {
     let body = (0..96)
         .map(|i| format!(" Declaration(Class(:D{i}))"))
         .collect::<String>();
-    cancel_terminology_scan(&body);
+    cancel_terminology_scan(&body, &TERMINOLOGY_VISITS);
+}
+
+#[test]
+fn terminology_secondary_polls_inside_top_property_fillers() {
+    let classes = (0..96).map(|i| format!(" :C{i}")).collect::<String>();
+    cancel_terminology_scan(
+        &format!(
+            "SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty ObjectIntersectionOf({classes})))"
+        ),
+        &SECONDARY_VISITS,
+    );
+}
+
+#[test]
+fn terminology_secondary_polls_even_for_named_members_of_mixed_lists() {
+    let names = (0..96).map(|i| format!(" :i{i}")).collect::<String>();
+    for kind in ["SameIndividual", "DifferentIndividuals"] {
+        cancel_terminology_scan(&format!("{kind}(_:anon {names})"), &SECONDARY_VISITS);
+    }
+}
+
+#[test]
+fn terminology_secondary_keeps_the_interval_across_short_lists_and_expressions() {
+    let axioms = ontology("SubClassOf(:A ObjectSomeValuesFrom(owl:topObjectProperty :B))");
+    let pairs = ontology("SameIndividual(_:anon :i)");
+    let polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+        })),
+        ..tight()
+    };
+    let mut scan = TerminologyScan {
+        limits: &limits,
+        steps: 0,
+    };
+    let result = (0..8).try_for_each(|_| {
+        assert!(union_keeps(&axioms[0].kind, &mut scan)?);
+        guarded::nameless(&pairs[0].kind, &mut scan, &mut |_| Ok(()))
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(scan.steps, 32);
 }
