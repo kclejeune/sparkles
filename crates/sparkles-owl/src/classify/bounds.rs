@@ -1308,6 +1308,18 @@ impl<'m> Held<'m> {
         Ok(())
     }
 
+    /// Pass the grant with a moved allocation. Only a new backing vector
+    /// needs admission when the payload itself stays put.
+    fn transfer(&mut self, bytes: usize, to: &mut usize) {
+        self.bytes -= bytes;
+        *to += bytes;
+    }
+
+    fn release(&mut self, bytes: usize) {
+        self.bytes -= bytes;
+        self.meter.free(bytes);
+    }
+
     fn map_entry<'a, K: Eq + std::hash::Hash, V: Default>(
         &mut self,
         map: &'a mut FxHashMap<K, V>,

@@ -374,6 +374,14 @@ pub(super) fn sort_polled<T: Ord, E>(
     slice: &mut [T],
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<(), E> {
+    sort_polled_by(slice, T::lt, tick)
+}
+
+pub(super) fn sort_polled_by<T, E>(
+    slice: &mut [T],
+    less: impl Fn(&T, &T) -> bool,
+    tick: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
     let n = slice.len();
     if n <= 1 {
         return Ok(());
@@ -390,11 +398,11 @@ pub(super) fn sort_polled<T: Ord, E>(
                 break;
             }
             let mut swap = root;
-            if slice[swap] < slice[left] {
+            if less(&slice[swap], &slice[left]) {
                 swap = left;
             }
             let right = left + 1;
-            if right < end && slice[swap] < slice[right] {
+            if right < end && less(&slice[swap], &slice[right]) {
                 swap = right;
             }
             if swap == root {

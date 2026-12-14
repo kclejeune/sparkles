@@ -6111,8 +6111,16 @@ fn successful_buckets_poll_and_release_on_cancel() {
     };
     {
         let mut accepted = Vec::new();
+        let buckets = vec![vec![1usize, 2]; 2048];
+        let mut source = Held::new(&meter);
+        source
+            .grow(
+                vec_bytes(&buckets) + buckets.iter().map(vec_bytes).sum::<usize>(),
+                &s,
+            )
+            .unwrap();
         let result = complement::absorb_tested_buckets(
-            vec![vec![1, 2]; 2048],
+            (buckets, source),
             &vec![class("A"); 2048],
             &out.taxonomy,
             (&mut accepted, &mut Held::new(&meter)),
@@ -6306,4 +6314,41 @@ fn fold_sat_rows_lifts_bottom_and_skips_unrequested_realization() {
         assert_eq!(count, Some(3));
         assert!(cap.extras[low.node_of(&class("B")).unwrap()].is_none());
     }
+}
+
+#[test]
+fn accepted_bucket_moves_without_a_second_payload_grant() {
+    let axioms = ontology("Declaration(Class(:A))");
+    let refs: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    let limits = Limits::default();
+    let (out, _) = classify(&refs, &limits);
+    let accept = |n| n <= 8192 + 256;
+    let meter = Meter::new(Some(&accept));
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let mut source = Held::new(&meter);
+    let mut buckets = Vec::new();
+    let mut bucket = Vec::new();
+    source.reserve_vec(&mut bucket, 1024, &s).unwrap();
+    bucket.extend(0..1024);
+    source.push_vec(&mut buckets, bucket, &s).unwrap();
+    let mut dest = Held::new(&meter);
+    let mut accepted = Vec::new();
+    assert!(
+        complement::absorb_tested_buckets(
+            (buckets, source),
+            &[class("A")],
+            &out.taxonomy,
+            (&mut accepted, &mut dest),
+            (&mut Vec::new(), &mut Held::new(&meter)),
+            &s
+        )
+        .unwrap()
+    );
+    assert_eq!(meter.live(), vec_bytes(&accepted) + vec_bytes(&accepted[0]));
+    drop((accepted, dest));
+    assert_eq!(meter.live(), 0);
 }

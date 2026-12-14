@@ -424,7 +424,7 @@ struct Detected<'a, 'm> {
 
 /// Partition one complete batch. A missing test row invalidates the proof.
 pub(super) fn absorb_tested_buckets(
-    to_test: Vec<Vec<usize>>,
+    to_test: Buckets<'_>,
     test_classes: &[Class],
     b_tax: &Taxonomy,
     (consistent_buckets, out_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
@@ -443,8 +443,18 @@ pub(super) fn absorb_tested_buckets(
     )
 }
 
+fn copy_bucket(src: &[usize], held: &mut Held<'_>, s: &Scratch<'_>) -> Result<Vec<usize>, Error> {
+    held.grow(size_of_val(src), s)?;
+    let mut copy = Vec::with_capacity(src.len());
+    for chunk in src.chunks(32) {
+        poll(s.limits)?;
+        copy.extend_from_slice(chunk);
+    }
+    Ok(copy)
+}
+
 fn absorb_results(
-    to_test: Vec<Vec<usize>>,
+    (to_test, mut tested): Buckets<'_>,
     unsat: impl Fn(usize) -> Option<bool>,
     (consistent_buckets, out_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
     (pending, pending_held): (&mut Vec<Vec<usize>>, &mut Held<'_>),
@@ -462,7 +472,7 @@ fn absorb_results(
         };
         let sat_ok = !clash;
         if sat_ok {
-            out_held.grow(vec_bytes(&bucket), s)?;
+            tested.transfer(vec_bytes(&bucket), &mut out_held.bytes);
             out_held.push_vec(consistent_buckets, bucket, s)?;
         } else {
             let rem = to_test_len.saturating_sub(bi + 1);
@@ -483,6 +493,9 @@ fn absorb_results(
                 }
                 pending_held.push_vec(pending, piece, s)?;
             }
+            let bytes = vec_bytes(&bucket);
+            drop(bucket);
+            tested.release(bytes);
         }
     }
     Ok(true)
@@ -2157,7 +2170,7 @@ fn classify_inner<'m>(
                     }
                     pending_held.reserve_vec(&mut pending, by_sig.len(), s)?;
                     for b in by_sig.into_values() {
-                        pending_held.grow(vec_bytes(&b), s)?;
+                        map_held.transfer(vec_bytes(&b), &mut pending_held.bytes);
                         pending.push(b);
                     }
                 }
@@ -2172,11 +2185,11 @@ fn classify_inner<'m>(
                         let bb = vec_bytes(&b);
                         if b.len() <= 1 {
                             if !b.is_empty() {
-                                out_held.grow(bb, s)?;
+                                pending_held.transfer(bb, &mut out_held.bytes);
                                 out_held.push_vec(&mut consistent_buckets, b, s)?;
                             }
                         } else {
-                            to_test_held.grow(bb, s)?;
+                            pending_held.transfer(bb, &mut to_test_held.bytes);
                             to_test_held.push_vec(&mut to_test, b, s)?;
                         }
                     }
@@ -2203,7 +2216,7 @@ fn classify_inner<'m>(
                         )?
                     {
                         if !absorb_results(
-                            to_test,
+                            (to_test, to_test_held),
                             |i| flags.get(i).copied(),
                             (&mut consistent_buckets, &mut out_held),
                             (&mut pending, &mut pending_held),
@@ -2236,7 +2249,7 @@ fn classify_inner<'m>(
                         return Ok(None);
                     };
                     if !absorb_tested_buckets(
-                        to_test,
+                        (to_test, to_test_held),
                         &test_classes,
                         &b_tax,
                         (&mut consistent_buckets, &mut out_held),
@@ -2257,15 +2270,17 @@ fn classify_inner<'m>(
                         if consistent_buckets.len() <= 8 {
                             break;
                         }
+                        let mut merge_held = Held::new(meter);
                         let mut by_csig: BTreeMap<&[usize], Vec<usize>> = BTreeMap::new();
                         for (bi, b) in consistent_buckets.iter().enumerate() {
                             if bi.is_multiple_of(32) {
                                 poll(limits)?;
                             }
-                            by_csig
-                                .entry(core_sigs[b[0]].as_slice())
-                                .or_default()
-                                .push(bi);
+                            let key = core_sigs[b[0]].as_slice();
+                            if !by_csig.contains_key(key) {
+                                merge_held.grow(2 * size_of::<(&[usize], Vec<usize>)>(), s)?;
+                            }
+                            merge_held.push_vec(by_csig.entry(key).or_default(), bi, s)?;
                         }
                         let mut pairs: Vec<(usize, usize)> = Vec::new();
                         let mut unpaired: Vec<usize> = Vec::new();
@@ -2273,9 +2288,9 @@ fn classify_inner<'m>(
                             let mut it = idxs.into_iter();
                             while let Some(a) = it.next() {
                                 if let Some(b) = it.next() {
-                                    pairs.push((a, b));
+                                    merge_held.push_vec(&mut pairs, (a, b), s)?;
                                 } else {
-                                    unpaired.push(a);
+                                    merge_held.push_vec(&mut unpaired, a, s)?;
                                 }
                             }
                         }
@@ -2310,19 +2325,25 @@ fn classify_inner<'m>(
                         };
                         let m_bot = m_tax.node_of_iri(crate::vocab::OWL_NOTHING);
                         let mut merged_any = false;
-                        let mut slots: Vec<Option<Vec<usize>>> =
-                            consistent_buckets.into_iter().map(Some).collect();
-                        let mut next_buckets: Vec<Vec<usize>> = Vec::new();
+                        let mut poll_scan = TerminologyScan { limits, steps: 0 };
+                        let mut slots = consistent_buckets;
+                        let mut next_buckets = Vec::new();
+                        out_held.reserve_vec(&mut next_buckets, slots.len(), s)?;
                         for (pi, (a, b)) in pairs.into_iter().enumerate() {
                             let sat_ok = m_tax
                                 .node_of(&test_classes[pi])
                                 .is_some_and(|nid| Some(nid) != m_bot);
-                            let mut ba = slots[a].take().unwrap();
-                            let bb = slots[b].take().unwrap();
+                            let mut ba = std::mem::take(&mut slots[a]);
+                            let bb = std::mem::take(&mut slots[b]);
                             if sat_ok {
                                 merged_any = true;
                                 out_held.reserve_vec(&mut ba, bb.len(), s)?;
-                                ba.extend_from_slice(&bb);
+                                let bytes = vec_bytes(&bb);
+                                for v in bb {
+                                    poll_scan.step()?;
+                                    ba.push(v);
+                                }
+                                out_held.release(bytes);
                                 next_buckets.push(ba);
                             } else {
                                 next_buckets.push(ba);
@@ -2330,10 +2351,11 @@ fn classify_inner<'m>(
                             }
                         }
                         for u in unpaired {
-                            if let Some(bu) = slots[u].take() {
-                                next_buckets.push(bu);
-                            }
+                            next_buckets.push(std::mem::take(&mut slots[u]));
                         }
+                        let bytes = vec_bytes(&slots);
+                        drop(slots);
+                        out_held.release(bytes);
                         drop((m_live, m_tax, m_tax_held));
                         consistent_buckets = next_buckets;
                         if !merged_any {
@@ -2505,26 +2527,23 @@ fn classify_inner<'m>(
                             }
                         }
                         drop((pb_live, pb_tax, pb_tax_held));
-                        let pb_copy = pb.clone();
-                        phase3_held.grow(vec_bytes(&pb_copy), s)?;
+                        let pb_copy = copy_bucket(pb, &mut phase3_held, s)?;
                         phase3_held.push_vec(&mut global_sat, (sat_bits, pb_copy), s)?;
                         if cand_a.len() <= 256 {
                             for a in cand_a {
-                                let item = (vec![a], pb.clone());
-                                phase3_held.grow(
-                                    vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)),
-                                    s,
-                                )?;
+                                let item = (
+                                    copy_bucket(&[a], &mut phase3_held, s)?,
+                                    copy_bucket(pb, &mut phase3_held, s)?,
+                                );
                                 phase3_held.push_vec(&mut work, item, s)?;
                             }
                             swept = true;
-                        } else if let Some((c_buckets, _c_held)) =
+                        } else if let Some((c_buckets, mut c_held)) =
                             make_consistent_buckets(&cand_a, false, &mut effort.runs)?
                         {
                             for cb in c_buckets {
-                                let pb_copy = pb.clone();
-                                phase3_held
-                                    .grow(vec_bytes(&cb).saturating_add(vec_bytes(&pb_copy)), s)?;
+                                let pb_copy = copy_bucket(pb, &mut phase3_held, s)?;
+                                c_held.transfer(vec_bytes(&cb), &mut phase3_held.bytes);
                                 phase3_held.push_vec(&mut work, (cb, pb_copy), s)?;
                             }
                             swept = true;
@@ -2679,9 +2698,10 @@ fn classify_inner<'m>(
                         if sigs_clash(sa, sp) || bucket_covered(ab, pb, &covered_by_u) {
                             continue;
                         }
-                        let item = (ab.clone(), pb.clone());
-                        phase3_held
-                            .grow(vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)), s)?;
+                        let item = (
+                            copy_bucket(ab, &mut phase3_held, s)?,
+                            copy_bucket(pb, &mut phase3_held, s)?,
+                        );
                         phase3_held.push_vec(&mut work, item, s)?;
                     }
                 }
@@ -2732,9 +2752,8 @@ fn classify_inner<'m>(
                     {
                         phase3_held.grow(size_of::<(usize, usize)>().saturating_mul(2), s)?;
                         queued_singletons.insert((ap, g));
+                        phase3_held.grow(2 * size_of::<usize>(), s)?;
                         let item = (vec![ap], vec![g]);
-                        phase3_held
-                            .grow(vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)), s)?;
                         phase3_held.push_vec(climb_work, item, s)?;
                     }
                 }
@@ -2745,9 +2764,8 @@ fn classify_inner<'m>(
                     {
                         phase3_held.grow(size_of::<(usize, usize)>().saturating_mul(2), s)?;
                         queued_singletons.insert((a, gp));
+                        phase3_held.grow(2 * size_of::<usize>(), s)?;
                         let item = (vec![a], vec![gp]);
-                        phase3_held
-                            .grow(vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)), s)?;
                         phase3_held.push_vec(climb_work, item, s)?;
                     }
                 }
@@ -2766,38 +2784,59 @@ fn classify_inner<'m>(
                     s.work.set(ROW_WORK);
                 }
                 let prev = std::mem::take(items);
+                let mut previous = Held::new(meter);
+                phase3_held.transfer(vec_bytes(&prev), &mut previous.bytes);
+                let mut scan = TerminologyScan { limits, steps: 0 };
                 for (ab, pb) in prev {
                     if !s.spend(1 + ab.len() + pb.len())? {
                         return Ok(false);
                     }
-                    let (ab_in, ab_out): (Vec<usize>, Vec<usize>) = ab
-                        .into_iter()
-                        .partition(|&a| plus_rows.has(a as u32, u as u32));
+                    let mut parts = Held::new(meter);
+                    let mut ab_in = Vec::new();
+                    let mut ab_out = Vec::new();
+                    for &a in &ab {
+                        scan.step()?;
+                        let dest = if plus_rows.has(a as u32, u as u32) {
+                            &mut ab_in
+                        } else {
+                            &mut ab_out
+                        };
+                        parts.push_vec(dest, a, s)?;
+                    }
                     if ab_in.is_empty() {
-                        phase3_held.push_vec(items, (ab_out, pb), s)?;
+                        phase3_held.push_vec(items, (ab, pb), s)?;
                         continue;
                     }
-                    let (pb_in, pb_out): (Vec<usize>, Vec<usize>) =
-                        pb.into_iter().partition(|&g| group_under(g, cg));
+                    let mut pb_in = Vec::new();
+                    let mut pb_out = Vec::new();
+                    for &g in &pb {
+                        scan.step()?;
+                        let dest = if group_under(g, cg) {
+                            &mut pb_in
+                        } else {
+                            &mut pb_out
+                        };
+                        parts.push_vec(dest, g, s)?;
+                    }
                     if pb_in.is_empty() {
-                        let mut ab_all = ab_in;
-                        ab_all.extend(ab_out);
-                        phase3_held.push_vec(items, (ab_all, pb_out), s)?;
+                        phase3_held.push_vec(items, (ab, pb), s)?;
                         continue;
                     }
-                    // Exact rectangle difference:
-                    // `(ab × pb) \ (ab_in × pb_in) = (ab_out × pb) ⊔ (ab_in × pb_out)`.
-                    if !ab_out.is_empty() {
-                        let mut pb_all = pb_in.clone();
-                        pb_all.extend_from_slice(&pb_out);
-                        phase3_held
-                            .grow(vec_bytes(&ab_out).saturating_add(vec_bytes(&pb_all)), s)?;
-                        phase3_held.push_vec(items, (ab_out, pb_all), s)?;
+                    let bytes = vec_bytes(&ab);
+                    drop(ab);
+                    phase3_held.release(bytes);
+                    // The uncovered rectangles are ab_out × pb and ab_in × pb_out.
+                    if ab_out.is_empty() {
+                        let bytes = vec_bytes(&pb);
+                        drop(pb);
+                        phase3_held.release(bytes);
+                    } else {
+                        parts.transfer(vec_bytes(&ab_out), &mut phase3_held.bytes);
+                        phase3_held.push_vec(items, (ab_out, pb), s)?;
                     }
                     if !pb_out.is_empty() {
-                        let ab_copy = ab_in.clone();
-                        phase3_held
-                            .grow(vec_bytes(&ab_copy).saturating_add(vec_bytes(&pb_out)), s)?;
+                        let ab_copy = copy_bucket(&ab_in, phase3_held, s)?;
+                        parts.transfer(vec_bytes(&pb_out), &mut phase3_held.bytes);
                         phase3_held.push_vec(items, (ab_copy, pb_out), s)?;
                     }
                     // Preserve any multi-parent core ancestors of `ab_in` not covered by `u`
@@ -2812,7 +2851,7 @@ fn classify_inner<'m>(
                     for &a in &ab_in {
                         if a != u && escape_visited_a[a] != escape_stamp_a {
                             escape_visited_a[a] = escape_stamp_a;
-                            estack_a.push(a);
+                            parts.push_vec(&mut estack_a, a, s)?;
                         }
                     }
                     let mut escaped_a: Vec<usize> = Vec::new();
@@ -2823,21 +2862,19 @@ fn classify_inner<'m>(
                             }
                             escape_visited_a[p] = escape_stamp_a;
                             if plus_rows.has(p as u32, u as u32) {
-                                estack_a.push(p);
+                                parts.push_vec(&mut estack_a, p, s)?;
                             } else if !pb_in.iter().all(|&g| {
                                 is_certified_sat(p, g, sat_witnesses)
                                     || is_covered_clash(p, g, covered_by_u)
                             }) {
-                                escaped_a.push(p);
+                                parts.push_vec(&mut escaped_a, p, s)?;
                             }
                         }
                     }
                     if !escaped_a.is_empty() {
-                        escaped_a.sort_unstable();
-                        escaped_a.dedup();
-                        let pb_copy = pb_in.clone();
-                        phase3_held
-                            .grow(vec_bytes(&escaped_a).saturating_add(vec_bytes(&pb_copy)), s)?;
+                        scan.sort_unique(&mut escaped_a)?;
+                        let pb_copy = copy_bucket(&pb_in, phase3_held, s)?;
+                        parts.transfer(vec_bytes(&escaped_a), &mut phase3_held.bytes);
                         phase3_held.push_vec(items, (escaped_a, pb_copy), s)?;
                     }
 
@@ -2850,7 +2887,7 @@ fn classify_inner<'m>(
                     for &g in &pb_in {
                         if g != cg && escape_visited_p[g] != escape_stamp_p {
                             escape_visited_p[g] = escape_stamp_p;
-                            estack_p.push(g);
+                            parts.push_vec(&mut estack_p, g, s)?;
                         }
                     }
                     let mut escaped_p: Vec<usize> = Vec::new();
@@ -2861,20 +2898,21 @@ fn classify_inner<'m>(
                             }
                             escape_visited_p[gp] = escape_stamp_p;
                             if group_under(gp, cg) {
-                                estack_p.push(gp);
+                                parts.push_vec(&mut estack_p, gp, s)?;
                             } else if !ab_in.iter().all(|&a| {
                                 is_certified_sat(a, gp, sat_witnesses)
                                     || is_covered_clash(a, gp, covered_by_u)
                             }) {
-                                escaped_p.push(gp);
+                                parts.push_vec(&mut escaped_p, gp, s)?;
                             }
                         }
                     }
                     if !escaped_p.is_empty() {
-                        escaped_p.sort_unstable();
-                        escaped_p.dedup();
-                        phase3_held
-                            .grow(vec_bytes(&ab_in).saturating_add(vec_bytes(&escaped_p)), s)?;
+                        scan.sort_unique(&mut escaped_p)?;
+                        parts.transfer(
+                            vec_bytes(&ab_in) + vec_bytes(&escaped_p),
+                            &mut phase3_held.bytes,
+                        );
                         phase3_held.push_vec(items, (ab_in, escaped_p), s)?;
                     }
                 }
@@ -2913,10 +2951,10 @@ fn classify_inner<'m>(
                     if queue.is_empty() {
                         continue;
                     }
-                    let items = std::mem::take(queue);
-                    let mut iter = items.into_iter();
-                    for item in iter.by_ref() {
+                    let mut consumed = 0;
+                    for item in queue.iter_mut() {
                         scan.step()?;
+                        let bytes = vec_bytes(&item.0) + vec_bytes(&item.1);
                         if item.0.len() == 1
                             && item.1.len() == 1
                             && is_covered_clash(item.0[0], item.1[0], &covered_by_u)
@@ -2926,9 +2964,13 @@ fn classify_inner<'m>(
                                 (item.0[0], item.1[0]),
                                 s,
                             )?;
+                            phase3_held.transfer(bytes, &mut round_held.bytes);
+                            consumed += 1;
                             continue;
                         }
-                        if seen_pair.contains(&item) {
+                        if seen_pair.contains(item) {
+                            phase3_held.transfer(bytes, &mut round_held.bytes);
+                            consumed += 1;
                             continue;
                         }
                         let extra_a = if item.0.len() > 1 && !seen_a.contains(&item.0) {
@@ -2945,8 +2987,6 @@ fn classify_inner<'m>(
                             && (batch.len() >= max_batch_tests
                                 || bucket_ax_est + extra_a + extra_p > max_bucket_ax)
                         {
-                            queue.push(item);
-                            queue.extend(iter);
                             break;
                         }
                         assemble_held.grow(
@@ -2977,8 +3017,11 @@ fn classify_inner<'m>(
                             seen_p.insert(item.1.clone());
                             bucket_ax_est += item.1.len();
                         }
-                        round_held.push_vec(&mut batch, item, s)?;
+                        phase3_held.transfer(bytes, &mut round_held.bytes);
+                        round_held.push_vec(&mut batch, std::mem::take(item), s)?;
+                        consumed += 1;
                     }
+                    queue.drain(..consumed);
                 }
                 for (a, g) in skipped_covered_singletons {
                     enqueue_singleton_ancestors(
@@ -3169,6 +3212,9 @@ fn classify_inner<'m>(
                             scan.sort_unique(&mut g_ancs)?;
                             phase3_held.push_vec(&mut sat_witnesses, (a_ancs, g_ancs), s)?;
                         }
+                        let bytes = vec_bytes(&ab) + vec_bytes(&pb);
+                        drop((ab, pb));
+                        round_held.release(bytes);
                     } else {
                         round_held.push_vec(&mut unsat_items, (ab, pb), s)?;
                     }
@@ -3177,7 +3223,7 @@ fn classify_inner<'m>(
                 // Process singletons highest-in-DAG first (fewest ancestors first), then
                 // smallest non-singleton buckets first so maximal clashes are found and
                 // pruned before large buckets fragment.
-                unsat_items.sort_unstable_by_key(|(ab, pb)| {
+                let rank = |(ab, pb): &(Vec<usize>, Vec<usize>)| {
                     if ab.len() == 1 && pb.len() == 1 {
                         (
                             0usize,
@@ -3193,10 +3239,21 @@ fn classify_inner<'m>(
                             pb.len(),
                         )
                     }
-                });
+                };
+                dl_rules::sort_polled_by(&mut unsat_items, |a, b| rank(a) < rank(b), &mut |_| {
+                    scan.step()
+                })?;
                 let mut new_clashes: Vec<(usize, usize)> = Vec::new();
-                let large_pb =
-                    inv_work_prop.is_none() && unsat_items.iter().any(|(_, pb)| pb.len() > 512);
+                let mut large_pb = false;
+                if inv_work_prop.is_none() {
+                    for (_, pb) in &unsat_items {
+                        scan.step()?;
+                        if pb.len() > 512 {
+                            large_pb = true;
+                            break;
+                        }
+                    }
+                }
                 let mut split_budget = if large_pb {
                     1usize
                 } else if inv_work_prop.is_some() {
@@ -3205,6 +3262,8 @@ fn classify_inner<'m>(
                     8usize
                 };
                 for (ab, pb) in unsat_items {
+                    scan.step()?;
+                    let bytes = vec_bytes(&ab) + vec_bytes(&pb);
                     if ab.len() == 1 && pb.len() == 1 {
                         let (a, g) = (ab[0], pb[0]);
                         if !is_covered_clash(a, g, &covered_by_u) {
@@ -3233,8 +3292,9 @@ fn classify_inner<'m>(
                             &mut phase3_held,
                         )?;
                     } else if split_budget == 0 {
-                        phase3_held.grow(vec_bytes(&ab).saturating_add(vec_bytes(&pb)), s)?;
+                        round_held.transfer(bytes, &mut phase3_held.bytes);
                         phase3_held.push_vec(&mut deferred_work, (ab, pb), s)?;
+                        continue;
                     } else if ab.len() > 1 && (inv_work_prop.is_none() || pb.len() == 1) {
                         split_budget -= 1;
                         // Split the conjunction at the test root first. The other
@@ -3255,9 +3315,10 @@ fn classify_inner<'m>(
                         };
                         let chunk = ab.len().div_ceil(ways);
                         for part in ab.chunks(chunk) {
-                            let item = (part.to_vec(), pb.clone());
-                            phase3_held
-                                .grow(vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)), s)?;
+                            let item = (
+                                copy_bucket(part, &mut phase3_held, s)?,
+                                copy_bucket(&pb, &mut phase3_held, s)?,
+                            );
                             phase3_held.push_vec(&mut work, item, s)?;
                         }
                     } else {
@@ -3277,12 +3338,15 @@ fn classify_inner<'m>(
                         };
                         let chunk = pb.len().div_ceil(ways);
                         for part in pb.chunks(chunk) {
-                            let item = (ab.clone(), part.to_vec());
-                            phase3_held
-                                .grow(vec_bytes(&item.0).saturating_add(vec_bytes(&item.1)), s)?;
+                            let item = (
+                                copy_bucket(&ab, &mut phase3_held, s)?,
+                                copy_bucket(part, &mut phase3_held, s)?,
+                            );
                             phase3_held.push_vec(&mut work, item, s)?;
                         }
                     }
+                    drop((ab, pb));
+                    round_held.release(bytes);
                 }
                 for (u, cg) in new_clashes {
                     if !prune_by_clash(
