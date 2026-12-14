@@ -5,14 +5,14 @@ import { test } from "node:test";
 import { DOC_PAGES, DOC_SECTIONS } from "../src/lib/docs-manifest.ts";
 import { DOCS_DIR } from "../src/lib/docs-source.ts";
 
-test("visualization/ui-tour is published under Overview after visualization/explore-and-query", () => {
+test("visualization/ui-tour is published under Overview after visualization/index", () => {
   const overview = DOC_SECTIONS.find((section) => section.label === "Overview");
   assert.ok(overview, "Overview section should exist");
   const ids = overview.pages.map((page) => page.id);
-  const exploreIdx = ids.indexOf("visualization/explore-and-query");
+  const webIdx = ids.indexOf("visualization/index");
   const tourIdx = ids.indexOf("visualization/ui-tour");
-  assert.ok(exploreIdx >= 0, "visualization/explore-and-query should be in Overview");
-  assert.equal(tourIdx, exploreIdx + 1, "visualization/ui-tour should immediately follow visualization/explore-and-query");
+  assert.ok(webIdx >= 0, "visualization/index should be in Overview");
+  assert.equal(tourIdx, webIdx + 1, "visualization/ui-tour should immediately follow visualization/index");
 
   const entry = DOC_PAGES.find((page) => page.id === "visualization/ui-tour");
   assert.ok(entry, "visualization/ui-tour should be in DOC_PAGES");

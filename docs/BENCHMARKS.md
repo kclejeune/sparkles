@@ -8,31 +8,36 @@ description: Compare query latency, classification time, search, imports and cli
 
 ### SPARQL queries
 
-[Compare query workloads](benchmarks/queries.md) across single-entity lookups, complex joins,
-large exports and real-world DBpedia data, with [WatDiv](benchmarks/watdiv/RESULTS.md#watdiv)
-and [synthetic](benchmarks/synthetic/RESULTS.md) baselines.
+Compare query workloads across [WatDiv](benchmarks/watdiv/RESULTS.md#watdiv),
+[synthetic](benchmarks/synthetic/RESULTS.md), [BSBM](benchmarks/bsbm/RESULTS.md),
+[SP²Bench](benchmarks/sp2bench/RESULTS.md) and [DBpedia](benchmarks/dbpedia/RESULTS.md)
+baselines.
 
 ### Loading and durable writes
 
-[Compare import time, memory and writes](benchmarks/storage.md) across
+Compare import time, memory and writes across
 [bulk loads](benchmarks/loading/RESULTS.md#bulk-loading),
 [memory budgets](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys) and
 [durable commits](benchmarks/writes/RESULTS.md).
 
 ### Reasoning and ontology classification
 
-[Compare OWL 2 profiles](benchmarks/ontologies.md) by the answers they produce.
-The benchmarks check QL query answers, RL derived graphs and EL and DL class hierarchies.
+Compare [LUBM and OWL 2 RL/QL reasoning](benchmarks/reasoning/RESULTS.md) alongside
+[OWL 2 EL and DL classification](benchmarks/el-classification/RESULTS.md) across
+biomedical and ORE ontologies.
 
 ### Search and graph traversal
 
-[Compare search and graph workloads](benchmarks/search.md) across full-text queries,
-typeahead, vector similarity, spatial predicates and shortest paths.
+Compare [full-text search](benchmarks/full-text/RESULTS.md),
+[entity typeahead](benchmarks/entity-search/RESULTS.md),
+[vector similarity](benchmarks/vector/RESULTS.md),
+[GeoSPARQL](benchmarks/spatial/RESULTS.md) and
+[graph algorithms](benchmarks/graph/RESULTS.md).
 
 ### Client libraries and Ask
 
-[Compare embedded bindings and Ask](benchmarks/applications.md) across JVM, Python, Node.js
-and [natural-language question answering](benchmarks/natural-language/RESULTS.md#ask-across-providers).
+Compare [embedded language bindings](benchmarks/bindings/RESULTS.md) across JVM, Python and Node.js
+alongside [natural-language question answering](benchmarks/natural-language/RESULTS.md#ask-across-providers).
 
 ## Known tradeoffs
 

@@ -19,7 +19,7 @@ For a first run, [build from source](#build-from-source) and follow the
 [quickstart](#quickstart). It starts with one fact about a book so the
 result is easy to check. The same query runs locally and over HTTP.
 
-If Sparkles is already running, [choose a learning path](LEARN.md)
+If Sparkles is already running, [follow the museum tutorial](examples/museum/README.md)
 to work through queries, reasoning and validation. For a specific command or
 request, go straight to the [CLI reference](USAGE.md) or [HTTP API](API.md).
 

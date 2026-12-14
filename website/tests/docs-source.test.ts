@@ -512,32 +512,19 @@ describe("docsPages presentation deduplication", () => {
       syntaxHighlight: false,
     });
 
-    for (const rel of [
-      "benchmarks/queries.md",
-      "benchmarks/ontologies.md",
-      "benchmarks/search.md",
-      "benchmarks/storage.md",
-      "benchmarks/applications.md",
-    ]) {
-      const fullPath = path.join(DOCS_DIR, rel);
-      const raw = fs.readFileSync(fullPath, "utf8");
-      const descMatch = /^description:\s*(.+)$/m.exec(raw);
-      assert.ok(descMatch, `expected description in ${rel}`);
-      const description = descMatch[1]!.trim();
-      const body = raw.replace(/^---[\s\S]*?---\r?\n/, "");
-      const { code } = await renderer.render(body, {
-        fileURL: pathToFileURL(fullPath),
-        frontmatter: { description },
-      });
-      assert.doesNotMatch(code as string, /<h1\b/, `${rel} should drop duplicate H1`);
-      assert.ok(
-        !(code as string).includes(`<p>${description}</p>`),
-        `${rel} should drop duplicate leading description paragraph`,
-      );
-    }
+    const fileURL = pathToFileURL(path.join(DOCS_DIR, "BENCHMARKS.md"));
+    const matching = await renderer.render("# Benchmarks\n\nExact description.\n\nBody paragraph.\n", {
+      fileURL,
+      frontmatter: { description: "Exact description." },
+    });
+    assert.doesNotMatch(matching.code as string, /<h1\b/, "should drop duplicate H1");
+    assert.ok(
+      !(matching.code as string).includes("<p>Exact description.</p>"),
+      "should drop duplicate leading description paragraph",
+    );
+    assert.ok((matching.code as string).includes("<p>Body paragraph.</p>"));
 
     // Preserves non-matching first paragraphs, paragraphs containing links, and later repeats.
-    const fileURL = pathToFileURL(path.join(DOCS_DIR, "benchmarks/queries.md"));
     const nonMatching = await renderer.render("# Title\n\nDifferent intro.\n\nExact description.\n", {
       fileURL,
       frontmatter: { description: "Exact description." },

@@ -28,15 +28,13 @@ test("primary destinations match the sidebar and identify nested pages without p
   assert.ok(!primaryNavigation("/benchmarks/unknown/").some((link) => link.active));
 });
 
-test("Learn offers separate paths to an exercise, a tutorial and reference material", () => {
-  const learn = DOC_PAGES.find(({ id }) => id === "learn")!;
-  const guide = docsSite.preparePage(learn);
-  for (const link of ["/getting-started/#quickstart", "/examples/museum/", "/usage/", "/api/"]) {
-    assert.ok(guide.render.includes(`](${link})`), link);
-  }
+test("Get started links to the museum tutorial and Web workbench sits under Guides", () => {
+  assert.equal(DOC_PAGES.find(({ id }) => id === "learn"), undefined);
   const start = docsSite.preparePage(DOC_PAGES.find(({ id }) => id === "getting-started")!);
-  assert.ok(start.render.includes("](/learn/)"));
+  assert.ok(start.render.includes("](/examples/museum/)"));
   assert.ok(primaryNavigation(routeOf(MUSEUM_ID)).some((link) => link.label === "Get started" && link.active && !link.current));
+  assert.equal(primaryNavigation("/visualization/ontology-workbench/").find((link) => link.active)?.label, "Guides");
+  assert.equal(primaryNavigation("/visualization/explore-and-query/").find((link) => link.active)?.label, "Guides");
 });
 
 test("only the museum guide is published and both versions link the tasks and six repository fixtures", () => {

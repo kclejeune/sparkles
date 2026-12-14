@@ -39,21 +39,16 @@ const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
 const repo = config.github ?? "https://github.com/kclejeune/sparkles";
 
 const quickstart = {
-  cli: `# Start in an empty directory with sparkles on PATH.
-echo '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
+  cli: `echo '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
 sparkles load --create --loc ./books books.ttl
 sparkles query --loc ./books --results csv \\
-  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
-# The CSV header is n and the count is 1.`,
-  server: `# Terminal 1, after the CLI example
-sparkles serve --data ./data --loc books=./books
+  'SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
+  server: `sparkles serve --data ./data --loc books=./books
 
-# Terminal 2, wait for books to open before querying
 curl --retry 5 -fsS 'http://localhost:3030/$/ready'
 curl -fsS localhost:3030/books/sparql \\
   -H 'Accept: text/csv' \\
-  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
-# Expect n followed by 1. Stop the server before trying MCP.`,
+  --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'`,
   rust: `use sparkles::Dataset;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -102,12 +97,8 @@ public class Books {
     }
   }
 }`,
-  mcp: `# After the CLI example, with the server stopped
-sparkles serve --data ./data --loc books=./books \\
-  --mcp --mcp-dataset books --mcp-profile explore
-
-# Connect with Streamable HTTP at http://localhost:3030/$/mcp
-# Select books in the tool call. The default profile is all.`,
+  mcp: `sparkles serve --data ./data --loc books=./books \\
+  --mcp --mcp-dataset books --mcp-profile explore`,
 };
 
 interface ShowcaseShot {
@@ -328,6 +319,37 @@ const results = [
   return chart;
 });
 
+const designPillars = [
+  {
+    icon: "ph:stack",
+    title: "Real workflows in one engine",
+    body: "RDF, SPARQL 1.0–1.2, OWL 2 reasoning, SHACL and ShEx guards, text, vector and spatial search, versioned branches, and grounded MCP memory share one store.",
+    href: "/features/",
+    linkLabel: "Feature guide",
+  },
+  {
+    icon: "ph:lightning",
+    title: "Performance as a foundation",
+    body: "Sub-millisecond SPARQL queries, native Rust OWL 2 EL and DL classification, parallel bulk loads, and low resident memory remove sidecar hops.",
+    href: "/benchmarks/",
+    linkLabel: "Benchmarks",
+  },
+  {
+    icon: "ph:wrench",
+    title: "Developer and curator tooling",
+    body: "Run a single Fuseki-compatible binary or embed in Rust, Python, JVM, and Node.js, backed by a formatter, linter, LSP, and dry-run edit previews.",
+    href: "/getting-started/",
+    linkLabel: "Get started",
+  },
+  {
+    icon: "ph:browser",
+    title: "Speed turned into live UI",
+    body: "Explore graphs, scrub time-travel diffs, trace reasoning proofs, classify ontologies, and merge branches directly in the browser.",
+    href: "/visualization/ui-tour/",
+    linkLabel: "UI tour",
+  },
+];
+
 const pillars = [
   {
     icon: "ph:tree-structure",
@@ -435,15 +457,12 @@ const architectureLayers = [
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
               Sparkles is an RDF database and ontology workbench written in Rust.
-              Edit an ontology on a branch, check what OWL reasoning adds and run
-              the SPARQL queries your application uses before you merge.
+              Query SPARQL, classify OWL 2 ontologies, enforce SHACL and ShEx write guards,
+              search text and vectors, and stage changes on branches in one engine.
             </p>
             <p class="mt-4 max-w-xl text-muted-foreground">
-              Keep a snapshot to reproduce an earlier answer or{" "}
+              Pin a snapshot to reproduce an earlier answer or{" "}
               <a class="sp-link" href={href("/ai/#agent-memory")}>trace a fact to its source</a>.
-            </p>
-            <p class="mt-4 text-sm text-muted-foreground">
-              Sparkles is experimental. Build from source and keep the original data.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
@@ -484,21 +503,42 @@ const architectureLayers = [
               <span class="size-2.5 rounded-full bg-border-strong"></span>
             </div>
             <div class="sp-snippets p-3 sm:p-4">
-              <p class="mb-3 text-sm">
-                <a class="sp-link" href={href("/getting-started/#build-from-source")}>Build from source</a>{" "}
-                and run the CLI example first. Each binding loads <code>books.ttl</code> into its own store
-                and returns “A book”.
-              </p>
               <Tabs syncKey="sparkles-quickstart">
                 <TabItem label="CLI"><Code code={quickstart.cli} lang="sh" /></TabItem>
                 <TabItem label="Server"><Code code={quickstart.server} lang="sh" /></TabItem>
-                <TabItem label="Rust"><a class="sp-link" href={href("/usage/#embedding-the-library")}>Build the Rust binding</a><Code code={quickstart.rust} lang="rust" /></TabItem>
-                <TabItem label="Python"><a class="sp-link" href={href("/usage/#python")}>Build the Python binding</a><Code code={quickstart.python} lang="python" /></TabItem>
-                <TabItem label="Node.js"><a class="sp-link" href={href("/usage/#javascript-and-typescript")}>Build the Node.js binding</a><Code code={quickstart.node} lang="ts" /></TabItem>
-                <TabItem label="Java"><a class="sp-link" href={href("/usage/#jvm-apache-jena")}>Build the Java binding</a><Code code={quickstart.java} lang="java" /></TabItem>
-                <TabItem label="Dataset MCP"><a class="sp-link" href={href("/ai/#mcp-server")}>Connect to the dataset over MCP.</a> Memory writes require separate opt-in and grants.<Code code={quickstart.mcp} lang="sh" /></TabItem>
+                <TabItem label="Rust"><a class="sp-link text-xs" href={href("/usage/#embedding-the-library")}>Rust binding →</a><Code code={quickstart.rust} lang="rust" /></TabItem>
+                <TabItem label="Python"><a class="sp-link text-xs" href={href("/usage/#python")}>Python binding →</a><Code code={quickstart.python} lang="python" /></TabItem>
+                <TabItem label="Node.js"><a class="sp-link text-xs" href={href("/usage/#javascript-and-typescript")}>Node.js binding →</a><Code code={quickstart.node} lang="ts" /></TabItem>
+                <TabItem label="Java"><a class="sp-link text-xs" href={href("/usage/#jvm-apache-jena")}>Java / Jena binding →</a><Code code={quickstart.java} lang="java" /></TabItem>
+                <TabItem label="Dataset MCP"><a class="sp-link text-xs" href={href("/ai/#mcp-server")}>MCP server at <code>/$/mcp</code> →</a><Code code={quickstart.mcp} lang="sh" /></TabItem>
               </Tabs>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ---- Core Philosophy (4 Pillars) ---- */}
+      <section aria-labelledby="principles-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+          <h2 id="principles-heading" class="sp-h2">
+            Built around four principles
+          </h2>
+          <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {designPillars.map((item) => (
+              <a
+                href={href(item.href)}
+                class="group flex flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
+              >
+                <span class="flex size-8 items-center justify-center rounded-lg bg-brand/10 text-brand">
+                  <Icon name={item.icon} class="size-4" />
+                </span>
+                <h3 class="mt-3.5 text-sm font-semibold leading-snug text-foreground">{item.title}</h3>
+                <p class="mt-1.5 text-xs leading-relaxed text-muted-foreground">{item.body}</p>
+                <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
+                  {item.linkLabel} →
+                </span>
+              </a>
+            ))}
           </div>
         </div>
       </section>
@@ -507,16 +547,9 @@ const architectureLayers = [
       <section aria-labelledby="architecture-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-16">
           <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <div class="max-w-3xl">
-              <p class="sp-eyebrow">System design</p>
-              <h2 id="architecture-heading" class="sp-h2 mt-2">
-                Architecture
-              </h2>
-              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Every interface calls the same synchronous Rust core, which plans and executes queries over seven
-                compressed quad permutations and a durable MVCC commit layer.
-              </p>
-            </div>
+            <h2 id="architecture-heading" class="sp-h2">
+              Architecture
+            </h2>
             <a href={href("/architecture/")} class="sp-link shrink-0 text-sm">
               Architecture guide →
             </a>
@@ -689,17 +722,9 @@ const architectureLayers = [
       {/* ---- AI, Graph & Time Travel ---- */}
       <section aria-labelledby="platform-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="max-w-3xl">
-            <p class="sp-eyebrow">AI, Graph &amp; Time Travel</p>
-            <h2 id="platform-heading" class="sp-h2 mt-2">
-              Query, search, and trace every change
-            </h2>
-            <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-              Ground AI agents with checked SPARQL, GraphRAG summaries, and cited memory alongside visual query
-              building, hybrid search, and GeoSPARQL maps. Inspect any retained commit with point-in-time queries,
-              visual diffs, and zero-copy branches.
-            </p>
-          </div>
+          <h2 id="platform-heading" class="sp-h2">
+            AI, search, and time travel
+          </h2>
 
           <div class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6">
             <Tabs syncKey="sparkles-platform">
@@ -758,16 +783,9 @@ const architectureLayers = [
       <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
           <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <div class="max-w-3xl">
-              <p class="sp-eyebrow">Ontology &amp; vocabulary workbench</p>
-              <h2 id="workbench-heading" class="sp-h2 mt-2">
-                Author ontologies, taxonomies, and shapes in the browser
-              </h2>
-              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Compare asserted and inferred parents, edit SKOS labels and validate a change against SHACL shapes.
-                Check which axioms the classifier handled before relying on the result.
-              </p>
-            </div>
+            <h2 id="workbench-heading" class="sp-h2">
+              Ontology and vocabulary workbench
+            </h2>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
               <a href={href("/getting-started/#browse-and-curate-an-ontology")} class="sp-link">
                 Curator quickstart →
@@ -838,10 +856,7 @@ const architectureLayers = [
       <section aria-labelledby="results-heading" class="border-b border-border">
         <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
           <div class="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p class="sp-eyebrow">Benchmarks</p>
-              <h2 id="results-heading" class="sp-h2 mt-2">Published results against triple stores and OWL reasoners</h2>
-            </div>
+            <h2 id="results-heading" class="sp-h2">Published results against triple stores and OWL reasoners</h2>
             <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link text-sm">
               Known tradeoffs →
             </a>
@@ -862,9 +877,8 @@ const architectureLayers = [
       {/* ---- Capability cards ---- */}
       <section aria-labelledby="capabilities-heading" class="border-b border-border bg-muted">
         <div class="mx-auto max-w-6xl px-4 py-16 sm:px-6">
-          <p class="sp-eyebrow">Capabilities</p>
-          <h2 id="capabilities-heading" class="sp-h2 mt-2 max-w-2xl">Ontologies, AI agents, SPARQL, search and versioned graphs in one engine</h2>
-          <div class="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <h2 id="capabilities-heading" class="sp-h2 max-w-2xl">Subsystem guides</h2>
+          <div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {pillars.map((p) => (
               <a
                 href={href(p.href)}
@@ -888,8 +902,7 @@ const architectureLayers = [
       <section aria-labelledby="conformance-heading" class="border-b border-border">
         <div class="mx-auto grid max-w-6xl gap-12 px-4 py-16 sm:px-6 lg:grid-cols-2">
           <div>
-            <p class="sp-eyebrow">Conformance</p>
-            <h2 id="conformance-heading" class="sp-h2 mt-2">SPARQL and SHACL test coverage</h2>
+            <h2 id="conformance-heading" class="sp-h2">SPARQL and SHACL test coverage</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
               Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
               have separate test suites and documented exceptions.
@@ -907,8 +920,7 @@ const architectureLayers = [
             </a>
           </div>
           <div>
-            <p class="sp-eyebrow">Interfaces</p>
-            <h2 class="sp-h2 mt-2">Run as a server, CLI, or embedded library</h2>
+            <h2 class="sp-h2">Server, CLI, and embedded bindings</h2>
             <p class="mt-4 text-[0.9375rem] leading-relaxed text-muted-foreground">
               The bindings share native storage and execution. Transaction handling and result delivery
               vary by binding. The JVM adapter can also run queries through Jena ARQ.
@@ -943,7 +955,7 @@ const architectureLayers = [
             </div>
             <div class="flex shrink-0 flex-wrap gap-3">
               <LinkButton href={href("/getting-started/#quickstart")} variant="primary" size="lg" icon>Quickstart</LinkButton>
-              <LinkButton href={href("/learn/")} variant="secondary" size="lg">Learning paths</LinkButton>
+              <LinkButton href={href("/examples/museum/")} variant="secondary" size="lg">Museum tutorial</LinkButton>
             </div>
           </div>
         </div>
@@ -997,14 +1009,6 @@ const architectureLayers = [
     letter-spacing: -0.02em;
     color: var(--nb-foreground);
     text-wrap: balance;
-  }
-  .sp-eyebrow {
-    font-family: var(--nb-font-mono);
-    font-size: 0.75rem;
-    font-weight: 500;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--nb-brand);
   }
   .sp-gradient {
     background: linear-gradient(100deg, var(--nb-brand) 10%, oklch(0.68 0.17 45) 90%);

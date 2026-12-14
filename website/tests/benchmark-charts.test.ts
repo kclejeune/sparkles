@@ -35,7 +35,7 @@ describe("benchmark-charts extraction", () => {
     });
   });
 
-  test("covers /benchmarks/, all five category overviews, and all published workload pages in docs-manifest", () => {
+  test("covers /benchmarks/ and all published workload pages in docs-manifest", () => {
     const nonResultPages = new Set([
       "benchmarks/methodology",
       "benchmarks/workloads",
@@ -46,7 +46,7 @@ describe("benchmark-charts extraction", () => {
     ).map((p) => p.id);
 
     assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...chartPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 23);
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 18);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -84,7 +84,7 @@ describe("benchmark-charts extraction", () => {
       }
     }
 
-    assert.ok(totalCharts >= 100, `expected broad benchmark chart coverage, got ${totalCharts}`);
+    assert.ok(totalCharts >= 80, `expected broad benchmark chart coverage, got ${totalCharts}`);
   });
 
   test("preserves exact published figures from docs/ reports", () => {
@@ -299,57 +299,32 @@ describe("benchmark-charts extraction", () => {
     }
 
     assert.ok(
-      checkedMultiEngineCharts >= 80,
+      checkedMultiEngineCharts >= 60,
       `expected broad multi-engine badge coverage, checked ${checkedMultiEngineCharts}`,
     );
   });
 
-  test("builds native Nimbus chart decks for all five category overview pages with report links", () => {
-    const overviewIds = [
+  test("retires category overview stubs while preserving unique full-text and JVM charts on workload pages", () => {
+    for (const retired of [
       "benchmarks/queries",
       "benchmarks/ontologies",
       "benchmarks/search",
       "benchmarks/storage",
       "benchmarks/applications",
-    ] as const;
-
-    for (const id of overviewIds) {
-      const section = getBenchmarkCharts(id);
-      assert.ok(section, `expected chart section for ${id}`);
-      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
-      assert.ok(charts.length >= 4, `${id} should include at least 4 charts`);
-      for (const chart of charts) {
-        assert.ok(chart.href, `${id}/${chart.id} must link to its evidence report`);
-        assert.ok(chart.hrefLabel, `${id}/${chart.id} must label its evidence link`);
-      }
+    ]) {
+      assert.equal(getBenchmarkCharts(retired), undefined);
     }
 
-    const queriesCharts = getBenchmarkCharts("benchmarks/queries")!.tabs!.flatMap((t) => t.charts);
-    assert.equal(queriesCharts.find((c) => c.id === "queries-watdiv-all")!.headline, "4.63 ms");
-    assert.equal(queriesCharts.find((c) => c.id === "queries-synth-tput")!.direction, "higher");
-
-    const ontCharts = getBenchmarkCharts("benchmarks/ontologies")!.charts!;
-    const go1t = ontCharts.find((c) => c.id === "ont-go-1t")!;
-    assert.equal(go1t.bars.find((b) => b.label === "Sparkles")!.value, 279);
-    assert.equal(go1t.bars.find((b) => b.label === "ELK 0.6.0")!.value, 1182);
-    const go8t = ontCharts.find((c) => c.id === "ont-go-8t")!;
-    assert.equal(go8t.scale, "log");
-    assert.equal(go8t.bars.length, 5);
-
-    const searchCharts = getBenchmarkCharts("benchmarks/search")!.tabs!.flatMap((t) => t.charts);
-    const ftRare = searchCharts.find((c) => c.id === "search-ft-rare")!;
+    const ftCharts = getBenchmarkCharts("benchmarks/full-text")!.tabs!.flatMap((t) => t.charts);
+    const ftRare = ftCharts.find((c) => c.id === "ft-10m-rare-top10")!;
     assert.equal(ftRare.bars.find((b) => b.label === "Sparkles")!.value, 5.8);
     assert.equal(ftRare.bars.find((b) => b.label === "QLever")!.value, 7.8);
     assert.equal(ftRare.bars.find((b) => b.label === "Fuseki (Lucene)")!.value, 15);
-    const ftCommon = searchCharts.find((c) => c.id === "search-ft-common")!;
+    const ftCommon = ftCharts.find((c) => c.id === "ft-10m-common-count")!;
     assert.equal(ftCommon.badge, "Tie with QLever");
 
-    const storageCharts = getBenchmarkCharts("benchmarks/storage")!.charts!;
-    assert.equal(storageCharts.find((c) => c.id === "storage-load-10m")!.headline, "3.67 s");
-    assert.equal(storageCharts.find((c) => c.id === "storage-load-dbpedia")!.headline, "480 s");
-
-    const appsCharts = getBenchmarkCharts("benchmarks/applications")!.charts!;
-    const jvmStar = appsCharts.find((c) => c.id === "apps-jvm-star")!;
+    const bindCharts = getBenchmarkCharts("benchmarks/bindings")!.tabs!.flatMap((t) => t.charts);
+    const jvmStar = bindCharts.find((c) => c.id === "bind-jvm-star")!;
     assert.equal(jvmStar.badgeTone, "caution");
     assert.equal(jvmStar.bars.find((b) => b.label === "Jena TIM")!.value, 0.426);
     assert.equal(jvmStar.bars.find((b) => b.label === "Sparkles (disk)")!.value, 0.739);

@@ -1904,6 +1904,8 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
     ] as const;
 
     const queries = [
+      { q: "rare-top10", title: `rare-top10 (${scale})`, desc: "rare term, first 10 hits" },
+      { q: "common-count", title: `common-count (${scale})`, desc: "common term hit count" },
       { q: "text-join", title: `text-join (${scale})`, desc: "text match + RDF join" },
       { q: "stemmed", title: `stemmed (${scale})`, desc: "English stemmed search" },
       { q: "conjunction", title: `conjunction (${scale})`, desc: "multi-term AND query" },
@@ -2521,6 +2523,20 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
     };
   };
 
+  const starRow = requireRow(jvm, (r) => /^star-lookup$/i.test(r[0] ?? ""), "JVM star-lookup");
+  const jvmStarBars = engineBarsFromRow(jvm, starRow, jvmCols, parseLeadingNumber, fmtMs, "lower");
+  const spDisk = jvmStarBars.find((b) => b.label === "Sparkles (disk)")!;
+  const jvmStarChart: BenchmarkChart = {
+    id: "bind-jvm-star",
+    title: "star-lookup (tradeoff)",
+    subtitle: "Lower is better · 105k triples · median ms",
+    direction: "lower",
+    headline: spDisk.display,
+    badge: peerBadge(jvmStarBars, "lower", { featuredValue: spDisk.value }),
+    badgeTone: "caution",
+    bars: jvmStarBars,
+  };
+
   return {
     eyebrow: "Embedded Language Bindings",
     heading: "In-process query speed across JVM, Python and Node.js",
@@ -2529,6 +2545,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "JVM (Jena)",
         charts: [
+          jvmStarChart,
           makeBindingChart(jvm, jvmCols, "bind-jvm-2hop", /^two-hop-count$/i, "two-hop-count"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-order", /^order-by-full$/i, "order-by-full"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-rss", /Peak RSS, load process/i, "Load process peak RSS", true),
@@ -2825,341 +2842,10 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
   };
 }
 
-function pickChart(
-  section: BenchmarkChartSection,
-  sourceId: string,
-  overrides: Partial<BenchmarkChart> & { readonly id: string },
-): BenchmarkChart {
-  const all = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
-  const found = all.find((c) => c.id === sourceId);
-  if (!found) throw new Error(`benchmark-charts: missing source chart "${sourceId}"`);
-  return { ...found, ...overrides };
-}
-
-function buildQueriesOverviewCharts(docsDir: string): BenchmarkChartSection {
-  const watdiv = buildWatdivCharts(docsDir);
-  const synthetic = buildSyntheticCharts(docsDir);
-  const bsbm = buildBsbmCharts(docsDir);
-  const sp2bench = buildSp2benchCharts(docsDir);
-  const dbpedia = buildDbpediaCharts(docsDir);
-
-  return {
-    usePageIntro: true,
-    eyebrow: "SPARQL queries",
-    heading: "Query latency and throughput across five suites",
-    summary: "HTTP SPARQL query latency and concurrent throughput across WatDiv, the synthetic suite, BSBM, SP²Bench and English DBpedia.",
-    tabs: [
-      {
-        label: "Cross-Engine Overview",
-        charts: [
-          pickChart(watdiv, "watdiv-all", {
-            id: "queries-watdiv-all",
-            title: "WatDiv · geometric mean across 20 templates",
-            href: featured.report,
-            hrefLabel: "WatDiv report",
-          }),
-          pickChart(synthetic, "synth-10m-throughput", {
-            id: "queries-synth-tput",
-            title: "Synthetic · star joins with 16 clients (10.5M)",
-            href: "/benchmarks/synthetic/",
-            hrefLabel: "Synthetic report",
-          }),
-          pickChart(bsbm, "bsbm-bi-q1", {
-            id: "queries-bsbm-bi-q1",
-            title: "BSBM · top product types (BI q1)",
-            href: "/benchmarks/bsbm/",
-            hrefLabel: "BSBM report",
-          }),
-          pickChart(sp2bench, "sp2b-q2", {
-            id: "queries-sp2b-q2",
-            title: "SP²Bench · large OPTIONAL join (q2)",
-            href: "/benchmarks/sp2bench/",
-            hrefLabel: "SP²Bench report",
-          }),
-        ],
-      },
-      {
-        label: "Complex & Billion-Triple",
-        charts: [
-          pickChart(watdiv, "watdiv-complex", {
-            id: "queries-watdiv-complex",
-            title: "WatDiv · complex templates (C1–C3)",
-            href: featured.report,
-            hrefLabel: "WatDiv report",
-          }),
-          pickChart(dbpedia, "dbp-full-top-linked", {
-            id: "queries-dbpedia-top",
-            title: "DBpedia · top-linked warm latency",
-            href: "/benchmarks/dbpedia/",
-            hrefLabel: "DBpedia report",
-          }),
-          pickChart(dbpedia, "dbp-full-ef-tput", {
-            id: "queries-dbpedia-tput",
-            title: "DBpedia · entity-facts-1 throughput with 16 clients",
-            href: "/benchmarks/dbpedia/",
-            hrefLabel: "DBpedia report",
-          }),
-          pickChart(synthetic, "synth-10m-order-by", {
-            id: "queries-synth-orderby",
-            title: "Synthetic · order-by-full latency (10.5M)",
-            href: "/benchmarks/synthetic/",
-            hrefLabel: "Synthetic report",
-          }),
-        ],
-      },
-    ],
-    footnote: "Each WatDiv template has equal weight. Fluree reached the memory limit on warm DBpedia queries.",
-  };
-}
-
-function buildOntologiesOverviewCharts(docsDir: string): BenchmarkChartSection {
-  const elTables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
-  const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
-  const go1Row = requireRow(elkTable, (r) => /GO 2026/i.test(r[0] ?? "") && r[2] === "1", "GO 1T");
-  const go1Sp = parseLeadingNumber(cell(go1Row, colIndex(elkTable, /^Classifier$/)));
-  const go1Elk = parseLeadingNumber(cell(go1Row, colIndex(elkTable, /^ELK$/)));
-  const go1Bars: BenchmarkBar[] = [
-    { label: "Sparkles", value: go1Sp, display: fmtMs(go1Sp), highlight: true },
-    { label: "ELK 0.6.0", value: go1Elk, display: fmtMs(go1Elk) },
-  ];
-
-  const elSection = buildElClassificationCharts(docsDir);
-  const reasoningSection = buildReasoningCharts(docsDir);
-
-  return {
-    usePageIntro: true,
-    eyebrow: "Reasoning & classification",
-    heading: "Ontology classification and rule materialization",
-    summary: "Classification latency on biomedical and ORE ontologies alongside OWL 2 RL materialization.",
-    charts: [
-      {
-        id: "ont-go-1t",
-        title: "Gene Ontology (GO) · 1 thread",
-        subtitle: "Lower is better · 51,986 classes · post-parse median",
-        direction: "lower",
-        headline: fmtMs(go1Sp),
-        badge: peerBadge(go1Bars, "lower"),
-        bars: go1Bars,
-        href: "/benchmarks/el-classification/",
-        hrefLabel: "Classification report",
-      },
-      pickChart(elSection, "el-elk-go", {
-        id: "ont-go-8t",
-        title: "Gene Ontology (GO) · 8 threads",
-        href: "/benchmarks/el-classification/",
-        hrefLabel: "Classification report",
-      }),
-      pickChart(elSection, "dl-horn-geomean", {
-        id: "ont-dl-horn",
-        href: "/benchmarks/el-classification/",
-        hrefLabel: "Classification report",
-      }),
-      pickChart(reasoningSection, "reas-nemo-lubm100-rl", {
-        id: "ont-nemo-lubm100",
-        href: "/benchmarks/reasoning/",
-        hrefLabel: "Reasoning report",
-      }),
-    ],
-    footnote: "Classification excludes parsing. For materialization, Sparkles starts with loaded data and Nemo includes parsing.",
-  };
-}
-
-function buildSearchOverviewCharts(docsDir: string): BenchmarkChartSection {
-  const ftTables = readDocTables(docsDir, "benchmarks/full-text/RESULTS.md");
-  const ft = requireTable(ftTables, (t) => t.headers[0] === "query", "full-text table");
-  const ftCols10m = [
-    { label: "Sparkles", col: /^sparkles 10\.5M$/i, highlight: true },
-    { label: "QLever", col: /^qlever 10\.5M$/i },
-    { label: "Fuseki (Lucene)", col: /^jena-fuseki 10\.5M$/i },
-  ] as const;
-  const rareRow = requireRow(ft, (r) => r[0] === "rare-top10", "full-text rare-top10");
-  const commonRow = requireRow(ft, (r) => r[0] === "common-count", "full-text common-count");
-  const rareBars = engineBarsFromRow(ft, rareRow, ftCols10m, parseLeadingNumber, fmtMs, "lower");
-  const commonBars = engineBarsFromRow(ft, commonRow, ftCols10m, parseLeadingNumber, fmtMs, "lower");
-  const commonScale = autoScale(commonBars);
-
-  const entitySection = buildEntitySearchCharts(docsDir);
-  const vectorSection = buildVectorCharts(docsDir);
-  const spatialSection = buildSpatialCharts(docsDir);
-  const graphSection = buildGraphCharts(docsDir);
-
-  return {
-    usePageIntro: true,
-    eyebrow: "Search, spatial & graph",
-    heading: "Full-text, typeahead, vector, spatial and path queries",
-    summary: "Latency and recall across full-text search, ontology entity typeahead, HNSW vectors, GeoSPARQL indexing and path traversal.",
-    tabs: [
-      {
-        label: "Full-Text & Typeahead",
-        charts: [
-          {
-            id: "search-ft-rare",
-            title: "Full-text rare term · rare-top10 (10.5M)",
-            subtitle: "Lower is better · first 10 hits · mean HTTP ms",
-            direction: "lower",
-            headline: rareBars.find((b) => b.highlight)!.display,
-            badge: peerBadge(rareBars, "lower"),
-            bars: rareBars,
-            href: "/benchmarks/full-text/",
-            hrefLabel: "Full-text report",
-          },
-          {
-            id: "search-ft-common",
-            title: "Full-text common count · 49,837 hits (10.5M)",
-            subtitle: `Lower is better · ${commonScale === "log" ? "log scale · " : ""}mean HTTP ms`,
-            direction: "lower",
-            scale: commonScale,
-            headline: commonBars.find((b) => b.highlight)!.display,
-            badge: peerBadge(commonBars, "lower"),
-            bars: commonBars,
-            href: "/benchmarks/full-text/",
-            hrefLabel: "Full-text report",
-          },
-          pickChart(entitySection, "es-chebi-pct", {
-            id: "search-es-chebi",
-            href: "/benchmarks/entity-search/",
-            hrefLabel: "Entity search report",
-          }),
-          pickChart(entitySection, "es-go-pct", {
-            id: "search-es-go",
-            href: "/benchmarks/entity-search/",
-            hrefLabel: "Entity search report",
-          }),
-        ],
-      },
-      {
-        label: "Vector, Spatial & Graph",
-        charts: [
-          pickChart(vectorSection, "vec-latency", {
-            id: "search-vec-latency",
-            href: "/benchmarks/vector/",
-            hrefLabel: "Vector report",
-          }),
-          pickChart(vectorSection, "vec-recall", {
-            id: "search-vec-recall",
-            href: "/benchmarks/vector/",
-            hrefLabel: "Vector report",
-          }),
-          pickChart(spatialSection, "geo-knn", {
-            id: "search-geo-knn",
-            href: "/benchmarks/spatial/",
-            hrefLabel: "GeoSPARQL report",
-          }),
-          pickChart(graphSection, "graph-unweighted", {
-            id: "search-graph-pair",
-            href: "/benchmarks/graph/",
-            hrefLabel: "Graph report",
-          }),
-        ],
-      },
-    ],
-    footnote: "QLever indexed every literal for text search. Sparkles and Fuseki indexed three predicates. The path query returns edges, while ASK only checks reachability.",
-  };
-}
-
-function buildStorageOverviewCharts(docsDir: string): BenchmarkChartSection {
-  const loadingSection = buildLoadingCharts(docsDir);
-  const memorySection = buildMemoryCharts(docsDir);
-  const writesSection = buildWritesCharts(docsDir);
-
-  return {
-    usePageIntro: true,
-    eyebrow: "Loading, writes & memory",
-    heading: "Bulk imports, concurrent writes and server footprint",
-    summary: "Compare import times, read throughput during writes and resident memory.",
-    charts: [
-      pickChart(loadingSection, "load-10m", {
-        id: "storage-load-10m",
-        title: "Bulk load · 10.5M synthetic triples",
-        href: "/benchmarks/loading/",
-        hrefLabel: "Loading report",
-      }),
-      pickChart(loadingSection, "load-dbpedia", {
-        id: "storage-load-dbpedia",
-        title: "Bulk load · 1.24B English DBpedia lines",
-        href: "/benchmarks/dbpedia/",
-        hrefLabel: "DBpedia report",
-      }),
-      pickChart(memorySection, "mem-rss-10m", {
-        id: "storage-rss-10m",
-        href: "/benchmarks/memory/",
-        hrefLabel: "Memory report",
-      }),
-      pickChart(writesSection, "writes-mixed-reads-1m", {
-        id: "storage-mixed-reads-1m",
-        href: "/benchmarks/writes/",
-        hrefLabel: "Writes report",
-      }),
-    ],
-    footnote: "Each load ran once. Only Sparkles and Fuseki synchronize every commit by default.",
-  };
-}
-
-function buildApplicationsOverviewCharts(docsDir: string): BenchmarkChartSection {
-  const bindTables = readDocTables(docsDir, "benchmarks/bindings/RESULTS.md");
-  const jvm = requireTable(bindTables, (t) => /^JVM$/i.test(t.heading) && /Case, ms/i.test(t.headers[0] ?? ""), "JVM bindings");
-  const starRow = requireRow(jvm, (r) => /^star-lookup$/i.test(r[0] ?? ""), "JVM star-lookup");
-  const jvmCols = [
-    { label: "Sparkles (memory)", col: /Sparkles in memory/i, highlight: true },
-    { label: "Sparkles (disk)", col: /Sparkles on disk/i, highlight: true },
-    { label: "Jena TIM", col: /^TIM$/i },
-    { label: "Jena TDB2", col: /^TDB2$/i },
-  ] as const;
-  const jvmStarBars = engineBarsFromRow(jvm, starRow, jvmCols, parseLeadingNumber, fmtMs, "lower");
-  const spDisk = jvmStarBars.find((b) => b.label === "Sparkles (disk)")!;
-
-  const bindingsSection = buildBindingsCharts(docsDir);
-  const nlSection = buildNaturalLanguageCharts(docsDir);
-
-  return {
-    usePageIntro: true,
-    eyebrow: "Client libraries & Ask",
-    heading: "Embedded binding latency and question answering",
-    summary: "Compare JVM and Python queries and check answers to questions about DBpedia.",
-    charts: [
-      {
-        id: "apps-jvm-star",
-        title: "JVM · single star-lookup (tradeoff)",
-        subtitle: "Lower is better · 105k triples · median ms",
-        direction: "lower",
-        headline: spDisk.display,
-        badge: peerBadge(jvmStarBars, "lower", { featuredValue: spDisk.value }),
-        badgeTone: "caution",
-        bars: jvmStarBars,
-        href: "/benchmarks/bindings/",
-        hrefLabel: "Bindings report",
-      },
-      pickChart(bindingsSection, "bind-jvm-2hop", {
-        id: "apps-jvm-2hop",
-        title: "JVM · two-hop-count",
-        href: "/benchmarks/bindings/",
-        hrefLabel: "Bindings report",
-      }),
-      pickChart(bindingsSection, "bind-py-star", {
-        id: "apps-py-star",
-        title: "Python · star-join",
-        href: "/benchmarks/bindings/",
-        hrefLabel: "Bindings report",
-      }),
-      pickChart(nlSection, "nl-unseen-acc", {
-        id: "apps-nl-unseen",
-        href: "/benchmarks/natural-language/",
-        hrefLabel: "Natural language report",
-      }),
-    ],
-    footnote: "Binding times include reading all rows. Ask scores count correct answers to 150 held-out questions.",
-  };
-}
-
 type ChartBuilder = (docsDir: string) => BenchmarkChartSection;
 
 const BUILDERS: Readonly<Record<string, ChartBuilder>> = {
   "benchmarks/index": buildOverviewCharts,
-  "benchmarks/queries": buildQueriesOverviewCharts,
-  "benchmarks/ontologies": buildOntologiesOverviewCharts,
-  "benchmarks/search": buildSearchOverviewCharts,
-  "benchmarks/storage": buildStorageOverviewCharts,
-  "benchmarks/applications": buildApplicationsOverviewCharts,
   "benchmarks/synthetic": buildSyntheticCharts,
   "benchmarks/watdiv": buildWatdivCharts,
   "benchmarks/sp2bench": buildSp2benchCharts,

@@ -79,8 +79,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     pages: [
       page("features", "Feature guide", "FEATURES.md"),
       page("visualization/index", "Web interface", "visualization/README.md"),
-      page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
-      page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
       page("visualization/ui-tour", "UI tour & gallery", "visualization/ui-tour.md"),
     ],
   },
@@ -90,7 +88,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
     pages: [
       page("getting-started", "Start with Sparkles", "GETTING-STARTED.md"),
       page("editors", "Set up an editor", "editors.md"),
-      page("learn", "Choose a learning path", "LEARN.md"),
       page(MUSEUM_ID, "Museum tutorial", "examples/museum/README.md", {
         description: "Review two artist names, test a SPARQL query and trace a corrected credit to its source.",
       }),
@@ -133,6 +130,13 @@ export const DOC_SECTIONS: readonly DocSection[] = [
           page("operations/index", "Deploy and operate", "operations/README.md"),
         ],
       },
+      {
+        label: "Web workbench",
+        pages: [
+          page("visualization/ontology-workbench", "Ontology workbench", "visualization/ontology-workbench.md"),
+          page("visualization/explore-and-query", "Explore, query and map", "visualization/explore-and-query.md"),
+        ],
+      },
     ],
   },
   {
@@ -171,7 +175,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "SPARQL",
         collapsed: true,
         pages: [
-          page("benchmarks/queries", "Results at a glance", "benchmarks/queries.md"),
           workload("synthetic", "Synthetic"),
           workload("watdiv", "WatDiv"),
           workload("sp2bench", "SP²Bench"),
@@ -183,7 +186,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Reasoning and ontologies",
         collapsed: true,
         pages: [
-          page("benchmarks/ontologies", "Results at a glance", "benchmarks/ontologies.md"),
           workload("reasoning", "LUBM and reasoning"),
           workload("el-classification", "OWL 2 EL & DL Classification"),
         ],
@@ -192,7 +194,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Search, spatial and graph",
         collapsed: true,
         pages: [
-          page("benchmarks/search", "Results at a glance", "benchmarks/search.md"),
           workload("full-text", "Full-text search"),
           workload("entity-search", "Entity search"),
           workload("vector", "Vector search"),
@@ -204,7 +205,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Loading, writes and memory",
         collapsed: true,
         pages: [
-          page("benchmarks/storage", "Results at a glance", "benchmarks/storage.md"),
           workload("loading", "Loading and index builds"),
           workload("writes", "Writes and updates"),
           workload("memory", "Memory and disk"),
@@ -214,7 +214,6 @@ export const DOC_SECTIONS: readonly DocSection[] = [
         label: "Client libraries and Ask",
         collapsed: true,
         pages: [
-          page("benchmarks/applications", "Results at a glance", "benchmarks/applications.md"),
           workload("bindings", "Language bindings"),
           workload("natural-language", "Natural language"),
         ],

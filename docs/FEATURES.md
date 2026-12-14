@@ -1,27 +1,22 @@
 ---
-description: Choose how to query a graph, review an ontology edit, cite a source or run Sparkles. Check what the source build supports and where its limits matter.
+description: Core design principles and capability index covering SPARQL querying, OWL 2 reasoning, SHACL and ShEx validation, search, versioned branches, AI agents, and the web workbench.
 ---
 
 # Features
 
-Sparkles combines an RDF database with an ontology workbench. A team can
-[edit a model](#visualization-and-editing), [check what it implies](#reasoning-validation-and-schema)
-and [query the resulting graph](#querying) from an application. Branches let
-the team try a change while readers keep using the published data.
+## Why Sparkles
 
-For a first run, [start with a local dataset](GETTING-STARTED.md).
-The [learning paths](LEARN.md) show how these features work together.
+Graph projects routinely split storage, reasoning, validation, search, and versioning across separate services. Sparkles puts RDF storage, SPARQL 1.0–1.2, OWL 2 reasoning, SHACL and ShEx write guards, full-text, vector and spatial search, versioned branches, and grounded MCP agent memory in one Rust engine ([system design](ARCHITECTURE.md)).
+
+Performance is a prerequisite for keeping those workflows together. Seven compressed quad permutations, a streaming cost-based executor, and native Rust OWL 2 EL and DL classification deliver sub-millisecond SPARQL queries, fast bulk loads, and low resident memory without sidecar hops ([benchmarks](BENCHMARKS.md)).
+
+Developers and curators share the same binary. Deploy a Fuseki-compatible HTTP server, embed native bindings in Rust, Python, JVM, or Node.js, check files with the built-in formatter, linter, and LSP, and inspect dry-run commit previews before writing ([getting started](GETTING-STARTED.md)).
+
+Engine speed turns directly into live browser workflows. Curators explore graphs, scrub time-travel diffs, trace reasoning proofs, classify ontologies, and merge branches in the embedded web workbench ([UI tour](visualization/ui-tour.md)).
 
 ## Status, compatibility and gaps
 
-Sparkles is experimental and builds from source. Keep the original data and the
-means to regenerate it. The [capability matrix](CAPABILITIES.md#capability-status)
-gives the scope and first limitation of each feature.
-
-Check the [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries)
-before migrating data and the [known gaps](CAPABILITIES.md#known-gaps) before
-choosing a workflow. The [roadmap](ROADMAP.md) lists planned features.
-The [design specifications](specs/README.md) describe their behavior.
+Review the [capability matrix](CAPABILITIES.md#capability-status), [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries), and [known gaps](CAPABILITIES.md#known-gaps) before migrating a workload. Planned work is tracked in the [roadmap](ROADMAP.md) and [design specifications](specs/README.md).
 
 ## Querying
 
