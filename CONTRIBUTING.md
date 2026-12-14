@@ -5,7 +5,7 @@ and release reference in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Read both b
 a pull request. Design specifications live under [docs/specs/README.md](docs/specs/README.md)
 and prioritized work lives in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-For a first local query, start with the [quickstart](docs/GETTING-STARTED.md#quickstart).
+For a first local query, start with the [getting started guide](docs/GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui).
 The instructions below cover changes to Sparkles itself.
 
 ## Toolchain and builds

@@ -146,6 +146,8 @@ for row in ds.query("SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 10"):
 
 ```java
 import io.github.kclejeune.sparkles.jena.*;
+import java.nio.file.Path;
+import java.util.List;
 import org.apache.jena.query.*;
 import org.apache.jena.system.Txn;
 
@@ -187,7 +189,7 @@ export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-The release binary is written to `target/release/sparkles`. Run `sparkles help COMMAND`, `sparkles completions`, or `sparkles man` for CLI help, shell completions, and manual pages.
+The release binary is written to `target/release/sparkles`. Run `sparkles help COMMAND`, `sparkles completions SHELL`, or `sparkles man` for CLI help, shell completions, and manual pages.
 
 ## First dataset over HTTP and the web UI
 

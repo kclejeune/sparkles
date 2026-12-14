@@ -1,8 +1,8 @@
 # Museum catalog tutorial
 
-Merging two entity identifiers in a knowledge graph can silently alter downstream application queries. This tutorial uses a compact fictional museum catalog (`Mira Vale`, `M. Vale`, and the engraving *Salt Marsh*) as a stand-in for production entity-resolution and taxonomy-merge workflows: staging an equivalence link on a branch, catching an attribution error before it reaches readers, enforcing a cardinality rule at commit time, and auditing both the old and new answers against immutable snapshots.
+A museum catalog links `Mira Vale` and `M. Vale` on a branch to catch a misattributed engraving (*Salt Marsh*) before readers see the change. A write-time SHACL guard enforces single-engraver cardinality, cited memory replaces the erroneous credit with provenance, and named snapshots let queries compare the original and corrected answers.
 
-## What this tutorial demonstrates
+## Branches, write guards and provenance
 
 Each step exercises a core Sparkles mechanism on a single local store without a server, model, or API key.
 
@@ -50,10 +50,6 @@ in the default graph. The prefix `m:` stands for `https://museum.example/`.
 [The register](register.json) supplies three engraving credits and their quotes.
 `memory assert` writes them to the named graph `m:plates` and records the source
 `m:register-1`. The `original` snapshot pins that commit for later comparison.
-
-In production, pinning a named snapshot before an entity-resolution or taxonomy
-change preserves an immutable baseline that survives compaction and lets
-automated checks compare answers deterministically.
 
 ## Review the identity link
 
@@ -135,10 +131,6 @@ sparkles update --loc "$db" --update identity.ru
 sparkles snapshot create --loc "$db" corrected
 ```
 
-In production, staging entity merges on a branch exposes unintended joins
-before live readers see them, while a write-time SHACL guard rejects partial
-fixes that would violate cardinality or schema invariants.
-
 ## Test the catalog query
 
 After [loading the collection](#load-the-collection) and
@@ -183,10 +175,6 @@ done | jq -es 'map([.results.bindings[].title.value]) ==
 A local command opens the store directly. If a server holds the directory
 and the command reports a lock, stop that server or use its
 [HTTP query endpoint](../../API.md#per-dataset-sparql-protocol-fuseki-compatible).
-
-In production, replaying application regression queries against pinned
-snapshots verifies exact bound values rather than row counts alone before
-signing off on a data release.
 
 ## Cite a retained attribution
 
@@ -233,7 +221,3 @@ while the answers need to be reproducible. A commit number alone cannot
 keep history readable across compaction. The snapshots live inside the
 store, so they disappear when the temporary directory is removed. For the
 provenance attached to each assertion, see [memory writes](../../API.md#memory-writes).
-
-In production, combining named snapshots with superseded memory assertions lets
-audit pipelines reconstruct past answers and link every revised claim to its
-exact source record and commit.

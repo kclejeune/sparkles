@@ -929,7 +929,7 @@ The CSV output has a `title` header and one row, `A book`.
 
 ```sh
 printf '%s\n' '<https://example.org/book> <https://example.org/title> "A book" .' > books.ttl
-sparkles load --loc books books.ttl
+sparkles load --create --loc books books.ttl
 sparkles query --loc books --results csv 'SELECT ?title { ?book <https://example.org/title> ?title }'
 ```
 
