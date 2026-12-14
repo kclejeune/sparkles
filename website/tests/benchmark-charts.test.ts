@@ -108,8 +108,28 @@ describe("benchmark-charts extraction", () => {
     assert.equal(nemo.bars.find((b) => b.label === "Nemo 0.10.1")!.value, 304.3);
 
     const goElk = allOverview.find((c) => c.id === "overview-elk-go")!;
+    assert.equal(goElk.scale, "log");
+    assert.equal(goElk.bars.length, 5);
     assert.equal(goElk.bars.find((b) => b.label === "Sparkles")!.value, 77);
     assert.equal(goElk.bars.find((b) => b.label === "ELK 0.6.0")!.value, 579);
+    assert.equal(goElk.bars.find((b) => b.label === "Konclude")!.value, 1320);
+    assert.equal(goElk.bars.find((b) => b.label === "Whelk")!.value, 3370);
+    assert.equal(goElk.bars.find((b) => b.label === "Whelk")!.note, "1T");
+    assert.equal(goElk.bars.find((b) => b.label === "HermiT")!.value, 28970);
+    assert.equal(goElk.bars.find((b) => b.label === "HermiT")!.note, "1T");
+    assert.match(goElk.badge!, /ELK · .*Konclude/);
+
+    const chebiElk = allOverview.find((c) => c.id === "overview-elk-chebi")!;
+    assert.equal(chebiElk.scale, "log");
+    assert.equal(chebiElk.bars.length, 5);
+    assert.equal(chebiElk.bars.find((b) => b.label === "Sparkles")!.value, 393);
+    assert.equal(chebiElk.bars.find((b) => b.label === "ELK 0.6.0")!.value, 2591);
+    assert.equal(chebiElk.bars.find((b) => b.label === "Konclude")!.value, 4160);
+    assert.equal(chebiElk.bars.find((b) => b.label === "Whelk")!.value, 16470);
+    assert.equal(chebiElk.bars.find((b) => b.label === "Whelk")!.note, "1T");
+    assert.equal(chebiElk.bars.find((b) => b.label === "HermiT")!.value, 111550);
+    assert.equal(chebiElk.bars.find((b) => b.label === "HermiT")!.note, "1T");
+    assert.match(chebiElk.badge!, /ELK · .*Konclude/);
 
     const dlOverviewHorn = allOverview.find((c) => c.id === "overview-dl-horn-konclude")!;
     assert.equal(dlOverviewHorn.direction, "lower");
@@ -139,6 +159,41 @@ describe("benchmark-charts extraction", () => {
 
     const elSection = getBenchmarkCharts("benchmarks/el-classification")!;
     const allElCharts = elSection.tabs!.flatMap((t) => t.charts);
+
+    const elGo = allElCharts.find((c) => c.id === "el-elk-go")!;
+    assert.equal(elGo.scale, "log");
+    assert.equal(elGo.bars.length, 5);
+    assert.equal(elGo.bars.find((b) => b.label === "Sparkles")!.value, 77);
+    assert.equal(elGo.bars.find((b) => b.label === "ELK 0.6.0")!.value, 579);
+    assert.equal(elGo.bars.find((b) => b.label === "Konclude")!.value, 1320);
+    assert.equal(elGo.bars.find((b) => b.label === "Whelk")!.value, 3370);
+    assert.equal(elGo.bars.find((b) => b.label === "Whelk")!.note, "1T");
+    assert.equal(elGo.bars.find((b) => b.label === "HermiT")!.value, 28970);
+    assert.equal(elGo.bars.find((b) => b.label === "HermiT")!.note, "1T");
+    assert.match(elGo.caption!, /7 extra direct edges/);
+
+    const elChebi = allElCharts.find((c) => c.id === "el-elk-chebi")!;
+    assert.equal(elChebi.scale, "log");
+    assert.equal(elChebi.bars.length, 5);
+    assert.equal(elChebi.bars.find((b) => b.label === "Sparkles")!.value, 393);
+    assert.equal(elChebi.bars.find((b) => b.label === "ELK 0.6.0")!.value, 2591);
+    assert.equal(elChebi.bars.find((b) => b.label === "Konclude")!.value, 4160);
+    assert.equal(elChebi.bars.find((b) => b.label === "Whelk")!.value, 16470);
+    assert.equal(elChebi.bars.find((b) => b.label === "Whelk")!.note, "1T");
+    assert.equal(elChebi.bars.find((b) => b.label === "HermiT")!.value, 111550);
+    assert.equal(elChebi.bars.find((b) => b.label === "HermiT")!.note, "1T");
+
+    const elOre868 = allElCharts.find((c) => c.id === "el-elk-ore868")!;
+    assert.equal(elOre868.scale, "log");
+    assert.equal(elOre868.bars.length, 5);
+    assert.equal(elOre868.bars.find((b) => b.label === "Sparkles")!.value, 599);
+    assert.equal(elOre868.bars.find((b) => b.label === "ELK 0.6.0")!.value, 5532);
+    assert.equal(elOre868.bars.find((b) => b.label === "Konclude")!.value, 12230);
+    assert.equal(elOre868.bars.find((b) => b.label === "Whelk")!.value, 28460);
+    assert.equal(elOre868.bars.find((b) => b.label === "Whelk")!.note, "1T");
+    assert.equal(elOre868.bars.find((b) => b.label === "HermiT")!.value, 39310);
+    assert.equal(elOre868.bars.find((b) => b.label === "HermiT")!.note, "1T");
+    assert.match(elOre868.badge!, /ELK · .*Konclude/);
 
     const geomean = allElCharts.find((c) => c.id === "dl-horn-geomean")!;
     assert.equal(geomean.direction, "lower");
@@ -277,6 +332,9 @@ describe("benchmark-charts extraction", () => {
     const go1t = ontCharts.find((c) => c.id === "ont-go-1t")!;
     assert.equal(go1t.bars.find((b) => b.label === "Sparkles")!.value, 279);
     assert.equal(go1t.bars.find((b) => b.label === "ELK 0.6.0")!.value, 1182);
+    const go8t = ontCharts.find((c) => c.id === "ont-go-8t")!;
+    assert.equal(go8t.scale, "log");
+    assert.equal(go8t.bars.length, 5);
 
     const searchCharts = getBenchmarkCharts("benchmarks/search")!.tabs!.flatMap((t) => t.charts);
     const ftRare = searchCharts.find((c) => c.id === "search-ft-rare")!;
@@ -298,7 +356,7 @@ describe("benchmark-charts extraction", () => {
     assert.match(jvmStar.badge!, /above Jena TIM/);
   });
 
-  test("restores graph weighted pair searches and reasoning incremental/demand panels", () => {
+  test("restores graph weighted pair searches and reasoning incremental panels", () => {
     const graphTabs = getBenchmarkCharts("benchmarks/graph")!.tabs!;
     const pathCharts = graphTabs[0]!.charts;
     const weighted = pathCharts.find((c) => c.id === "graph-weighted-pairs")!;
@@ -315,15 +373,24 @@ describe("benchmark-charts extraction", () => {
         ["LUBM(10)", "LUBM(100)", "OWL2Bench(1)", "OWL2Bench(5)"].map((input) => `${input} · ${profile}`),
       );
     }
-    const incrTab = reasoningTabs.find((t) => t.label === "Incremental & Demand")!;
-    assert.ok(incrTab, "expected Incremental & Demand tab on benchmarks/reasoning");
+    const incrTab = reasoningTabs.find((t) => t.label === "Incremental Updates")!;
+    assert.ok(incrTab, "expected Incremental Updates tab on benchmarks/reasoning");
+    assert.equal(
+      reasoningTabs.find((t) => t.label === "Incremental & Demand"),
+      undefined,
+    );
+    assert.deepEqual(
+      incrTab.charts.map((c) => c.id),
+      ["reas-incr-rl", "reas-incr-rdfs"],
+    );
     const rlIncr = incrTab.charts.find((c) => c.id === "reas-incr-rl")!;
     assert.equal(rlIncr.scale, "log");
     assert.equal(rlIncr.bars.find((b) => b.label === "Change (1k)")!.value, 40.5);
     assert.equal(rlIncr.bars.find((b) => b.label === "Full materialization")!.value, 20800);
-    const demand = incrTab.charts.find((c) => c.id === "reas-demand-owl2bench")!;
-    assert.equal(demand.bars.length, 4);
-    assert.equal(demand.bars[0]!.value, 8.33);
+    assert.equal(
+      reasoningTabs.flatMap((t) => t.charts).find((c) => c.id === "reas-demand-owl2bench"),
+      undefined,
+    );
   });
 
   test("every chart subtitle states metric direction and accurately flags log scale", () => {

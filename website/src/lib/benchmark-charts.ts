@@ -591,6 +591,102 @@ function extractNativeDlData(docsDir: string, preParsedTables?: readonly ParsedT
   };
 }
 
+interface ElFiveEngine8T {
+  readonly goSpMs: number;
+  readonly goBars: readonly BenchmarkBar[];
+  readonly chebiSpMs: number;
+  readonly chebiBars: readonly BenchmarkBar[];
+  readonly ore868SpMs: number;
+  readonly ore868Bars: readonly BenchmarkBar[];
+}
+
+function fmtDurationMs(ms: number): string {
+  return ms >= 1000 ? fmtSec(ms / 1000) : fmtMs(ms);
+}
+
+function buildElFiveEngineBars(
+  spMs: number,
+  elkMs: number,
+  koncludeSec: number,
+  whelkSec: number,
+  hermitSec: number,
+): BenchmarkBar[] {
+  const konMs = koncludeSec * 1000;
+  const whelkMs = whelkSec * 1000;
+  const hermitMs = hermitSec * 1000;
+  return sortBars(
+    [
+      { label: "Sparkles", value: spMs, display: fmtDurationMs(spMs), highlight: true },
+      { label: "ELK 0.6.0", value: elkMs, display: fmtDurationMs(elkMs) },
+      { label: "Konclude", value: konMs, display: fmtDurationMs(konMs) },
+      { label: "Whelk", value: whelkMs, display: fmtDurationMs(whelkMs), note: "1T" },
+      { label: "HermiT", value: hermitMs, display: fmtDurationMs(hermitMs), note: "1T" },
+    ],
+    "lower",
+  );
+}
+
+function extractElFiveEngine8T(elTables: readonly ParsedTable[]): ElFiveEngine8T {
+  const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
+  const refGo = requireTable(
+    elTables,
+    (t) => /reference reasoners/i.test(t.heading) && t.headers.includes("Threads"),
+    "EL ref GO/ChEBI",
+  );
+  const refOre = requireTable(
+    elTables,
+    (t) => /reference reasoners/i.test(t.heading) && t.headers.includes("Classes"),
+    "EL ref ORE",
+  );
+
+  const elkClsCol = colIndex(elkTable, /^Classifier$/);
+  const elkPeerCol = colIndex(elkTable, /^ELK$/);
+  const elkRow8T = (pattern: RegExp, label: string): [number, number] => {
+    const idx = elkTable.rows.findIndex((r) => pattern.test(r[0] ?? ""));
+    const row = idx === -1 ? undefined : elkTable.rows[idx + 1];
+    if (!row || row[2] !== "8") throw new Error(`benchmark-charts: missing 8T row for ${label}`);
+    return [parseLeadingNumber(cell(row, elkClsCol)), parseLeadingNumber(cell(row, elkPeerCol))];
+  };
+
+  const refKonCol = colIndex(refGo, /^Konclude$/);
+  const refWhelkCol = colIndex(refGo, /^Whelk$/);
+  const refHermitCol = colIndex(refGo, /^HermiT$/);
+  const refGoRowPair = (ontology: string): [number, number, number] => {
+    const idx = refGo.rows.findIndex((r) => r[0] === ontology && r[1] === "1");
+    const row1 = idx === -1 ? undefined : refGo.rows[idx];
+    const row8 = idx === -1 ? undefined : refGo.rows[idx + 1];
+    if (!row1 || !row8 || row8[1] !== "8") {
+      throw new Error(`benchmark-charts: missing 1T/8T reference rows for ${ontology}`);
+    }
+    return [
+      parseLeadingNumber(cell(row8, refKonCol)),
+      parseLeadingNumber(cell(row1, refWhelkCol)),
+      parseLeadingNumber(cell(row1, refHermitCol)),
+    ];
+  };
+
+  const [goSpMs, goElkMs] = elkRow8T(/GO 2026/i, "GO");
+  const [goKonSec, goWhelkSec, goHermitSec] = refGoRowPair("GO");
+
+  const [chebiSpMs, chebiElkMs] = elkRow8T(/ChEBI lite/i, "ChEBI lite");
+  const [chebiKonSec, chebiWhelkSec, chebiHermitSec] = refGoRowPair("ChEBI lite");
+
+  const [ore868SpMs, ore868ElkMs] = elkRow8T(/ore_ont_868/i, "ore_ont_868");
+  const refOre868 = requireRow(refOre, (r) => /ore_ont_868/.test(r[0] ?? ""), "ref ore_ont_868");
+  const oreKon8Sec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^Konclude 8$/)));
+  const oreWhelkSec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^Whelk$/)));
+  const oreHermitSec = parseLeadingNumber(cell(refOre868, colIndex(refOre, /^HermiT$/)));
+
+  return {
+    goSpMs,
+    goBars: buildElFiveEngineBars(goSpMs, goElkMs, goKonSec, goWhelkSec, goHermitSec),
+    chebiSpMs,
+    chebiBars: buildElFiveEngineBars(chebiSpMs, chebiElkMs, chebiKonSec, chebiWhelkSec, chebiHermitSec),
+    ore868SpMs,
+    ore868Bars: buildElFiveEngineBars(ore868SpMs, ore868ElkMs, oreKon8Sec, oreWhelkSec, oreHermitSec),
+  };
+}
+
 /** Build charts for `/benchmarks/` overview from `loading`, `watdiv`, `dbpedia`, `synthetic`, `reasoning`, `el-classification`, `memory`. */
 function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const loadingTables = readDocTables(docsDir, "benchmarks/loading/RESULTS.md");
@@ -649,19 +745,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
 
   const elTables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
   const dlData = extractNativeDlData(docsDir, elTables);
-  const elkTable = requireTable(elTables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
-  const go8Idx = elkTable.rows.findIndex((r) => /GO 2026/i.test(r[0] ?? "")) + 1;
-  const chebi8Idx = elkTable.rows.findIndex((r) => /ChEBI lite/i.test(r[0] ?? "")) + 1;
-  const go8Row = elkTable.rows[go8Idx];
-  const chebi8Row = elkTable.rows[chebi8Idx];
-  if (!go8Row || !chebi8Row) throw new Error("benchmark-charts: missing GO/ChEBI 8T rows in Against ELK");
-
-  const clsCol = colIndex(elkTable, /^Classifier$/);
-  const elkCol = colIndex(elkTable, /^ELK$/);
-  const goSp = parseLeadingNumber(cell(go8Row, clsCol));
-  const goElk = parseLeadingNumber(cell(go8Row, elkCol));
-  const chebiSp = parseLeadingNumber(cell(chebi8Row, clsCol));
-  const chebiElk = parseLeadingNumber(cell(chebi8Row, elkCol));
+  const el5 = extractElFiveEngine8T(elTables);
 
   const refTable = requireTable(
     elTables,
@@ -703,14 +787,6 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
   const spTput = synthTputBars.find((b) => b.label === "Sparkles")!.value;
   const spOre = ore868Bars.find((b) => b.label === "Sparkles")!.value;
 
-  const goElkBars: BenchmarkBar[] = [
-    { label: "Sparkles", value: goSp, display: fmtMs(goSp), highlight: true },
-    { label: "ELK 0.6.0", value: goElk, display: fmtMs(goElk) },
-  ];
-  const chebiElkBars: BenchmarkBar[] = [
-    { label: "Sparkles", value: chebiSp, display: fmtMs(chebiSp), highlight: true },
-    { label: "ELK 0.6.0", value: chebiElk, display: fmtMs(chebiElk) },
-  ];
   const overviewDlHornBars = sortBars(
     [
       { label: "Sparkles (4T)", value: dlData.hornGeomean44Sp4Ms, display: fmtMs(dlData.hornGeomean44Sp4Ms), highlight: true },
@@ -794,22 +870,26 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "overview-elk-go",
             title: "OWL 2 EL · Gene Ontology (8 threads)",
-            subtitle: "Lower is better · 51,986 classes",
+            subtitle: "Lower is better · log scale · 51,986 classes",
             direction: "lower",
-            headline: fmtMs(goSp),
-            badge: peerBadge(goElkBars, "lower"),
-            bars: goElkBars,
+            scale: "log",
+            headline: fmtMs(el5.goSpMs),
+            badge: peerBadge(el5.goBars, "lower", { includeSecond: true }),
+            bars: el5.goBars,
+            caption: "Whelk and HermiT are single-threaded; Konclude and HermiT derive 7 extra direct edges from GO's single inverse axiom.",
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
           {
             id: "overview-elk-chebi",
             title: "OWL 2 EL · ChEBI lite (8 threads)",
-            subtitle: "Lower is better · 238,150 classes",
+            subtitle: "Lower is better · log scale · 238,150 classes",
             direction: "lower",
-            headline: fmtMs(chebiSp),
-            badge: peerBadge(chebiElkBars, "lower"),
-            bars: chebiElkBars,
+            scale: "log",
+            headline: fmtMs(el5.chebiSpMs),
+            badge: peerBadge(el5.chebiBars, "lower", { includeSecond: true }),
+            bars: el5.chebiBars,
+            caption: "Whelk and HermiT are single-threaded; all five engines derive identical taxonomies.",
             href: "/benchmarks/el-classification/",
             hrefLabel: "Classification report",
           },
@@ -1278,11 +1358,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     (t) => /Small incremental runs/i.test(t.heading) && t.headers.includes("Full run"),
     "Small incremental runs",
   );
-  const demandTable = requireTable(
-    tables,
-    (t) => /Query-time closure operators/i.test(t.heading),
-    "Query-time closure operators",
-  );
   const makeNemo = (id: string, input: string, profile: string, title: string, derivedLabel: string): BenchmarkChart => {
     const row = requireRow(
       nemoTable,
@@ -1357,18 +1432,6 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
     };
   };
 
-  const demandOpCol = colIndex(demandTable, /^Operators$/);
-  const demandRssCol = colIndex(demandTable, /peak RSS/i);
-  const demandBars: BenchmarkBar[] = demandTable.rows.map((r) => {
-    const q = cell(r, 0);
-    const sec = parseLeadingNumber(cell(r, demandOpCol));
-    return { label: `OWL2Bench ${q}`, value: sec, display: fmtSec(sec), highlight: true };
-  });
-  const demandRssVals = demandTable.rows.map((r) => parseLeadingNumber(cell(r, demandRssCol)));
-  const demandMinRss = Math.min(...demandRssVals);
-  const demandMaxRss = Math.max(...demandRssVals);
-  const sortedDemandBars = sortBars(demandBars, "lower");
-
   return {
     eyebrow: "LUBM & Reasoning",
     heading: "Materialization speed and materialized query latency",
@@ -1402,21 +1465,10 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
       {
-        label: "Incremental & Demand",
+        label: "Incremental Updates",
         charts: [
           makeIncr("reas-incr-rl", "OWL 2 RL", "Incremental 1k-triple update · OWL 2 RL"),
           makeIncr("reas-incr-rdfs", "RDFS", "Incremental 1k-triple update · RDFS"),
-          {
-            id: "reas-demand-owl2bench",
-            title: "Query-time demand closure · OWL2Bench(1)",
-            subtitle: "Lower is better · unmaterialized store · 3-round median",
-            direction: "lower",
-            headline: sortedDemandBars[0]!.display,
-            badge: `${fmtMiB(demandMinRss)}–${fmtMiB(demandMaxRss)} RSS`,
-            badgeTone: "neutral",
-            bars: sortedDemandBars,
-            caption: "Sparkles-only demand derivation with closure operators on Forge",
-          },
         ],
       },
     ],
@@ -1427,6 +1479,7 @@ function buildReasoningCharts(docsDir: string): BenchmarkChartSection {
 function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
   const tables = readDocTables(docsDir, "benchmarks/el-classification/RESULTS.md");
   const dlData = extractNativeDlData(docsDir, tables);
+  const el5 = extractElFiveEngine8T(tables);
   const elkTable = requireTable(tables, (t) => /against elk/i.test(t.heading) && t.headers.includes("ELK"), "Against ELK");
   const refGo = requireTable(
     tables,
@@ -1459,7 +1512,13 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
     ];
   };
 
-  const makeElkChart = (id: string, pattern: RegExp, title: string, classes: string): BenchmarkChart => {
+  const makeElkChart = (
+    id: string,
+    pattern: RegExp,
+    title: string,
+    classes: string,
+    caption?: string,
+  ): BenchmarkChart => {
     const [sp, elk] = elkRow8T(pattern, title);
     const bars: BenchmarkBar[] = [
       { label: "Sparkles", value: sp, display: fmtMs(sp), highlight: true },
@@ -1473,6 +1532,7 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       headline: fmtMs(sp),
       badge: peerBadge(bars, "lower"),
       bars,
+      ...(caption ? { caption } : {}),
     };
   };
 
@@ -1585,10 +1645,46 @@ function buildElClassificationCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "OWL 2 EL (8T)",
         charts: [
-          makeElkChart("el-elk-go", /GO 2026/i, "Gene Ontology (GO)", "51,986 classes"),
-          makeElkChart("el-elk-chebi", /ChEBI lite/i, "ChEBI lite 256", "238,150 classes"),
-          makeElkChart("el-elk-ore868", /ore_ont_868/i, "ore_ont_868 (largest ORE)", "981,151 classes"),
-          makeElkChart("el-elk-ore3836", /ore_ont_3836/i, "ore_ont_3836", "58,887 classes"),
+          {
+            id: "el-elk-go",
+            title: "Gene Ontology (GO)",
+            subtitle: "Lower is better · log scale · 51,986 classes · 8 threads",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(el5.goSpMs),
+            badge: peerBadge(el5.goBars, "lower", { includeSecond: true }),
+            bars: el5.goBars,
+            caption: "Whelk and HermiT are single-threaded; Konclude and HermiT derive 7 extra direct edges from GO's single inverse axiom.",
+          },
+          {
+            id: "el-elk-chebi",
+            title: "ChEBI lite 256",
+            subtitle: "Lower is better · log scale · 238,150 classes · 8 threads",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(el5.chebiSpMs),
+            badge: peerBadge(el5.chebiBars, "lower", { includeSecond: true }),
+            bars: el5.chebiBars,
+            caption: "Whelk and HermiT are single-threaded; all five engines derive identical taxonomies.",
+          },
+          {
+            id: "el-elk-ore868",
+            title: "ore_ont_868 (largest ORE)",
+            subtitle: "Lower is better · log scale · 981,151 classes · 8 threads",
+            direction: "lower",
+            scale: "log",
+            headline: fmtMs(el5.ore868SpMs),
+            badge: peerBadge(el5.ore868Bars, "lower", { includeSecond: true }),
+            bars: el5.ore868Bars,
+            caption: "Whelk and HermiT are single-threaded; all five engines derive identical taxonomies.",
+          },
+          makeElkChart(
+            "el-elk-ore3836",
+            /ore_ont_3836/i,
+            "ore_ont_3836",
+            "58,887 classes",
+            "Measured against ELK 0.6.0 on Forge; identical taxonomies.",
+          ),
         ],
       },
       {
