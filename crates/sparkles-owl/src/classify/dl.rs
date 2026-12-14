@@ -606,13 +606,24 @@ pub(super) fn shape_polled<E>(
     poll_step: usize,
     poll: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Shape, E> {
+    shape_polled_with_visits(ax, poll_step, &mut 0, poll)
+}
+
+/// Continue the caller's cadence across profile checks and successive axioms.
+pub(super) fn shape_polled_with_visits<E>(
+    ax: &AxiomKind,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Shape, E> {
     let mut state = PollState {
         step: poll_step.max(1),
-        visited: 0,
+        visited: *visited,
         poll,
     };
     state.tick()?;
     let (most, global) = clauses(ax, &mut state, true)?;
+    *visited = state.visited;
     let horn = most <= 1;
     Ok(Shape {
         horn,

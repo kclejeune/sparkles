@@ -945,8 +945,8 @@ fn extend<S: Sink, const DEFER: bool>(
     ix: &Index,
     real: bool,
     fs: &[Ex],
-    n: Ex,
-    r: Role,
+    (r, n): (Role, Ex),
+    work: &mut usize,
     sends: &mut Sends,
     out: &mut S,
 ) -> bool {
@@ -989,20 +989,19 @@ fn extend<S: Sink, const DEFER: bool>(
     let out = &mut *scratch.out;
     let before = target.get(out);
     let mut core = Vec::with_capacity(len);
-    let mut work = 0;
     // The core is canonical, and the per-role fillers are sorted and
     // deduplicated once per flush. Deferral only removes entries. Merge
     // the two runs instead of sorting their union for each successor.
     let mut rest = before;
     let proofs = out.proven(n).is_some();
     'new: for &v in fs {
-        if proof_step(&mut work, out).is_err() {
+        if proof_step(work, out).is_err() {
             return false;
         }
         while let Some((&e, tail)) = rest.split_first()
             && e < v
         {
-            if proof_step(&mut work, out).is_err() {
+            if proof_step(work, out).is_err() {
                 return false;
             }
             core.push(e);
@@ -1016,7 +1015,7 @@ fn extend<S: Sink, const DEFER: bool>(
                 continue;
             }
             for &b in before {
-                if proof_step(&mut work, out).is_err() {
+                if proof_step(work, out).is_err() {
                     return false;
                 }
                 if proves(out, b, v) {
@@ -1027,7 +1026,7 @@ fn extend<S: Sink, const DEFER: bool>(
         core.push(v);
     }
     for &e in rest {
-        if proof_step(&mut work, out).is_err() {
+        if proof_step(work, out).is_err() {
             return false;
         }
         core.push(e);
@@ -2120,7 +2119,7 @@ fn flush_r3<S: Sink, const DEFER: bool>(
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
     let hi = ix.horn.as_deref();
-    let mut scan_work = 0usize;
+    let mut scan_work = usize::from(st.r3_reads);
     let collect_fillers = |r: Role,
                            scan_work: &mut usize,
                            scratch: &mut Scratch<'_, S>|
@@ -2334,12 +2333,13 @@ fn flush_r3<S: Sink, const DEFER: bool>(
                 continue;
             }
         }
-        sent |= extend::<_, DEFER>(ix, real, fs, n, r, sends, scratch.out);
+        sent |= extend::<_, DEFER>(ix, real, fs, (r, n), &mut scan_work, sends, scratch.out);
         // a run that stopped keeps nothing of the flush
         if sends.stop || scratch.out.stopped() {
             return false;
         }
     }
+    st.r3_reads = (scan_work % POLL) as u8;
     if use_nom_fast && was_dirty && !dominates(ix) && !scratch.out.stopped() {
         h.flushed_alls = h.alls.len() as u32;
         h.flushed_holders = h.holders.len() as u32;
@@ -4566,6 +4566,49 @@ mod tests {
         }
         sync(&ix, &mut st, &mut Checks::new(1));
         assert_eq!(hs(&mut st).dom.as_ref().unwrap().sorted, LIVE_MOST + 32);
+    }
+
+    #[test]
+    fn r3_polls_across_short_merges_and_activations() {
+        struct Refuse<'a> {
+            core: &'a [Ex],
+            polls: std::cell::Cell<usize>,
+        }
+        impl Sink for Refuse<'_> {
+            fn me(&mut self, _: Concl) {
+                panic!("unexpected conclusion")
+            }
+            fn send(&mut self, _: Ex, _: Concl) {
+                panic!("unexpected message")
+            }
+            fn borrowed_core(&self, _: Ex) -> Option<&[Ex]> {
+                Some(self.core)
+            }
+            fn go_on(&self) -> bool {
+                self.polls.set(self.polls.get() + 1);
+                false
+            }
+        }
+        let (ix, cs) = index(14);
+        let mut st = State::default();
+        hs(&mut st).alls.push((0, cs[0]));
+        // One collection, one duplicate filler and fourteen core entries per flush.
+        for expected in [0, 1] {
+            let mut out = Refuse {
+                core: &cs,
+                polls: Default::default(),
+            };
+            let mut flush = FlushSends::new(TOP, &mut out);
+            assert!(!flush_r3::<_, false>(
+                &ix,
+                &mut st,
+                &[(0, 99)],
+                &mut flush.sends,
+                flush.out
+            ));
+            drop(flush);
+            assert_eq!(out.polls.get(), expected);
+        }
     }
 
     #[test]

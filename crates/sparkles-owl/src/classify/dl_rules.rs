@@ -19684,10 +19684,17 @@ fn process<S: Sink>(
                         let cids = dl(st)
                             .and_then(|x| x.pred_in.get(&v))
                             .map_or(&[][..], Vec::as_slice);
-                        for (i, &cid) in cids.iter().enumerate() {
-                            if i != 0 && i.is_multiple_of(32) && !found_guard.go_on() {
-                                mark_interrupted(st);
-                                return;
+                        // Count even a rejected premise, in both counting and
+                        // non-counting runs. A fresh activation can resume a short scan.
+                        let mut reads = st.pred_replay_reads;
+                        for &cid in cids {
+                            reads += 1;
+                            if reads == 32 {
+                                if !found_guard.go_on() {
+                                    mark_interrupted(st);
+                                    return;
+                                }
+                                reads = 0;
                             }
                             if !pred(
                                 ix,
@@ -19702,6 +19709,7 @@ fn process<S: Sink>(
                                 return;
                             }
                         }
+                        st.pred_replay_reads = reads;
                     }
                 }
             }
@@ -21781,6 +21789,68 @@ mod tests {
         let mut bare = State::default();
         charge_reaching_reads(&dx, &mut bare, 10, &mut Guard::new(&mut sink));
         assert_eq!(sink.work, 1 + 1_311 / WORK_READS);
+    }
+
+    #[test]
+    fn pred_replay_polls_across_short_rejected_lists_and_activations() {
+        use super::super::dl_norm::DlAx;
+        use super::super::index::{Axioms, Interner};
+        use crate::model::{Class, ObjectProperty};
+        use std::cell::Cell;
+
+        struct Refuse<'a>(&'a DlRun, Cell<usize>);
+        impl Sink for Refuse<'_> {
+            fn me(&mut self, _: Concl) {
+                panic!("unexpected conclusion")
+            }
+            fn send(&mut self, _: Ex, _: Concl) {
+                panic!("unexpected message")
+            }
+            fn dl(&self) -> &DlRun {
+                self.0
+            }
+            fn go_on(&self) -> bool {
+                self.1.set(self.1.get() + 1);
+                false
+            }
+        }
+        let mut it = Interner::new();
+        let a = it.class(&Class::new("urn:A"));
+        let b = it.class(&Class::new("urn:B"));
+        let r = it.object_role(&ObjectProperty::new("urn:r"));
+        let f = it.node(Node::Exist(r, b));
+        let mut ax = Axioms::default();
+        ax.subs.push((a, f));
+        ax.dl = Some(Box::new(DlAx {
+            counting: true,
+            ..DlAx::default()
+        }));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        // Eager runs bypass virtual universals, which have their own work polls.
+        let run = DlRun::new(true, Default::default());
+        assert!(dix(&ix).counting);
+        let mut st = State::default();
+        let x = ds(&mut st);
+        x.insert_edge(f, b);
+        x.sent.insert((b, a));
+        // No body matches the new F(f, A) premise. Counting runs do not
+        // perform the non-counting work check at the start of each list.
+        let ids = (0..16)
+            .map(|_| {
+                run.table
+                    .push(Clause::new(vec![Lit::x(b)], vec![Lit::y(a)]))
+            })
+            .collect();
+        x.pred_in.insert(b, ids);
+        let l = Lit::f(f, a);
+        let clause = Clause::new(vec![], vec![l]);
+        for expected in [0, 1] {
+            let mut out = Refuse(&run, Cell::new(0));
+            process(&ix, TOP, &mut st, 0, &clause, &[l], &mut out);
+            assert_eq!(out.1.get(), expected);
+            assert_eq!(st.interrupted, expected == 1);
+            assert_eq!(dl(&st).unwrap().store.interrupted, expected == 1);
+        }
     }
 
     #[test]

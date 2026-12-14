@@ -691,6 +691,10 @@ pub struct State {
     /// choices derived by Tier D since the last bounds poll (kept inline to avoid boxing
     /// `DlSt` solely to count choices)
     pub dl_choices: u16,
+    /// Visits since the last R3 scan poll, carried between flushes.
+    pub(super) r3_reads: u8,
+    /// Pred replay candidates since the last poll, independent of work charges.
+    pub(super) pred_replay_reads: u8,
     /// the negative existential restrictions whose filler is a subsumer, which a new
     /// backward link propagates to its source
     pub props: Vec<(Role, Ex)>,

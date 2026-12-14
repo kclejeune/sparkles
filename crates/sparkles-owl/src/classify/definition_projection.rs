@@ -1472,7 +1472,7 @@ fn any_disjunctive_polled(axioms: &[&K], limits: &Limits) -> Result<bool, Error>
             continue;
         }
         if profiles::el_first_polled(k, 32, &mut visited, &mut || poll(limits))?.is_some()
-            && !dl::shape_polled(k, 32, &mut || poll(limits))?.horn
+            && !dl::shape_polled_with_visits(k, 32, &mut visited, &mut || poll(limits))?.horn
         {
             return Ok(true);
         }
@@ -5475,6 +5475,28 @@ fn finish_stats(
 mod tests {
     use super::*;
     use crate::ofn_read;
+
+    #[test]
+    fn projection_polls_across_short_profile_and_shape_scans() {
+        let doc = ofn_read::parse(
+            "Prefix(:=<urn:test:>) Ontology(
+            SubClassOf(:A ObjectAllValuesFrom(:r :B)) Declaration(Class(:A)))",
+        )
+        .unwrap();
+        let limits = Limits {
+            cancelled: Some(std::sync::Arc::new(|| true)),
+            ..Limits::default()
+        };
+        // Three EL visits and four shape visits per universal, then one
+        // EL visit per declaration. Neither traversal alone reaches 32.
+        let mut rows = vec![&doc.axioms[0].kind; 4];
+        rows.extend([&doc.axioms[1].kind; 4]);
+        assert_eq!(any_disjunctive_polled(&rows[..7], &limits), Ok(false));
+        assert_eq!(
+            any_disjunctive_polled(&rows, &limits),
+            Err(Error::Cancelled)
+        );
+    }
 
     #[test]
     fn small_projection_keeps_the_direct_run_when_the_core_is_disjunctive() {

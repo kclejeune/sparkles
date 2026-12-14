@@ -820,6 +820,11 @@ const HORN_MEMORY_FACTOR: usize = 64;
 /// deferred-state retry or EL fallback.
 const HORN_MEMORY_CEILING: usize = 2 << 30;
 
+/// The caller's input and the exclusion report survive the fallback reset.
+fn released_fallback_bytes(memory: usize, held: usize, report: usize) -> usize {
+    memory.saturating_sub(held).saturating_sub(report)
+}
+
 /// A finished fallback can retain more than the saturation ceiling once
 /// its taxonomy and realization are built. After releasing it, let each
 /// bound use that space plus the usual minimum working space, within the
@@ -11447,9 +11452,9 @@ impl Saturation {
                 && limits.deadline.is_none_or(|d| {
                     d.saturating_duration_since(now) >= fallback_time.saturating_mul(4)
                 });
-            let can_shed = if shed_eligible {
-                match self.pre_plan_live_bytes_poll(held_bytes.saturating_add(held), limits) {
-                    Ok(fallback_live) => {
+            let released = if shed_eligible {
+                match self.pre_plan_footprint_poll(held_bytes.saturating_add(held), limits) {
+                    Ok((fallback_live, report)) => {
                         // A larger earlier DL peak does not enlarge a Horn pass.
                         // Leave room for its immutable successor proofs.
                         let available = if self
@@ -11462,16 +11467,17 @@ impl Saturation {
                         } else {
                             bounds_limit
                         };
-                        fallback_live > available / 4
+                        (fallback_live > available / 4)
+                            .then(|| released_fallback_bytes(old.memory, held_bytes, report))
                     }
-                    Err(Error::Memory { .. } | Error::Timeout) => false,
+                    Err(Error::Memory { .. } | Error::Timeout) => None,
                     Err(e) => {
                         self.invalidate_for_error();
                         return Err(e);
                     }
                 }
             } else {
-                false
+                None
             };
             let bounded = Limits {
                 deadline: limits
@@ -11480,17 +11486,13 @@ impl Saturation {
                 max_memory: Some(bounds_limit),
                 horn_memory: bounds_horn_memory(
                     limits.horn_memory,
-                    if can_shed {
-                        old.memory.saturating_sub(held_bytes)
-                    } else {
-                        0
-                    },
+                    released.unwrap_or(0),
                     bounds_limit,
                 ),
                 ..limits.clone()
             };
             let source = self.source_len;
-            let shed = if can_shed {
+            let shed = if released.is_some() {
                 #[cfg(test)]
                 admission_test::hit(admission_test::Point::BoundsFallbackShed);
                 r = Err(Error::Cancelled);
@@ -22528,6 +22530,16 @@ impl Saturation {
     /// Live bytes held by `self` alongside `held_bytes` at the start of `dl_reduce::plan`,
     /// cooperatively polled at `RANGE_POLL_STEP` cadence across every retained table walk.
     fn pre_plan_live_bytes_poll(&self, held_bytes: usize, limits: &Limits) -> Result<usize, Error> {
+        self.pre_plan_footprint_poll(held_bytes, limits)
+            .map(|(live, _)| live)
+    }
+
+    /// Return the total and its exclusion report in one polled walk.
+    fn pre_plan_footprint_poll(
+        &self,
+        held_bytes: usize,
+        limits: &Limits,
+    ) -> Result<(usize, usize), Error> {
         let mut since_poll = 0usize;
         let mut tick = |work: usize| -> Result<(), Error> {
             since_poll = since_poll.saturating_add(work);
@@ -22537,7 +22549,7 @@ impl Saturation {
             }
             Ok(())
         };
-        self.pre_plan_live_bytes_with_tick(held_bytes, &mut tick)
+        self.pre_plan_footprint_with_tick(held_bytes, &mut tick)
     }
 
     fn pre_plan_live_bytes_with_tick<E>(
@@ -22545,6 +22557,16 @@ impl Saturation {
         held_bytes: usize,
         tick: &mut impl FnMut(usize) -> Result<(), E>,
     ) -> Result<usize, E> {
+        self.pre_plan_footprint_with_tick(held_bytes, tick)
+            .map(|(live, _)| live)
+    }
+
+    fn pre_plan_footprint_with_tick<E>(
+        &self,
+        held_bytes: usize,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(usize, usize), E> {
+        let report = excluded_copy_bytes_poll(&self.excluded, tick)?;
         let base = held_bytes
             .saturating_add(self.last_roots.capacity().saturating_mul(size_of::<Ex>()))
             .saturating_add(
@@ -22553,10 +22575,10 @@ impl Saturation {
                     .map_or(0, |t| t.unleased_bytes()),
             )
             .saturating_add(self.retained_coverage.as_ref().map_or(0, |c| c.bytes()))
-            .saturating_add(excluded_copy_bytes_poll(&self.excluded, tick)?)
+            .saturating_add(report)
             .saturating_add(self.worlds_bytes_poll(tick)?)
             .saturating_add(self.el_deps.bytes_poll(tick)?);
-        Ok(if let Some(ix) = &self.index {
+        let live = if let Some(ix) = &self.index {
             base.saturating_add(self.index_bytes_poll(ix, tick)?)
                 .saturating_add(self.context_bytes_poll(tick)?)
                 .saturating_add(
@@ -22578,7 +22600,8 @@ impl Saturation {
             .saturating_add(self.merge_uf_bytes())
             .saturating_add(self.canon_live_bytes())
             .saturating_add(self.active_hub.as_ref().map_or(0, |h| h.as_str().len()))
-        })
+        };
+        Ok((live, report))
     }
 
     fn index_bytes(&self, ix: &Index) -> usize {
@@ -44220,6 +44243,29 @@ Ontology(\n\
             polls.load(Ordering::Relaxed) >= 8,
             "cancellation must be polled while scanning/emitting wide ObjectOneOf members"
         );
+    }
+
+    #[test]
+    fn released_fallback_bytes_exclude_the_retained_report() {
+        let mut sat = Saturation::new();
+        sat.excluded = Vec::with_capacity(8);
+        sat.excluded.push(Excluded {
+            axiom: AxiomKind::DisjointClasses(
+                vec![ClassExpression::Class(Class::new("urn:repeated")); 16].into(),
+            ),
+            gap: Gap::Partial("test"),
+        });
+        let held = 123;
+        let report = excluded_copy_bytes(&sat.excluded);
+        let total = held + report + HORN_MEMORY_CEILING;
+        let (_, retained) = sat
+            .pre_plan_footprint_poll(held, &Limits::default())
+            .unwrap();
+        let released = released_fallback_bytes(total, held, retained);
+        sat.reset_empty();
+        assert_eq!(excluded_copy_bytes(&sat.excluded), report);
+        assert_eq!(released, HORN_MEMORY_CEILING);
+        assert_eq!(bounds_horn_memory(None, released, usize::MAX), None);
     }
 
     #[test]
