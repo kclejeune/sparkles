@@ -526,12 +526,14 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     );
     assert!(b_det.visits() > 1_500);
 
+    // Count visits across callbacks. The batch crossing 1,024 visits
+    // can overshoot by at most 31 rows and must observe cancellation.
     let cancel_det = AtomicBool::new(false);
     let seen_det = AtomicBool::new(false);
     let mut total_det = 0u64;
     let mut vc_det = |n: u64| {
         total_det += n;
-        if n >= 1_024 {
+        if total_det >= 1_024 {
             seen_det.store(true, Ordering::Relaxed);
             cancel_det.store(true, Ordering::Relaxed);
         }
@@ -550,7 +552,7 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     };
     assert!(seen_det.load(Ordering::Relaxed));
     assert!(
-        (1_024..2_500).contains(&total_det),
+        (1_024..1_056).contains(&total_det),
         "detect cancel must stop mid-scan, got {total_det}"
     );
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
@@ -585,7 +587,7 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     let mut total_r = 0u64;
     let mut vc_r = |n: u64| {
         total_r += n;
-        if n >= 1_024 {
+        if total_r >= 1_024 {
             seen_r.store(true, Ordering::Relaxed);
             cancel_r.store(true, Ordering::Relaxed);
         }
@@ -603,7 +605,7 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
         .expect_err("ensure_pred over rejected base range must cancel mid-scan");
     assert!(seen_r.load(Ordering::Relaxed));
     assert!(
-        (1_024..2_500).contains(&total_r),
+        (1_024..1_056).contains(&total_r),
         "ensure_pred cancel must stop mid-scan, got {total_r}"
     );
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
@@ -639,7 +641,7 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     };
     let mut vc_l = |n: u64| {
         total_l += n;
-        if n >= 1_024 {
+        if total_l >= 1_024 {
             seen_l.store(true, Ordering::Relaxed);
             cancel_l.store(true, Ordering::Relaxed);
         }
@@ -650,8 +652,8 @@ fn metered_base_scans_count_rejected_rows_in_detection_reachability_and_lists() 
     };
     assert!(seen_l.load(Ordering::Relaxed));
     assert!(
-        (1_024..2_500).contains(&total_l),
-        "list cancel must stop on first base-scan batch, got {total_l}"
+        (1_024..1_056).contains(&total_l),
+        "list cancel must stop on the batch crossing 1,024 visits, got {total_l}"
     );
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 }
@@ -765,12 +767,14 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
     );
     assert!(b_det.visits() > 1_500);
 
+    // Count visits across callbacks. The batch crossing 1,024 visits
+    // can overshoot by at most 31 rows and must observe cancellation.
     let cancel_det = AtomicBool::new(false);
     let seen_det = AtomicBool::new(false);
     let mut total_det = 0u64;
     let mut vc_det = |n: u64| {
         total_det += n;
-        if n >= 1_024 {
+        if total_det >= 1_024 {
             seen_det.store(true, Ordering::Relaxed);
             cancel_det.store(true, Ordering::Relaxed);
         }
@@ -788,7 +792,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         Err(e) => e,
     };
     assert!(seen_det.load(Ordering::Relaxed));
-    assert!((1_024..2_500).contains(&total_det), "total_det={total_det}");
+    assert!((1_024..1_056).contains(&total_det), "total_det={total_det}");
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
     // 2. `DeletionOps::ensure_pred` over delta-deleted `rdfs:subClassOf` range hits Bound & cancel.
@@ -820,7 +824,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
     let mut total_r = 0u64;
     let mut vc_r = |n: u64| {
         total_r += n;
-        if n >= 1_024 {
+        if total_r >= 1_024 {
             seen_r.store(true, Ordering::Relaxed);
             cancel_r.store(true, Ordering::Relaxed);
         }
@@ -837,7 +841,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         )
         .expect_err("ensure_pred over delta-deleted range must cancel mid-merge");
     assert!(seen_r.load(Ordering::Relaxed));
-    assert!((1_024..2_500).contains(&total_r), "total_r={total_r}");
+    assert!((1_024..1_056).contains(&total_r), "total_r={total_r}");
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 
     // 3. Multi-graph `changed_lists` over delta-deleted `rdf:rest` range hits Bound & cancel.
@@ -869,7 +873,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
     };
     let mut vc_l = |n: u64| {
         total_l += n;
-        if n >= 1_024 {
+        if total_l >= 1_024 {
             seen_l.store(true, Ordering::Relaxed);
             cancel_l.store(true, Ordering::Relaxed);
         }
@@ -879,7 +883,7 @@ fn metered_base_scans_count_delta_deleted_rows_in_detection_reachability_and_lis
         panic!("multi-graph changed_lists over delta-deleted range must cancel mid-merge");
     };
     assert!(seen_l.load(Ordering::Relaxed));
-    assert!((1_024..2_500).contains(&total_l), "total_l={total_l}");
+    assert!((1_024..1_056).contains(&total_l), "total_l={total_l}");
     assert!(cerr.to_string().contains("cancelled"), "{cerr:#}");
 }
 

@@ -156,8 +156,7 @@ struct Settlement {
     users: Vec<Vec<u32>>,
     open: Vec<u32>,
     agenda: Vec<u32>,
-    steps: Cell<u8>,
-    /// Own facts, instances and their dependency lists until the search drops.
+    /// Charge only the dependencies and queue needed to settle proof depths.
     held: Held,
 }
 
@@ -167,7 +166,6 @@ impl Settlement {
             users: Vec::new(),
             open: Vec::new(),
             agenda: Vec::new(),
-            steps: Cell::new(0),
             held: Held::new(budget),
         }
     }
@@ -238,6 +236,9 @@ struct Search<'a> {
     depth: Vec<u32>,
     via: Vec<u32>,
     settlement: Settlement,
+    /// Facts, instances and their depths stay live through tree construction.
+    held: Held,
+    steps: Cell<u8>,
     /// Discovery restarts after a prefix proof, without a fresh search allowance.
     full_schedule: Option<Vec<bool>>,
     _full_schedule_allocation: Option<Held>,
@@ -265,7 +266,7 @@ const INST_BYTES: usize = std::mem::size_of::<Inst>() + 4;
 impl<'a> Search<'a> {
     /// Charge `n` bytes of the search's own state to the budget.
     fn charge(&mut self, n: usize) -> Result<(), Stop> {
-        self.settlement.held.try_grow(n).map_err(|e| {
+        self.held.try_grow(n).map_err(|e| {
             Stop::Error(
                 e.with_context(" while explaining a triple".to_string())
                     .into(),
@@ -286,10 +287,17 @@ impl<'a> Search<'a> {
         self.by_head.push(Vec::new());
         // Expansion can be the last work completed before the deadline. Keep these
         // arrays aligned even before settle gives derived premises their proof depths.
-        let held = &mut self.settlement.held;
-        push_charged(&mut self.depth, if leaf.is_some() { 0 } else { NONE }, held)?;
-        push_charged(&mut self.via, NONE, held)?;
-        push_charged(&mut self.settlement.users, Vec::new(), held)?;
+        push_charged(
+            &mut self.depth,
+            if leaf.is_some() { 0 } else { NONE },
+            &mut self.held,
+        )?;
+        push_charged(&mut self.via, NONE, &mut self.held)?;
+        push_charged(
+            &mut self.settlement.users,
+            Vec::new(),
+            &mut self.settlement.held,
+        )?;
         if let Some(scheduled) = &mut self.full_schedule {
             scheduled.push(false);
         }
@@ -330,8 +338,8 @@ impl<'a> Search<'a> {
     /// Count across short lists and across phases, including scans that
     /// find no new support. A deadline still allows a partial answer.
     fn proof_step(&self) -> Result<(), Stop> {
-        let n = self.settlement.steps.get().wrapping_add(1);
-        self.settlement.steps.set(n);
+        let n = self.steps.get().wrapping_add(1);
+        self.steps.set(n);
         if n.is_multiple_of(32) {
             self.check_cancel()?;
         }
@@ -663,7 +671,11 @@ impl<'a> Search<'a> {
                 self.support(i)?;
             }
         }
-        self.propagate()
+        self.propagate()?;
+        // Ranking and decoding need only the settled depths and chosen
+        // instances. Drop the dependency buffers with their charge first.
+        self.settlement = Settlement::new(self.budget);
+        Ok(())
     }
 
     /// Distinct supported root instances (F18 §3.1). Discovery needs only
@@ -1564,6 +1576,8 @@ fn search(
         depth: Vec::new(),
         via: Vec::new(),
         settlement: Settlement::new(budget),
+        held: Held::new(budget),
+        steps: Cell::new(0),
         full_schedule: None,
         _full_schedule_allocation: None,
     };

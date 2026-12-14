@@ -5600,7 +5600,11 @@ fn update_closure(
     // that called, so its parallel work must not go to that pool
     let run_ids = resolved.ids(snap);
     let wanted = wanted_witnesses(opts)?;
-    let preserve_cache = controls.handle_memory_fallback
+    // A cancellable update can stop after mutating the detached closure but
+    // before publishing it. Keep the prior receipt so a retry can use the
+    // same epoch even when the store has no persistent copy.
+    let preserve_cache = opts.cancel.is_some()
+        || controls.handle_memory_fallback
         || controls.mode == contract::MaintenanceMode::IncrementalOnly
         || controls
             .parity

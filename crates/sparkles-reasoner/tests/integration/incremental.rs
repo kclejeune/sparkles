@@ -460,6 +460,8 @@ fn wide_deletion_cancels_before_publication_and_retries_against_full_closure() {
     let cache = Cache::default();
     let since = run(&s, &p, None, Some(&cache)).receipt.unwrap().commit.seq;
     let previous = inferred(&s);
+    let previous_epoch = cache.epoch().expect("initial closure is cached");
+    assert_eq!(previous_epoch.commit, since);
     assert_eq!(previous.len(), 2 * deleted.len());
     change(&s, &[], &deleted);
     let commit = s.snapshot().commit;
@@ -494,9 +496,11 @@ fn wide_deletion_cancels_before_publication_and_retries_against_full_closure() {
     assert!(format!("{err:#}").contains("cancel"), "{err:#}");
     assert_eq!(s.snapshot().commit, commit);
     assert_eq!(inferred(&s), previous);
+    assert_eq!(cache.epoch(), Some(previous_epoch));
 
     let report = run(&s, &p, Some(since), Some(&cache));
     assert_eq!(report.method, Method::Incremental, "{:?}", report.fallback);
+    assert_eq!(report.changes.as_ref().unwrap().source, "memory");
     assert_eq!(report.inferred as usize, 2 * keep.len());
     check(
         &s,

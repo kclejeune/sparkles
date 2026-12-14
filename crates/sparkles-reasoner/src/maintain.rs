@@ -252,8 +252,8 @@ impl Cache {
 
     /// Take the kept closure out for a run that wants the closure of `want`. A closure of
     /// another dataset, branch, commit or generation, or for other rules or input graphs,
-    /// is of no use to the run: unless `preserve_on_mismatch` is set (strict
-    /// `IncrementalOnly` refusals), it is dropped, and the run does not fail for its
+    /// is of no use to the run. Unless `preserve_on_mismatch` is set for rollback,
+    /// it is dropped, and the run does not fail for its
     /// memory. One the run can use is taken only when its heap fits `budget`, and is
     /// charged there; one that does not fit stays for a later run, and the result is the
     /// error.
@@ -1106,8 +1106,9 @@ impl Changes {
 ///
 /// A closure kept in memory for this dataset, commit, generation, rules and inputs is
 /// taken out of the cache only when its heap fits the budget, and otherwise stays there
-/// and this run fails. A kept closure for another state is dropped. Once taken, the
-/// closure is changed by the run, so a run that fails later drops it. A closure read
+/// and this run fails. Runs that request rollback leave mismatched entries in place
+/// and keep a receipt for restoring a matching entry on a pre-commit abort. Other
+/// runs discard mismatches and drop the mutated closure on failure. A closure read
 /// from the store is charged before each buffer is allocated.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn previous(

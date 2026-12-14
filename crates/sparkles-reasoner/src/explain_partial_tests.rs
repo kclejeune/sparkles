@@ -129,6 +129,8 @@ fn proof_triple_admits_the_second_literal_while_the_first_is_live() {
         depth: Vec::new(),
         via: Vec::new(),
         settlement: Settlement::new(&budget),
+        held: Held::new(&budget),
+        steps: Cell::new(0),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -219,6 +221,8 @@ fn proof_leaf_classification_keeps_large_delta_object_within_budget() {
         depth: vec![0],
         via: vec![NONE],
         settlement: Settlement::new(&budget),
+        held: Held::new(&budget),
+        steps: Cell::new(0),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1784,6 +1788,8 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
         depth: Vec::new(),
         via: Vec::new(),
         settlement: Settlement::new(&budget),
+        held: Held::new(&budget),
+        steps: Cell::new(0),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1847,6 +1853,8 @@ fn with_settlement_search(run: impl FnOnce(Search<'_>)) {
         depth: Vec::new(),
         via: Vec::new(),
         settlement: Settlement::new(&budget),
+        held: Held::new(&budget),
+        steps: Cell::new(0),
         full_schedule: None,
         _full_schedule_allocation: None,
     };
@@ -1887,7 +1895,9 @@ fn settlement_keeps_incidence_excludes_root_and_selects_late_shorter_proofs() {
         assert_eq!(s.via[1], 103);
         assert_eq!(s.depth[101], NONE);
         assert_eq!(s.tops(None).ok().unwrap().0, vec![0]);
-        assert!(s.settlement.held.bytes() > 0);
+        assert_eq!(s.settlement.held.bytes(), 0);
+        assert!(s.held.bytes() > 0);
+        assert_eq!(s.budget.used(), s.held.reserved());
     });
 }
 
@@ -1953,6 +1963,8 @@ fn proof_search_releases_fact_and_instance_charges_on_refusal_and_drop() {
             let mut search = Search {
                 budget: &budget,
                 settlement: Settlement::new(&budget),
+                held: Held::new(&budget),
+                steps: Cell::new(0),
                 ..s
             };
             let result = search.fact([10, 11, 12]).and_then(|(root, _)| {
@@ -1966,7 +1978,7 @@ fn proof_search_releases_fact_and_instance_charges_on_refusal_and_drop() {
                 assert!(
                     matches!(result, Err(Stop::Error(ref e)) if BudgetFailure::from_anyhow(e).is_some())
                 );
-                assert_eq!(search.settlement.held.bytes(), room);
+                assert_eq!(search.held.bytes() + search.settlement.held.bytes(), room);
             }
             drop(search);
             assert_eq!(budget.used(), before);
@@ -1983,6 +1995,8 @@ fn proof_premise_refusal_precedes_the_copy_and_releases_scratch() {
         let search = Search {
             budget: &budget,
             settlement: Settlement::new(&budget),
+            held: Held::new(&budget),
+            steps: Cell::new(0),
             ..s
         };
         let mut held = Held::new(&budget);
@@ -2025,7 +2039,7 @@ fn proof_polling_spans_short_supports_and_wide_depth_reductions() {
             search.premise_depth(&[0; 128]),
             Err(Stop::Error(_))
         ));
-        assert_eq!(search.settlement.steps.get(), 32);
+        assert_eq!(search.steps.get(), 32);
     });
 }
 
