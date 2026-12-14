@@ -213,7 +213,7 @@ pub fn run_explicit(cmd: ValidationCmd, opts: StoreOptions) -> Result<()> {
 
 fn run_operation(loc: &Path, mut opts: StoreOptions, operation: Operation<'_>) -> Result<()> {
     opts.unvalidated_writes = true;
-    let ds = Dataset::open_with(loc, opts)?;
+    let ds = Dataset::open_existing_with(loc, opts)?;
     match operation {
         Operation::Status(format) => status(&ds, format),
         Operation::Set {

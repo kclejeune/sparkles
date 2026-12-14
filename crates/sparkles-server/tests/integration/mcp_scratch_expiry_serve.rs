@@ -34,7 +34,13 @@ fn run(dir: &Path, args: &[&str]) {
 fn database(dir: &Path, ttl: Option<&str>) {
     run(
         dir,
-        &["update", "--loc", "db", "INSERT DATA { <urn:a> <urn:p> 1 }"],
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+        ],
     );
     run(dir, &["branch", "create", "--loc", "db", BRANCH]);
     let table = dir.join("db/branches.json");

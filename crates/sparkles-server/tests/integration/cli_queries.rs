@@ -25,7 +25,11 @@ fn expect(dir: &Path, args: &[&str], code: i32) -> Output {
 fn setup() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("data.ttl"), DATA).unwrap();
-    expect(dir.path(), &["load", "--loc", "db", "data.ttl"], 0);
+    expect(
+        dir.path(),
+        &["load", "--create", "--loc", "db", "data.ttl"],
+        0,
+    );
     dir
 }
 

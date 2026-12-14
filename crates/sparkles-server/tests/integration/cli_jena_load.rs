@@ -42,7 +42,7 @@ fn load_reads_each_jena_syntax_in_place_and_names_a_broken_file() {
         );
         let db = dir.path().join(format!("db-{ext}"));
         let db = db.to_str().unwrap();
-        let o = expect(dir.path(), &["load", "--loc", db, file], 0);
+        let o = expect(dir.path(), &["load", "--create", "--loc", db, file], 0);
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("loaded 3 quads"), "{ext}: {err}");
         let o = expect(
@@ -69,7 +69,13 @@ fn load_reads_each_jena_syntax_in_place_and_names_a_broken_file() {
     let db = dir.path().join("db-bad");
     let o = run(
         dir.path(),
-        &["load", "--loc", db.to_str().unwrap(), bad.to_str().unwrap()],
+        &[
+            "load",
+            "--create",
+            "--loc",
+            db.to_str().unwrap(),
+            bad.to_str().unwrap(),
+        ],
     );
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);

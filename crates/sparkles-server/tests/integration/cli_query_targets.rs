@@ -19,7 +19,13 @@ fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
     let server = HttpProbe::new(None);
     let run = |args: &[&str]| run(dir.path(), Some(&server.url), args);
     expect(
-        &run(&["update", "--loc", "db", "INSERT DATA { <urn:b> <urn:p> 1 }"]),
+        &run(&[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:b> <urn:p> 1 }",
+        ]),
         0,
     );
     expect(
@@ -251,8 +257,6 @@ fn ambient_live_query_keeps_the_sse_route_and_json_lines() {
             "--live",
             "--dataset",
             "ds@review",
-            "--branch",
-            "main",
             "--results",
             "json",
             "ASK {}",
@@ -412,14 +416,14 @@ fn dangling_remote_query_options_refuse_before_input() {
 fn conflicting_remote_branches_refuse_before_input_or_http() {
     let dir = tempfile::tempdir().unwrap();
     let server = HttpProbe::new(None);
-    for mode in [&[][..], &["--live"][..]] {
+    for (mode, branch) in [(&[][..], "other"), (&["--live"][..], "main")] {
         let args = [
             &[
                 "query",
                 "--dataset",
                 "ds@review",
                 "--branch",
-                "other",
+                branch,
                 "--query",
                 "missing.rq",
             ][..],

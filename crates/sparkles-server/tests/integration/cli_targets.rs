@@ -47,7 +47,7 @@ fn an_ambient_server_does_not_override_explicit_local_targets() {
     let result = run(
         dir.path(),
         Some(SERVER),
-        &["update", "--loc", "db", LOCAL_WRITE],
+        &["update", "--create", "--loc", "db", LOCAL_WRITE],
     );
     assert_eq!(
         result.status.code(),
@@ -66,7 +66,11 @@ fn an_ambient_server_does_not_override_explicit_local_targets() {
 #[test]
 fn explicit_local_and_remote_targets_refuse_before_writing() {
     let dir = tempfile::tempdir().unwrap();
-    let initial = run(dir.path(), None, &["update", "--loc", "db", LOCAL_WRITE]);
+    let initial = run(
+        dir.path(),
+        None,
+        &["update", "--create", "--loc", "db", LOCAL_WRITE],
+    );
     assert_eq!(
         initial.status.code(),
         Some(0),

@@ -20,7 +20,7 @@ fn subject_classes_and_constraints() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // no write-time validation: no constraints layer
@@ -100,7 +100,7 @@ fn profiles_and_diffs() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,

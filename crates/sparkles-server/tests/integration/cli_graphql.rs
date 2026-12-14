@@ -21,7 +21,7 @@ fn draft_install_and_run() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // no schema yet

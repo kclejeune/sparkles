@@ -20,6 +20,7 @@ fn cli_load_modes_and_jsonld_profile() {
             .current_dir(dir.path())
             .args([
                 "load",
+                "--create",
                 "--loc",
                 mode,
                 "--parse-mode",
@@ -48,6 +49,7 @@ fn cli_load_modes_and_jsonld_profile() {
         .current_dir(dir.path())
         .args([
             "load",
+            "--create",
             "--loc",
             "json",
             "--parse-mode",

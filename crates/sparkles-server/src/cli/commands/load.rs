@@ -17,6 +17,9 @@ use std::time::Instant;
 pub struct LoadArgs {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
+    /// Create the local database if it is missing (main branch only).
+    #[arg(long, requires = "loc", conflicts_with = "lookup")]
+    pub create: bool,
     /// Load triples into this named graph
     #[arg(long)]
     pub graph: Option<String>,
@@ -73,6 +76,7 @@ pub fn run(
 ) -> Result<()> {
     let LoadArgs {
         loc,
+        create,
         graph,
         files,
         csv,
@@ -193,7 +197,7 @@ pub fn run(
     };
     let store = match early {
         Some(db) => db,
-        None => open_for_write(&loc, opts, no_validate)?,
+        None => open_for_write(&loc, opts, no_validate, create)?,
     };
     report_index_overrides(&store, vocab_codec, no_patterns);
     let t = Instant::now();

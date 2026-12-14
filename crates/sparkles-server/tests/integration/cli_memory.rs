@@ -2591,7 +2591,7 @@ fn memory_loc() {
     let db = f.dir.path().join("db");
     let o = f
         .cmd()
-        .args(["update", "--loc"])
+        .args(["update", "--create", "--loc"])
         .arg(&db)
         .arg("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
         .output()

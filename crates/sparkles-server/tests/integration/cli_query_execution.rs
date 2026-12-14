@@ -21,7 +21,7 @@ fn a_default_local_query_prints_what_an_eager_one_prints() {
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
     for format in ["json", "tsv", "csv", "xml", "text"] {
         let default = run(&["query", "--loc", &db, "--results", format, SELECT]);
         let eager = run(&[
@@ -44,7 +44,7 @@ fn a_streamed_local_query_prints_what_an_eager_one_prints() {
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
     for query in [SELECT, "ASK { ?s <urn:p> ?o }"] {
         for format in ["json", "tsv", "csv", "xml"] {
             let output = |execution: &str| {

@@ -28,7 +28,7 @@ fn database() -> (tempfile::TempDir, String) {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
     (dir, db)
 }
 

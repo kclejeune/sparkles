@@ -38,7 +38,10 @@ fn load(dir: &Path) -> String {
     let data = dir.join("data.ttl");
     std::fs::write(&data, FIXTURE).unwrap();
     let db = dir.join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     db
 }
 

@@ -180,12 +180,16 @@ pub(crate) fn open_for_write(
     loc: &Path,
     opts: StoreOptions,
     no_validate: bool,
+    create: bool,
 ) -> Result<branch::Db> {
+    if create && branch::branch().is_some() {
+        bail!("--create requires the main branch");
+    }
     open_local_write(opts, no_validate, |opts| {
-        if branch::branch().is_some() {
-            branch::open_existing_db(loc, opts)
-        } else {
+        if create {
             Ok(Store::open(loc, opts)?.into())
+        } else {
+            branch::open_existing_db(loc, opts)
         }
     })
 }
@@ -220,7 +224,11 @@ pub(crate) fn remote_dataset(
         bail!("give --loc (a local database) or --server URL --dataset NAME");
     }
     let ds = dataset.context("--dataset NAME is required with --server")?;
-    super::target::qualified_dataset(ds, branch::branch(), command)
+    super::target::exit_on_usage(super::target::qualified_dataset(
+        ds,
+        branch::explicit_branch(),
+        command,
+    ))
 }
 
 #[cfg(not(feature = "auth"))]

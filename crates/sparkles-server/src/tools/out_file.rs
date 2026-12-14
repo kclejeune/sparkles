@@ -86,10 +86,12 @@ impl OutFile {
     /// Replace the destination with what was written, durably.
     pub fn commit(self) -> Result<()> {
         let OutFile { tmp, target, shown } = self;
-        tmp.as_file()
-            .sync_all()
+        let (file, path) = tmp.into_parts();
+        file.sync_all()
             .with_context(|| format!("writing {}", shown.display()))?;
-        tmp.persist(&target)
+        // Keep the cleanup guard, closing the last handle before replacement.
+        drop(file);
+        path.persist(&target)
             .map_err(|e| e.error)
             .with_context(|| format!("writing {}", shown.display()))?;
         #[cfg(unix)]

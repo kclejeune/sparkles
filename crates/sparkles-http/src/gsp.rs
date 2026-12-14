@@ -724,6 +724,9 @@ pub(super) async fn upload(
         .tempdir()
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut files: Vec<std::path::PathBuf> = Vec::new();
+    // A multipart document has a stable base independent of the temporary
+    // spool. Keep it with its path even when table conversion changes files.
+    let mut bases = std::collections::HashMap::new();
     let mut plain_format = None;
     let mut graph: Option<String> = params.get("graph").map(str::to_string);
     let mut budget = BodyBudget::new(&st.limits);
@@ -769,6 +772,21 @@ pub(super) async fn upload(
                         .unwrap_or_else(|| "upload.ttl".into());
                     // copied chunk by chunk: an upload is never held in memory whole
                     let path = tmp.path().join(format!("{}-{fname}", files.len()));
+                    let base = match field.headers().get(header::CONTENT_LOCATION) {
+                        Some(v) => v
+                            .to_str()
+                            .ok()
+                            .and_then(|s| url::Url::parse(s).ok())
+                            .ok_or_else(|| {
+                                err(StatusCode::BAD_REQUEST, "invalid document Content-Location")
+                            })?,
+                        None => {
+                            let mut base = url::Url::parse("file:///").expect("file URL");
+                            base.path_segments_mut().expect("file URL").push(&fname);
+                            base
+                        }
+                    };
+                    bases.insert(path.clone(), (fname, base.to_string()));
                     let io =
                         |e: std::io::Error| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
                     let mut out =
@@ -867,6 +885,10 @@ pub(super) async fn upload(
             .iter()
             .map(|p| {
                 Source::from_path(p, g.clone()).map(|mut s| {
+                    if let Some((name, base)) = bases.remove(p) {
+                        s.name = name;
+                        s.base = Some(base);
+                    }
                     if let Some(format) = plain_format {
                         s.format = format.into();
                     }

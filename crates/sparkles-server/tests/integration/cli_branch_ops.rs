@@ -14,6 +14,19 @@ fn ok(dir: &Path, args: &[&str]) -> Output {
     o
 }
 
+fn seed(dir: &Path) {
+    ok(
+        dir,
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:age> 30 }",
+        ],
+    );
+}
+
 fn update(dir: &Path, branch: &str, text: &str) {
     ok(dir, &["update", "--loc", "db", "--branch", branch, text]);
 }
@@ -38,7 +51,7 @@ fn subjects(dir: &Path, branch: &str) -> String {
 fn a24_a25_squash_and_revert() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    update(dir, "main", "INSERT DATA { <urn:a> <urn:age> 30 }");
+    seed(dir);
     ok(dir, &["branch", "create", "--loc", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     let o = ok(dir, &["merge", "--loc", "db", "dev", "--squash"]);
@@ -83,7 +96,7 @@ fn a24_a25_squash_and_revert() {
 fn a26_cherry_pick() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    update(dir, "main", "INSERT DATA { <urn:a> <urn:age> 30 }");
+    seed(dir);
     ok(dir, &["branch", "create", "--loc", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     update(dir, "dev", "INSERT DATA { <urn:d> <urn:p> 1 }");
@@ -115,7 +128,7 @@ fn a26_cherry_pick() {
 fn a27_replay() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    update(dir, "main", "INSERT DATA { <urn:a> <urn:age> 30 }");
+    seed(dir);
     ok(dir, &["branch", "create", "--loc", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     update(dir, "dev", "INSERT DATA { <urn:d> <urn:p> 1 }");
@@ -138,7 +151,7 @@ fn a27_replay() {
 fn a28_a29_rename_and_delete_with_reparent() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    update(dir, "main", "INSERT DATA { <urn:a> <urn:age> 30 }");
+    seed(dir);
     ok(dir, &["branch", "create", "--loc", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     let o = ok(dir, &["branch", "rename", "--loc", "db", "dev", "work"]);
@@ -175,7 +188,7 @@ fn a30_exempt_predicates() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     let label = "http://www.w3.org/2000/01/rdf-schema#label";
-    update(dir, "main", "INSERT DATA { <urn:a> <urn:age> 30 }");
+    seed(dir);
     ok(dir, &["branch", "create", "--loc", "db", "dev"]);
     update(
         dir,

@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 pub struct PatchArgs {
     #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
+    /// Create the local database if it is missing (main branch only).
+    #[arg(long, requires = "loc")]
+    create: bool,
     /// The patch files, `-` for standard input. `.trp` is the binary form, anything else
     /// the text form, unless --format says otherwise.
     #[arg(required = true)]
@@ -78,7 +81,7 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
         #[cfg(not(feature = "auth"))]
         return crate::cli::common::no_remote(&ds, a.insecure_http);
     };
-    let store = crate::cli::common::open_for_write(&loc, opts, no_validate)?;
+    let store = crate::cli::common::open_for_write(&loc, opts, no_validate, a.create)?;
     let many = a.files.len() > 1;
     for path in &a.files {
         let t0 = std::time::Instant::now();

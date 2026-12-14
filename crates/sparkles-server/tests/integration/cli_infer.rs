@@ -28,7 +28,10 @@ fn infer_runs_incrementally() {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let o = expect(&["infer", "--loc", &db, "--profile", "rdfs-simple"], 0);
     assert!(stderr(&o).contains("full, "), "{}", stderr(&o));
     expect(
@@ -111,7 +114,10 @@ fn infer_run_materializes_before_checking_with_the_default_profile() {
         "--format",
         "json",
     ];
-    expect(&["load", "--loc", args[1], data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", args[1], data.to_str().unwrap()],
+        0,
+    );
 
     let legacy = expect(&[&["infer"][..], &args].concat(), 0);
     let report: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
@@ -164,7 +170,10 @@ fn infer_stops_at_the_limit_of_inferred_triples() {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let o = expect(
         &[
             "infer",
@@ -213,7 +222,10 @@ fn infer_why_prints_the_derivation() {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     expect(&["infer", "--loc", &db, "--profile", "rdfs"], 0);
     let why = "<http://ex.org/tom> a <http://ex.org/Animal>";
     let o = expect(&["infer", "--loc", &db, "--why", why], 0);
@@ -253,7 +265,10 @@ fn infer_why_not_returns_verified_missing_facts_without_materializing() {
     let db = dir.path().join("db").to_str().unwrap().to_string();
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "@prefix ex: <http://ex.org/> . ex:tom a ex:Cat .").unwrap();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let output = expect(
         &[
             "infer",
@@ -384,7 +399,10 @@ fn infer_warns_about_axioms_outside_owl_rl() {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let o = expect(&["infer", "--loc", &db, "--profile", "owl-rl"], 0);
     let e = stderr(&o);
     assert!(
@@ -422,7 +440,10 @@ fn query_only_records_the_rules_without_a_run() {
     .unwrap();
     let db = dir.path().join("db");
     let dbs = db.to_str().unwrap();
-    expect(&["load", "--loc", dbs, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", dbs, data.to_str().unwrap()],
+        0,
+    );
     expect(
         &[
             "infer",

@@ -93,6 +93,66 @@ fn preflight_rejects_competing_targets_and_inputs_before_io() {
 }
 
 #[test]
+fn explicit_main_conflicts_with_a_qualified_dataset_before_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    for (cmd, input) in [
+        ("load", &["missing.ttl"][..]),
+        ("patch", &["missing.rdfp"]),
+        ("dump", &[]),
+        ("query", &["ASK {}"]),
+    ] {
+        let args = [
+            &[cmd, "--dataset", "ds@review", "--branch", "main"][..],
+            input,
+        ]
+        .concat();
+        let out = run(dir.path(), Some(&server.url), &args);
+        assert!(expect(&out, 2).contains("--dataset and --branch"));
+    }
+    assert!(server.finish().is_empty());
+}
+
+#[test]
+fn local_writes_and_validation_need_explicit_creation() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join("a.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
+    fs::write(
+        d.path().join("a.rdfp"),
+        "TX .\nA <urn:a> <urn:p> <urn:b> .\nTC .\n",
+    )
+    .unwrap();
+    for args in [
+        &["load", "--loc", "missing", "a.ttl"][..],
+        &["update", "--loc", "missing", INSERT],
+        &["patch", "--loc", "missing", "a.rdfp"],
+        &["validation", "--loc", "missing", "--status"],
+        &["settings", "validation", "status", "--loc", "missing"],
+        &[
+            "update", "--loc", "missing", "--create", "--branch", "review", INSERT,
+        ],
+    ] {
+        expect(&run(d.path(), None, args), 1);
+        assert!(!d.path().join("missing").exists(), "{args:?}");
+    }
+    for args in [
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "missing",
+            "--dry-run",
+            INSERT,
+        ][..],
+        &["load", "--create", "--dataset", "ds", "a.ttl"],
+        &["patch", "--create", "--dataset", "ds", "a.rdfp"],
+    ] {
+        expect(&run(d.path(), Some("http://127.0.0.1:1"), args), 2);
+        assert!(!d.path().join("missing").exists());
+    }
+}
+
+#[test]
 fn reads_and_index_creation_never_create_a_missing_database() {
     let d = tempfile::tempdir().unwrap();
     for args in [
@@ -125,7 +185,7 @@ fn stdin_and_atomic_batch_use_the_local_target() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
         .current_dir(d.path())
         .env("SPARKLES_SERVER", "invalid://ambient")
-        .args(["update", "--loc", "db", "--file", "-"])
+        .args(["update", "--create", "--loc", "db", "--file", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -141,6 +201,7 @@ fn stdin_and_atomic_batch_use_the_local_target() {
     for invalid in [
         "# empty",
         "CLEAR ALL; CLEAR ALL",
+        "ADD DEFAULT TO DEFAULT; CLEAR ALL",
         "BASE <urn:x> CLEAR ALL",
         "LOAD <file:///no/such/file>",
     ] {
@@ -192,7 +253,7 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
     fs::write(&file, "old").unwrap();
     fs::write(d.path().join("a.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
     let local = |args: &[&str]| run(d.path(), Some("invalid://ambient"), args);
-    expect(&local(&["load", "--loc", "db", "a.ttl"]), 0);
+    expect(&local(&["load", "--create", "--loc", "db", "a.ttl"]), 0);
     let backup = local(&["backup", "--loc", "db", "--out", "repository"]);
     assert!(expect(&backup, 1).contains("backup repository"));
     assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
@@ -293,6 +354,23 @@ mod remote {
         assert!(expect(&loaded, 0).contains("loaded 2 quads from 2 input quads"));
         assert!(loaded.stdout.is_empty());
         assert_eq!(preview()["head"], first["head"].as_u64().unwrap() + 1);
+
+        for name in ["a.ttl", "b.ttl"] {
+            fs::write(d.path().join(name), "<> <urn:p> <#obj> .").unwrap();
+        }
+        for _ in 0..2 {
+            expect(&call(&["load", "--dataset", "ds", "a.ttl", "b.ttl"]), 0);
+            let dump = call(&["dump", "--dataset", "ds"]);
+            expect(&dump, 0);
+            let data = String::from_utf8(dump.stdout).unwrap();
+            assert_eq!(data.lines().count(), 4, "{data}");
+            for name in ["a.ttl", "b.ttl"] {
+                assert!(
+                    data.contains(&format!("<file:///{name}> <urn:p> <file:///{name}#obj>")),
+                    "{data}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -342,6 +420,17 @@ mod remote {
                 .count(),
             3
         );
+        let multipart = String::from_utf8_lossy(&requests[1].body).to_ascii_lowercase();
+        for filename in ["a.ttl", "b.nt", "c.ttl"] {
+            assert!(
+                multipart.contains(&format!("filename=\"{filename}\"")),
+                "{multipart}"
+            );
+            assert!(
+                multipart.contains(&format!("content-location: file:///{filename}")),
+                "{multipart}"
+            );
+        }
         fs::write(d.path().join("b.nt"), "invalid").unwrap();
         let probe = HttpProbe::new(Some(("404 Not Found", "{}")));
         assert!(expect(&load(&probe), 1).contains("b.nt"));
@@ -377,6 +466,47 @@ mod remote {
             assert!(out.stdout.is_empty());
             assert_eq!(probe.finish().len(), 3);
         }
+    }
+
+    #[test]
+    fn missing_historical_snapshot_never_publishes_an_empty_graph() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("kept.nq");
+        fs::write(&path, b"original").unwrap();
+        let probe = HttpProbe::responses(
+            |i| {
+                Some(if i == 0 {
+                    ("200 OK", "{}")
+                } else {
+                    ("404 Not Found", "")
+                })
+            },
+            "application/json",
+        );
+        let output = run(
+            d.path(),
+            Some(&probe.url),
+            &[
+                "dump",
+                "--dataset",
+                "ds",
+                "--at",
+                "snapshot:missing",
+                "--graph",
+                "default",
+                "--out",
+                "kept.nq",
+            ],
+        );
+        assert!(expect(&output, 1).contains("404"));
+        let requests = probe.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .line
+                .starts_with("HEAD /ds/data?at=snapshot%3Amissing")
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
     }
 
     #[test]

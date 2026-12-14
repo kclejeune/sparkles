@@ -125,7 +125,7 @@ fn shaclc_files_on_the_command_line() {
     assert!(text(&o).contains("SHACLC syntax error"), "{}", text(&o));
 
     // write-time validation from a SHACLC file: refused while carol does not conform
-    let o = sparkles(dir, &["load", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let enable = [
         "validation",

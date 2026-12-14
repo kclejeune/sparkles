@@ -39,7 +39,10 @@ fn vector_index_lifecycle() {
     let data = dir.path().join("data.nt");
     std::fs::write(&data, fixture(500)).unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let o = expect(&["vector", "list", "--loc", &db], 0);
     assert!(String::from_utf8_lossy(&o.stderr).contains("no vector indexes"));
     let o = expect(
@@ -170,7 +173,10 @@ fn vector_create_infers_the_dimension() {
     let data = dir.path().join("data.nt");
     std::fs::write(&data, fixture(50)).unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let create = |loc: &str, name: &str, predicate: &str, code: i32| {
         expect(
             &[
@@ -317,7 +323,10 @@ fn embeddings_from_the_command_line() {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     let url = mock.url();
     let run = |args: &[&str], code: i32| {
         let o = Command::new(BIN)

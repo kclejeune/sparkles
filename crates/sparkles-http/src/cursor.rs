@@ -273,8 +273,9 @@ fn write_cursor_execution(
             } else {
                 rdf_format.format()
             };
+            // Only native graph documents can mark a truncated result.
             let options = results::WriteOptions {
-                send,
+                send: send.filter(|_| native_graph),
                 prefixes,
                 metadata,
                 ..results::WriteOptions::new(graph_format, &sent)
@@ -1195,7 +1196,7 @@ async fn run_in_place_mode(
                 let prefixes = run_prefixes.into_iter().collect::<Vec<(String, String)>>();
                 let opts = CursorWriteOptions {
                     format: graph_format,
-                    send,
+                    send: send.filter(|_| native_graph),
                     prefixes,
                     metadata,
                     ledger: Some(ledger),

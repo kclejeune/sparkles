@@ -81,6 +81,7 @@ fn graph_sel(s: &str) -> Result<GraphSel> {
 
 /// What a dump writes.
 struct Plan {
+    wake: Arc<tokio::sync::Notify>,
     syntax: Syntax,
     graphs: Vec<GraphSel>,
     merge: bool,
@@ -109,6 +110,7 @@ impl Plan {
         // the graphs named for a triple syntax are written as one graph
         let merge = a.merge || (!syntax.quads() && !graphs.is_empty());
         Ok(Plan {
+            wake: Arc::default(),
             syntax,
             graphs,
             merge,
@@ -161,9 +163,11 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         .enable_all()
         .build()?;
     let cancelled = plan.cancelled.clone();
+    let wake = plan.wake.clone();
     signals.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             cancelled.store(true, Ordering::Relaxed);
+            wake.notify_one();
         }
     });
     let local = a
@@ -185,7 +189,9 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
     };
     let bytes = std::rc::Rc::new(std::cell::Cell::new(0));
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
     let sink = Destination {
+        attempted: attempted.clone(),
         failed: failed.clone(),
         inner: sink,
         bytes: bytes.clone(),
@@ -199,7 +205,7 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
     )?;
     let result = match local {
         Some((store, snap)) => write_local(&store, &snap, &plan, w),
-        None => remote(&a, &plan, w),
+        None => remote(&a, &plan, w, &signals),
     }
     .and_then(|()| {
         check_cancelled(&plan.cancelled)?;
@@ -210,8 +216,13 @@ pub fn run(mut a: DumpArgs, opts: StoreOptions) -> Result<()> {
         }
         Ok(())
     });
-    if staged.is_none() && bytes.get() > 0 {
-        result.with_context(|| format!("partial output on stdout ({} bytes)", bytes.get()))?;
+    if staged.is_none() && attempted.get() {
+        result.with_context(|| {
+            format!(
+                "possible partial output on stdout ({} bytes confirmed)",
+                bytes.get()
+            )
+        })?;
     } else {
         result?;
     }
@@ -231,6 +242,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> std::io::Result<()> {
 
 struct Destination<W> {
     inner: W,
+    attempted: std::rc::Rc<std::cell::Cell<bool>>,
     failed: std::rc::Rc<std::cell::Cell<bool>>,
     bytes: std::rc::Rc<std::cell::Cell<u64>>,
     limit: Option<u64>,
@@ -246,6 +258,10 @@ impl<W: Write> Write for Destination<W> {
         {
             self.failed.set(true);
             return Err(std::io::Error::other("export exceeds --max-bytes"));
+        }
+        // A stream may have emitted bytes even if its first call fails.
+        if !buf.is_empty() {
+            self.attempted.set(true);
         }
         let n = self
             .inner
@@ -408,8 +424,16 @@ fn write_local(
 }
 
 #[cfg(feature = "auth")]
-fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> {
-    use crate::remote::{JsonBody, Remote};
+mod download;
+
+#[cfg(feature = "auth")]
+fn remote(
+    a: &DumpArgs,
+    plan: &Plan,
+    mut w: Box<dyn FinishWrite>,
+    rt: &tokio::runtime::Runtime,
+) -> Result<()> {
+    use crate::remote::Remote;
     let Some(ds) = a.dataset.as_deref() else {
         bail!("--dataset NAME is required with --server");
     };
@@ -417,21 +441,22 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
         bail!("--license-catalog and --license-dataset require --loc");
     }
     let r = Remote::open(a.server.as_deref(), a.insecure_http)?;
+    let transfer = download::Transfer::new(rt, plan, &r)?;
     let encoded = crate::cli::common::percent_encode(ds);
     let path = format!("/{encoded}/data");
     let request = |method, query: &[(&str, String)], media: &str| {
-        let mut request = r
-            .req(method, &with_query(&path, query))
+        let mut request = transfer
+            .request(method, &with_query(&path, query))
             .header("accept", media);
         if a.license.license_policy == crate::resources::license::Policy::Enforce {
             request = request.header(export::POLICY_HEADER, "enforce");
         }
-        request.send()
+        transfer.send(request)
     };
     let get = |query: &[(&str, String)], media: &str| {
-        r.check(request(reqwest::Method::GET, query, media), Some(ds))
+        request(reqwest::Method::GET, query, media)?.checked()
     };
-    let warned = |response: &reqwest::blocking::Response| {
+    let warned = |response: &download::Download<'_>| {
         response
             .headers()
             .get(export::WARNING_HEADER)
@@ -484,13 +509,10 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
         w.finish()?;
         return Ok(());
     }
-    let prefixes = r
-        .check(
-            r.req(reqwest::Method::GET, &format!("/{encoded}/prefixes"))
-                .send(),
-            Some(ds),
-        )?
-        .json_value()?;
+    let prefixes = transfer
+        .send(transfer.request(reqwest::Method::GET, &format!("/{encoded}/prefixes")))?
+        .checked()?
+        .json()?;
     let prefixes: Vec<(String, String)> = prefixes["prefixes"]
         .as_object()
         .map(|m| {
@@ -525,7 +547,11 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
                 }
             };
             let response = request(reqwest::Method::HEAD, &target, "application/n-triples")?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // A missing revision also returns 404. Never publish an empty
+            // selection if the requested or pinned revision could not be read.
+            if response.status() == reqwest::StatusCode::NOT_FOUND
+                && !target.iter().any(|(key, _)| *key == "at")
+            {
                 continue;
             }
             if response.status() == reqwest::StatusCode::FORBIDDEN {
@@ -534,7 +560,7 @@ fn remote(a: &DumpArgs, plan: &Plan, mut w: Box<dyn FinishWrite>) -> Result<()> 
                 get(&target, "application/n-triples")?;
                 bail!("the server refused to read the selected graph");
             }
-            let response = r.check(Ok(response), Some(ds))?;
+            let response = response.checked()?;
             blocked |= warned(&response);
             let commit = response
                 .headers()
@@ -600,7 +626,12 @@ fn with_query(path: &str, query: &[(&str, String)]) -> String {
 }
 
 #[cfg(not(feature = "auth"))]
-fn remote(_: &DumpArgs, _: &Plan, _: Box<dyn FinishWrite>) -> Result<()> {
+fn remote(
+    _: &DumpArgs,
+    _: &Plan,
+    _: Box<dyn FinishWrite>,
+    _: &tokio::runtime::Runtime,
+) -> Result<()> {
     crate::cli::common::remote_unavailable()
 }
 
@@ -660,6 +691,54 @@ mod tests {
         String::from_utf8_lossy(&s).into_owned()
     }
 
+    #[cfg(feature = "auth")]
+    #[test]
+    fn cancellation_interrupts_a_stalled_body() {
+        use std::io::{BufRead, Read};
+        use std::time::Duration;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let remote = crate::remote::Remote::open_base(base).unwrap();
+        let plan = Plan::new(&args(&["--loc", "db"])).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let transfer = download::Transfer::new(&runtime, &plan, &remote).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = std::io::BufReader::new(&conn);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx")
+                .unwrap();
+            let _ = conn.read(&mut [0]);
+        });
+        let mut body = transfer
+            .send(transfer.request(reqwest::Method::GET, "/ds/data"))
+            .unwrap();
+        body.read_exact(&mut [0]).unwrap();
+        let wake = plan.wake.clone();
+        let cancelled = plan.cancelled.clone();
+        runtime.spawn(async move {
+            tokio::task::yield_now().await;
+            cancelled.store(true, Ordering::Relaxed);
+            wake.notify_one();
+        });
+        assert!(
+            body.read_exact(&mut [0])
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        drop(body);
+        drop(runtime);
+        server.join().unwrap();
+    }
+
     #[test]
     fn cancelled_and_failed_writes_cannot_publish() {
         struct Full;
@@ -673,6 +752,7 @@ mod tests {
         }
         let mut output = Destination {
             inner: Full,
+            attempted: Default::default(),
             failed: Default::default(),
             bytes: Default::default(),
             limit: None,
@@ -686,11 +766,13 @@ mod tests {
                 .to_string()
                 .contains("cancelled")
         );
+        assert!(!output.attempted.get());
         output.cancelled.store(false, Ordering::Relaxed);
         assert_eq!(
             output.write_all(b"data").unwrap_err().kind(),
             std::io::ErrorKind::StorageFull
         );
+        assert!(output.attempted.get());
         assert!(output.failed.replace(false));
         assert!(output.flush().is_err());
         assert!(output.failed.get());

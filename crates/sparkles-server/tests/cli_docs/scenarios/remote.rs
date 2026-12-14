@@ -270,10 +270,16 @@ fn remote_update_keeps_raw_receipt_and_refusal_on_separate_channels() {
         request.header("content-type", "application/sparql-update");
         request.header("sparkles-commit-message", "fixture update");
     };
-    expect_update(request.unwrap());
+    let request = request.unwrap();
+    let host = header_value(&request.headers, "host").unwrap();
+    assert_channel(
+        &o.stderr,
+        &format!("http://{host} /fixture @ main\n"),
+        &args,
+    );
+    expect_update(request);
     assert_status(&o, 0, &args);
     assert_channel(&o.stdout, &format!("{receipt}\n"), &args);
-    assert_channel(&o.stderr, "", &args);
 
     let refused = response(
         "422 Unprocessable Entity",

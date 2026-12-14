@@ -485,7 +485,7 @@ fn convert_and_load_take_jena_syntaxes() {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(trix.as_bytes()).unwrap();
     std::fs::write(dir.join("g.trix.gz"), gz.finish().unwrap()).unwrap();
-    let o = run(dir, &["load", "--loc", "db", "g.trix.gz"]);
+    let o = run(dir, &["load", "--create", "--loc", "db", "g.trix.gz"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(err(&o).contains("loaded 2 quads"), "{}", err(&o));
     // CONSTRUCT results in TriX
@@ -515,7 +515,7 @@ fn query_writes_construct_quads_in_jena_syntaxes() {
     use sparkles::jena_formats::{JenaFormat, transcode};
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["load", "--loc", "db", "a.ttl"]);
+    let o = run(dir, &["load", "--create", "--loc", "db", "a.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
     let q = "CONSTRUCT { <urn:s> <urn:p> <urn:o> . GRAPH <urn:g> { <urn:s> <urn:p> <urn:o2> } } WHERE {}";
     let triple = "<urn:s> <urn:p> <urn:o> .";
@@ -551,6 +551,7 @@ fn load_check_uses_the_selected_parser_and_reports_duplicate_input() {
         dir,
         &[
             "load",
+            "--create",
             "--loc",
             "db",
             "--check",
@@ -570,6 +571,7 @@ fn load_check_uses_the_selected_parser_and_reports_duplicate_input() {
             dir,
             &[
                 "load",
+                "--create",
                 "--loc",
                 "db",
                 "--check",
@@ -596,6 +598,7 @@ fn load_checks_mixed_compressed_rdf_and_converted_tables() {
     for (db, check) in [("checked", true), ("unchecked", false)] {
         let mut args = vec![
             "load",
+            "--create",
             "--loc",
             db,
             "--compression",
@@ -701,7 +704,10 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
 fn load_check_reports_first_absolute_position_after_a_compressed_chunk() {
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["load", "--loc", "db", "--check", "bad.nt"]);
+    let o = run(
+        dir,
+        &["load", "--create", "--loc", "db", "--check", "bad.nt"],
+    );
     assert!(!o.status.success());
     assert!(err(&o).contains("bad.nt:2:27: "), "{}", err(&o));
 
@@ -721,6 +727,7 @@ fn load_check_reports_first_absolute_position_after_a_compressed_chunk() {
         dir,
         &[
             "load",
+            "--create",
             "--loc",
             "db",
             "--check",
@@ -744,12 +751,19 @@ fn load_checks_terms_first() {
     let dir = d.path();
     let o = run(
         dir,
-        &["load", "--loc", "db", "--check", "--strict", "odd.ttl"],
+        &[
+            "load", "--create", "--loc", "db", "--check", "--strict", "odd.ttl",
+        ],
     );
     assert!(!o.status.success());
     assert!(err(&o).contains("nothing was loaded"), "{}", err(&o));
     assert!(!dir.join("db").exists());
-    let o = run(dir, &["load", "--loc", "db", "--check", "odd.ttl", "a.ttl"]);
+    let o = run(
+        dir,
+        &[
+            "load", "--create", "--loc", "db", "--check", "odd.ttl", "a.ttl",
+        ],
+    );
     assert!(o.status.success(), "{}", err(&o));
     assert!(err(&o).contains("[scheme-case]"), "{}", err(&o));
     assert!(err(&o).contains("loaded 4 quads"), "{}", err(&o));

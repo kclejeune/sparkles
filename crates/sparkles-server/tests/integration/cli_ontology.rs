@@ -21,7 +21,7 @@ fn summary_axioms_edit_and_check_a_database() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     let o = sparkles(dir, &["ontology", "summary", "--loc", "db"]);
@@ -149,7 +149,7 @@ fn functional_syntax_files_check_and_load() {
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("OWL 2 EL: conforms"), "{}", out(&o));
     // the file loads as the triples of its axioms, which read back as the same axioms
-    let o = sparkles(dir, &["load", "--loc", "db", "onto.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
@@ -238,7 +238,7 @@ fn classify_a_file_and_a_database() {
     );
     assert_ne!(o.status.code(), Some(0));
     // a database: classify, then write the taxonomy to a named graph
-    let o = sparkles(dir, &["load", "--loc", "db", "el.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "el.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
@@ -1512,7 +1512,7 @@ Ontology(<http://ex.org/horn>
     );
 
     // Database classification with --loc and --el-only.
-    let load = sparkles(dir, &["load", "--loc", "db", "horn.ofn"]);
+    let load = sparkles(dir, &["load", "--create", "--loc", "db", "horn.ofn"]);
     assert_eq!(load.status.code(), Some(0), "{}", err(&load));
     let db_elk = sparkles(
         dir,
@@ -1810,7 +1810,7 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
     }
 
     // Load into a local database and test `sparkles ontology axioms --format owx|omn|obo|obographs`
-    let o = sparkles(dir, &["load", "--loc", "db", "demo.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "demo.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     for fmt in ["owx", "omn", "obo", "obographs"] {
         let o = sparkles(dir, &["ontology", "axioms", "--loc", "db", "--format", fmt]);
@@ -2148,7 +2148,7 @@ fn dl_query_and_parse_local_and_file() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // parse class expression against local database
@@ -2386,7 +2386,7 @@ fn entities_entity_and_inferences_over_cli() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), INFER_DATA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // Entities listing (text & json, kind filter, pagination)
@@ -2632,7 +2632,7 @@ fn entities_entity_and_inferences_over_cli() {
         "@prefix : <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Extra a owl:Class .\n",
     )
     .unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "extra.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "extra.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     let o = sparkles(

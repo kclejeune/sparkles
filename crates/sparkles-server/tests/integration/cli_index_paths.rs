@@ -37,7 +37,10 @@ fn load(root: &Path, fixture: &str) -> String {
     let data = root.join("data.nt");
     fs::write(&data, fixture).unwrap();
     let db = root.join("db").to_str().unwrap().to_string();
-    expect(&["load", "--loc", &db, data.to_str().unwrap()], 0);
+    expect(
+        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        0,
+    );
     db
 }
 

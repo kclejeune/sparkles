@@ -13,16 +13,21 @@ use sparkles::store::{Store, StoreOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-/// The branch the global `--branch` chose (`None`: main).
+/// The explicit global `--branch` spelling, including `main`.
 static BRANCH: OnceLock<Option<String>> = OnceLock::new();
 
 /// Record the global `--branch` (once, at start).
 pub fn set_branch(b: Option<String>) {
-    let _ = BRANCH.set(b.filter(|b| b != MAIN));
+    let _ = BRANCH.set(b);
 }
 
 /// The global `--branch`, unless it is `main`.
 pub fn branch() -> Option<&'static str> {
+    explicit_branch().filter(|b| *b != MAIN)
+}
+
+/// Preserve an explicit main selector when comparing it with a dataset suffix.
+pub(crate) fn explicit_branch() -> Option<&'static str> {
     BRANCH.get().and_then(|b| b.as_deref())
 }
 

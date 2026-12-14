@@ -187,7 +187,7 @@ impl Fixture {
     }
 
     fn seed(&self) {
-        self.expect(&["load", "--loc", "db", "data.ttl"], 0, "");
+        self.expect(&["load", "--create", "--loc", "db", "data.ttl"], 0, "");
     }
 
     fn local_ask(&self, query: &str, expected: bool) {

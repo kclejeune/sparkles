@@ -417,7 +417,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     if !loc.join("CURRENT").exists() {
         bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
     }
-    let store = open_for_write(&loc, opts, no_validate)?;
+    let store = open_for_write(&loc, opts, no_validate, false)?;
     if let Some(mode) = &query_default {
         use sparkles::reasoning::setting;
         let mut s = setting::read(&loc).unwrap_or_default();

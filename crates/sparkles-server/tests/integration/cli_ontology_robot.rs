@@ -409,7 +409,7 @@ fn reason_from_rdf_xml_and_a_database() {
             "SubClassOf(<http://ex.org/CerebellarNeuron> <http://ex.org/HindbrainNeuron>)"
         )
     );
-    let o = sparkles(dir, &["load", "--loc", "db", "r.owl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "r.owl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(dir, &["ontology", "relax", "--loc", "db", "-o", "r3.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -842,7 +842,7 @@ fn materialize_in_a_chain_from_a_file_and_a_database() {
         "{chain:?}"
     );
     // from a database
-    let o = sparkles(dir, &["load", "--loc", "db", "o.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "o.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,

@@ -142,7 +142,11 @@ fn runs_checks_and_converts_a_mapping() {
 fn loads_through_a_mapping() {
     let dir = setup();
     let d = dir.path();
-    expect(d, &["load", "--loc", "db", "--mapping", "map.yml"], 0);
+    expect(
+        d,
+        &["load", "--create", "--loc", "db", "--mapping", "map.yml"],
+        0,
+    );
     let o = expect(
         d,
         &[
@@ -160,6 +164,7 @@ fn loads_through_a_mapping() {
         d,
         &[
             "load",
+            "--create",
             "--loc",
             "db2",
             "--mapping",
@@ -210,7 +215,7 @@ fn stored_mappings_run_into_a_database() {
         "<http://ex.org/x> <http://ex.org/y> 1 .\n",
     )
     .unwrap();
-    expect(d, &["load", "--loc", "db", "seed.ttl"], 0);
+    expect(d, &["load", "--create", "--loc", "db", "seed.ttl"], 0);
     // a mapping into a named graph, so replace mode knows what it clears
     let graphed = YARRRML
         .replace(
@@ -324,6 +329,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         d,
         &[
             "load",
+            "--create",
             "--loc",
             "db",
             "--mapping",
@@ -343,6 +349,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         d,
         &[
             "load",
+            "--create",
             "--loc",
             "db",
             "--mapping",
@@ -386,7 +393,7 @@ fn templates_read_the_target_database_with_lookup() {
         "<http://ex.org/country/de> <http://ex.org/isoCode> \"DE\" .\n",
     )
     .unwrap();
-    expect(d, &["load", "--loc", "db", "countries.ttl"], 0);
+    expect(d, &["load", "--create", "--loc", "db", "countries.ttl"], 0);
     std::fs::write(d.join("people.csv"), "id,code\n1,DE\n").unwrap();
     std::fs::write(
         d.join("t.rq"),
@@ -631,7 +638,7 @@ fn twin_stores(d: &Path) {
     );
     std::fs::write(d.join("t.yml"), templated).unwrap();
     for db in ["a", "b"] {
-        expect_ambient(d, &["load", "--loc", db, "seed.ttl"], None, 0);
+        expect_ambient(d, &["load", "--create", "--loc", db, "seed.ttl"], None, 0);
         expect_ambient(d, &["map", "put", "people", "g.yml", "--loc", db], None, 0);
         expect_ambient(d, &["map", "put", "tg", "t.yml", "--loc", db], None, 0);
     }

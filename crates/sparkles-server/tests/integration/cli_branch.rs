@@ -38,6 +38,7 @@ fn a22_branches_and_merges_on_a_local_database() {
         dir,
         &[
             "update",
+            "--create",
             "--loc",
             "db",
             "INSERT DATA { <urn:a> <urn:age> 30 }",
@@ -168,6 +169,7 @@ fn item62_audit_local_branch_create_delete_records_actual_branch_identity() {
         dir.path(),
         &[
             "update",
+            "--create",
             "--loc",
             "db",
             "INSERT DATA { <urn:local> <urn:p> 1 }",
@@ -232,7 +234,13 @@ fn a22_the_listing_reads_the_files_while_a_server_holds_the_database() {
     let dir = d.path();
     ok(
         dir,
-        &["update", "--loc", "db", "INSERT DATA { <urn:a> <urn:p> 1 }"],
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+        ],
     );
     ok(
         dir,

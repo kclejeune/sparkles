@@ -47,7 +47,10 @@ fn set_status_and_disable_match_legacy() {
         <urn:nameShape> a sh:PropertyShape ; sh:path <urn:name> ; sh:minCount 1 .",
     )
     .unwrap();
-    assert_code(&run(dir, &["load", "--loc", "db", "data.ttl"]), 0);
+    assert_code(
+        &run(dir, &["load", "--create", "--loc", "db", "data.ttl"]),
+        0,
+    );
     let db = dir.join("db");
     let guard_files = [
         db.join("validation.json"),
@@ -162,6 +165,7 @@ fn set_status_and_disable_match_legacy() {
 fn local_target_and_argument_rejections() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    drop(sparkles::Dataset::open(dir.join("db")).unwrap());
     let server = "invalid-server-url";
     let status = ["settings", "validation", "status", "--loc", "db"];
     let local = command(dir, &status)
@@ -231,12 +235,14 @@ fn local_target_and_argument_rejections() {
 #[cfg(any(feature = "shacl", feature = "shex"))]
 #[test]
 fn invalid_guard_options_keep_store_open_error_precedence() {
-    for loc in ["blocked", "new"] {
+    for loc in ["blocked", "existing"] {
         let results = [&["validation"][..], &["settings", "validation", "set"][..]].map(|prefix| {
             let d = tempfile::tempdir().unwrap();
             let dir = d.path();
             if loc == "blocked" {
                 std::fs::write(dir.join(loc), "").unwrap();
+            } else {
+                drop(sparkles::Dataset::open(dir.join(loc)).unwrap());
             }
             let flags = [
                 "--loc",
@@ -250,13 +256,13 @@ fn invalid_guard_options_keep_store_open_error_precedence() {
             ];
             let output = run(dir, &[prefix, &flags[..]].concat());
             assert_code(&output, 1);
-            assert_eq!(dir.join(loc).is_dir(), loc == "new");
+            assert_eq!(dir.join(loc).is_dir(), loc == "existing");
             output
         });
         assert_same(&results[0], &results[1]);
         assert_eq!(
             String::from_utf8_lossy(&results[1].stderr).contains("SHACL takes --shapes"),
-            loc == "new"
+            loc == "existing"
         );
     }
 }
@@ -269,6 +275,7 @@ fn inherited_server_option_keeps_clap_utf8_validation() {
 
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    drop(sparkles::Dataset::open(dir.join("legacy")).unwrap());
     let server = OsStr::from_bytes(b"\xff");
     let legacy = command(dir, &["validation", "--loc", "legacy"])
         .env("SPARKLES_SERVER", server)
@@ -291,6 +298,7 @@ fn inherited_server_option_keeps_clap_utf8_validation() {
 fn disable_recovers_a_broken_guard() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    drop(sparkles::Dataset::open(dir.join("db")).unwrap());
     assert_code(&run(dir, &["validation", "--loc", "db"]), 0);
     let config = dir.join("db/validation.json");
     for args in [
@@ -318,6 +326,7 @@ fn disable_recovers_a_broken_guard() {
 fn single_language_build_refuses_unavailable_guards() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    drop(sparkles::Dataset::open(dir.join("db")).unwrap());
     let (missing, diagnostic) = if cfg!(feature = "shacl") {
         ("shex", "built without the `shex` feature")
     } else {

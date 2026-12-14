@@ -22,7 +22,7 @@ fn patch_applies_files_to_a_local_database() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("p.rdfp"), P).unwrap();
-    let o = run(dir, &["patch", "--loc", "db", "p.rdfp"]);
+    let o = run(dir, &["patch", "--create", "--loc", "db", "p.rdfp"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         err(&o).starts_with("db @ main · inserted 2 · deleted 0 · commit 1"),

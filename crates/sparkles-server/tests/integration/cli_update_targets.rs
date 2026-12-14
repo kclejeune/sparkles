@@ -78,7 +78,11 @@ fn remote_missing_dataset_has_the_ordinary_error_status() {
 #[test]
 fn ordinary_local_update_keeps_its_stderr_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let output = run(dir.path(), None, &["update", "--loc", "db", INSERT]);
+    let output = run(
+        dir.path(),
+        None,
+        &["update", "--create", "--loc", "db", INSERT],
+    );
     let stderr = expect(&output, 0);
     assert!(output.stdout.is_empty());
     let millis = stderr
@@ -186,6 +190,11 @@ fn remote_branch_qualifiers_select_one_branch() {
                 INSERT,
             ],
         );
+        if branch == "main" {
+            assert!(expect(&output, 2).contains("--dataset and --branch"));
+            assert!(server.finish().is_empty());
+            continue;
+        }
         expect(&output, 0);
         let requests = server.finish();
         let [request] = requests.as_slice() else {

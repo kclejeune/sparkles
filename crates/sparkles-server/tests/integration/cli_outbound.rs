@@ -152,7 +152,14 @@ fn local_load_reaches_loopback_by_default() {
     let loc = dir.path().join("db");
     let loc = loc.to_str().unwrap();
     let load = format!("LOAD <http://127.0.0.1:{port}/d.ttl>");
-    let o = sparkles(&["update", "--loc", loc, "--outbound-block-private", &load]);
+    let o = sparkles(&[
+        "update",
+        "--create",
+        "--loc",
+        loc,
+        "--outbound-block-private",
+        &load,
+    ]);
     assert!(!o.status.success());
     assert!(text(&o.stderr).contains("loopback"), "{}", text(&o.stderr));
     assert_eq!(conns.load(Ordering::SeqCst), 0);
@@ -253,6 +260,7 @@ fn shex_imports_use_the_same_outbound_policy_as_local_commands() {
     let db = dir.path().join("db");
     let load = sparkles(&[
         "load",
+        "--create",
         "--loc",
         db.to_str().unwrap(),
         data.to_str().unwrap(),

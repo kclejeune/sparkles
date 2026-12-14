@@ -176,7 +176,13 @@ fn db_with_idle_scratch_branch(dir: &std::path::Path, ttl: Option<&str>) {
             String::from_utf8_lossy(&o.stderr)
         );
     };
-    run(&["update", "--loc", "db", "INSERT DATA { <urn:a> <urn:p> 1 }"]);
+    run(&[
+        "update",
+        "--create",
+        "--loc",
+        "db",
+        "INSERT DATA { <urn:a> <urn:p> 1 }",
+    ]);
     run(&["branch", "create", "--loc", "db", "old"]);
     let table = dir.join("db/branches.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
@@ -794,7 +800,7 @@ fn stdio_ask_model_config_secret_read_only_and_url_refusal() {
 
     // Load a persistent database directory via `sparkles load`.
     let loaded = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["load", "--loc"])
+        .args(["load", "--create", "--loc"])
         .arg(&db)
         .arg(&ttl)
         .output()

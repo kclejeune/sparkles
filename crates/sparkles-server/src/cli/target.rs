@@ -176,13 +176,15 @@ pub(crate) fn qualified_dataset(
     {
         bail!("invalid branch name");
     }
-    match (dataset.split_once('@'), non_main_branch(branch)) {
+    match (dataset.split_once('@'), branch) {
         (Some((_, qualified)), Some(branch)) if qualified != branch => Err(usage(
             command,
             ErrorKind::ArgumentConflict,
             "--dataset and --branch select different branches",
         )),
-        (None, Some(branch)) => Ok(format!("{dataset}@{branch}")),
+        (None, Some(branch)) if branch != sparkles::branch::MAIN => {
+            Ok(format!("{dataset}@{branch}"))
+        }
         _ => Ok(dataset.to_owned()),
     }
 }

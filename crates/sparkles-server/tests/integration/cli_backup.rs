@@ -630,7 +630,7 @@ fn database(dir: &Path) -> String {
     let nt = dir.join("d.nt");
     std::fs::write(&nt, "<urn:a> <urn:p> \"1\" .\n<urn:b> <urn:p> \"2\" .\n").unwrap();
     let db = dir.join("db");
-    let o = run(&["load", "--loc", s(&db), s(&nt)]);
+    let o = run(&["load", "--create", "--loc", s(&db), s(&nt)]);
     assert!(o.status.success(), "{}", stderr(&o));
     s(&db).to_string()
 }

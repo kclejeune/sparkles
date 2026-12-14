@@ -299,6 +299,20 @@ async fn sparql_load_uses_bulk_plan_over_http_update() {
 }
 
 #[tokio::test]
+async fn multipart_bases_fall_back_to_the_original_filenames() {
+    let s = server();
+    let parts = [
+        ("file", Some("first.ttl"), "<> <urn:p> <#obj> ."),
+        ("file", Some("second.ttl"), "<> <urn:p> <#obj> ."),
+    ];
+    for count in [2, 0] {
+        let result = send(&s.app, super::multipart("/ds/upload", &parts)).await;
+        assert!(result.status.is_success(), "{}", result.text());
+        assert_eq!(result.json()["count"], count);
+    }
+}
+
+#[tokio::test]
 async fn post_and_upload_distinguish_input_from_net_insertions() {
     for route in ["/ds/data?default", "/ds/upload"] {
         for bulk_threshold in [1, u64::MAX] {

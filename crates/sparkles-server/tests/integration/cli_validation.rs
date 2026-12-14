@@ -53,7 +53,7 @@ fn shex_validation_from_the_command_line() {
     let dir = d.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
     std::fs::write(dir.join("s.shex"), SCHEMA).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // carol does not conform: exit 1, the summary on stdout
@@ -141,6 +141,7 @@ fn shex_validation_from_the_command_line() {
 fn flags_of_the_other_language_are_usage_errors() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
+    drop(sparkles::Dataset::open(dir.join("db")).unwrap());
     std::fs::write(dir.join("s.shex"), SCHEMA).unwrap();
     for extra in [
         &["--threshold", "warning"][..],
@@ -162,7 +163,7 @@ fn schema_in_a_graph_from_the_command_line() {
         .unwrap()
         .to_shexr_turtle();
     std::fs::write(dir.join("s.ttl"), shexr).unwrap();
-    let o = sparkles(dir, &["load", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
@@ -241,7 +242,7 @@ fn cli_combines_guards_and_schema_sources() {
         std::fs::write(dir.join("shapes.ttl"), "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetClass <urn:C> ; sh:property [ sh:path <urn:p> ; sh:minCount 1 ] .").unwrap();
 
         for args in [
-            &["load", "--loc", "db", "data.ttl"][..],
+            &["load", "--create", "--loc", "db", "data.ttl"][..],
             &["load", "--loc", "db", "--graph", "urn:schema", "graph.ttl"][..],
         ] {
             let o = sparkles(dir, args);

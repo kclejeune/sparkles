@@ -167,11 +167,35 @@ impl<'a> Input<'a> {
             RdfSyntax::Jena(f) => f.file_extension(),
             RdfSyntax::OwlFunctional => "ofn",
         };
-        // Names are synthetic. The server infers syntax and codec from the
-        // suffix and parses each part with its own blank node scope.
-        let name = format!("input.{extension}{}", self.codec.extension());
+        // Supply only the original basename. The server uses it as the
+        // document IRI, independently of the suffix used for decoding.
+        let original = std::path::Path::new(&self.source.name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid upload filename")?;
+        let mut location = url::Url::parse("file:///")?;
+        location
+            .path_segments_mut()
+            .expect("file URL")
+            .push(original);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_LOCATION,
+            location.as_str().parse()?,
+        );
+        let name = if RdfSyntax::from_path(original.as_ref()) == Some(self.source.format) {
+            format!(
+                "{}{}",
+                Codec::strip_extension(original),
+                self.codec.extension()
+            )
+        } else {
+            // Converted tables are already RDF, whatever their original suffix.
+            format!("input.{extension}{}", self.codec.extension())
+        };
         let length = self.file.metadata()?.len();
         Ok(multipart::Part::reader_with_length(self.file, length)
+            .headers(headers)
             .file_name(name)
             .mime_str(self.source.format.media_type())?)
     }

@@ -31,6 +31,21 @@ async fn negotiation_respects_exclusions_and_form_across_execution_modes() {
         assert_eq!(quads.len(), 1);
         let r = send(
             &s.app,
+            query(
+                "CONSTRUCT { ?s <urn:p> <urn:o> } WHERE { VALUES ?s { <urn:a> <urn:b> } }",
+                "application/n-triples",
+                "&send=1",
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{mode} {}", r.text());
+        let quads = oxrdfio::RdfParser::from_format(RdfFormat::NTriples)
+            .for_reader(r.body.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(quads.len(), 2, "{mode}");
+        let r = send(
+            &s.app,
             query(GRAPH, "application/x-sparkles+json", "&format=nt"),
         )
         .await;

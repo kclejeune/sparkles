@@ -43,7 +43,7 @@ fn preview(dir: &Path, loc: &str, text: &str, extra: &[&str], status: i32) -> Va
 }
 
 fn seed(dir: &Path, branch: bool) -> Option<PathBuf> {
-    ok(dir, &["update", "--loc", "db", SEED]);
+    ok(dir, &["update", "--create", "--loc", "db", SEED]);
     if branch {
         ok(dir, &["branch", "create", "--loc", "db", "review"]);
         ok(
@@ -329,7 +329,17 @@ fn invalid_preview_options_cannot_open_the_store() {
         assert!(output.stdout.is_empty());
         assert!(!d.join("missing").exists());
     }
-    ok(d, &["update", "--loc", "db", "--commit-digests", SEED]);
+    ok(
+        d,
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "--commit-digests",
+            SEED,
+        ],
+    );
     let _ = settle(&d.join("db"), None);
     let before = files(&d.join("db"));
     let report = preview(d, "db", CANDIDATE, &[], 0);
@@ -924,7 +934,18 @@ fn preview_rolls_back_a_staged_insert_when_a_later_local_load_fails() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let root = d.join("db");
-    ok(d, &["update", "--loc", "db", "--message", MESSAGE, SEED]);
+    ok(
+        d,
+        &[
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            "--message",
+            MESSAGE,
+            SEED,
+        ],
+    );
     let _ = settle(&root, None);
     let (head, quads, annotation) = {
         let store = Store::open_existing(&root, opts(), None).unwrap();

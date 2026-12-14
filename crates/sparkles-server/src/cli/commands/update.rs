@@ -17,6 +17,9 @@ pub(crate) struct Args {
     /// Local database directory
     #[arg(long)]
     loc: Option<PathBuf>,
+    /// Create the local database if it is missing (main branch only).
+    #[arg(long, requires = "loc", conflicts_with = "dry_run")]
+    create: bool,
     #[arg(long, visible_alias = "file", conflicts_with = "text")]
     update: Option<PathBuf>,
     text: Option<String>,
@@ -51,6 +54,66 @@ pub(crate) struct Args {
     outbound: crate::outbound::OutboundArgs,
 }
 
+// The algebra expands MOVE and COPY and erases identity transfers. Count
+// separators in the validated source instead. Property lists and GROUP_CONCAT
+// separators are inside braces. IRI references, literals and comments can
+// contain braces or semicolons of their own.
+fn single_statement(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'#' => {
+                while !matches!(bytes.get(i), None | Some(b'\n' | b'\r')) {
+                    i += 1;
+                }
+                continue;
+            }
+            b'\\' => i += 1,
+            b'\'' | b'"' => {
+                let width = if bytes[i..].starts_with(&[b; 3]) {
+                    3
+                } else {
+                    1
+                };
+                let delimiter = &bytes[i..i + width];
+                i += width;
+                while !bytes.get(i..)?.starts_with(delimiter) {
+                    i += if *bytes.get(i)? == b'\\' { 2 } else { 1 };
+                }
+                i += width;
+                continue;
+            }
+            b'<' => {
+                // A comparison operator has no matching IRIREF terminator.
+                for (j, &c) in bytes.iter().enumerate().skip(i + 1) {
+                    if c == b'>' {
+                        i = j;
+                        break;
+                    }
+                    // Validated IRIREFs can include Unicode escapes.
+                    if c <= b' ' || b"<>\"{}|^\x60".contains(&c) {
+                        break;
+                    }
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => depth = depth.checked_sub(1)?,
+            b';' if depth == 0 => {
+                let trailing = text[i + 1..].split(['\n', '\r']).all(|line| {
+                    let line = line.trim_start();
+                    line.is_empty() || line.starts_with('#')
+                });
+                return trailing.then_some(&text[..i]);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(text)
+}
+
 fn batch(statements: &[String]) -> Result<String> {
     const MAX: usize = 1 << 20;
     let mut text = String::new();
@@ -65,7 +128,21 @@ fn batch(statements: &[String]) -> Result<String> {
         }
         let statement = statement.trim();
         let parsed = sparkles::sparql::update::parse_update(statement, &QueryOptions::default())?;
-        if parsed.operations.len() != 1 {
+        let statement = single_statement(statement).ok_or_else(|| {
+            anyhow::anyhow!(
+                "--statement {} must contain exactly one operation",
+                index + 1
+            )
+        })?;
+        // A prologue alone accepts another operation without a separator.
+        // A real identity transfer does not, even though its algebra is empty.
+        if parsed.operations.is_empty()
+            && sparkles::sparql::update::parse_update(
+                &format!("{statement}\nCLEAR ALL"),
+                &QueryOptions::default(),
+            )
+            .is_ok()
+        {
             bail!(
                 "--statement {} must contain exactly one operation",
                 index + 1
@@ -78,17 +155,11 @@ fn batch(statements: &[String]) -> Result<String> {
         if index != 0 {
             text.push_str("\n;\n");
         }
-        text.push_str(statement.strip_suffix(';').unwrap_or(statement));
+        text.push_str(statement);
     }
     // Reparse the exact wire text to catch boundaries involving comments,
     // conflicting prologues and blank node labels shared between operations.
-    if sparkles::sparql::update::parse_update(&text, &QueryOptions::default())?
-        .operations
-        .len()
-        != statements.len()
-    {
-        bail!("invalid statement boundary");
-    }
+    sparkles::sparql::update::parse_update(&text, &QueryOptions::default())?;
     Ok(text)
 }
 
@@ -170,13 +241,8 @@ impl Args {
             }
         };
         let outbound = self.outbound.local_policy()?;
-        let store = if self.dry_run {
-            crate::cli::common::open_local_write(opts, no_validate, |opts| {
-                super::branch::open_existing_db(&loc, opts)
-            })?
-        } else {
-            crate::cli::common::open_for_write(&loc, opts, no_validate)?
-        };
+        // Clap excludes --create from previews.
+        let store = crate::cli::common::open_for_write(&loc, opts, no_validate, self.create)?;
         let changes = self.changes.unwrap_or_default() as usize;
         let qopts = QueryOptions {
             prefixes: store.prefixes().into_iter().collect(),
@@ -343,6 +409,31 @@ mod tests {
             unreachable!()
         };
         args
+    }
+
+    #[test]
+    fn batch_counts_source_statements_before_lowering() {
+        let operations = [
+            r"MOVE DEFAULT TO GRAPH <urn:\u0061;#b>; # trailing comment",
+            "COPY GRAPH <urn:a> TO DEFAULT",
+            "ADD DEFAULT TO DEFAULT",
+            "MOVE GRAPH <urn:x> TO GRAPH <urn:x>",
+            "COPY DEFAULT TO DEFAULT",
+            "INSERT DATA { <urn:s> <urn:p> \"\"\"};#\"\"\" ; <urn:q> 2 }",
+            "DELETE { ?s ?p ?o } WHERE { ?s ?p ?o FILTER(?o < 2) }",
+        ]
+        .map(str::to_owned);
+        batch(&operations).unwrap();
+        for bad in [
+            "PREFIX p: <urn:x>",
+            "# comment only",
+            "ADD DEFAULT TO DEFAULT; CLEAR ALL",
+            "CLEAR ALL; # comment\nCOPY DEFAULT TO DEFAULT",
+            "MOVE DEFAULT TO DEFAULT; ADD DEFAULT TO DEFAULT",
+            r"ADD <urn:\u0061#b> TO <urn:a#b>; CLEAR ALL",
+        ] {
+            assert!(batch(&[bad.into()]).is_err(), "{bad}");
+        }
     }
 
     #[test]

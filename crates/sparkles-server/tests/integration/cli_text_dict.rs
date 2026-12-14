@@ -78,7 +78,11 @@ fn text_dict_install_list_and_search() {
     std::fs::write(&data, FIXTURE).unwrap();
     let db = dir.path().join("db");
     let db = db.to_str().unwrap();
-    expect(&["load", "--loc", db, data.to_str().unwrap()], dicts, 0);
+    expect(
+        &["load", "--create", "--loc", db, data.to_str().unwrap()],
+        dicts,
+        0,
+    );
     expect(
         &[
             "text-index",

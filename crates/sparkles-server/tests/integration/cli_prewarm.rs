@@ -101,6 +101,7 @@ fn a_restart_reads_the_list_the_last_run_recorded() {
     std::fs::write(dir.join("data.nt"), nt).unwrap();
     let out = Command::new(BIN)
         .arg("load")
+        .arg("--create")
         .arg("--loc")
         .arg(dir.join("db"))
         .arg(dir.join("data.nt"))

@@ -134,7 +134,7 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     let trig = dir.path().join("data.trig");
     std::fs::write(&trig, data()).unwrap();
     let o = Command::new(BIN)
-        .args(["load", "--loc"])
+        .args(["load", "--create", "--loc"])
         .arg(&db)
         .arg(&trig)
         .output()
