@@ -5639,7 +5639,19 @@ fn open_rows_charge_and_poll_even_when_every_probe_is_bottom() {
             .collect::<String>(),
     );
     let refs: Vec<_> = axioms.iter().map(|ax| &ax.kind).collect();
-    let limits = Limits::default();
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let limits = Limits {
+        cancelled: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            false
+        })),
+        ..Limits::default()
+    };
     let meter = Meter::new(None);
     let s = Scratch {
         meter: &meter,
@@ -5660,7 +5672,10 @@ fn open_rows_charge_and_poll_even_when_every_probe_is_bottom() {
         bytes: 0,
     };
     s.work.set(0);
+    calls.store(0, Ordering::Relaxed);
     against(&up, &tax, &s).unwrap().unwrap();
+    let setup_polls = calls.load(Ordering::Relaxed);
+    assert!(setup_polls >= tax.nodes().len() / 32);
     let setup_work = s.work.get();
     assert!(setup_work + 32 < RANGE_POLL_STEP);
     let mut cap = Cap::new(tax.nodes().len(), &s).unwrap();
@@ -5669,8 +5684,12 @@ fn open_rows_charge_and_poll_even_when_every_probe_is_bottom() {
     assert!(cap.broken);
     assert_eq!(s.work.get(), ROW_WORK + 1);
 
+    // Let the probe scan finish, then cancel at the first row poll.
+    let polls = AtomicUsize::new(0);
     let cancel = Limits {
-        cancelled: Some(std::sync::Arc::new(|| true)),
+        cancelled: Some(Arc::new(move || {
+            polls.fetch_add(1, Ordering::Relaxed) >= setup_polls
+        })),
         ..Limits::default()
     };
     let stopped = Scratch {
@@ -6113,4 +6132,58 @@ fn early_counts_respect_explicit_work_limits() {
     assert!(work_limits().contains(&(false, true, 1)));
     assert!(bounded.complete);
     assert_eq!(lines(&direct.taxonomy), lines(&bounded.taxonomy));
+}
+
+#[test]
+fn streamed_types_intersect_per_individual_and_refuse_missing_lower_pairs() {
+    let meter = Meter::new(None);
+    let limits = Limits::default();
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let next = 1u64 << 32;
+    let map: Vec<Box<[u32]>> = vec![Box::new([1, 3]), Box::new([1, 2]), Box::new([4])];
+    let upper = [0, 1, next + 2];
+    let lower = [1, next + 4];
+    let first = fold_types_stream(&upper, &map, &lower, None, &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, [2, 3]);
+    assert_eq!(meter.mark(), vec_bytes(&first));
+    let second = fold_types_stream(&[0, next + 2], &map, &lower, Some(&first), &s)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, [3]);
+    let before = meter.mark();
+    assert!(
+        fold_types_stream(&[0], &map, &lower, Some(&first), &s)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(meter.mark(), before);
+}
+
+#[test]
+fn streamed_types_poll_within_a_single_large_row() {
+    let meter = Meter::new(None);
+    let polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let limits = Limits {
+        cancelled: Some(std::sync::Arc::new(move || {
+            polls.fetch_add(1, Ordering::Relaxed) == 1
+        })),
+        ..Limits::default()
+    };
+    let s = Scratch {
+        meter: &meter,
+        limits: &limits,
+        work: Cell::new(0),
+    };
+    let map = vec![(0..96).collect::<Vec<u32>>().into_boxed_slice()];
+    assert!(matches!(
+        fold_types_stream(&[0], &map, &[], None, &s),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(meter.mark(), 0);
 }

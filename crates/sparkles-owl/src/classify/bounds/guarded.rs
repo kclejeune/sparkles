@@ -168,6 +168,29 @@ pub(super) fn probe(c: &str) -> String {
     }
 }
 
+pub(super) fn probe_len(c: &str) -> usize {
+    OURS.len()
+        + 2
+        + if c == crate::vocab::OWL_THING {
+            0
+        } else {
+            c.len()
+        }
+}
+
+/// Writes [`probe`] into a reusable caller buffer to avoid per-class heap allocations.
+pub(super) fn probe_into<'a>(c: &str, buf: &'a mut String) -> &'a str {
+    buf.clear();
+    buf.push_str(OURS);
+    if c == crate::vocab::OWL_THING {
+        buf.push_str("p0");
+    } else {
+        buf.push_str("c:");
+        buf.push_str(c);
+    }
+    buf.as_str()
+}
+
 fn and(cs: Vec<C>) -> C {
     let mut set: BTreeSet<C> = cs.into_iter().collect();
     match set.len() {

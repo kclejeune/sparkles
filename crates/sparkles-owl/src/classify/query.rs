@@ -55,9 +55,9 @@ impl<T: fmt::Debug> fmt::Debug for CachedEntry<T> {
 /// Cached top and inferred-bottom closures for [`Saturation::describe`], matching the
 /// taxonomy's equivalence-inferred bottom propagation and upward top lifting.
 #[derive(Debug)]
-struct QueryClosure {
-    top: FxHashSet<Ex>,
-    bottom: FxHashSet<Ex>,
+pub(super) struct QueryClosure {
+    pub(super) top: FxHashSet<Ex>,
+    pub(super) bottom: FxHashSet<Ex>,
 }
 
 impl QueryClosure {
@@ -79,7 +79,7 @@ enum CachedClosureState<'a> {
 
 /// Either a budget-admitted cached [`QueryClosure`] or a transient per-call closure when
 /// retention is disallowed/refused or another caller is currently publishing the closure.
-enum ClosureRef<'a> {
+pub(super) enum ClosureRef<'a> {
     Cached(&'a QueryClosure),
     Transient(QueryClosure),
 }
@@ -1091,7 +1091,10 @@ impl Saturation {
     /// Visits each met named individual with its context, the
     /// certified twins and canonical individual aliases included, as [`met_individual_pairs`] lists them
     /// (`Self::met_individual_pairs`), without copying names. False when `f` stopped it.
-    fn visit_met_individuals(&self, f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool) -> bool {
+    pub(super) fn visit_met_individuals(
+        &self,
+        f: &mut dyn FnMut(Ex, &NamedIndividual) -> bool,
+    ) -> bool {
         for (name, ex) in &self.type_copies.names {
             if !f(*ex, name) {
                 return false;
@@ -2109,7 +2112,7 @@ impl Saturation {
     /// plus its own [`MemoryLease`] when backed by an owned [`ParentHandle`]), shrinking
     /// the lease to exact physical hash-table bytes once scratch drops. Falls back to a
     /// transient closure when cache retention is disallowed, refused, or busy.
-    fn query_closure(&self) -> ClosureRef<'_> {
+    pub(super) fn query_closure(&self) -> ClosureRef<'_> {
         match self.cached_query_closure() {
             CachedClosureState::Cached(c) => ClosureRef::Cached(c),
             CachedClosureState::Busy | CachedClosureState::Refused => {

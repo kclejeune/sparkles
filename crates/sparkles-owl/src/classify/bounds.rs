@@ -562,6 +562,10 @@ fn closure_bytes(c: &Closure) -> usize {
 /// classes that a guarded bound makes up, which no reader of a bound's rows asks for,
 /// and keeps what is above them.
 fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closure>, Error> {
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
     let nodes = tax.nodes();
     let n = nodes.len();
     if n >= u32::MAX as usize {
@@ -596,15 +600,17 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
     // 0 not met, 1 on the stack, 2 done
     let mut state = vec![0u8; n];
     state[bottom] = 2;
-    let mut stack: Vec<(u32, u32)> = Vec::new();
+    let mut stack: Vec<(u32, u32)> = Vec::with_capacity(n);
     let mut row: Vec<u32> = Vec::new();
     for start in 0..n {
+        scan.step()?;
         if state[start] != 0 {
             continue;
         }
         state[start] = 1;
         stack.push((start as u32, 0));
         while let Some(frame) = stack.last_mut() {
+            scan.step()?;
             if !s.spend(1)? {
                 return Ok(None);
             }
@@ -624,21 +630,120 @@ fn closure(tax: &Taxonomy, plain: bool, s: &Scratch<'_>) -> Result<Option<Closur
                 continue;
             }
             row.clear();
-            for &p in parents {
-                if p == bottom {
-                    return Ok(None);
+            match parents.as_slice() {
+                [] => {}
+                &[p] => {
+                    if p == bottom {
+                        return Ok(None);
+                    }
+                    let ap = &above[p];
+                    if !s.spend(1 + ap.len())? {
+                        return Ok(None);
+                    }
+                    let include_p = !made_up.get(p).copied().unwrap_or(false);
+                    s.reserve(&mut row, usize::from(include_p) + ap.len())?;
+                    if include_p {
+                        let pu = p as u32;
+                        let pos = ap.partition_point(|&v| v < pu);
+                        for &v in &ap[..pos] {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                        if ap.get(pos) != Some(&pu) {
+                            row.push(pu);
+                        }
+                        for &v in &ap[pos..] {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                    } else {
+                        for &v in ap {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                    }
                 }
-                if !s.spend(1 + above[p].len())? {
-                    return Ok(None);
+                &[p0, p1] => {
+                    if p0 == bottom || p1 == bottom {
+                        return Ok(None);
+                    }
+                    let a0 = &above[p0];
+                    let a1 = &above[p1];
+                    if !s.spend(2 + a0.len() + a1.len())? {
+                        return Ok(None);
+                    }
+                    let inc0 = !made_up.get(p0).copied().unwrap_or(false);
+                    let inc1 = !made_up.get(p1).copied().unwrap_or(false);
+                    s.reserve(
+                        &mut row,
+                        usize::from(inc0) + usize::from(inc1) + a0.len() + a1.len(),
+                    )?;
+                    let mut i0 = 0usize;
+                    let mut i1 = 0usize;
+
+                    while i0 < a0.len() && i1 < a1.len() {
+                        scan.step()?;
+                        let v0 = a0[i0];
+                        let v1 = a1[i1];
+                        if v0 < v1 {
+                            row.push(v0);
+                            i0 += 1;
+                        } else if v1 < v0 {
+                            row.push(v1);
+                            i1 += 1;
+                        } else {
+                            row.push(v0);
+                            i0 += 1;
+                            i1 += 1;
+                        }
+                    }
+                    if i0 < a0.len() {
+                        for &v in &a0[i0..] {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                    } else if i1 < a1.len() {
+                        for &v in &a1[i1..] {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                    }
+                    if inc0 {
+                        let v = p0 as u32;
+                        let pos = row.partition_point(|&e| e < v);
+                        if row.get(pos) != Some(&v) {
+                            row.insert(pos, v);
+                        }
+                    }
+                    if inc1 {
+                        let v = p1 as u32;
+                        let pos = row.partition_point(|&e| e < v);
+                        if row.get(pos) != Some(&v) {
+                            row.insert(pos, v);
+                        }
+                    }
                 }
-                s.reserve(&mut row, 1 + above[p].len())?;
-                if !made_up.get(p).copied().unwrap_or(false) {
-                    row.push(p as u32);
+                _ => {
+                    for &p in parents {
+                        if p == bottom {
+                            return Ok(None);
+                        }
+                        if !s.spend(1 + above[p].len())? {
+                            return Ok(None);
+                        }
+                        s.reserve(&mut row, 1 + above[p].len())?;
+                        if !made_up.get(p).copied().unwrap_or(false) {
+                            row.push(p as u32);
+                        }
+                        for &v in &above[p] {
+                            scan.step()?;
+                            row.push(v);
+                        }
+                    }
+                    sort(&mut row, s.limits)?;
+                    row.dedup();
                 }
-                row.extend_from_slice(&above[p]);
             }
-            sort(&mut row, s.limits)?;
-            row.dedup();
             s.grow(row.len() * size_of::<u32>())?;
             above[x as usize] = row.as_slice().into();
             state[x as usize] = 2;
@@ -2049,6 +2154,16 @@ fn types(
     plain: bool,
     s: &Scratch<'_>,
 ) -> Result<Option<Vec<u64>>, Error> {
+    if !sat.dirty
+        && sat.split_answer.is_none()
+        && sat.consistent
+        && sat.worlds.is_empty()
+        && sat.index.is_some()
+        && names.len() < u32::MAX as usize
+        && tax.nodes().len() < (u32::MAX - 1) as usize
+    {
+        return types_fast(sat, tax, names, plain, s);
+    }
     let mut pairs = Vec::new();
     let mut failed: Option<Error> = None;
     // a name that the bound's taxonomy or the call does not hold, or the call's work bound
@@ -2102,6 +2217,275 @@ fn types(
     Ok(Some(pairs))
 }
 
+fn types_fast(
+    sat: &Saturation,
+    tax: &Taxonomy,
+    names: &[&NamedIndividual],
+    plain: bool,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<u64>>, Error> {
+    let mark = s.meter.mark();
+    let found = types_fast_inner(sat, tax, names, plain, s);
+    let kept = match &found {
+        Ok(Some(pairs)) => vec_bytes(pairs),
+        _ => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    found
+}
+
+fn types_fast_inner(
+    sat: &Saturation,
+    tax: &Taxonomy,
+    names: &[&NamedIndividual],
+    plain: bool,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<u64>>, Error> {
+    use super::index::{BOTTOM, Ex, Node};
+
+    let keep_name = |iri: &str| !sat.reduced || !iri.starts_with(super::dl_reduce::PREFIX);
+    let listed = |i: &NamedIndividual| !super::index::is_anonymous(i) && keep_name(i.as_str());
+
+    if names.is_empty() {
+        let mut steps = 0usize;
+        let mut failed: Option<Error> = None;
+        let mut has_listed = false;
+        sat.visit_met_individuals(&mut |_, ind| {
+            steps += 1;
+            if steps.is_multiple_of(32)
+                && let Err(e) = poll(s.limits)
+            {
+                failed = Some(e);
+                return false;
+            }
+            if listed(ind) {
+                has_listed = true;
+                return false;
+            }
+            true
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        return Ok((!has_listed).then(Vec::new));
+    }
+
+    s.grow(crate::classify::hash_table_size(
+        names.len(),
+        size_of::<(&str, u32)>(),
+    ))?;
+    let mut name_to_idx: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+    for (i, &n) in names.iter().enumerate() {
+        if i.is_multiple_of(32) {
+            poll(s.limits)?;
+        }
+        name_to_idx.insert(n.as_str(), i as u32);
+    }
+
+    s.grow(names.len().saturating_mul(size_of::<Ex>()))?;
+    let mut ind_ex: Vec<Ex> = vec![u32::MAX; names.len()];
+    let mut extra_ind_ex: Vec<(u32, Ex)> = Vec::new();
+    let mut met_count = 0usize;
+    let mut steps = 0usize;
+    let mut declined = false;
+    let mut failed: Option<Error> = None;
+    sat.visit_met_individuals(&mut |ex, ind| {
+        steps += 1;
+        if steps.is_multiple_of(32)
+            && let Err(e) = poll(s.limits)
+        {
+            failed = Some(e);
+            return false;
+        }
+        if !listed(ind) {
+            return true;
+        }
+        let Some(&idx) = name_to_idx.get(ind.as_str()) else {
+            declined = true;
+            return false;
+        };
+        met_count += 1;
+        let slot = &mut ind_ex[idx as usize];
+        if *slot == u32::MAX {
+            *slot = ex;
+        } else if *slot != ex
+            && let Err(e) = s.push(&mut extra_ind_ex, (idx, ex))
+        {
+            failed = Some(e);
+            return false;
+        }
+        true
+    });
+    drop(name_to_idx);
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    if declined {
+        return Ok(None);
+    }
+    if met_count == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    scan.sort_unique(&mut extra_ind_ex)?;
+
+    let closure = sat.query_closure();
+    let bottom = &closure.bottom;
+    let top = &closure.top;
+    let unsatisfiable = |e: Ex| e == BOTTOM || bottom.contains(&e) || sat.is_bottom(e);
+
+    const SKIP: u32 = u32::MAX;
+    const DECLINE: u32 = u32::MAX - 1;
+    let n_static = sat.interner.nodes.len();
+    s.grow(n_static.saturating_mul(size_of::<u32>()))?;
+    let mut ex_to_node = vec![SKIP; n_static];
+    for (e, slot) in ex_to_node.iter_mut().enumerate() {
+        if e.is_multiple_of(32) {
+            poll(s.limits)?;
+        }
+        match sat.interner.nodes[e] {
+            Node::Class(id) if sat.interner.met.get(id as usize).copied().unwrap_or(false) => {
+                let c = sat.interner.classes[id as usize].as_str();
+                if keep_name(c) && !unsatisfiable(e as Ex) && !(plain && guarded::ours(c)) {
+                    *slot = match tax.node_of_iri(c) {
+                        Some(n) => n as u32,
+                        None => DECLINE,
+                    };
+                }
+            }
+            Node::Top if !unsatisfiable(e as Ex) => {
+                *slot = match tax.node_of_iri(crate::vocab::OWL_THING) {
+                    Some(n) => n as u32,
+                    None => DECLINE,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let Some(thing_node) = tax.node_of_iri(crate::vocab::OWL_THING) else {
+        return Ok(None);
+    };
+    let thing_node = thing_node as u32;
+    let mut top_nodes: Vec<u32> = Vec::new();
+    let mut top_raw_count: usize = 1;
+    for (idx, &e) in top.iter().enumerate() {
+        if idx.is_multiple_of(32) {
+            poll(s.limits)?;
+        }
+        if (e as usize) >= n_static {
+            continue;
+        }
+        let m = ex_to_node[e as usize];
+        if m == SKIP {
+            continue;
+        }
+        if m == DECLINE {
+            return Ok(None);
+        }
+        top_raw_count += 1;
+        s.push(&mut top_nodes, m)?;
+    }
+    s.push(&mut top_nodes, thing_node)?;
+    scan.sort_unique(&mut top_nodes)?;
+    drop(closure);
+
+    let mut pairs: Vec<u64> = Vec::new();
+    let mut local: Vec<u32> = Vec::new();
+    let mut extra_pos = 0usize;
+
+    let mut prev_single_ex: Option<Ex> = None;
+    let mut prev_single_raw: usize = 0;
+
+    for (i, &first_ex) in ind_ex.iter().enumerate() {
+        scan.step()?;
+        if first_ex == u32::MAX {
+            continue;
+        }
+        let has_extra = extra_pos < extra_ind_ex.len() && extra_ind_ex[extra_pos].0 == i as u32;
+        if !has_extra && prev_single_ex == Some(first_ex) {
+            if !s.spend(prev_single_raw)? {
+                return Ok(None);
+            }
+            let hi = (i as u64) << 32;
+            s.reserve(&mut pairs, local.len())?;
+            for &n in &local {
+                scan.step()?;
+                pairs.push(hi | n as u64);
+            }
+            continue;
+        }
+        local.clear();
+        let mut raw_types = top_raw_count;
+        let collect_ex = |scan: &mut TerminologyScan<'_>,
+                          ex: Ex,
+                          local: &mut Vec<u32>,
+                          raw_types: &mut usize|
+         -> Result<bool, Error> {
+            if let Some(c) = sat.ctx.get(ex as usize).and_then(|slot| slot.get()) {
+                let st = c.st.lock();
+                if !st.bottom {
+                    for &sub in &st.subs {
+                        scan.step()?;
+
+                        if (sub as usize) >= n_static {
+                            continue;
+                        }
+                        let m = ex_to_node[sub as usize];
+                        if m == SKIP {
+                            continue;
+                        }
+                        if m == DECLINE {
+                            return Ok(false);
+                        }
+                        *raw_types += 1;
+                        s.push(local, m)?;
+                    }
+                }
+            }
+            Ok(true)
+        };
+        if !collect_ex(&mut scan, first_ex, &mut local, &mut raw_types)? {
+            return Ok(None);
+        }
+        while extra_pos < extra_ind_ex.len() && extra_ind_ex[extra_pos].0 == i as u32 {
+            scan.step()?;
+            raw_types += top_raw_count;
+            if !collect_ex(
+                &mut scan,
+                extra_ind_ex[extra_pos].1,
+                &mut local,
+                &mut raw_types,
+            )? {
+                return Ok(None);
+            }
+            extra_pos += 1;
+        }
+        if !s.spend(raw_types)? {
+            return Ok(None);
+        }
+        s.reserve(&mut local, top_nodes.len())?;
+        for &v in &top_nodes {
+            scan.step()?;
+            local.push(v);
+        }
+        scan.sort_unique(&mut local)?;
+        prev_single_ex = (!has_extra).then_some(first_ex);
+        prev_single_raw = raw_types;
+        let hi = (i as u64) << 32;
+        s.reserve(&mut pairs, local.len())?;
+        for &n in &local {
+            scan.step()?;
+            pairs.push(hi | n as u64);
+        }
+    }
+    Ok(Some(pairs))
+}
+
 struct Upper {
     tax: Taxonomy,
     rows: Closure,
@@ -2142,7 +2526,13 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
     let mut node_of = vec![u32::MAX; n];
     let mut class_of = vec![u32::MAX; n];
     let empty = low.node_of_iri(crate::vocab::OWL_NOTHING);
+    let mut probe_buf = String::new();
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
     for (i, node) in low.nodes().iter().enumerate() {
+        scan.step()?;
         if !s.spend(1)? {
             return Ok(None);
         }
@@ -2156,7 +2546,16 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
             // class that only the witness run proved empty has none either, and the
             // bound then says nothing of that class.
             if up.probed && empty != Some(i) {
-                node_of[i] = match up.tax.node_of_iri(&guarded::probe(c.as_str())) {
+                let required = guarded::probe_len(c.as_str());
+                if required > probe_buf.capacity() {
+                    s.grow(required)?;
+                    let old = probe_buf.capacity();
+                    probe_buf.clear();
+                    probe_buf.reserve_exact(required);
+                    s.meter.free(old);
+                }
+                let probe_iri = guarded::probe_into(c.as_str(), &mut probe_buf);
+                node_of[i] = match up.tax.node_of_iri(probe_iri) {
                     Some(p) => p as u32,
                     None if up.own || up.is_direct(m) => m as u32,
                     None => up.rows.bottom,
@@ -2164,6 +2563,8 @@ fn against(up: &Upper, low: &Taxonomy, s: &Scratch<'_>) -> Result<Option<Against
             }
         }
     }
+    s.meter.free(probe_buf.capacity());
+    drop(probe_buf);
     let mut lower_of: Vec<Box<[u32]>> = vec![Box::default(); up.tax.nodes().len()];
     let mut row = Vec::new();
     for (m, node) in up.tax.nodes().iter().enumerate() {
@@ -2275,40 +2676,171 @@ fn read_gaps(
     let usable_bytes = vec_bytes(&usable);
     drop(usable);
     s.meter.free(usable_bytes);
-    // the types that every upper bound gives an individual, as nodes of the lower bound
-    let mut shared: Option<Vec<u64>> = None;
+    // Stream the per-individual upper types against `low_types` in sorted individual
+    // order, checking `low_types ⊆ mine` and intersecting `mine \ low_types` without
+    // materializing a full mapped copy of `up.types`.
+    let mut extra: Option<Vec<u64>> = None;
     for (k, up) in uppers.iter().enumerate() {
-        let mut mine = Vec::new();
-        for &pair in &up.types {
-            for &l in read[k].lower_of[(pair & u32::MAX as u64) as usize].iter() {
+        let Some(next) =
+            fold_types_stream(&up.types, &read[k].lower_of, low_types, extra.as_deref(), s)?
+        else {
+            return Ok(None);
+        };
+        if let Some(prev) = extra.replace(next) {
+            let bytes = vec_bytes(&prev);
+            drop(prev);
+            s.meter.free(bytes);
+        }
+    }
+    let apart = extra.is_none_or(|v| !v.is_empty());
+    Ok(Some((open, apart)))
+}
+
+/// Streams one upper bound's sorted `(ind << 32 | up_node)` pairs in individual order,
+/// verifies that `low_types` is a subset of the mapped lower-bound types, and returns the
+/// sorted extra types: `mine \ low_types` when `cur_extra` is `None`, or `cur ∩ mine`
+/// when `cur_extra` is `Some(cur)`. Returns `Ok(None)` when bound order breaks or the
+/// work bound is exceeded.
+fn fold_types_stream(
+    up_types: &[u64],
+    lower_of: &[Box<[u32]>],
+    low_types: &[u64],
+    cur_extra: Option<&[u64]>,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<u64>>, Error> {
+    let mark = s.meter.mark();
+    let res = fold_types_stream_inner(up_types, lower_of, low_types, cur_extra, s);
+    let kept = match &res {
+        Ok(Some(v)) => vec_bytes(v),
+        _ => 0,
+    };
+    s.meter.settle(mark, 0, kept);
+    res
+}
+
+fn fold_types_stream_inner(
+    up_types: &[u64],
+    lower_of: &[Box<[u32]>],
+    low_types: &[u64],
+    cur_extra: Option<&[u64]>,
+    s: &Scratch<'_>,
+) -> Result<Option<Vec<u64>>, Error> {
+    let mut next_extra: Vec<u64> = Vec::new();
+    let mut local: Vec<u32> = Vec::new();
+    let mut scan = TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
+    let mut ui = 0usize;
+    let mut li = 0usize;
+    let mut ci = 0usize;
+    let cur = cur_extra.unwrap_or(&[]);
+    while ui < up_types.len() || li < low_types.len() {
+        scan.step()?;
+        if ui == up_types.len() {
+            return Ok(None);
+        }
+        let u_ind = up_types[ui] >> 32;
+        if li < low_types.len() && (low_types[li] >> 32) < u_ind {
+            return Ok(None);
+        }
+        if cur_extra.is_some() {
+            let c_start = ci;
+            while ci < cur.len() && (cur[ci] >> 32) < u_ind {
+                scan.step()?;
+                ci += 1;
+            }
+            if ci > c_start && !s.spend(ci - c_start)? {
+                return Ok(None);
+            }
+        }
+        local.clear();
+        while ui < up_types.len() && (up_types[ui] >> 32) == u_ind {
+            scan.step()?;
+            let un = (up_types[ui] & u32::MAX as u64) as usize;
+            let mapped = &lower_of[un];
+            if !mapped.is_empty() {
+                if !s.spend(mapped.len())? {
+                    return Ok(None);
+                }
+                s.reserve(&mut local, mapped.len())?;
+                for &v in mapped {
+                    scan.step()?;
+                    local.push(v);
+                }
+            }
+            ui += 1;
+        }
+        scan.sort_unique(&mut local)?;
+
+        let l_start = li;
+        while li < low_types.len() && (low_types[li] >> 32) == u_ind {
+            scan.step()?;
+            li += 1;
+        }
+        let low_slice = &low_types[l_start..li];
+        if !low_slice.is_empty() && !s.spend(low_slice.len())? {
+            return Ok(None);
+        }
+
+        let hi = u_ind << 32;
+        let mut ml = 0usize;
+        let mut ll = 0usize;
+        while ll < low_slice.len() {
+            scan.step()?;
+            let lv = (low_slice[ll] & u32::MAX as u64) as u32;
+            while ml < local.len() && local[ml] < lv {
+                scan.step()?;
+                if cur_extra.is_none() {
+                    if !s.spend(1)? {
+                        return Ok(None);
+                    }
+                    s.push(&mut next_extra, hi | local[ml] as u64)?;
+                }
+                ml += 1;
+            }
+            if ml == local.len() || local[ml] != lv {
+                return Ok(None);
+            }
+            ml += 1;
+            ll += 1;
+        }
+        if cur_extra.is_none() {
+            let rem = local.len() - ml;
+            if rem > 0 {
+                if !s.spend(rem)? {
+                    return Ok(None);
+                }
+                s.reserve(&mut next_extra, rem)?;
+                for &v in &local[ml..] {
+                    scan.step()?;
+                    next_extra.push(hi | v as u64);
+                }
+            }
+        } else {
+            let mut mi = 0usize;
+            while ci < cur.len() && (cur[ci] >> 32) == u_ind {
+                scan.step()?;
                 if !s.spend(1)? {
                     return Ok(None);
                 }
-                s.push(&mut mine, pair & !(u32::MAX as u64) | l as u64)?;
+                let cv = (cur[ci] & u32::MAX as u64) as u32;
+                while mi < local.len() && local[mi] < cv {
+                    scan.step()?;
+                    mi += 1;
+                }
+                if mi < local.len() && local[mi] == cv {
+                    s.push(&mut next_extra, cur[ci])?;
+                }
+                ci += 1;
             }
         }
-        sort(&mut mine, s.limits)?;
-        mine.dedup();
-        // a lower bound's type that an upper bound lacks breaks the order of the bounds
-        if !s.spend(low_types.len())? {
-            return Ok(None);
-        }
-        if low_types.iter().any(|p| mine.binary_search(p).is_err()) {
-            return Ok(None);
-        }
-        shared = Some(match shared {
-            None => mine,
-            Some(mut v) => {
-                v.retain(|p| mine.binary_search(p).is_ok());
-                let mine_bytes = vec_bytes(&mine);
-                drop(mine);
-                s.meter.free(mine_bytes);
-                v
-            }
-        });
     }
-    let apart = shared.is_none_or(|v| v.iter().any(|p| low_types.binary_search(p).is_err()));
-    Ok(Some((open, apart)))
+    if cur_extra.is_some() && ci < cur.len() && !s.spend(cur.len() - ci)? {
+        return Ok(None);
+    }
+
+    Ok(Some(next_extra))
 }
 
 /// The intersection of the upper bounds folded against one fixed lower bound.
@@ -2399,60 +2931,17 @@ impl Cap {
             self.broken = true;
             return Ok(false);
         };
-        let mut mine = Vec::new();
-        for &pair in &up.types {
-            for &l in a.lower_of[(pair & u32::MAX as u64) as usize].iter() {
-                if !s.spend(1)? {
-                    self.broken = true;
-                    return Ok(false);
-                }
-                s.push(&mut mine, pair & !(u32::MAX as u64) | l as u64)?;
-            }
-        }
-        sort(&mut mine, s.limits)?;
-        mine.dedup();
-        // a lower bound's type that an upper bound lacks breaks the order of the bounds
-        if !s.spend(low_types.len())? {
+        let Some(next_extra_types) = fold_types_stream(
+            &up.types,
+            &a.lower_of,
+            low_types,
+            self.extra_types.as_deref(),
+            s,
+        )?
+        else {
             self.broken = true;
             return Ok(false);
-        }
-        if low_types.iter().any(|p| mine.binary_search(p).is_err()) {
-            self.broken = true;
-            return Ok(false);
-        }
-        let next_extra_types = match &self.extra_types {
-            None => {
-                let mut v = Vec::new();
-                for &p in &mine {
-                    if !s.spend(1)? {
-                        self.broken = true;
-                        return Ok(false);
-                    }
-                    if low_types.binary_search(&p).is_err() {
-                        s.push(&mut v, p)?;
-                    }
-                }
-                v.shrink_to_fit();
-                v
-            }
-            Some(cur) => {
-                let mut v = Vec::new();
-                for &p in cur {
-                    if !s.spend(1)? {
-                        self.broken = true;
-                        return Ok(false);
-                    }
-                    if mine.binary_search(&p).is_ok() {
-                        s.push(&mut v, p)?;
-                    }
-                }
-                v.shrink_to_fit();
-                v
-            }
         };
-        let mine_bytes = vec_bytes(&mine);
-        drop(mine);
-        s.meter.free(mine_bytes);
 
         let mut open = OpenRows::default();
         for (x, node) in low.nodes().iter().enumerate() {
@@ -3086,6 +3575,20 @@ struct TerminologyScan<'a> {
 }
 
 impl TerminologyScan<'_> {
+    fn sort_unique<T: Ord + Copy>(&mut self, values: &mut Vec<T>) -> Result<(), Error> {
+        super::dl_rules::sort_polled_keys(values, &mut |_| self.step())?;
+        let mut end = 0;
+        for i in 0..values.len() {
+            self.step()?;
+            if end == 0 || values[i] != values[end - 1] {
+                values[end] = values[i];
+                end += 1;
+            }
+        }
+        values.truncate(end);
+        Ok(())
+    }
+
     fn step(&mut self) -> Result<(), Error> {
         if self.steps.is_multiple_of(32) {
             poll(self.limits)?;
@@ -4621,18 +5124,21 @@ fn classify_inner(
         Ok(RunOutcome::Done((Live { sat, held }, ok, tax, stats, with)))
     };
     let run_on_sat_outcome = |first: &[&K],
+                              other: &[&K],
                               owned: &[K],
                               extra: &[K],
                               horn: bool,
                               runs: &mut usize|
      -> Result<RunSatOutcome<'_>, Error> {
-        let len = first.len() + owned.len() + extra.len();
+        let len = first.len() + other.len() + owned.len() + extra.len();
         let bytes = len * size_of::<&K>();
         s.grow(bytes + Interner::EMPTY_INIT_BYTES + size_of::<Saturation>())?;
         let mut refs: Vec<&K> = Vec::with_capacity(len);
-        refs.extend(first.iter().copied());
-        refs.extend(owned.iter());
-        refs.extend(extra.iter());
+        let mut scan = TerminologyScan { limits, steps: 0 };
+        for ax in first.iter().chain(other).copied().chain(owned).chain(extra) {
+            scan.step()?;
+            refs.push(ax);
+        }
         let with = beside(&meter);
         let answer = with_released_lower(session, released_lower.get(), horn, |session| {
             component_sat_outcome(session, &refs, with, horn, counting.get(), runs)
@@ -5092,6 +5598,9 @@ fn classify_inner(
             if !s.spend(1)? {
                 return Ok(None);
             }
+            if already_entailed_by_low(&k, &low_tax, &low_rows) {
+                continue;
+            }
             if have.binary_search(&&k).is_err() {
                 s.grow(dl_reduce::axiom_retained_heap_bytes(&k))?;
                 s.push(&mut more, k)?;
@@ -5280,6 +5789,11 @@ fn classify_inner(
                 None
             };
             let mut seen_split = SeenUppers::new(&meter);
+            // Lazily cache the invariant marked base/class/individual axioms across split
+            // picks without `root_alt` when headroom permits, avoiding rescanning the full
+            // base ontology and regenerating class/individual marks on every split run.
+            let mut base_marked: Option<(split::Marked<'_>, usize)> = None;
+            let mut cache_base_marked = limits.charge.is_none();
             enum SplitRun {
                 Ran {
                     width: usize,
@@ -5397,41 +5911,108 @@ fn classify_inner(
                 } else {
                     None
                 };
-                let Some(marked) = split::marked(
-                    &held,
-                    &owned,
-                    &slots,
-                    &plain,
-                    root_alt_cfg.as_ref(),
-                    &individuals,
-                    &low_types,
-                    &nameless,
-                    &s,
-                )?
-                else {
-                    meter.free(owned_after_heap + owned_before_vec);
-                    return Ok(SplitRun::Stop);
-                };
-                let module = if plain_roles && only_enumerations {
-                    match open_split_module(&marked, &enumerations, cap, &low_tax, &s) {
-                        Ok(m) => m,
-                        Err(Error::Memory { .. }) => None,
-                        Err(e) => return Err(e),
+                // A projected module needs the marks of this pick and the
+                // base together. Keep that path independent of the cache.
+                let cached = root_alt_cfg.is_none()
+                    && !(plain_roles && only_enumerations)
+                    && cache_base_marked
+                    && (base_marked.is_some()
+                        || limits.max_memory.is_none_or(|m| beside(&meter) <= m / 2));
+                let (outcome, classes_only) = loop {
+                    if cached && cache_base_marked {
+                        let start_mark = meter.mark();
+                        let cached_before = base_marked.as_ref().map_or(0, |(_, bytes)| *bytes);
+                        let mut try_cached = || -> Result<Option<RunSatOutcome<'_>>, Error> {
+                            if base_marked.is_none() {
+                                let Some(bm) = split::marked(
+                                    &held,
+                                    &[],
+                                    &slots,
+                                    &plain,
+                                    None,
+                                    &individuals,
+                                    &low_types,
+                                    &nameless,
+                                    &s,
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                base_marked = Some((bm, meter.mark() - start_mark));
+                            }
+                            let (bm, _) = base_marked.as_ref().unwrap();
+                            let Some(picked) =
+                                split::marked_inputs(&[], &owned, &slots, &plain, None, &s)?
+                            else {
+                                return Ok(None);
+                            };
+                            let answer = run_on_sat_outcome(
+                                &bm.kept,
+                                &picked.kept,
+                                &bm.owned,
+                                &picked.owned,
+                                true,
+                                runs,
+                            )?;
+                            meter.free(
+                                heap(&picked.owned)
+                                    + vec_bytes(&picked.owned)
+                                    + vec_bytes(&picked.kept),
+                            );
+                            Ok(Some(answer))
+                        };
+                        match try_cached() {
+                            Ok(Some(RunSatOutcome::Memory)) | Err(Error::Memory { .. }) => {
+                                cache_base_marked = false;
+                                drop(base_marked.take());
+                                meter.settle(start_mark, cached_before, 0);
+                                continue;
+                            }
+                            Ok(Some(outcome)) => break (outcome, false),
+                            Ok(None) => return Ok(SplitRun::Stop),
+                            Err(e) => return Err(e),
+                        }
                     }
-                } else {
-                    None
+                    let Some(marked) = split::marked(
+                        &held,
+                        &owned,
+                        &slots,
+                        &plain,
+                        root_alt_cfg.as_ref(),
+                        &individuals,
+                        &low_types,
+                        &nameless,
+                        &s,
+                    )?
+                    else {
+                        meter.free(owned_after_heap + owned_before_vec);
+                        return Ok(SplitRun::Stop);
+                    };
+                    let module = if plain_roles && only_enumerations {
+                        match open_split_module(&marked, &enumerations, cap, &low_tax, &s) {
+                            Ok(m) => m,
+                            Err(Error::Memory { .. }) => None,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    };
+                    let classes_only = module.is_some();
+                    let outcome = match &module {
+                        Some((module, names)) => {
+                            run_on_sat_outcome(module, &[], names.as_slice(), &[], true, runs)?
+                        }
+                        None => {
+                            run_on_sat_outcome(&marked.kept, &[], &marked.owned, &[], true, runs)?
+                        }
+                    };
+                    drop(module);
+                    meter.free(
+                        heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept),
+                    );
+                    drop(marked);
+                    break (outcome, classes_only);
                 };
-                let classes_only = module.is_some();
-                let outcome = match &module {
-                    Some((module, names)) => {
-                        run_on_sat_outcome(module, names.as_slice(), &[], true, runs)?
-                    }
-                    None => run_on_sat_outcome(&marked.kept, &marked.owned, &[], true, runs)?,
-                };
-                drop(module);
-                meter
-                    .free(heap(&marked.owned) + vec_bytes(&marked.owned) + vec_bytes(&marked.kept));
-                drop(marked);
                 meter.free(owned_after_heap + owned_before_vec);
                 drop(owned);
                 let up = match outcome {
@@ -6550,7 +7131,7 @@ fn classify_inner(
                         return Ok(BoundRun::Duplicate);
                     }
                     let outcome =
-                        run_on_sat_outcome(&fixed.kept, &fixed.owned, &owned, true, runs)?;
+                        run_on_sat_outcome(&fixed.kept, &[], &fixed.owned, &owned, true, runs)?;
                     meter.free(owned_after_heap + owned_before_vec);
                     drop(owned);
                     let up = match outcome {
@@ -9436,6 +10017,35 @@ fn classify_inner(
         return Ok(None);
     };
     finish(sat, answer, true, tax, stats, with)
+}
+
+/// Whether `k` is a simple named-class inclusion already entailed by the current lower
+/// bound's taxonomy and transitive closure.
+fn already_entailed_by_low(k: &K, tax: &Taxonomy, rows: &Closure) -> bool {
+    let K::SubClassOf(sub, sup) = k else {
+        return false;
+    };
+    if matches!(sup, C::Class(c) if c.as_str() == crate::vocab::OWL_THING)
+        || matches!(sub, C::Class(c) if c.as_str() == crate::vocab::OWL_NOTHING)
+    {
+        return true;
+    }
+    let C::Class(a) = sub else {
+        return false;
+    };
+    let Some(na) = tax.node_of(a) else {
+        return false;
+    };
+    if na == rows.bottom as usize {
+        return true;
+    }
+    let C::Class(b) = sup else {
+        return false;
+    };
+    let Some(nb) = tax.node_of(b) else {
+        return false;
+    };
+    rows.has(na as u32, nb as u32)
 }
 
 pub(super) mod complement;

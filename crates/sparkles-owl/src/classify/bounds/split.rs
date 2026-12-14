@@ -4237,24 +4237,20 @@ pub(super) struct Marked<'a> {
     pub(super) owned: Vec<K>,
 }
 
-/// Marks the axioms of a bound, `base` and the strengthened axioms `picked`, and adds
-/// the axioms of the slots and the guards, the marks of the classes, the probes and the
-/// marks of the individuals, whose types in the lower bound are `types`, pairs of an
-/// individual and a node. `None` when the bound does not take an axiom, when a marked
-/// axiom is not Horn and past the call's bounds.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn marked<'a>(
+/// The input-dependent part of marking. A cached split reuses the rest
+/// and calls this only for the axioms changed by the current pick.
+pub(super) fn marked_inputs<'a>(
     base: &[&'a K],
     picked: &'a [K],
     slots: &Slots,
     plain: &Plain<'_>,
     root_alt: Option<&RootAlt>,
-    individuals: &[&NamedIndividual],
-    types: &[u64],
-    nameless: &[&Individual],
     s: &Scratch<'_>,
 ) -> Result<Option<Marked<'a>>, Error> {
-    let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
+    let mut scan = super::TerminologyScan {
+        limits: s.limits,
+        steps: 0,
+    };
     let mut kept: Vec<&'a K> = Vec::new();
     let mut owned: Vec<K> = Vec::new();
     let mut done = Vec::new();
@@ -4330,6 +4326,7 @@ pub(super) fn marked<'a>(
         }
     };
     for ax in base.iter().copied().chain(picked.iter()) {
+        scan.step()?;
         let mut left = EXPR_NODES;
         match ax_needs_mark(ax, &mut left) {
             None => return Ok(None),
@@ -4357,6 +4354,7 @@ pub(super) fn marked<'a>(
                 let mut all = Some(());
                 if let Some(incls) = inclusions(ax) {
                     for (l, r) in incls {
+                        scan.step()?;
                         walk.holder = None;
                         let Some(ml) = walk.mark(l, false) else {
                             all = None;
@@ -4394,6 +4392,41 @@ pub(super) fn marked<'a>(
             keep(&mut owned, k, s)?;
         }
     }
+    if let Some(mr) = &plain.made_roles {
+        for ax in base.iter().copied().chain(picked.iter()) {
+            scan.step()?;
+            if let K::ObjectPropertyAssertion(p, _, obj) = ax
+                && mr.contains(p)
+            {
+                keep(&mut owned, K::ClassAssertion(made(), obj.clone()), s)?;
+            }
+        }
+    }
+    Ok(Some(Marked { kept, owned }))
+}
+
+/// Marks the axioms of a bound, `base` and the strengthened axioms `picked`, and adds
+/// the axioms of the slots and the guards, the marks of the classes, the probes and the
+/// marks of the individuals, whose types in the lower bound are `types`, pairs of an
+/// individual and a node. `None` when the bound does not take an axiom, when a marked
+/// axiom is not Horn and past the call's bounds.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn marked<'a>(
+    base: &[&'a K],
+    picked: &'a [K],
+    slots: &Slots,
+    plain: &Plain<'_>,
+    root_alt: Option<&RootAlt>,
+    individuals: &[&NamedIndividual],
+    types: &[u64],
+    nameless: &[&Individual],
+    s: &Scratch<'_>,
+) -> Result<Option<Marked<'a>>, Error> {
+    let root_alt = root_alt.filter(|ra| ra.alt_zones.iter().any(|&b| b));
+    let Some(Marked { kept, mut owned }) = marked_inputs(base, picked, slots, plain, root_alt, s)?
+    else {
+        return Ok(None);
+    };
     let n = slots.list.len();
     for (a, slot) in slots.list.iter().enumerate() {
         let filler = slots.filler(a);
@@ -4435,15 +4468,6 @@ pub(super) fn marked<'a>(
     if count > 0 && plain.made_roles.is_none() {
         below(&mut owned, all_marks(), made(), s)?;
         below(&mut owned, all_marks(), span(0, count), s)?;
-    }
-    if let Some(mr) = &plain.made_roles {
-        for ax in base.iter().copied().chain(picked.iter()) {
-            if let K::ObjectPropertyAssertion(p, _, obj) = ax
-                && mr.contains(p)
-            {
-                keep(&mut owned, K::ClassAssertion(made(), obj.clone()), s)?;
-            }
-        }
     }
     // The probe of `owl:Thing` takes every mark. Each named class that the lower bound
     // leaves satisfiable takes each mark from an axiom, from the lower bound or on a

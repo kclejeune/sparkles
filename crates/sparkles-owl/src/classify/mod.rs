@@ -11286,16 +11286,25 @@ impl Saturation {
             retry_res?;
             per_holder_over = Some(over_used);
         }
-        // If Tier D hit its work/memory budget on a default-budget run that skipped the
-        // pre-DL bounds fast path (e.g. a smaller ontology with <512 axioms or <8 non-Horn
-        // triggers), try certified bounds before paying the counting/rooted/Horn retry chain.
-        if !tried_pre_bounds
+        // A cold Tier D run can exhaust its budget before the first
+        // inference. Try bounds before building a fallback that would be
+        // immediately shed. Repeat a pre-DL attempt only when freeing
+        // Tier D permits a larger Horn budget. Explicit limits and edits
+        // retain their ordinary retry order.
+        let retry_bounds = eligible
+            && !self.reused
+            && limits.max_memory.is_none()
+            && limits.horn_memory.is_none()
+            && limits.charge.is_none()
+            && limits.deadline.is_none()
+            && !early_split;
+        let dl_worked = self.dl_worked.load(Ordering::Relaxed);
+        if (retry_bounds || (!tried_pre_bounds && dl_worked))
             && let Err(Error::Memory { used: dl_used, .. }) = r
             && self.dl_tried
             && !limits.el_only
             && !self.partial_over
             && !self.numeric_halt
-            && self.dl_worked.load(Ordering::Relaxed)
             && with_taxonomy
             && !limits.partial
             && limits.rooted()
@@ -11312,11 +11321,19 @@ impl Saturation {
             let default_cap = call_peak
                 .max(dl_used)
                 .max(limits.horn_memory.unwrap_or(HORN_MEMORY_CEILING));
+            let horn_memory = if retry_bounds {
+                Some(HORN_MEMORY_CEILING.saturating_mul(2))
+            } else {
+                limits.horn_memory
+            };
             let bounded = Limits {
+                horn_memory,
                 deadline: limits
                     .deadline
                     .map(|d| now + d.saturating_duration_since(now) / 2),
-                max_memory: limits.max_memory.or(Some(default_cap)),
+                max_memory: limits
+                    .max_memory
+                    .or(Some(default_cap.max(horn_memory.unwrap_or(0)))),
                 ..limits.clone()
             };
             let session = certified::Session {
@@ -11357,7 +11374,7 @@ impl Saturation {
                     self.reset_empty();
                     // Restore `dl_tried` / `dl_worked` so the existing fallback chain still runs.
                     self.dl_tried = true;
-                    self.dl_worked.store(true, Ordering::Relaxed);
+                    self.dl_worked.store(dl_worked, Ordering::Relaxed);
                 }
                 Err(e) => {
                     self.invalidate_for_error();
