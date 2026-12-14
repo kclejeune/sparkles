@@ -5627,3 +5627,44 @@ fn open_rows_charge_and_poll_even_when_every_probe_is_bottom() {
     assert!(!cap.has_open());
     assert_eq!(cap.open_work(), (0, 0, 0, 0));
 }
+
+#[test]
+fn batched_class_queries_keep_individual_types_and_nominal_dependencies() {
+    use std::fmt::Write;
+
+    for link in ["", "SubClassOf(:Named ObjectOneOf(:i0))"] {
+        let mut extra = format!(
+            "{link} ClassAssertion(:Tag :i0) SubClassOf(:Named :Item) \
+             SubClassOf(:P ObjectSomeValuesFrom(:next :Item))"
+        );
+        for i in 0..3501 {
+            write!(extra, " Declaration(Class(:Padding{i}))").unwrap();
+        }
+        let axioms = corner(&extra);
+        let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+        let (reference, whole) = classify(
+            &rows,
+            &Limits {
+                bounds: false,
+                ..Limits::default()
+            },
+        );
+        let (answer, sat) = classify(
+            &rows,
+            &Limits {
+                bounds: true,
+                dl_work: Some(1),
+                ..Limits::default()
+            },
+        );
+        assert!(reference.complete && reference.consistent);
+        assert!(answer.complete && answer.consistent && answer.stats.bounds_certified);
+        assert!(answer.stats.bounds_tableau > 0);
+        assert_eq!(lines(&reference.taxonomy), lines(&answer.taxonomy));
+        assert_eq!(whole.realization(), sat.realization());
+        assert_eq!(
+            answer.taxonomy.is_subclass(&class("Named"), &class("Tag")),
+            !link.is_empty()
+        );
+    }
+}

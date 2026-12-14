@@ -3537,6 +3537,7 @@ fn classify_inner(
     // axiom holds the top object property where the union can break it. The bottom
     // object property is empty in every interpretation and in their union.
     let mut plain_roles = true;
+    let mut individual_free_terminology = true;
     // a guarded bound makes up classes and gives each named individual a profile
     let mut guardable = true;
     let mut nameless: Vec<&Individual> = Vec::new();
@@ -3549,6 +3550,7 @@ fn classify_inner(
         }
         let horn = matches!(ax, K::Declaration(_)) || dl::is_horn_polled(ax, &mut || poll(limits))?;
         let mut ours = true;
+        let named_before = individuals.len();
         let mut unnamed = 0usize;
         let mut tops = false;
         visit_axiom_entities(ax, &mut |e| {
@@ -3588,6 +3590,9 @@ fn classify_inner(
         }
         if tops && !union_keeps(ax) {
             plain_roles = false;
+        }
+        if (unnamed != 0 || individuals.len() != named_before) && !assertion(ax) {
+            individual_free_terminology = false;
         }
         if unnamed > 0 {
             // an individual without a name outside an assertion has no profile
@@ -6344,12 +6349,23 @@ fn classify_inner(
             const PER_BATCH_WORK: usize = 4_000_000;
             const PER_SINGLETON_WORK: usize = 8_000_000;
 
+            // A consistent upper bound supplies a model for the assertions.
+            // Once all types agree, the remaining queries concern classes alone.
+            // Any countermodel of the individual-free terminology extends to a
+            // countermodel of the ontology by disjoint union with that model.
+            // All named individuals (including those checked by keys) live in
+            // the latter component. Extracting from the terminology keeps the
+            // tableau from rebuilding the same ABox for every class test.
+            let classes_only = plain_roles && individual_free_terminology && !cap.apart();
             let mut logical_rows: Vec<&K> = Vec::new();
             for (i, &ax) in rows.iter().enumerate() {
-                if i.is_multiple_of(RANGE_POLL_STEP) {
+                if i.is_multiple_of(32) {
                     poll(limits)?;
                 }
-                if logical(ax) && !eliminated_datatypes.contains(&i) {
+                if logical(ax)
+                    && !eliminated_datatypes.contains(&i)
+                    && !(classes_only && assertion(ax))
+                {
                     s.push(&mut logical_rows, ax)?;
                 }
             }
